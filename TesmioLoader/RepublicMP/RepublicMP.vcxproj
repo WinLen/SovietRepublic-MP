@@ -89,7 +89,7 @@
       <ConformanceMode>true</ConformanceMode>
       <!-- /utf-8: string literals (Logf/SaveStatus) compile as real UTF-8
            instead of the ANSI code page - needed for the status console. -->
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /FS %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <!-- ..\src - so #include "tesmio_plugin.h" resolves without a manual
            relative path (TesmioLoader\src, one level above this project).
@@ -119,7 +119,7 @@
       <SDLCheck>false</SDLCheck>
       <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /FS %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>..\src;third_party\imgui;third_party\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
@@ -139,7 +139,7 @@
       <SDLCheck>false</SDLCheck>
       <PreprocessorDefinitions>_DEBUG;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /FS %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>..\src;third_party\imgui;third_party\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
@@ -161,7 +161,7 @@
       <SDLCheck>false</SDLCheck>
       <PreprocessorDefinitions>NDEBUG;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /FS %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>..\src;third_party\imgui;third_party\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
@@ -237,6 +237,8 @@
     <ClCompile Include="transport\steam_p2p.cpp" />
     <ClCompile Include="session\save_sync.cpp" />
     <ClCompile Include="session\smoke_driver.cpp" />
+    <ClCompile Include="session\smoke_scenarios_world.cpp" />
+    <ClCompile Include="session\smoke_world_probe.cpp" />
     <ClCompile Include="ui\native_menu.cpp" />
 
     <ClCompile Include="ui\ui_log.cpp" />
@@ -320,6 +322,8 @@
     <ClInclude Include="transport\steam_p2p.h" />
     <ClInclude Include="session\save_sync.h" />
     <ClInclude Include="session\smoke_driver.h" />
+    <ClInclude Include="session\smoke_scenarios_world.h" />
+    <ClInclude Include="session\smoke_world_probe.h" />
     <ClInclude Include="ui\native_menu.h" />
 
     <ClInclude Include="ui\ui_log.h" />

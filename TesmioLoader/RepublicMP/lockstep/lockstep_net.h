@@ -44,6 +44,8 @@ void LockstepNet_SetPortForTest(uint16_t port);
 bool LockstepNet_Host(DWORD timeoutMs, volatile bool* cancel);
 bool LockstepNet_Join(const char* hostIp, DWORD timeoutMs, volatile bool* cancel);
 void LockstepNet_Close();
+// Resets session-scoped telemetry (matched tick, stalls, RTT, desync, cursor) when disconnected.
+void LockstepNet_ResetTelemetry();
 bool LockstepNet_IsConnected();
 bool LockstepNet_IsHost();
 // The first state difference found (host; the player gets it from the host), or "".

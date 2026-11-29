@@ -98,6 +98,8 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
                                const double stateRub[2], const double stateUsd[2]);
 void TwoStates_OnWorldLoaded();
 void TwoStates_OnSessionEnded();
+bool TwoStates_ShouldApplyLiveWorldOnJoin(bool hasExeBase, bool beforeLoadPrepared,
+                                          bool worldLoading, bool unloadedRealWorld);
 
 // Per-state treasury access (state: 1 or 2).
 double TwoStates_GetRubles(int state);
@@ -118,6 +120,7 @@ bool TwoStates_ApplyTransferCommand(const LsStateTransfer& t);
 void TwoStates_RequestTransfer(double rubles, double dollars);
 bool TwoStates_ApplyLoanCommand(const LsLoanCommand& cmd);
 void TwoStates_GetLoanDebt(int state, double* outRubDebt, double* outUsdDebt, int* outLoanCount = nullptr);
+bool TwoStates_SubmitSmokeLoan(int stateOwner, bool isBorrow, bool isUsd, double amount);
 
 //   - Around simulation step (HookedSimStep .. Determinism_AfterLate)
 void TwoStates_BeforeSubStep(BYTE* world, bool isEarly);
@@ -143,6 +146,7 @@ int  TwoStates_GetVehicleOwner(int vehicleId, const BYTE* vehiclePtr);
 // Zone at world X: 1 = West territory, 0 = Shared Border Zone, 2 = East territory.
 int TwoStates_GetZoneAt(float x, float z);
 int TwoStates_GetStateAtWorldPos(float x, float z);
+bool TwoStates_SampleTerrainHeight(float wx, float wz, float* outY);
 bool TwoStates_CanBuildAt(float x, float z, int state = 0);
 bool TwoStates_CanDemolishAt(float x, float z, int state = 0);
 bool TwoStates_CanControlBuilding(int buildingId, float x, float z, int state = 0);

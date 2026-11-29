@@ -682,6 +682,25 @@ static bool IsCommandSpecialSite(int special)
            special == CALL_SPACE_ORBIT_ATTACH || special == CALL_SPACE_ORBIT_DETACH;
 }
 
+static bool IsVehicleToggleStateSafe(U64 veh)
+{
+    if (!IsPointerLikeX64(veh)) return false;
+    U64 cur600 = 0;
+    if (!SafeReadPod((const U64*)(veh + 0x600u), &cur600)) return false;
+    if (cur600 != 0) return true;
+    unsigned char f5fd = 0;
+    U64 p530 = 0;
+    if (SafeReadPod((const unsigned char*)(veh + 0x5FDu), &f5fd) && f5fd == 1 &&
+        SafeReadPod((const U64*)(veh + 0x530u), &p530) && p530 != 0) {
+        return true;
+    }
+    U64 vec638 = 0, vec680Begin = 0, vec680End = 0;
+    return SafeReadPod((const U64*)(veh + 0x638u), &vec638) && IsPointerLikeX64(vec638) &&
+           SafeReadPod((const U64*)(veh + 0x680u), &vec680Begin) &&
+           SafeReadPod((const U64*)(veh + 0x688u), &vec680End) &&
+           vec680End > vec680Begin;
+}
+
 static void RestoreMechToBuildingInventory(U64 mech, U64 carrier)
 {
     if (!mech || !carrier) return;
@@ -2196,6 +2215,8 @@ bool GameCalls_ApplyCommand(const void* data, size_t size)
         why = Rebuild(m, a);
         if (!why && !IsCommandSpecialSite(s.special))
             why = "not a command site";
+        if (!why && s.target == 0x6EB6C0u && !IsVehicleToggleStateSafe(a[0]))
+            why = "vehicle has no active action queue";
         if (!why) {
             ExecuteSpecialSiteNow(s, a, r, drag, dragged);
         }
@@ -2928,15 +2949,13 @@ static bool TryGetSmokeResidentialFreeFlats(U64 bld, int stateOwner, bool twoSta
     const int maxFlats = static_cast<int>(maxFlatsF);
 
     if (twoStatesActive) {
-        int bldId = 0;
         float bx = 0.0f;
         float bz = 0.0f;
-        if (!SafeReadPod((const int*)bld, &bldId) ||
-            !SafeReadPod((const float*)(bld + OBJ_POS_OFFSET), &bx) ||
+        if (!SafeReadPod((const float*)(bld + OBJ_POS_OFFSET), &bx) ||
             !SafeReadPod((const float*)(bld + OBJ_POS_OFFSET + 8), &bz)) {
             return false;
         }
-        if (TwoStates_GetBuildingOwner(bldId, bx, bz) != stateOwner) {
+        if (TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(bx, bz), bx, bz) != stateOwner) {
             return false;
         }
     }
@@ -3020,5 +3039,140 @@ bool GameCalls_SubmitSmokeInviteCitizens(int stateOwner, unsigned mode, int* out
 
     Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
     if (outFreeFlats) *outFreeFlats = chosenFreeFlats;
+    return true;
+}
+
+static bool IsOwnedSmokeRoadVehicle(U64 veh, int stateOwner, bool twoStatesActive)
+{
+    if (!IsPointerLikeX64(veh)) return false;
+    U64 vtype = 0;
+    unsigned cat = 0;
+    if (!SafeReadPod((const U64*)(veh + VEH_TYPE_PTR_OFFSET), &vtype) || !IsPointerLikeX64(vtype) ||
+        !SafeReadPod((const unsigned*)(vtype + VEH_TYPE_CATEGORY_OFFSET), &cat) ||
+        (cat != 1u && cat != 2u)) {
+        return false;
+    }
+    if (twoStatesActive) {
+        int vId = 0;
+        if (!SafeReadPod((const int*)(veh + 4), &vId)) return false;
+        if (TwoStates_GetVehicleOwner(vId, reinterpret_cast<const BYTE*>(veh)) != stateOwner) return false;
+    }
+    return true;
+}
+
+bool GameCalls_SubmitSmokeVehicleAction(int stateOwner, int preferVehIndex, SmokeVehActionKind kind, int* outVehIndex)
+{
+    if (outVehIndex) *outVehIndex = -1;
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !Commands_Capturing()) return false;
+    if (stateOwner != 1 && stateOwner != 2) return false;
+
+    unsigned siteRva = 0;
+    bool useToggleRefreshFallback = false;
+    if (kind == SMOKE_VEH_NEXT_SKIN) siteRva = 0x81964Bu;
+    else if (kind == SMOKE_VEH_TOGGLE_STATE) siteRva = 0x818F8Fu;
+    else if (kind == SMOKE_VEH_SEND_DEPOT) siteRva = 0x818F2Bu;
+    else if (kind == SMOKE_VEH_SELL) siteRva = 0x833130u;
+    else return false;
+
+    U64 vVec[2] = {};
+    U64 vCount = 0;
+    if (!ReadPtrVectorRange((U64)(g_exeBase + VEC_VEHICLES_BEGIN_RVA), vVec, vCount) || vCount == 0) return false;
+    const U64 limit = (vCount < 16384u) ? vCount : 16384u;
+    const bool twoStatesActive = TwoStates_IsActive();
+
+    U64 chosenVeh = 0;
+    int chosenIdx = -1;
+    if (preferVehIndex >= 0 && static_cast<U64>(preferVehIndex) < limit) {
+        U64 v = 0;
+        if (SafeReadPod((const U64*)(vVec[0] + static_cast<U64>(preferVehIndex) * sizeof(U64)), &v) &&
+            IsOwnedSmokeRoadVehicle(v, stateOwner, twoStatesActive)) {
+            chosenVeh = v;
+            chosenIdx = preferVehIndex;
+        }
+    }
+    for (U64 i = limit; i > 0 && !chosenVeh; --i) {
+        U64 v = 0;
+        if (!SafeReadPod((const U64*)(vVec[0] + (i - 1u) * sizeof(U64)), &v)) continue;
+        if (IsOwnedSmokeRoadVehicle(v, stateOwner, twoStatesActive)) {
+            chosenVeh = v;
+            chosenIdx = static_cast<int>(i - 1u);
+        }
+    }
+    if (!chosenVeh) return false;
+
+    if (kind == SMOKE_VEH_TOGGLE_STATE && !IsVehicleToggleStateSafe(chosenVeh)) {
+        siteRva = 0x8190F9u; // safe vehicle window refresh when vehicle has no active task queue
+        useToggleRefreshFallback = true;
+    }
+
+    const int siteIdx = FindSiteIndexByRva(siteRva);
+    if (siteIdx < 0) return false;
+
+    const U64 world = (U64)World();
+    U64 args[MAX_ARGS] = {};
+    if (kind == SMOKE_VEH_NEXT_SKIN) {
+        args[0] = chosenVeh;
+        args[1] = 1u;
+    } else if (kind == SMOKE_VEH_TOGGLE_STATE) {
+        if (useToggleRefreshFallback) {
+            args[0] = world;
+            args[1] = chosenVeh;
+        } else {
+            args[0] = chosenVeh;
+        }
+    } else if (kind == SMOKE_VEH_SEND_DEPOT) {
+        args[0] = world;
+        args[1] = chosenVeh;
+    } else {
+        args[0] = world;
+        args[1] = chosenVeh;
+        args[2] = 1u;
+    }
+
+    GameCallMsg msg = {};
+    if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
+    Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
+    if (outVehIndex) *outVehIndex = chosenIdx;
+    return true;
+}
+
+bool GameCalls_SubmitSmokeLineOp(bool deleteLast, int* outLineCountBefore)
+{
+    if (outLineCountBefore) *outLineCountBefore = 0;
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !Commands_Capturing()) return false;
+
+    const U64 world = (U64)World();
+    U64 linesMgr = 0;
+    if (!SafeReadPod((const U64*)(world + LINES_OFFSET), &linesMgr) || !IsPointerLikeX64(linesMgr)) return false;
+
+    U64 k0Vec[2] = {}, k1Vec[2] = {};
+    U64 k0Count = 0, k1Count = 0;
+    (void)ReadPtrVectorRange(linesMgr, k0Vec, k0Count);
+    (void)ReadPtrVectorRange(linesMgr + 0x18u, k1Vec, k1Count);
+    if (outLineCountBefore) *outLineCountBefore = static_cast<int>(k0Count + k1Count);
+
+    const unsigned siteRva = deleteLast ? 0x377FD1u : 0x377D57u;
+    const int siteIdx = FindSiteIndexByRva(siteRva);
+    if (siteIdx < 0) return false;
+
+    U64 args[MAX_ARGS] = {};
+    if (!deleteLast) {
+        args[0] = linesMgr;
+        args[1] = 1u; // bitmask 0x552 in 0x4BD260 accepts {1, 4, 6, 8, 10}; 0x377D4B uses 1 (road line)
+    } else {
+        U64 targetLine = 0;
+        if (k0Count > 0) {
+            (void)SafeReadPod((const U64*)(k0Vec[0] + (k0Count - 1u) * sizeof(U64)), &targetLine);
+        } else if (k1Count > 0) {
+            (void)SafeReadPod((const U64*)(k1Vec[0] + (k1Count - 1u) * sizeof(U64)), &targetLine);
+        }
+        if (!IsPointerLikeX64(targetLine)) return false;
+        args[0] = 0u;
+        args[1] = targetLine;
+    }
+
+    GameCallMsg msg = {};
+    if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
+    Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
     return true;
 }

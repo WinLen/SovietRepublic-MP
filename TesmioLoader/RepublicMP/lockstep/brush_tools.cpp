@@ -638,3 +638,56 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
     if (!ok) Logf("republicmp  BRUSH: %s (%s) faulted", kKindText[m.kind], m.name);
     return ok;
 }
+
+bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3])
+{
+    if (!pos || !g_exeBase || !BrushTools_Ready(0) || !Commands_Capturing()) return false;
+    BYTE* world = World();
+    int recIdx = -1;
+    char recName[NAME_BYTES] = {};
+    bool found = false;
+    __try {
+        const U64 beg = *(const U64*)(world + MENU_OFFSET);
+        const U64 end = *(const U64*)(world + MENU_OFFSET + 8);
+        if (beg && end > beg && ((end - beg) % MENU_STRIDE) == 0u) {
+            const int n = (int)((end - beg) / MENU_STRIDE);
+            for (int pass = 0; pass < 2 && !found; ++pass) {
+                for (int i = 0; i < n; ++i) {
+                    const char* entryName = (const char*)(beg + (size_t)i * MENU_STRIDE);
+                    if ((pass == 0 && strcmp(entryName, "terrain_level") == 0) ||
+                        (pass == 1 && strncmp(entryName, "terrain_level", 13) == 0)) {
+                        recIdx = i;
+                        strncpy_s(recName, entryName, _TRUNCATE);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = false;
+    }
+    if (!found || recIdx < 0) return false;
+
+    BrushMsg m = {};
+    m.origin = g_origin;
+    m.serial = ++g_serials;
+    m.sequence = 0;
+    m.kind = 0;
+    m.mode = 2; // level
+    m.record = recIdx;
+    strncpy_s(m.name, recName, _TRUNCATE);
+    m.sample.cursor[0] = pos[0];
+    m.sample.cursor[1] = pos[1];
+    m.sample.cursor[2] = pos[2];
+    m.sample.brush = 10.0f;
+    m.sample.target = pos[1];
+    float fixedDt = 1.0f / 30.0f;
+    memcpy(m.sample.timer, &fixedDt, sizeof(float));
+    m.sample.press = 1;
+    m.sample.pressOff = 0;
+    m.sample.pad[0] = 1u;
+
+    Commands_Submit(LS_CMD_BRUSH, &m, sizeof(m));
+    return true;
+}

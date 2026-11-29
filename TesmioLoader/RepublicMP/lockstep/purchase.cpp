@@ -37,9 +37,14 @@ void Purchase_RecordDiagSale(unsigned cat)
     else InterlockedIncrement((volatile LONG*)&g_vehDiag.countSpecial);
 }
 
-void Purchase_ResetDiagStatsForTest()
+void Purchase_ResetDiagStats()
 {
     memset(&g_vehDiag, 0, sizeof(g_vehDiag));
+}
+
+void Purchase_ResetDiagStatsForTest()
+{
+    Purchase_ResetDiagStats();
 }
 
 static const char* VehicleCategoryName(unsigned cat)
@@ -1271,7 +1276,8 @@ static int CollectSmokeRoadTypes(BYTE* world, BYTE** outTypes, int maxTypes, BYT
     return count;
 }
 
-static bool IsSmokeBuildingReady(BYTE* b, bool wantCustoms, int stateOwner, bool twoStatesActive, int* outBldId)
+static bool IsSmokeBuildingReady(BYTE* b, bool wantCustoms, int stateOwner, bool twoStatesActive,
+                                 const float* preferredPos, int* outBldId)
 {
     if (!b || !IsPointerLikeX64((uint64_t)(uintptr_t)b)) return false;
     float progress = 0.0f;
@@ -1291,12 +1297,20 @@ static bool IsSmokeBuildingReady(BYTE* b, bool wantCustoms, int stateOwner, bool
         if (SafeReadPod(dtype + BLD_TYPE_RES_SPEC_PTR_OFF, &resSpec) && resSpec != nullptr) return false;
     }
     int bldId = 0;
-    if (!SafeReadPod(b, &bldId)) return false;
+    float bx = 0.0f;
+    float bz = 0.0f;
+    if (!SafeReadPod(b, &bldId) ||
+        !SafeReadPod(b + OBJ_POS_OFFSET, &bx) ||
+        !SafeReadPod(b + OBJ_POS_OFFSET + 8, &bz)) {
+        return false;
+    }
+    if (preferredPos) {
+        const float dx = bx - preferredPos[0];
+        const float dz = bz - preferredPos[2];
+        if ((dx * dx + dz * dz) > (45.0f * 45.0f)) return false;
+    }
     if (!wantCustoms && twoStatesActive) {
-        float bx = 0.0f;
-        float bz = 0.0f;
-        if (!SafeReadPod(b + OBJ_POS_OFFSET, &bx) || !SafeReadPod(b + OBJ_POS_OFFSET + 8, &bz)) return false;
-        if (TwoStates_GetBuildingOwner(bldId, bx, bz) != stateOwner) return false;
+        if (TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(bx, bz), bx, bz) != stateOwner) return false;
     }
     if (outBldId) *outBldId = bldId;
     return true;
@@ -1309,7 +1323,7 @@ static bool FindSmokeCustomsForType(BYTE* world, BYTE** bBeg, size_t bCount, Slo
         BYTE* c = nullptr;
         if (!SafeReadPod(bBeg + i, &c)) continue;
         int cId = 0;
-        if (!IsSmokeBuildingReady(c, true, 0, false, &cId)) continue;
+        if (!IsSmokeBuildingReady(c, true, 0, false, nullptr, &cId)) continue;
         int cSlot = -1;
         if (SafeCallDepotSlotOf(slotOf, world, c, type, true, &cSlot)) {
             outRef->place = static_cast<int>(i);
@@ -1320,9 +1334,79 @@ static bool FindSmokeCustomsForType(BYTE* world, BYTE** bBeg, size_t bCount, Slo
     return false;
 }
 
+static bool TrySubmitSmokePurchaseAtPass(BYTE* world, int stateOwner, bool twoStatesActive, bool realistic,
+                                         BYTE** bBeg, size_t bCount, BYTE* tBeg, BYTE* const* eligibleTypes,
+                                         int typeCount, SlotFn slotOf, double priceRub,
+                                         const float* preferredPos, bool allowCustomsFallback,
+                                         unsigned* outTypeIdx, char* outScript, size_t outScriptCap,
+                                         double* outPriceRub, int* readyBlds, int* roadDepots0E,
+                                         int* slotOk, int* customsFail)
+{
+    for (size_t i = 0; i < bCount; ++i) {
+        BYTE* depot = nullptr;
+        if (!SafeReadPod(bBeg + i, &depot)) continue;
+        int depotId = 0;
+        if (!IsSmokeBuildingReady(depot, allowCustomsFallback, stateOwner, twoStatesActive, preferredPos, &depotId)) {
+            continue;
+        }
+        ++(*readyBlds);
+        BYTE* dt = nullptr;
+        unsigned dc = 0;
+        if (SafeReadPod(depot + BLD_TYPE_OFFSET, &dt) && dt && SafeReadPod(dt + 0x368, &dc) && dc == 0x0Eu) {
+            ++(*roadDepots0E);
+        }
+
+        for (int ti = 0; ti < typeCount; ++ti) {
+            BYTE* type = eligibleTypes[ti];
+            int slot = -1;
+            if (!SafeCallDepotSlotOf(slotOf, world, depot, type, allowCustomsFallback, &slot)) continue;
+            ++(*slotOk);
+
+            PurchaseBuildingRef customsRef = { -1, 0 };
+            if (realistic && !FindSmokeCustomsForType(world, bBeg, bCount, slotOf, type, &customsRef)) {
+                ++(*customsFail);
+                continue;
+            }
+            if (allowCustomsFallback) {
+                customsRef.place = static_cast<int>(i);
+                customsRef.id = depotId;
+            }
+
+            unsigned typeCheck = 0;
+            int variant = 0;
+            float availThresh = 0.0f;
+            if (!ReadSmokePurchaseTypeMeta(type, &typeCheck, &variant, &availThresh)) continue;
+            if (!Commands_Capturing()) return false;
+
+            PurchaseMsg m = {};
+            m.kind = 1u;
+            m.typeIndex = static_cast<unsigned>((type - tBeg) / TYPE_STRIDE);
+            m.typeCheck = typeCheck;
+            Ref_ReadVehicleTypeScriptName((U64)type, m.scriptName, sizeof(m.scriptName));
+            m.depot.place = static_cast<int>(i);
+            m.depot.id = depotId;
+            m.customsRub = customsRef;
+            m.customsUsd = customsRef;
+            m.rubles = priceRub;
+            m.dollars = 0.0;
+            m.avail = (isfinite(availThresh) && availThresh > -1e6f) ? (availThresh - 10.0f) : -1e7f;
+            m.variant = variant;
+            m.resIndex = -1;
+
+            Commands_Submit(LS_CMD_PURCHASE, &m, sizeof(m));
+            if (outTypeIdx) *outTypeIdx = m.typeIndex;
+            if (outScript && outScriptCap > 0) strncpy_s(outScript, outScriptCap, m.scriptName, _TRUNCATE);
+            if (outPriceRub) *outPriceRub = priceRub;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, char* outScript,
                                          size_t outScriptCap, double* outPriceRub,
-                                         char* outDiag, size_t outDiagCap)
+                                         char* outDiag, size_t outDiagCap,
+                                         const float* preferredPos)
 {
     auto writeDiag = [&](const char* fmt, int a, int b, int c, int d, int e) {
         if (outDiag && outDiagCap > 0) {
@@ -1348,12 +1432,8 @@ bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, c
 
     int freeMoney = 0;
     (void)SafeReadPod(world + FREE_OFFSET, &freeMoney);
-    double availRub = 0.0;
-    if (TwoStates_IsActive()) {
-        availRub = TwoStates_GetRubles(stateOwner);
-    } else {
-        (void)SafeReadPod(world + RUBLES_OFFSET, &availRub);
-    }
+    double availRub = TwoStates_IsActive() ? TwoStates_GetRubles(stateOwner) : 0.0;
+    if (!TwoStates_IsActive()) (void)SafeReadPod(world + RUBLES_OFFSET, &availRub);
     if (!freeMoney && (!isfinite(availRub) || availRub < 100.0)) {
         writeDiag("low_rub=%d", static_cast<int>(availRub), 0, 0, 0, 0);
         return false;
@@ -1390,64 +1470,75 @@ bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, c
     int slotOk = 0;
     int customsFail = 0;
 
-    for (size_t i = 0; i < bCount; ++i) {
-        BYTE* depot = nullptr;
-        if (!SafeReadPod(bBeg + i, &depot)) continue;
-        int depotId = 0;
-        if (!IsSmokeBuildingReady(depot, false, stateOwner, twoStatesActive, &depotId)) continue;
-        ++readyBlds;
-        BYTE* dt = nullptr;
-        unsigned dc = 0;
-        if (SafeReadPod(depot + BLD_TYPE_OFFSET, &dt) && dt && SafeReadPod(dt + 0x368, &dc) && dc == 0x0Eu) {
-            ++roadDepots0E;
-        }
-
-        for (int ti = 0; ti < typeCount; ++ti) {
-            BYTE* type = eligibleTypes[ti];
-            int slot = -1;
-            if (!SafeCallDepotSlotOf(slotOf, world, depot, type, false, &slot)) continue;
-            ++slotOk;
-
-            PurchaseBuildingRef customsRef = { -1, 0 };
-            if (realistic && !FindSmokeCustomsForType(world, bBeg, bCount, slotOf, type, &customsRef)) {
-                ++customsFail;
-                continue;
-            }
-
-            unsigned typeCheck = 0;
-            int variant = 0;
-            float availThresh = 0.0f;
-            if (!ReadSmokePurchaseTypeMeta(type, &typeCheck, &variant, &availThresh)) continue;
-            if (!Commands_Capturing()) {
-                writeDiag("not_capturing", 0, 0, 0, 0, 0);
-                return false;
-            }
-
-            PurchaseMsg m = {};
-            m.kind = 1u;
-            m.typeIndex = static_cast<unsigned>((type - tBeg) / TYPE_STRIDE);
-            m.typeCheck = typeCheck;
-            Ref_ReadVehicleTypeScriptName((U64)type, m.scriptName, sizeof(m.scriptName));
-            m.depot.place = static_cast<int>(i);
-            m.depot.id = depotId;
-            m.customsRub = customsRef;
-            m.customsUsd = customsRef;
-            m.rubles = priceRub;
-            m.dollars = 0.0;
-            m.avail = (isfinite(availThresh) && availThresh > -1e6f) ? (availThresh - 10.0f) : -1e7f;
-            m.variant = variant;
-            m.resIndex = -1;
-
-            Commands_Submit(LS_CMD_PURCHASE, &m, sizeof(m));
-            if (outTypeIdx) *outTypeIdx = m.typeIndex;
-            if (outScript && outScriptCap > 0) {
-                strncpy_s(outScript, outScriptCap, m.scriptName, _TRUNCATE);
-            }
-            if (outPriceRub) *outPriceRub = priceRub;
-            return true;
-        }
+    if (preferredPos && TrySubmitSmokePurchaseAtPass(world, stateOwner, twoStatesActive, realistic, bBeg, bCount,
+                                                     tBeg, eligibleTypes, typeCount, slotOf, priceRub, preferredPos,
+                                                     false, outTypeIdx, outScript, outScriptCap, outPriceRub,
+                                                     &readyBlds, &roadDepots0E, &slotOk, &customsFail)) {
+        return true;
+    }
+    if (TrySubmitSmokePurchaseAtPass(world, stateOwner, twoStatesActive, realistic, bBeg, bCount,
+                                     tBeg, eligibleTypes, typeCount, slotOf, priceRub, nullptr,
+                                     false, outTypeIdx, outScript, outScriptCap, outPriceRub,
+                                     &readyBlds, &roadDepots0E, &slotOk, &customsFail)) {
+        return true;
+    }
+    if (!realistic && !twoStatesActive &&
+        TrySubmitSmokePurchaseAtPass(world, stateOwner, false, false, bBeg, bCount,
+                                     tBeg, eligibleTypes, typeCount, slotOf, priceRub, nullptr,
+                                     true, outTypeIdx, outScript, outScriptCap, outPriceRub,
+                                     &readyBlds, &roadDepots0E, &slotOk, &customsFail)) {
+        return true;
     }
     writeDiag("real=%d,d0E=%d,ready=%d,slot=%d,custFail=%d",
               realistic ? 1 : 0, roadDepots0E, readyBlds, slotOk, customsFail);
     return false;
+}
+
+bool Purchase_SubmitSmokeAutoReplace(int stateOwner, bool clear, unsigned* outTypeIdx,
+                                     char* outScript, size_t outScriptCap)
+{
+    if (outTypeIdx) *outTypeIdx = 0;
+    if (outScript && outScriptCap > 0) outScript[0] = '\0';
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !RoutinesOk() || !Commands_Capturing()) return false;
+    if (stateOwner != 1 && stateOwner != 2) return false;
+
+    BYTE* world = g_exeBase + WORLD_RVA;
+    BYTE* eligibleTypes[64] = {};
+    BYTE* tBeg = nullptr;
+    const int typeCount = CollectSmokeRoadTypes(world, eligibleTypes, 64, &tBeg);
+    if (typeCount < 1 || !tBeg) return false;
+
+    BYTE* targetType = eligibleTypes[0];
+    BYTE* newType = (typeCount >= 2) ? eligibleTypes[1] : eligibleTypes[0];
+    unsigned targetCheck = 0;
+    int targetVar = 0;
+    float targetAvail = 0.0f;
+    unsigned newCheck = 0;
+    int newVar = 0;
+    float newAvail = 0.0f;
+    if (!ReadSmokePurchaseTypeMeta(targetType, &targetCheck, &targetVar, &targetAvail) ||
+        !ReadSmokePurchaseTypeMeta(newType, &newCheck, &newVar, &newAvail)) {
+        return false;
+    }
+
+    PurchaseMsg m = {};
+    m.kind = 0xBu;
+    m.used = clear ? 2u : 0u;
+    if (clear) {
+        m.typeIndex = static_cast<unsigned>((targetType - tBeg) / TYPE_STRIDE);
+        m.typeCheck = targetCheck;
+        Ref_ReadVehicleTypeScriptName((U64)targetType, m.scriptName, sizeof(m.scriptName));
+    } else {
+        m.typeIndex = static_cast<unsigned>((newType - tBeg) / TYPE_STRIDE);
+        m.typeCheck = newCheck;
+        Ref_ReadVehicleTypeScriptName((U64)newType, m.scriptName, sizeof(m.scriptName));
+        m.resIndex = static_cast<int>((targetType - tBeg) / TYPE_STRIDE);
+        m.targetTypeCheck = targetCheck;
+        Ref_ReadVehicleTypeScriptName((U64)targetType, m.targetScriptName, sizeof(m.targetScriptName));
+    }
+
+    Commands_Submit(LS_CMD_PURCHASE, &m, sizeof(m));
+    if (outTypeIdx) *outTypeIdx = m.typeIndex;
+    if (outScript && outScriptCap > 0) strncpy_s(outScript, outScriptCap, m.scriptName, _TRUNCATE);
+    return true;
 }

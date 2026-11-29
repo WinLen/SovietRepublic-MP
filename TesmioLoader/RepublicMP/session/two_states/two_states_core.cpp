@@ -722,6 +722,12 @@ bool TwoStates_IsUnloadedRealGameWorld()
         SaveSync_IsWorldLoaded());
 }
 
+bool TwoStates_ShouldApplyLiveWorldOnJoin(bool hasExeBase, bool beforeLoadPrepared,
+                                          bool worldLoading, bool unloadedRealWorld)
+{
+    return hasExeBase && !beforeLoadPrepared && !worldLoading && !unloadedRealWorld;
+}
+
 int TwoStates_InstallPendingSessionHooksOnMainThread()
 {
     if (!g_exeBase) return 0;
@@ -959,29 +965,31 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
     }
 
     if (g_sessionMode == COOP_MODE_TWO_STATES) {
-        DiagLog_BeginSafeSeh();
-        __try {
-            if (IsUnlimitedMoney()) {
-                g_stateRub[0] = g_stateRub[1] = 100000000.0;
-                g_stateUsd[0] = g_stateUsd[1] = 100000000.0;
-                *WorldRubles()  = 100000000.0;
-                *WorldDollars() = 100000000.0;
-            } else {
-                *WorldRubles()  = g_stateRub[0] + g_stateRub[1];
-                *WorldDollars() = g_stateUsd[0] + g_stateUsd[1];
-            }
-            if (g_exeBase && !g_beforeLoadPrepared && !Determinism_WorldLoading() &&
-                !TwoStates_IsUnloadedRealGameWorld()) {
+        const bool worldReady = TwoStates_ShouldApplyLiveWorldOnJoin(
+            g_exeBase != nullptr, g_beforeLoadPrepared,
+            Determinism_WorldLoading(), TwoStates_IsUnloadedRealGameWorld());
+        if (worldReady) {
+            DiagLog_BeginSafeSeh();
+            __try {
+                if (IsUnlimitedMoney()) {
+                    g_stateRub[0] = g_stateRub[1] = 100000000.0;
+                    g_stateUsd[0] = g_stateUsd[1] = 100000000.0;
+                    *WorldRubles()  = 100000000.0;
+                    *WorldDollars() = 100000000.0;
+                } else {
+                    *WorldRubles()  = g_stateRub[0] + g_stateRub[1];
+                    *WorldDollars() = g_stateUsd[0] + g_stateUsd[1];
+                }
                 EnsureStateEconInitialized(g_exeBase + WORLD_RVA);
                 EnsureSpaceMilestonesInitialized(g_exeBase + WORLD_RVA);
                 EnsureEngineResearchInitialized(g_exeBase + WORLD_RVA);
                 EnsureEngineVehLicensesInitialized(g_exeBase + WORLD_RVA);
                 TwoStates_ReconcileOrbitOwnersFromWorld(g_exeBase + WORLD_RVA);
+                Commands_RecordMoney();
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
             }
-            Commands_RecordMoney();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            DiagLog_EndSafeSeh();
         }
-        DiagLog_EndSafeSeh();
         SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Режим активен! Вы: %s | Граница X=0 (общая зона ±%.0f м)",
                       "[TWO STATES] Mode active! You: %s | Border X=0 (shared zone ±%.0f m)"),
                    TwoStates_StateName(TwoStates_LocalState()), g_borderHalfWidth);

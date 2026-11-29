@@ -125,6 +125,9 @@ bool Determinism_SessionRunning();
 // A world load for the layer is pending (a session's or the probe's).
 bool Determinism_WorldLoading();
 void Determinism_EndSession();
+// Resets session-scoped step counter telemetry when no session is running or loading.
+void Determinism_ResetSessionTelemetry();
+void Determinism_SetSessionLoadPendingForTest(bool pending);
 // Any thread: a tick is being run in this frame (from Prepare to the end of
 // Late) - the early worker's calls included.
 bool Determinism_InStepFrame();

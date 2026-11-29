@@ -208,9 +208,11 @@ bool TwoStates_GetCameraView(float pos[3], float lookAt[3])
     }
 }
 
-static float SampleTerrainHeight(float wx, float wz)
+bool TwoStates_SampleTerrainHeight(float wx, float wz, float* outY)
 {
-    if (!g_collisionTerrainHeight || !SaveSync_IsWorldLoaded()) return 20.0f;
+    if (outY) *outY = 20.0f;
+    if (!g_collisionTerrainHeight || !g_exeBase || !SaveSync_IsWorldLoaded()) return false;
+    bool ok = false;
     float h = 20.0f;
     DiagLog_BeginSafeSeh();
     __try {
@@ -219,12 +221,23 @@ static float SampleTerrainHeight(float wx, float wz)
         if (terrain && *(BYTE**)(terrain + 0x840) != nullptr) {
             float pos3[3] = { wx, 0.0f, wz };
             float sampled = g_collisionTerrainHeight(terrain, pos3);
-            if (isfinite(sampled)) h = sampled;
+            if (isfinite(sampled)) {
+                h = sampled;
+                ok = true;
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        h = 20.0f;
+        ok = false;
     }
     DiagLog_EndSafeSeh();
+    if (ok && outY) *outY = h;
+    return ok;
+}
+
+static float SampleTerrainHeight(float wx, float wz)
+{
+    float h = 20.0f;
+    (void)TwoStates_SampleTerrainHeight(wx, wz, &h);
     return h;
 }
 

@@ -10,6 +10,7 @@
 #include <ws2tcpip.h>
 
 #include "test_harness.h"
+#include "../session/smoke_world_probe.h"
 #include "../session/smoke_driver.h"
 #include "../third_party/miniz/miniz.h"
 #include "../third_party/miniz/miniz_zip.h"
@@ -2306,4 +2307,304 @@ bool Test_CrashUpload_ZipBundleDedupAndHttpPost()
 {
     return SubTest_CrashUpload_BuildZipAndCap() &&
            SubTest_CrashUpload_SettingsAndHttpPost();
+}
+
+// ---------------------------------------------------------------------------
+// Test 77: Cross-Session Transition Fixes (v1.8.8 live dual-testbed findings)
+//   1. TwoStates_OnSessionJoined must not let stale WORLD UnlimitedMoney overwrite
+//      Host handshake budgets while the incoming save is pending/unloaded.
+//   2. TwoStates_OnAnyWorldLoaded must clear stale saved cameras on New Game /
+//      non-co-op loads (and lockstep loads without a save dir).
+//   3. RoadSync_FormatStartedSummary suppresses false (DIFFERENT) in Lockstep.
+//   4. Session-scoped telemetry resets (VehSync, LockstepNet, Determinism).
+// ---------------------------------------------------------------------------
+
+static bool SubTest_SessionTransition_StaleUnlimitedBudget()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Determinism_SetSessionLoadPendingForTest(false);
+
+    // Pure predicate matrix
+    TEST_CHECK(TwoStates_ShouldApplyLiveWorldOnJoin(true, false, false, false));
+    TEST_CHECK(!TwoStates_ShouldApplyLiveWorldOnJoin(false, false, false, false));
+    TEST_CHECK(!TwoStates_ShouldApplyLiveWorldOnJoin(true, true, false, false));
+    TEST_CHECK(!TwoStates_ShouldApplyLiveWorldOnJoin(true, false, true, false));
+    TEST_CHECK(!TwoStates_ShouldApplyLiveWorldOnJoin(true, false, false, true));
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    // Simulate stale Session 1 world memory left in Main Menu with UnlimitedMoney=1 and 100M
+    *(int*)(world + WORLD_UNLIMITED_MONEY_OFFSET) = 1;
+    *(double*)(world + WORLD_RUB_OFFSET) = 100000000.0;
+    *(double*)(world + WORLD_USD_OFFSET) = 100000000.0;
+
+    // Client starts Session 2 join: Determinism_BeginSession(false) marks world load pending BEFORE OnSessionJoined
+    Determinism_SetSessionLoadPendingForTest(true);
+    const double finiteRub[2] = { 1400000.0, 1400000.0 };
+    const double finiteUsd[2] = {  700000.0,  700000.0 };
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 250.0f, false, finiteRub, finiteUsd);
+
+    // Must preserve Host handshake budgets instead of overwriting with stale 100M
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), 1400000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(2), 1400000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetDollars(1), 700000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetDollars(2), 700000.0, 1e-2);
+
+    // Incoming finite save finishes loading -> UnlimitedMoney is now 0
+    *(int*)(world + WORLD_UNLIMITED_MONEY_OFFSET) = 0;
+    *(double*)(world + WORLD_RUB_OFFSET) = 1400000.0;
+    *(double*)(world + WORLD_USD_OFFSET) = 700000.0;
+    Determinism_SetSessionLoadPendingForTest(false);
+    TwoStates_OnWorldLoaded();
+
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), 1400000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(2), 1400000.0, 1e-2);
+    TEST_CHECK_NEAR(*(double*)(world + WORLD_RUB_OFFSET), 2800000.0, 1e-2);
+    TEST_CHECK_NEAR(*(double*)(world + WORLD_USD_OFFSET), 1400000.0, 1e-2);
+
+    // Reverse transition: stale finite world while loading an unlimited-money save -> promotes on OnWorldLoaded
+    Determinism_SetSessionLoadPendingForTest(true);
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 250.0f, false, finiteRub, finiteUsd);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), 1400000.0, 1e-2);
+    *(int*)(world + WORLD_UNLIMITED_MONEY_OFFSET) = 1;
+    Determinism_SetSessionLoadPendingForTest(false);
+    TwoStates_OnWorldLoaded();
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), 100000000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(2), 100000000.0, 1e-2);
+    TEST_CHECK_NEAR(*(double*)(world + WORLD_RUB_OFFSET), 100000000.0, 1e-2);
+
+    TwoStates_OnSessionEnded();
+    Determinism_SetSessionLoadPendingForTest(false);
+    return true;
+}
+
+static bool SubTest_SessionTransition_NewGameCameraReset()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    TwoStates_SetMode(COOP_MODE_TWO_STATES);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> mockCamMgr(CAM_MGR_STRUCT_BYTES, 0);
+    *(BYTE**)(world + WORLD_CAMERA_MGR_PTR_OFF) = mockCamMgr.data();
+
+    const float staleCam1Pos[3]  = { 5434.1f, 367.9f, -5377.3f };
+    const float staleCam1Look[3] = { 5476.1f,  89.7f, -5790.7f };
+    const float staleCam2Pos[3]  = { 6338.5f, 552.5f, -5641.1f };
+    const float staleCam2Look[3] = { 5993.6f, 204.7f, -5741.5f };
+
+    // Seed stale cameras from a prior session, then load a brand-new map (terrain4)
+    TwoStates_SetSavedCameraForTest(1, staleCam1Pos, staleCam1Look);
+    TwoStates_SetSavedCameraForTest(2, staleCam2Pos, staleCam2Look);
+    TEST_CHECK(TwoStates_GetSavedCameraForTest(1, nullptr, nullptr));
+    TEST_CHECK(TwoStates_GetSavedCameraForTest(2, nullptr, nullptr));
+
+    *(BYTE*)(g_mockExeBuffer + TERRAIN_FLAG_DAT_RVA) = 1;
+    strncpy_s((char*)(g_mockExeBuffer + SAVE_NAME_DAT_RVA), 64, "terrain4", _TRUNCATE);
+    TwoStates_OnAnyWorldLoaded(false);
+
+    // Both saved cameras must be cleared so the new map frames West/East from scratch
+    TEST_CHECK(!TwoStates_GetSavedCameraForTest(1, nullptr, nullptr));
+    TEST_CHECK(!TwoStates_GetSavedCameraForTest(2, nullptr, nullptr));
+
+    TwoStates_RestoreOrFrameCameraForTest(true);
+    float hostPos[3] = {}, hostLook[3] = {};
+    TEST_CHECK(TwoStates_GetCameraView(hostPos, hostLook));
+    TEST_CHECK_NEAR(hostPos[0], -80.0f, 1e-2f);
+    TEST_CHECK(hostLook[0] < hostPos[0]);
+
+    // Lockstep session load without a valid save dir must also clear stale saved cameras
+    TwoStates_SetSavedCameraForTest(1, staleCam1Pos, staleCam1Look);
+    TwoStates_SetSavedCameraForTest(2, staleCam2Pos, staleCam2Look);
+    TwoStates_OnAnyWorldLoaded(true);
+    TEST_CHECK(!TwoStates_GetSavedCameraForTest(1, nullptr, nullptr));
+    TEST_CHECK(!TwoStates_GetSavedCameraForTest(2, nullptr, nullptr));
+
+    *(BYTE**)(world + WORLD_CAMERA_MGR_PTR_OFF) = nullptr;
+    TwoStates_OnSessionEnded();
+    return true;
+}
+
+static bool SubTest_SessionTransition_PlanLogAndTelemetryReset()
+{
+    // 1. RoadSync_FormatStartedSummary: Lockstep vs legacy replay formatting
+    char buf[128] = {};
+    RoadSync_FormatStartedSummary("plan(s)", true, 2, 0, true, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "2 plan(s) started (lockstep)") == 0);
+    TEST_CHECK(strstr(buf, "DIFFERENT") == nullptr);
+
+    RoadSync_FormatStartedSummary("planned piece(s)", true, 5, 0, true, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "5 planned piece(s) started (lockstep)") == 0);
+
+    RoadSync_FormatStartedSummary("plan(s)", true, 2, 0, false, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "2 plan(s) started here, 0 on the sender (DIFFERENT)") == 0);
+
+    RoadSync_FormatStartedSummary("plan(s)", true, 2, 2, false, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "2 plan(s) started here, 2 on the sender") == 0);
+
+    RoadSync_FormatStartedSummary("plan(s)", false, 0, 2, false, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "0 plan(s) started here, 2 on the sender") == 0);
+
+    // 2. Purchase_ResetDiagStats zeroes cross-session VehSync telemetry and is idempotent
+    Purchase_ResetDiagStats();
+    Purchase_RecordDiagSale(9);
+    VehicleSyncDiagStats vs = {};
+    Purchase_GetDiagStats(&vs);
+    TEST_CHECK(vs.vehiclesSold == 1 && vs.countSpecial == 1);
+    Purchase_ResetDiagStats();
+    Purchase_ResetDiagStats();
+    Purchase_GetDiagStats(&vs);
+    TEST_CHECK(vs.vehiclesSold == 0 && vs.countSpecial == 0 && vs.purchasesAttempted == 0 && vs.purchasesMade == 0);
+
+    // 3. LockstepNet_ResetTelemetry zeroes stale MatchedTick and Desync when disconnected
+    const bool prevUploadCrash = TwoStates_GetUploadCrashReports();
+    TwoStates_SetUploadCrashReports(false);
+    LockstepNet_ResetTelemetry();
+    StateSummary sumA = {};
+    sumA.buildings = 10;
+    sumA.rub = 1400000.0;
+    sumA.usd = 700000.0;
+    LockstepNet_CompareSummariesForTest(8760, sumA, sumA);
+    TEST_CHECK(LockstepNet_LastMatchedTick() == 8760);
+
+    StateSummary sumB = sumA;
+    sumB.buildings = 11;
+    for (int i = 0; i < 3; ++i) {
+        LockstepNet_CompareSummariesForTest(8820 + static_cast<unsigned long long>(i) * 60, sumA, sumB);
+    }
+    TEST_CHECK(LockstepNet_Desync()[0] != '\0');
+    LockstepNet_ResetTelemetry();
+    TwoStates_SetUploadCrashReports(prevUploadCrash);
+    TEST_CHECK(LockstepNet_LastMatchedTick() == 0);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+
+    // 4. Determinism_ResetSessionTelemetry zeroes stale step count only when idle
+    Determinism_SetSessionRunningForTest(true);
+    Determinism_SetStepCountForTest(8798);
+    Determinism_ResetSessionTelemetry();
+    TEST_CHECK(Determinism_StepCount() == 8798);
+
+    Determinism_SetSessionRunningForTest(false);
+    Determinism_SetSessionLoadPendingForTest(false);
+    Determinism_ResetSessionTelemetry();
+    TEST_CHECK(Determinism_StepCount() == 0);
+
+    return true;
+}
+
+bool Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry()
+{
+    return SubTest_SessionTransition_StaleUnlimitedBudget() &&
+           SubTest_SessionTransition_NewGameCameraReset() &&
+           SubTest_SessionTransition_PlanLogAndTelemetryReset();
+}
+
+// ---------------------------------------------------------------------------
+// Suite #77: Live E2E Gameplay Probe, Parity, Loan & Border Placement Refusal
+// ---------------------------------------------------------------------------
+
+bool Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    SmokeProbe_SetExeBase(g_mockExeBuffer);
+
+    // 1. Mock build menu at world + 0xD320 (stride 0x2D0)
+    constexpr size_t kMenuOff = 0xD320u;
+    constexpr size_t kMenuStride = 0x2D0u;
+    alignas(16) BYTE btypeDepot[0x400] = {};
+    alignas(16) BYTE btypeOther[0x400] = {};
+    *(int*)(btypeDepot + 0x368) = 0x0E;
+    *(int*)(btypeOther + 0x368) = 0x05;
+
+    std::vector<BYTE> menuBuf(3 * kMenuStride, 0);
+    strcpy_s((char*)(menuBuf.data() + 0 * kMenuStride), 32, "other_bld");
+    *(BYTE**)(menuBuf.data() + 0 * kMenuStride + 0x48) = btypeOther;
+    strcpy_s((char*)(menuBuf.data() + 1 * kMenuStride), 32, "custom_vehicle_station_x");
+    *(BYTE**)(menuBuf.data() + 1 * kMenuStride + 0x48) = btypeDepot;
+    strcpy_s((char*)(menuBuf.data() + 2 * kMenuStride), 32, "road_depot");
+    *(BYTE**)(menuBuf.data() + 2 * kMenuStride + 0x48) = btypeDepot;
+    *(uintptr_t*)(world + kMenuOff) = (uintptr_t)menuBuf.data();
+    *(uintptr_t*)(world + kMenuOff + 8) = (uintptr_t)(menuBuf.data() + menuBuf.size());
+
+    char outMenu[64] = {};
+    static const char* const kDepotPrefs[] = { "road_depot_small", "road_depot" };
+    TEST_CHECK(SmokeProbe_FindBuildingTypeInMenu(kDepotPrefs, 2, 0x0Eu, outMenu, sizeof(outMenu)));
+    TEST_CHECK(strcmp(outMenu, "road_depot") == 0);
+
+    static const char* const kMissPrefs[] = { "nonexistent_prefab" };
+    outMenu[0] = '\0';
+    TEST_CHECK(SmokeProbe_FindBuildingTypeInMenu(kMissPrefs, 1, 0x0Eu, outMenu, sizeof(outMenu)));
+    TEST_CHECK(strcmp(outMenu, "custom_vehicle_station_x") == 0);
+
+    // 2. SmokeProbe_FindOwnedBuildingForSetting respects TwoStates_BuildingPosKey(x, z)
+    std::vector<BYTE> bldEastBuf(0x1000, 0);
+    *(int*)(bldEastBuf.data()) = 111; // arbitrary raw ID != BuildingPosKey
+    *(BYTE**)(bldEastBuf.data() + BLD_TYPE_OFFSET) = btypeDepot;
+    *(float*)(bldEastBuf.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *(float*)(bldEastBuf.data() + OBJ_POS_OFFSET) = 40.0f;     // in border zone X=40
+    *(float*)(bldEastBuf.data() + OBJ_POS_OFFSET + 8) = 80.0f;
+    *(unsigned long long*)(bldEastBuf.data() + 0xDEC) = 77ULL;
+    void* bldVec[1] = { bldEastBuf.data() };
+    *(void***)(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA) = bldVec;
+    *(void***)(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA + 8) = bldVec + 1;
+
+    double sRub[2] = { 500000.0, 400000.0 };
+    double sUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, sRub, sUsd);
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(40.0f, 80.0f), 2);
+
+    float foundPos[3] = {};
+    int foundCat = -1;
+    unsigned long long foundWorkers = 0;
+    TEST_CHECK(!SmokeProbe_FindOwnedBuildingForSetting(1, foundPos, &foundCat, &foundWorkers));
+    TEST_CHECK(SmokeProbe_FindOwnedBuildingForSetting(2, foundPos, &foundCat, &foundWorkers));
+    TEST_CHECK(foundCat == 0x0E);
+    TEST_CHECK(foundWorkers == 77ULL);
+
+    // 3. BuildSync_ApplyPlacementCommand refuses foreign-territory placement
+    BuildSyncMsg foreignPlace = {};
+    foreignPlace.kind = BUILD_SYNC_KIND_PLACE;
+    foreignPlace.cursorX = -1500.0f;
+    foreignPlace.cursorY = 15.0f;
+    foreignPlace.cursorZ = -1500.0f;
+    strncpy_s(foreignPlace.typeName, "road_depot", _TRUNCATE);
+    TwoStates_BeginCommand(2);
+    TEST_CHECK(!BuildSync_ApplyPlacementCommand(foreignPlace));
+    TwoStates_EndCommand(2);
+
+    // 4. TwoStates_SubmitSmokeLoan borrow + repay lifecycle (with vector backing)
+    std::vector<SovietLoan> loanStorage(4);
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET) = loanStorage.data();
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 8) = loanStorage.data();
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 16) = loanStorage.data() + loanStorage.size();
+    Commands_SetSession(COMMANDS_HOST);
+    TEST_CHECK(TwoStates_SubmitSmokeLoan(1, true, false, 100000.0));
+    Commands_SetSession(COMMANDS_OFF);
+
+    LsLoanCommand borrowCmd = {};
+    borrowCmd.op = LOAN_OP_BORROW;
+    borrowCmd.ownerSubType = 0;
+    borrowCmd.loan.loanType = LOAN_CURRENCY_RUB;
+    borrowCmd.loan.initialPrincipal = 100000.0f;
+    borrowCmd.loan.remainingPrincipal = 100000.0f;
+    borrowCmd.loan.initialDays = 365;
+    borrowCmd.dRub = 100000.0;
+    TEST_CHECK(TwoStates_ApplyLoanCommand(borrowCmd));
+
+    Commands_SetSession(COMMANDS_HOST);
+    TEST_CHECK(TwoStates_SubmitSmokeLoan(1, false, false, 100000.0));
+    Commands_SetSession(COMMANDS_OFF);
+
+    LsLoanCommand repayCmd = borrowCmd;
+    repayCmd.op = LOAN_OP_REPAY_FULL;
+    repayCmd.ownerLoanOrd = 0;
+    repayCmd.dRub = -100000.0;
+    TEST_CHECK(TwoStates_ApplyLoanCommand(repayCmd));
+
+    SmokeProbe_LogParity("UNIT_TEST", "HOST", 1ULL);
+    SmokeProbe_SetExeBase(nullptr);
+    TwoStates_OnSessionEnded();
+    return true;
 }

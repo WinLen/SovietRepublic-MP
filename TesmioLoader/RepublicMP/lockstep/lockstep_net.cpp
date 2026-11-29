@@ -393,6 +393,16 @@ void LockstepNet_Close()
         NetworkCloseSocket(s);
     }
     g_isHost = false;
+    EnterCriticalSection(&g_inLock);
+    memset(&g_partnerCursor, 0, sizeof(g_partnerCursor));
+    LeaveCriticalSection(&g_inLock);
+}
+
+void LockstepNet_ResetTelemetry()
+{
+    Locks();
+    if (g_connected) return;
+    ResetState();
 }
 
 bool LockstepNet_IsConnected() { return g_connected; }

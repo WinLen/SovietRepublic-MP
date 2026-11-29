@@ -130,6 +130,8 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    session\weather.cpp ^
    session\save_sync.cpp ^
    session\smoke_driver.cpp ^
+   session\smoke_scenarios_world.cpp ^
+   session\smoke_world_probe.cpp ^
    determinism\state_hash.cpp ^
    determinism\held_frame.cpp ^
    determinism\determinism.cpp ^
@@ -248,6 +250,8 @@ cd /d "$repDir"
    session\mod_sync.cpp ^
    session\save_sync.cpp ^
    session\smoke_driver.cpp ^
+   session\smoke_scenarios_world.cpp ^
+   session\smoke_world_probe.cpp ^
    save\save_zip.cpp ^
    transport\network.cpp ^
    transport\lan_discovery.cpp ^
@@ -366,6 +370,8 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    session\weather.cpp ^
    session\save_sync.cpp ^
    session\smoke_driver.cpp ^
+   session\smoke_scenarios_world.cpp ^
+   session\smoke_world_probe.cpp ^
    determinism\state_hash.cpp ^
    determinism\held_frame.cpp ^
    determinism\determinism.cpp ^

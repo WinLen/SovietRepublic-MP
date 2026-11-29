@@ -2105,6 +2105,8 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
     if (isLockstepSessionLoad) {
         if (hasSaveDir) {
             ReadCoopSaveMetaInternal(fullSaveDir, false);
+        } else {
+            ResetSavedCameraState();
         }
         TwoStates_OnWorldLoaded();
         RestoreOrFrameCoopCamera(g_isHost);
@@ -2166,6 +2168,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
         g_stateHistEcon[1].clear();
         TwoStates_BumpHistSwapGen();
         TwoStates_InvalidateUiHistBackupCache();
+        ResetSavedCameraState();
         if (inCoop) {
             RestoreOrFrameCoopCamera(g_isHost);
         }

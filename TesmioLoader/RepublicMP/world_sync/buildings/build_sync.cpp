@@ -1162,6 +1162,12 @@ static void RestorePlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
 
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
 {
+    if (TwoStates_IsActive() && TwoStates_GetCommandOwner() != 0 &&
+        !TwoStates_CanBuildAt(msg.cursorX, msg.cursorZ, TwoStates_GetCommandOwner())) {
+        Logf("republicmp  BUILD_SYNC: command placement type=[%s] cursor=(%.2f,%.2f,%.2f) - refused (foreign territory owner=%d)",
+             msg.typeName, msg.cursorX, msg.cursorY, msg.cursorZ, TwoStates_GetCommandOwner());
+        return false;
+    }
     __int64 thisPtr = GetPlacementManagerThisPtr();
     bool placed = false;
     __try {

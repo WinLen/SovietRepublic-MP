@@ -3853,6 +3853,79 @@ bool TwoStates_ApplyLoanCommand(const LsLoanCommand& cmd)
     return true;
 }
 
+bool TwoStates_SubmitSmokeLoan(int stateOwner, bool isBorrow, bool isUsd, double amount)
+{
+    if (!g_exeBase || !Commands_Capturing()) return false;
+    if (stateOwner != 1 && stateOwner != 2) return false;
+    if (isBorrow && (!isfinite(amount) || amount < 100.0)) return false;
+
+    BYTE* world = g_exeBase + WORLD_RVA;
+    const int targetSubType = (stateOwner == 2) ? 1 : 0;
+    const int statIdx = isUsd ? 0 : 2;
+    LsLoanCommand cmd = {};
+    cmd.ownerSubType = targetSubType;
+
+    if (isBorrow) {
+        cmd.op = LOAN_OP_BORROW;
+        cmd.loan.yearInterestRate = 0.05f;
+        cmd.loan.yearInterestRatePenalty = 0.10f;
+        cmd.loan.loanType = isUsd ? LOAN_CURRENCY_USD : LOAN_CURRENCY_RUB;
+        cmd.loan.loanSubType = targetSubType;
+        cmd.loan.daysRemaining = 365;
+        cmd.loan.remainingPrincipal = static_cast<float>(amount);
+        cmd.loan.unpaidPenaltyBalance = 0.0f;
+        cmd.loan.initialPrincipal = static_cast<float>(amount);
+        cmd.loan.initialDays = 365;
+        cmd.loan.totalPaidSoFar = 0.0f;
+        cmd.dRub = isUsd ? 0.0 : amount;
+        cmd.dUsd = isUsd ? amount : 0.0;
+        cmd.dStats[statIdx] = static_cast<float>(amount);
+    } else {
+        SovietLoan* b = nullptr;
+        int count = 0, capCount = 0;
+        if (!SafeReadLoanVectorHeader(world, &b, &count, &capCount) || !b || count <= 0) return false;
+        const bool filterByState = TwoStates_IsActive();
+        int matchOrd = -1;
+        SovietLoan matchLoan = {};
+        int ord = 0;
+        bool ok = false;
+        DiagLog_BeginSafeSeh();
+        __try {
+            for (int i = 0; i < count; ++i) {
+                const int sub = (b[i].loanSubType == 1) ? 1 : 0;
+                if (!filterByState || sub == targetSubType) {
+                    if (!isUsd && b[i].loanType == LOAN_CURRENCY_RUB) {
+                        matchOrd = ord;
+                        matchLoan = b[i];
+                    } else if (isUsd && b[i].loanType == LOAN_CURRENCY_USD) {
+                        matchOrd = ord;
+                        matchLoan = b[i];
+                    }
+                    ++ord;
+                }
+            }
+            ok = (matchOrd >= 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        DiagLog_EndSafeSeh();
+        if (!ok) return false;
+
+        double repay = static_cast<double>(matchLoan.remainingPrincipal);
+        if (!isfinite(repay) || repay <= 0.0) repay = static_cast<double>(matchLoan.initialPrincipal);
+        if (!isfinite(repay) || repay <= 0.0) repay = amount;
+        cmd.op = LOAN_OP_REPAY_FULL;
+        cmd.ownerLoanOrd = matchOrd;
+        cmd.loan = matchLoan;
+        cmd.dRub = isUsd ? 0.0 : -repay;
+        cmd.dUsd = isUsd ? -repay : 0.0;
+        cmd.dStats[statIdx] = static_cast<float>(-repay);
+    }
+
+    Commands_Submit(LS_CMD_LOAN, &cmd, sizeof(cmd));
+    return true;
+}
+
 static void AccumulateLoansForState(const SovietLoan* loans, int count, int state,
                                     double* outRubDebt, double* outUsdDebt, int* outLoanCount)
 {

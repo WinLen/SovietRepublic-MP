@@ -49,6 +49,7 @@ struct PurchaseMsg {
 static_assert(sizeof(PurchaseMsg) == 284u, "PurchaseMsg wire layout size mismatch");
 
 void Purchase_Bind(const TsmHost* host);
+void Purchase_ResetDiagStats();
 
 // The relay at 810943 (sim_patches): the press read with the caller's context
 // one frame up. True: the game reads the press as it is.
@@ -82,9 +83,14 @@ const char* Purchase_SelectSoundKey(unsigned kind, unsigned cat, bool isElectric
 void Purchase_PlaySoundForTest(BYTE* world, unsigned kind, BYTE* type);
 bool Purchase_ReplayForTest(const PurchaseMsg& m);
 
-// Smoke testbed helper: finds an eligible completed depot + road vehicle type for stateOwner
-// and submits a lockstep vehicle purchase command.
+// Smoke testbed helper: finds an eligible completed depot (preferring near preferredPos)
+// + road vehicle type for stateOwner and submits a lockstep vehicle purchase command.
 bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, char* outScript,
                                          size_t outScriptCap, double* outPriceRub,
-                                         char* outDiag = nullptr, size_t outDiagCap = 0);
+                                         char* outDiag = nullptr, size_t outDiagCap = 0,
+                                         const float* preferredPos = nullptr);
+
+// Smoke testbed helper: submits a lockstep auto-replace rule set (clear=false) or clear (clear=true).
+bool Purchase_SubmitSmokeAutoReplace(int stateOwner, bool clear, unsigned* outTypeIdx,
+                                     char* outScript, size_t outScriptCap);
 

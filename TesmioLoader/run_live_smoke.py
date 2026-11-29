@@ -116,15 +116,21 @@ class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
 ProcessStats = Tuple[Optional[int], Optional[float], Optional[float]]
 
 
-def check_no_existing_soviet64() -> Optional[str]:
-    r = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq SOVIET64.exe", "/NH"],
-        capture_output=True, text=True, errors="replace"
-    )
-    for line in r.stdout.splitlines():
-        if "SOVIET64.exe" in line:
-            return line.strip()
-    return None
+def check_no_existing_soviet64(wait_seconds: float = 0.0) -> Optional[str]:
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq SOVIET64.exe", "/NH"],
+            capture_output=True, text=True, errors="replace"
+        )
+        found: Optional[str] = None
+        for line in r.stdout.splitlines():
+            if "SOVIET64.exe" in line:
+                found = line.strip()
+                break
+        if found is None or time.monotonic() >= deadline:
+            return found
+        time.sleep(0.25)
 
 
 def build_unicode_env_block(env_map: Dict[str, str]) -> ctypes.Array:
@@ -259,20 +265,46 @@ def sync_testbed_binaries(repo_root: Path, host_dir: Path, client_dir: Path) -> 
     print("[SYNC] Synced & verified SHA256 for RepublicMP.dll, tesmioloader.dll, dinput8.dll -> host & client.", flush=True)
 
 
-def resolve_smoke_save(host_dir: Path, explicit: Optional[str]) -> str:
+def resolve_smoke_save(host_dir: Path, explicit: Optional[str], actions_enabled: bool = False) -> str:
     save_coop = host_dir / "media_soviet" / "save_coop"
     if explicit:
         if not (save_coop / explicit).is_dir():
             raise FileNotFoundError(f"Requested smoke save not found: {save_coop / explicit}")
         return explicit
-    for preferred in ("coop_smoke_test", "coop_autosave"):
+    preferred_order = (
+        ("coop_e2e_master", "coop_2states_2026-10-30_11-37-44", "coop_smoke_test", "coop_autosave")
+        if actions_enabled
+        else ("coop_smoke_test", "coop_autosave")
+    )
+    for preferred in preferred_order:
         if (save_coop / preferred).is_dir():
             return preferred
-    dirs = [d for d in save_coop.iterdir() if d.is_dir()] if save_coop.is_dir() else []
+    dirs = [d for d in save_coop.iterdir() if d.is_dir() and d.name != "_e2e_run_tmp"] if save_coop.is_dir() else []
     if not dirs:
         raise FileNotFoundError(f"No co-op saves found in {save_coop}")
     dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
     return dirs[0].name
+
+
+def prepare_ephemeral_save_copy(host_dir: Path, src_save: str, mode_override: Optional[int]) -> Path:
+    save_coop = host_dir / "media_soviet" / "save_coop"
+    src_dir = save_coop / src_save
+    dst_dir = save_coop / "_e2e_run_tmp"
+    if dst_dir.exists():
+        shutil.rmtree(dst_dir, ignore_errors=True)
+    shutil.copytree(src_dir, dst_dir)
+    if mode_override is not None:
+        ini_path = dst_dir / "republicmp_coop.ini"
+        if ini_path.is_file():
+            text = ini_path.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"(?m)^coop_mode=", text):
+                text = re.sub(r"(?m)^coop_mode=.*$", f"coop_mode={mode_override}", text)
+            else:
+                text = text.rstrip("\r\n") + f"\ncoop_mode={mode_override}\n"
+            ini_path.write_text(text, encoding="utf-8")
+        else:
+            ini_path.write_text(f"[coop]\ncoop_mode={mode_override}\n", encoding="utf-8")
+    return dst_dir
 
 
 def read_appended_text(path: Path, offset: int) -> Tuple[str, int]:
@@ -310,6 +342,11 @@ STATE_RE = re.compile(r"\bState=([A-Z0-9_]+)")
 SMOKE_DISC_RE = re.compile(r"\[SMOKE_DISCOVERY\]\s*(.*)")
 SMOKE_ACT_RE = re.compile(
     r"\[SMOKE_ACT\]\s*step=(\S+)\s+role=(\S+)\s+status=(SUBMITTED|VERIFIED|SKIPPED|FAILED)(?:\s+detail=(.*))?"
+)
+SMOKE_PARITY_RE = re.compile(
+    r"\[SMOKE_PARITY\]\s*tag=(\S+)\s+role=(\S+)\s+tick=(\d+)\s+all=([0-9A-Fa-f]+)\s+"
+    r"bld=(-?\d+)\s+con=(-?\d+)\s+veh=(-?\d+)\s+cit=(-?\d+)\s+lines=(-?\d+)\s+loans=(-?\d+)\s+"
+    r"net=([0-9A-Fa-f]+)\s+rub=(\S+)\s+usd=(\S+)"
 )
 FORBIDDEN_PATTERNS = [
     ("VEH_EX", re.compile(r"\bVEH_EX\b")),
@@ -356,6 +393,8 @@ class SmokeState:
     host_end: ProcessStats = (None, None, None)
     client_end: ProcessStats = (None, None, None)
     act_states: Dict[Tuple[str, str], str] = field(default_factory=dict)
+    parity_samples: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
+    parity_verified_tags: List[str] = field(default_factory=list)
     autosave_seen: bool = False
     autosave_cum_tick: int = 0
     autosave_verified: bool = False
@@ -372,6 +411,42 @@ class SmokeState:
         if not self.post_resync_active:
             return 0
         return self.current_phase_ticks()
+
+
+def _handle_smoke_parity_event(state: SmokeState, m: re.Match[str]) -> Optional[str]:
+    tag = m.group(1)
+    role = m.group(2)
+    sample = {
+        "tick": m.group(3),
+        "all": m.group(4).upper(),
+        "bld": m.group(5),
+        "con": m.group(6),
+        "veh": m.group(7),
+        "cit": m.group(8),
+        "lines": m.group(9),
+        "loans": m.group(10),
+        "net": m.group(11).upper(),
+        "rub": m.group(12),
+        "usd": m.group(13),
+    }
+    state.parity_samples[(tag, role)] = sample
+    other_role = "CLIENT" if role == "HOST" else "HOST"
+    other = state.parity_samples.get((tag, other_role))
+    if other is not None:
+        diffs = [f"{k}(HOST={state.parity_samples[(tag, 'HOST')][k]} vs CLI={state.parity_samples[(tag, 'CLIENT')][k]})"
+                 for k in ("tick", "all", "bld", "con", "veh", "cit", "lines", "loans", "net", "rub", "usd")
+                 if state.parity_samples[(tag, "HOST")][k] != state.parity_samples[(tag, "CLIENT")][k]]
+        if diffs:
+            return f"[PARITY] HOST != CLIENT mismatch at tag={tag}: " + ", ".join(diffs)
+        if tag not in state.parity_verified_tags:
+            state.parity_verified_tags.append(tag)
+        print(
+            f"[PARITY] {tag} MATCHED tick={sample['tick']} all={sample['all']} "
+            f"bld={sample['bld']} veh={sample['veh']} cit={sample['cit']} "
+            f"loans={sample['loans']} rub={sample['rub']}",
+            flush=True,
+        )
+    return None
 
 
 def _handle_smoke_act_event(
@@ -520,6 +595,12 @@ def process_log_chunk(
             if err:
                 return err
 
+        m_par = SMOKE_PARITY_RE.search(line)
+        if m_par:
+            err = _handle_smoke_parity_event(state, m_par)
+            if err:
+                return err
+
         m_state = STATE_RE.search(line)
         if m_state:
             st_name = m_state.group(1)
@@ -624,6 +705,75 @@ def check_all_leaks(
     )
 
 
+def required_steps_for_profile(profile: str, resync: bool) -> Tuple[Tuple[str, str], ...]:
+    if profile == "soak":
+        return ()
+    common = [
+        ("DIVERGENT_CAMERAS", "HOST"),
+        ("DIVERGENT_CAMERAS", "CLIENT"),
+        ("PLACE_DEPOT_HOST", "HOST"),
+        ("PLACE_DEPOT_CLIENT", "CLIENT"),
+        ("BUY_VEHICLE_HOST", "HOST"),
+        ("BUY_VEHICLE_CLIENT", "CLIENT"),
+        ("VEH_SELL_HOST", "HOST"),
+        ("BLD_SETTING_WORKERS", "HOST"),
+        ("INVITE_CITIZENS_HOST", "HOST"),
+        ("INVITE_CITIZENS_CLIENT", "CLIENT"),
+        ("CITY_RENAME", "HOST"),
+        ("CITY_RENAME_RESTORE", "HOST"),
+        ("DEMOLISH_TEST_BUILDINGS", "HOST"),
+        ("SPEED_AND_PAUSE", "HOST"),
+    ]
+    if profile == "one_state":
+        common.extend([
+            ("ROAD_BUILD_HOST", "HOST"),
+            ("FOOTPATH_JOIN_ROAD", "HOST"),
+            ("ROAD_UPGRADE_HOST", "HOST"),
+            ("ROAD_DEMOLISH_CLEANUP", "HOST"),
+        ])
+    else:
+        common.extend([
+            ("PLACE_FOREIGN_REFUSED", "CLIENT"),
+            ("STATE_TRANSFER_W2E", "HOST"),
+            ("CONCURRENT_RESEARCH_HOST", "HOST"),
+            ("CONCURRENT_RESEARCH_CLIENT", "CLIENT"),
+        ])
+    if profile == "full":
+        common.extend([
+            ("PLACE_BORDER_ZONE", "HOST"),
+            ("PLACE_CONSTR_STOP_PAY", "HOST"),
+            ("ROAD_BUILD_HOST", "HOST"),
+            ("FOOTPATH_JOIN_ROAD", "HOST"),
+            ("ROAD_UPGRADE_HOST", "HOST"),
+            ("ROAD_DEMOLISH_CLEANUP", "HOST"),
+            ("VEH_ACTIONS_HOST", "HOST"),
+            ("AUTO_REPLACE_SET_CLEAR", "HOST"),
+            ("LINE_CREATE_DELETE", "HOST"),
+            ("STATE_TRANSFER_BOTH", "HOST"),
+            ("BANK_LOAN_HOST_RUB", "HOST"),
+            ("BANK_LOAN_CLIENT_USD", "CLIENT"),
+            ("TERRAIN_BRUSH_HOST", "HOST"),
+            ("SAME_TICK_COLLISION_BURST", "HOST"),
+            ("SAME_TICK_COLLISION_BURST", "CLIENT"),
+        ])
+    if resync:
+        common.append(("LIVE_RESYNC", "HOST"))
+    return tuple(common)
+
+
+def required_parity_tags_for_profile(profile: str, resync: bool) -> Tuple[str, ...]:
+    if profile == "soak":
+        return ()
+    tags = ["BASELINE", "AFTER_BLOCK1", "AFTER_BLOCK3", "AFTER_BLOCK4"]
+    if profile in ("full", "one_state"):
+        tags.append("AFTER_BLOCK2")
+    if profile == "full":
+        tags.append("AFTER_BURST")
+    if resync:
+        tags.extend(["PRE_RESYNC", "POST_RESYNC"])
+    return tuple(tags)
+
+
 def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, actions_enabled: bool) -> bool:
     if not state.base_stats_captured or state.start_tick is None or state.resync_in_progress:
         return False
@@ -634,6 +784,13 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
             return False
         if not any(st == "VERIFIED" for st in state.act_states.values()):
             return False
+        if args.strict_actions:
+            for key in required_steps_for_profile(args.profile, args.resync):
+                if state.act_states.get(key) != "VERIFIED":
+                    return False
+            for tag in required_parity_tags_for_profile(args.profile, args.resync):
+                if tag not in state.parity_verified_tags:
+                    return False
     if args.resync:
         if state.act_states.get(("LIVE_RESYNC", "HOST")) != "VERIFIED":
             return False
@@ -648,13 +805,20 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Automated Dual-Window RepublicMP Live Smoke & Soak Runner")
     parser.add_argument("--ticks", type=int, default=360, help="Minimum simulated Lockstep ticks to verify (default: 360)")
-    parser.add_argument("--save", default=None, help="Explicit save_coop folder name (default: coop_smoke_test -> coop_autosave -> latest)")
+    parser.add_argument("--save", default=None, help="Explicit save_coop folder name (default: coop_e2e_master/coop_2states -> latest)")
     parser.add_argument("--timeout", type=int, default=240, help="Overall timeout in seconds (default: 240)")
     parser.add_argument("--speed", type=int, default=2, choices=(1, 2), help="Target Lockstep speed for Host auto-resume (default: 2)")
     parser.add_argument("--no-sync", action="store_true", help="Skip syncing DLLs from TesmioLoader/build before launch")
     parser.add_argument("--actions", action="store_true", help="Enable active smoke scenario (REPUBLICMP_SMOKE_ACTIONS=1)")
+    parser.add_argument("--profile", default="quick", choices=("quick", "full", "one_state", "soak"),
+                        help="Active smoke scenario profile (default: quick)")
+    parser.add_argument("--mode", type=int, default=None, choices=(0, 1),
+                        help="Override co-op mode in ephemeral save & REPUBLICMP_AUTO_MODE (0=OneState, 1=TwoStates)")
+    parser.add_argument("--no-ephemeral-copy", action="store_true",
+                        help="Mutate the selected save directly instead of cloning to _e2e_run_tmp")
     parser.add_argument("--resync", action="store_true", help="Enable live resync test (REPUBLICMP_SMOKE_RESYNC=1; implies --actions)")
-    parser.add_argument("--strict-actions", action="store_true", help="Treat any [SMOKE_ACT] status=SKIPPED as immediate failure")
+    parser.add_argument("--strict-actions", action="store_true",
+                        help="Fail on any SKIPPED step, missing required profile step, or missing [SMOKE_PARITY]")
     parser.add_argument("--sample-interval", type=float, default=30.0, help="Soak telemetry & leak check interval in seconds (default: 30.0)")
     parser.add_argument("--report-csv", default=None, help="CSV output path for periodic soak telemetry")
     parser.add_argument("--max-handle-drift", type=int, default=64, help="Max handle drift above 60s warmed baseline; 0 disables (default: 64)")
@@ -689,13 +853,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         pass
 
     args = build_parser().parse_args(argv)
-    actions_enabled = bool(args.actions or args.resync)
+    actions_enabled = bool(args.actions or args.resync or args.profile != "quick")
 
     repo_root = Path(__file__).resolve().parent.parent
     host_dir = repo_root / "local" / "test-host"
     client_dir = repo_root / "local" / "test-client"
 
-    existing = check_no_existing_soviet64()
+    existing = check_no_existing_soviet64(wait_seconds=5.0)
     if existing:
         print(f"[FAIL] SOVIET64.exe is already running: {existing}", flush=True)
         return 1
@@ -703,11 +867,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.no_sync:
         sync_testbed_binaries(repo_root, host_dir, client_dir)
 
-    save_name = resolve_smoke_save(host_dir, args.save)
+    src_save_name = resolve_smoke_save(host_dir, args.save, actions_enabled)
+    ephemeral_dir: Optional[Path] = None
+    launch_save_name = src_save_name
+    if (actions_enabled or args.mode is not None) and not args.no_ephemeral_copy:
+        ephemeral_dir = prepare_ephemeral_save_copy(host_dir, src_save_name, args.mode)
+        launch_save_name = ephemeral_dir.name
     csv_path = resolve_csv_path(repo_root, args.report_csv, actions_enabled, args.ticks)
     print(
-        f"[INFO] Selected co-op save: [{save_name}] | Target ticks: +{args.ticks} | Timeout: {args.timeout}s | "
-        f"Actions={int(actions_enabled)} | Resync={int(args.resync)} | Strict={int(args.strict_actions)}",
+        f"[INFO] Selected co-op save: [{src_save_name}] (launch={launch_save_name}) | Profile={args.profile} | "
+        f"Mode={args.mode if args.mode is not None else 'save'} | Target ticks: +{args.ticks} | "
+        f"Timeout: {args.timeout}s | Actions={int(actions_enabled)} | Resync={int(args.resync)} | Strict={int(args.strict_actions)}",
         flush=True,
     )
     if csv_path is not None:
@@ -752,18 +922,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     host_env = {
         "REPUBLICMP_ROLE": "HOST",
         "REPUBLICMP_AUTO_HOST": "1",
-        "REPUBLICMP_AUTO_SAVE": save_name,
+        "REPUBLICMP_AUTO_SAVE": launch_save_name,
         "REPUBLICMP_AUTO_SPEED": str(args.speed),
+        "REPUBLICMP_SMOKE_PROFILE": args.profile,
     }
     client_env = {
         "REPUBLICMP_ROLE": "CLIENT",
         "REPUBLICMP_AUTO_JOIN": "1",
+        "REPUBLICMP_SMOKE_PROFILE": args.profile,
     }
+    if args.mode is not None:
+        host_env["REPUBLICMP_AUTO_MODE"] = str(args.mode)
     if actions_enabled:
         host_env["REPUBLICMP_SMOKE_ACTIONS"] = "1"
         client_env["REPUBLICMP_SMOKE_ACTIONS"] = "1"
     if args.resync:
         host_env["REPUBLICMP_SMOKE_RESYNC"] = "1"
+        client_env["REPUBLICMP_SMOKE_RESYNC"] = "1"
 
     t0 = time.monotonic()
     host_pi: Optional[PROCESS_INFORMATION] = None
@@ -902,13 +1077,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             time.sleep(0.4)
         else:
             pending_acts = [f"{s}({r})" for (s, r), st in sorted(state.act_states.items()) if st == "SUBMITTED"]
+            missing_acts = []
+            missing_parity = []
+            if actions_enabled and args.strict_actions:
+                missing_acts = [f"{s}({r})" for s, r in required_steps_for_profile(args.profile, args.resync)
+                                if state.act_states.get((s, r)) != "VERIFIED"]
+                missing_parity = [t for t in required_parity_tags_for_profile(args.profile, args.resync)
+                                  if t not in state.parity_verified_tags]
             failure_reason = (
                 f"Timed out after {args.timeout}s "
                 f"(hostInGame={state.host_in_game}, clientInGame={state.client_in_game}, "
                 f"cumTicks={state.cumulative_ticks()}, startTick={state.start_tick}, "
                 f"maxHostTick={state.max_host_tick}, matchedTick={state.max_matched_tick}, "
                 f"resyncInProgress={state.resync_in_progress}, postResyncTicks={state.post_resync_ticks()}, "
-                f"pendingActs={pending_acts}, autosaveSeen={state.autosave_seen}, autosaveVerified={state.autosave_verified})"
+                f"pendingActs={pending_acts}, missingActs={missing_acts}, missingParity={missing_parity}, "
+                f"autosaveSeen={state.autosave_seen}, autosaveVerified={state.autosave_verified})"
             )
             dump_diag_tails = True
     finally:
@@ -926,6 +1109,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             while time.monotonic() < close_deadline:
                 rc = get_process_exit_code(pi.hProcess)
                 if rc is not None:
+                    kernel32.WaitForSingleObject(pi.hProcess, 5000)
                     print(f"[EXIT] {label} pid={pi.dwProcessId} closed cleanly (rc={rc})", flush=True)
                     break
                 time.sleep(0.25)
@@ -933,6 +1117,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 kernel32.TerminateProcess(pi.hProcess, 1)
                 print(f"[WARN] {label} pid={pi.dwProcessId} did not exit cleanly within 20s after WM_CLOSE; terminated", flush=True)
             kernel32.CloseHandle(pi.hProcess)
+        if ephemeral_dir is not None and ephemeral_dir.exists():
+            shutil.rmtree(ephemeral_dir, ignore_errors=True)
 
     if dump_diag_tails:
         print_diag_tail(logs["HOST_DIAG"], "HOST_DIAG", 40)

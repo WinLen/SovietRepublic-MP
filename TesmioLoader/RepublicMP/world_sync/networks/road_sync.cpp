@@ -3534,7 +3534,21 @@ static void RegisterNewConstructionsForOwner(size_t countBefore, int owner)
     }
 }
 
-static void ApplyPlanStartAndAck(const RoadSyncPlanStartMsg& m)
+void RoadSync_FormatStartedSummary(const char* noun, bool ok, int started, int senderStarted,
+                                   bool fromLockstep, char* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return;
+    const char* label = (noun && noun[0]) ? noun : "item(s)";
+    if (fromLockstep) {
+        _snprintf_s(outBuf, outCap, _TRUNCATE, "%d %s started (lockstep)", started, label);
+    } else {
+        _snprintf_s(outBuf, outCap, _TRUNCATE, "%d %s started here, %d on the sender%s",
+                    started, label, senderStarted,
+                    (ok && started != senderStarted) ? " (DIFFERENT)" : "");
+    }
+}
+
+static void ApplyPlanStartAndAck(const RoadSyncPlanStartMsg& m, bool fromLockstep = false)
 {
     const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(m.category);
     __int64 network = 0;
@@ -3583,9 +3597,11 @@ static void ApplyPlanStartAndAck(const RoadSyncPlanStartMsg& m)
     if (ok) RegisterNewConstructionsForOwner(conBefore, cmdOwner);
     int started = before - CountStartablePlans(network, except, m.count, m.group);
     char theirs[96];
-    Logf("republicmp  ROAD_SYNC: plan start seq=%d %s dollars=%d rubles=%d pay=%s - %s: %d plan(s) started here, %d on the sender%s",
+    char summary[128];
+    RoadSync_FormatStartedSummary("plan(s)", ok, started, m.started, fromLockstep, summary, sizeof(summary));
+    Logf("republicmp  ROAD_SYNC: plan start seq=%d %s dollars=%d rubles=%d pay=%s - %s: %s",
          m.seq, CategoryName(m.category), m.dollars, m.rubles, BuildMode_Describe(m.mode, theirs, sizeof(theirs)),
-         ok ? "applied" : "THREW", started, m.started, ok && started != m.started ? " (DIFFERENT)" : "");
+         ok ? "applied" : "THREW", summary);
     SendAck(m.seq, m.category, ok && started > 0, 1);
 }
 
@@ -3948,7 +3964,7 @@ static bool CallGroupTool(__int64 world, const RoadSyncGroupToolMsg& m)
 }
 
     // The menus are already closed by the caller's ReplayUiScope.
-static void ApplyGroupToolAndAck(const RoadSyncGroupToolMsg& m)
+static void ApplyGroupToolAndAck(const RoadSyncGroupToolMsg& m, bool fromLockstep = false)
 {
     __int64 world = GetWorldThisPtr();
     bool validMode = (m.mode >= 0 && m.mode <= 3) || (m.mode >= 10 && m.mode <= 12);
@@ -3984,22 +4000,24 @@ static void ApplyGroupToolAndAck(const RoadSyncGroupToolMsg& m)
     if (ok && m.mode <= 3) RegisterNewConstructionsForOwner(conBefore, cmdOwner);
     int started = before - CountPlannedPieces(world);
     char theirs[96];
-    Logf("republicmp  ROAD_SYNC: group tool seq=%d mode %d pay=%s - %s: %d planned piece(s) started here, %d on the sender%s",
+    char summary[128];
+    RoadSync_FormatStartedSummary("planned piece(s)", ok, started, m.started, fromLockstep, summary, sizeof(summary));
+    Logf("republicmp  ROAD_SYNC: group tool seq=%d mode %d pay=%s - %s: %s",
          m.seq, m.mode, BuildMode_Describe(m.buildMode, theirs, sizeof(theirs)), ok ? "applied" : "THREW",
-         started, m.started, ok && started != m.started ? " (DIFFERENT)" : "");
+         summary);
     SendAck(m.seq, m.category, ok, 1);
 }
 
 bool RoadSync_ApplyCommandPlanStart(const RoadSyncPlanStartMsg& msg)
 {
-    ApplyPlanStartAndAck(msg); // the ack goes nowhere without the replay channel
+    ApplyPlanStartAndAck(msg, true); // the ack goes nowhere without the replay channel
     return true;
 }
 
 bool RoadSync_ApplyCommandGroupTool(const RoadSyncGroupToolMsg& msg)
 {
     ReplayUiScope menus;
-    ApplyGroupToolAndAck(msg);
+    ApplyGroupToolAndAck(msg, true);
     return true;
 }
 
@@ -4181,4 +4199,134 @@ __int64 RoadSync_FindNetworkLinkEdgeForTest(__int64 network, const RoadSyncRoadL
 bool RoadSync_SetRoadHoverForTest(const RoadSyncRoadLink& l, const float* joinPos)
 {
     return SetRoadHover(l, "test", joinPos);
+}
+
+static bool ReadSmokeSegmentRecord(__int64 seg, int minPoints, int stateOwner, bool inBorderZone,
+                                   const float* nearPos, float maxDistXZ, bool twoStatesActive,
+                                   float borderHalf, RoadSyncRoadLink* outLink, float outMidPos[3],
+                                   float outPerpDir[3], int* outTypeId, int* outVariant)
+{
+    if (!IsPointerLikeX64((uint64_t)seg)) return false;
+    const __int64 n0 = *(__int64*)(seg + SEG_NODE0_OFFSET);
+    const __int64 n1 = *(__int64*)(seg + SEG_NODE1_OFFSET);
+    if (!IsPointerLikeX64((uint64_t)n0) || !IsPointerLikeX64((uint64_t)n1)) return false;
+    const int ptsCount = ReadEdgePointCount(seg);
+    if (ptsCount < minPoints || ptsCount > ROAD_SYNC_MAX_POINTS) return false;
+    const float* p0 = (const float*)(n0 + NODE_POS_OFFSET);
+    const float* p1 = (const float*)(n1 + NODE_POS_OFFSET);
+    float midLocal[3] = {
+        (p0[0] + p1[0]) * 0.5f,
+        (p0[1] + p1[1]) * 0.5f,
+        (p0[2] + p1[2]) * 0.5f,
+    };
+    const int midIdx = ptsCount / 2;
+    if (ptsCount > 0) {
+        const RoadSyncPoint* pts = *(const RoadSyncPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
+        if (!IsPointerLikeX64((uint64_t)(uintptr_t)pts)) return false;
+        memcpy(midLocal, pts[midIdx].pos, sizeof(midLocal));
+    }
+    const float* mid = midLocal;
+    if (!isfinite(mid[0]) || !isfinite(mid[1]) || !isfinite(mid[2])) return false;
+
+    if (nearPos) {
+        const float dx = mid[0] - nearPos[0];
+        const float dz = mid[2] - nearPos[2];
+        if ((dx * dx + dz * dz) > (maxDistXZ * maxDistXZ)) return false;
+    } else if (twoStatesActive) {
+        if (inBorderZone) {
+            if (fabsf(mid[0]) >= (borderHalf > 60.0f ? borderHalf - 30.0f : 40.0f)) return false;
+        } else if (stateOwner == 1) {
+            if (mid[0] >= -(borderHalf + 80.0f)) return false;
+        } else if (stateOwner == 2) {
+            if (mid[0] <= (borderHalf + 80.0f)) return false;
+        }
+    }
+
+    if (outLink) {
+        memset(outLink, 0, sizeof(*outLink));
+        outLink->hasEdge = 1;
+        outLink->pointIndex = midIdx;
+        memcpy(outLink->edgeA, p0, 12);
+        memcpy(outLink->edgeB, p1, 12);
+        outLink->edgePoints = ptsCount;
+    }
+    if (outMidPos) {
+        memcpy(outMidPos, mid, 12);
+    }
+    if (outPerpDir) {
+        const float ex = p1[0] - p0[0];
+        const float ez = p1[2] - p0[2];
+        const float len = sqrtf(ex * ex + ez * ez);
+        if (len > 0.01f) {
+            outPerpDir[0] = -ez / len;
+            outPerpDir[1] = 0.0f;
+            outPerpDir[2] = ex / len;
+        } else {
+            outPerpDir[0] = 1.0f;
+            outPerpDir[1] = 0.0f;
+            outPerpDir[2] = 0.0f;
+        }
+    }
+    if (outTypeId) *outTypeId = *(const int*)(seg + SEG_TYPE_OFFSET);
+    if (outVariant) *outVariant = *(const int*)(seg + SEG_VARIANT_OFFSET);
+    return true;
+}
+
+static bool FindSmokeSegmentImpl(int category, int stateOwner, bool inBorderZone,
+                                 const float* nearPos, float maxDistXZ, int minPoints,
+                                 bool preferNewest, RoadSyncRoadLink* outLink,
+                                 float outMidPos[3], float outPerpDir[3],
+                                 int* outTypeId, int* outVariant)
+{
+    if (!g_exeBase || category < 0 || category >= ROAD_SYNC_CATEGORY_COUNT) return false;
+    const __int64 thisPtr = GetWorldThisPtr();
+    if (!thisPtr) return false;
+    const bool twoStatesActive = TwoStates_IsActive();
+    const float borderHalf = TwoStates_GetBorderHalfWidth();
+    bool found = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const __int64 mgr = *(__int64*)(thisPtr + g_categories[category].managerOffset);
+        if (IsPointerLikeX64((uint64_t)mgr)) {
+            const __int64* beg = *(__int64**)(mgr + MGR_SEGMENTS_BEGIN_OFFSET);
+            const __int64* end = *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET);
+            if (IsPointerLikeX64((uint64_t)(uintptr_t)beg) && end > beg) {
+                const size_t n = (size_t)(end - beg);
+                const size_t limit = (n > 32768u) ? 32768u : n;
+                for (size_t step = 0; step < limit; ++step) {
+                    const size_t idx = preferNewest ? (limit - 1u - step) : step;
+                    if (ReadSmokeSegmentRecord(beg[idx], minPoints, stateOwner, inBorderZone, nearPos, maxDistXZ,
+                                               twoStatesActive, borderHalf, outLink, outMidPos, outPerpDir,
+                                               outTypeId, outVariant)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = false;
+    }
+    DiagLog_EndSafeSeh();
+    return found;
+}
+
+bool RoadSync_FindSmokeSampleSegment(int category, int stateOwner, bool inBorderZone,
+                                     RoadSyncRoadLink* outLink, float outMidPos[3],
+                                     float outPerpDir[3], int* outTypeId, int* outVariant)
+{
+    if (FindSmokeSegmentImpl(category, stateOwner, inBorderZone, nullptr, 0.0f, 3, false,
+                             outLink, outMidPos, outPerpDir, outTypeId, outVariant)) {
+        return true;
+    }
+    return FindSmokeSegmentImpl(category, stateOwner, inBorderZone, nullptr, 0.0f, 0, false,
+                                outLink, outMidPos, outPerpDir, outTypeId, outVariant);
+}
+
+bool RoadSync_FindSmokeSegmentNearPos(int category, const float nearPos[3], float maxDistXZ,
+                                      RoadSyncRoadLink* outLink, int* outTypeId, int* outVariant)
+{
+    if (!nearPos) return false;
+    return FindSmokeSegmentImpl(category, 0, false, nearPos, maxDistXZ, 0, true,
+                                outLink, nullptr, nullptr, outTypeId, outVariant);
 }

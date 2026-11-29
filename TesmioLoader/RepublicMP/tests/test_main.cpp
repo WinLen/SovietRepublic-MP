@@ -132,6 +132,8 @@ int main()
         { "CrashUpload_ZipBundleDedupAndHttpPost (ZIP, Dedup, Settings, WinHTTP POST)", &Test_CrashUpload_ZipBundleDedupAndHttpPost },
         { "NetworkFramingAndConcurrencyStress (ACK-Paced Sentinel, 1B/7B TCP, LockstepNet MT)", &Test_NetworkFramingAndConcurrencyStress },
         { "V186DesyncFixes_BuildRayRoadLinkAndBldDump (CameraRayGuard, RoadEdgeGeoFallback, BldDumpNoBlindSpot)", &Test_V186DesyncFixes_BuildRayRoadLinkAndBldDump },
+        { "LiveE2eGameplayHelpers_ProbeParityAndBootstrap (MenuScan, PosKeyDepot, LoanCmd, BorderPlaceRefusal)", &Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap },
+        { "SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry (StaleUnlimited, NewGameCam, LockstepPlanLog, TelemetryReset)", &Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry },
     };
 
     for (const auto& tc : kTests) {

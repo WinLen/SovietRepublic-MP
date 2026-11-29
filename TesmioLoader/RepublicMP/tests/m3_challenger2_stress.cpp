@@ -514,6 +514,11 @@ static bool SubTest_M3_Challenger2_ConcurrencyAndHighPopStress()
     *(BYTE***)(world + WORLD_BUILDINGS_OFFSET + 8) = bldList + 2;
     *(BYTE***)(world + WORLD_BUILDINGS_OFFSET + 16)= bldList + 2;
 
+    std::vector<BYTE> filterWorld(WORLD_BUILDINGS_OFFSET + 24, 0);
+    *(BYTE***)(filterWorld.data() + WORLD_BUILDINGS_OFFSET)     = bldList;
+    *(BYTE***)(filterWorld.data() + WORLD_BUILDINGS_OFFSET + 8) = bldList + 2;
+    *(BYTE***)(filterWorld.data() + WORLD_BUILDINGS_OFFSET + 16)= bldList + 2;
+
     std::vector<BYTE> citStorage(HIGH_POP * 0x800, 0);
     std::vector<BYTE*> citPtrs(HIGH_POP);
 
@@ -540,7 +545,7 @@ static bool SubTest_M3_Challenger2_ConcurrencyAndHighPopStress()
             StateCivicStats s2 = {};
             TwoStates_GetStateCivicStatsEx(world, 2, &s2);
         } else if (threadId == 3) {
-            TestCivicBuildingFilterScope scope(world, (iter % 2) + 1);
+            TestCivicBuildingFilterScope scope(filterWorld.data(), (iter % 2) + 1);
         } else {
             StateCivicStats sBoth = {};
             TwoStates_GetStateCivicStatsEx(world, (iter % 2) + 1, &sBoth);

@@ -60,9 +60,9 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
                                 NetworkProgressFn onProgress = nullptr, void* userData = nullptr,
                                 volatile bool* cancelFlag = nullptr);
 
-// Sends/receives exactly `size` bytes; false on error or timeout.
+// Sends/receives exactly `size` bytes; false on error, timeout, or *cancelFlag.
 bool NetworkSendExact(SOCKET sock, const void* data, size_t size);
-bool NetworkRecvExact(SOCKET sock, void* data, size_t size);
+bool NetworkRecvExact(SOCKET sock, void* data, size_t size, volatile bool* cancelFlag = nullptr);
 
 // Non-blocking: true when the connection has been closed or has failed
 // (including a keepalive timeout). Pending data counts as alive and is left

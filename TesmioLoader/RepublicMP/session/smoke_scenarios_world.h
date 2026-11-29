@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// World-level live E2E gameplay scenarios (placements, borders, construction, roads, terrain).
+#pragma once
+
+struct RoadSyncRoadLink;
+
+enum SmokeWorldStepPhase {
+    SW_PENDING = 0,
+    SW_SUBMITTED = 1,
+    SW_DONE = 2,
+};
+
+struct SmokeWorldScenarios {
+    bool camerasDiverged;
+
+    // Placed depot/building handles for downstream vehicle buy + final demolish cleanup
+    int placeHostPhase;
+    int placeHostTryIdx;
+    int placeHostBldBefore;
+    float placeHostCand[4][3];
+    int placeHostCandCount;
+    bool hasHostDepot;
+    float hostDepotPos[3];
+    int hostDepotCat;
+    char hostDepotType[64];
+
+    int hostResPhase;
+    int hostResTryIdx;
+    int hostResBldBefore;
+    float hostResCand[4][3];
+    int hostResCandCount;
+    bool hasHostRes;
+    float hostResPos[3];
+    int hostResCat;
+    char hostResType[64];
+
+    int placeClientPhase;
+    int placeClientTryIdx;
+    int placeClientBldBefore;
+    float placeClientCand[4][3];
+    int placeClientCandCount;
+    bool hasClientDepot;
+    float clientDepotPos[3];
+    int clientDepotCat;
+    char clientDepotType[64];
+
+    int foreignRefusePhase;
+    int foreignRefuseBefore;
+
+    int borderPlacePhase;
+    int borderPlaceTryIdx;
+    int borderPlaceBefore;
+    float borderCand[4][3];
+    int borderCandCount;
+    bool hasBorderBld;
+    float borderBldPos[3];
+    int borderBldCat;
+
+    int constrStage; // 0=place, 1=wait_con, 2=stop, 3=verify_stop_then_pay, 4=verify_paid, 5=done
+    int constrBeforeCon;
+    int constrBeforeBld;
+    float constrCand[3];
+    float constrBldPos[3];
+    int constrBldCat;
+
+    int roadBuildPhase;
+    int roadBeforeCount;
+    float roadStart[3];
+    float roadEnd[3];
+    int roadTypeId;
+    int roadVariant;
+    bool hasBuiltRoad;
+    float roadMidPos[3];
+
+    int pathJoinPhase;
+    int pathBeforeCount;
+    float pathEnd[3];
+    bool hasBuiltPath;
+
+    int roadUpgradePhase;
+    unsigned long long roadNetHashBefore;
+
+    int roadDemolishPhase;
+    int roadDemoBeforeRoads;
+    int roadDemoBeforePaths;
+
+    int terrainBrushPhase;
+    int demolishAllPhase;
+    int demolishBeforeBld;
+};
+
+void SmokeWorld_Reset(SmokeWorldScenarios* s);
+void SmokeWorld_ApplyDivergentCamerasOnce(SmokeWorldScenarios* s, bool isHost);
+void SmokeWorld_TickBlock1(SmokeWorldScenarios* s, bool isHost, bool twoStates, bool fullProfile,
+                           unsigned long long tick);
+void SmokeWorld_TickBlock2Roads(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                unsigned long long tick);
+void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
+void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
+
+void SmokeWorld_SubmitSetting(const float pos[3], int category, int fieldIdx, unsigned long long value);

@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed building placement camera/ray & keyboard desync (0x3E38B0/0x2D77C0), added reversed/geometric road-link edge fallback, fixed desync building-dump blind spots (workers/inertH), normalized SiteRand ASLR, and expanded E2E smoke/soak & binary verification.",
+                "v%s (Protocol %d) - Fixed stale unlimited-budget carry-over, new-game camera framing, lockstep telemetry reset, CancelIoEx unblock on Win11, and depot vehicle toggle-state crash guard (0x6EB6C0); added full dual-window Live E2E gameplay matrix (Two-States + One-State).",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

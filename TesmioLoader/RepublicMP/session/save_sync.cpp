@@ -25,6 +25,7 @@
 #include "../world_sync/terrain/terrain_sync.h"
 #include "../determinism/determinism.h"
 #include "../lockstep/lockstep_net.h"
+#include "../lockstep/purchase.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -1294,7 +1295,7 @@ static bool TryRecvJoinLogBundle(SOCKET sock, int byteSize)
 {
     if (byteSize <= 0 || byteSize > (2 << 20)) return true;
     std::vector<unsigned char> logBuf((size_t)byteSize);
-    if (!NetworkRecvExact(sock, logBuf.data(), logBuf.size())) return false;
+    if (!NetworkRecvExact(sock, logBuf.data(), logBuf.size(), &g_disconnectRequested)) return false;
     DiagLog_SaveRemoteClientLogBundle(logBuf.data(), logBuf.size());
     return true;
 }
@@ -1344,7 +1345,7 @@ static bool HostPerformHandshake(SOCKET sock, const char* activeName, SessionHel
     SessionHello mine = {}, theirs = {};
     MakeHello(&mine);
     TwoStates_PrepareHostSave(g_resyncing, mine.stateRub, mine.stateUsd);
-    if (!NetworkRecvExact(sock, &theirs, sizeof(theirs))) {
+    if (!NetworkRecvExact(sock, &theirs, sizeof(theirs), &g_disconnectRequested)) {
         SetSessionError(Tr("Игрок отключился во время проверки версий", "the player dropped during the version check"));
         return false;
     }
@@ -1357,7 +1358,8 @@ static bool HostPerformHandshake(SOCKET sock, const char* activeName, SessionHel
     }
     SessionDlcs myDlcs, theirDlcs;
     MakeDlcs(&myDlcs);
-    if (!NetworkSendExact(sock, &myDlcs, sizeof(myDlcs)) || !NetworkRecvExact(sock, &theirDlcs, sizeof(theirDlcs)) ||
+    if (!NetworkSendExact(sock, &myDlcs, sizeof(myDlcs)) ||
+        !NetworkRecvExact(sock, &theirDlcs, sizeof(theirDlcs), &g_disconnectRequested) ||
         memcmp(theirDlcs.magic, "RPMPDLC", 8) != 0) {
         SetSessionError(Tr("Игрок отключился во время проверки DLC", "the player dropped during the DLC check"));
         return false;
@@ -1728,7 +1730,8 @@ static bool ClientPerformHandshake(SOCKET sock, SessionHello* outHostHello)
     if (!outHostHello) return false;
     SessionHello mine = {};
     MakeHello(&mine);
-    if (!NetworkSendExact(sock, &mine, sizeof(mine)) || !NetworkRecvExact(sock, outHostHello, sizeof(*outHostHello))) {
+    if (!NetworkSendExact(sock, &mine, sizeof(mine)) ||
+        !NetworkRecvExact(sock, outHostHello, sizeof(*outHostHello), &g_disconnectRequested)) {
         SetSessionError(Tr("Соединение с хостом прервалось при проверке версий", "the host dropped during the version check"));
         return false;
     }
@@ -1740,7 +1743,8 @@ static bool ClientPerformHandshake(SOCKET sock, SessionHello* outHostHello)
     }
     SessionDlcs myDlcs, theirDlcs;
     MakeDlcs(&myDlcs);
-    if (!NetworkSendExact(sock, &myDlcs, sizeof(myDlcs)) || !NetworkRecvExact(sock, &theirDlcs, sizeof(theirDlcs)) ||
+    if (!NetworkSendExact(sock, &myDlcs, sizeof(myDlcs)) ||
+        !NetworkRecvExact(sock, &theirDlcs, sizeof(theirDlcs), &g_disconnectRequested) ||
         memcmp(theirDlcs.magic, "RPMPDLC", 8) != 0) {
         SetSessionError(Tr("Соединение с хостом прервалось при проверке DLC", "the host dropped during the DLC check"));
         return false;
@@ -2304,6 +2308,9 @@ void SaveSync_StartHost()
     g_resyncing = false;
     g_sessionStartTick = GetTickCount64();
     SetSessionError("");
+    Purchase_ResetDiagStats();
+    LockstepNet_ResetTelemetry();
+    Determinism_ResetSessionTelemetry();
     TwoStates_RequestSessionHooksInstall();
     SetState(SESSION_HOST_LISTENING);
     SaveSync_EnforceWaitingLobbyHold();
@@ -2350,6 +2357,11 @@ static bool StartClientInternal(const char* hostIp, bool fromHostLost, const Cli
     g_resyncing = false;
     g_sessionStartTick = GetTickCount64();
     SetSessionError("");
+    if (!fromHostLost) {
+        Purchase_ResetDiagStats();
+        LockstepNet_ResetTelemetry();
+        Determinism_ResetSessionTelemetry();
+    }
     SetState(SESSION_CLIENT_JOINING);
     JoinAndCloseSessionThread(0);
     HANDLE hThread = CreateThread(nullptr, 0, ClientSessionThread, nullptr, 0, nullptr);

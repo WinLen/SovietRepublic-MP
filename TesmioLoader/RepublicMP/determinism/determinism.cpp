@@ -13,6 +13,7 @@
 #include "../game/save_load.h"
 #include "../session/game_speed.h"
 #include "../session/save_sync.h" // SaveSync_IsBusy - no probe during a session
+#include "../session/smoke_driver.h"
 #include "../session/two_states.h"
 #include "../ui/native_menu.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
@@ -1813,7 +1814,8 @@ void Determinism_AfterLate()
             if (g_probeFuzz && g_probeRun == 1) g_holdsLeft = (unsigned)(SplitMix(PROBE_SEED ^ g_runStep) & 3);
         }
     }
-    Commands_AfterFrame(g_frameStep && g_frameEarly);
+    const bool completedSimStep = (g_frameStep && g_frameEarly);
+    Commands_AfterFrame(completedSimStep);
     memcpy(g_exeBase + GAME_TIMER_RVA, g_uiTimer, sizeof(g_uiTimer));
     g_frameStep = g_frameEarly = false;
     g_framePhase = 0;
@@ -1821,6 +1823,9 @@ void Determinism_AfterLate()
     if (GetProbeState() == PROBE_RUNNING && (g_frameFault || g_runStep >= (unsigned long long)g_probeSteps))
         InterlockedExchange(&g_probeState, PROBE_RUN_DONE);
     g_afterLateEndQpc.store(DiagPerf_Now(), std::memory_order_relaxed);
+    if (completedSimStep && g_sessionRunning) {
+        SmokeDriver_OnSimStep(g_stepCount, g_sessionHost);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1962,6 +1967,18 @@ void Determinism_SetSessionRunningForTest(bool running)
 void Determinism_SetStepCountForTest(unsigned long long stepCount)
 {
     g_stepCount = stepCount;
+}
+
+void Determinism_ResetSessionTelemetry()
+{
+    if (!g_sessionRunning && !g_sessionLoadPending) {
+        g_stepCount = 0;
+    }
+}
+
+void Determinism_SetSessionLoadPendingForTest(bool pending)
+{
+    g_sessionLoadPending = pending;
 }
 
 bool Determinism_IsActive() { return g_active; }

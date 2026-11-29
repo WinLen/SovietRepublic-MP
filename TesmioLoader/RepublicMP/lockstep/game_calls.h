@@ -68,3 +68,14 @@ bool GameCalls_InstallSpaceActionPatchesForTest(BYTE* testSpaceRelay);
 // and submits a lockstep CALL_INVITE_CITIZENS command for stateOwner.
 bool GameCalls_SubmitSmokeInviteCitizens(int stateOwner, unsigned mode, int* outFreeFlats);
 
+enum SmokeVehActionKind {
+    SMOKE_VEH_NEXT_SKIN = 1,
+    SMOKE_VEH_TOGGLE_STATE = 2,
+    SMOKE_VEH_SEND_DEPOT = 3,
+    SMOKE_VEH_SELL = 4,
+};
+
+// Smoke testbed helpers: vehicle window actions and line creation/deletion.
+bool GameCalls_SubmitSmokeVehicleAction(int stateOwner, int preferVehIndex, SmokeVehActionKind kind, int* outVehIndex);
+bool GameCalls_SubmitSmokeLineOp(bool deleteLast, int* outLineCountBefore);
+

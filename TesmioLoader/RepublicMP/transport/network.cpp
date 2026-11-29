@@ -512,7 +512,7 @@ bool NetworkSendExact(SOCKET sock, const void* data, size_t size)
     return true;
 }
 
-bool NetworkRecvExact(SOCKET sock, void* data, size_t size)
+bool NetworkRecvExact(SOCKET sock, void* data, size_t size, volatile bool* cancelFlag)
 {
     if (SteamP2P_IsSteamSocket(sock)) {
         return SteamP2P_RecvExact(sock, data, size);
@@ -520,6 +520,14 @@ bool NetworkRecvExact(SOCKET sock, void* data, size_t size)
     char* bytes = (char*)data;
     size_t received = 0;
     while (received < size) {
+        if (cancelFlag) {
+            for (;;) {
+                if (*cancelFlag) return false;
+                const int pr = NetworkPollReadable(sock, 100);
+                if (pr > 0) break;
+                if (pr < 0) return false;
+            }
+        }
         int chunk = recv(sock, bytes + received, (int)std::min(size - received, (size_t)INT_MAX), 0);
         if (chunk == SOCKET_ERROR) {
             int err = WSAGetLastError();
@@ -856,7 +864,7 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
             return false;
         }
         size_t toRead = static_cast<size_t>(std::min<unsigned long long>(sizeof(buffer), fileSize - receivedTotal));
-        if (!NetworkRecvExact(sock, buffer, toRead)) {
+        if (!NetworkRecvExact(sock, buffer, toRead, cancelFlag)) {
             Logf("republicmp  NETWORK: ACK-paced receive interrupted at %llu / %llu bytes", receivedTotal, fileSize);
             fclose(f);
             removePartialFile();
@@ -1009,6 +1017,9 @@ void NetworkShutdownSocket(SOCKET sock, int how)
         return;
     }
     shutdown(sock, how);
+    // On Windows 11 AFD, shutdown() alone may not unblock a pending recv() on a
+    // loopback socket whose peer listener has not called accept() yet.
+    CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
 }
 
 void NetworkCloseSocket(SOCKET sock)

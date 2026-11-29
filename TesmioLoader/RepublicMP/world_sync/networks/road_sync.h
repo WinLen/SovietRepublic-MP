@@ -448,3 +448,14 @@ void RoadSync_ClearPlannedSegments();
 __int64 RoadSync_FindNetworkLinkEdgeForTest(__int64 network, const RoadSyncRoadLink& l, const float* joinPos,
                                             bool requireInteriorPoint, int* outPointIndex, int* outMatchMode);
 bool RoadSync_SetRoadHoverForTest(const RoadSyncRoadLink& l, const float* joinPos);
+
+// Smoke testbed helpers: find an existing or newly built segment without touching hover globals.
+bool RoadSync_FindSmokeSampleSegment(int category, int stateOwner, bool inBorderZone,
+                                     RoadSyncRoadLink* outLink, float outMidPos[3],
+                                     float outPerpDir[3], int* outTypeId, int* outVariant);
+bool RoadSync_FindSmokeSegmentNearPos(int category, const float nearPos[3], float maxDistXZ,
+                                      RoadSyncRoadLink* outLink, int* outTypeId, int* outVariant);
+
+// Formats the applied-count tail for plan-start / group-tool log messages without false (DIFFERENT) in Lockstep.
+void RoadSync_FormatStartedSummary(const char* noun, bool ok, int started, int senderStarted,
+                                   bool fromLockstep, char* outBuf, size_t outCap);

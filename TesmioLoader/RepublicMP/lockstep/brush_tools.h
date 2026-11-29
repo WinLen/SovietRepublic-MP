@@ -47,3 +47,6 @@ bool BrushTools_IsActive();
 // Test helper to mock time for rate limiting verification (0 = use real GetTickCount64).
 void BrushTools_SetTestTimeMs(unsigned long long t);
 
+// Smoke testbed helper: submits a deterministic single-sample terrain level brush stroke.
+bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3]);
+

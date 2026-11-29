@@ -1997,6 +1997,11 @@ static void TickTestbedAutomation(bool worldLoaded, int screenId, ImVec2 display
             if (GetEnvironmentVariableA("REPUBLICMP_AUTO_SPEED", speedEnv, sizeof(speedEnv)) > 0 && speedEnv[0] == '2') {
                 s_autoTargetSpeed = 2;
             }
+            char modeEnv[32] = {};
+            if (GetEnvironmentVariableA("REPUBLICMP_AUTO_MODE", modeEnv, sizeof(modeEnv)) > 0) {
+                if (modeEnv[0] == '0') TwoStates_SetMode(COOP_MODE_ONE_STATE);
+                else if (modeEnv[0] == '1') TwoStates_SetMode(COOP_MODE_TWO_STATES);
+            }
             s_autoHostMode = true;
             s_autoHostPending = true;
             s_autoUnpausePending = true;
