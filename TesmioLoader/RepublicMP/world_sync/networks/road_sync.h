@@ -435,6 +435,16 @@ struct LsDemolishHoverMsg {
 // The hovered node / edge as they are now, when they belong to this network.
 bool RoadSync_ReadDemolishHover(__int64 manager, RoadSyncDemolishHover* out);
 bool RoadSync_ApplyCommandDemolishHover(const LsDemolishHoverMsg& msg);
+enum RoadLinkMatchMode {
+    ROAD_LINK_MATCH_NONE = 0,
+    ROAD_LINK_MATCH_EXACT = 1,
+    ROAD_LINK_MATCH_REVERSED = 2,
+    ROAD_LINK_MATCH_GEOMETRIC = 3
+};
+
 int RoadSync_GetPlannedSegmentOwner(__int64 seg);
 void RoadSync_SetPlannedSegmentOwnerForTest(__int64 seg, int owner);
 void RoadSync_ClearPlannedSegments();
+__int64 RoadSync_FindNetworkLinkEdgeForTest(__int64 network, const RoadSyncRoadLink& l, const float* joinPos,
+                                            bool requireInteriorPoint, int* outPointIndex, int* outMatchMode);
+bool RoadSync_SetRoadHoverForTest(const RoadSyncRoadLink& l, const float* joinPos);

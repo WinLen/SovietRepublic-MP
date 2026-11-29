@@ -293,3 +293,5 @@ bool Test_SpaceProgramPhase2_DeterminismOrbitsSoftSyncMixedDlc();
 bool Test_SpaceProgramPhase3_MutatorsPadSwitchesAndCameraIsolation();
 bool Test_SpaceProgramPhase4_TwoStatesSpaceRace();
 bool Test_CrashUpload_ZipBundleDedupAndHttpPost();
+bool Test_NetworkFramingAndConcurrencyStress();
+bool Test_V186DesyncFixes_BuildRayRoadLinkAndBldDump();

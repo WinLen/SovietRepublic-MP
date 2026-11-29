@@ -8,6 +8,8 @@
 #include <ws2tcpip.h>
 
 #include "test_harness.h"
+#include "../transport/network.h"
+#include "../lockstep/lockstep_net.h"
 
 #include "lan_m1_tests.cpp"
 #include "lan_m2_tests.cpp"
@@ -580,5 +582,291 @@ bool TestPerf_TcpNoDelayAndSteamP2PRingBuffer()
     if (!TestSteamP2PScratchBufferReuse()) return false;
     if (!TestSteamP2PCondVarWakeup()) return false;
     if (!TestSteamP2PAbaSlotReuseRace()) return false;
+    return true;
+}
+
+namespace {
+
+uint16_t ReserveEphemeralTcpPort()
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(s);
+        return 0;
+    }
+    int len = static_cast<int>(sizeof(addr));
+    const uint16_t port = (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+        ? ntohs(addr.sin_port) : 0u;
+    closesocket(s);
+    return port;
+}
+
+bool OpenLoopbackTcpPair(SOCKET* outSrv, SOCKET* outCli)
+{
+    if (!outSrv || !outCli) return false;
+    *outSrv = INVALID_SOCKET;
+    *outCli = INVALID_SOCKET;
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) return false;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int len = static_cast<int>(sizeof(addr));
+    if (bind(ls, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        getsockname(ls, reinterpret_cast<sockaddr*>(&addr), &len) != 0 ||
+        listen(ls, 2) != 0) {
+        closesocket(ls);
+        return false;
+    }
+    SOCKET cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (cli == INVALID_SOCKET) {
+        closesocket(ls);
+        return false;
+    }
+    SOCKET accepted = INVALID_SOCKET;
+    std::thread acceptTh([&]() {
+        accepted = accept(ls, nullptr, nullptr);
+    });
+    const bool connOk = (connect(cli, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    acceptTh.join();
+    closesocket(ls);
+    if (!connOk || accepted == INVALID_SOCKET) {
+        if (cli != INVALID_SOCKET) closesocket(cli);
+        if (accepted != INVALID_SOCKET) closesocket(accepted);
+        return false;
+    }
+    const int one = 1;
+    setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    *outSrv = accepted;
+    *outCli = cli;
+    return true;
+}
+
+bool SubTest_NetStress_AckPacedAndCoalescedSentinel()
+{
+    TEST_CHECK(NetworkInit());
+    const size_t kSizes[3] = { 0u, 17u, 256u * 1024u };
+    const uint8_t kSentinel[9] = { 5u, 0x05u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }; // MSG_STEP(5)
+
+    for (size_t idx = 0; idx < 3u; ++idx) {
+        const size_t sz = kSizes[idx];
+        std::vector<uint8_t> expected(sz, 0u);
+        for (size_t i = 0; i < sz; ++i) {
+            expected[i] = static_cast<uint8_t>((i * 131u + idx * 37u + 19u) & 0xFFu);
+        }
+        char inPath[MAX_PATH] = {};
+        char outPath[MAX_PATH] = {};
+        _snprintf_s(inPath, sizeof(inPath), _TRUNCATE, "%s\\net_stress_in_%zu.bin", g_mockBaseDir, idx);
+        _snprintf_s(outPath, sizeof(outPath), _TRUNCATE, "%s\\net_stress_out_%zu.bin", g_mockBaseDir, idx);
+        {
+            FILE* f = nullptr;
+            TEST_CHECK(fopen_s(&f, inPath, "wb") == 0 && f != nullptr);
+            if (sz > 0u) {
+                TEST_CHECK(fwrite(expected.data(), 1u, sz, f) == sz);
+            }
+            fclose(f);
+        }
+
+        SOCKET srv = INVALID_SOCKET;
+        SOCKET cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+
+        bool sendOk = false;
+        bool sentinelSent = false;
+        std::thread tx([&]() {
+            sendOk = NetworkSendFileAckPaced(srv, inPath, nullptr, nullptr, nullptr, 64u * 1024u, 5000u);
+            if (sendOk) {
+                sentinelSent = NetworkSendExact(srv, kSentinel, sizeof(kSentinel));
+            }
+        });
+
+        const bool recvOk = NetworkReceiveFileAckPaced(cli, outPath, nullptr, nullptr, nullptr);
+        uint8_t gotSentinel[9] = {};
+        const bool pollOk = NetworkPollReadableBytes(cli, 3000u, sizeof(gotSentinel));
+        const bool gotSentinelOk = pollOk && NetworkRecvExact(cli, gotSentinel, sizeof(gotSentinel));
+        tx.join();
+        NetworkCloseSocket(srv);
+        NetworkCloseSocket(cli);
+
+        TEST_CHECK(sendOk && sentinelSent);
+        TEST_CHECK(recvOk && gotSentinelOk);
+        TEST_CHECK(memcmp(gotSentinel, kSentinel, sizeof(kSentinel)) == 0);
+
+        std::vector<uint8_t> actual;
+        {
+            FILE* f = nullptr;
+            TEST_CHECK(fopen_s(&f, outPath, "rb") == 0 && f != nullptr);
+            fseek(f, 0, SEEK_END);
+            long fsz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            TEST_CHECK(fsz >= 0 && static_cast<size_t>(fsz) == sz);
+            if (fsz > 0) {
+                actual.resize(static_cast<size_t>(fsz));
+                TEST_CHECK(fread(actual.data(), 1u, actual.size(), f) == actual.size());
+            }
+            fclose(f);
+        }
+        TEST_CHECK(actual == expected);
+        DeleteFileA(inPath);
+        DeleteFileA(outPath);
+    }
+    return true;
+}
+
+bool SubTest_NetStress_FragmentedTcpFraming()
+{
+    const size_t kChunkSizes[2] = { 1u, 7u };
+    for (size_t chunkSz : kChunkSizes) {
+        uint8_t payload[128] = {};
+        for (size_t i = 0; i < sizeof(payload); ++i) {
+            payload[i] = static_cast<uint8_t>((i * 29u + chunkSz * 7u) & 0xFFu);
+        }
+        SOCKET srv = INVALID_SOCKET;
+        SOCKET cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+
+        bool txOk = true;
+        std::thread tx([&]() {
+            size_t off = 0u;
+            while (off < sizeof(payload)) {
+                const int piece = static_cast<int>(std::min(chunkSz, sizeof(payload) - off));
+                const int sent = send(srv, reinterpret_cast<const char*>(payload + off), piece, 0);
+                if (sent <= 0) { txOk = false; break; }
+                off += static_cast<size_t>(sent);
+                Sleep(1);
+            }
+        });
+
+        uint8_t recvd[128] = {};
+        const bool pollOk = NetworkPollReadableBytes(cli, 3000u, sizeof(recvd));
+        const bool recvOk = pollOk && NetworkRecvExact(cli, recvd, sizeof(recvd));
+        tx.join();
+        NetworkCloseSocket(srv);
+        NetworkCloseSocket(cli);
+
+        TEST_CHECK(txOk && recvOk);
+        TEST_CHECK(memcmp(recvd, payload, sizeof(payload)) == 0);
+    }
+    return true;
+}
+
+bool SubTest_NetStress_LockstepNetConcurrency()
+{
+#pragma pack(push, 1)
+    struct WireHdr { unsigned type; unsigned size; };
+    struct WirePing { ULONGLONG sentMs; unsigned char reply; };
+#pragma pack(pop)
+    const uint16_t port = ReserveEphemeralTcpPort();
+    TEST_CHECK(port != 0u);
+    LockstepNet_SetPortForTest(port);
+
+    DWORD handlesAfterCycle1 = 0u;
+    DWORD handlesAfterCycle2 = 0u;
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        std::atomic<bool> stopPeer{ false };
+        std::atomic<bool> peerConnected{ false };
+        SOCKET peerSock = INVALID_SOCKET;
+        std::thread peerTh([&]() {
+            for (int attempt = 0; attempt < 80 && !stopPeer.load(); ++attempt) {
+                SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s == INVALID_SOCKET) break;
+                sockaddr_in a = {};
+                a.sin_family = AF_INET;
+                a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                a.sin_port = htons(port);
+                if (connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) {
+                    peerSock = s;
+                    peerConnected.store(true);
+                    break;
+                }
+                closesocket(s);
+                Sleep(10);
+            }
+            if (peerSock == INVALID_SOCKET) return;
+            uint64_t tickAck = 1u;
+            while (!stopPeer.load() && tickAck <= 40u) {
+                const WireHdr ackHdr = { 4u, static_cast<unsigned>(sizeof(tickAck)) }; // LS_ACK
+                if (!NetworkSendExact(peerSock, &ackHdr, sizeof(ackHdr)) ||
+                    !NetworkSendExact(peerSock, &tickAck, sizeof(tickAck))) {
+                    break;
+                }
+                const WireHdr pingHdr = { 11u, static_cast<unsigned>(sizeof(WirePing)) }; // LS_PING
+                const WirePing ping = { GetTickCount64(), 0u };
+                if (!NetworkSendExact(peerSock, &pingHdr, sizeof(pingHdr)) ||
+                    !NetworkSendExact(peerSock, &ping, sizeof(ping))) {
+                    break;
+                }
+                ++tickAck;
+                Sleep(3);
+            }
+            while (!stopPeer.load()) {
+                if (NetworkPollReadableBytes(peerSock, 20u, 1u)) {
+                    char drain[512];
+                    if (recv(peerSock, drain, sizeof(drain), 0) <= 0) break;
+                }
+            }
+        });
+
+        volatile bool cancel = false;
+        const bool hosted = LockstepNet_Host(4000u, &cancel);
+        TEST_CHECK(hosted);
+        TEST_CHECK(LockstepNet_IsConnected());
+
+        std::atomic<bool> stopWorkers{ false };
+        std::thread readerTh([&]() {
+            while (!stopWorkers.load()) {
+                (void)LockstepNet_IsConnected();
+                (void)LockstepNet_Desync();
+                (void)LockstepNet_LastMatchedTick();
+                (void)LockstepNet_Flow();
+                Sleep(1);
+            }
+        });
+        for (int i = 1; i <= 40; ++i) {
+            LockstepNet_Poll();
+            LockstepNet_Grant(static_cast<unsigned long long>(i), 1);
+            LockstepNet_SendState(false, 1);
+            if ((i % 8) == 0) LockstepNet_Ping();
+            Sleep(2);
+        }
+        stopWorkers.store(true);
+        readerTh.join();
+        stopPeer.store(true);
+        if (peerSock != INVALID_SOCKET) {
+            NetworkShutdownSocket(peerSock);
+        }
+        LockstepNet_Close();
+        peerTh.join();
+        if (peerSock != INVALID_SOCKET) {
+            NetworkCloseSocket(peerSock);
+        }
+        TEST_CHECK(!LockstepNet_IsConnected());
+        TEST_CHECK(peerConnected.load());
+
+        DWORD curHandles = 0u;
+        TEST_CHECK(GetProcessHandleCount(GetCurrentProcess(), &curHandles) != FALSE);
+        if (cycle == 0) handlesAfterCycle1 = curHandles;
+        else handlesAfterCycle2 = curHandles;
+    }
+
+    LockstepNet_SetPortForTest(0u);
+    TEST_CHECK(handlesAfterCycle2 <= handlesAfterCycle1 + 4u);
+    return true;
+}
+
+} // namespace
+
+bool Test_NetworkFramingAndConcurrencyStress()
+{
+    if (!SubTest_NetStress_AckPacedAndCoalescedSentinel()) return false;
+    if (!SubTest_NetStress_FragmentedTcpFraming()) return false;
+    if (!SubTest_NetStress_LockstepNetConcurrency()) return false;
     return true;
 }

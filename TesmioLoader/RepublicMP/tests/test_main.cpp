@@ -4,11 +4,22 @@
 
 #include "test_harness.h"
 #include "../core/version.h"
+#include "../core/crash_upload.h"
 #include "../transport/lan_discovery.h"
 #include "../transport/network.h"
 
+#include <windows.h>
 #include <stdio.h>
 #include <filesystem>
+
+#if defined(__SANITIZE_ADDRESS__)
+extern "C" __declspec(dllexport) const char* __asan_default_options();
+extern "C" __declspec(dllexport) const char* __asan_default_options()
+{
+    // Preserve custom __try/__except SEH handlers inside SafeReadPod / engine probe tests.
+    return "handle_segv=0:allow_user_segv_handler=1:halt_on_error=1:abort_on_error=0:check_initialization_order=1";
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Test Runner Entry Point
@@ -30,6 +41,19 @@ int main()
     InitMockHarness();
     LanDiscovery_SetLoopbackOnlyForTest(true);
     Network_SetLoopbackOnlyForTest(true);
+    // Warm up WinSock, IPHelper, and WinHTTP one-time OS subsystems before capturing the baseline handle count.
+    NetworkInit();
+    (void)LanDiscovery_GetLocalAdapters(false);
+    LanDiscovery_Shutdown();
+    {
+        CrashUploadMeta warmMeta = {};
+        unsigned long warmStatus = 0;
+        const unsigned char warmByte = 0;
+        (void)CrashUpload_PostZipToUrl("http://127.0.0.1:1/warmup", "", warmMeta, &warmByte, 1, &warmStatus);
+    }
+    DWORD handlesBefore = 0;
+    const bool hasBaselineHandles = (GetProcessHandleCount(GetCurrentProcess(), &handlesBefore) != FALSE);
+    TEST_CHECK(HeapValidate(GetProcessHeap(), 0, nullptr) != FALSE);
 
     const TestCase kTests[] = {
         { "RvaAndSafeMem (Invariants #1, #12, #16, InitOnce)",   &Test_RvaAndSafeMem },
@@ -106,22 +130,50 @@ int main()
         { "SpaceProgramPhase3_MutatorsPadSwitchesAndCameraIsolation (4 Space kSites, Zero-Pre-Mutation Deorbit/Reentry/Abort, Pad 0xCD8/0xE34, VehicleSwitches, Tools/WORLD+0x14)", &Test_SpaceProgramPhase3_MutatorsPadSwitchesAndCameraIsolation },
         { "SpaceProgramPhase4_TwoStatesSpaceRace (Milestones, $REQUIRE_MISSION, CommercialPayout, OrbitOwners, MissionControlUI, BorderUnion, Persistence)", &Test_SpaceProgramPhase4_TwoStatesSpaceRace },
         { "CrashUpload_ZipBundleDedupAndHttpPost (ZIP, Dedup, Settings, WinHTTP POST)", &Test_CrashUpload_ZipBundleDedupAndHttpPost },
+        { "NetworkFramingAndConcurrencyStress (ACK-Paced Sentinel, 1B/7B TCP, LockstepNet MT)", &Test_NetworkFramingAndConcurrencyStress },
+        { "V186DesyncFixes_BuildRayRoadLinkAndBldDump (CameraRayGuard, RoadEdgeGeoFallback, BldDumpNoBlindSpot)", &Test_V186DesyncFixes_BuildRayRoadLinkAndBldDump },
     };
 
     for (const auto& tc : kTests) {
         ++g_totalTests;
+        DWORD hStart = 0;
+        const bool hasHStart = (GetProcessHandleCount(GetCurrentProcess(), &hStart) != FALSE);
         printf("[RUN ] %s ...\n", tc.name);
         bool ok = tc.fn();
+        if (ok && HeapValidate(GetProcessHeap(), 0, nullptr) == FALSE) {
+            printf("[FAIL] %s: process heap corruption detected by HeapValidate!\n", tc.name);
+            ++g_failedAssertions;
+            ok = false;
+        }
+        ResetMockWorldMemory();
+        DWORD hEnd = 0;
+        if (hasHStart && GetProcessHandleCount(GetCurrentProcess(), &hEnd) != FALSE && hEnd > hStart + 8u) {
+            printf("[WARN] %s: handle count increased +%llu (%lu -> %lu)\n",
+                   tc.name, static_cast<unsigned long long>(hEnd - hStart),
+                   static_cast<unsigned long>(hStart), static_cast<unsigned long>(hEnd));
+        }
         if (ok) {
             ++g_passedTests;
             printf("[PASS] %s\n", tc.name);
         } else {
             printf("[FAIL] %s\n", tc.name);
         }
-        ResetMockWorldMemory();
     }
 
     ResetMockWorldMemory();
+
+    DWORD handlesAfter = 0;
+    if (hasBaselineHandles && GetProcessHandleCount(GetCurrentProcess(), &handlesAfter) != FALSE) {
+        const long long handleDelta = static_cast<long long>(handlesAfter) - static_cast<long long>(handlesBefore);
+        printf("[CHK ] Process handles: before=%lu, after=%lu, delta=%lld\n",
+               static_cast<unsigned long>(handlesBefore),
+               static_cast<unsigned long>(handlesAfter),
+               handleDelta);
+        if (handlesAfter > handlesBefore + 24u) {
+            printf("[FAIL] Handle leak detected across test suites: delta=%lld (> 24)\n", handleDelta);
+            ++g_failedAssertions;
+        }
+    }
 
     // Cleanup temporary test directory
     if (g_mockBaseDir[0]) {
@@ -139,6 +191,5 @@ int main()
     printf("================================================================\n");
 
     int code = (g_passedTests == g_totalTests && g_failedAssertions == 0) ? 0 : 1;
-    ExitProcess(code);
     return code;
 }

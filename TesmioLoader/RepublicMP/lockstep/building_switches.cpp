@@ -168,14 +168,14 @@ static void ScanBuildingRangesBatchPod(
             cur = idx;
             if (rc + maxPerBld > maxRanges) break;
             const U64 b = list[idx];
-            if (!b) continue;
+            if (!IsPointerLikeX64(b)) continue;
+            const U64* sv = (const U64*)(b + SLOTS_OFFSET);
+            const U64 sb = sv[0];
+            const U64 se = sv[1];
             outRanges[rc] = { b, KIND_BUILDING, 0, b, BUILDING_BYTES, 0, tb };
             outSpans[rc] = { (const void*)b, tb, BUILDING_BYTES };
             ++rc;
             tb += BUILDING_BYTES;
-            const U64* sv = (const U64*)(b + SLOTS_OFFSET);
-            const U64 sb = sv[0];
-            const U64 se = sv[1];
             if (!sb || se < sb || ((se - sb) % SLOT_BYTES) != 0) continue;
             const unsigned slotCount = (unsigned)((se - sb) / SLOT_BYTES);
             if (slotCount > MAX_SLOTS) continue;

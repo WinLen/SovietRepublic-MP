@@ -16,6 +16,8 @@ Checks:
   5. Exact x64 register/stack/displacement contracts (BUY_PRESS_SITE + 0x422E60,
      DEPOT_MARK_RETURN + 0x2CE7F0, CountPopulation, FillingrStart)
   6. Exhaustive .text scan for E8/E9 calls to CITIZEN_INIT_RVA (0x865C00)
+  7. MSVC x64 decorated IAT ABI validator across all C3DDLL64.dll PatchIat & IMPORT_*_RVA bindings
+  8. Struct-offset anchor checks (41 WORLD/BLD/VEH/ORBIT offsets vs .text opcodes & displacements)
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import os
 import re
 import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -526,6 +528,7 @@ class ExtractedContracts:
     presentation_sites: List[Tuple[int, str]]
     iat_literals: List[Tuple[int, str, int]]  # (rva, rel_file, line_no)
     session_citizen_init_sites: Set[int]
+    global_env: Dict[str, int] = field(default_factory=dict)
 
 
 def extract_byte_arrays(clean_src: str, env: Dict[str, int], include_static: bool = True) -> Dict[str, bytes]:
@@ -634,6 +637,7 @@ def extract_all_contracts(tesmio_dir: Path) -> ExtractedContracts:
         presentation_sites=[],
         iat_literals=[],
         session_citizen_init_sites=set(),
+        global_env=global_env,
     )
 
     # Shared byte arrays: headers + non-static external-linkage arrays in .cpp (e.g. local_builds.cpp kRoadCommitExpect)
@@ -1419,6 +1423,423 @@ def check_6_citizen_init_coverage(pe: PeFile, contracts: ExtractedContracts) -> 
 
 
 # ---------------------------------------------------------------------------
+# Check 7 (MSVC x64 Decorated IAT ABI) & Check 8 (Struct-Offset Anchors)
+# ---------------------------------------------------------------------------
+
+def _consume_msvc_name_or_template(s: str, pos: int) -> int:
+    # Qualified name ends at @@ or at a nested scope backref @<digit>@ (e.g. FRAGMENT@1@)
+    m = re.search(r"@@|@\d@", s[pos:])
+    return pos + m.end() if m else len(s)
+
+
+def _decode_msvc_type(s: str, pos: int, backrefs: List[str], record_backref: bool = True) -> Tuple[str, int, str]:
+    """Return (abi_class, next_pos, canonical_token).
+    abi_class is one of: VOID, BOOL, INT, PTR, XMM, VARARG.
+    """
+    if pos >= len(s):
+        raise ValueError(f"Unexpected end of mangled type in '{s}'")
+    ch = s[pos]
+    if ch in "0123456789":
+        idx = int(ch)
+        if idx >= len(backrefs):
+            raise ValueError(f"Backref '{ch}' out of range in '{s}' (table={backrefs})")
+        ref_tok = backrefs[idx]
+        # Re-classify canonical referenced token without adding a duplicate backref entry
+        cls, _, _ = _decode_msvc_type(ref_tok, 0, backrefs, record_backref=False)
+        return cls, pos + 1, ref_tok
+
+    if ch == "X":
+        return "VOID", pos + 1, "X"
+    if ch in "HIJK":
+        return "INT", pos + 1, ch
+    if ch == "M" or ch == "N":
+        return "XMM", pos + 1, ch
+    if ch == "_":
+        if pos + 1 >= len(s):
+            raise ValueError(f"Truncated '_' type in '{s}'")
+        sub = s[pos:pos + 2]
+        if sub == "_N":
+            return "BOOL", pos + 2, sub
+        if sub in ("_J", "_K", "_W"):
+            return "INT", pos + 2, sub
+        raise ValueError(f"Unsupported '_' type '{sub}' in '{s}'")
+    if ch == "Z":
+        return "VARARG", pos + 1, "Z"
+
+    # Multi-char types recorded in MSVC parameter backref table
+    if ch in ("V", "U", "T"):  # struct/class/union passed by value
+        end = _consume_msvc_name_or_template(s, pos + 1)
+        tok = s[pos:end]
+        if record_backref and tok not in backrefs:
+            backrefs.append(tok)
+        # In x64 ABI, structs != 1/2/4/8 bytes (e.g. C3DVECTOR3=12B, C3DVECTOR4=16B, C3DRECT=16B) pass via pointer in GPR.
+        return "PTR", end, tok
+
+    if ch == "?":
+        # Return-value ?A[VUT]<Name>@@ or CV-qualified ?A...
+        if s[pos:pos + 2] == "?A" and pos + 2 < len(s) and s[pos + 2] in "VUT":
+            end = _consume_msvc_name_or_template(s, pos + 3)
+            tok = s[pos:end]
+            return "UDT_RET", end, tok
+        raise ValueError(f"Unsupported '?' type at {pos} in '{s}'")
+
+    if s[pos:pos + 2] in ("PE", "PA", "AE", "QE"):
+        # Pointer / reference: P E [A|B|C|D] <pointee> or Q E ...
+        p = pos + 2
+        if p < len(s) and s[p] in "ABCD":
+            p += 1
+        # Decode pointee without polluting parameter backrefs on primitives inside pointer
+        if p < len(s) and s[p] in "0123456789":
+            p += 1
+        elif p < len(s) and s[p] == "_":
+            p += 2
+        elif p < len(s) and s[p] in "VUT":
+            p = _consume_msvc_name_or_template(s, p + 1)
+        elif p < len(s) and s[p] in "XHIJKMNDF":
+            p += 1
+        elif p < len(s) and s[p:p + 2] == "AV" or s[p:p + 2] == "BV":
+            p = _consume_msvc_name_or_template(s, p + 2)
+        else:
+            p += 1
+        tok = s[pos:p]
+        if record_backref and tok not in backrefs:
+            backrefs.append(tok)
+        return "PTR", p, tok
+
+    if ch in "AE" and pos + 1 < len(s):
+        p = pos + 1
+        if s[p] in "VUT":
+            p = _consume_msvc_name_or_template(s, p + 1)
+        else:
+            p += 1
+        tok = s[pos:p]
+        if record_backref and tok not in backrefs:
+            backrefs.append(tok)
+        return "PTR", p, tok
+
+    raise ValueError(f"Unsupported mangled type token at '{s[pos:]}' in '{s}'")
+
+
+def decode_msvc_x64_mangled(sym: str) -> Tuple[str, List[str], bool]:
+    """Decode MSVC x64 C++ mangled symbol into (ret_abi_class, param_abi_classes, is_variadic)."""
+    idx = sym.find("@@")
+    if not sym.startswith("?") or idx < 0:
+        raise ValueError(f"Not an MSVC C++ mangled symbol: {sym}")
+    rest = sym[idx + 2:]
+    if rest.startswith(("QEAA", "UEAA", "AEAA", "QEBA", "AEBA")):
+        has_this = True
+        sig = rest[4:]
+    elif rest.startswith(("YA", "SA")):
+        has_this = False
+        sig = rest[2:]
+    else:
+        raise ValueError(f"Unsupported calling/method qualifier '{rest}' in '{sym}'")
+
+    backrefs: List[str] = []
+    ret_cls, pos, _ = _decode_msvc_type(sig, 0, backrefs, record_backref=False)
+    params: List[str] = []
+    if has_this:
+        params.append("PTR")  # this in RCX
+    if ret_cls == "UDT_RET":
+        # Non-scalar UDT return: hidden out-ptr in RDX, returns out-ptr in RAX (PTR)
+        params.append("PTR")
+        ret_cls = "PTR"
+
+    is_variadic = False
+    if pos < len(sig) and sig[pos] == "X":
+        # Member or free function taking (void)
+        pos += 1
+    else:
+        while pos < len(sig):
+            ch = sig[pos]
+            if ch == "@":
+                pos += 1
+                break
+            if ch == "Z":
+                pos += 1
+                if pos == len(sig):
+                    break
+            p_cls, pos, _ = _decode_msvc_type(sig, pos, backrefs, record_backref=True)
+            if p_cls == "VARARG":
+                is_variadic = True
+                break
+            params.append(p_cls)
+    return ret_cls, params, is_variadic
+
+
+def _classify_cpp_type(t: str) -> str:
+    s = re.sub(r"\s+", " ", t.strip())
+    if s == "...":
+        return "VARARG"
+    if s == "void":
+        return "VOID"
+    if "*" in s or "[" in s:
+        return "PTR"
+    # Strip qualifiers
+    base = re.sub(r"\b(?:const|volatile|struct|enum|class)\b", "", s)
+    base = re.sub(r"\s+", " ", base).strip()
+    if base in ("bool", "unsigned char", "signed char", "char", "uint8_t", "int8_t", "BYTE", "BOOLEAN"):
+        return "BOOL"
+    if base in ("int", "unsigned", "unsigned int", "long", "unsigned long", "int32_t", "uint32_t",
+                "short", "unsigned short", "int16_t", "uint16_t", "size_t", "uintptr_t", "__int64",
+                "unsigned __int64", "long long", "unsigned long long", "int64_t", "uint64_t", "DWORD", "ULONG"):
+        return "INT"
+    if base in ("float", "double"):
+        return "XMM"
+    if re.search(r"\(\s*\*\s*\)", s):
+        return "PTR"
+    raise ValueError(f"Unrecognized C++ ABI type '{t}'")
+
+
+def _parse_cpp_typedef_or_fn(src: str, name: str, kind: str) -> Tuple[str, List[str], bool]:
+    if kind == "typedef":
+        pat = re.compile(
+            rf"typedef\s+([A-Za-z0-9_\s\*]+?)\s*\(\s*(?:__[A-Za-z0-9_]+\s*)?\*\s*{re.escape(name)}\s*\)\s*\(([^;]*)\)\s*;"
+        )
+    else:
+        pat = re.compile(
+            rf"\b(?:static\s+)?([A-Za-z0-9_\s\*]+?)\s+(?:__[A-Za-z0-9_]+\s+)?{re.escape(name)}\s*\(([^)]*)\)"
+        )
+    m = pat.search(src)
+    if not m:
+        raise ValueError(f"Could not locate C++ {kind} '{name}'")
+    ret_raw = re.sub(r"\b(?:__declspec\s*\([^)]*\)|static|inline)\b", "", m.group(1)).strip()
+    ret_cls = _classify_cpp_type(ret_raw)
+    args_str = m.group(2).strip()
+    params: List[str] = []
+    is_variadic = False
+    if args_str and args_str != "void":
+        for a in split_top_level_commas(args_str):
+            a_s = a.strip()
+            if a_s == "...":
+                is_variadic = True
+                continue
+            # Strip trailing identifier name if present (e.g. "const float* pos" vs "const float*" vs "const float pos[3]")
+            a_arr = re.match(r"^(.*\S)\s+[A-Za-z_][A-Za-z0-9_]*\s*(\[[^\]]*\])?$", a_s)
+            if a_arr and "*" not in a_s.split()[-1]:
+                # Keep array decay "[3]" if present
+                t_only = a_arr.group(1) + ("*" if a_arr.group(2) else "")
+            else:
+                t_only = a_s
+            params.append(_classify_cpp_type(t_only))
+    return ret_cls, params, is_variadic
+
+
+def _check_one_abi_binding(mangled_sym: str, cpp_ret: str, cpp_params: List[str], cpp_var: bool, desc: str) -> Optional[str]:
+    exp_ret, exp_params, exp_var = decode_msvc_x64_mangled(mangled_sym)
+    if cpp_var != exp_var:
+        return f"{desc} ({mangled_sym}): variadic mismatch (cpp={cpp_var}, mangled={exp_var})"
+    if len(cpp_params) != len(exp_params):
+        return f"{desc} ({mangled_sym}): param count mismatch (cpp={len(cpp_params)} {cpp_params}, mangled={len(exp_params)} {exp_params})"
+    # Normalize INT/BOOL return vs PTR return strictly: pointers must match PTR; VOID matches VOID; XMM matches XMM.
+    def compat(a: str, b: str, is_param: bool) -> bool:
+        if a == b:
+            return True
+        if a in ("INT", "BOOL") and b in ("INT", "BOOL"):
+            return True
+        # Note: PTR vs BOOL/INT is STRICTLY rejected (catches unsigned char vs const char*!)
+        if not is_param and a in ("PTR",) and b in ("PTR",):
+            return True
+        return False
+    if not compat(cpp_ret, exp_ret, False):
+        return f"{desc} ({mangled_sym}): return ABI mismatch (cpp={cpp_ret}, mangled={exp_ret})"
+    for idx, (ca, ea) in enumerate(zip(cpp_params, exp_params), 1):
+        if not compat(ca, ea, True):
+            return f"{desc} ({mangled_sym}): param #{idx} ABI mismatch (cpp={ca}, mangled={ea})"
+    return None
+
+
+def verify_check7_negative_self_test() -> Tuple[bool, str]:
+    bad_src = "typedef bool (__fastcall* FnPlaySound2DBad)(void* mgr, const char* name, unsigned char loop, float vol, unsigned char badTag);"
+    cpp_ret, cpp_params, cpp_var = _parse_cpp_typedef_or_fn(bad_src, "FnPlaySound2DBad", "typedef")
+    err = _check_one_abi_binding("?PlaySound2D@C3D_SOUNDMANAGER@@QEAA_NPEAD_NM0@Z", cpp_ret, cpp_params, cpp_var, "self_test")
+    if err is None or "param #5 ABI mismatch" not in err:
+        return False, f"Check 7 negative self-test FAILED to catch bad 5th param! err={err!r}"
+    return True, f"Negative ABI self-test caught simulated bug cleanly ({err})"
+
+
+def check_7_iat_abi(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]:
+    rep_dir = tesmio_dir / "RepublicMP"
+    iat_syms = {sym.split("!", 1)[1] for sym in pe.iat_map.values() if "!" in sym}
+    errors: List[str] = []
+
+    # (rel_cpp_path, mangled_symbol, kind='typedef'|'fn', identifier)
+    bindings: List[Tuple[str, str, str, str]] = [
+        ("determinism/determinism.cpp", "?C3DRandom_Int@@YAII@Z", "typedef", "RandIntFn"),
+        ("determinism/determinism.cpp", "?C3DRandom_Float@@YAMMM@Z", "typedef", "RandFloatFn"),
+        ("determinism/determinism.cpp", "?C3DRandom_Double@@YANNN@Z", "typedef", "RandDoubleFn"),
+        ("determinism/determinism.cpp", "?C3DRandom_Start@@YAXXZ", "typedef", "RandStartFn"),
+        ("determinism/determinism.cpp", "?Stop@C3D_TIMER@@QEAAXXZ", "typedef", "TimerStopFn"),
+        ("determinism/determinism.cpp", "?Start@C3D_TIMER@@QEAAXXZ", "typedef", "TimerStopFn"),
+        ("determinism/determinism.cpp", "?GetKeyDown@C3D_INPUT@@QEAA_NH@Z", "typedef", "GetKeyDownFn"),
+        ("determinism/sim_patches.cpp", "?SaveOriginalValues@C3D_MATERIAL@@QEAAXXZ", "typedef", "C3dSaveOriginalValuesFn"),
+        ("determinism/sim_patches.cpp", "?ChangeValuesTo@C3D_MATERIAL@@QEAAXVC3DVECTOR4@@@Z", "typedef", "C3dChangeValuesToFn"),
+        ("determinism/sim_patches.cpp", "?RestoreOriginalValues@C3D_MATERIAL@@QEAAXXZ", "typedef", "C3dRestoreOriginalValuesFn"),
+        ("determinism/held_frame.cpp", "?GetFragment@C3D_BUILDING@@QEAAPEAUFRAGMENT@1@HH@Z", "typedef", "FragmentFn"),
+        ("determinism/held_frame.cpp", "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z", "typedef", "GetNodeFn"),
+        ("determinism/held_frame.cpp", "?GetPosition@C3D_NODE@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "PositionFn"),
+        ("determinism/held_frame.cpp", "?GetZDistance@C3D_CAMERA@@QEAAMPEAVC3DVECTOR3@@@Z", "typedef", "ZDistanceFn"),
+        ("game/input_block.cpp", "?GetMouseLeftPress@C3D_INPUT@@QEAA_NXZ", "typedef", "BoolNoArgFn"),
+        ("game/input_block.cpp", "?GetMouseLeftPressAOff@C3D_INPUT@@QEAA_NXZ", "typedef", "BoolNoArgFn"),
+        ("game/input_block.cpp", "?GetMouseLeftDown@C3D_INPUT@@QEAA_NXZ", "typedef", "BoolNoArgFn"),
+        ("game/input_block.cpp", "?GetMouseRightPress@C3D_INPUT@@QEAA_NXZ", "typedef", "BoolNoArgFn"),
+        ("game/input_block.cpp", "?GetMouseRightPressAOff@C3D_INPUT@@QEAA_NXZ", "typedef", "BoolNoArgFn"),
+        ("game/input_block.cpp", "?GetMouseRightDown@C3D_INPUT@@QEAA_NXZ", "typedef", "BoolNoArgFn"),
+        ("game/input_block.cpp", "?GetMouseMiddleDown@C3D_INPUT@@QEAA_NXZ", "typedef", "BoolNoArgFn"),
+        ("game/input_block.cpp", "?GetKeyDown@C3D_INPUT@@QEAA_NH@Z", "typedef", "BoolIntFn"),
+        ("game/input_block.cpp", "?GetKeyPress@C3D_INPUT@@QEAA_NH@Z", "typedef", "BoolIntFn"),
+        ("game/input_block.cpp", "?CommonInterfaceGetButtonDown@C3D_INPUT@@QEAA_NPEAD@Z", "typedef", "BoolStrFn"),
+        ("game/input_block.cpp", "?CommonInterfaceGetButtonPress@C3D_INPUT@@QEAA_NPEAD@Z", "typedef", "BoolStrFn"),
+        ("game/input_block.cpp", "?CommonInterfaceGetAxisValue@C3D_INPUT@@QEAAMPEADPEAHMM@Z", "typedef", "AxisValueFn"),
+        ("game/input_block.cpp", "?GetMouseRelative@C3D_INPUT@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "VecFn"),
+        ("game/input_block.cpp", "?GetMouseSolid@C3D_INPUT@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "VecFn"),
+        ("game/input_block.cpp", "?GetMouseSolidWithInvZoom@C3D_INPUT@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "VecFn"),
+        ("game/imgui_hook.cpp", "?GetMouseSolid@C3D_INPUT@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "FnTestbedGetMousePos"),
+        ("lockstep/commands.cpp", "?PlaySound2D@C3D_SOUNDMANAGER@@QEAA_NPEAD_NM0@Z", "fn", "Commands_OnPlaySound2D"),
+        ("lockstep/commands.cpp", "?PlaySound3D@C3D_SOUNDMANAGER@@QEAA_NPEADVC3DVECTOR3@@_NM@Z", "fn", "Commands_OnPlaySound3D"),
+        ("lockstep/purchase.cpp", "?GetValueExist@C3D_CONFIGURATOR@@QEAA_NPEAD@Z", "typedef", "FnHasSound"),
+        ("lockstep/purchase.cpp", "?GetValueString@C3D_CONFIGURATOR@@QEAAPEADPEAD@Z", "typedef", "FnGetSound"),
+        ("lockstep/purchase.cpp", "?PlaySound2D@C3D_SOUNDMANAGER@@QEAA_NPEAD_NM0@Z", "typedef", "FnPlaySound2D"),
+        ("ui/native_menu.cpp", "?CreateManagedTexture@C3D_MIDDLEPOINT@@QEAAPEAVC3DAPI_TEXTURE@@PEBD@Z", "typedef", "FnCreateManagedTex"),
+        ("ui/native_menu.cpp", "?PrintLeftUnicode@C3D_FONTMANAGER@@QEAAXPEAVC3D_FONT@@MMKPEB_WZZ", "typedef", "FnDrawTextFmt"),
+        ("ui/native_menu.cpp", "?DrawFrom9Patch@C3D_PANEL2D@@QEAAXUC3DRECT@@MMMMMM@Z", "typedef", "FnDrawBox"),
+        ("ui/native_menu.cpp", "?Draw@C3D_PANEL2D@@QEAAXMMMMM_N@Z", "typedef", "FnPanelDraw"),
+        ("ui/native_menu.cpp", "?GetMouseSolid@C3D_INPUT@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "FnGetMousePos"),
+        ("ui/native_menu.cpp", "?GetClipHeightOffsetRealWithZoom@C3D_PANEL2D@@QEAAMXZ", "typedef", "FnGetGuiYOff"),
+        ("ui/native_menu.cpp", "?GetValueExist@C3D_CONFIGURATOR@@QEAA_NPEAD@Z", "typedef", "FnHasSound"),
+        ("ui/native_menu.cpp", "?GetValueString@C3D_CONFIGURATOR@@QEAAPEADPEAD@Z", "typedef", "FnGetSound"),
+        ("ui/native_menu.cpp", "?PlaySound2D@C3D_SOUNDMANAGER@@QEAA_NPEAD_NM0@Z", "typedef", "FnPlaySound2D"),
+        ("session/two_states/two_states_overlay.cpp", "?CalculateView@C3D_CAMERA@@QEAAXPEAVC3DMATRIX@@0@Z", "typedef", "CalcViewFn"),
+        ("session/two_states/two_states_overlay.cpp", "?CalculateFinal@C3D_CAMERA@@QEAAXXZ", "typedef", "CalcFinalFn"),
+        ("session/two_states/two_states_internal.h", "?CollisionTerrainHeightOverPoint@C3D_TERRAIN@@QEAAMVC3DVECTOR3@@@Z", "typedef", "CollisionTerrainHeightFn"),
+        ("session/two_states/two_states_sim_hooks.cpp", "?GetTerrainBoundaryXMin@C3D_TERRAIN@@QEAAMXZ", "typedef", "TerrainBoundaryFn"),
+        ("session/two_states/two_states_sim_hooks.cpp", "?GetTerrainBoundaryXMax@C3D_TERRAIN@@QEAAMXZ", "typedef", "TerrainBoundaryFn"),
+        ("session/two_states/two_states_sim_hooks.cpp", "?GetTerrainBoundaryZMin@C3D_TERRAIN@@QEAAMXZ", "typedef", "TerrainBoundaryFn"),
+        ("session/two_states/two_states_sim_hooks.cpp", "?GetTerrainBoundaryZMax@C3D_TERRAIN@@QEAAMXZ", "typedef", "TerrainBoundaryFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?CollisionTerrainHeightOverPoint@C3D_TERRAIN@@QEAAMVC3DVECTOR3@@@Z", "typedef", "HeightOverPointFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditRaiseLower@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@MMMM_N@Z", "typedef", "RaiseLowerFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditRaiseLowerAngleLimit@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@MMMM_NM@Z", "typedef", "RaiseLowerAngleFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditRaiseLowerAngleLimitGetCost@C3D_TERRAIN@@QEAAMVC3DVECTOR3@@MMMM_N@Z", "typedef", "RaiseLowerAngleCostFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditSmooth@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@MMM_N@Z", "typedef", "Vec3F3BoolFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditLevel@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@MMM_N@Z", "typedef", "Vec3F3BoolFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditToHeight@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@0MMM_N@Z", "typedef", "ToHeightFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditSmoothWithLimits@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@MMMMMMMMM@Z", "typedef", "SmoothLimitsFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditMask@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@HMMHH_N@Z", "typedef", "MaskFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditMaskGen@C3D_TERRAIN@@QEAAXHMMMMMM@Z", "typedef", "MaskGenFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?EditMaskGenClear@C3D_TERRAIN@@QEAAXH@Z", "typedef", "MaskGenClearFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?HeightmapTextureOpen@C3D_TERRAIN@@QEAAXXZ", "typedef", "VoidFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?HeightmapTextureClose@C3D_TERRAIN@@QEAAXXZ", "typedef", "VoidFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?MaskTextureOpen@C3D_TERRAIN@@QEAAXXZ", "typedef", "VoidFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?MaskTextureClose@C3D_TERRAIN@@QEAAXXZ", "typedef", "VoidFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?RegenerateCollisionDataSoviet@C3D_TERRAIN@@QEAAXXZ", "typedef", "VoidFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?RegenerateCollisionNormalDataSoviet@C3D_TERRAIN@@QEAAXXZ", "typedef", "VoidFn"),
+        ("world_sync/terrain/terrain_hook.cpp", "?SetTerrainHeight@C3D_TERRAIN@@QEAAXM@Z", "typedef", "SetHeightFn"),
+    ]
+
+    src_cache: Dict[str, str] = {}
+    covered_syms = {b[1] for b in bindings}
+
+    # Ensure no C3D_ mangled string literal in PatchIat across RepublicMP is left unvalidated
+    for p in sorted(rep_dir.rglob("*.cpp")):
+        if any(x in p.parts for x in ("tests", "third_party")):
+            continue
+        txt = strip_cpp_comments(join_line_continuations(p.read_text(encoding="utf-8", errors="replace")))
+        for m in re.finditer(r'"(\?[^"]+@@[^"]+)"', txt):
+            sym = m.group(1)
+            if sym not in covered_syms:
+                errors.append(f"Unvalidated C++ mangled symbol literal {sym} in {p.relative_to(rep_dir)}")
+
+    for rel, sym, kind, ident in bindings:
+        if sym not in iat_syms:
+            errors.append(f"IAT missing decorated symbol {sym} (bound at {rel}:{ident})")
+            continue
+        if rel not in src_cache:
+            src_cache[rel] = strip_cpp_comments(join_line_continuations((rep_dir / rel).read_text(encoding="utf-8", errors="replace")))
+        try:
+            c_ret, c_params, c_var = _parse_cpp_typedef_or_fn(src_cache[rel], ident, kind)
+            err = _check_one_abi_binding(sym, c_ret, c_params, c_var, f"{rel}:{ident}")
+            if err:
+                errors.append(err)
+        except Exception as exc:
+            errors.append(f"{rel}:{ident} ({sym}): {exc}")
+
+    if errors:
+        return False, "; ".join(errors[:5]) + (f" (+{len(errors) - 5} more)" if len(errors) > 5 else "")
+    return True, f"All {len(bindings)} MSVC x64 decorated IAT bindings verified across {len(src_cache)} source files"
+
+
+def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> Tuple[bool, str]:
+    anchors = [
+        ("WORLD_ORBIT_CLOCK_OFFSET",          0x41D284, "f30f5846",   1),
+        ("WORLD_ORBITS_VEC_OFFSET",           0x41D2AE, "482b4e",     1),
+        ("WORLD_USD_OFFSET",                  0x852D07, "66450f2f96", 4),
+        ("WORLD_RUB_OFFSET",                  0x852D19, "66450f2f8e", 4),
+        ("WORLD_DAY_OFFSET",                  0x1C0F9D, "492b86",     4),
+        ("WORLD_YEAR_OFFSET",                 0x1C2EB4, "8b81",       4),
+        ("WORLD_RESOURCES_OFFSET",            0x84DB77, "498b86",     4),
+        ("WORLD_OPEN_WINDOWS_BEGIN_OFFSET",   0x84D7CC, "488b81",     4),
+        ("WORLD_LOANS_OFFSET",                0x31853F, "492b8b",     4),
+        ("WORLD_MISSION_CONTROL_BLD_PTR_OFF", 0x1BA1EE, "4989be",     4),
+        ("WORLD_BUILDINGS_OFFSET",            0x1C45C0, "492b87",     4),
+        ("WORLD_CONSTRUCTIONS_OFFSET",        0x13B418, "492b87",     4),
+        ("WORLD_CITIZENS_OFFSET",             0x175501, "492b96",     4),
+        ("WORLD_LINES_OFFSET",                0x1C37DF, "488b89",     4),
+        ("WORLD_VEHICLES_OFFSET",             0x158F51, "482b8f",     4),
+        ("WORLD_VEHICLE_TYPES_OFFSET",        0x850BED, "492b8e",     4),
+        ("BLD_TYPE_OFFSET",                   0x00AB95, "488b82",     4),
+        ("OBJ_POS_OFFSET",                    0x005433, "c783",       4),
+        ("BLD_TYPE_CAT_OFF",                  0x78EA94, "83b8",       4),
+        ("BLD_ANIM_FRAME_OFFSET",             0x005503, "c783",       4),
+        ("BLD_PROGRESS_OFFSET",               0x165B9E, "f30f1096",   4),
+        ("BLD_STOPPED_OFFSET",                0x16C34F, "4038bb",     4),
+        ("BLD_STORAGE_OFFSET",                0x164E46, "4d8d82",     4),
+        ("BLD_WORKERS_OFFSET",                0x165210, "482b83",     4),
+        ("BLD_LAUNCH_PAD_ORBIT_TYPE_OFF",     0x78F073, "83bf",       4),
+        ("BLD_PRODUCED_OFFSET",               0x164525, "418b86",     4),
+        ("BLD_CORRIDOR_LOCK_VEH_OFFSET",      0x698F4A, "4889b0",     4),
+        ("VEH_CARGO_OFFSET",                  0x40420A, "488d9f",     4),
+        ("VEH_CUR_BLD_OFFSET",                0x692E8C, "4883b9",     4),
+        ("VEH_BAY_TARGET_BLD_OFFSET",         0x69A074, "488bb9",     4),
+        ("VEH_FUEL_OFFSET",                   0x691DDA, "f30f1087",   4),
+        ("VEH_SCHED_IDX_OFFSET",              0x6AF151, "c783",       4),
+        ("VEH_SPEED_OFFSET",                  0x690176, "410f10b6",   4),
+        ("VEH_POS_OFFSET",                    0x0C45E1, "f20f118d",   4),
+        ("VEH_TYPE_PTR_OFFSET",               0x404305, "488b87",     4),
+        ("VEH_ORBIT_INDEX_OFFSET",            0x4042FA, "48c787",     4),
+        ("VEH_TARGET_ORBIT_INDEX_OFFSET",     0x695F2E, "4c638e",     4),
+        ("VEH_ROCKET_PROGRESS_OFFSET",        0x403FBE, "c787",       4),
+        ("VEH_TYPE_CATEGORY_OFFSET",          0x40430C, "83b8",       4),
+        ("VEH_TYPE_SPACE_ORBIT_OFFSET",       0x314355, "83bb",       4),
+        ("VEH_TYPE_SPACE_REENTRY_OFFSET",     0x69295D, "ff80",       4),
+        ("WORLD_MOUSE_RAY_OFFSET",            0x3E39BD, "f3410f1097", 4),
+        ("CURSOR_X_OFFSET",                   0x3E38F9, "f3410f1087", 4),
+        ("WORLD_PICK_MODE_A_OFFSET",          0x3E390B, "4180bf",     4),
+        ("WORLD_PICK_MODE_B_OFFSET",          0x3E3B36, "4138bf",     4),
+    ]
+    errors: List[str] = []
+    for macro, insn_rva, pfx_hex, disp_sz in anchors:
+        if macro not in contracts.global_env:
+            errors.append(f"Missing macro {macro} in ExtractedContracts.global_env")
+            continue
+        expected_val = contracts.global_env[macro]
+        pfx = bytes.fromhex(pfx_hex)
+        b = pe.read_rva(insn_rva, len(pfx) + disp_sz)
+        if not b or not b.startswith(pfx):
+            errors.append(
+                f"{macro} @0x{insn_rva:X}: prefix mismatch (got {b.hex() if b else '<OOB>'}, expected {pfx_hex}...)"
+            )
+            continue
+        actual_val = struct.unpack_from("<B" if disp_sz == 1 else "<i", b, len(pfx))[0]
+        if actual_val != expected_val:
+            errors.append(
+                f"{macro} @0x{insn_rva:X}: PE disp=0x{actual_val:X} != macro 0x{expected_val:X}"
+            )
+    if errors:
+        return False, "; ".join(errors[:5]) + (f" (+{len(errors) - 5} more)" if len(errors) > 5 else "")
+    return True, f"All {len(anchors)} core struct-offset anchors matched SOVIET64.exe .text displacements"
+
+
+# ---------------------------------------------------------------------------
 # Entry Point
 # ---------------------------------------------------------------------------
 
@@ -1451,12 +1872,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Verify RepublicMP binary, IAT, hook, and register contracts.")
     parser.add_argument("--exe", help="Path to SOVIET64.exe (or set SOVIET64_EXE env var)")
     parser.add_argument("--require-exe", action="store_true", help="Fail if SOVIET64.exe is not found")
+    parser.add_argument("--self-test", action="store_true", help="Run Check 7 negative ABI self-test")
     args = parser.parse_args(argv)
 
     tesmio_dir = Path(__file__).resolve().parent
     contracts = extract_all_contracts(tesmio_dir)
 
     all_ok = True
+    if args.self_test:
+        ok_st, msg_st = verify_check7_negative_self_test()
+        print(f"[{'PASS' if ok_st else 'FAIL'}] Check 7 Negative Self-Test: {msg_st}")
+        if not ok_st:
+            all_ok = False
+
     ok2, msg2 = check_2_collisions(contracts)
     print(f"[{'PASS' if ok2 else 'FAIL'}] Check 2 (Cross-Module Collisions): {msg2}")
     if not ok2:
@@ -1471,7 +1899,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.require_exe:
             print("[FAIL] SOVIET64.exe not found (--require-exe set).")
             return 1
-        print("[SKIP] SOVIET64.exe not found; skipped PE checks 1, 3, 4, 5, 6 (Check 2 still enforced).")
+        print("[SKIP] SOVIET64.exe not found; skipped PE checks 1, 3, 4, 5, 6, 7, 8 (Check 2 still enforced).")
         return 0 if all_ok else 1
 
     print(f"[INFO] Verifying against PE: {exe_path}")
@@ -1483,6 +1911,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("Check 4 (IAT 0x8Bxxxx Resolution)", lambda: check_4_iat_resolution(pe, contracts)),
         ("Check 5 (Register & Stack Contracts)", lambda: check_5_register_contracts(pe)),
         ("Check 6 (0x865C00 Call Coverage)", lambda: check_6_citizen_init_coverage(pe, contracts)),
+        ("Check 7 (MSVC Decorated IAT ABI)", lambda: check_7_iat_abi(pe, tesmio_dir)),
+        ("Check 8 (Struct-Offset Anchors)", lambda: check_8_struct_offset_anchors(pe, contracts)),
     ]
     for name, fn in checks:
         ok, msg = fn()

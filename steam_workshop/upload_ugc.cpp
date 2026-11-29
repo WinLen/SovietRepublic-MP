@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed RoutinesOk() self-collision with H_CreateVehicle at 0x403E60 (0x403E6F) restoring vehicle purchases on v1.2.0.9, and fixed DrainSenderAcks() over-reading coalesced MSG_STEP(5) after final ACK (invalid ACK 21474836480) causing save-transfer disconnects.",
+                "v%s (Protocol %d) - Fixed building placement camera/ray & keyboard desync (0x3E38B0/0x2D77C0), added reversed/geometric road-link edge fallback, fixed desync building-dump blind spots (workers/inertH), normalized SiteRand ASLR, and expanded E2E smoke/soak & binary verification.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

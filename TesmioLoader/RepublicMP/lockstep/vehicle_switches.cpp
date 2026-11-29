@@ -98,7 +98,7 @@ static void ScanVehicleSnapsBatchPod(
         for (; idx < count && sc < maxSnaps; ++idx) {
             cur = idx;
             const U64 vehicle = list[idx];
-            if (!vehicle) continue;
+            if (!IsPointerLikeX64(vehicle)) continue;
             Snap s = {};
             s.vehicle = vehicle;
             s.records[KIND_VEHICLE] = 1;
@@ -107,7 +107,7 @@ static void ScanVehicleSnapsBatchPod(
                 const U64* rv = (const U64*)(vehicle + kListAt[k]);
                 const U64 rb = rv[0];
                 const U64 re = rv[1];
-                if (!rb || re < rb || ((re - rb) % kRecordBytes[k]) != 0) continue;
+                if (!IsPointerLikeX64(rb) || re < rb || ((re - rb) % kRecordBytes[k]) != 0) continue;
                 const U64 recCount = (re - rb) / kRecordBytes[k];
                 if (recCount > MAX_RECORDS) continue;
                 s.records[k] = (unsigned)recCount;

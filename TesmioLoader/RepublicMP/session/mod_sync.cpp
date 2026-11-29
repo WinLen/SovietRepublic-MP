@@ -1368,6 +1368,29 @@ bool ModSync_IsDownloadActive()
     return g_downloadActive;
 }
 
+void ModSync_SetDownloadStateForTest(int totalCount, int completedCount, bool active)
+{
+    if (totalCount < 0) totalCount = 0;
+    if (totalCount > 128) totalCount = 128;
+    if (completedCount < 0) completedCount = 0;
+    if (completedCount > totalCount) completedCount = totalCount;
+
+    LockMods();
+    g_downloadItems.clear();
+    for (int i = 0; i < totalCount; ++i) {
+        DownloadItemTracker tracker = {};
+        tracker.id = 3000000000ULL + static_cast<uint64_t>(i);
+        _snprintf_s(tracker.title, sizeof(tracker.title), _TRUNCATE, "test_mod_%d", i);
+        tracker.bytesTotal = 1048576ULL;
+        tracker.bytesDownloaded = (i < completedCount) ? 1048576ULL : 524288ULL;
+        tracker.installed = (i < completedCount);
+        g_downloadItems.push_back(tracker);
+    }
+    g_downloadActive = active;
+    g_downloadAllCompleted = (totalCount > 0 && completedCount >= totalCount);
+    UnlockMods();
+}
+
 // ---------------------------------------------------------------------------
 // Plugin config serialization helpers
 // ---------------------------------------------------------------------------

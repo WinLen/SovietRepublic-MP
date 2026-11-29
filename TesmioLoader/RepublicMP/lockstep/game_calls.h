@@ -64,3 +64,7 @@ void GameCalls_SetSpaceActionFnsForTest(unsigned char (*hasReentry)(unsigned lon
                                         void (*setupDeorbit)(unsigned long long));
 bool GameCalls_InstallSpaceActionPatchesForTest(BYTE* testSpaceRelay);
 
+// Smoke testbed helper: finds an owned residential building with >= 2 free flats
+// and submits a lockstep CALL_INVITE_CITIZENS command for stateOwner.
+bool GameCalls_SubmitSmokeInviteCitizens(int stateOwner, unsigned mode, int* outFreeFlats);
+

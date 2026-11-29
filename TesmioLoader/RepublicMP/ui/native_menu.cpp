@@ -8,6 +8,7 @@
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../session/save_sync.h"
+#include "../session/smoke_driver.h"
 #include "../session/two_states.h"
 #include "../session/mod_sync.h"
 #include "../determinism/determinism.h"
@@ -131,6 +132,7 @@ static int g_sidebarCopiedBtnIdx = -1;
 void NativeMenu_Bind(const TsmHost* host)
 {
     TsmBind(host);
+    SmokeDriver_SetExeBase(g_exeBase);
 }
 
 bool NativeMenu_IsHostOnNextLoad(void)
@@ -2027,56 +2029,62 @@ static void TickTestbedAutomation(bool worldLoaded, int screenId, ImVec2 display
         }
     }
 
-    if (worldLoaded || screenId != 1 || SaveSync_GetState() != SESSION_IDLE) return;
-    ++s_menuReadyFrames;
-    if (s_autoHostPending && s_menuReadyFrames >= 45) {
-        s_autoHostPending = false;
-        TwoStates_MountSaveBank(true);
-        TwoStates_SetImportingSpSave(false);
-        char autoSaveName[128] = {};
-        if (TwoStates_GetLatestCoopSaveName(autoSaveName, sizeof(autoSaveName)) && autoSaveName[0]) {
-            g_hostOnNextLoad = true;
-            g_delegatedToLaunchScreen = false;
-            SetNativeMenuPage(NATIVE_PAGE_ROOT);
-            DiagLog_Printf("UI", "Dual-Window Testbed: auto-starting Host with latest Co-op save [%s]", autoSaveName);
-            TriggerLoadSave(autoSaveName);
-        } else {
-            DiagLog_Printf("UI", "Dual-Window Testbed: no Co-op save found for auto-host; opening Host menu");
-            SetNativeMenuPage(NATIVE_PAGE_HOST);
-        }
-    } else if (s_autoJoinPending && s_menuReadyFrames >= 45) {
-        if (SaveSync_IsLocalPcHostWaiting()) {
-            s_autoJoinPending = false;
-            strncpy_s(g_joinAddress, "127.0.0.1", _TRUNCATE);
-            DiagLog_Printf("UI", "Dual-Window Testbed: detected open Local PC Host -> auto-connecting to 127.0.0.1");
-            SaveSync_StartClient("127.0.0.1");
-        } else {
-            ImGui::SetNextWindowPos(ImVec2(displaySize.x - 16.0f, 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.14f, 0.10f, 0.07f, 0.95f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.75f, 0.25f, 0.95f));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
-            ImGuiWindowFlags wflags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
-                                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
-            if (ImGui::Begin("##RepublicMP_AutoJoinWait", nullptr, wflags)) {
-                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s",
-                                   Tr("Тестовый стенд: ожидание запуска окна Хоста (127.0.0.1)...",
-                                      "Testbed: waiting for Host window to open server (127.0.0.1)..."));
-                ImGui::SameLine();
-                if (ImGui::SmallButton(Tr("Отмена", "Cancel"))) {
-                    s_autoJoinPending = false;
-                }
-                if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
-                    ImGui::IsItemHovered()) {
-                    g_overlayHovered = true;
-                }
+    if (!worldLoaded && screenId == 1 && SaveSync_GetState() == SESSION_IDLE) {
+        ++s_menuReadyFrames;
+        if (s_autoHostPending && s_menuReadyFrames >= 45) {
+            s_autoHostPending = false;
+            TwoStates_MountSaveBank(true);
+            TwoStates_SetImportingSpSave(false);
+            char autoSaveName[128] = {};
+            const bool hasEnvSave = (GetEnvironmentVariableA("REPUBLICMP_AUTO_SAVE", autoSaveName, sizeof(autoSaveName)) > 0 &&
+                                     autoSaveName[0] != '\0');
+            if (hasEnvSave || (TwoStates_GetLatestCoopSaveName(autoSaveName, sizeof(autoSaveName)) && autoSaveName[0])) {
+                g_hostOnNextLoad = true;
+                g_delegatedToLaunchScreen = false;
+                SetNativeMenuPage(NATIVE_PAGE_ROOT);
+                DiagLog_Printf("UI", "Dual-Window Testbed: auto-starting Host with %s save [%s]",
+                               hasEnvSave ? "env" : "latest Co-op", autoSaveName);
+                TriggerLoadSave(autoSaveName);
+            } else {
+                DiagLog_Printf("UI", "Dual-Window Testbed: no Co-op save found for auto-host; opening Host menu");
+                SetNativeMenuPage(NATIVE_PAGE_HOST);
             }
-            ImGui::End();
-            ImGui::PopStyleVar(2);
-            ImGui::PopStyleColor(2);
+        } else if (s_autoJoinPending && s_menuReadyFrames >= 45) {
+            if (SaveSync_IsLocalPcHostWaiting()) {
+                s_autoJoinPending = false;
+                strncpy_s(g_joinAddress, "127.0.0.1", _TRUNCATE);
+                DiagLog_Printf("UI", "Dual-Window Testbed: detected open Local PC Host -> auto-connecting to 127.0.0.1");
+                SaveSync_StartClient("127.0.0.1");
+            } else {
+                ImGui::SetNextWindowPos(ImVec2(displaySize.x - 16.0f, 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+                ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.14f, 0.10f, 0.07f, 0.95f));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.75f, 0.25f, 0.95f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+                ImGuiWindowFlags wflags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                          ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
+                if (ImGui::Begin("##RepublicMP_AutoJoinWait", nullptr, wflags)) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s",
+                                       Tr("Тестовый стенд: ожидание запуска окна Хоста (127.0.0.1)...",
+                                          "Testbed: waiting for Host window to open server (127.0.0.1)..."));
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton(Tr("Отмена", "Cancel"))) {
+                        s_autoJoinPending = false;
+                    }
+                    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
+                        ImGui::IsItemHovered()) {
+                        g_overlayHovered = true;
+                    }
+                }
+                ImGui::End();
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor(2);
+            }
         }
     }
+
+    SmokeDriver_Tick(worldLoaded);
 }
 
 static void DrawLaunchScreenCoopBadge(int screenId, ImVec2 displaySize)

@@ -815,16 +815,28 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
     if (n <= 0) return;
     long long limit = (n > cap) ? cap : n;
     const unsigned long long seed = 0xcbf29ce484222325ull;
+    const bool allowSkipInert = onlyActive && (n > 128);
+    int dumped = 0;
+    int inertSkipped = 0;
+    unsigned long long inertH = seed;
     for (long long i = 0; i < limit; i++) {
         DesyncBldInfo info = {};
         if (!ReadDesyncBldRow(w, listOff, i, &info)) continue;
-        if (onlyActive && info.storageHash == seed && info.progress >= 0.9999f && info.produced == 0.0f) {
+        if (allowSkipInert && info.storageHash == seed && info.progress >= 0.9999f &&
+            info.produced == 0.0f && info.workers == 0) {
+            ++inertSkipped;
+            MixInt(inertH, (int)i);
+            MixInt(inertH, info.id);
+            MixInt(inertH, info.category);
             continue;
         }
         Logf("republicmp  DESYNC_DUMP[%s] t=%llu i=%lld id=%d cat=%d prog=%.4f prod=%.2f wrk=%lld storH=%016llX storSum=%.3f stor=[%s]",
              tag, tick, i, info.id, info.category, info.progress, info.produced, info.workers,
              info.storageHash, info.storageSum, info.storDetail);
+        ++dumped;
     }
+    Logf("republicmp  DESYNC_DUMP[%s_sum] t=%llu total=%lld dumped=%d inertSkipped=%d inertH=%016llX",
+         tag, tick, n, dumped, inertSkipped, inertH);
 }
 
 static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)

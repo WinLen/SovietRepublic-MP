@@ -91,7 +91,7 @@ static std::atomic<size_t> g_lastListScratchCap{ 0 };
 // A building's slot sources (false: unreadable or too many).
 static bool ReadSlots(U64 building, Slots& s)
 {
-    if (!building) {
+    if (!IsPointerLikeX64(building)) {
         s.building = 0;
         s.count = 0;
         return false;

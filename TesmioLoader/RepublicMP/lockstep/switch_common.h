@@ -113,7 +113,10 @@ static inline void SwitchCommon_CopySpanBatchPod(SwitchSpan* spans, size_t count
         __try {
             for (; idx < count; ++idx) {
                 cur = idx;
-                if (spans[idx].bytes == 0 || !spans[idx].src) continue;
+                if (spans[idx].bytes == 0 || !IsPointerLikeX64((uint64_t)(uintptr_t)spans[idx].src)) {
+                    spans[idx].bytes = 0;
+                    continue;
+                }
                 memcpy(dstBase + spans[idx].dstOffset, spans[idx].src, spans[idx].bytes);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {

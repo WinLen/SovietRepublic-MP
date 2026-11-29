@@ -2464,3 +2464,376 @@ bool Test_Stress_M9_2_Challenger1()
 {
     return Test_Stress_M9_2_Challenger1_Impl();
 }
+
+// ---------------------------------------------------------------------------
+// Suite #76: v1.8.6 Live Desync Root-Cause Fixes & Regression Coverage
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct V186UniversalMockState {
+    int calls;
+    bool throwSeh;
+    bool rayMatched;
+    bool eyeMatched;
+    bool keysZero;
+    bool lmbOk;
+    float midRay[3];
+    float midEye[3];
+    float expectCursor[3];
+};
+
+static V186UniversalMockState g_v186Mock = {};
+
+static void V186_MockUniversal(__int64 thisPtr, char* typeName, char p3, char p4,
+                               unsigned __int64 p5, unsigned int p6, char p7, char p8)
+{
+    (void)typeName; (void)p3; (void)p4; (void)p5; (void)p6; (void)p7; (void)p8;
+    ++g_v186Mock.calls;
+    const float* ray = reinterpret_cast<const float*>(thisPtr + WORLD_MOUSE_RAY_OFFSET);
+    const float* eye = reinterpret_cast<const float*>(g_mockExeBuffer + CAMERA_EYE_RVA);
+    memcpy(g_v186Mock.midRay, ray, sizeof(g_v186Mock.midRay));
+    memcpy(g_v186Mock.midEye, eye, sizeof(g_v186Mock.midEye));
+    g_v186Mock.rayMatched =
+        (fabsf(ray[0] - g_v186Mock.expectCursor[0]) < 1e-4f) &&
+        (fabsf(ray[1] - g_v186Mock.expectCursor[1]) < 1e-4f) &&
+        (fabsf(ray[2] - g_v186Mock.expectCursor[2]) < 1e-4f);
+    g_v186Mock.eyeMatched =
+        (fabsf(eye[0] - g_v186Mock.expectCursor[0]) < 1e-4f) &&
+        (fabsf(eye[1] - (g_v186Mock.expectCursor[1] + 100.0f)) < 1e-4f) &&
+        (fabsf(eye[2] - g_v186Mock.expectCursor[2]) < 1e-4f);
+    bool allZero = true;
+    const unsigned char* keys = g_mockExeBuffer + HUD_MOUSE_STATE_RVA;
+    for (unsigned i = 0; i < INPUT_KEY_ARRAY_BYTES; ++i) {
+        if (keys[i] != 0) {
+            allZero = false;
+            break;
+        }
+    }
+    g_v186Mock.keysZero = (g_v186Mock.calls == 1) ? allZero : (g_v186Mock.keysZero && allZero);
+    const bool heldCleared = (g_mockExeBuffer[0xA9EF50u] == 0u);
+    const bool pressOk = (g_v186Mock.calls == 1) ? (g_mockExeBuffer[0xA9EF51u] == 1u)
+                                                 : (g_mockExeBuffer[0xA9EF51u] == 0u);
+    const bool thisLmbOk = heldCleared && pressOk;
+    g_v186Mock.lmbOk = (g_v186Mock.calls == 1) ? thisLmbOk : (g_v186Mock.lmbOk && thisLmbOk);
+    if (g_v186Mock.throwSeh) {
+        RaiseException(0xE0000001u, 0, 0, nullptr);
+    }
+}
+
+struct ScopedV186UniversalHook {
+    UniversalFn prev;
+    ScopedV186UniversalHook() : prev(g_origUniversal) { g_origUniversal = &V186_MockUniversal; }
+    ~ScopedV186UniversalHook() { g_origUniversal = prev; }
+};
+
+static std::string g_v186CapturedLog;
+
+static void V186_LogSink(const char* fmt, ...)
+{
+    char buf[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    g_v186CapturedLog.append(buf);
+    g_v186CapturedLog.push_back('\n');
+}
+
+struct ScopedV186LogCapture {
+    explicit ScopedV186LogCapture()
+    {
+        g_v186CapturedLog.clear();
+        g_mockHost.log = &V186_LogSink;
+    }
+    ~ScopedV186LogCapture()
+    {
+        g_mockHost.log = &MockHost_Log;
+        g_v186CapturedLog.clear();
+    }
+};
+
+struct MockRoadEdgeAlloc {
+    std::vector<BYTE> node0;
+    std::vector<BYTE> node1;
+    std::vector<BYTE> edge;
+    std::vector<RoadSyncPoint> pts;
+};
+
+static void InitMockRoadEdge(MockRoadEdgeAlloc& alloc, const float a[3], const float b[3], int numPts,
+                             int insertGeoIdx, const float* geoPos)
+{
+    alloc.node0.assign(0x40, 0);
+    alloc.node1.assign(0x40, 0);
+    alloc.edge.assign(0x100, 0);
+    memcpy(alloc.node0.data() + 0x04, a, 12);
+    memcpy(alloc.node1.data() + 0x04, b, 12);
+    *reinterpret_cast<__int64*>(alloc.edge.data() + 0x20) = reinterpret_cast<__int64>(alloc.node0.data());
+    *reinterpret_cast<__int64*>(alloc.edge.data() + 0x28) = reinterpret_cast<__int64>(alloc.node1.data());
+    alloc.pts.resize(static_cast<size_t>(numPts));
+    for (int i = 0; i < numPts; ++i) {
+        const float t = (numPts > 1) ? (static_cast<float>(i) / static_cast<float>(numPts - 1)) : 0.5f;
+        alloc.pts[static_cast<size_t>(i)].pos[0] = a[0] + t * (b[0] - a[0]);
+        alloc.pts[static_cast<size_t>(i)].pos[1] = a[1] + t * (b[1] - a[1]);
+        alloc.pts[static_cast<size_t>(i)].pos[2] = a[2] + t * (b[2] - a[2]);
+    }
+    if (geoPos && insertGeoIdx >= 0 && insertGeoIdx < numPts) {
+        memcpy(alloc.pts[static_cast<size_t>(insertGeoIdx)].pos, geoPos, 12);
+    }
+    if (numPts > 0) {
+        BYTE* pBeg = reinterpret_cast<BYTE*>(alloc.pts.data());
+        BYTE* pEnd = reinterpret_cast<BYTE*>(alloc.pts.data() + alloc.pts.size());
+        *reinterpret_cast<BYTE**>(alloc.edge.data() + 0x08) = pBeg;
+        *reinterpret_cast<BYTE**>(alloc.edge.data() + 0x10) = pEnd;
+    }
+}
+
+} // namespace
+
+static bool SubTest_V186_BuildPlacementDeterminismGuard()
+{
+    ResetMockWorldMemory();
+    BuildSync_Bind(&g_mockHost);
+    RoadSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    ScopedV186UniversalHook scopedHook;
+
+    // 1. Divergent Client camera & mouse ray, plus dirty keyboard buffer and LMB held
+    const float initRay[3] = { -4237.83f, 11.66f, 3915.11f };
+    const float initEye[3] = { -4100.00f, 95.50f, 4050.00f };
+    memcpy(world + WORLD_MOUSE_RAY_OFFSET, initRay, sizeof(initRay));
+    memcpy(g_mockExeBuffer + CAMERA_EYE_RVA, initEye, sizeof(initEye));
+    g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x1Du] = 1u;  // LCtrl
+    g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x114u] = 1u; // Mirror key
+    g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x2FFu] = 0x5Au;
+    g_mockExeBuffer[0xA9EF50u] = 1u; // LMB held
+
+    BuildSyncMsg msg = {};
+    strncpy_s(msg.typeName, "residental_brick_2", _TRUNCATE);
+    msg.cursorX = -4515.57f;
+    msg.cursorY = 11.66f;
+    msg.cursorZ = 4633.51f;
+    msg.cursorRot = 1.25f;
+    msg.pickModes = 3;
+
+    g_v186Mock = {};
+    g_v186Mock.expectCursor[0] = msg.cursorX;
+    g_v186Mock.expectCursor[1] = msg.cursorY;
+    g_v186Mock.expectCursor[2] = msg.cursorZ;
+    g_v186Mock.throwSeh = false;
+
+    BuildSync_ApplyPlacementCommand(msg);
+
+    TEST_CHECK(g_v186Mock.calls >= 1);
+    TEST_CHECK(g_v186Mock.rayMatched);
+    TEST_CHECK(g_v186Mock.eyeMatched);
+    TEST_CHECK(g_v186Mock.keysZero);
+    TEST_CHECK(g_v186Mock.lmbOk);
+    TEST_CHECK(memcmp(world + WORLD_MOUSE_RAY_OFFSET, initRay, sizeof(initRay)) == 0);
+    TEST_CHECK(memcmp(g_mockExeBuffer + CAMERA_EYE_RVA, initEye, sizeof(initEye)) == 0);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x1Du] == 1u);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x114u] == 1u);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x2FFu] == 0x5Au);
+    TEST_CHECK(g_mockExeBuffer[0xA9EF50u] == 1u);
+
+    // 2. Same checks when g_origUniversal throws an SEH exception (__finally must still restore all state)
+    g_v186Mock.calls = 0;
+    g_v186Mock.rayMatched = false;
+    g_v186Mock.eyeMatched = false;
+    g_v186Mock.keysZero = false;
+    g_v186Mock.lmbOk = false;
+    g_v186Mock.throwSeh = true;
+
+    BuildSync_ApplyPlacementCommand(msg);
+
+    TEST_CHECK(g_v186Mock.calls == 1);
+    TEST_CHECK(g_v186Mock.rayMatched && g_v186Mock.eyeMatched && g_v186Mock.keysZero && g_v186Mock.lmbOk);
+    TEST_CHECK(memcmp(world + WORLD_MOUSE_RAY_OFFSET, initRay, sizeof(initRay)) == 0);
+    TEST_CHECK(memcmp(g_mockExeBuffer + CAMERA_EYE_RVA, initEye, sizeof(initEye)) == 0);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x1Du] == 1u);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x114u] == 1u);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x2FFu] == 0x5Au);
+    TEST_CHECK(g_mockExeBuffer[0xA9EF50u] == 1u);
+
+    return true;
+}
+
+static bool SubTest_V186_RoadLinkReverseAndGeometricFallback()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadNet(0x400, 0);
+    *reinterpret_cast<BYTE**>(world + 0xF840u) = roadNet.data();
+
+    const float nA[3] = { -4400.0f, 12.0f, 4500.0f };
+    const float nB[3] = { -4420.0f, 12.0f, 4520.0f };
+    const float nC[3] = { -4430.0f, 12.0f, 4530.0f };
+    const float nD[3] = { -4450.0f, 12.0f, 4550.0f };
+    const float nS0[3] = { -4478.47f, 12.04f, 4590.87f };
+    const float nS1[3] = { -4525.00f, 12.04f, 4615.00f };
+    const float join666[3] = { -4502.80f, 12.42f, 4600.26f };
+    const float nE[3] = { 100.0f, 12.0f, 190.0f };
+    const float nF[3] = { 100.0f, 12.0f, 210.0f };
+
+    MockRoadEdgeAlloc eExact, eRev, eGeo, eStraight, eCorrupt;
+    InitMockRoadEdge(eExact, nA, nB, 8, -1, nullptr);
+    InitMockRoadEdge(eRev, nD, nC, 8, -1, nullptr);          // stored D->C, query asks C->D
+    InitMockRoadEdge(eGeo, nS0, nS1, 10, 3, join666);        // split sub-segment matching #666 join point at k=3
+    InitMockRoadEdge(eStraight, nE, nF, 0, -1, nullptr);     // 0-interior-point straight segment
+    InitMockRoadEdge(eCorrupt, nA, nB, 0, -1, nullptr);
+    *reinterpret_cast<uintptr_t*>(eCorrupt.edge.data() + 0x08) = 0x1u;
+    *reinterpret_cast<uintptr_t*>(eCorrupt.edge.data() + 0x10) = 0x19u;
+
+    std::vector<__int64> segPtrs = {
+        reinterpret_cast<__int64>(eCorrupt.edge.data()),
+        reinterpret_cast<__int64>(eExact.edge.data()),
+        reinterpret_cast<__int64>(eRev.edge.data()),
+        reinterpret_cast<__int64>(eGeo.edge.data()),
+        reinterpret_cast<__int64>(eStraight.edge.data())
+    };
+    WriteMockVectorHeader(roadNet.data() + 0x2B0u, segPtrs);
+
+    // 1. Exact forward match
+    RoadSyncRoadLink linkExact = {};
+    linkExact.hasEdge = 1;
+    linkExact.pointIndex = 5;
+    memcpy(linkExact.edgeA, nA, 12);
+    memcpy(linkExact.edgeB, nB, 12);
+    linkExact.edgePoints = 8;
+    int ptIdx = -1, mode = -1;
+    __int64 found = RoadSync_FindNetworkLinkEdgeForTest(reinterpret_cast<__int64>(roadNet.data()),
+                                                        linkExact, nA, true, &ptIdx, &mode);
+    TEST_CHECK(found == reinterpret_cast<__int64>(eExact.edge.data()));
+    TEST_CHECK(mode == ROAD_LINK_MATCH_EXACT && ptIdx == 5);
+
+    // 2. Reversed orientation match mirrors pointIndex: 8 - 1 - 2 == 5
+    RoadSyncRoadLink linkRev = {};
+    linkRev.hasEdge = 1;
+    linkRev.pointIndex = 2;
+    memcpy(linkRev.edgeA, nC, 12);
+    memcpy(linkRev.edgeB, nD, 12);
+    linkRev.edgePoints = 8;
+    ptIdx = -1; mode = -1;
+    found = RoadSync_FindNetworkLinkEdgeForTest(reinterpret_cast<__int64>(roadNet.data()),
+                                                linkRev, nC, true, &ptIdx, &mode);
+    TEST_CHECK(found == reinterpret_cast<__int64>(eRev.edge.data()));
+    TEST_CHECK(mode == ROAD_LINK_MATCH_REVERSED && ptIdx == 5);
+
+    // 3. Geometric fallback via SetRoadHover for split segment #666
+    RoadSyncRoadLink linkSplit = {};
+    linkSplit.hasEdge = 1;
+    linkSplit.pointIndex = 5;
+    const float missingA[3] = { -4478.47f, 12.04f, 4590.87f };
+    const float missingB[3] = { -4672.68f, 12.04f, 4665.79f };
+    memcpy(linkSplit.edgeA, missingA, 12);
+    memcpy(linkSplit.edgeB, missingB, 12);
+    linkSplit.edgePoints = 51;
+    TEST_CHECK(RoadSync_SetRoadHoverForTest(linkSplit, join666));
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E640u) ==
+               reinterpret_cast<__int64>(eGeo.edge.data()));
+    TEST_CHECK(*reinterpret_cast<int*>(g_mockExeBuffer + 0xA2E648u) == 3);
+
+    // 4. Out-of-radius miss clears hover globals and returns false
+    const float farPos[3] = { -4600.0f, 12.0f, 4700.0f };
+    TEST_CHECK(!RoadSync_SetRoadHoverForTest(linkSplit, farPos));
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E640u) == 0);
+    TEST_CHECK(*reinterpret_cast<int*>(g_mockExeBuffer + 0xA2E648u) == 0);
+
+    // 5. Straight 0-point edge matches only when requireInteriorPoint == false (SetOwnHover mode)
+    const float straightMid[3] = { 100.5f, 12.0f, 200.0f };
+    ptIdx = -1; mode = -1;
+    found = RoadSync_FindNetworkLinkEdgeForTest(reinterpret_cast<__int64>(roadNet.data()),
+                                                linkSplit, straightMid, true, &ptIdx, &mode);
+    TEST_CHECK(found == 0 && mode == ROAD_LINK_MATCH_NONE);
+
+    found = RoadSync_FindNetworkLinkEdgeForTest(reinterpret_cast<__int64>(roadNet.data()),
+                                                linkSplit, straightMid, false, &ptIdx, &mode);
+    TEST_CHECK(found == reinterpret_cast<__int64>(eStraight.edge.data()));
+    TEST_CHECK(mode == ROAD_LINK_MATCH_GEOMETRIC && ptIdx == 0);
+
+    return true;
+}
+
+static bool SubTest_V186_DesyncBldDumpNoBlindSpots()
+{
+    ResetMockWorldMemory();
+    StateHash_Bind(&g_mockHost);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    ScopedV186LogCapture logCap;
+
+    std::vector<BYTE> btype(0x400, 0);
+    *reinterpret_cast<int*>(btype.data() + BLD_TYPE_CAT_OFF) = 10;
+
+    // Case A: n = 5 <= 128 -> zero-storage finished buildings MUST still be dumped
+    std::vector<std::vector<BYTE>> smallBlds(5, std::vector<BYTE>(BUILDING_STRUCT_BYTES, 0));
+    std::vector<BYTE*> smallPtrs;
+    for (int i = 0; i < 5; ++i) {
+        *reinterpret_cast<int*>(smallBlds[static_cast<size_t>(i)].data() + 0x00) = 100 + i;
+        *reinterpret_cast<BYTE**>(smallBlds[static_cast<size_t>(i)].data() + BLD_TYPE_OFFSET) = btype.data();
+        *reinterpret_cast<float*>(smallBlds[static_cast<size_t>(i)].data() + BLD_PROGRESS_OFFSET) = 1.0f;
+        smallPtrs.push_back(smallBlds[static_cast<size_t>(i)].data());
+    }
+    std::vector<BYTE*> wrkDummy(4, nullptr);
+    WriteMockVectorHeader(smallBlds[2].data() + BLD_WORKERS_OFFSET, wrkDummy);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, smallPtrs);
+
+    g_v186CapturedLog.clear();
+    StateHash_LogDesyncBreakdown("bld-storage ", 1560);
+    TEST_CHECK(g_v186CapturedLog.find("DESYNC_DUMP[bld] t=1560 i=0 id=100 ") != std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find("DESYNC_DUMP[bld] t=1560 i=2 id=102 cat=10 prog=1.0000 prod=0.00 wrk=4 ") != std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find("DESYNC_DUMP[bld_sum] t=1560 total=5 dumped=5 inertSkipped=0 ") != std::string::npos);
+
+    // Case B: n = 140 > 128 -> inert (wrk=0) skipped into inertH, active worker building ALWAYS dumped
+    std::vector<std::vector<BYTE>> largeBlds(140, std::vector<BYTE>(BUILDING_STRUCT_BYTES, 0));
+    std::vector<BYTE*> largePtrs;
+    for (int i = 0; i < 140; ++i) {
+        *reinterpret_cast<int*>(largeBlds[static_cast<size_t>(i)].data() + 0x00) = 500 + i;
+        *reinterpret_cast<BYTE**>(largeBlds[static_cast<size_t>(i)].data() + BLD_TYPE_OFFSET) = btype.data();
+        *reinterpret_cast<float*>(largeBlds[static_cast<size_t>(i)].data() + BLD_PROGRESS_OFFSET) = 1.0f;
+        largePtrs.push_back(largeBlds[static_cast<size_t>(i)].data());
+    }
+    std::vector<BYTE*> activeWorkers(7, nullptr);
+    WriteMockVectorHeader(largeBlds[100].data() + BLD_WORKERS_OFFSET, activeWorkers); // id=600, 0 storage slots, wrk=7
+    *reinterpret_cast<int*>(largeBlds[100].data() + 0x00) = 900;
+    *reinterpret_cast<float*>(largeBlds[101].data() + BLD_PRODUCED_OFFSET) = 1.25f;
+    *reinterpret_cast<int*>(largeBlds[101].data() + 0x00) = 901;
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, largePtrs);
+
+    g_v186CapturedLog.clear();
+    StateHash_LogDesyncBreakdown("bld-storage ", 1561);
+    TEST_CHECK(g_v186CapturedLog.find("DESYNC_DUMP[bld] t=1561 i=100 id=900 cat=10 prog=1.0000 prod=0.00 wrk=7 ") != std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find("DESYNC_DUMP[bld] t=1561 i=101 id=901 ") != std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find("DESYNC_DUMP[bld_sum] t=1561 total=140 dumped=2 inertSkipped=138 ") != std::string::npos);
+
+    const size_t sumPos1 = g_v186CapturedLog.find("DESYNC_DUMP[bld_sum] ");
+    TEST_CHECK(sumPos1 != std::string::npos);
+    const std::string sumLine1 = g_v186CapturedLog.substr(sumPos1, g_v186CapturedLog.find('\n', sumPos1) - sumPos1);
+
+    // Mutating an inert building's id must change inertH
+    *reinterpret_cast<int*>(largeBlds[50].data() + 0x00) = 9999;
+    g_v186CapturedLog.clear();
+    StateHash_LogDesyncBreakdown("bld-storage ", 1561);
+    const size_t sumPos2 = g_v186CapturedLog.find("DESYNC_DUMP[bld_sum] ");
+    TEST_CHECK(sumPos2 != std::string::npos);
+    const std::string sumLine2 = g_v186CapturedLog.substr(sumPos2, g_v186CapturedLog.find('\n', sumPos2) - sumPos2);
+    TEST_CHECK(sumLine1 != sumLine2);
+
+    return true;
+}
+
+bool Test_V186DesyncFixes_BuildRayRoadLinkAndBldDump()
+{
+    printf("    [V186-1: BuildSync_ApplyPlacementCommand camera-ray & keyboard isolation] ...\n"); fflush(stdout);
+    if (!SubTest_V186_BuildPlacementDeterminismGuard()) return false;
+
+    printf("    [V186-2: FindNetworkLinkEdge reverse-orientation & geometric fallback] ...\n"); fflush(stdout);
+    if (!SubTest_V186_RoadLinkReverseAndGeometricFallback()) return false;
+
+    printf("    [V186-3: DESYNC_DUMP[bld] worker & inertH blind-spot elimination] ...\n"); fflush(stdout);
+    if (!SubTest_V186_DesyncBldDumpNoBlindSpots()) return false;
+
+    return true;
+}

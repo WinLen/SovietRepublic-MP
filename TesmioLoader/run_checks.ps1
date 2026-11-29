@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Unified Build + C++ Static Analysis (MSVC /analyze + LLVM clang-tidy) + Unit Test Runner
+# Unified Build + C++ Static Analysis (MSVC /analyze + LLVM clang-tidy) + Unit Test Runner + ASan
+param(
+    [switch]$SkipAsan
+)
 $ErrorActionPreference = "Stop"
 
 $tesmioDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -7,7 +10,7 @@ $repDir    = Join-Path $tesmioDir "RepublicMP"
 $buildDir  = Join-Path $tesmioDir "build"
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " [1/6] Building TesmioLoader & RepublicMP.dll (build.bat)" -ForegroundColor Cyan
+Write-Host " [1/7] Building TesmioLoader & RepublicMP.dll (build.bat)" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 & cmd.exe /c "`"$tesmioDir\build.bat`""
 if ($LASTEXITCODE -ne 0) {
@@ -26,7 +29,7 @@ if (-not (Test-Path $vcvars) -and (Test-Path $vswhere)) {
 }
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " [2/6] Compiling & Running Unit Test Suite (republicmp_tests.exe)" -ForegroundColor Cyan
+Write-Host " [2/7] Compiling & Running Unit Test Suite (republicmp_tests.exe)" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 
 # Remove any stale .obj files left from deleted legacy UI/monolith files
@@ -92,7 +95,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " [3/6] Running MSVC C++ Static Code Analysis (/analyze)" -ForegroundColor Cyan
+Write-Host " [3/7] Running MSVC C++ Static Code Analysis (/analyze)" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 
 $analyzeCmd = @"
@@ -126,6 +129,7 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    session\settings_sync.cpp ^
    session\weather.cpp ^
    session\save_sync.cpp ^
+   session\smoke_driver.cpp ^
    determinism\state_hash.cpp ^
    determinism\held_frame.cpp ^
    determinism\determinism.cpp ^
@@ -195,10 +199,10 @@ if ($analyzeExit -ne 0 -or $warns.Count -gt 0) {
     Write-Error "MSVC /analyze failed with exit code $analyzeExit and $($warns.Count) warning(s)"
     exit 1
 }
-Write-Host "[PASS] MSVC /analyze completed cleanly across all 73 compilation units (0 warnings)." -ForegroundColor Green
+Write-Host "[PASS] MSVC /analyze completed cleanly across all 74 compilation units (0 warnings)." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " [4/6] Running LLVM clang-tidy Static Analyzer" -ForegroundColor Cyan
+Write-Host " [4/7] Running LLVM clang-tidy Static Analyzer" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 
 $clangTidy = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang-tidy.exe"
@@ -243,6 +247,7 @@ cd /d "$repDir"
    session\two_states\two_states_space.cpp ^
    session\mod_sync.cpp ^
    session\save_sync.cpp ^
+   session\smoke_driver.cpp ^
    save\save_zip.cpp ^
    transport\network.cpp ^
    transport\lan_discovery.cpp ^
@@ -284,7 +289,7 @@ cd /d "$repDir"
 }
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " [5/6] Running ub-mode Clean Code Gate (Crapper + Dryer + Dead Code)" -ForegroundColor Cyan
+Write-Host " [5/7] Running ub-mode Clean Code Gate (Crapper + Dryer + Dead Code)" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 
 $env:PYTHONUTF8 = "1"
@@ -296,17 +301,169 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "[PASS] ub-mode Clean Code Gate completed cleanly." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " [6/6] Verifying Binary, IAT, Hook & Register Contracts (verify_binary_contracts.py)" -ForegroundColor Cyan
+Write-Host " [6/7] Verifying Binary, IAT, Hook & Register Contracts (verify_binary_contracts.py)" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 
-& python "$tesmioDir\verify_binary_contracts.py"
+& python "$tesmioDir\verify_binary_contracts.py" --self-test
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Binary contract verification failed with exit code $LASTEXITCODE"
     exit 1
 }
 Write-Host "[PASS] Binary contract verification completed cleanly." -ForegroundColor Green
 
+if (-not $SkipAsan) {
+    Write-Host "================================================================" -ForegroundColor Cyan
+    Write-Host " [7/7] Compiling & Running ASan Test Suite (republicmp_tests_asan.exe)" -ForegroundColor Cyan
+    Write-Host "================================================================" -ForegroundColor Cyan
+
+    $asanObjDir = Join-Path $buildDir "tests_asan_obj"
+    $asanExe = Join-Path $buildDir "republicmp_tests_asan.exe"
+    for ($retry = 0; $retry -lt 5; $retry++) {
+        try {
+            if (Test-Path $asanExe) {
+                Remove-Item -Path $asanExe -Force -ErrorAction Stop
+            }
+            if (Test-Path $asanObjDir) {
+                Get-ChildItem -Path $asanObjDir -Filter "*.obj" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction Stop
+            }
+            break
+        } catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    New-Item -ItemType Directory -Path $asanObjDir -Force | Out-Null
+
+    $asanCompileCmd = @"
+call "$vcvars" >nul
+if errorlevel 1 exit /b 1
+cd /d "$repDir"
+cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
+   /D "NDEBUG" /D "_WINDOWS" /D "_CRT_SECURE_NO_WARNINGS" /D "NOMINMAX" ^
+   /I"..\src" /I"third_party\imgui" /I"third_party\imgui\backends" ^
+   /Fo"$asanObjDir\\" ^
+   /Fd"$asanObjDir\\vc140.pdb" ^
+   core\main.cpp ^
+   core\diag_log.cpp ^
+   core\crash_upload.cpp ^
+   game\save_load.cpp ^
+   game\present_hook.cpp ^
+   game\imgui_hook.cpp ^
+   game\session_patches.cpp ^
+   game\input_block.cpp ^
+   session\game_speed.cpp ^
+   session\sync_check.cpp ^
+   session\money.cpp ^
+   session\two_states\two_states_core.cpp ^
+   session\two_states\two_states_econ.cpp ^
+   session\two_states\two_states_sim_hooks.cpp ^
+   session\two_states\two_states_research.cpp ^
+   session\two_states\two_states_overlay.cpp ^
+   session\two_states\two_states_persistence.cpp ^
+   session\two_states\two_states_space.cpp ^
+   session\mod_sync.cpp ^
+   session\updater.cpp ^
+   session\settings_sync.cpp ^
+   session\weather.cpp ^
+   session\save_sync.cpp ^
+   session\smoke_driver.cpp ^
+   determinism\state_hash.cpp ^
+   determinism\held_frame.cpp ^
+   determinism\determinism.cpp ^
+   determinism\sim_patches.cpp ^
+   determinism\probe_trace.cpp ^
+   determinism\probe_watch.cpp ^
+   lockstep\commands.cpp ^
+   lockstep\purchase.cpp ^
+   lockstep\route_tools.cpp ^
+   lockstep\world_refs.cpp ^
+   lockstep\game_calls.cpp ^
+   lockstep\line_accept.cpp ^
+   lockstep\vehicle_switches.cpp ^
+   lockstep\building_switches.cpp ^
+   lockstep\brush_tools.cpp ^
+   lockstep\hover_tools.cpp ^
+   lockstep\junction_accept.cpp ^
+   lockstep\cargo_settings.cpp ^
+   lockstep\source_slots.cpp ^
+   lockstep\rename.cpp ^
+   lockstep\lockstep_net.cpp ^
+   world_sync\local_builds.cpp ^
+   world_sync\view_list_scope.cpp ^
+   world_sync\terrain\terrain_hook.cpp ^
+   world_sync\terrain\terrain_sync.cpp ^
+   world_sync\buildings\demolish_hook.cpp ^
+   world_sync\buildings\placement_collision.cpp ^
+   world_sync\buildings\build_sync.cpp ^
+   world_sync\citizens\citizen_destinations.cpp ^
+   world_sync\vehicles\vehicle_soft_sync.cpp ^
+   world_sync\networks\road_sync.cpp ^
+   save\save_zip.cpp ^
+   transport\network.cpp ^
+   transport\lan_discovery.cpp ^
+   transport\steam_p2p.cpp ^
+   ui\native_menu.cpp ^
+   ui\ui_log.cpp ^
+   ui\debug_log.cpp ^
+   ui\sync_block.cpp ^
+   ui\ui_common.cpp ^
+   tests\test_harness.cpp ^
+   tests\test_core_determinism.cpp ^
+   tests\test_two_states_econ.cpp ^
+   tests\test_session_saves_settings.cpp ^
+   tests\test_lockstep_world_switches.cpp ^
+   tests\test_vehicles_and_soft_sync.cpp ^
+   tests\test_e2e_tiers_and_stress.cpp ^
+   tests\test_audit_and_rco_bugs.cpp ^
+   tests\test_lan_transport.cpp ^
+   tests\test_main.cpp
+if errorlevel 1 exit /b 1
+cl /nologo /c /fsanitize=address /Zi /Od /MD /W0 /EHsc /std:c++20 /utf-8 ^
+   /D "NDEBUG" /D "_WINDOWS" /D "_CRT_SECURE_NO_WARNINGS" /D "NOMINMAX" ^
+   /I"third_party\imgui" /I"third_party\imgui\backends" ^
+   /Fo"$asanObjDir\\" ^
+   /Fd"$asanObjDir\\vc140.pdb" ^
+   third_party\imgui\imgui.cpp ^
+   third_party\imgui\imgui_draw.cpp ^
+   third_party\imgui\imgui_tables.cpp ^
+   third_party\imgui\imgui_widgets.cpp ^
+   third_party\imgui\backends\imgui_impl_win32.cpp ^
+   third_party\imgui\backends\imgui_impl_dx11.cpp
+if errorlevel 1 exit /b 1
+cl /nologo /c /fsanitize=address /Zi /Od /MD /W0 /TC /utf-8 ^
+   /D "NDEBUG" /D "_CRT_SECURE_NO_WARNINGS" ^
+   /Fo"$asanObjDir\\" ^
+   /Fd"$asanObjDir\\vc140.pdb" ^
+   third_party\miniz\miniz.c ^
+   third_party\miniz\miniz_tdef.c ^
+   third_party\miniz\miniz_tinfl.c ^
+   third_party\miniz\miniz_zip.c
+if errorlevel 1 exit /b 1
+link /nologo /DEBUG /INCREMENTAL:NO /SUBSYSTEM:CONSOLE /OUT:"$asanExe" ^
+   "$asanObjDir\*.obj" ^
+   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib
+if errorlevel 1 exit /b 1
+copy /Y "%VCToolsInstallDir%bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll" "$buildDir\clang_rt.asan_dynamic-x86_64.dll" >nul
+"@
+    $asanBat = Join-Path $buildDir "compile_tests_asan.bat"
+    Set-Content -Path $asanBat -Value $asanCompileCmd -Encoding ASCII
+    & cmd.exe /c "`"$asanBat`""
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Failed to compile republicmp_tests_asan.exe"
+        exit 1
+    }
+
+    $env:ASAN_OPTIONS = "handle_segv=0:allow_user_segv_handler=1:halt_on_error=1:abort_on_error=0:check_initialization_order=1"
+    & $asanExe
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "republicmp_tests_asan.exe failed with exit code $LASTEXITCODE"
+        exit 1
+    }
+    Write-Host "[PASS] ASan Test Suite + Win32 Handle/Heap gates passed cleanly." -ForegroundColor Green
+} else {
+    Write-Host "[SKIP] ASan Test Suite skipped (-SkipAsan)." -ForegroundColor Yellow
+}
+
 Write-Host "================================================================" -ForegroundColor Green
-Write-Host " ALL CHECKS PASSED (Build + Unit Tests + MSVC /analyze + clang-tidy + ub-mode + Binary Contracts)" -ForegroundColor Green
+Write-Host " ALL CHECKS PASSED (Build + Unit Tests + MSVC /analyze + clang-tidy + ub-mode + Binary Contracts + ASan)" -ForegroundColor Green
 Write-Host "================================================================" -ForegroundColor Green
 exit 0

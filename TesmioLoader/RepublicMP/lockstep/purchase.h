@@ -82,3 +82,9 @@ const char* Purchase_SelectSoundKey(unsigned kind, unsigned cat, bool isElectric
 void Purchase_PlaySoundForTest(BYTE* world, unsigned kind, BYTE* type);
 bool Purchase_ReplayForTest(const PurchaseMsg& m);
 
+// Smoke testbed helper: finds an eligible completed depot + road vehicle type for stateOwner
+// and submits a lockstep vehicle purchase command.
+bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, char* outScript,
+                                         size_t outScriptCap, double* outPriceRub,
+                                         char* outDiag = nullptr, size_t outDiagCap = 0);
+

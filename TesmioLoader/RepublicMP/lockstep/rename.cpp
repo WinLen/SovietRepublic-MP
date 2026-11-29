@@ -5,6 +5,7 @@
 #include "commands.h"
 #include "world_refs.h"
 #include "building_switches.h"
+#include "../session/save_sync.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
 #include "../core/engine_rva.h"
@@ -653,4 +654,96 @@ bool Rename_ApplyCommand(const void* data, size_t size)
     }
     Logf("republicmp  RENAME: %s name (%u characters): %s", KindLabel(m.kind), m.chars, why ? why : "made");
     return why == nullptr;
+}
+
+static bool ReadSmokeCityPtrAndCount(int cityIndex, U64* outCity, int* outCityCount)
+{
+    if (outCity) *outCity = 0;
+    if (outCityCount) *outCityCount = 0;
+    if (!g_exeBase) return false;
+    U64 world = (U64)World();
+    U64 listPtrs[2] = {};
+    if (!SafeMemcpyPod(listPtrs, (const void*)(world + CITY_LIST), sizeof(listPtrs))) return false;
+    const U64 begin = listPtrs[0];
+    const U64 end = listPtrs[1];
+    if (!begin && !end) return true;
+    if (!IsPointerLikeX64(begin) || end < begin || ((end - begin) % sizeof(U64)) != 0) return false;
+    const U64 count = (end - begin) / sizeof(U64);
+    if (count > MAX_CITIES) return false;
+    if (outCityCount) *outCityCount = static_cast<int>(count);
+    if (cityIndex < 0 || static_cast<U64>(cityIndex) >= count) return false;
+    U64 city = 0;
+    if (!SafeReadPod((const U64*)(begin + static_cast<U64>(cityIndex) * sizeof(U64)), &city) ||
+        !IsPointerLikeX64(city)) {
+        return false;
+    }
+    if (outCity) *outCity = city;
+    return true;
+}
+
+static void CopyCityNameSafe(U64 city, wchar_t* outName, size_t outCap)
+{
+    if (!outName || outCap == 0) return;
+    size_t pLen = 0;
+    const size_t maxPrev = (outCap - 1 < CITY_CHARS - 1) ? (outCap - 1) : (CITY_CHARS - 1);
+    for (; pLen < maxPrev; ++pLen) {
+        unsigned short ch = 0;
+        if (!SafeReadPod((const unsigned short*)(city + CITY_NAME) + pLen, &ch) || ch == 0) break;
+        outName[pLen] = static_cast<wchar_t>(ch);
+    }
+    outName[pLen] = L'\0';
+}
+
+bool Rename_ReadSmokeCityName(int cityIndex, wchar_t* outName, size_t outCap, int* outCityCount)
+{
+    if (outName && outCap > 0) outName[0] = L'\0';
+    if (outCityCount) *outCityCount = 0;
+    if (!g_exeBase || !SaveSync_IsWorldLoaded()) return false;
+    U64 city = 0;
+    if (!ReadSmokeCityPtrAndCount(cityIndex, &city, outCityCount) || !city) return false;
+    CopyCityNameSafe(city, outName, outCap);
+    return true;
+}
+
+static bool SafeReadCityRenameData(int cityIndex, const wchar_t* newName,
+                                   wchar_t* outPrevName, size_t prevCap, RenameMsg* outMsg)
+{
+    if (!g_exeBase || cityIndex < 0 || !newName || !newName[0] || !outMsg) return false;
+    U64 city = 0;
+    if (!ReadSmokeCityPtrAndCount(cityIndex, &city, nullptr) || !city) return false;
+    CopyCityNameSafe(city, outPrevName, prevCap);
+
+    float pos[3] = {};
+    if (!SafeMemcpyPod(pos, (const void*)(city + CITY_POSITION), sizeof(pos))) return false;
+    unsigned posWords[3] = {};
+    memcpy(posWords, pos, sizeof(posWords));
+
+    RenameMsg m = {};
+    m.magic = MAGIC;
+    m.kind = KIND_CITY;
+    m.index = static_cast<unsigned>(cityIndex);
+    m.check = Ref_FnvWords(posWords, 3);
+    unsigned len = 0;
+    while (len + 1u < CITY_CHARS && newName[len] != L'\0') {
+        m.text[len] = static_cast<unsigned short>(newName[len]);
+        ++len;
+    }
+    m.chars = len;
+    EmbedCityPosExt(m, pos[0], pos[1], pos[2]);
+    *outMsg = m;
+    return len > 0;
+}
+
+bool Rename_SubmitSmokeCityRename(int cityIndex, const wchar_t* newName,
+                                  wchar_t* outPrevName, size_t prevCap)
+{
+    if (outPrevName && prevCap > 0) outPrevName[0] = L'\0';
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || cityIndex < 0 || !newName || !newName[0]) {
+        return false;
+    }
+    RenameMsg m = {};
+    if (!SafeReadCityRenameData(cityIndex, newName, outPrevName, prevCap, &m)) return false;
+    if (!Commands_Capturing()) return false;
+    Commands_Submit(LS_CMD_RENAME, &m, sizeof(m));
+    return true;
 }

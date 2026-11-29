@@ -236,6 +236,7 @@
     <ClCompile Include="transport\lan_discovery.cpp" />
     <ClCompile Include="transport\steam_p2p.cpp" />
     <ClCompile Include="session\save_sync.cpp" />
+    <ClCompile Include="session\smoke_driver.cpp" />
     <ClCompile Include="ui\native_menu.cpp" />
 
     <ClCompile Include="ui\ui_log.cpp" />
@@ -318,6 +319,7 @@
     <ClInclude Include="transport\lan_discovery.h" />
     <ClInclude Include="transport\steam_p2p.h" />
     <ClInclude Include="session\save_sync.h" />
+    <ClInclude Include="session\smoke_driver.h" />
     <ClInclude Include="ui\native_menu.h" />
 
     <ClInclude Include="ui\ui_log.h" />

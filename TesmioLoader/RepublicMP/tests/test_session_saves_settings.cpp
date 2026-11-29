@@ -10,6 +10,7 @@
 #include <ws2tcpip.h>
 
 #include "test_harness.h"
+#include "../session/smoke_driver.h"
 #include "../third_party/miniz/miniz.h"
 #include "../third_party/miniz/miniz_zip.h"
 #include <fstream>
@@ -156,6 +157,62 @@ bool Test_ModSync_HeaderBinAndWorkshopFilter()
 // ---------------------------------------------------------------------------
 // Test 8: Waiting Lobby Hold, Action Lock, Map Inspect & Idempotent Settings
 // ---------------------------------------------------------------------------
+
+static bool SubTest_SmokeDriver_IsolationAndNullSafety()
+{
+    ResetMockWorldMemory();
+    SmokeDriver_ResetForTest();
+    SmokeDriver_SetExeBase(g_mockExeBuffer);
+
+    // 1. Dormant by default without REPUBLICMP_SMOKE_ACTIONS=1
+    TEST_CHECK(!SmokeDriver_IsEnabled());
+    SmokeDriver_Tick(false);
+    SmokeDriver_Tick(true);
+
+    // 2. Helpers safely return false on unloaded / empty world and zero out-params
+    unsigned typeIdx = 999u;
+    char script[64] = "dirty";
+    double priceRub = 123.0;
+    int freeFlats = 77;
+    wchar_t prevName[64] = L"dirty";
+    int cityCount = 9;
+
+    TEST_CHECK(!Purchase_SubmitSmokeVehicleForOwner(1, &typeIdx, script, sizeof(script), &priceRub));
+    TEST_CHECK(typeIdx == 0u);
+    TEST_CHECK(script[0] == '\0');
+    TEST_CHECK(priceRub == 0.0);
+
+    TEST_CHECK(!GameCalls_SubmitSmokeInviteCitizens(1, 2u, &freeFlats));
+    TEST_CHECK(freeFlats == 0);
+
+    TEST_CHECK(!Rename_SubmitSmokeCityRename(0, L"TestCity", prevName, 64));
+    TEST_CHECK(prevName[0] == L'\0');
+    TEST_CHECK(!Rename_ReadSmokeCityName(0, prevName, 64, &cityCount));
+    TEST_CHECK(cityCount == 0);
+
+    // 3. Mark mock world loaded with empty vectors -> still safe, no crashes
+    *(__int64*)(g_mockExeBuffer + 0xA2E760) = 1;
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    TEST_CHECK(SaveSync_IsWorldLoaded());
+
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "127.0.0.1:5556");
+    SmokeDriver_Tick(true);
+    TEST_CHECK(!SmokeDriver_IsEnabled());
+
+    TEST_CHECK(!Purchase_SubmitSmokeVehicleForOwner(1, &typeIdx, script, sizeof(script), &priceRub));
+    TEST_CHECK(!Purchase_SubmitSmokeVehicleForOwner(0, nullptr, nullptr, 0, nullptr));
+    TEST_CHECK(!GameCalls_SubmitSmokeInviteCitizens(1, 2u, &freeFlats));
+    TEST_CHECK(!GameCalls_SubmitSmokeInviteCitizens(2, 99u, nullptr));
+    TEST_CHECK(!Rename_SubmitSmokeCityRename(0, L"TestCity", prevName, 64));
+    TEST_CHECK(!Rename_SubmitSmokeCityRename(-1, nullptr, nullptr, 0));
+    TEST_CHECK(!Rename_ReadSmokeCityName(0, prevName, 64, &cityCount));
+    TEST_CHECK(cityCount == 0);
+
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    *(__int64*)(g_mockExeBuffer + 0xA2E760) = 0;
+    SmokeDriver_ResetForTest();
+    return true;
+}
 
 bool Test_WaitingLobbyAndActionLock()
 {
@@ -320,7 +377,7 @@ bool Test_WaitingLobbyAndActionLock()
     SyncBlock_SetActive(false, nullptr);
     TwoStates_OnSessionEnded();
     *(__int64*)(g_mockExeBuffer + 0xA2E760) = 0;
-    return true;
+    return SubTest_SmokeDriver_IsolationAndNullSafety();
 }
 
 // ---------------------------------------------------------------------------

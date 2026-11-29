@@ -364,7 +364,7 @@ static bool SubTest_M3_Challenger2_DemographicBreakdownAndWeights()
     // Setup 100 citizens:
     //   75 citizens living in home1 (State 1)
     //   25 citizens living in home2 (State 2)
-    constexpr size_t CITIZEN_STRUCT_SIZE = 0x700;
+    constexpr size_t CITIZEN_STRUCT_SIZE = 0x800;
     std::vector<std::vector<BYTE>> citizenStorage(100, std::vector<BYTE>(CITIZEN_STRUCT_SIZE, 0));
     std::vector<BYTE*> citizenPtrs(100);
 
@@ -514,11 +514,11 @@ static bool SubTest_M3_Challenger2_ConcurrencyAndHighPopStress()
     *(BYTE***)(world + WORLD_BUILDINGS_OFFSET + 8) = bldList + 2;
     *(BYTE***)(world + WORLD_BUILDINGS_OFFSET + 16)= bldList + 2;
 
-    std::vector<BYTE> citStorage(HIGH_POP * 0x80, 0);
+    std::vector<BYTE> citStorage(HIGH_POP * 0x800, 0);
     std::vector<BYTE*> citPtrs(HIGH_POP);
 
     for (size_t i = 0; i < HIGH_POP; ++i) {
-        BYTE* cit = citStorage.data() + (i * 0x80);
+        BYTE* cit = citStorage.data() + (i * 0x800);
         // 30,000 West (State 1), 20,000 East (State 2)
         *(BYTE**)(cit + CIT_HOME_BUILDING_OFFSET) = (i < 30000) ? homeWest.data() : homeEast.data();
         citPtrs[i] = cit;

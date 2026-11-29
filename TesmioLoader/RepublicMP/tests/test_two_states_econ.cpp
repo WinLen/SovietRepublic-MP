@@ -581,13 +581,14 @@ static bool TestLoans_MaxAvailableBorrow()
     WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, citVec);
 
     // Existing RUB loans: West has 100k principal + 20k penalty = 120k; East has 300k principal
-    std::vector<SovietLoan> loans = {
+    SovietLoan loans[8] = {
         MakeTestLoan(LOAN_CURRENCY_RUB, 0, 100000.0f, 20000.0f, 365, 3.5f),
         MakeTestLoan(LOAN_CURRENCY_RUB, 1, 300000.0f,     0.0f, 365, 3.5f),
         MakeTestLoan(LOAN_CURRENCY_USD, 1,  50000.0f,     0.0f, 365, 4.0f),
     };
-    loans.reserve(8);
-    WriteMockVectorHeader(world + WORLD_LOANS_OFFSET, loans);
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x00) = loans;
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x08) = loans + 3;
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x10) = loans + 8;
 
     // West RUB maxDebt = (200,000 + 2,000,000 * 0.1) * 2.0 = 800,000; minus 120,000 = 680,000
     TEST_CHECK_NEAR(TwoStates_CalcMaxAvailableBorrow(world, LOAN_CURRENCY_RUB, 1), 680000.0f, 1.0f);
@@ -620,13 +621,14 @@ static bool TestLoans_UiSwapAndSelectionMapping()
     double initUsd[2] = { 400000.0, 250000.0 };
     TwoStates_OnSessionJoined(/*isHost=*/true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
 
-    std::vector<SovietLoan> loans = {
+    SovietLoan loans[8] = {
         MakeTestLoan(LOAN_CURRENCY_RUB, 0, 110000.0f, 0.0f, 365, 3.0f), // global [0] -> West [0]
         MakeTestLoan(LOAN_CURRENCY_RUB, 1, 220000.0f, 0.0f, 365, 3.5f), // global [1] -> East [0]
         MakeTestLoan(LOAN_CURRENCY_USD, 0, 330000.0f, 0.0f, 730, 4.0f), // global [2] -> West [1]
     };
-    loans.reserve(8);
-    WriteMockVectorHeader(world + WORLD_LOANS_OFFSET, loans);
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x00) = loans;
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x08) = loans + 3;
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x10) = loans + 8;
     *(int32_t*)(world + WORLD_LOAN_SELECTED_OFFSET) = 2; // global index 2 (West's 2nd loan)
 
     // Host (State 1) enters UI; call TwoStates_UiBegin twice to verify idempotency
@@ -687,11 +689,12 @@ static bool TestLoans_LockstepBorrowAndRepay()
     double initUsd[2] = { 300000.0,  200000.0 };
     TwoStates_OnSessionJoined(/*isHost=*/false, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
 
-    std::vector<SovietLoan> loans = {
+    SovietLoan loans[8] = {
         MakeTestLoan(LOAN_CURRENCY_RUB, 0, 150000.0f, 0.0f, 365, 3.0f), // West's existing loan
     };
-    loans.reserve(8);
-    WriteMockVectorHeader(world + WORLD_LOANS_OFFSET, loans);
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x00) = loans;
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x08) = loans + 1;
+    *(SovietLoan**)(world + WORLD_LOANS_OFFSET + 0x10) = loans + 8;
 
     Commands_SetSession(COMMANDS_HOST);
     Commands_RecordMoney();

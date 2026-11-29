@@ -221,10 +221,45 @@ static int SiteRandForSite(unsigned site)
     return value;
 }
 
-// 0..32767, like the CRT's rand(). site = return address of the game's call.
+static INIT_ONCE s_selfDllBoundsOnce = INIT_ONCE_STATIC_INIT;
+static uintptr_t s_selfDllBase = 0;
+static size_t s_selfDllSize = 0;
+
+static BOOL CALLBACK InitSelfDllBoundsCallback(PINIT_ONCE, PVOID, PVOID*)
+{
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&InitSelfDllBoundsCallback), &hm) && hm) {
+        IMAGE_DOS_HEADER dos = {};
+        if (SafeReadPod(hm, &dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+            dos.e_lfanew > 0 && dos.e_lfanew < 0x1000) {
+            IMAGE_NT_HEADERS nt = {};
+            if (SafeReadPod(reinterpret_cast<const BYTE*>(hm) + dos.e_lfanew, &nt) &&
+                nt.Signature == IMAGE_NT_SIGNATURE && nt.OptionalHeader.SizeOfImage > 0u) {
+                s_selfDllBase = reinterpret_cast<uintptr_t>(hm);
+                s_selfDllSize = static_cast<size_t>(nt.OptionalHeader.SizeOfImage);
+            }
+        }
+    }
+    return TRUE;
+}
+
+static unsigned NormalizeSiteRva(uintptr_t retAddr, uintptr_t exeBase, uintptr_t dllBase, size_t dllSize)
+{
+    if (dllBase != 0 && dllSize != 0 && retAddr >= dllBase && retAddr < (dllBase + dllSize)) {
+        return 0x80000000u | static_cast<unsigned>(retAddr - dllBase);
+    }
+    return static_cast<unsigned>(retAddr - exeBase);
+}
+
+// 0..32767, like the CRT's rand(). site = return address RVA of caller (exe RVA, or 0x80000000 | dllRVA).
 static int SiteRand(void* returnAddress)
 {
-    unsigned site = (unsigned)((BYTE*)returnAddress - g_exeBase);
+    InitOnceExecuteOnce(&s_selfDllBoundsOnce, InitSelfDllBoundsCallback, nullptr, nullptr);
+    const unsigned site = NormalizeSiteRva(reinterpret_cast<uintptr_t>(returnAddress),
+                                           reinterpret_cast<uintptr_t>(g_exeBase),
+                                           s_selfDllBase, s_selfDllSize);
     return SiteRandForSite(site);
 }
 
@@ -1946,6 +1981,11 @@ void Determinism_SetSeedForTest(unsigned long long seed)
 int Determinism_SiteRandForTest(unsigned siteRva)
 {
     return SiteRandForSite(siteRva);
+}
+
+unsigned Determinism_NormalizeSiteRvaForTest(uintptr_t retAddr, uintptr_t exeBase, uintptr_t dllBase, size_t dllSize)
+{
+    return NormalizeSiteRva(retAddr, exeBase, dllBase, dllSize);
 }
 
 void Determinism_GetSiteTableStatsForTest(bool privateTable, unsigned* outFlatCount, size_t* outOverflowCount)

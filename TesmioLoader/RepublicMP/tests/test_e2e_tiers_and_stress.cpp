@@ -19,6 +19,160 @@ static void E2eInitTwoStates(double r1, double r2, double u1, double u2)
     TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
 }
 
+struct E2ePassEntry {
+    const char* name;
+    float amount;
+    unsigned int pad;
+};
+
+static void E2eInitVehicleWithPassengers(std::vector<BYTE>& veh, unsigned id, float speed, float x,
+                                         E2ePassEntry* passEntry, float passAmt)
+{
+    veh.assign(VEHICLE_STRUCT_BYTES, 0);
+    *(unsigned*)(veh.data() + VEH_ID_OFFSET) = id;
+    *(float*)(veh.data() + VEH_SPEED_OFFSET) = speed;
+    *(float*)(veh.data() + VEH_POS_OFFSET + 0) = x;
+    *(float*)(veh.data() + VEH_POS_OFFSET + 4) = 0.0f;
+    *(float*)(veh.data() + VEH_POS_OFFSET + 8) = 100.0f;
+    if (passEntry) {
+        passEntry->name = "passengers";
+        passEntry->amount = passAmt;
+        passEntry->pad = 0u;
+        *(BYTE**)(veh.data() + 0x458) = reinterpret_cast<BYTE*>(passEntry);
+        *(BYTE**)(veh.data() + 0x460) = reinterpret_cast<BYTE*>(passEntry + 1);
+    }
+}
+
+struct E2eOilPumpEnv {
+    std::vector<BYTE> animCtrl;
+    std::vector<BYTE> mesh;
+    std::vector<BYTE> bldType;
+    std::vector<BYTE> pump;
+    BYTE* bldList[1];
+};
+
+static void E2eInitOilPumpEnv(E2eOilPumpEnv& env, BYTE* world, int bldId, float frame, float produced)
+{
+    env.animCtrl.assign(0x100, 0);
+    *(int32_t*)(env.animCtrl.data() + ANIM_CTRL_MAX_FRAMES_OFFSET) = 100;
+    env.mesh.assign(0x200, 0);
+    *(BYTE**)(env.mesh.data() + MESH_ANIM_CTRL_OFFSET) = env.animCtrl.data();
+    env.bldType.assign(0x800, 0);
+    *(BYTE**)(env.bldType.data() + BLD_TYPE_ANIM_SUBMESH_OFFSET) = env.mesh.data();
+    *(float*)(env.bldType.data() + BLD_TYPE_ANIM_SPEED_OFFSET) = 30.0f;
+
+    env.pump.assign(BUILDING_STRUCT_BYTES, 0);
+    *(int*)env.pump.data() = bldId;
+    *(BYTE**)(env.pump.data() + BLD_TYPE_OFFSET) = env.bldType.data();
+    *(BYTE**)(env.pump.data() + BLD_ANIM_SUBMESH_OFFSET) = env.mesh.data();
+    *(float*)(env.pump.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *(float*)(env.pump.data() + BLD_PRODUCED_OFFSET) = produced;
+    *(float*)(env.pump.data() + BLD_ANIM_FRAME_OFFSET) = frame;
+    env.bldList[0] = env.pump.data();
+    *(BYTE***)(world + WORLD_BUILDINGS_OFFSET) = env.bldList;
+    *(BYTE***)(world + WORLD_BUILDINGS_OFFSET + 8) = env.bldList + 1;
+}
+
+static void E2eCleanupOilPumpEnv(BYTE* world)
+{
+    Determinism_SetActiveForTest(false);
+    HeldFrame_Reset();
+    memset(world + WORLD_BUILDINGS_OFFSET, 0, 24);
+}
+
+struct E2eRoadUpgradeEnv {
+    std::vector<BYTE> roadMgr;
+    std::vector<BYTE> pedMgr;
+    std::vector<BYTE> node0;
+    std::vector<BYTE> node1;
+    std::vector<BYTE> pedNode;
+    std::vector<BYTE> roadSeg;
+    std::vector<BYTE> pedSeg;
+    std::vector<BYTE> dStart;
+    std::vector<BYTE> dEnd;
+    std::vector<RoadSyncPoint> pts;
+    __int64 segList[1];
+    __int64 pedList[1];
+};
+
+static void E2eInitRoadUpgradeEnv(E2eRoadUpgradeEnv& env, BYTE* world)
+{
+    env.roadMgr.assign(0x1000, 0);
+    env.pedMgr.assign(0x1000, 0);
+    *(BYTE**)(world + 0xF840) = env.roadMgr.data();
+    *(BYTE**)(world + 0xFA08) = env.pedMgr.data();
+
+    env.node0.assign(0xE8, 0);
+    env.node1.assign(0xE8, 0);
+    env.pedNode.assign(0xE8, 0);
+    *(float*)(env.node0.data() + 4) = 100.0f;
+    *(float*)(env.node0.data() + 12) = 200.0f;
+    *(float*)(env.node1.data() + 4) = 300.0f;
+    *(float*)(env.node1.data() + 12) = 200.0f;
+    *(float*)(env.pedNode.data() + 4) = 300.0f;
+    *(float*)(env.pedNode.data() + 12) = 250.0f;
+
+    env.pts.resize(5);
+    for (int i = 0; i < 5; ++i) {
+        env.pts[i].pos[0] = 100.0f + static_cast<float>(i + 1) * 33.3f;
+        env.pts[i].pos[1] = 10.0f;
+        env.pts[i].pos[2] = 200.0f;
+    }
+    env.roadSeg.assign(0x200, 0);
+    *(__int64*)(env.roadSeg.data() + 0x20) = (__int64)env.node0.data();
+    *(__int64*)(env.roadSeg.data() + 0x28) = (__int64)env.node1.data();
+    *(const RoadSyncPoint**)(env.roadSeg.data() + 0x08) = env.pts.data();
+    *(const RoadSyncPoint**)(env.roadSeg.data() + 0x10) = env.pts.data() + env.pts.size();
+    *(int*)(env.roadSeg.data() + 0x120) = 1;
+    *(int*)(env.roadSeg.data() + 0x124) = 0;
+    env.segList[0] = (__int64)env.roadSeg.data();
+    *(const __int64**)(env.roadMgr.data() + 0x2B0) = env.segList;
+    *(const __int64**)(env.roadMgr.data() + 0x2B8) = env.segList + 1;
+
+    env.pedSeg.assign(0x200, 0);
+    *(__int64*)(env.pedSeg.data() + 0x20) = (__int64)env.node1.data();
+    *(__int64*)(env.pedSeg.data() + 0x28) = (__int64)env.pedNode.data();
+    env.pedList[0] = (__int64)env.pedSeg.data();
+    *(const __int64**)(env.pedMgr.data() + 0x2B0) = env.pedList;
+    *(const __int64**)(env.pedMgr.data() + 0x2B8) = env.pedList + 1;
+
+    env.dStart.assign(0xE8, 0);
+    env.dEnd.assign(0xE8, 0);
+    *(__int64*)(env.roadMgr.data() + 0x428) = (__int64)env.dStart.data();
+    *(__int64*)(env.roadMgr.data() + 0x430) = (__int64)env.dEnd.data();
+
+    g_mockExeBuffer[0x522630] = 0xC3;
+    g_mockExeBuffer[0x53F070] = 0xC3;
+    g_mockExeBuffer[0x238310] = 0xC3;
+    g_mockExeBuffer[0x568EF0] = 0xC3;
+    g_mockExeBuffer[0x568DC0] = 0xC3;
+}
+
+static void E2eCleanupRoadUpgradeEnv(BYTE* world)
+{
+    *(BYTE**)(world + 0xF840) = nullptr;
+    *(BYTE**)(world + 0xFA08) = nullptr;
+}
+
+static uint16_t E2eReserveTcpPort()
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return 0u;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    uint16_t port = 0u;
+    if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+        int len = static_cast<int>(sizeof(addr));
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+            port = ntohs(addr.sin_port);
+        }
+    }
+    closesocket(s);
+    return port;
+}
+
 // ---------------------------------------------------------------------------
 // Tier 1: Feature Coverage (R1 - R6)
 // ---------------------------------------------------------------------------
@@ -387,32 +541,35 @@ static bool SubTest_T1_R7_HostSaveTransferPercentage()
     int pct = 0, q = 0, tot = 0;
     float spd = 0.0f;
 
-    // 1. Initial 0%
+    // 1. Speed meter EMA initializes and warms monotonically at 4.0 MB/s
+    SaveTransferSpeedMeter meter = {};
+    SaveSync_SpeedMeterReset(&meter, 1000ULL);
+    float prevSpd = 0.0f;
+    for (int i = 1; i <= 6; ++i) {
+        const ULONGLONG t = 1000ULL + static_cast<ULONGLONG>(i) * 500ULL;
+        const uint64_t done = static_cast<uint64_t>(i) * 2ULL * 1024ULL * 1024ULL;
+        spd = SaveSync_SpeedMeterUpdate(&meter, done, t);
+        TEST_CHECK(spd >= prevSpd - 1e-4f);
+        prevSpd = spd;
+    }
+    TEST_CHECK(spd > 3.5f && spd < 4.5f);
+
+    // 2. Initial 0%
     SyncBlock_SetActive(true, "Transferring map");
     SyncBlock_SetPercentEx(0, 50000000, 50000000, 0.0f);
     SyncBlock_GetTransferStats(&pct, &q, &tot, &spd);
     TEST_CHECK(SyncBlock_IsActive());
-    TEST_CHECK(pct == 0);
-    TEST_CHECK(q == 50000000);
-    TEST_CHECK(tot == 50000000);
+    TEST_CHECK(pct == 0 && q == 50000000 && tot == 50000000);
 
-    // 2. Midway 50%
-    SyncBlock_SetPercentEx(50, 25000000, 50000000, 10.5f);
+    // 3. Midway 50% with live EMA speed
+    SyncBlock_SetPercentEx(50, 25000000, 50000000, prevSpd);
     SyncBlock_GetTransferStats(&pct, &q, &tot, &spd);
     TEST_CHECK(SyncBlock_IsActive());
-    TEST_CHECK(pct == 50);
-    TEST_CHECK(q == 25000000);
-    TEST_CHECK_NEAR(spd, 10.5f, 1e-4f);
+    TEST_CHECK(pct == 50 && q == 25000000);
+    TEST_CHECK_NEAR(spd, prevSpd, 1e-4f);
 
-    // 3. 100% completed
-    SyncBlock_SetPercentEx(100, 0, 50000000, 12.0f);
-    SyncBlock_GetTransferStats(&pct, &q, &tot, &spd);
-    TEST_CHECK(SyncBlock_IsActive());
-    TEST_CHECK(pct == 100);
-    TEST_CHECK(q == 0);
-
-    // 4. Monotonic increase sequence (10 -> 35 -> 70 -> 90)
-    int steps[4] = { 10, 35, 70, 90 };
+    // 4. Monotonic increase sequence (10 -> 35 -> 70 -> 100)
+    const int steps[4] = { 10, 35, 70, 100 };
     int lastPct = 0;
     for (int p : steps) {
         SyncBlock_SetPercentEx(p, (100 - p) * 500000, 50000000, 15.0f);
@@ -421,8 +578,9 @@ static bool SubTest_T1_R7_HostSaveTransferPercentage()
         lastPct = pct;
     }
 
-    // 5. Clearing sync block
+    // 5. Clearing sync block & meter reset
     SyncBlock_SetActive(false, nullptr);
+    SaveSync_SpeedMeterReset(&meter, 0ULL);
     TEST_CHECK(!SyncBlock_IsActive());
     return true;
 }
@@ -452,8 +610,10 @@ static bool SubTest_T1_R8_SeparateBudgetPersistence()
     TEST_CHECK_NEAR(TwoStates_GetDollars(2), 4500000.00, 1e-4);
 
     // 5. Verify no doubling on prepare host save
-    double outRub = 0.0, outUsd = 0.0;
-    TwoStates_PrepareHostSave(false, &outRub, &outUsd);
+    double outRub[2] = {}, outUsd[2] = {};
+    TwoStates_PrepareHostSave(false, outRub, outUsd);
+    TEST_CHECK_NEAR(outRub[0], 8500000.50, 1e-4);
+    TEST_CHECK_NEAR(outRub[1], 3200000.25, 1e-4);
     TEST_CHECK_NEAR(TwoStates_GetRubles(1), 8500000.50, 1e-4);
     TEST_CHECK_NEAR(TwoStates_GetRubles(2), 3200000.25, 1e-4);
 
@@ -467,7 +627,7 @@ static bool SubTest_T1_R9_JusticeFosterCareAndUiStats()
     TwoStates_RegisterBuildingOwner(10, 1);
     TwoStates_RegisterBuildingOwner(20, 2);
 
-    std::vector<BYTE> cit1(0x150, 0), cit2(0x150, 0);
+    std::vector<BYTE> cit1(0x800, 0), cit2(0x800, 0);
     std::vector<BYTE> home1(BUILDING_STRUCT_BYTES, 0), home2(BUILDING_STRUCT_BYTES, 0);
     *(float*)(home1.data() + OBJ_POS_OFFSET) = -500.0f;
     *(float*)(home1.data() + OBJ_POS_OFFSET + 8) = 100.0f;
@@ -548,30 +708,80 @@ static bool SubTest_T1_R10_VehicleSmoothingAndPassengers()
     return true;
 }
 
+static bool E2eSoundHasKey(void*, const char* key)
+{
+    return key != nullptr && key[0] != '\0' && strcmp(key, "missing_key") != 0;
+}
+
+static const char* E2eSoundGetPath(void*, const char* key)
+{
+    if (!key) return nullptr;
+    if (strcmp(key, "building_purchase_vehicle_ship") == 0) return "sounds/ship_buy.wav";
+    if (strcmp(key, "building_purchase_vehicle_plane_prop") == 0) return "sounds/plane_prop.wav";
+    if (strcmp(key, "building_purchase_vehicle_plane_jet") == 0) return "sounds/plane_jet.wav";
+    if (strcmp(key, "building_purchase_vehicle_helicopter") == 0) return "sounds/heli_buy.wav";
+    if (strcmp(key, "building_purchase_vehicle_train_electric") == 0) return "sounds/train_elec.wav";
+    if (strcmp(key, "building_purchase_vehicle_train_diesel") == 0) return "sounds/train_diesel.wav";
+    if (strcmp(key, "purchase_vehicle") == 0) return "sounds/purchase_default.wav";
+    if (strcmp(key, "gui_click") == 0) return "sounds/gui_click.wav";
+    return nullptr;
+}
+
+static void E2eEnsureSoundMockInstalled()
+{
+    TsmHost hSound = g_mockHost;
+    hSound.patchIat = &MockHost_PatchIatForCommands;
+    hSound.installInlineHook = &MockHost_InstallInlineHookForCommands;
+    Commands_Bind(&hSound);
+    Commands_InstallHooks();
+    Commands_Bind(&g_mockHost);
+    *(uintptr_t*)(g_mockExeBuffer + IMPORT_HAS_SOUND_RVA) = reinterpret_cast<uintptr_t>(&E2eSoundHasKey);
+    *(uintptr_t*)(g_mockExeBuffer + IMPORT_GET_SOUND_RVA) = reinterpret_cast<uintptr_t>(&E2eSoundGetPath);
+    *(uintptr_t*)(g_mockExeBuffer + IMPORT_PLAY_SOUND_RVA) = reinterpret_cast<uintptr_t>(&Commands_OnPlaySound2D);
+}
+
 static bool SubTest_T1_R11_VehiclePurchaseSound()
 {
     ResetMockWorldMemory();
     g_mockPlaySound2DCalls = 0;
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 0;
+    *(void**)(g_mockExeBuffer + SOUND_ENGINE_PTR_RVA) = reinterpret_cast<void*>(0x12340000ULL);
+    E2eEnsureSoundMockInstalled();
 
-    // 1. Road vehicle purchase sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "gui_click", 0, 1.0f, nullptr));
-    TEST_CHECK(g_mockPlaySound2DCalls == 1);
+    // 1. Verify Purchase_SelectSoundKey mapping across vehicle categories
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(1u, 1u, false, false, false), "purchase_vehicle") == 0);
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(1u, 4u, false, false, false), "building_purchase_vehicle_train_diesel") == 0);
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(1u, 4u, true,  false, false), "building_purchase_vehicle_train_electric") == 0);
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(1u, 6u, false, false, false), "building_purchase_vehicle_ship") == 0);
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(1u, 8u, false, true,  false), "building_purchase_vehicle_plane_prop") == 0);
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(1u, 8u, false, false, false), "building_purchase_vehicle_plane_jet") == 0);
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(1u, 10u, false, false, false), "building_purchase_vehicle_helicopter") == 0);
+    TEST_CHECK(strcmp(Purchase_SelectSoundKey(0xBu, 1u, false, false, false), "gui_click") == 0);
 
-    // 2. Rail locomotive purchase sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "buy_train", 0, 1.0f, nullptr));
-    TEST_CHECK(g_mockPlaySound2DCalls == 2);
+    // 2. Real PlayPurchaseSoundSafe via Purchase_PlaySoundForTest resolves keys and plays 2D audio locally
+    std::vector<BYTE> vtype(WORLD_VEHICLE_TYPE_STRIDE, 0);
+    const unsigned cats[4] = { 1u, 4u, 6u, 10u };
+    const char* expWavs[4] = {
+        "sounds/purchase_default.wav",
+        "sounds/train_diesel.wav",
+        "sounds/ship_buy.wav",
+        "sounds/heli_buy.wav",
+    };
+    for (int i = 0; i < 4; ++i) {
+        *(unsigned*)(vtype.data() + VEH_TYPE_CATEGORY_OFFSET) = cats[i];
+        Purchase_PlaySoundForTest(world, 1u, vtype.data());
+        TEST_CHECK(g_mockPlaySound2DCalls == i + 1);
+        TEST_CHECK(strcmp(g_mockLastPlaySound2DName, expWavs[i]) == 0);
+        TEST_CHECK(g_mockLastPlaySound2DTag == nullptr);
+        TEST_CHECK(g_mockLastPlaySound2DLoop == 1u);
+    }
 
-    // 3. Ship purchase sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "buy_ship", 0, 1.0f, nullptr));
-    TEST_CHECK(g_mockPlaySound2DCalls == 3);
-
-    // 4. Plane purchase sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "buy_plane", 0, 1.0f, nullptr));
+    // 3. Remote command replay scope strictly suppresses local 2D purchase sound
+    Commands_BeginRemoteReplayScope();
+    Purchase_PlaySoundForTest(world, 1u, vtype.data());
+    Commands_EndRemoteReplayScope();
     TEST_CHECK(g_mockPlaySound2DCalls == 4);
-
-    // 5. Heli purchase sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "buy_heli", 0, 1.0f, nullptr));
-    TEST_CHECK(g_mockPlaySound2DCalls == 5);
 
     return true;
 }
@@ -971,27 +1181,39 @@ static bool SubTest_T1_R17_OilPumpModelAndAnimation()
 
 static bool SubTest_T1_R18_ModSyncPopupAutoDismiss()
 {
-    // 1. When downloads complete, cancel modal closes it
     ModSync_CancelDownloadModal();
-    TEST_CHECK(!ModSync_IsDownloadActive());
 
-    // 2. Session admission dismisses modal
-    ModSync_CancelDownloadModal();
-    TEST_CHECK(!ModSync_IsDownloadActive());
-
-    // 3. 0 missing mods never activates download
+    // 1. 0 missing mods never activates download
+    ModSync_SetDownloadStateForTest(0, 0, false);
     ModDownloadProgress prog = {};
-    prog.active = false;
-    prog.allCompleted = true;
-    TEST_CHECK(!prog.active && prog.allCompleted);
-
-    // 4. Host gameplay transition maintains modal closed
     TEST_CHECK(!ModSync_IsDownloadActive());
+    TEST_CHECK(!ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(!prog.active && !prog.allCompleted && prog.totalCount == 0 && prog.completedCount == 0);
 
-    // 5. ModSync end session cleans up
+    // 2. Active batch download (3 of 5 completed) reports incomplete
+    ModSync_SetDownloadStateForTest(5, 3, true);
+    TEST_CHECK(ModSync_IsDownloadActive());
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.active && !prog.allCompleted);
+    TEST_CHECK(prog.totalCount == 5 && prog.completedCount == 3);
+    TEST_CHECK(strcmp(prog.currentTitle, "test_mod_3") == 0);
+
+    // 3. Final mod finishes (5/5): allCompleted becomes true for auto-dismiss
+    ModSync_SetDownloadStateForTest(5, 5, true);
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.active && prog.allCompleted);
+    TEST_CHECK(prog.totalCount == 5 && prog.completedCount == 5);
+    TEST_CHECK(prog.totalBytesDownloaded == prog.totalBytesTotal);
+
+    // 4. Session admission / auto-dismiss closes modal cleanly
+    ModSync_CancelDownloadModal();
+    TEST_CHECK(!ModSync_IsDownloadActive());
+    TEST_CHECK(!ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.totalCount == 0);
+
+    // 5. ModSync end session leaves download inactive
     ModSync_EndSession();
     TEST_CHECK(!ModSync_IsDownloadActive());
-
     return true;
 }
 
@@ -1321,34 +1543,61 @@ bool Test_E2E_Tier2_BoundaryCases_R1_to_R6()
 
 static bool SubTest_T2_R7_HostSaveTransfer_Boundaries()
 {
-    int pct = 0, q = 0, tot = 0;
+    int pct = 0;
+    int64_t q64 = 0, tot64 = 0;
     float spd = 0.0f;
 
     // 1. Small save file (<1 MB) calculation
     SyncBlock_SetActive(true, "Small save");
-    SyncBlock_SetPercentEx(5, 475000, 500000, 1.2f);
-    SyncBlock_GetTransferStats(&pct, &q, &tot, &spd);
+    SyncBlock_SetPercentEx(5, 475000LL, 500000LL, 1.2f);
+    SyncBlock_GetTransferStats(&pct, &q64, &tot64, &spd);
     TEST_CHECK(SyncBlock_IsActive());
-    TEST_CHECK(pct == 5 && tot == 500000);
-    TEST_CHECK(q == 475000);
+    TEST_CHECK(pct == 5 && q64 == 475000LL && tot64 == 500000LL);
     TEST_CHECK_NEAR(spd, 1.2f, 1e-4f);
 
-    // 2. Large save file (>200 MB) calculation
-    SyncBlock_SetPercentEx(95, 12500000, 250000000, 48.5f);
-    SyncBlock_GetTransferStats(&pct, &q, &tot, &spd);
-    TEST_CHECK(pct == 95 && tot == 250000000);
-    TEST_CHECK(q == 12500000);
+    // 2. >2 GB int64_t save file boundary without 32-bit truncation
+    const int64_t kThreeGb = 3221225472LL;
+    const int64_t kHalfThreeGb = 1610612736LL;
+    SyncBlock_SetPercentEx(50, kHalfThreeGb, kThreeGb, 48.5f);
+    SyncBlock_GetTransferStats(&pct, &q64, &tot64, &spd);
+    TEST_CHECK(pct == 50 && q64 == kHalfThreeGb && tot64 == kThreeGb);
     TEST_CHECK_NEAR(spd, 48.5f, 1e-4f);
 
-    // 3. 0 total bytes handled safely
-    SyncBlock_SetPercentEx(0, 0, 0, 0.0f);
-    SyncBlock_GetTransferStats(&pct, &q, &tot, &spd);
-    TEST_CHECK(pct == 0 && tot == 0);
-
-    // 4. Queued > total clamped to 0%
-    SyncBlock_SetPercentEx(0, 1000, 500, 0.0f);
-    SyncBlock_GetTransferStats(&pct, &q, &tot, &spd);
+    // 3. 0 total bytes and queued > total handled safely
+    SyncBlock_SetPercentEx(0, 0LL, 0LL, 0.0f);
+    SyncBlock_GetTransferStats(&pct, &q64, &tot64, &spd);
+    TEST_CHECK(pct == 0 && tot64 == 0);
+    SyncBlock_SetPercentEx(0, 1000LL, 500LL, 0.0f);
+    SyncBlock_GetTransferStats(&pct, &q64, &tot64, &spd);
     TEST_CHECK(pct == 0);
+
+    // 4. SpeedMeter boundaries: <150ms sample ignored, 3s window eviction, >2GB byte offset, backward clamp
+    SaveTransferSpeedMeter meter = {};
+    SaveSync_SpeedMeterReset(&meter, 1000ULL);
+    TEST_CHECK_NEAR(SaveSync_SpeedMeterUpdate(&meter, 1048576ULL, 1050ULL), 0.0f, 1e-4f);
+
+    uint64_t sentBytes = 0ULL;
+    float fastSpd = 0.0f;
+    for (int i = 1; i <= 6; ++i) { // 10 MB/s for 3s
+        sentBytes += 5ULL * 1024ULL * 1024ULL;
+        fastSpd = SaveSync_SpeedMeterUpdate(&meter, sentBytes, 1000ULL + static_cast<ULONGLONG>(i) * 500ULL);
+    }
+    TEST_CHECK(fastSpd > 8.5f && fastSpd < 11.5f);
+
+    float slowSpd = fastSpd;
+    for (int i = 7; i <= 14; ++i) { // Drop to 1 MB/s over >3s so fast baseline samples evict
+        sentBytes += 524288ULL;
+        slowSpd = SaveSync_SpeedMeterUpdate(&meter, sentBytes, 1000ULL + static_cast<ULONGLONG>(i) * 500ULL);
+    }
+    TEST_CHECK(slowSpd < 4.0f && slowSpd > 0.5f);
+
+    // >2GB uint64_t transfer and backward byte-count monotonic clamp
+    const uint64_t highWater = static_cast<uint64_t>(kThreeGb) + 10ULL * 1024ULL * 1024ULL;
+    const float bigSpd = SaveSync_SpeedMeterUpdate(&meter, highWater, 9000ULL);
+    TEST_CHECK(std::isfinite(bigSpd) && bigSpd > 0.0f);
+    const float clamped = SaveSync_SpeedMeterUpdate(&meter, 100ULL, 10000ULL);
+    TEST_CHECK(std::isfinite(clamped) && clamped >= 0.0f);
+    TEST_CHECK(meter.maxBytesSeen == highWater);
 
     // 5. Partner disconnect resets progress
     SyncBlock_SetActive(false, nullptr);
@@ -1437,35 +1686,83 @@ static bool SubTest_T2_R10_VehicleSmoothingAndPassengers_Boundaries()
 {
     ResetMockWorldMemory();
     VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    Determinism_SetActiveForTest(true);
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    std::vector<BYTE> bus(VEHICLE_STRUCT_BYTES, 0);
-    *(unsigned*)(bus.data() + VEH_ID_OFFSET) = 601;
+    E2ePassEntry busPass = {};
+    std::vector<BYTE> bus;
+    E2eInitVehicleWithPassengers(bus, 601u, 15.0f, 100.0f, &busPass, 0.0f);
 
-    // 1. 0 passengers on empty vehicle
-    *(int*)(bus.data() + 0x458) = 0;
-    TEST_CHECK(*(int*)(bus.data() + 0x458) == 0);
+    BYTE* vehList1[1] = { bus.data() };
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET) = vehList1;
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehList1 + 1;
 
-    // 2. Maximum capacity bus (100/100)
-    *(int*)(bus.data() + 0x458) = 100;
-    TEST_CHECK(*(int*)(bus.data() + 0x458) == 100);
+    // Register bus in HeldFrame interpolation tracker and test smooth offset API directly
+    HeldFrame_OnSimTick(1);
+    HeldFrameDiagStats hf = {};
+    HeldFrame_GetDiagStats(&hf);
+    TEST_CHECK(hf.trackedVehicles == 1);
+    HeldFrame_AddVehicleSmoothOffset(bus.data(), 5.0f, 0.0f, 0.0f);
+    HeldFrame_AddVehicleSmoothOffset(nullptr, 1.0f, 0.0f, 0.0f);
 
-    // 3. 30m drift smoothly reconverges
-    *(float*)(bus.data() + OBJ_POS_OFFSET) = 130.0f;
-    *(float*)(bus.data() + OBJ_POS_OFFSET + 8) = 100.0f;
-    TEST_CHECK(*(float*)(bus.data() + OBJ_POS_OFFSET) == 130.0f);
+    // 1. 0 passengers preserved across soft-sync roundtrip
+    std::vector<BYTE> pkt(4096, 0);
+    size_t sz = 0;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &sz, true));
+    VehicleSoftSyncMsg_M4* msg = reinterpret_cast<VehicleSoftSyncMsg_M4*>(pkt.data());
+    TEST_CHECK(msg->count == 1 && msg->entries[0].passengers == 0.0f);
+    busPass.amount = 18.0f;
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), sz));
+    TEST_CHECK_NEAR(busPass.amount, 0.0f, 1e-4f);
 
-    // 4. Vehicle entering depot transitions to parked state
-    *(BYTE**)(bus.data() + VEH_STOPPED_BLD_OFFSET) = world + 0x2000;
-    TEST_CHECK(*(BYTE**)(bus.data() + VEH_STOPPED_BLD_OFFSET) != nullptr);
+    // 2. Maximum capacity bus (100/100) + 30m drift healing via smooth blend
+    busPass.amount = 100.0f;
+    *(float*)(bus.data() + VEH_POS_OFFSET) = 130.0f;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &sz, true));
+    TEST_CHECK_NEAR(msg->entries[0].passengers, 100.0f, 1e-4f);
 
-    // 5. Coupled multi-wagon train sums passengers
-    std::vector<BYTE> wagon(VEHICLE_STRUCT_BYTES, 0);
-    *(unsigned*)(wagon.data() + VEH_ID_OFFSET) = 602;
-    *(int*)(wagon.data() + 0x458) = 50;
-    int totalPassengers = *(int*)(bus.data() + 0x458) + *(int*)(wagon.data() + 0x458);
+    busPass.amount = 40.0f;
+    *(float*)(bus.data() + VEH_POS_OFFSET) = 100.0f;
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), sz));
+    TEST_CHECK_NEAR(busPass.amount, 100.0f, 1e-4f);
+    TEST_CHECK_NEAR(*(float*)(bus.data() + VEH_POS_OFFSET), 130.0f, 1e-4f);
+    VehicleSoftSyncDiagStats vss = {};
+    VehicleSoftSync_GetDiagStats(&vss);
+    TEST_CHECK(vss.posBlended == 1 && vss.posSnapped == 0);
+
+    // 3. Parked depot vehicle skipped in periodic (immediate=false) batch via VEH_STOPPED_BLD_OFFSET
+    std::vector<BYTE> depot(BUILDING_STRUCT_BYTES, 0);
+    *(int*)depot.data() = 40;
+    *(float*)(depot.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    std::vector<BYTE> parked;
+    E2eInitVehicleWithPassengers(parked, 602u, 0.0f, 50.0f, nullptr, 0.0f);
+    *(BYTE**)(parked.data() + VEH_STOPPED_BLD_OFFSET) = depot.data();
+
+    // 4. Multi-vehicle batch (moving bus #601, parked #602, moving wagon #603 with 50 passengers)
+    E2ePassEntry wagonPass = {};
+    std::vector<BYTE> wagon;
+    E2eInitVehicleWithPassengers(wagon, 603u, 15.0f, 200.0f, &wagonPass, 50.0f);
+    BYTE* vehList3[3] = { bus.data(), parked.data(), wagon.data() };
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET) = vehList3;
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehList3 + 3;
+
+    VehicleSoftSync_Reset();
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &sz, false));
+    TEST_CHECK(msg->count == 2); // parked #602 skipped
+    TEST_CHECK(msg->entries[0].vehicleId == 601u && msg->entries[1].vehicleId == 603u);
+
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &sz, true));
+    TEST_CHECK(msg->count == 3);
+    busPass.amount = 0.0f;
+    wagonPass.amount = 0.0f;
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), sz));
+    const int totalPassengers = static_cast<int>(lroundf(busPass.amount + wagonPass.amount));
     TEST_CHECK(totalPassengers == 150);
 
+    Determinism_SetActiveForTest(false);
+    HeldFrame_Reset();
+    memset(world + WORLD_VEHICLES_OFFSET, 0, 24);
     return true;
 }
 
@@ -1473,29 +1770,40 @@ static bool SubTest_T2_R11_VehiclePurchaseSound_Boundaries()
 {
     ResetMockWorldMemory();
     g_mockPlaySound2DCalls = 0;
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    E2eEnsureSoundMockInstalled();
 
-    // 1. Purchase with rubles plays sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "buy_rub", 0, 1.0f, nullptr));
-    TEST_CHECK(g_mockPlaySound2DCalls == 1);
+    std::vector<BYTE> vtype(WORLD_VEHICLE_TYPE_STRIDE, 0);
+    *(unsigned*)(vtype.data() + VEH_TYPE_CATEGORY_OFFSET) = 1u;
 
-    // 2. Purchase with dollars plays sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "buy_usd", 0, 1.0f, nullptr));
+    // 1. Null sound engine pointer suppresses playback cleanly without crash
+    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 0;
+    *(void**)(g_mockExeBuffer + SOUND_ENGINE_PTR_RVA) = nullptr;
+    Purchase_PlaySoundForTest(world, 1u, vtype.data());
+    TEST_CHECK(g_mockPlaySound2DCalls == 0);
+
+    // 2. Muted sound byte (SOUND_MUTE_BYTE_RVA == 1) suppresses playback
+    *(void**)(g_mockExeBuffer + SOUND_ENGINE_PTR_RVA) = reinterpret_cast<void*>(0x12340000ULL);
+    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 1;
+    Purchase_PlaySoundForTest(world, 1u, vtype.data());
+    TEST_CHECK(g_mockPlaySound2DCalls == 0);
+
+    // 3. Unmuted RUB (kind 1) and USD (kind 2) purchases play sound
+    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 0;
+    Purchase_PlaySoundForTest(world, 1u, vtype.data());
+    Purchase_PlaySoundForTest(world, 2u, vtype.data());
     TEST_CHECK(g_mockPlaySound2DCalls == 2);
 
-    // 3. 10 rapid purchases play without crash
+    // 4. Rapid consecutive purchases play without corruption or dropped calls
     for (int i = 0; i < 10; ++i) {
-        Commands_OnPlaySound2D(nullptr, "click", 0, 1.0f, nullptr);
+        Purchase_PlaySoundForTest(world, 1u, vtype.data());
     }
     TEST_CHECK(g_mockPlaySound2DCalls == 12);
 
-    // 4. Failed purchase plays no sound
-    // (no call executed)
-    TEST_CHECK(g_mockPlaySound2DCalls == 12);
-
-    // 5. Muted audio byte handled safely
-    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 1;
-    TEST_CHECK(*(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) == 1);
-    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 0;
+    // 5. Fallback key for kind 0xB (auto-replace) resolves "gui_click"
+    Purchase_PlaySoundForTest(world, 0xBu, vtype.data());
+    TEST_CHECK(g_mockPlaySound2DCalls == 13);
+    TEST_CHECK(strcmp(g_mockLastPlaySound2DName, "sounds/gui_click.wav") == 0);
 
     return true;
 }
@@ -1675,35 +1983,73 @@ static bool SubTest_T2_R15_BidirectionalResearchSync_Boundaries()
 static bool SubTest_T2_R16_RoadUpgradeWithFootpaths_Boundaries()
 {
     ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x1000, 0);
+    std::vector<BYTE> pedMgr(0x1000, 0);
+    *(BYTE**)(world + 0xF840) = roadMgr.data();
+    *(BYTE**)(world + 0xFA08) = pedMgr.data();
 
-    // 1. 4-way intersection upgrade with footpaths
+    std::vector<BYTE> n0(0xE8, 0), n1(0xE8, 0), pedN(0xE8, 0);
+    *(float*)(n0.data() + 4) = 10.0f;  *(float*)(n0.data() + 12) = 50.0f;
+    *(float*)(n1.data() + 4) = 15.0f;  *(float*)(n1.data() + 12) = 50.0f;
+    *(float*)(pedN.data() + 4) = 15.0f; *(float*)(pedN.data() + 12) = 60.0f;
+
+    std::vector<RoadSyncPoint> pts(2);
+    pts[0].pos[0] = 11.5f; pts[0].pos[2] = 50.0f;
+    pts[1].pos[0] = 13.5f; pts[1].pos[2] = 50.0f;
+    std::vector<BYTE> seg(0x200, 0), pSeg(0x200, 0);
+    *(__int64*)(seg.data() + 0x20) = (__int64)n0.data();
+    *(__int64*)(seg.data() + 0x28) = (__int64)n1.data();
+    *(const RoadSyncPoint**)(seg.data() + 0x08) = pts.data();
+    *(const RoadSyncPoint**)(seg.data() + 0x10) = pts.data() + pts.size();
+    std::vector<__int64> segList = { (__int64)seg.data() };
+    *(const __int64**)(roadMgr.data() + 0x2B0) = segList.data();
+    *(const __int64**)(roadMgr.data() + 0x2B8) = segList.data() + segList.size();
+
+    *(__int64*)(pSeg.data() + 0x20) = (__int64)n1.data();
+    *(__int64*)(pSeg.data() + 0x28) = (__int64)pedN.data();
+    std::vector<__int64> pList = { (__int64)pSeg.data() };
+    *(const __int64**)(pedMgr.data() + 0x2B0) = pList.data();
+    *(const __int64**)(pedMgr.data() + 0x2B8) = pList.data() + pList.size();
+    g_mockExeBuffer[0x522630] = 0xC3; g_mockExeBuffer[0x53F070] = 0xC3;
+    g_mockExeBuffer[0x238310] = 0xC3; g_mockExeBuffer[0x568EF0] = 0xC3;
+    std::vector<BYTE> dStart(0xE8, 0), dEnd(0xE8, 0);
+    *(__int64*)(roadMgr.data() + 0x428) = (__int64)dStart.data();
+    *(__int64*)(roadMgr.data() + 0x430) = (__int64)dEnd.data();
+
+    // 1. Reject invalid category and out-of-range pieceCount (0 / > MAX)
+    RoadSyncUpgradeMsg bad = {};
+    bad.category = 999; bad.newType = 2; bad.pieceCount = 1;
+    TEST_CHECK(!RoadSync_ApplyCommandUpgrade(bad));
+    bad.category = ROAD_SYNC_CATEGORY_ROAD; bad.pieceCount = 0;
+    TEST_CHECK(!RoadSync_ApplyCommandUpgrade(bad));
+    bad.pieceCount = ROAD_SYNC_MAX_UPGRADE_PIECES + 1;
+    TEST_CHECK(!RoadSync_ApplyCommandUpgrade(bad));
+
+    // 2. Reject inverted/empty range (rangeStart >= rangeEnd)
+    RoadSyncUpgradePiece p = {};
+    p.segStart[0] = 10.0f; p.segStart[2] = 50.0f;
+    p.segEnd[0]   = 15.0f; p.segEnd[2]   = 50.0f;
+    p.segPointCount = 2; p.rangeStart = 2; p.rangeEnd = 1; p.oldType = 1;
     RoadSyncUpgradeMsg u = {};
-    u.category = ROAD_SYNC_CATEGORY_ROAD;
-    u.newType = 2;
+    u.category = ROAD_SYNC_CATEGORY_ROAD; u.newType = 2; u.pieceCount = 1; u.pieces[0] = p;
+    TEST_CHECK(!RoadSync_ApplyCommandUpgrade(u));
+
+    // 3. Accept short 5m segment upgrade and verify pedMgr links cleared
+    u.pieces[0].rangeStart = -1; u.pieces[0].rangeEnd = 2;
+    TEST_CHECK(RoadSync_ApplyCommandUpgrade(u));
+    TEST_CHECK(*(long long*)(pedMgr.data() + 0x360) == 0 && *(long long*)(pedMgr.data() + 0x370) == 0);
+
+    // 4. Accept 4-piece connected upgrade, and refuse negative target when newType is also < 0
     u.pieceCount = 4;
-    for (int i = 0; i < 4; ++i) {
-        u.pieces[i].segStart[0] = (float)i * 10.0f;
-        u.pieces[i].segEnd[0] = (float)(i + 1) * 10.0f;
-        u.pieces[i].segPointCount = 2;
-    }
-    TEST_CHECK(u.pieceCount == 4);
+    for (int i = 1; i < 4; ++i) u.pieces[i] = u.pieces[0];
+    TEST_CHECK(RoadSync_ApplyCommandUpgrade(u));
+    u.pieceCount = 1; u.newType = -1; u.pieces[0].oldType = -1;
+    TEST_CHECK(!RoadSync_ApplyCommandUpgrade(u));
 
-    // 2. Short 5m segment upgrade
-    u.pieces[0].segStart[0] = 0.0f;
-    u.pieces[0].segEnd[0] = 5.0f;
-    TEST_CHECK_NEAR(u.pieces[0].segEnd[0] - u.pieces[0].segStart[0], 5.0f, 1e-4f);
-
-    // 3. 10 connected segments upgrade
-    u.pieceCount = 10;
-    TEST_CHECK(u.pieceCount <= ROAD_SYNC_MAX_UPGRADE_PIECES);
-
-    // 4. Alternative path type upgrade
-    u.newType = 4;
-    TEST_CHECK(u.newType == 4);
-
-    // 5. Upgrade category matches ROAD
-    TEST_CHECK(u.category == ROAD_SYNC_CATEGORY_ROAD);
-
+    *(BYTE**)(world + 0xF840) = nullptr;
+    *(BYTE**)(world + 0xFA08) = nullptr;
     return true;
 }
 
@@ -1757,50 +2103,95 @@ static bool SubTest_T2_R17_OilPumpModelAndAnimation_Boundaries()
     TEST_CHECK(pump[0x115A] == 0);
     TEST_CHECK_NEAR(*(float*)(pump + 0x115C), 9999.0f, 1e-4f);
 
-    // 3. Beyond 4000m LOD distance culling: pumps at >= 4000m are culled
-    float farDist = 4500.0f;
-    bool inLOD = (farDist < 4000.0f && isfinite(farDist));
-    TEST_CHECK(!inLOD);
+    // 3. Boundary step behavior in HeldFrame_StepBuildingAnimFrame (0 maxFrames -> 0, paused, 0 fps)
+    TEST_CHECK_NEAR(HeldFrame_StepBuildingAnimFrame(12.0f, 0.0f, 1.0f, 144.0f, false), 0.0f, 1e-5f);
+    TEST_CHECK_NEAR(HeldFrame_StepBuildingAnimFrame(12.0f, 100.0f, 1.0f, 0.0f, false), 12.0f, 1e-5f);
+    TEST_CHECK_NEAR(HeldFrame_StepBuildingAnimFrame(12.0f, 100.0f, 1.0f, 144.0f, true), 12.0f, 1e-5f);
 
-    // 4. Near pump within 4000m is included in render pass
-    float nearDist = 1200.0f;
-    bool nearInLOD = (nearDist < 4000.0f && isfinite(nearDist));
-    TEST_CHECK(nearInLOD);
+    // 4. Real HeldFrame_StepBuildingAnimations: active pump advances, unfinished site (< 1.0) freezes
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> animCtrl(0x100, 0), mesh(0x200, 0), bldType(0x800, 0);
+    *(int32_t*)(animCtrl.data() + ANIM_CTRL_MAX_FRAMES_OFFSET) = 100;
+    *(BYTE**)(mesh.data() + MESH_ANIM_CTRL_OFFSET) = animCtrl.data();
+    *(BYTE**)(bldType.data() + BLD_TYPE_ANIM_SUBMESH_OFFSET) = mesh.data();
+    *(float*)(bldType.data() + BLD_TYPE_ANIM_SPEED_OFFSET) = 30.0f;
 
-    // 5. Unfinished construction site (progress < 1.0) does not animate
-    float constructionProgress = 0.45f;
-    bool canAnimate = constructionProgress >= 1.0f;
-    TEST_CHECK(!canAnimate);
+    std::vector<BYTE> site(BUILDING_STRUCT_BYTES, 0);
+    *(int*)site.data() = 801;
+    *(BYTE**)(site.data() + BLD_TYPE_OFFSET) = bldType.data();
+    *(BYTE**)(site.data() + BLD_ANIM_SUBMESH_OFFSET) = mesh.data();
+    *(float*)(site.data() + BLD_PROGRESS_OFFSET) = 0.45f; // unfinished construction site
+    *(float*)(site.data() + BLD_PRODUCED_OFFSET) = 5.0f;
+    *(float*)(site.data() + BLD_ANIM_FRAME_OFFSET) = 7.0f;
 
+    *(int*)pump = 802;
+    *(BYTE**)(pump + BLD_TYPE_OFFSET) = bldType.data();
+    *(BYTE**)(pump + BLD_ANIM_SUBMESH_OFFSET) = mesh.data();
+    *(float*)(pump + BLD_PROGRESS_OFFSET) = 1.0f;
+    *(float*)(pump + BLD_PRODUCED_OFFSET) = 4.0f;
+    *(float*)(pump + BLD_ANIM_FRAME_OFFSET) = 10.0f;
+
+    std::vector<BYTE*> bldList = { site.data(), pump };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldList);
+    Determinism_SetActiveForTest(true);
+    HeldFrame_Reset();
+
+    HeldFrame_BeforeEarly();
+    HeldFrame_AfterEarly();
+    HeldFrame_StepBuildingAnimations(60.0f);
+    TEST_CHECK_NEAR(*(float*)(site.data() + BLD_ANIM_FRAME_OFFSET), 7.0f, 1e-5f);
+    TEST_CHECK(*(float*)(pump + BLD_ANIM_FRAME_OFFSET) > 10.0f);
+
+    // 5. Stopped pump (produced == 0) stops advancing
+    const float stoppedFrame = *(float*)(pump + BLD_ANIM_FRAME_OFFSET);
+    *(float*)(pump + BLD_PRODUCED_OFFSET) = 0.0f;
+    HeldFrame_StepBuildingAnimations(60.0f);
+    TEST_CHECK_NEAR(*(float*)(pump + BLD_ANIM_FRAME_OFFSET), stoppedFrame, 1e-5f);
+
+    Determinism_SetActiveForTest(false);
+    HeldFrame_Reset();
+    bldList.clear();
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldList);
     return true;
 }
 
 static bool SubTest_T2_R18_ModSyncPopupAutoDismiss_Boundaries()
 {
-    // 1. 50-mod pack finishes on last item
+    ModSync_CancelDownloadModal();
+
+    // 1. 50-mod pack with 49/50 done remains active and incomplete
+    ModSync_SetDownloadStateForTest(50, 49, true);
     ModDownloadProgress prog = {};
-    prog.active = true;
-    prog.totalCount = 50;
-    prog.completedCount = 50;
-    prog.allCompleted = (prog.completedCount == prog.totalCount);
-    TEST_CHECK(prog.allCompleted);
+    TEST_CHECK(ModSync_IsDownloadActive());
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.totalCount == 50 && prog.completedCount == 49 && !prog.allCompleted);
+    TEST_CHECK(strcmp(prog.currentTitle, "test_mod_49") == 0);
+    TEST_CHECK(prog.totalBytesDownloaded == 49ULL * 1048576ULL + 524288ULL);
+    TEST_CHECK(prog.totalBytesTotal == 50ULL * 1048576ULL);
 
-    // 2. Failed mod download leaves active
-    prog.allCompleted = false;
-    TEST_CHECK(!prog.allCompleted);
+    // 2. 50th mod completes -> allCompleted becomes true
+    ModSync_SetDownloadStateForTest(50, 50, true);
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.allCompleted && prog.completedCount == 50 && prog.totalBytesDownloaded == prog.totalBytesTotal);
 
-    // 3. Manual cancel closes modal
+    // 3. Manual cancel closes modal and clears queue
     ModSync_CancelDownloadModal();
     TEST_CHECK(!ModSync_IsDownloadActive());
+    TEST_CHECK(!ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.totalCount == 0);
 
-    // 4. Host disconnect closes modal
+    // 4. Tracker count clamped at 128 and host disconnect / EndSession tears down filter + modal
+    const uint64_t allowedId = 3823543010ULL;
+    ModSync_SetTestSessionFilter(true, &allowedId, 1);
+    TEST_CHECK(!ModSync_IsModIdAllowedInSession(9999999999ULL));
+    ModSync_SetDownloadStateForTest(150, 10, true);
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.totalCount == 128 && prog.completedCount == 10);
+
     ModSync_CancelDownloadModal();
-    TEST_CHECK(!ModSync_IsDownloadActive());
-
-    // 5. Mod sync reset leaves modal closed
     ModSync_EndSession();
     TEST_CHECK(!ModSync_IsDownloadActive());
-
+    TEST_CHECK(ModSync_IsModIdAllowedInSession(9999999999ULL));
     return true;
 }
 
@@ -1964,33 +2355,84 @@ static bool SubTest_T3_Cross_6_VehicleSmoothingWithPurchaseAudio()
 {
     // R10 (Vehicle smoothing & passengers) + R11 (Vehicle purchase sound)
     ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
     g_mockPlaySound2DCalls = 0;
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 0;
+    *(void**)(g_mockExeBuffer + SOUND_ENGINE_PTR_RVA) = reinterpret_cast<void*>(0x12340000ULL);
+    E2eEnsureSoundMockInstalled();
 
-    // Vehicle delivery plays sound
-    TEST_CHECK(Commands_OnPlaySound2D(nullptr, "gui_click", 0, 1.0f, nullptr));
+    // 1. Local vehicle purchase plays sound, while remote replay scope suppresses it
+    std::vector<BYTE> busType(WORLD_VEHICLE_TYPE_STRIDE, 0);
+    *(unsigned*)(busType.data() + VEH_TYPE_CATEGORY_OFFSET) = 1u;
+    Purchase_PlaySoundForTest(world, 1u, busType.data());
+    TEST_CHECK(g_mockPlaySound2DCalls == 1);
+    TEST_CHECK(strcmp(g_mockLastPlaySound2DName, "sounds/purchase_default.wav") == 0);
+
+    Commands_BeginRemoteReplayScope();
+    Purchase_PlaySoundForTest(world, 1u, busType.data());
+    Commands_EndRemoteReplayScope();
     TEST_CHECK(g_mockPlaySound2DCalls == 1);
 
-    // Delivered bus moves with 35 passengers
-    std::vector<BYTE> bus(VEHICLE_STRUCT_BYTES, 0);
-    *(unsigned*)(bus.data() + VEH_ID_OFFSET) = 701;
-    *(int*)(bus.data() + 0x458) = 35;
-    TEST_CHECK(*(int*)(bus.data() + 0x458) == 35);
+    // 2. Delivered bus syncs 35 passengers & heals 20m drift via VehicleSoftSync
+    E2ePassEntry passEntry = {};
+    std::vector<BYTE> bus;
+    E2eInitVehicleWithPassengers(bus, 701u, 20.0f, 100.0f, &passEntry, 35.0f);
+    BYTE* vehList[1] = { bus.data() };
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET) = vehList;
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehList + 1;
 
+    std::vector<BYTE> pkt(2048, 0);
+    size_t sz = 0;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &sz, true));
+
+    passEntry.amount = 10.0f;
+    *(float*)(bus.data() + VEH_POS_OFFSET) = 80.0f; // 20m drift
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), sz));
+    TEST_CHECK_NEAR(passEntry.amount, 35.0f, 1e-4f);
+    TEST_CHECK_NEAR(*(float*)(bus.data() + VEH_POS_OFFSET), 100.0f, 1e-4f);
+
+    VehicleSoftSyncDiagStats vss = {};
+    VehicleSoftSync_GetDiagStats(&vss);
+    TEST_CHECK(vss.posBlended == 1 && vss.vehiclesSynced == 1);
+
+    memset(world + WORLD_VEHICLES_OFFSET, 0, 24);
     return true;
 }
 
 static bool SubTest_T3_Cross_7_LobbyTelemetryWithModSyncDismiss()
 {
     // R7 (Save transfer %) + R18 (Mod sync auto-dismiss)
+    ModSync_SetDownloadStateForTest(3, 1, true);
+    ModDownloadProgress prog = {};
+    TEST_CHECK(ModSync_IsDownloadActive());
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.totalCount == 3 && prog.completedCount == 1 && !prog.allCompleted);
+
+    ModSync_SetDownloadStateForTest(3, 3, true);
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.allCompleted);
+
     ModSync_CancelDownloadModal();
     TEST_CHECK(!ModSync_IsDownloadActive());
 
-    SyncBlock_SetActive(true, "World save transfer");
-    SyncBlock_SetPercent(25);
-    TEST_CHECK(SyncBlock_IsActive());
+    SaveTransferSpeedMeter meter = {};
+    SaveSync_SpeedMeterReset(&meter, 1000ULL);
+    const float spd = SaveSync_SpeedMeterUpdate(&meter, 4ULL * 1024ULL * 1024ULL, 2000ULL);
+    TEST_CHECK(spd > 3.5f && spd < 4.5f);
 
-    SyncBlock_SetPercent(100);
+    SyncBlock_SetActive(true, "World save transfer");
+    SyncBlock_SetPercentEx(25, 37500000LL, 50000000LL, spd);
+    int pct = 0;
+    int64_t q64 = 0, tot64 = 0;
+    float gotSpd = 0.0f;
+    SyncBlock_GetTransferStats(&pct, &q64, &tot64, &gotSpd);
+    TEST_CHECK(SyncBlock_IsActive() && pct == 25 && q64 == 37500000LL);
+    TEST_CHECK_NEAR(gotSpd, spd, 1e-4f);
+
+    SyncBlock_SetPercentEx(100, 0LL, 50000000LL, spd);
     SyncBlock_SetActive(false, nullptr);
+    SaveSync_SpeedMeterReset(&meter, 0ULL);
     TEST_CHECK(!SyncBlock_IsActive());
     return true;
 }
@@ -2002,16 +2444,41 @@ static bool SubTest_T3_Cross_8_BuildingPlacementWithOilPumpVisuals()
     TwoStates_OnSessionEnded();
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    const char pumpTool[] = "TYPE_MINE_OIL";
-    *(const char**)(world + WORLD_SELECTED_TOOL_PTR_OFF) = pumpTool;
-    TEST_CHECK(strcmp(*(const char**)(world + WORLD_SELECTED_TOOL_PTR_OFF), "TYPE_MINE_OIL") == 0);
-
-    // Pump placed and deselected
-    std::vector<BYTE> pump(BUILDING_STRUCT_BYTES, 0);
-    pump[0x115A] = 1;
-    TEST_CHECK(pump[0x115A] == 1);
-
+    const char pumpRaw[] = "media_soviet/buildings/mine_oil_pump.ini";
+    *(const char**)(world + WORLD_SELECTED_TOOL_PTR_OFF) = pumpRaw;
+    SimPatches_RecordPlacementForTest(pumpRaw, 420.0f, 12.0f, -180.0f);
+    char outName[128] = {}, cleanName[128] = {};
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    TEST_CHECK(SimPatches_GetActivePlacementInfo(outName, sizeof(outName), &ox, &oy, &oz));
+    TEST_CHECK_NEAR(ox, 420.0f, 1e-4f);
+    CleanBuildingName(outName, cleanName, sizeof(cleanName));
+    TEST_CHECK(strcmp(cleanName, "mine_oil_pump") == 0);
+    SimPatches_ClearPlacementActive();
     *(const char**)(world + WORLD_SELECTED_TOOL_PTR_OFF) = nullptr;
+    TEST_CHECK(!SimPatches_GetActivePlacementInfo(outName, sizeof(outName), &ox, &oy, &oz));
+
+    E2eOilPumpEnv env;
+    E2eInitOilPumpEnv(env, world, 710, 5.0f, 3.0f);
+    env.pump[0x115A] = 0;
+    *(float*)(env.pump.data() + 0x115C) = 1500.0f;
+    VisibleKept kept = { env.pump.data(), env.pump[0x115A], *(float*)(env.pump.data() + 0x115C) };
+    env.pump[0x115A] = 1;
+    *(float*)(env.pump.data() + 0x115C) = 200.0f;
+    RestoreVisibleKeptSafe(&kept, 1);
+    TEST_CHECK(env.pump[0x115A] == 0);
+    TEST_CHECK_NEAR(*(float*)(env.pump.data() + 0x115C), 1500.0f, 1e-4f);
+
+    Determinism_SetActiveForTest(true);
+    HeldFrame_Reset();
+    HeldFrame_BeforeEarly();
+    *(int*)(g_mockExeBuffer + BLD_PASS_BUCKET_COUNTER_RVA) = 0;
+    *(float*)(env.pump.data() + BLD_ANIM_FRAME_OFFSET) = 3.0f;
+    HeldFrame_AfterEarly();
+    TEST_CHECK_NEAR(*(float*)(env.pump.data() + BLD_ANIM_FRAME_OFFSET), 5.0f, 1e-4f);
+    HeldFrame_StepBuildingAnimations(60.0f);
+    TEST_CHECK_NEAR(*(float*)(env.pump.data() + BLD_ANIM_FRAME_OFFSET), 5.5f, 1e-4f);
+
+    E2eCleanupOilPumpEnv(world);
     return true;
 }
 
@@ -2022,14 +2489,36 @@ static bool SubTest_T3_Cross_9_StabilityTeardownWithLinearDrag()
     TwoStates_OnSessionEnded();
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    *(char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 1;
-    for (int i = 0; i < 20; ++i) {
-        *(int*)(world + 0xF90) = i;
-    }
-    TEST_CHECK(*(char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 1);
+    std::vector<BYTE> roadMgr(0x1000, 0);
+    *(BYTE**)(world + 0xF840) = roadMgr.data();
+    g_mockExeBuffer[0x568DC0] = 0xC3;
+    g_mockExeBuffer[0x568EF0] = 0xC3;
+
+    *(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 1;
+    *(void**)(roadMgr.data() + 0x5F8) = (void*)0x11112222ULL;
+    *(void**)(roadMgr.data() + 0x600) = (void*)0x33334444ULL;
+    *(long long*)(roadMgr.data() + 0x360) = 0x55556666LL;
+    roadMgr[0x748] = 1;
+    roadMgr[0x749] = 1;
+
+    SaveSync_SetTestSessionState(SESSION_CLIENT_IN_GAME);
+    SaveSync_SetTestWorldLoadInProgress(true);
+    TEST_CHECK(SaveSync_GetState() == SESSION_CLIENT_IN_GAME);
+    TEST_CHECK(SaveSync_IsWorldLoadInProgress());
 
     RoadSync_CancelLocalDrag();
-    TEST_CHECK(*(char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 0);
+    TEST_CHECK(*(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 0);
+    TEST_CHECK(*(void**)(roadMgr.data() + 0x5F8) == nullptr);
+    TEST_CHECK(*(void**)(roadMgr.data() + 0x600) == nullptr);
+    TEST_CHECK(*(long long*)(roadMgr.data() + 0x360) == 0);
+    TEST_CHECK(roadMgr[0x748] == 0 && roadMgr[0x749] == 0);
+
+    SaveSync_RequestDisconnect();
+    SaveSync_SetTestWorldLoadInProgress(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE);
+    TEST_CHECK(!SaveSync_IsWorldLoadInProgress());
+    TEST_CHECK(SaveSync_GetState() == SESSION_IDLE);
+    *(BYTE**)(world + 0xF840) = nullptr;
     return true;
 }
 
@@ -2087,6 +2576,8 @@ static bool SubTest_T4_Scenario_1_IndustrialCorridor()
     // Foreign customs export (R2) -> Road upgrade with footpaths (R16) -> Site financed in Rubles (R4)
     E2eInitTwoStates(500000.0, 500000.0, 100000.0, 100000.0);
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    g_mockExeBuffer[0x568DC0] = 0xC3;
+    g_mockExeBuffer[0x568EF0] = 0xC3;
 
     // Step 1: Rail drag
     *(char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 1;
@@ -2094,11 +2585,18 @@ static bool SubTest_T4_Scenario_1_IndustrialCorridor()
     TEST_CHECK(*(char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 1);
     Commands_EndRemoteReplayScope();
     RoadSync_CancelLocalDrag();
+    TEST_CHECK(*(char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 0);
 
-    // Step 2: Buy train with sound
+    // Step 2: Buy train with real purchase sound path
     g_mockPlaySound2DCalls = 0;
-    Commands_OnPlaySound2D(nullptr, "buy_train", 0, 1.0f, nullptr);
+    *(uint8_t*)(g_mockExeBuffer + SOUND_MUTE_BYTE_RVA) = 0;
+    *(void**)(g_mockExeBuffer + SOUND_ENGINE_PTR_RVA) = reinterpret_cast<void*>(0x12340000ULL);
+    E2eEnsureSoundMockInstalled();
+    std::vector<BYTE> trainType(WORLD_VEHICLE_TYPE_STRIDE, 0);
+    *(unsigned*)(trainType.data() + VEH_TYPE_CATEGORY_OFFSET) = 4u;
+    Purchase_PlaySoundForTest(world, 1u, trainType.data());
     TEST_CHECK(g_mockPlaySound2DCalls == 1);
+    TEST_CHECK(strcmp(g_mockLastPlaySound2DName, "sounds/train_diesel.wav") == 0);
 
     // Step 3 & 4: Export steel at State 1 customs by State 2 vehicle
     TwoStates_RegisterBuildingOwner(10, 1);
@@ -2108,13 +2606,25 @@ static bool SubTest_T4_Scenario_1_IndustrialCorridor()
     TwoStates_EndCommand(2);
     TEST_CHECK_NEAR(TwoStates_GetRubles(2), 620000.0, 1e-4);
 
-    // Step 5: Road upgrade with footpaths
+    // Step 5: Road upgrade with footpaths via real RoadSync_ApplyCommandUpgrade
+    E2eRoadUpgradeEnv roadEnv;
+    E2eInitRoadUpgradeEnv(roadEnv, world);
+    *(long long*)(roadEnv.pedMgr.data() + 0x360) = 0x11223344LL;
+    *(long long*)(roadEnv.pedMgr.data() + 0x370) = 0x55667788LL;
     RoadSyncUpgradeMsg u = {};
     u.category = ROAD_SYNC_CATEGORY_ROAD;
     u.newType = 3;
     u.pieceCount = 1;
-    u.pieces[0].segPointCount = 6;
-    TEST_CHECK(u.pieces[0].segPointCount == 6);
+    u.pieces[0].segStart[0] = 100.0f; u.pieces[0].segStart[2] = 200.0f;
+    u.pieces[0].segEnd[0] = 300.0f; u.pieces[0].segEnd[2] = 200.0f;
+    u.pieces[0].segPointCount = 5;
+    u.pieces[0].rangeStart = -1;
+    u.pieces[0].rangeEnd = 5;
+    u.pieces[0].oldType = 1;
+    TEST_CHECK(RoadSync_ApplyCommandUpgrade(u));
+    TEST_CHECK(*(long long*)(roadEnv.pedMgr.data() + 0x360) == 0);
+    TEST_CHECK(*(long long*)(roadEnv.pedMgr.data() + 0x370) == 0);
+    E2eCleanupRoadUpgradeEnv(world);
 
     // Step 6: Finance asphalt plant in Rubles
     TwoStates_RegisterBuildingOwner(105, 2);
@@ -2214,29 +2724,90 @@ static bool SubTest_T4_Scenario_5_LobbyRecoveryAndModdedSession()
 {
     // Multi-step: Mod download finishes (R18) -> Transfer telemetry (R7) ->
     // Mid-session disconnect recovery (R13) -> Oil pump animation (R17) -> Vehicle smoothing (R10)
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Mod download completes and modal dismisses
+    ModSync_SetDownloadStateForTest(4, 2, true);
+    TEST_CHECK(ModSync_IsDownloadActive());
+    ModSync_SetDownloadStateForTest(4, 4, true);
+    ModDownloadProgress prog = {};
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog) && prog.allCompleted);
     ModSync_CancelDownloadModal();
     TEST_CHECK(!ModSync_IsDownloadActive());
 
+    // 2. Save transfer telemetry updates speed meter & sync block
+    SaveTransferSpeedMeter meter = {};
+    SaveSync_SpeedMeterReset(&meter, 1000ULL);
+    const float spd = SaveSync_SpeedMeterUpdate(&meter, 4ULL * 1024ULL * 1024ULL, 2000ULL);
+    TEST_CHECK(spd > 3.5f && spd < 4.5f);
     SyncBlock_SetActive(true, "World save transfer");
-    SyncBlock_SetPercent(40);
+    SyncBlock_SetPercentEx(40, 30000000LL, 50000000LL, spd);
     TEST_CHECK(SyncBlock_IsActive());
 
-    // Disconnect event recovery
+    // 3. Disconnect event recovery returns host to listening lobby
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME);
+    SaveSync_RequestDisconnect();
     SaveSync_SetTestSessionState(SESSION_HOST_LISTENING);
     SyncBlock_SetActive(false, nullptr);
     TEST_CHECK(!SyncBlock_IsActive());
 
-    // Oil pump animation verified
-    std::vector<BYTE> pump(BUILDING_STRUCT_BYTES, 0);
-    pump[0x115A] = 1;
-    TEST_CHECK(pump[0x115A] == 1);
+    // 4. Oil pump animation advances cleanly during held-frame render ticks
+    E2eOilPumpEnv pumpEnv;
+    E2eInitOilPumpEnv(pumpEnv, world, 810, 10.0f, 4.5f);
+    Determinism_SetActiveForTest(true);
+    HeldFrame_Reset();
+    HeldFrame_BeforeEarly();
+    HeldFrame_AfterEarly();
+    HeldFrame_StepBuildingAnimations(60.0f);
+    TEST_CHECK_NEAR(*(float*)(pumpEnv.pump.data() + BLD_ANIM_FRAME_OFFSET), 10.5f, 1e-4f);
+    E2eCleanupOilPumpEnv(world);
 
-    // Vehicle soft-sync verified
+    // 5. Vehicle soft-sync sends batch via HostTick (batchesSent > 0) and heals Client drift
+    E2ePassEntry busPass = {};
+    std::vector<BYTE> bus;
+    E2eInitVehicleWithPassengers(bus, 901u, 22.0f, 150.0f, &busPass, 28.0f);
+    BYTE* vehList[1] = { bus.data() };
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET) = vehList;
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehList + 1;
+
     VehicleSoftSync_Reset();
+    const uint16_t lsPort = E2eReserveTcpPort();
+    TEST_CHECK(lsPort != 0u);
+    LockstepNet_SetPortForTest(lsPort);
+    volatile bool cancelHost = false;
+    SOCKET peerSock = INVALID_SOCKET;
+    std::thread peerTh([&]() {
+        for (int i = 0; i < 40 && peerSock == INVALID_SOCKET; ++i) {
+            peerSock = NetworkConnect("127.0.0.1", lsPort, 200u, 1000u, &cancelHost);
+            if (peerSock == INVALID_SOCKET) Sleep(10);
+        }
+    });
+    const bool hosted = LockstepNet_Host(2000u, &cancelHost);
+    peerTh.join();
+    TEST_CHECK(hosted);
+    Commands_SetSession(COMMANDS_HOST);
+    VehicleSoftSync_HostTick(0ULL);
     VehicleSoftSyncDiagStats stats = {};
     VehicleSoftSync_GetDiagStats(&stats);
-    TEST_CHECK(stats.batchesSent == 0);
+    TEST_CHECK(stats.batchesSent > 0);
+    Commands_SetSession(COMMANDS_OFF);
+    LockstepNet_Close();
+    LockstepNet_SetPortForTest(0u);
+    if (peerSock != INVALID_SOCKET) NetworkCloseSocket(peerSock);
 
+    std::vector<BYTE> pkt(2048, 0);
+    size_t sz = 0;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &sz, true));
+    busPass.amount = 5.0f;
+    *(float*)(bus.data() + VEH_POS_OFFSET) = 135.0f; // 15m drift
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), sz));
+    VehicleSoftSync_GetDiagStats(&stats);
+    TEST_CHECK(stats.batchesApplied > 0 && stats.vehiclesSynced > 0);
+    TEST_CHECK_NEAR(busPass.amount, 28.0f, 1e-4f);
+    TEST_CHECK_NEAR(*(float*)(bus.data() + VEH_POS_OFFSET), 150.0f, 1e-4f);
+
+    memset(world + WORLD_VEHICLES_OFFSET, 0, 24);
     SaveSync_SetTestSessionState(SESSION_IDLE);
     return true;
 }

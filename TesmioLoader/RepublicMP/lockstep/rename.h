@@ -37,3 +37,9 @@ bool Rename_Capture(unsigned __int64 field, unsigned __int64 length, unsigned __
 // The command (lockstep/commands).
 bool Rename_ApplyCommand(const void* data, size_t size);
 bool Rename_ApplyDeleteCommand(const void* data, size_t size);
+
+// Smoke testbed helpers: read city count/name and submit a lockstep city rename command.
+bool Rename_ReadSmokeCityName(int cityIndex, wchar_t* outName, size_t outCap, int* outCityCount);
+bool Rename_SubmitSmokeCityRename(int cityIndex, const wchar_t* newName,
+                                  wchar_t* outPrevName, size_t prevCap);
+

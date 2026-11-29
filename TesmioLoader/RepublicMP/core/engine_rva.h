@@ -165,6 +165,9 @@ static_assert(WORLD_MAP_EDITOR_MODE_OFFSET == 0x10438u,
 #define WORLD_FORMAT_MONEY_BUF_OFF  0xB32
 #endif
 
+#ifndef WORLD_MOUSE_RAY_OFFSET
+#define WORLD_MOUSE_RAY_OFFSET      0xF90u
+#endif
 #ifndef CURSOR_X_OFFSET
 #define CURSOR_X_OFFSET             0xF9C
 #endif
@@ -1644,6 +1647,9 @@ static_assert(WORLD_TRACKER_BLOCK_OFFSET + WORLD_TRACKER_BLOCK_SIZE == WORLD_LOA
 #ifndef HUD_MOUSE_STATE_RVA
 #define HUD_MOUSE_STATE_RVA                 0xA9EC50u
 #endif
+#ifndef INPUT_KEY_ARRAY_BYTES
+#define INPUT_KEY_ARRAY_BYTES               0x300u
+#endif
 #ifndef HUD_MOUSE_LCLICK_EDGE_RVA
 #define HUD_MOUSE_LCLICK_EDGE_RVA           0xA9EF51u
 #endif
@@ -2931,6 +2937,13 @@ static_assert(WORLD_ORBIT_CLOCK_OFFSET == 0x18u &&
               RVA_SPACE_VEH_ORBIT_STEP < RVA_MISSION_CONTROL_WINDOW,
               "Space Program (dlc5) v1.2.0.9 RVAs and offsets must remain consistent");
 
+#ifndef WORLD_PICK_MODE_A_OFFSET
+#define WORLD_PICK_MODE_A_OFFSET            0xF6A0u
+#endif
+#ifndef WORLD_PICK_MODE_B_OFFSET
+#define WORLD_PICK_MODE_B_OFFSET            0xF738u
+#endif
+
 static_assert(FN_UI_PLAY_SOUND_RVA == 0x422E60u &&
               RVA_HAS_PLANE_PROPS == 0x0319A0u &&
               RVA_FIND_TAG_ID == 0x277950u &&
@@ -2945,8 +2958,12 @@ static_assert(FN_UI_PLAY_SOUND_RVA == 0x422E60u &&
               SOUND_MGR_RVA == 0xA2ECD0 &&
               CIT_CUR_BLD_OFFSET == 0x58 &&
               CIT_DEST_BLD_OFFSET == 0x690 &&
-              CIT_DORM_FLAG_OFFSET == 0x2D,
-              "Purchase sound & citizen desync v1.2.0.9 RVAs/offsets must match SOVIET64.exe");
+              CIT_DORM_FLAG_OFFSET == 0x2D &&
+              WORLD_MOUSE_RAY_OFFSET + 12u == CURSOR_X_OFFSET &&
+              HUD_MOUSE_STATE_RVA + INPUT_KEY_ARRAY_BYTES == 0xA9EF50u &&
+              WORLD_PICK_MODE_A_OFFSET == 0xF6A0u &&
+              WORLD_PICK_MODE_B_OFFSET == 0xF738u,
+              "Purchase sound, citizen desync & placement ray v1.2.0.9 RVAs/offsets must match SOVIET64.exe");
 
 
 

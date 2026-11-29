@@ -109,4 +109,5 @@ void ModSync_ExtractHeaderBinModIdsFromBuffer(const void* data, size_t size, uin
 int  ModSync_FilterAndSortWorkshopMgrForTest(void* mgrPtr, const uint64_t* allowedIds, int allowedCount, int* ioHiddenTail);
 void ModSync_RestoreWorkshopMgrForTest(void* mgrPtr, int* ioHiddenTail);
 void ModSync_SetTestSessionFilter(bool active, const uint64_t* allowedIds, int count);
+void ModSync_SetDownloadStateForTest(int totalCount, int completedCount, bool active);
 

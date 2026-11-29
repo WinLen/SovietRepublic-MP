@@ -16,6 +16,7 @@
 #include "../../ui/lang.h"
 #include "../../session/two_states.h"
 #include "../../core/safe_mem.h"
+#include "../../core/engine_rva.h"
 #include <vector>
 #include <memory>
 #include <unordered_map>
@@ -1118,6 +1119,47 @@ static bool ApplyOneRemoteDemolish(__int64 thisPtr, const BuildSyncMsg& msg)
 #define LMB_HELD_RVA 0xA9EF50         // byte: left mouse button held
 #define LMB_JUST_PRESSED_RVA 0xA9EF51 // byte: pressed this frame
 
+struct PlacementDeterminismGuard {
+    bool active;
+    float mouseRay[3];
+    float cameraEye[3];
+    unsigned char keys[INPUT_KEY_ARRAY_BYTES];
+};
+
+// Isolates per-PC camera eye, world mouse ray (+0xF90), and keyboard key state
+// during g_origUniversal so auto-road picking (0x3E38B0) and modifier/mirror
+// key queries inside HOOK_UNIVERSAL_RVA behave identically on Host and Client.
+static void ApplyPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
+                                         float cx, float cy, float cz,
+                                         PlacementDeterminismGuard* saved)
+{
+    if (!saved || !exeBase || !thisPtr) return;
+    memset(saved, 0, sizeof(*saved));
+    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
+    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
+    unsigned char* keys = (unsigned char*)(exeBase + HUD_MOUSE_STATE_RVA);
+    memcpy(saved->mouseRay, ray, sizeof(saved->mouseRay));
+    memcpy(saved->cameraEye, eye, sizeof(saved->cameraEye));
+    memcpy(saved->keys, keys, sizeof(saved->keys));
+    ray[0] = cx;
+    ray[1] = cy;
+    ray[2] = cz;
+    eye[0] = cx;
+    eye[1] = cy + 100.0f;
+    eye[2] = cz;
+    memset(keys, 0, sizeof(saved->keys));
+    saved->active = true;
+}
+
+static void RestorePlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
+                                           const PlacementDeterminismGuard* saved)
+{
+    if (!saved || !saved->active || !exeBase || !thisPtr) return;
+    memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
+    memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
+    memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
+}
+
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
 {
     __int64 thisPtr = GetPlacementManagerThisPtr();
@@ -1136,7 +1178,10 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
         unsigned char savedMirror = *mirror, savedHeld = *held, savedPressed = *pressed;
         __int64 savedSelected = *selected;
         // The clicking PC's pick modes (see BuildSyncMsg::pickModes).
-        unsigned char* pickModes[2] = { (unsigned char*)(thisPtr + 0xF6A0), (unsigned char*)(thisPtr + 0xF738) };
+        unsigned char* pickModes[2] = {
+            (unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET),
+            (unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET)
+        };
         unsigned char savedPickModes[2] = { *pickModes[0], *pickModes[1] };
         // This PC's open menus would make the placement return at once
         // (replay_menus.h); they read closed for the call.
@@ -1144,9 +1189,12 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
         unsigned char savedMenus[REPLAY_UI_FLAG_COUNT];
         for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) savedMenus[i] = menus[kReplayUiFlagOffsets[i]];
         BuildMode mine = BuildMode_Read();
+        PlacementDeterminismGuard detGuard = {};
         char typeName[64] = {};
         strncpy_s(typeName, msg.typeName, _TRUNCATE);
         __try {
+            ApplyPlacementDeterminismGuard((uintptr_t)g_exe, thisPtr,
+                                           msg.cursorX, msg.cursorY, msg.cursorZ, &detGuard);
             cursor[0] = cursorCopy[0] = msg.cursorX;
             cursor[1] = cursorCopy[1] = msg.cursorY;
             cursor[2] = cursorCopy[2] = msg.cursorZ;
@@ -1170,6 +1218,9 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
             RoadSync_ClearHover();
             bool scoped = ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
                                               msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN);
+            if (!scoped) {
+                Logf("republicmp  BUILD_SYNC: WARNING ViewListScope_Begin failed for placement type=[%s]", typeName);
+            }
             LocalBuilds_BeginBuildingPlacement();
             InterlockedIncrement(&g_applyingRemote);
             const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
@@ -1220,6 +1271,7 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
             *pickModes[1] = savedPickModes[1];
             for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) menus[kReplayUiFlagOffsets[i]] = savedMenus[i];
             BuildMode_Write(mine);
+            RestorePlacementDeterminismGuard((uintptr_t)g_exe, thisPtr, &detGuard);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logf("republicmp  BUILD_SYNC: <exception making a placement command>");

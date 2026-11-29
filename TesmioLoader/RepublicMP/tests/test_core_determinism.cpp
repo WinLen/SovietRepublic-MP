@@ -2183,6 +2183,22 @@ static bool SubTest_Perf_SiteRandFlatTable()
     Determinism_SetPrivateWorker(0);
     TEST_CHECK(Determinism_SiteRandForTest(kSharedSite) == TestPerf_ExpectedSiteRand(kSeed, kSharedSite, 4u));
 
+    // Verify EXE vs DLL ASLR normalization stability (fix for DLL IAT RNG callers like InviteCitizensNow)
+    const uintptr_t exeBaseA = 0x7FF6A0000000ULL;
+    const uintptr_t dllBaseA = 0x7FF910000000ULL;
+    const uintptr_t exeBaseB = 0x7FF740000000ULL;
+    const uintptr_t dllBaseB = 0x7FF8E0000000ULL;
+    const size_t dllSize = 0x200000u;
+    const unsigned exeRva = 0x00422E60u;
+    const unsigned dllOff = 0x0003A120u;
+    const unsigned normExeA = Determinism_NormalizeSiteRvaForTest(exeBaseA + exeRva, exeBaseA, dllBaseA, dllSize);
+    const unsigned normExeB = Determinism_NormalizeSiteRvaForTest(exeBaseB + exeRva, exeBaseB, dllBaseB, dllSize);
+    TEST_CHECK(normExeA == exeRva && normExeB == exeRva);
+    const unsigned normDllA = Determinism_NormalizeSiteRvaForTest(dllBaseA + dllOff, exeBaseA, dllBaseA, dllSize);
+    const unsigned normDllB = Determinism_NormalizeSiteRvaForTest(dllBaseB + dllOff, exeBaseB, dllBaseB, dllSize);
+    TEST_CHECK(normDllA == (0x80000000u | dllOff) && normDllB == normDllA);
+    TEST_CHECK(Determinism_SiteRandForTest(normDllA) == TestPerf_ExpectedSiteRand(kSeed, normDllB, 0u));
+
     Determinism_SetActiveForTest(false);
     return true;
 }

@@ -1206,3 +1206,248 @@ bool Purchase_ReplayForTest(const PurchaseMsg& m)
     clean.targetScriptName[sizeof(clean.targetScriptName) - 1] = '\0';
     return Replay(clean) == nullptr;
 }
+
+static bool SafeCallDepotSlotOf(SlotFn slotOf, BYTE* world, BYTE* bld, BYTE* type,
+                                bool requireNonNegSlot, int* outSlot)
+{
+    if (!slotOf || !world || !bld || !type || !outSlot) return false;
+    *outSlot = -1;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        ok = (slotOf(world, bld, type, 0, outSlot) != 0) && (!requireNonNegSlot || *outSlot >= 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool ReadSmokePurchaseTypeMeta(BYTE* type, unsigned* outCheck, int* outVar, float* outAvailThresh)
+{
+    if (!type || !IsPointerLikeX64((uint64_t)(uintptr_t)type)) return false;
+    int var = -1;
+    if (!SafeReadPod(type + 0x6674, &var) || var < 0 || var >= VARIANT_COUNT) return false;
+    BYTE* tv = nullptr;
+    BYTE* te = nullptr;
+    if (!SafeReadPod(type + 0x7C58, &tv) || !SafeReadPod(type + 0x7C60, &te) || tv != te) return false;
+    float availThresh = 0.0f;
+    (void)SafeReadPod(type + 0x8674, &availThresh);
+    unsigned h = 2166136261u;
+    for (int i = 0; i < 64; ++i) {
+        unsigned char ch = 0;
+        if (!SafeReadPod(type + VEH_TYPE_SCRIPT_NAME_OFFSET + i, &ch) || ch == 0) break;
+        h ^= ch;
+        h *= 16777619u;
+    }
+    *outCheck = h | 1u;
+    *outVar = var;
+    *outAvailThresh = availThresh;
+    return true;
+}
+
+static int CollectSmokeRoadTypes(BYTE* world, BYTE** outTypes, int maxTypes, BYTE** outTBeg)
+{
+    *outTBeg = nullptr;
+    BYTE* tBeg = nullptr;
+    BYTE* tEnd = nullptr;
+    if (!SafeReadPod(world + TYPES_OFFSET, &tBeg) ||
+        !SafeReadPod(world + TYPES_OFFSET + 8, &tEnd) ||
+        !tBeg || tEnd <= tBeg || !IsPointerLikeX64((uint64_t)(uintptr_t)tBeg)) {
+        return 0;
+    }
+    *outTBeg = tBeg;
+    int count = 0;
+    for (BYTE* t = tBeg; t + TYPE_STRIDE <= tEnd && count < maxTypes; t += TYPE_STRIDE) {
+        unsigned cat = 0;
+        if (!SafeReadPod(t + VEH_TYPE_CATEGORY_OFFSET, &cat) || cat != 1u) continue;
+        unsigned check = 0;
+        int var = -1;
+        float availThresh = 0.0f;
+        if (!ReadSmokePurchaseTypeMeta(t, &check, &var, &availThresh)) continue;
+        if (!SaveSync_CheckVehicleDlcAllowed(t) || !ModSync_CheckVehicleTypeAllowed(t)) continue;
+        outTypes[count++] = t;
+    }
+    return count;
+}
+
+static bool IsSmokeBuildingReady(BYTE* b, bool wantCustoms, int stateOwner, bool twoStatesActive, int* outBldId)
+{
+    if (!b || !IsPointerLikeX64((uint64_t)(uintptr_t)b)) return false;
+    float progress = 0.0f;
+    if (!SafeReadPod(b + BLD_PROGRESS_OFFSET, &progress) || progress < 1.0f) return false;
+    BYTE* dtype = nullptr;
+    if (!SafeReadPod(b + BLD_TYPE_OFFSET, &dtype) || !IsPointerLikeX64((uint64_t)(uintptr_t)dtype)) return false;
+    unsigned dkind = 0xFFFFFFFFu;
+    if (!SafeReadPod(dtype + 0x368, &dkind)) return false;
+    const bool isCustoms = (dkind == 0x14u);
+    if (wantCustoms) {
+        if (!isCustoms) return false;
+        BYTE* slots = nullptr;
+        if (!SafeReadPod(b + 0x970, &slots) || !IsPointerLikeX64((uint64_t)(uintptr_t)slots)) return false;
+    } else {
+        if (isCustoms || dkind == 0x28u || dkind == 0x2Fu) return false;
+        BYTE* resSpec = nullptr;
+        if (SafeReadPod(dtype + BLD_TYPE_RES_SPEC_PTR_OFF, &resSpec) && resSpec != nullptr) return false;
+    }
+    int bldId = 0;
+    if (!SafeReadPod(b, &bldId)) return false;
+    if (!wantCustoms && twoStatesActive) {
+        float bx = 0.0f;
+        float bz = 0.0f;
+        if (!SafeReadPod(b + OBJ_POS_OFFSET, &bx) || !SafeReadPod(b + OBJ_POS_OFFSET + 8, &bz)) return false;
+        if (TwoStates_GetBuildingOwner(bldId, bx, bz) != stateOwner) return false;
+    }
+    if (outBldId) *outBldId = bldId;
+    return true;
+}
+
+static bool FindSmokeCustomsForType(BYTE* world, BYTE** bBeg, size_t bCount, SlotFn slotOf,
+                                    BYTE* type, PurchaseBuildingRef* outRef)
+{
+    for (size_t i = 0; i < bCount; ++i) {
+        BYTE* c = nullptr;
+        if (!SafeReadPod(bBeg + i, &c)) continue;
+        int cId = 0;
+        if (!IsSmokeBuildingReady(c, true, 0, false, &cId)) continue;
+        int cSlot = -1;
+        if (SafeCallDepotSlotOf(slotOf, world, c, type, true, &cSlot)) {
+            outRef->place = static_cast<int>(i);
+            outRef->id = cId;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, char* outScript,
+                                         size_t outScriptCap, double* outPriceRub,
+                                         char* outDiag, size_t outDiagCap)
+{
+    auto writeDiag = [&](const char* fmt, int a, int b, int c, int d, int e) {
+        if (outDiag && outDiagCap > 0) {
+            _snprintf_s(outDiag, outDiagCap, _TRUNCATE, fmt, a, b, c, d, e);
+        }
+    };
+    if (outTypeIdx) *outTypeIdx = 0;
+    if (outScript && outScriptCap > 0) outScript[0] = '\0';
+    if (outPriceRub) *outPriceRub = 0.0;
+    if (outDiag && outDiagCap > 0) outDiag[0] = '\0';
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !RoutinesOk()) {
+        writeDiag("not_ready_loaded=%d_r=%d", SaveSync_IsWorldLoaded() ? 1 : 0, RoutinesOk() ? 1 : 0, 0, 0, 0);
+        return false;
+    }
+    if (stateOwner != 1 && stateOwner != 2) return false;
+
+    BYTE* world = g_exeBase + WORLD_RVA;
+    unsigned char allowRubRoad = 0;
+    if (!SafeReadPod(world + 0x1375E, &allowRubRoad) || allowRubRoad == 0) {
+        writeDiag("allowRub=%d", static_cast<int>(allowRubRoad), 0, 0, 0, 0);
+        return false;
+    }
+
+    int freeMoney = 0;
+    (void)SafeReadPod(world + FREE_OFFSET, &freeMoney);
+    double availRub = 0.0;
+    if (TwoStates_IsActive()) {
+        availRub = TwoStates_GetRubles(stateOwner);
+    } else {
+        (void)SafeReadPod(world + RUBLES_OFFSET, &availRub);
+    }
+    if (!freeMoney && (!isfinite(availRub) || availRub < 100.0)) {
+        writeDiag("low_rub=%d", static_cast<int>(availRub), 0, 0, 0, 0);
+        return false;
+    }
+    double priceRub = (!freeMoney && availRub < 5000.0) ? floor(availRub * 0.5) : 5000.0;
+    if (priceRub < 100.0) priceRub = 100.0;
+
+    BYTE* eligibleTypes[512] = {};
+    BYTE* tBeg = nullptr;
+    const int typeCount = CollectSmokeRoadTypes(world, eligibleTypes, 512, &tBeg);
+    if (typeCount <= 0 || !tBeg) {
+        writeDiag("types=%d", typeCount, 0, 0, 0, 0);
+        return false;
+    }
+
+    BYTE** bBeg = nullptr;
+    BYTE** bEnd = nullptr;
+    if (!SafeReadPod(world + BUILDINGS_OFFSET, &bBeg) ||
+        !SafeReadPod(world + BUILDINGS_OFFSET + 8, &bEnd) ||
+        !bBeg || bEnd <= bBeg || !IsPointerLikeX64((uint64_t)(uintptr_t)bBeg)) {
+        writeDiag("no_bvec", 0, 0, 0, 0, 0);
+        return false;
+    }
+    size_t bCount = static_cast<size_t>(bEnd - bBeg);
+    if (bCount > 16384u) bCount = 16384u;
+
+    unsigned char realisticByte = 0;
+    (void)SafeReadPod(world + REALISTIC_OFFSET, &realisticByte);
+    const bool realistic = (realisticByte != 0);
+    const bool twoStatesActive = TwoStates_IsActive();
+    SlotFn slotOf = (SlotFn)(g_exeBase + 0x4033A0);
+    int readyBlds = 0;
+    int roadDepots0E = 0;
+    int slotOk = 0;
+    int customsFail = 0;
+
+    for (size_t i = 0; i < bCount; ++i) {
+        BYTE* depot = nullptr;
+        if (!SafeReadPod(bBeg + i, &depot)) continue;
+        int depotId = 0;
+        if (!IsSmokeBuildingReady(depot, false, stateOwner, twoStatesActive, &depotId)) continue;
+        ++readyBlds;
+        BYTE* dt = nullptr;
+        unsigned dc = 0;
+        if (SafeReadPod(depot + BLD_TYPE_OFFSET, &dt) && dt && SafeReadPod(dt + 0x368, &dc) && dc == 0x0Eu) {
+            ++roadDepots0E;
+        }
+
+        for (int ti = 0; ti < typeCount; ++ti) {
+            BYTE* type = eligibleTypes[ti];
+            int slot = -1;
+            if (!SafeCallDepotSlotOf(slotOf, world, depot, type, false, &slot)) continue;
+            ++slotOk;
+
+            PurchaseBuildingRef customsRef = { -1, 0 };
+            if (realistic && !FindSmokeCustomsForType(world, bBeg, bCount, slotOf, type, &customsRef)) {
+                ++customsFail;
+                continue;
+            }
+
+            unsigned typeCheck = 0;
+            int variant = 0;
+            float availThresh = 0.0f;
+            if (!ReadSmokePurchaseTypeMeta(type, &typeCheck, &variant, &availThresh)) continue;
+            if (!Commands_Capturing()) {
+                writeDiag("not_capturing", 0, 0, 0, 0, 0);
+                return false;
+            }
+
+            PurchaseMsg m = {};
+            m.kind = 1u;
+            m.typeIndex = static_cast<unsigned>((type - tBeg) / TYPE_STRIDE);
+            m.typeCheck = typeCheck;
+            Ref_ReadVehicleTypeScriptName((U64)type, m.scriptName, sizeof(m.scriptName));
+            m.depot.place = static_cast<int>(i);
+            m.depot.id = depotId;
+            m.customsRub = customsRef;
+            m.customsUsd = customsRef;
+            m.rubles = priceRub;
+            m.dollars = 0.0;
+            m.avail = (isfinite(availThresh) && availThresh > -1e6f) ? (availThresh - 10.0f) : -1e7f;
+            m.variant = variant;
+            m.resIndex = -1;
+
+            Commands_Submit(LS_CMD_PURCHASE, &m, sizeof(m));
+            if (outTypeIdx) *outTypeIdx = m.typeIndex;
+            if (outScript && outScriptCap > 0) {
+                strncpy_s(outScript, outScriptCap, m.scriptName, _TRUNCATE);
+            }
+            if (outPriceRub) *outPriceRub = priceRub;
+            return true;
+        }
+    }
+    writeDiag("real=%d,d0E=%d,ready=%d,slot=%d,custFail=%d",
+              realistic ? 1 : 0, roadDepots0E, readyBlds, slotOk, customsFail);
+    return false;
+}

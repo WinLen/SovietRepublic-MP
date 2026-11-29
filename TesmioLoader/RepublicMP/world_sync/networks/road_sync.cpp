@@ -210,7 +210,7 @@ int RoadSync_SegmentCount(__int64 thisPtr, int category)
     if (category < 0 || category >= ROAD_SYNC_CATEGORY_COUNT || !thisPtr) return -1;
     __try {
         __int64 manager = *(__int64*)(thisPtr + g_categories[category].managerOffset);
-        if (!manager) return -1;
+        if (!IsPointerLikeX64((uint64_t)manager)) return -1;
         __int64 begin = *(__int64*)(manager + MGR_SEGMENTS_BEGIN_OFFSET);
         __int64 end = *(__int64*)(manager + MGR_SEGMENTS_END_OFFSET);
         return (begin && end >= begin) ? (int)((end - begin) / 8) : 0;
@@ -517,37 +517,156 @@ void RoadSync_ReadFootpathLinks(__int64 manager, int category, RoadSyncSegment& 
     }
 }
 
-// The local edge / node of a link in `network`, 0 if not here. Caller wraps in __try.
-static __int64 FindNetworkLinkEdge(__int64 network, const RoadSyncRoadLink& l)
+// Point count on an edge's interior route vector; 0 if empty or invalid. Caller wraps in __try.
+static int ReadEdgePointCount(__int64 edge)
 {
-    if (!network || !l.hasEdge) return 0;
+    if (!edge || !IsPointerLikeX64((uint64_t)edge)) return 0;
+    const uintptr_t pBegin = (uintptr_t)*(__int64*)(edge + SEG_POINTS_BEGIN_OFFSET);
+    const uintptr_t pEnd = (uintptr_t)*(__int64*)(edge + SEG_POINTS_END_OFFSET);
+    if (!pBegin || pEnd <= pBegin || !IsPointerLikeX64((uint64_t)pBegin)) return 0;
+    const uintptr_t diff = pEnd - pBegin;
+    if ((diff % 0x18u) != 0) return 0;
+    const size_t n = diff / 0x18u;
+    return (n > 8192u) ? 0 : (int)n;
+}
+
+static float ClosestSegmentDistSqXZ(const float a[3], const float b[3], const float p[3], float* outInterpY)
+{
+    const float abx = b[0] - a[0];
+    const float abz = b[2] - a[2];
+    const float len2 = abx * abx + abz * abz;
+    float t = 0.0f;
+    if (len2 > 1e-6f) {
+        t = ((p[0] - a[0]) * abx + (p[2] - a[2]) * abz) / len2;
+        if (t < 0.0f) t = 0.0f;
+        else if (t > 1.0f) t = 1.0f;
+    }
+    const float cx = a[0] + t * abx;
+    const float cz = a[2] + t * abz;
+    if (outInterpY) *outInterpY = a[1] + t * (b[1] - a[1]);
+    const float dx = p[0] - cx;
+    const float dz = p[2] - cz;
+    return dx * dx + dz * dz;
+}
+
+static __int64 FindNearestEdgeByGeometry(__int64 network, const float joinPos[3],
+                                         bool requireInteriorPoint, int* outPointIndex)
+{
+    if (!network || !joinPos || !IsPointerLikeX64((uint64_t)network)) return 0;
+    constexpr float kMaxRadiusSq = 2.5f * 2.5f;
+    constexpr float kMaxVertDelta = 4.0f;
     __int64* it = *(__int64**)(network + MGR_SEGMENTS_BEGIN_OFFSET);
     __int64* end = *(__int64**)(network + MGR_SEGMENTS_END_OFFSET);
-    for (; it && it < end; ++it) {
-        __int64 e = *it;
-        if (!e) continue;
-        __int64 n0 = *(__int64*)(e + SEG_NODE0_OFFSET);
-        __int64 n1 = *(__int64*)(e + SEG_NODE1_OFFSET);
-        if (!n0 || !n1 || !NodeNear(n0, l.edgeA) || !NodeNear(n1, l.edgeB)) continue;
-        int count = (int)((*(__int64*)(e + SEG_POINTS_END_OFFSET) - *(__int64*)(e + SEG_POINTS_BEGIN_OFFSET)) / 0x18);
-        if (count == l.edgePoints) return e;
+    if (!it || !end || end < it || !IsPointerLikeX64((uint64_t)it)) return 0;
+
+    __int64 bestEdge = 0;
+    int bestPoint = 0;
+    float bestDistSq = kMaxRadiusSq;
+    for (; it < end; ++it) {
+        const __int64 e = *it;
+        if (!e || !IsPointerLikeX64((uint64_t)e)) continue;
+        const int count = ReadEdgePointCount(e);
+        if (count > 0) {
+            const unsigned char* pts = *(const unsigned char**)(e + SEG_POINTS_BEGIN_OFFSET);
+            for (int k = 0; k < count; ++k) {
+                const float* pt = (const float*)(pts + (size_t)k * 0x18u);
+                if (fabsf(pt[1] - joinPos[1]) > kMaxVertDelta) continue;
+                const float dx = pt[0] - joinPos[0];
+                const float dz = pt[2] - joinPos[2];
+                const float d2 = dx * dx + dz * dz;
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    bestEdge = e;
+                    bestPoint = k;
+                }
+            }
+        } else if (!requireInteriorPoint) {
+            const __int64 n0 = *(__int64*)(e + SEG_NODE0_OFFSET);
+            const __int64 n1 = *(__int64*)(e + SEG_NODE1_OFFSET);
+            if (!n0 || !n1 || !IsPointerLikeX64((uint64_t)n0) || !IsPointerLikeX64((uint64_t)n1)) continue;
+            float interpY = joinPos[1];
+            const float d2 = ClosestSegmentDistSqXZ((const float*)(n0 + NODE_POS_OFFSET),
+                                                    (const float*)(n1 + NODE_POS_OFFSET),
+                                                    joinPos, &interpY);
+            if (fabsf(interpY - joinPos[1]) <= kMaxVertDelta && d2 < bestDistSq) {
+                bestDistSq = d2;
+                bestEdge = e;
+                bestPoint = 0;
+            }
+        }
+    }
+    if (bestEdge && outPointIndex) *outPointIndex = bestPoint;
+    return bestEdge;
+}
+
+// Local edge of `l` in `network`: tries exact (edgeA->edgeB), reversed (edgeB->edgeA with mirrored
+// pointIndex), then geometric fallback by `joinPos`. Caller wraps in __try.
+static __int64 FindNetworkLinkEdgeEx(__int64 network, const RoadSyncRoadLink& l, const float* joinPos,
+                                      bool requireInteriorPoint, int* outPointIndex, int* outMatchMode)
+{
+    if (outPointIndex) *outPointIndex = l.pointIndex;
+    if (outMatchMode) *outMatchMode = ROAD_LINK_MATCH_NONE;
+    if (!network || !l.hasEdge || !IsPointerLikeX64((uint64_t)network)) return 0;
+
+    __int64* it = *(__int64**)(network + MGR_SEGMENTS_BEGIN_OFFSET);
+    __int64* end = *(__int64**)(network + MGR_SEGMENTS_END_OFFSET);
+    __int64 reversedEdge = 0;
+    int reversedCount = 0;
+    if (it && end && end >= it && IsPointerLikeX64((uint64_t)it)) {
+        for (; it < end; ++it) {
+            const __int64 e = *it;
+            if (!e || !IsPointerLikeX64((uint64_t)e)) continue;
+            const __int64 n0 = *(__int64*)(e + SEG_NODE0_OFFSET);
+            const __int64 n1 = *(__int64*)(e + SEG_NODE1_OFFSET);
+            if (!n0 || !n1 || !IsPointerLikeX64((uint64_t)n0) || !IsPointerLikeX64((uint64_t)n1)) continue;
+            const int count = ReadEdgePointCount(e);
+            if (count != l.edgePoints) continue;
+            if (NodeNear(n0, l.edgeA) && NodeNear(n1, l.edgeB)) {
+                if (outMatchMode) *outMatchMode = ROAD_LINK_MATCH_EXACT;
+                return e;
+            }
+            if (!reversedEdge && NodeNear(n0, l.edgeB) && NodeNear(n1, l.edgeA)) {
+                reversedEdge = e;
+                reversedCount = count;
+            }
+        }
+    }
+    if (reversedEdge) {
+        if (outPointIndex && reversedCount > 0 && l.pointIndex >= 0 && l.pointIndex < reversedCount) {
+            *outPointIndex = reversedCount - 1 - l.pointIndex;
+        }
+        if (outMatchMode) *outMatchMode = ROAD_LINK_MATCH_REVERSED;
+        return reversedEdge;
+    }
+
+    int geoPt = 0;
+    const __int64 geoEdge = FindNearestEdgeByGeometry(network, joinPos, requireInteriorPoint, &geoPt);
+    if (geoEdge) {
+        if (outPointIndex) *outPointIndex = geoPt;
+        if (outMatchMode) *outMatchMode = ROAD_LINK_MATCH_GEOMETRIC;
+        return geoEdge;
     }
     return 0;
 }
 
-static __int64 FindNetworkLinkNode(__int64 network, const RoadSyncRoadLink& l)
+static const char* MatchModeTag(int mode)
 {
-    if (!network || !l.hasNode) return 0;
-    __int64* it = *(__int64**)(network + NET_NODES_OFFSET);
-    __int64* end = *(__int64**)(network + NET_NODES_OFFSET + 8);
-    for (; it && it < end; ++it)
-        if (*it && NodeNear(*it, l.node)) return *it;
-    return 0;
+    if (mode == ROAD_LINK_MATCH_REVERSED) return "(reversed)";
+    if (mode == ROAD_LINK_MATCH_GEOMETRIC) return "(geo-fallback)";
+    return "";
 }
 
-static __int64 FindLinkEdge(const RoadSyncRoadLink& l)
+static __int64 FindNetworkLinkNode(__int64 network, const RoadSyncRoadLink& l)
 {
-    return FindNetworkLinkEdge(RoadNetwork(), l);
+    if (!network || !l.hasNode || !IsPointerLikeX64((uint64_t)network)) return 0;
+    __int64* it = *(__int64**)(network + NET_NODES_OFFSET);
+    __int64* end = *(__int64**)(network + NET_NODES_OFFSET + 8);
+    if (!it || !end || end < it || !IsPointerLikeX64((uint64_t)it)) return 0;
+    for (; it < end; ++it) {
+        const __int64 n = *it;
+        if (n && IsPointerLikeX64((uint64_t)n) && NodeNear(n, l.node)) return n;
+    }
+    return 0;
 }
 
 static __int64 FindLinkNode(const RoadSyncRoadLink& l)
@@ -557,12 +676,14 @@ static __int64 FindLinkNode(const RoadSyncRoadLink& l)
 
 // Sets own-network hover globals (0xA2E600/0xA2E680 for edge, 0xA2E608/0xA2E688 for node)
 // so fc040 and fcaf0/518A80 split the target segment or attach to the target node identically.
-static void SetOwnHover(__int64 manager, const RoadSyncRoadLink& l, const char* which)
+static void SetOwnHover(__int64 manager, const RoadSyncRoadLink& l, const char* which, const float* joinPos)
 {
     if (!l.hasEdge && !l.hasNode) return;
     __try {
-        __int64 edge = FindNetworkLinkEdge(manager, l);
-        __int64 node = FindNetworkLinkNode(manager, l);
+        int resolvedPoint = l.pointIndex;
+        int matchMode = ROAD_LINK_MATCH_NONE;
+        const __int64 edge = FindNetworkLinkEdgeEx(manager, l, joinPos, false, &resolvedPoint, &matchMode);
+        const __int64 node = FindNetworkLinkNode(manager, l);
         *(long long*)((uintptr_t)g_exe + 0xA2E608) = edge;
         *(long long*)((uintptr_t)g_exe + 0xA2E688) = edge;
         *(long long*)((uintptr_t)g_exe + 0xA2E610) = node;
@@ -573,33 +694,49 @@ static void SetOwnHover(__int64 manager, const RoadSyncRoadLink& l, const char* 
         } else {
             *(unsigned char*)((uintptr_t)g_exe + 0xA2E618) = 0;
         }
-        Logf("republicmp  ROAD_SYNC:   %s own-network link: edge %s, node %s", which,
+        Logf("republicmp  ROAD_SYNC:   %s own-network link: edge %s%s, node %s", which,
              !l.hasEdge ? "-" : edge ? "found" : "NOT FOUND",
+             (!l.hasEdge || !edge) ? "" : MatchModeTag(matchMode),
              !l.hasNode ? "-" : node ? "found" : "NOT FOUND");
+        if (l.hasEdge && !edge) {
+            Logf("republicmp  ROAD_SYNC:     miss details A=(%.2f,%.2f,%.2f) B=(%.2f,%.2f,%.2f) pts=%d join=(%.2f,%.2f,%.2f)",
+                 l.edgeA[0], l.edgeA[1], l.edgeA[2], l.edgeB[0], l.edgeB[1], l.edgeB[2], l.edgePoints,
+                 joinPos ? joinPos[0] : 0.0f, joinPos ? joinPos[1] : 0.0f, joinPos ? joinPos[2] : 0.0f);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
 // Puts a link into the hover globals (what the footpath tool reads); false
 // if a part of it is not here (that part stays 0 - the end only touches).
-static bool SetRoadHover(const RoadSyncRoadLink& l, const char* which)
+static bool SetRoadHover(const RoadSyncRoadLink& l, const char* which, const float* joinPos)
 {
     if (!l.hasEdge && !l.hasNode) return true;
     __int64 edge = 0, node = 0;
+    int resolvedPoint = l.pointIndex;
+    int matchMode = ROAD_LINK_MATCH_NONE;
     __try {
-        edge = FindLinkEdge(l);
+        edge = FindNetworkLinkEdgeEx(RoadNetwork(), l, joinPos, true, &resolvedPoint, &matchMode);
         node = FindLinkNode(l);
-        if (edge && (l.pointIndex < 0 || l.pointIndex >= l.edgePoints)) edge = 0;
+        const int edgePts = ReadEdgePointCount(edge);
+        if (edge && (resolvedPoint < 0 || resolvedPoint >= edgePts)) edge = 0;
         *(long long*)((uintptr_t)g_exe + HOVER_ROAD_EDGE_RVA) = edge;
-        *(int*)((uintptr_t)g_exe + HOVER_ROAD_POINT_RVA) = edge ? l.pointIndex : 0;
+        *(int*)((uintptr_t)g_exe + HOVER_ROAD_POINT_RVA) = edge ? resolvedPoint : 0;
         *(long long*)((uintptr_t)g_exe + HOVER_ROAD_NODE_RVA) = node;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-    bool ok = (!l.hasEdge || edge) && (!l.hasNode || node);
-    Logf("republicmp  ROAD_SYNC:   %s joins a road: edge %s (point %d), node %s", which,
-         !l.hasEdge ? "-" : edge ? "found" : "NOT FOUND", l.pointIndex,
+    const bool ok = (!l.hasEdge || edge) && (!l.hasNode || node);
+    Logf("republicmp  ROAD_SYNC:   %s joins a road: edge %s%s (point %d), node %s", which,
+         !l.hasEdge ? "-" : edge ? "found" : "NOT FOUND",
+         (!l.hasEdge || !edge) ? "" : MatchModeTag(matchMode),
+         resolvedPoint,
          !l.hasNode ? "-" : node ? "found" : "NOT FOUND");
+    if (l.hasEdge && !edge) {
+        Logf("republicmp  ROAD_SYNC:     miss details A=(%.2f,%.2f,%.2f) B=(%.2f,%.2f,%.2f) pts=%d join=(%.2f,%.2f,%.2f)",
+             l.edgeA[0], l.edgeA[1], l.edgeA[2], l.edgeB[0], l.edgeB[1], l.edgeB[2], l.edgePoints,
+             joinPos ? joinPos[0] : 0.0f, joinPos ? joinPos[1] : 0.0f, joinPos ? joinPos[2] : 0.0f);
+    }
     return ok;
 }
 
@@ -688,7 +825,9 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
 
 static void ResetManagerDragState(__int64 manager)
 {
-    if (!manager) return;
+    if (!IsPointerLikeX64((uint64_t)manager)) return;
+    unsigned char tailProbe = 0;
+    if (!SafeMemcpyPod(&tailProbe, (const void*)(manager + 0x74B), 1)) return;
     __try {
         typedef void (*QueueDeleteMeshFn)(__int64 mgr, void* mesh);
         QueueDeleteMeshFn queueDeleteMesh = (QueueDeleteMeshFn)((uintptr_t)g_exe + 0x568DC0);
@@ -1055,8 +1194,8 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             // attaches to the node already at this position. A footpath takes
             // its start's road link from the hover globals there; own-network
             // hover links (rail switches, mid-segment T-junctions) are also set.
-            if (seg.category == ROAD_SYNC_CATEGORY_PEDESTRIAN) SetRoadHover(seg.startLink, "start");
-            SetOwnHover(manager, seg.startOwnLink, "start");
+            if (seg.category == ROAD_SYNC_CATEGORY_PEDESTRIAN) SetRoadHover(seg.startLink, "start", seg.startNode);
+            SetOwnHover(manager, seg.startOwnLink, "start", seg.startNode);
             SetHoveredPort(seg.startPort, "start");
             bool wantStartAttached = (seg.snapFlags & 0x01) != 0;
             if (wantStartAttached && *(long long*)((uintptr_t)g_exe + 0xA2E610) == 0) {
@@ -1131,9 +1270,9 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             HoverGlobals_Clear();
             SetHoveredPort(seg.endPort, "end");
             if (seg.category == ROAD_SYNC_CATEGORY_PEDESTRIAN) {
-                SetRoadHover(seg.endLink, "end");
+                SetRoadHover(seg.endLink, "end", seg.endNode);
             }
-            SetOwnHover(manager, seg.endOwnLink, "end");
+            SetOwnHover(manager, seg.endOwnLink, "end", seg.endNode);
             if (seg.snapModeEnd == 2) {
                 *(unsigned char*)((uintptr_t)g_exe + 0xA2E628) = 1;
                 float* snapPt = (float*)((uintptr_t)g_exe + 0xA2E62C);
@@ -1218,8 +1357,8 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
 
             // Ensure hover globals are still set for RoadCommit (0x518A80)
             SetHoveredPort(seg.endPort, "end");
-            if (seg.category == ROAD_SYNC_CATEGORY_PEDESTRIAN) SetRoadHover(seg.endLink, "end");
-            SetOwnHover(manager, seg.endOwnLink, "end");
+            if (seg.category == ROAD_SYNC_CATEGORY_PEDESTRIAN) SetRoadHover(seg.endLink, "end", seg.endNode);
+            SetOwnHover(manager, seg.endOwnLink, "end", seg.endNode);
             if (endHoverNode) *(long long*)((uintptr_t)g_exe + HOVER_NODE_RVA) = endHoverNode;
 
             // Force valid state so a false-positive obstacle/slope check on fcaf0's internal
@@ -2663,7 +2802,7 @@ static void ApplyUpgradeAndAck(const RoadSyncUpgradeMsg& up)
     Logf("republicmp  ROAD_SYNC: upgrade seq=%d %s applied %d/%d piece(s), pay=%s (mine: %s)",
          up.seq, CategoryName(up.category), applied, up.pieceCount,
          BuildMode_Describe(up.mode, theirs, sizeof(theirs)), BuildMode_Describe(mine, local, sizeof(local)));
-    SendAck(up.seq, up.category, applied == up.pieceCount, 1);
+    SendAck(up.seq, up.category, up.pieceCount > 0 && applied == up.pieceCount, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2694,11 +2833,13 @@ void RoadSync_ClearCategoryPreview(int category)
     if (!info) return;
     __try {
         __int64 thisPtr = GetWorldThisPtr();
-        __int64 manager = *(__int64*)(thisPtr + info->managerOffset);
-        if (manager) {
+        if (!thisPtr) return;
+        __int64 manager = 0;
+        if (SafeReadPod((const void*)(thisPtr + info->managerOffset), &manager) &&
+            IsPointerLikeX64((uint64_t)manager)) {
             ResetManagerDragState(manager);
         }
-        *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
+        SafeWritePod((void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), (unsigned char)0);
         if (category == ROAD_SYNC_CATEGORY_PEDESTRIAN) {
             *(long long*)((uintptr_t)g_exe + HOVER_ROAD_EDGE_RVA) = 0;
             *(int*)((uintptr_t)g_exe + HOVER_ROAD_POINT_RVA) = 0;
@@ -2841,7 +2982,7 @@ bool RoadSync_ApplyCommandUpgrade(const RoadSyncUpgradeMsg& msg)
     int applied = ApplyUpgrade(msg);
     BuildMode_Write(mine);
     Logf("republicmp  ROAD_SYNC: command upgrade %s applied %d/%d piece(s)", CategoryName(msg.category), applied, msg.pieceCount);
-    return applied == msg.pieceCount;
+    return msg.pieceCount > 0 && applied == msg.pieceCount;
 }
 
 bool RoadSync_ApplyCommandDemolish(const RoadSyncDemolishMsg& msg)
@@ -4020,4 +4161,24 @@ void RoadSync_Tick()
             ApplySegmentAndAck(toApply[i].seg);
     }
     Commands_EndRemoteReplayScope();
+}
+
+__int64 RoadSync_FindNetworkLinkEdgeForTest(__int64 network, const RoadSyncRoadLink& l, const float* joinPos,
+                                            bool requireInteriorPoint, int* outPointIndex, int* outMatchMode)
+{
+    __int64 edge = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        edge = FindNetworkLinkEdgeEx(network, l, joinPos, requireInteriorPoint, outPointIndex, outMatchMode);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        edge = 0;
+        if (outMatchMode) *outMatchMode = ROAD_LINK_MATCH_NONE;
+    }
+    DiagLog_EndSafeSeh();
+    return edge;
+}
+
+bool RoadSync_SetRoadHoverForTest(const RoadSyncRoadLink& l, const float* joinPos)
+{
+    return SetRoadHover(l, "test", joinPos);
 }

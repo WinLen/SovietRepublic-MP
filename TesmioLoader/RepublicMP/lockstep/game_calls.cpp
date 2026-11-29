@@ -2881,3 +2881,144 @@ bool GameCalls_RunSiteForTest(unsigned atSiteRva, const unsigned long long* args
 {
     return GameCalls_RunSiteWithRetAddrForTest(atSiteRva, args, outRet, nullptr);
 }
+
+static int FindSmokeInviteSiteIndex(unsigned mode)
+{
+    for (size_t i = 0; i < SITE_COUNT; ++i) {
+        if (kSites[i].special == CALL_INVITE_CITIZENS && kSites[i].worldPointer == mode) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static bool HasSmokeInviteFunds(U64 world, int stateOwner, unsigned mode)
+{
+    int freeMoney = 0;
+    (void)SafeReadPod((const int*)(world + WORLD_UNLIMITED_MONEY_OFFSET), &freeMoney);
+    if (freeMoney != 0) return true;
+    double balance = 0.0;
+    if (mode != 0 && TwoStates_IsActive()) {
+        balance = TwoStates_GetRubles(stateOwner);
+    } else if (mode == 0 && TwoStates_IsActive()) {
+        balance = TwoStates_GetDollars(stateOwner);
+    } else {
+        const unsigned off = (mode == 0) ? WORLD_USD_OFFSET : WORLD_RUB_OFFSET;
+        (void)SafeReadPod((const double*)(world + off), &balance);
+    }
+    return isfinite(balance) && balance >= 500.0;
+}
+
+static bool TryGetSmokeResidentialFreeFlats(U64 bld, int stateOwner, bool twoStatesActive, int* outFreeFlats)
+{
+    if (!IsPointerLikeX64(bld)) return false;
+    float progress = 0.0f;
+    if (!SafeReadPod((const float*)(bld + BLD_PROGRESS_OFFSET), &progress) || progress < 1.0f) return false;
+
+    U64 bldType = 0;
+    U64 resSpec = 0;
+    if (!SafeReadPod((const U64*)(bld + BLD_TYPE_OFFSET), &bldType) || !IsPointerLikeX64(bldType)) return false;
+    if (!SafeReadPod((const U64*)(bldType + BLD_TYPE_RES_SPEC_PTR_OFF), &resSpec) || !IsPointerLikeX64(resSpec)) return false;
+
+    float maxFlatsF = 0.0f;
+    if (!SafeReadPod((const float*)(resSpec + RES_SPEC_MAX_FLATS_FLOAT_OFF), &maxFlatsF) ||
+        !isfinite(maxFlatsF) || maxFlatsF < 2.0f || maxFlatsF >= 10000.0f) {
+        return false;
+    }
+    const int maxFlats = static_cast<int>(maxFlatsF);
+
+    if (twoStatesActive) {
+        int bldId = 0;
+        float bx = 0.0f;
+        float bz = 0.0f;
+        if (!SafeReadPod((const int*)bld, &bldId) ||
+            !SafeReadPod((const float*)(bld + OBJ_POS_OFFSET), &bx) ||
+            !SafeReadPod((const float*)(bld + OBJ_POS_OFFSET + 8), &bz)) {
+            return false;
+        }
+        if (TwoStates_GetBuildingOwner(bldId, bx, bz) != stateOwner) {
+            return false;
+        }
+    }
+
+    U64 cVec[2] = {};
+    if (!SafeMemcpyPod(cVec, (const void*)(bld + BLD_CITIZENS_BEGIN_OFF), sizeof(cVec))) return false;
+    int currentIndependent = 0;
+    if (cVec[0] != 0 || cVec[1] != 0) {
+        if (!IsPointerLikeX64(cVec[0]) || cVec[1] < cVec[0] ||
+            ((cVec[1] - cVec[0]) % sizeof(U64)) != 0 ||
+            ((cVec[1] - cVec[0]) / sizeof(U64)) > 4096u) {
+            return false;
+        }
+        const U64 citCount = (cVec[1] - cVec[0]) / sizeof(U64);
+        for (U64 ci = 0; ci < citCount; ++ci) {
+            U64 cit = 0;
+            U64 parent = 0;
+            if (SafeReadPod((const U64*)(cVec[0] + ci * sizeof(U64)), &cit) &&
+                IsPointerLikeX64(cit) &&
+                SafeReadPod((const U64*)(cit + CIT_PARENT_PTR_OFF), &parent) &&
+                parent == 0) {
+                ++currentIndependent;
+            }
+        }
+    }
+    const int freeFlats = maxFlats - currentIndependent;
+    if (freeFlats < 2) return false;
+    if (outFreeFlats) *outFreeFlats = freeFlats;
+    return true;
+}
+
+static bool SafeCaptureSmokeCall(unsigned siteIdx, const U64* args, GameCallMsg* outMsg)
+{
+    if (!args || !outMsg) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        ok = (Capture(siteIdx, args, *outMsg) == nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+bool GameCalls_SubmitSmokeInviteCitizens(int stateOwner, unsigned mode, int* outFreeFlats)
+{
+    if (outFreeFlats) *outFreeFlats = 0;
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || mode > 3u) return false;
+    if (stateOwner != 1 && stateOwner != 2) return false;
+    const int siteIdx = FindSmokeInviteSiteIndex(mode);
+    if (siteIdx < 0) return false;
+
+    const U64 world = (U64)World();
+    if (!HasSmokeInviteFunds(world, stateOwner, mode)) return false;
+
+    U64 bVec[2] = {};
+    U64 bCount = 0;
+    if (!ReadPtrVectorRange((U64)(g_exeBase + VEC_BUILDINGS_BEGIN_RVA), bVec, bCount)) return false;
+    const U64 limit = (bCount < 16384u) ? bCount : 16384u;
+    const bool twoStatesActive = TwoStates_IsActive();
+
+    U64 chosenBld = 0;
+    int chosenFreeFlats = 0;
+    for (U64 i = 0; i < limit; ++i) {
+        U64 b = 0;
+        if (!SafeReadPod((const U64*)(bVec[0] + i * sizeof(U64)), &b)) continue;
+        int freeFlats = 0;
+        if (TryGetSmokeResidentialFreeFlats(b, stateOwner, twoStatesActive, &freeFlats)) {
+            chosenBld = b;
+            chosenFreeFlats = freeFlats;
+            break;
+        }
+    }
+    if (!chosenBld) return false;
+
+    const U64 args[MAX_ARGS] = { world, 0, 0, chosenBld, 0, 0, 0 };
+    GameCallMsg msg = {};
+    if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
+    if (!Commands_Capturing()) return false;
+
+    Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
+    if (outFreeFlats) *outFreeFlats = chosenFreeFlats;
+    return true;
+}
