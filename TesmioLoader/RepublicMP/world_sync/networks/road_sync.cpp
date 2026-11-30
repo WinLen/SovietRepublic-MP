@@ -988,20 +988,29 @@ static bool ApplySegmentImpl(const RoadSyncSegment& seg, bool* outEngineAccepted
 #define NODE_ALLOC_RVA 0x890C14 // operator new
 #define NODE_CTOR_RVA 0x1173D0  // node constructor (returns the node)
 #define NODE_OBJECT_SIZE 0xE8
-typedef __int64 (*AllocFn)(unsigned long long size);
-typedef __int64 (*NodeCtorFn)(__int64 node);
 
 static const unsigned char kOperatorNewEntry[16] = { 0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b,
-                                                     0xd9, 0xeb, 0x21, 0x48, 0x8b, 0xcb, 0xe8, 0xd5 };
+                                                     0xd9, 0xeb, 0x21, 0x48, 0x8b, 0xcb, 0xe8, 0xcd };
+static __int64 AllocFreshDragNode()
+{
+    if (!g_exeBase) return 0;
+    if (!SafeBytesMatch(g_exeBase + OPERATOR_NEW_RVA, kOperatorNewEntry, sizeof(kOperatorNewEntry))) {
+        Logf("republicmp  ROAD_SYNC: WARNING operator new signature mismatch at RVA 0x%X - skipping drag node alloc",
+             (unsigned)OPERATOR_NEW_RVA);
+        return 0;
+    }
+    typedef void* (*NewFn)(size_t);
+    typedef __int64 (*NodeCtorVoidFn)(void*);
+    void* raw = ((NewFn)(g_exeBase + NODE_ALLOC_RVA))(NODE_OBJECT_SIZE);
+    if (!raw) return 0;
+    return ((NodeCtorVoidFn)(g_exeBase + NODE_CTOR_RVA))(raw);
+}
+
 static void EnsureDragNode(__int64 manager, int nodeOffset)
 {
     if (*(__int64*)(manager + nodeOffset)) return;
-    if (memcmp((const void*)((uintptr_t)g_exe + OPERATOR_NEW_RVA), kOperatorNewEntry, sizeof(kOperatorNewEntry)) != 0) return;
-    typedef void* (*NewFn)(size_t);
-    typedef __int64 (*NodeCtorVoidFn)(void*);
-    void* raw = ((NewFn)((uintptr_t)g_exe + OPERATOR_NEW_RVA))(0xE8);
-    if (!raw) return;
-    __int64 node = ((NodeCtorVoidFn)((uintptr_t)g_exe + NODE_CTOR_RVA))(raw);
+    __int64 node = AllocFreshDragNode();
+    if (!node) return;
     *(__int64*)(manager + nodeOffset) = node;
     Logf("republicmp  ROAD_SYNC:   made the manager's %s drag node", nodeOffset == MGR_START_NODE_OFFSET ? "start" : "end");
 }
@@ -1143,7 +1152,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
         Logf("republicmp  ROAD_SYNC: %s manager is null", info->name);
         return false;
     }
-    if (ToolWrapperGuardBusy(thisPtr)) {
+    if (!Determinism_IsActive() && ToolWrapperGuardBusy(thisPtr)) {
         Logf("republicmp  ROAD_SYNC: tool wrapper guard set, not applying");
         return false;
     }
@@ -1653,7 +1662,7 @@ static int ApplyUpgrade(const RoadSyncUpgradeMsg& msg)
         return 0;
     }
     __int64 thisPtr = GetWorldThisPtr();
-    if (ToolWrapperGuardBusy(thisPtr)) return 0;
+    if (!Determinism_IsActive() && ToolWrapperGuardBusy(thisPtr)) return 0;
 
     HoverGlobals_Clear();
     InterlockedIncrement(&g_applyingSegment);
@@ -1738,9 +1747,8 @@ static void DetachDragNode(__int64 manager, int nodeOffset, int attachedOffset, 
     const float* p = (const float*)(node + NODE_POS_OFFSET);
     if (p[0] == target[0] && p[1] == target[1] && p[2] == target[2]) return; // stays where it is
     if (!*(unsigned char*)(manager + attachedOffset) && !InPointerList(manager + NET_NODES_OFFSET, node)) return;
-    __int64 fresh = ((AllocFn)((uintptr_t)g_exe + NODE_ALLOC_RVA))(NODE_OBJECT_SIZE);
+    __int64 fresh = AllocFreshDragNode();
     if (!fresh) return;
-    ((NodeCtorFn)((uintptr_t)g_exe + NODE_CTOR_RVA))(fresh);
     memcpy((void*)(fresh + NODE_POS_OFFSET), p, 12);
     *(__int64*)(manager + nodeOffset) = fresh;
     *(unsigned char*)(manager + attachedOffset) = 0;
@@ -2001,13 +2009,15 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
     *outRemoved = false;
     int engineRs = 0, engineRe = 0, rs = 0, re = 0;
     bool adopted = false, viaNode = false, direct = false, hoverNodeDirect = false;
+    unsigned char gate = 0;
+    bool hasStartNode = false, hasEndNode = false;
     const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(m.category);
     if (!info || !info->enabled) {
         Logf("republicmp  ROAD_SYNC: refusing demolish category=%d", m.category);
         return false;
     }
     __int64 thisPtr = GetWorldThisPtr();
-    if (ToolWrapperGuardBusy(thisPtr)) return false;
+    if (!Determinism_IsActive() && ToolWrapperGuardBusy(thisPtr)) return false;
 
     unsigned char* lmbHeld = (unsigned char*)((uintptr_t)g_exe + LMB_HELD_RVA);
     unsigned char* lmbJustPressed = (unsigned char*)((uintptr_t)g_exe + LMB_JUST_PRESSED_RVA);
@@ -2105,7 +2115,10 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                     EnsureDragNode(manager, MGR_END_NODE_OFFSET);
                     hoverNodeDirect = ArmHoverNodeDemolish(manager, resolvedHoverNode);
                 }
-                if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0) {
+                gate = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET);
+                hasStartNode = (*(__int64*)(manager + MGR_START_NODE_OFFSET) != 0);
+                hasEndNode = (*(__int64*)(manager + MGR_END_NODE_OFFSET) != 0);
+                if (gate != 0) {
                     adopted = AdoptSenderRange(manager, m, &engineRs, &engineRe, &rs, &re);
                     if ((viaNode || direct) && m.hasRange) {
                         // For the log: what the fallback is about to cut.
@@ -2162,6 +2175,10 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
             Logf("republicmp  ROAD_SYNC:   range (%d,%d) -> sender's (%d,%d)", engineRs, engineRe, rs, re);
         else
             Logf("republicmp  ROAD_SYNC:   range (%d,%d) = sender's", rs, re);
+    } else {
+        Logf("republicmp  ROAD_SYNC:   demolish NOT armed/removed: cat=%s hasRange=%d gate=%u viaNode=%d direct=%d hoverNodeDirect=%d adopted=%d hasStartNode=%d hasEndNode=%d",
+             info->name, (int)m.hasRange, (unsigned)gate, (int)viaNode, (int)direct,
+             (int)hoverNodeDirect, (int)adopted, (int)hasStartNode, (int)hasEndNode);
     }
     return !threw;
 }

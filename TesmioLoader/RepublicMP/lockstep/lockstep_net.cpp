@@ -666,9 +666,27 @@ void LockstepNet_Poll()
     }
 }
 
+int LockstepNet_ComputeEffectiveWindow(bool haveRtt, unsigned long long rttMs)
+{
+    if (!haveRtt) return 8;
+    if (rttMs >= 300ULL) return 16;
+    const int win = 4 + static_cast<int>((rttMs + 24ULL) / 25ULL);
+    if (win < 6) return 6;
+    if (win > 16) return 16;
+    return win;
+}
+
+int LockstepNet_EffectiveWindow()
+{
+    unsigned long long rttMs = 0;
+    const bool haveRtt = LockstepNet_RoundTrip(&rttMs);
+    return LockstepNet_ComputeEffectiveWindow(haveRtt, rttMs);
+}
+
 bool LockstepNet_MayRun(unsigned long long tick)
 {
-    bool may = g_connected && g_playerCompleted + LOCKSTEP_WINDOW >= tick;
+    const unsigned long long effWindow = static_cast<unsigned long long>(LockstepNet_EffectiveWindow());
+    bool may = g_connected && g_playerCompleted + effWindow >= tick;
     if (!may && g_connected) {
         ULONGLONG now = GetTickCount64();
         if (now - g_lastStallMs > 1000) {

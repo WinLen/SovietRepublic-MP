@@ -25,9 +25,14 @@ static void LogWorldAct(const char* step, const char* role, const char* status, 
                    step, role, status, detail ? detail : "");
 }
 
+static ULONGLONG s_placeClientSubmitMs = 0ULL;
+static int s_roadBurstStage = 0;
+
 void SmokeWorld_Reset(SmokeWorldScenarios* s)
 {
     if (s) memset(s, 0, sizeof(*s));
+    s_placeClientSubmitMs = 0ULL;
+    s_roadBurstStage = 0;
 }
 
 static const unsigned char* s_worldExeBase = nullptr;
@@ -148,6 +153,7 @@ static void StepPlaceRoleBuilding(int stateOwner, const char* stepName, const ch
         *bldBefore = s.buildings;
         *tryIdx = 0;
         const int pickModes = (stateOwner == 1 && !residential) ? 2 : 0;
+        if (strcmp(role, "CLIENT") == 0) s_placeClientSubmitMs = GetTickCount64();
         SubmitPlaceBuilding(outType, cands[0], true, pickModes);
         *phase = SW_SUBMITTED;
         char det[128] = {};
@@ -156,29 +162,41 @@ static void StepPlaceRoleBuilding(int stateOwner, const char* stepName, const ch
         LogWorldAct(stepName, role, "SUBMITTED", det);
         return;
     }
-    if (*phase == SW_SUBMITTED && tick >= submitTick + 25ULL + static_cast<unsigned long long>(*tryIdx) * 20ULL) {
+    if (*phase == SW_SUBMITTED) {
         StateSummary s = {};
         (void)SmokeProbe_ReadSummary(&s);
         if (s.buildings > *bldBefore &&
             SmokeProbe_FindNewestBuildingNear(cands[*tryIdx], 24.0f, outPos, outCat)) {
             *outPlaced = true;
             *phase = SW_DONE;
+            if (strcmp(role, "CLIENT") == 0 && s_placeClientSubmitMs > 0ULL) {
+                const ULONGLONG applyMs = GetTickCount64();
+                const ULONGLONG latencyMs = (applyMs >= s_placeClientSubmitMs) ? (applyMs - s_placeClientSubmitMs) : 0ULL;
+                DiagLog_Printf("SMOKE",
+                               "[SMOKE_LATENCY] step=%s role=CLIENT submit_ms=%llu apply_ms=%llu latency_ms=%llu",
+                               stepName, static_cast<unsigned long long>(s_placeClientSubmitMs),
+                               static_cast<unsigned long long>(applyMs),
+                               static_cast<unsigned long long>(latencyMs));
+            }
             char det[128] = {};
             _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,bld=%d->%d,pos=(%.1f,%.1f)",
                         outType, *bldBefore, s.buildings, outPos[0], outPos[2]);
             LogWorldAct(stepName, role, "VERIFIED", det);
             return;
         }
-        if (*tryIdx + 1 < *candCount) {
-            ++(*tryIdx);
-            const int pickModes = (stateOwner == 1 && !residential) ? 2 : 0;
-            SubmitPlaceBuilding(outType, cands[*tryIdx], true, pickModes);
-            return;
+        if (tick >= submitTick + 25ULL + static_cast<unsigned long long>(*tryIdx) * 20ULL) {
+            if (*tryIdx + 1 < *candCount) {
+                ++(*tryIdx);
+                const int pickModes = (stateOwner == 1 && !residential) ? 2 : 0;
+                if (strcmp(role, "CLIENT") == 0) s_placeClientSubmitMs = GetTickCount64();
+                SubmitPlaceBuilding(outType, cands[*tryIdx], true, pickModes);
+                return;
+            }
+            *phase = SW_DONE;
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,bld=%d->%d", outType, *bldBefore, s.buildings);
+            LogWorldAct(stepName, role, "FAILED", det);
         }
-        *phase = SW_DONE;
-        char det[96] = {};
-        _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,bld=%d->%d", outType, *bldBefore, s.buildings);
-        LogWorldAct(stepName, role, "FAILED", det);
     }
 }
 
@@ -491,6 +509,42 @@ static void StepFootpathJoin(SmokeWorldScenarios* s, unsigned long long tick)
     }
 }
 
+static bool SubmitHoverDemolishAtPos(int category, const float nodePos[3])
+{
+    if (!nodePos || !Commands_Capturing()) return false;
+    LsDemolishHoverMsg d = {};
+    d.m.category = category;
+    d.m.mode.rub = 1;
+    memcpy(d.m.cursor, nodePos, 12);
+    d.hover.nodeKind = 1;
+    memcpy(d.hover.node, nodePos, 12);
+    Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
+    return true;
+}
+
+static bool SubmitDemolishSegment(int category, const RoadSyncRoadLink& link, bool hoverOnly)
+{
+    if (!Commands_Capturing()) return false;
+    if (hoverOnly) {
+        return SubmitHoverDemolishAtPos(category, link.edgeB);
+    }
+    RoadSyncDemolishMsg d = {};
+    d.category = category;
+    d.mode.rub = 1;
+    d.cursor[0] = (link.edgeA[0] + link.edgeB[0]) * 0.5f;
+    d.cursor[1] = (link.edgeA[1] + link.edgeB[1]) * 0.5f;
+    d.cursor[2] = (link.edgeA[2] + link.edgeB[2]) * 0.5f;
+    d.hasRange = 1;
+    memcpy(d.rangeA, link.edgeA, 12);
+    memcpy(d.rangeB, link.edgeB, 12);
+    d.pieceCount = 1;
+    memcpy(d.pieces[0].segStart, link.edgeA, 12);
+    memcpy(d.pieces[0].segEnd, link.edgeB, 12);
+    d.pieces[0].segPointCount = link.edgePoints;
+    Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
+    return true;
+}
+
 static void StepRoadUpgradeAndDemolish(SmokeWorldScenarios* s, unsigned long long tick)
 {
     if (s->roadUpgradePhase == SW_PENDING && tick >= 345ULL) {
@@ -544,36 +598,38 @@ static void StepRoadUpgradeAndDemolish(SmokeWorldScenarios* s, unsigned long lon
             const float dBx = link.edgeB[0] - s->pathEnd[0];
             const float dBz = link.edgeB[2] - s->pathEnd[2];
             const float* hoverNodePos = ((dAx * dAx + dAz * dAz) <= (dBx * dBx + dBz * dBz)) ? link.edgeA : link.edgeB;
-            LsDemolishHoverMsg d = {};
-            d.m.category = ROAD_SYNC_CATEGORY_PEDESTRIAN;
-            d.m.mode.rub = 1;
-            memcpy(d.m.cursor, hoverNodePos, 12);
-            d.hover.nodeKind = 1;
-            memcpy(d.hover.node, hoverNodePos, 12);
-            Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
-            ++issued;
+            if (SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_PEDESTRIAN, hoverNodePos)) ++issued;
         }
         if (s->hasBuiltRoad &&
-            RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->roadMidPos, 35.0f, &link, nullptr, nullptr)) {
-            RoadSyncDemolishMsg d = {};
-            d.category = ROAD_SYNC_CATEGORY_ROAD;
-            d.mode.rub = 1;
-            d.cursor[0] = (link.edgeA[0] + link.edgeB[0]) * 0.5f;
-            d.cursor[1] = (link.edgeA[1] + link.edgeB[1]) * 0.5f;
-            d.cursor[2] = (link.edgeA[2] + link.edgeB[2]) * 0.5f;
-            d.hasRange = 1;
-            memcpy(d.rangeA, link.edgeA, 12);
-            memcpy(d.rangeB, link.edgeB, 12);
-            d.pieceCount = 1;
-            memcpy(d.pieces[0].segStart, link.edgeA, 12);
-            memcpy(d.pieces[0].segEnd, link.edgeB, 12);
-            d.pieces[0].segPointCount = link.edgePoints;
-            Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
-            ++issued;
+            RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->roadStart, 18.0f, &link, nullptr, nullptr)) {
+            if (SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, link, false)) ++issued;
         }
+        s_roadBurstStage = 1;
         s->roadDemolishPhase = issued > 0 ? SW_SUBMITTED : SW_DONE;
-        if (issued > 0) LogWorldAct("ROAD_DEMOLISH_CLEANUP", "HOST", "SUBMITTED", "demolish_test_segs");
+        if (issued > 0) LogWorldAct("ROAD_DEMOLISH_CLEANUP", "HOST", "SUBMITTED", "demolish_rapid_burst");
         else LogWorldAct("ROAD_DEMOLISH_CLEANUP", "HOST", "FAILED", "nothing_to_demolish");
+    } else if (s->roadDemolishPhase == SW_SUBMITTED && s_roadBurstStage == 1 && tick >= 382ULL) {
+        s_roadBurstStage = 2;
+        RoadSyncRoadLink link = {};
+        if (s->hasBuiltPath &&
+            RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_PEDESTRIAN, s->pathEnd, 20.0f, &link, nullptr, nullptr)) {
+            SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_PEDESTRIAN, link.edgeA);
+        }
+        if (s->hasBuiltRoad &&
+            RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->roadEnd, 18.0f, &link, nullptr, nullptr)) {
+            SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, link, false);
+        }
+    } else if (s->roadDemolishPhase == SW_SUBMITTED && s_roadBurstStage == 2 && tick >= 384ULL) {
+        s_roadBurstStage = 3;
+        RoadSyncRoadLink link = {};
+        if (s->hasBuiltPath &&
+            RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_PEDESTRIAN, s->pathEnd, 20.0f, &link, nullptr, nullptr)) {
+            SubmitDemolishSegment(ROAD_SYNC_CATEGORY_PEDESTRIAN, link, false);
+        }
+        if (s->hasBuiltRoad &&
+            RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->roadMidPos, 18.0f, &link, nullptr, nullptr)) {
+            SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, link, false);
+        }
     } else if (s->roadDemolishPhase == SW_SUBMITTED && tick >= 415ULL) {
         int nowRoads = 0, nowPaths = 0;
         SmokeProbe_ReadNetCounts(&nowRoads, &nowPaths);
@@ -689,36 +745,6 @@ void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost, un
 void SmokeWorld_ResetPostResyncPaidSite(SmokeWorldScenarios* s)
 {
     if (s) s->postResyncPaidSubmitted = false;
-}
-
-static bool SubmitDemolishSegment(int category, const RoadSyncRoadLink& link, bool hoverOnly)
-{
-    if (!Commands_Capturing()) return false;
-    if (hoverOnly) {
-        LsDemolishHoverMsg d = {};
-        d.m.category = category;
-        d.m.mode.rub = 1;
-        memcpy(d.m.cursor, link.edgeB, 12);
-        d.hover.nodeKind = 1;
-        memcpy(d.hover.node, link.edgeB, 12);
-        Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
-        return true;
-    }
-    RoadSyncDemolishMsg d = {};
-    d.category = category;
-    d.mode.rub = 1;
-    d.cursor[0] = (link.edgeA[0] + link.edgeB[0]) * 0.5f;
-    d.cursor[1] = (link.edgeA[1] + link.edgeB[1]) * 0.5f;
-    d.cursor[2] = (link.edgeA[2] + link.edgeB[2]) * 0.5f;
-    d.hasRange = 1;
-    memcpy(d.rangeA, link.edgeA, 12);
-    memcpy(d.rangeB, link.edgeB, 12);
-    d.pieceCount = 1;
-    memcpy(d.pieces[0].segStart, link.edgeA, 12);
-    memcpy(d.pieces[0].segEnd, link.edgeB, 12);
-    d.pieces[0].segPointCount = link.edgePoints;
-    Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
-    return true;
 }
 
 static void StepMultiNetBuildAndDemolish(SmokeMultiNetStep* st, int primaryCat, int fallbackCat,

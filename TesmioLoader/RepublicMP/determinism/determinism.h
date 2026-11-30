@@ -70,6 +70,26 @@ unsigned long long Determinism_StepCount();
 void Determinism_SessionSpeed(bool* paused, int* speed);
 // Sub-tick phase [0..1) between simulation ticks for smooth visual interpolation on held frames.
 float Determinism_RenderAlpha();
+double Determinism_ComputeHostPacingRate(unsigned long long behind, int effectiveWindow);
+double Determinism_ComputeClientPacingRate(int backlog);
+double Determinism_LastFrameDtSec();
+float HeldFrame_MaxInterpDistSqForSpeed(int tickSpeed);
+float HeldFrame_SmoothDecayFactor(float dtSec);
+
+struct DeterminismPacingTestState {
+    double tickDebt;
+    double subTickAlpha;
+    double emaTickIntervalSec;
+    double lastFrameDtSec;
+    double simClockSec;
+    double lastStepClockSec;
+    bool haveLastStepClock;
+    bool stalledSinceLastStep;
+};
+void Determinism_InitPacingTestState(DeterminismPacingTestState* state);
+bool Determinism_StepPacingForTest(DeterminismPacingTestState* state, double elapsedSec, bool isHost,
+                                   bool paused, bool mayRunOrHasGrant, int backlog,
+                                   unsigned long long behind, int effectiveWindow);
 
 struct DeterminismDiagInfo {
     unsigned long long frameBeats;

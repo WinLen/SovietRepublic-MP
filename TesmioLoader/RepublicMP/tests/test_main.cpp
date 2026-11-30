@@ -30,6 +30,8 @@ struct TestCase {
     bool (*fn)();
 };
 
+bool Test_PacingAndHeldFrameSmoothness();
+
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -136,6 +138,7 @@ int main()
         { "SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry (StaleUnlimited, NewGameCam, LockstepPlanLog, TelemetryReset)", &Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry },
         { "V189DesyncAndCrashFixes (BuildCurvePickModes, MidDayTimerReset, HoverNodeDemolish, C3dMeshRender)", &Test_V189DesyncAndCrashFixes },
         { "ChaosPropertyFuzz_DirtyGlobalsCaptureAndInterleaving (500x Poison/Timer, C3dMeshFuzz, SwitchCapture, TwoStates)", &Test_ChaosPropertyFuzz },
+        { "PacingAndHeldFrameSmoothness (AdaptiveWindow, ProportionalPacing, ClientFlush, HeldFrameDecay)", &Test_PacingAndHeldFrameSmoothness },
     };
 
     for (const auto& tc : kTests) {

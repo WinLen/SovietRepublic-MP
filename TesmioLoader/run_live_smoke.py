@@ -23,6 +23,7 @@ import os
 import random
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -531,10 +532,18 @@ def print_diag_tail(path: Path, label: str, max_lines: int = 40) -> None:
 LOCKSTEP_LINE_RE = re.compile(
     r"Lockstep:\s*Tick=(\d+)\s*\|\s*MatchedTick=(\d+)\s*\|\s*Paused=(\d+)\s*\|\s*Speed=(\d+).*?Desync='([^']*)'"
 )
+LOCKSTEP_PERF_RE = re.compile(r"Lockstep:.*?\bBehind=(\d+)\s*\|\s*Stalls=(\d+)s")
+PERFRND_VQ_RE = re.compile(r"PerfRnd:.*?\bVQ=(\d+)\(([\d.]+)ms\s+max=([\d.]+)\)")
+HELDFRAME_RE = re.compile(
+    r"HeldFrame:.*?\bBeats=(\d+).*TickDebt=([\d.]+).*SubTickAlpha=([\d.]+).*Drawn=(\d+).*Fallbacks=(\d+)\s*\|\s*RestoreRefusals=(\d+)"
+)
 STATE_RE = re.compile(r"\bState=([A-Z0-9_]+)")
 SMOKE_DISC_RE = re.compile(r"\[SMOKE_DISCOVERY\]\s*(.*)")
 SMOKE_ACT_RE = re.compile(
     r"\[SMOKE_ACT\]\s*step=(\S+)\s+role=(\S+)\s+status=(SUBMITTED|VERIFIED|SKIPPED|FAILED)(?:\s+detail=(.*))?"
+)
+SMOKE_LATENCY_RE = re.compile(
+    r"\[SMOKE_LATENCY\]\s*step=(\S+)\s+role=(\S+)\s+submit_ms=(\d+)\s+apply_ms=(\d+)\s+latency_ms=(\d+)"
 )
 SMOKE_PARITY_RE = re.compile(
     r"\[SMOKE_PARITY\]\s*tag=(\S+)\s+role=(\S+)\s+tick=(\d+)\s+all=([0-9A-Fa-f]+)\s+"
@@ -557,6 +566,23 @@ def scan_forbidden_lines(text: str, role: str) -> Optional[str]:
             if rx.search(line):
                 return f"[{role}] Forbidden {label} log line: {line.strip()}"
     return None
+
+
+@dataclass
+class RolePerfStats:
+    max_vq_ms: float = 0.0
+    max_vq_count: int = 0
+    vq_samples: int = 0
+    first_beats: Optional[int] = None
+    last_beats: Optional[int] = None
+    accum_beats: int = 0
+    first_drawn: Optional[int] = None
+    last_drawn: Optional[int] = None
+    accum_drawn: int = 0
+    held_samples: int = 0
+    alpha_pinned_samples: int = 0
+    max_fallbacks: int = 0
+    max_restore_refusals: int = 0
 
 
 @dataclass
@@ -594,6 +620,12 @@ class SmokeState:
     autosave_seen: bool = False
     autosave_cum_tick: int = 0
     autosave_verified: bool = False
+    host_perf: RolePerfStats = field(default_factory=RolePerfStats)
+    client_perf: RolePerfStats = field(default_factory=RolePerfStats)
+    max_behind: int = 0
+    first_stalls_s: Optional[int] = None
+    max_stalls_s: int = 0
+    client_action_latencies_ms: List[int] = field(default_factory=list)
 
     def current_phase_ticks(self) -> int:
         if self.start_tick is None or self.max_host_tick < self.start_tick:
@@ -815,16 +847,165 @@ def process_log_chunk(
                     state.resync_saw_reset = True
                 state.client_in_game = new_in_game
 
+        m_lat = SMOKE_LATENCY_RE.search(line)
+        if m_lat:
+            lat_step = m_lat.group(1)
+            lat_role = m_lat.group(2)
+            lat_ms = int(m_lat.group(5))
+            if lat_role == "CLIENT":
+                state.client_action_latencies_ms.append(lat_ms)
+            print(f"[LATENCY] [{role}] step={lat_step} role={lat_role} latency={lat_ms}ms", flush=True)
+
         if key == "HOST_DIAG":
             m_ls = LOCKSTEP_LINE_RE.search(line)
             if m_ls:
                 err = _handle_lockstep_match(state, m_ls)
                 if err:
                     return err
+            elif "Lockstep:" in line:
+                m_pause = re.search(r"\bPaused=(\d+)", line)
+                if m_pause:
+                    state.last_paused = int(m_pause.group(1))
 
+        _record_steady_perf_line(state, key, line)
         _maybe_complete_resync(state)
 
     return None
+
+
+def _is_steady_state(state: SmokeState) -> bool:
+    return (
+        state.host_in_game
+        and state.client_in_game
+        and not state.resync_in_progress
+        and not state.reconnect_in_progress
+        and state.last_paused == 0
+    )
+
+
+def _record_steady_perf_line(state: SmokeState, key: str, line: str) -> None:
+    if not _is_steady_state(state):
+        return
+    if key == "HOST_DIAG":
+        m_ls_perf = LOCKSTEP_PERF_RE.search(line)
+        if m_ls_perf:
+            behind = int(m_ls_perf.group(1))
+            stalls_s = int(m_ls_perf.group(2))
+            if behind > state.max_behind:
+                state.max_behind = behind
+            if state.first_stalls_s is None:
+                state.first_stalls_s = stalls_s
+            if stalls_s > state.max_stalls_s:
+                state.max_stalls_s = stalls_s
+
+    rp = state.host_perf if key == "HOST_DIAG" else state.client_perf
+    m_vq = PERFRND_VQ_RE.search(line)
+    if m_vq:
+        vq_count = int(m_vq.group(1))
+        vq_ms = float(m_vq.group(2))
+        rp.vq_samples += 1
+        if vq_count > rp.max_vq_count:
+            rp.max_vq_count = vq_count
+        if vq_ms > rp.max_vq_ms:
+            rp.max_vq_ms = vq_ms
+
+    m_hf = HELDFRAME_RE.search(line)
+    if m_hf:
+        beats = int(m_hf.group(1))
+        alpha = float(m_hf.group(3))
+        drawn = int(m_hf.group(4))
+        fallbacks = int(m_hf.group(5))
+        restore_refusals = int(m_hf.group(6))
+        if rp.first_beats is None:
+            rp.first_beats = beats
+            rp.first_drawn = drawn
+        elif rp.last_beats is not None and beats < rp.last_beats:
+            rp.accum_beats += max(0, rp.last_beats - rp.first_beats)
+            rp.accum_drawn += max(0, (rp.last_drawn or 0) - (rp.first_drawn or 0))
+            rp.first_beats = beats
+            rp.first_drawn = drawn
+        rp.last_beats = beats
+        rp.last_drawn = drawn
+        rp.held_samples += 1
+        if alpha >= 0.979:
+            rp.alpha_pinned_samples += 1
+        if fallbacks > rp.max_fallbacks:
+            rp.max_fallbacks = fallbacks
+        if restore_refusals > rp.max_restore_refusals:
+            rp.max_restore_refusals = restore_refusals
+
+
+def _role_held_deltas(rp: RolePerfStats) -> Tuple[float, int]:
+    if (
+        rp.held_samples < 4
+        or rp.first_beats is None
+        or rp.last_beats is None
+        or rp.first_drawn is None
+        or rp.last_drawn is None
+    ):
+        return 0.0, 0
+    d_beats = rp.accum_beats + max(0, rp.last_beats - rp.first_beats)
+    d_drawn = rp.accum_drawn + max(0, rp.last_drawn - rp.first_drawn)
+    avg_fps = d_beats / (5.0 * max(1, rp.held_samples - 1))
+    return avg_fps, d_drawn
+
+
+def evaluate_perf_gates(state: SmokeState) -> Tuple[List[str], str]:
+    failures: List[str] = []
+    role_summaries: List[str] = []
+
+    for rname, rp in (("HOST", state.host_perf), ("CLIENT", state.client_perf)):
+        if rp.max_vq_ms > 150.0:
+            failures.append(f"{rname} steady-state max_vq_ms={rp.max_vq_ms:.2f}ms > 150.0ms")
+        if rp.max_vq_count > 50000:
+            failures.append(f"{rname} steady-state max_vq_count={rp.max_vq_count} > 50000")
+        if rp.max_fallbacks > 0:
+            failures.append(f"{rname} HeldFrame max_fallbacks={rp.max_fallbacks} > 0")
+        if rp.max_restore_refusals > 0:
+            failures.append(f"{rname} HeldFrame max_restore_refusals={rp.max_restore_refusals} > 0")
+
+        avg_fps, d_drawn = _role_held_deltas(rp)
+        if rp.held_samples >= 4:
+            if rname == "HOST" and (rp.alpha_pinned_samples / float(rp.held_samples)) > 0.50:
+                failures.append(
+                    f"HOST SubTickAlpha>=0.979 ratio={rp.alpha_pinned_samples}/{rp.held_samples} "
+                    f"({rp.alpha_pinned_samples / float(rp.held_samples):.2f}) > 0.50"
+                )
+            if avg_fps > 35.0 and d_drawn == 0:
+                failures.append(
+                    f"{rname} HeldFrame avg_fps={avg_fps:.1f} > 35.0 with dDrawn=0 (samples={rp.held_samples})"
+                )
+
+        extra = f"Behind={state.max_behind},Stalls={state.first_stalls_s or 0}->{state.max_stalls_s}s," if rname == "HOST" else ""
+        role_summaries.append(
+            f"{rname}({extra}VQ={rp.max_vq_count}/{rp.max_vq_ms:.2f}ms[n={rp.vq_samples}],"
+            f"Held[n={rp.held_samples},fps={avg_fps:.1f},dDrawn={d_drawn},"
+            f"pin={rp.alpha_pinned_samples}/{rp.held_samples},fb={rp.max_fallbacks},rr={rp.max_restore_refusals}])"
+        )
+
+    if state.max_behind > 16:
+        failures.append(f"HOST steady-state max_behind={state.max_behind} > 16")
+
+    if state.client_action_latencies_ms:
+        lats = sorted(state.client_action_latencies_ms)
+        lat_min = lats[0]
+        lat_med = float(statistics.median(lats))
+        lat_max = lats[-1]
+        if lat_med > 600.0:
+            failures.append(
+                f"CLIENT action latency median={lat_med:.0f}ms > 600ms (min={lat_min}, max={lat_max}, n={len(lats)})"
+            )
+        if lat_max > 1200:
+            failures.append(
+                f"CLIENT action latency max={lat_max}ms > 1200ms (min={lat_min}, med={lat_med:.0f}, n={len(lats)})"
+            )
+        lat_summary = f"Lat(n={len(lats)},min={lat_min}ms,med={lat_med:.0f}ms,max={lat_max}ms)"
+    else:
+        lat_summary = "Lat(n=0)"
+
+    status = "PASS" if not failures else f"FAIL({len(failures)}: {'; '.join(failures)})"
+    summary = " | ".join(role_summaries + [lat_summary, f"Status={status}"])
+    return failures, summary
 
 
 def _fmt_int(v: Optional[int]) -> str:
@@ -1096,6 +1277,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--foreground-ui", action="store_true", help="Opt-in: use SetForegroundWindow + SendInput (steals focus)")
     parser.add_argument("--strict-actions", action="store_true",
                         help="Fail on any SKIPPED step, missing required profile step, or missing [SMOKE_PARITY]")
+    parser.add_argument("--strict-perf", action="store_true",
+                        help="Enforce steady-state performance gates (VQ, Behind, HeldFrame, Client Action Latency)")
     parser.add_argument("--sample-interval", type=float, default=30.0, help="Soak telemetry & leak check interval in seconds (default: 30.0)")
     parser.add_argument("--report-csv", default=None, help="CSV output path for periodic soak telemetry")
     parser.add_argument("--max-handle-drift", type=int, default=64, help="Max handle drift above 60s warmed baseline; 0 disables (default: 64)")
@@ -1486,6 +1669,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if leak:
                     failure_reason = leak
                     break
+                perf_failures, _perf_summary = evaluate_perf_gates(state)
+                if args.strict_perf and perf_failures:
+                    failure_reason = "[PERF_GATES] " + "; ".join(perf_failures)
+                    dump_diag_tails = True
+                    break
                 print(
                     f"[PASS] Smoke target reached: cumTicks={state.cumulative_ticks()} "
                     f"(phaseStart={state.start_tick} -> end={state.max_host_tick}, "
@@ -1548,9 +1736,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print_diag_tail(logs["HOST_DIAG"], "HOST_DIAG", 40)
         print_diag_tail(logs["CLI_DIAG"], "CLI_DIAG", 40)
 
+    _, perf_summary = evaluate_perf_gates(state)
+
     if failure_reason:
         print(f"[FAIL] Live smoke test failed: {failure_reason}", flush=True)
         print_act_summary(state.act_states)
+        print(f"[PERF_GATES] {perf_summary}", flush=True)
         return 1
 
     print(
@@ -1568,6 +1759,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if csv_path is not None:
         print(f"[STAT] CSV={csv_path}", flush=True)
     print_act_summary(state.act_states)
+    print(f"[PERF_GATES] {perf_summary}", flush=True)
     return 0
 
 

@@ -57,6 +57,8 @@ unsigned long long LockstepNet_LastMatchedTick();
 void LockstepNet_Poll();
 
 // Host (game thread).
+int LockstepNet_ComputeEffectiveWindow(bool haveRtt, unsigned long long rttMs);
+int LockstepNet_EffectiveWindow();
 bool LockstepNet_MayRun(unsigned long long tick);
 void LockstepNet_Grant(unsigned long long tick, int speed);
 int LockstepNet_TakePauseToggles();

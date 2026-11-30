@@ -121,6 +121,56 @@ void DiagPerf_RecordVirtualQuery(int64_t qpcDelta)
     DiagPerf_Record(DIAG_PERF_VIRTUAL_QUERY, qpcDelta);
 }
 
+static volatile LONG64 g_ptrValidPageCache[4096] = {};
+static volatile LONG g_ptrCacheGen = 1;
+
+void SafeMem_InvalidatePointerCache(void)
+{
+    const LONG nextGen = InterlockedIncrement(&g_ptrCacheGen);
+    if (nextGen <= 0) {
+        InterlockedExchange(&g_ptrCacheGen, 1);
+        for (int i = 0; i < 4096; ++i) {
+            InterlockedExchange64(&g_ptrValidPageCache[i], 0);
+        }
+    }
+}
+
+bool SafeMem_IsLowPtrValidCached(uint64_t v)
+{
+    if (v < 0x00100000ULL || (v & 7u) != 0u) {
+        return false;
+    }
+    const uint32_t pageKey = static_cast<uint32_t>(v >> 12);
+    const uint32_t slot = ((pageKey * 2654435761u) >> 20) & 4095u;
+    const LONG gen = InterlockedCompareExchange(&g_ptrCacheGen, 0, 0);
+    const LONG64 entry = (static_cast<LONG64>(gen) << 32) | static_cast<LONG64>(pageKey);
+    if (gen > 0 && InterlockedCompareExchange64(&g_ptrValidPageCache[slot], 0, 0) == entry) {
+        return true;
+    }
+
+    const int64_t vqT0 = DiagPerf_Now();
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(v)), &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT) {
+        DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
+        return false;
+    }
+    constexpr DWORD badProt = PAGE_NOACCESS | PAGE_GUARD;
+    constexpr DWORD readProt = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & badProt) != 0 || (mbi.Protect & readProt) == 0) {
+        DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
+        return false;
+    }
+    uint64_t probe = 0;
+    const bool ok = SafeMemcpyPod(&probe, reinterpret_cast<const void*>(static_cast<uintptr_t>(v)), sizeof(probe));
+    DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
+    if (ok && gen > 0 && InterlockedCompareExchange(&g_ptrCacheGen, 0, 0) == gen) {
+        InterlockedExchange64(&g_ptrValidPageCache[slot], entry);
+    }
+    return ok;
+}
+
 void DiagPerf_RecordMallocBatch(int64_t calls, int64_t bytes)
 {
     if (calls > 0) InterlockedAdd64(&g_perfMallocCalls, (LONG64)calls);
@@ -163,6 +213,7 @@ void DiagPerf_TakeSnapshot(DiagPerfSnapshot* out)
     out->mallocBytes = (int64_t)InterlockedExchange64(&g_perfMallocBytes, 0);
     out->winTimerResMs = DiagLog_QueryTimerResolutionMs();
     out->windowFocused = IsGameWindowFocused();
+    SafeMem_InvalidatePointerCache();
 }
 
 static void WriteRawBlock(const char* data, size_t len, bool flush)

@@ -2,6 +2,7 @@
 // See steam_p2p.h.
 #include "steam_p2p.h"
 #include "../session/save_sync.h"
+#include <mmsystem.h>
 #include <deque>
 #include <vector>
 #include <algorithm>
@@ -92,11 +93,11 @@ static bool s_loggedWaitingForSteam = false;
 static volatile bool s_shuttingDown = false;
 
 void SteamP2P_UnregisterCallbacks();
+static void SteamP2P_Shutdown();
 
 struct SteamExitGuard {
     ~SteamExitGuard() {
-        s_shuttingDown = true;
-        s_available = false;
+        SteamP2P_Shutdown();
     }
 };
 static SteamExitGuard s_steamExitGuard;
@@ -194,6 +195,29 @@ static INIT_ONCE s_lockOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION s_lock;
 static CONDITION_VARIABLE s_dataCv = CONDITION_VARIABLE_INIT;
 static char s_pendingJoinTarget[64] = "";
+static int s_highResTimerActive = 0;
+
+static bool HasActiveSteamSocketLocked();
+
+static void ReleaseHighResTimerLocked()
+{
+    if (s_highResTimerActive > 0) {
+        timeEndPeriod(1);
+        s_highResTimerActive = 0;
+    }
+}
+
+static void SyncHighResTimerLocked()
+{
+    const bool active = !s_shuttingDown && HasActiveSteamSocketLocked();
+    if (active && s_highResTimerActive == 0) {
+        if (timeBeginPeriod(1) == TIMERR_NOERROR) {
+            s_highResTimerActive = 1;
+        }
+    } else if (!active && s_highResTimerActive > 0) {
+        ReleaseHighResTimerLocked();
+    }
+}
 
 static void ResetSteamBindingsLocked()
 {
@@ -326,11 +350,23 @@ void SteamP2P_UnregisterCallbacks()
             ResetSteamBindingsLocked();
         }
     }
+    ReleaseHighResTimerLocked();
     WakeAllConditionVariable(&s_dataCv);
     LeaveCriticalSection(&s_lock);
     if (unregistered) {
         Logf("republicmp  STEAM_P2P: unmounted callbacks 1202, 1203, 337");
     }
+}
+
+static void SteamP2P_Shutdown()
+{
+    s_shuttingDown = true;
+    s_available = false;
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    ReleaseHighResTimerLocked();
+    WakeAllConditionVariable(&s_dataCv);
+    LeaveCriticalSection(&s_lock);
 }
 
 static void EnsureCallbacksRegistered()
@@ -1165,6 +1201,7 @@ static int AllocateSteamSlotLocked(uint64_t remoteSteamId, unsigned short port,
             } else {
                 slot.recvBuf.Clear();
             }
+            SyncHighResTimerLocked();
             return i;
         }
     }
@@ -1406,11 +1443,12 @@ static void PumpAllLocked()
     }
 }
 
-static void TickHostingPresenceSyncLocked(ULONGLONG now)
+static void TickHostingPresenceSyncLocked(ULONGLONG now, bool activeSocket)
 {
     static ULONGLONG s_lastPresenceSyncTick = 0;
+    const ULONGLONG intervalMs = (activeSocket && !s_hostingPresenceDirty) ? 15000ULL : 3000ULL;
     if (s_hostingPresenceDirty ||
-        (s_isHostingOpen && (s_lastPresenceSyncTick == 0 || (now - s_lastPresenceSyncTick) >= 3000ULL))) {
+        (s_isHostingOpen && (s_lastPresenceSyncTick == 0 || (now - s_lastPresenceSyncTick) >= intervalMs))) {
         s_hostingPresenceDirty = false;
         s_lastPresenceSyncTick = now;
         SyncHostingPresenceLocked(s_isHostingOpen);
@@ -1428,6 +1466,7 @@ void SteamP2P_FrameTick()
     }
     const ULONGLONG now = GetTickCount64();
     bool activeSocket = HasActiveSteamSocketLocked();
+    SyncHighResTimerLocked();
     if (!activeSocket) {
         static ULONGLONG s_lastIdlePumpTick = 0;
         if (s_lastIdlePumpTick != 0 && (now - s_lastIdlePumpTick) < 50) {
@@ -1437,7 +1476,7 @@ void SteamP2P_FrameTick()
         }
         s_lastIdlePumpTick = now;
         pSteamAPI_RunCallbacks();
-        TickHostingPresenceSyncLocked(now);
+        TickHostingPresenceSyncLocked(now, false);
         PumpChannelLocked(5555);
         if (s_isHostingOpen) {
             PumpChannelLocked(5556);
@@ -1447,7 +1486,7 @@ void SteamP2P_FrameTick()
         return;
     }
     pSteamAPI_RunCallbacks();
-    TickHostingPresenceSyncLocked(now);
+    TickHostingPresenceSyncLocked(now, true);
     PumpAllLocked();
     LeaveCriticalSection(&s_lock);
 }
@@ -1858,6 +1897,7 @@ void SteamP2P_ShutdownSocket(SOCKET s)
     if (slot && !slot->localClosed) {
         SendFrameLocked(slot->remoteSteamId, slot->port, P2P_FRAME_FIN, slot->connId, nullptr, 0);
         slot->localClosed = true;
+        SyncHighResTimerLocked();
         WakeAllConditionVariable(&s_dataCv);
     }
     LeaveCriticalSection(&s_lock);
@@ -1879,6 +1919,7 @@ void SteamP2P_CloseSocket(SOCKET s)
         slot->localClosed = true;
         slot->remoteFin = true;
         slot->recvBuf.Release();
+        SyncHighResTimerLocked();
         WakeAllConditionVariable(&s_dataCv);
     }
     LeaveCriticalSection(&s_lock);

@@ -767,13 +767,39 @@ static void ApplyWheelAndSteerInterp(BYTE* p, const VehicleInterpRecord& rec, fl
     }
 }
 
-static bool ApplySubTickVisualInterpRaw(BYTE* p, VehicleInterpRecord& rec, float alpha, bool decaySmooth)
+float HeldFrame_MaxInterpDistSqForSpeed(int tickSpeed)
 {
+    if (tickSpeed <= 1) return 400.0f;
+    if (tickSpeed == 2) return 3600.0f;
+    return 100000.0f;
+}
+
+float HeldFrame_SmoothDecayFactor(float dtSec)
+{
+    if (!isfinite(dtSec) || dtSec < 0.001f) dtSec = 0.001f;
+    else if (dtSec > 0.1f) dtSec = 0.1f;
+    return expf(-dtSec / 0.10f);
+}
+
+static bool HasWheelOrSteerChange(const VehicleInterpRecord& rec)
+{
+    if (fabsf(rec.currSteer - rec.prevSteer) > 1e-6f) return true;
+    for (int w = 0; w < rec.wheelCount; ++w) {
+        if (fabsf(rec.currWheelAngle[w] - rec.prevWheelAngle[w]) > 1e-6f) return true;
+    }
+    return false;
+}
+
+static bool ApplySubTickVisualInterpRaw(BYTE* p, VehicleInterpRecord& rec, float alpha, bool decaySmooth,
+                                         int tickSpeed, float dtSec)
+{
+    const float maxDistSq = HeldFrame_MaxInterpDistSqForSpeed(tickSpeed);
     bool moved = false;
     if (*(unsigned*)(p + 0x04) == rec.id) {
         if (decaySmooth) {
+            const float decay = HeldFrame_SmoothDecayFactor(dtSec);
             for (int c = 0; c < 3; c++) {
-                rec.smoothOffset[c] *= 0.85f;
+                rec.smoothOffset[c] *= decay;
                 if (fabsf(rec.smoothOffset[c]) < 1e-4f) rec.smoothOffset[c] = 0.0f;
             }
         }
@@ -794,7 +820,8 @@ static bool ApplySubTickVisualInterpRaw(BYTE* p, VehicleInterpRecord& rec, float
             float smoothSq = rec.smoothOffset[0] * rec.smoothOffset[0] +
                              rec.smoothOffset[1] * rec.smoothOffset[1] +
                              rec.smoothOffset[2] * rec.smoothOffset[2];
-            if ((distSq0 > 1e-8f || rotSq0 > 1e-8f || smoothSq > 1e-8f) && distSq0 < 400.0f && isfinite(distSq0)) {
+            const bool distOk0 = (distSq0 < maxDistSq && isfinite(distSq0));
+            if ((distSq0 > 1e-8f || rotSq0 > 1e-8f || smoothSq > 1e-8f) && distOk0) {
                 int nNodes = GetActiveVehicleNodeCount(p);
                 if (nNodes > rec.nodeCount) nNodes = rec.nodeCount;
                 for (int k = 0; k < nNodes; k++) {
@@ -802,15 +829,17 @@ static bool ApplySubTickVisualInterpRaw(BYTE* p, VehicleInterpRecord& rec, float
                     float dy = rec.currNode[k][33] - rec.prevNode[k][33];
                     float dz = rec.currNode[k][34] - rec.prevNode[k][34];
                     float distSq = dx * dx + dy * dy + dz * dz;
-                    if (distSq < 400.0f && isfinite(distSq)) {
+                    if (distSq < maxDistSq && isfinite(distSq)) {
                         HeldFrame_InterpolateC3DNode(p + kVehicleNodeOffsets[k], rec.prevNode[k], rec.currNode[k],
                                                      alpha, rec.smoothOffset);
                         moved = true;
                     }
                 }
             }
-            ApplyWheelAndSteerInterp(p, rec, alpha);
-            moved = true;
+            if (distOk0 && (moved || HasWheelOrSteerChange(rec))) {
+                ApplyWheelAndSteerInterp(p, rec, alpha);
+                moved = true;
+            }
         }
     }
     return moved;
@@ -825,10 +854,15 @@ static bool ApplySubTickVisualInterp(BYTE* p, float alpha, bool decaySmooth = tr
     VehicleInterpRecord& rec = it->second;
     if (rec.currTick != g_interpTick || rec.prevTick + 1 != rec.currTick) return false;
 
+    bool paused = false;
+    int tickSpeed = 1;
+    Determinism_SessionSpeed(&paused, &tickSpeed);
+    const float dtSec = (float)Determinism_LastFrameDtSec();
+
     bool moved = false;
     DiagLog_BeginSafeSeh();
     __try {
-        moved = ApplySubTickVisualInterpRaw(p, rec, alpha, decaySmooth);
+        moved = ApplySubTickVisualInterpRaw(p, rec, alpha, decaySmooth, tickSpeed, dtSec);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         moved = false;
     }
@@ -943,6 +977,7 @@ struct InterpWorkItem {
 };
 
 static size_t SaveAndApplyInterpBatchPod(const InterpWorkItem* items, size_t n, float alpha,
+                                          int tickSpeed, float dtSec,
                                           LiveVehicleVisualBackup* outBackups, volatile size_t* ioIdx,
                                           size_t* ioBackupCount)
 {
@@ -958,7 +993,7 @@ static size_t SaveAndApplyInterpBatchPod(const InterpWorkItem* items, size_t n, 
             curBCnt = bCnt;
             BYTE* p = items[idx].p;
             SaveLiveVehicleVisualRaw(p, &outBackups[bCnt]);
-            if (ApplySubTickVisualInterpRaw(p, *items[idx].rec, alpha, true)) {
+            if (ApplySubTickVisualInterpRaw(p, *items[idx].rec, alpha, true, tickSpeed, dtSec)) {
                 bCnt++;
             }
         }
@@ -1402,9 +1437,14 @@ public:
             }
             const size_t wn = interpWorkScratch_.size();
             visualBackups_.resize(wn);
+            bool paused = false;
+            int tickSpeed = 1;
+            Determinism_SessionSpeed(&paused, &tickSpeed);
+            const float dtSec = (float)Determinism_LastFrameDtSec();
             volatile size_t idx = 0;
             while (idx < wn) {
                 SaveAndApplyInterpBatchPod(interpWorkScratch_.data(), wn, clampedAlpha,
+                                           tickSpeed, dtSec,
                                            visualBackups_.data(), &idx, &interpCount);
             }
             visualBackups_.resize(interpCount);

@@ -6,6 +6,8 @@
 #pragma once
 
 #include "tesmio_plugin.h"
+#include <stdint.h>
+#include <vector>
 
 // Wraps TsmHost so every H->log (Logf) call across all modules is also written
 // to RepublicMP_Diagnostics.log with millisecond timestamps and Thread IDs.
@@ -27,9 +29,11 @@ void DiagLog_EndSafeSeh(void);
 int  DiagLog_GetSafeSehDepthForTest(void);
 extern "C" __declspec(dllexport) int DiagLog_IsInSafeSeh(void);
 
+// Lock-free positive page cache for low (<1 TB) pointer probes in IsPointerLikeX64().
+bool SafeMem_IsLowPtrValidCached(uint64_t v);
+void SafeMem_InvalidatePointerCache(void);
+
 // Remote client log upload to Host (<GameDir>\RemoteLogs\<Reason>_<YYYYMMDD_HHMMSS>\)
-#include <vector>
-#include <stdint.h>
 bool DiagLog_BuildClientLogBundle(std::vector<unsigned char>& outPayload, const char* reason);
 bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size);
 bool DiagLog_IsSafeRemoteLogFileName(const char* name);

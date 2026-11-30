@@ -78,7 +78,7 @@ cl /nologo /c /O2 /MT /W3 /EHsc /std:c++20 /utf-8 ^
 if errorlevel 1 exit /b 1
 link /nologo /LTCG /SUBSYSTEM:CONSOLE /OUT:"$buildDir\republicmp_tests.exe" ^
    "$testsObjDir\*.obj" "$repDir\obj\Release\x64\*.obj" ^
-   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib
+   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib winmm.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib
 "@
 
 $tempBat = Join-Path $buildDir "compile_tests.bat"
@@ -459,7 +459,7 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W0 /TC /utf-8 ^
 if errorlevel 1 exit /b 1
 link /nologo /DEBUG /INCREMENTAL:NO /SUBSYSTEM:CONSOLE /OUT:"$asanExe" ^
    "$asanObjDir\*.obj" ^
-   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib
+   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib winmm.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib
 if errorlevel 1 exit /b 1
 copy /Y "%VCToolsInstallDir%bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll" "$buildDir\clang_rt.asan_dynamic-x86_64.dll" >nul
 "@

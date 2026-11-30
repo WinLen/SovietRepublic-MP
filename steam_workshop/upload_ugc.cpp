@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed deferred vehicle-sale & city-delete queue (0x3FE2A0 / 0x3FF990) held-frame PrivateLate desync & spurious LS_CMD_MONEY capture; hardened Live E2E v2 suite + seeded 3000-tick Chaos Fuzzer.",
+                "v%s (Protocol %d) - Cached low-ptr VirtualQuery (4KB page cache), adaptive Lockstep window (6..16) + proportional Host pacing + immediate Client cmd flush (~63ms latency), smooth SubTickAlpha EMA & speed-scaled HeldFrame interpolation, SteamP2P 1ms timer, and RoadSync drag-node demolish hardening.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

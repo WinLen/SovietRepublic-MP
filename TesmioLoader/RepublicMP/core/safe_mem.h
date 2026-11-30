@@ -57,6 +57,7 @@ inline bool SafeMemcpyPod(void* dst, const void* src, size_t bytes)
         memcpy(dst, src, bytes);
         ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
         ok = false;
     }
     DiagLog_EndSafeSeh();
@@ -72,6 +73,7 @@ inline bool SafeBytesMatch(const void* addr, const void* expected, size_t bytes)
     __try {
         match = (memcmp(addr, expected, bytes) == 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
         match = false;
     }
     DiagLog_EndSafeSeh();
@@ -167,24 +169,7 @@ inline bool IsPointerLikeX64(uint64_t v)
         return false;
     if (high >= 0x100u)
         return true;
-    const int64_t vqT0 = DiagPerf_Now();
-    MEMORY_BASIC_INFORMATION mbi = {};
-    if (VirtualQuery((const void*)(uintptr_t)v, &mbi, sizeof(mbi)) != sizeof(mbi) ||
-        mbi.State != MEM_COMMIT) {
-        DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
-        return false;
-    }
-    const DWORD badProt = PAGE_NOACCESS | PAGE_GUARD;
-    const DWORD readProt = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((mbi.Protect & badProt) != 0 || (mbi.Protect & readProt) == 0) {
-        DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
-        return false;
-    }
-    uint64_t probe = 0;
-    const bool ok = SafeMemcpyPod(&probe, (const void*)(uintptr_t)v, sizeof(probe));
-    DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
-    return ok;
+    return SafeMem_IsLowPtrValidCached(v);
 }
 
 // Validates a C3D_MATERIAL pointer before SaveOriginalValues/ChangeValuesTo/RestoreOriginalValues.

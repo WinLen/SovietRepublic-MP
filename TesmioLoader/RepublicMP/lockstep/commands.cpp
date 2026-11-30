@@ -62,6 +62,8 @@ struct Command {
 
 static INIT_ONCE g_commandsLockOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_commandsLock;
+static INIT_ONCE g_playerFlushLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_playerFlushLock;
 static std::vector<Command> g_outbox;    // captured, not yet given a boundary
 static std::vector<Command> g_record;    // probe run 1: made, in order
 static size_t g_replayAt = 0;            // probe run 2: next recorded command
@@ -160,6 +162,20 @@ static bool Frequent(int kind)
            kind == LS_CMD_VEHICLE_SOFT_SYNC;
 }
 
+static void FlushPlayerOutbox()
+{
+    TsmScopedCsLock flushLock(&g_playerFlushLockOnce, &g_playerFlushLock);
+    std::vector<Command> mine;
+    Lock();
+    if (g_session == COMMANDS_PLAYER && !g_replaying && !g_outbox.empty()) {
+        mine.swap(g_outbox);
+    }
+    Unlock();
+    for (const Command& c : mine) {
+        LockstepNet_SendCommand(c.kind, 0, c.data.data(), c.data.size());
+    }
+}
+
 void Commands_Submit(int kind, const void* data, size_t size)
 {
     if (!g_capturing) return;
@@ -171,8 +187,12 @@ void Commands_Submit(int kind, const void* data, size_t size)
     c.data.assign((const BYTE*)data, (const BYTE*)data + size);
     Lock();
     g_outbox.push_back(std::move(c));
+    const bool flushNow = (g_session == COMMANDS_PLAYER && !g_replaying && LockstepNet_IsConnected());
     Unlock();
     if (!Frequent(kind)) Logf("republicmp  LOCKSTEP: %s captured - made at the next boundary", KindName(kind));
+    if (flushNow) {
+        FlushPlayerOutbox();
+    }
 }
 
 // The republic's balances: world +0x588 rubles, +0x580 dollars (doubles).
@@ -395,10 +415,9 @@ bool Commands_Due(unsigned long long completed)
 // tick is made here now (TCP brought it before the grant of the next tick).
 static void PlayerBoundary(unsigned long long completed)
 {
-    std::vector<Command> mine;
+    FlushPlayerOutbox();
     std::vector<Command> due;
     Lock();
-    mine.swap(g_outbox);
     while (g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed) {
         due.push_back(std::move(g_record[g_replayAt++]));
     }
@@ -407,7 +426,6 @@ static void PlayerBoundary(unsigned long long completed)
         g_replayAt = 0;
     }
     Unlock();
-    for (const Command& c : mine) LockstepNet_SendCommand(c.kind, 0, c.data.data(), c.data.size());
     for (const Command& c : due) {
         if (c.afterTick < completed)
             Logf("republicmp  LOCKSTEP: #%u was made by the host after tick %llu, here after %llu - the games will differ",

@@ -3092,3 +3092,337 @@ bool Test_V189DesyncAndCrashFixes()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Suite #80: Adaptive Lockstep Window, Pacing Smoothness, Client Flush & HeldFrame
+// ---------------------------------------------------------------------------
+
+static bool SubTest_PacingFormulas()
+{
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(false, 0ULL) == 8);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(false, 500ULL) == 8);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 0ULL) == 6);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 25ULL) == 6);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 50ULL) == 6);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 51ULL) == 7);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 100ULL) == 8);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 200ULL) == 12);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 300ULL) == 16);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, 1000ULL) == 16);
+    TEST_CHECK(LockstepNet_ComputeEffectiveWindow(true, ~0ULL) == 16);
+
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(0ULL, 8), 1.0, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(4ULL, 8), 1.0, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(5ULL, 8), 0.8875, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(6ULL, 8), 0.775, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(7ULL, 8), 0.6625, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(8ULL, 8), 0.55, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(24ULL, 8), 0.55, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(3ULL, 6), 1.0, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(6ULL, 6), 0.55, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(2ULL, 2), 1.0, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeHostPacingRate(3ULL, 2), 0.55, 1e-9);
+
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(-1), 0.85, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(0), 0.85, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(1), 0.955, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(2), 1.0, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(3), 1.045, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(6), 1.18, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(9), 1.315, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(10), 1.35, 1e-9);
+    TEST_CHECK_NEAR(Determinism_ComputeClientPacingRate(50), 1.35, 1e-9);
+    return true;
+}
+
+static bool VerifySmoothFixedFps(double fps, bool isHost)
+{
+    DeterminismPacingTestState st = {};
+    Determinism_InitPacingTestState(&st);
+    const double dt = 1.0 / fps;
+    // Frame 0 consumes initial tickDebt=1.0 and retains fractional debt = dt * 30 * rate
+    TEST_CHECK(Determinism_StepPacingForTest(&st, dt, isHost, false, true, 2, 0ULL, 8));
+
+    int steps = 0;
+    for (int f = 0; f < 200; ++f) {
+        if (Determinism_StepPacingForTest(&st, dt, isHost, false, true, 2, 0ULL, 8)) {
+            ++steps;
+            TEST_CHECK(st.subTickAlpha >= 0.0 && st.subTickAlpha <= 0.95 + 1e-9);
+            TEST_CHECK_NEAR(st.subTickAlpha, st.tickDebt, 1e-9);
+        }
+    }
+    const double expectedSteps = 200.0 * dt * static_cast<double>(DETERMINISM_FIXED_FPS);
+    TEST_CHECK(fabs(static_cast<double>(steps) - expectedSteps) <= 1.5);
+    return true;
+}
+
+static bool SubTest_PacingFpsAndSlowClientSimulation()
+{
+    // Verify 40 FPS preserves exact 0.75 -> 0.50 -> 0.25 -> 0.00 phase (zero 1.25 -> 0.25 sawtooth)
+    {
+        DeterminismPacingTestState st = {};
+        Determinism_InitPacingTestState(&st);
+        const double dt40 = 1.0 / 40.0;
+        TEST_CHECK(Determinism_StepPacingForTest(&st, dt40, true, false, true, 0, 0ULL, 8));
+        TEST_CHECK_NEAR(st.tickDebt, 0.75, 1e-9);
+        TEST_CHECK(Determinism_StepPacingForTest(&st, dt40, true, false, true, 0, 0ULL, 8));
+        TEST_CHECK_NEAR(st.tickDebt, 0.50, 1e-9);
+        TEST_CHECK_NEAR(st.subTickAlpha, 0.50, 1e-9);
+        TEST_CHECK(Determinism_StepPacingForTest(&st, dt40, true, false, true, 0, 0ULL, 8));
+        TEST_CHECK_NEAR(st.tickDebt, 0.25, 1e-9);
+        TEST_CHECK(Determinism_StepPacingForTest(&st, dt40, true, false, true, 0, 0ULL, 8));
+        TEST_CHECK_NEAR(st.tickDebt, 0.00, 1e-9);
+        TEST_CHECK(!Determinism_StepPacingForTest(&st, dt40, true, false, true, 0, 0ULL, 8));
+        TEST_CHECK_NEAR(st.tickDebt, 0.75, 1e-9);
+    }
+
+    const double kFpsList[] = { 35.0, 40.0, 59.0 };
+    for (double fps : kFpsList) {
+        TEST_CHECK(VerifySmoothFixedFps(fps, true));
+        TEST_CHECK(VerifySmoothFixedFps(fps, false));
+    }
+
+    // 144Hz Host paced by 20 TPS Client with effWin=8
+    {
+        DeterminismPacingTestState st = {};
+        Determinism_InitPacingTestState(&st);
+        const double dt144 = 1.0 / 144.0;
+        const int effWin = 8;
+        unsigned long long hostGranted = 0;
+        unsigned long long clientCompleted = 0;
+        int totalFrames = 0;
+        int pinnedFrames = 0;
+        double simTime = 0.0;
+
+        for (int f = 0; f < 1440; ++f) {
+            simTime += dt144;
+            while (simTime >= static_cast<double>(clientCompleted + 1ULL) * 0.05) {
+                ++clientCompleted;
+            }
+            const unsigned long long behind = (hostGranted > clientCompleted) ? (hostGranted - clientCompleted) : 0ULL;
+            const bool mayRun = (clientCompleted + static_cast<unsigned long long>(effWin)) >= (hostGranted + 1ULL);
+            if (Determinism_StepPacingForTest(&st, dt144, true, false, mayRun, 0, behind, effWin)) {
+                ++hostGranted;
+            }
+            if (f >= 144) {
+                ++totalFrames;
+                if (st.subTickAlpha >= 0.979) {
+                    ++pinnedFrames;
+                }
+            }
+        }
+        const double pinnedRatio = static_cast<double>(pinnedFrames) / static_cast<double>(totalFrames);
+        TEST_CHECK(pinnedRatio < 0.15);
+        TEST_CHECK(st.emaTickIntervalSec > 0.042);
+    }
+
+    // Stall-exit clean reset (starts at 0.0 instead of carrying 0.19..0.25) and pause reset
+    {
+        DeterminismPacingTestState st = {};
+        Determinism_InitPacingTestState(&st);
+        TEST_CHECK(Determinism_StepPacingForTest(&st, 0.025, true, false, true, 0, 0ULL, 8));
+        for (int i = 0; i < 4; ++i) {
+            TEST_CHECK(!Determinism_StepPacingForTest(&st, 0.025, true, false, false, 0, 8ULL, 8));
+        }
+        TEST_CHECK(st.stalledSinceLastStep);
+        TEST_CHECK_NEAR(st.tickDebt, 0.98, 1e-9);
+        TEST_CHECK_NEAR(st.subTickAlpha, 0.98, 1e-9);
+
+        TEST_CHECK(Determinism_StepPacingForTest(&st, 0.025, true, false, true, 0, 0ULL, 8));
+        TEST_CHECK(!st.stalledSinceLastStep);
+        TEST_CHECK_NEAR(st.tickDebt, 0.0, 1e-9);
+        TEST_CHECK_NEAR(st.subTickAlpha, 0.0, 1e-9);
+
+        TEST_CHECK(!Determinism_StepPacingForTest(&st, 0.025, true, true, false, 0, 0ULL, 8));
+        TEST_CHECK(!st.haveLastStepClock);
+        TEST_CHECK(!st.stalledSinceLastStep);
+        TEST_CHECK_NEAR(st.emaTickIntervalSec, 1.0 / static_cast<double>(DETERMINISM_FIXED_FPS), 1e-9);
+    }
+    return true;
+}
+
+static bool SubTest_HeldFrameSpeedLimitsAndSmoothDecay()
+{
+    TEST_CHECK_NEAR(HeldFrame_MaxInterpDistSqForSpeed(0), 400.0f, 1e-5f);
+    TEST_CHECK_NEAR(HeldFrame_MaxInterpDistSqForSpeed(1), 400.0f, 1e-5f);
+    TEST_CHECK_NEAR(HeldFrame_MaxInterpDistSqForSpeed(2), 3600.0f, 1e-5f);
+    TEST_CHECK_NEAR(HeldFrame_MaxInterpDistSqForSpeed(3), 100000.0f, 1e-5f);
+    TEST_CHECK_NEAR(HeldFrame_MaxInterpDistSqForSpeed(5), 100000.0f, 1e-5f);
+
+    const float f10 = HeldFrame_SmoothDecayFactor(0.01f);
+    const float f20 = HeldFrame_SmoothDecayFactor(0.02f);
+    TEST_CHECK_NEAR(powf(f10, 2.0f), f20, 1e-5f);
+
+    const float f144 = HeldFrame_SmoothDecayFactor(1.0f / 144.0f);
+    const float f72  = HeldFrame_SmoothDecayFactor(2.0f / 144.0f);
+    TEST_CHECK_NEAR(powf(f144, 2.0f), f72, 1e-5f);
+
+    TEST_CHECK_NEAR(HeldFrame_SmoothDecayFactor(0.0f), HeldFrame_SmoothDecayFactor(0.001f), 1e-6f);
+    TEST_CHECK_NEAR(HeldFrame_SmoothDecayFactor(-2.0f), HeldFrame_SmoothDecayFactor(0.001f), 1e-6f);
+    TEST_CHECK_NEAR(HeldFrame_SmoothDecayFactor(NAN), HeldFrame_SmoothDecayFactor(0.001f), 1e-6f);
+    TEST_CHECK_NEAR(HeldFrame_SmoothDecayFactor(0.5f), HeldFrame_SmoothDecayFactor(0.1f), 1e-6f);
+
+    // Speed-2 interpolation (dx=30 -> distSq=900 >= 400 && < 3600) & zero false LastInterp on parked vehicle
+    ResetMockWorldMemory();
+    HeldFrame_Reset();
+    *(float*)(g_mockExeBuffer + 0x9512F4) = 0.35f;
+    *(float*)(g_mockExeBuffer + 0x951188) = 0.05f;
+    Determinism_SetActiveForTest(true);
+    Determinism_BeforePrepare();
+    TEST_CHECK(Determinism_RequestSpeed(2));
+    Determinism_BeforePrepare();
+    bool detPaused = true;
+    int detSpeed = 0;
+    Determinism_SessionSpeed(&detPaused, &detSpeed);
+    TEST_CHECK(!detPaused && detSpeed == 2);
+
+    std::vector<BYTE> fastVeh(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> parkedVeh(VEHICLE_STRUCT_BYTES, 0);
+    auto initVeh = [](std::vector<BYTE>& v, unsigned id, float x) {
+        *(unsigned*)(v.data() + 0x04) = id;
+        *(int32_t*)(v.data() + VEH_SIXTH_NODE_ACTIVE_OFFSET) = -1;
+        v[VEH_RENDER_VISIBLE_OFFSET] = 1;
+        v[VEH_WORKER_SIM_FLAG_OFFSET] = 1;
+        const unsigned kOffsets[5] = { 0xD98, 0xE54, 0xF10, 0xFCC, 0x10B8 };
+        for (unsigned off : kOffsets) {
+            float* n = reinterpret_cast<float*>(v.data() + off);
+            n[0] = n[5] = n[10] = n[15] = 1.0f;
+            n[32] = x; n[33] = 5.0f; n[34] = 100.0f;
+            n[38] = n[39] = n[40] = 1.0f;
+            n[43] = 1.0f; n[45] = 1.0f;
+        }
+    };
+    initVeh(fastVeh, 901, 100.0f);
+    initVeh(parkedVeh, 902, 200.0f);
+
+    std::vector<BYTE*> vehList = { fastVeh.data(), parkedVeh.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + 0xA317E8, vehList);
+    HeldFrame_OnSimTick(1);
+
+    const unsigned kOffsets[5] = { 0xD98, 0xE54, 0xF10, 0xFCC, 0x10B8 };
+    for (unsigned off : kOffsets) {
+        *reinterpret_cast<float*>(fastVeh.data() + off + 0x80) = 130.0f;
+    }
+    HeldFrame_OnSimTick(2);
+
+    float fastXDuring = 0.0f;
+    struct FastCtx { BYTE* v; float* outX; } fctx = { fastVeh.data(), &fastXDuring };
+    TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8, 0.5f, [](void* ud) {
+        auto* c = static_cast<FastCtx*>(ud);
+        *c->outX = *reinterpret_cast<const float*>(c->v + 0xD98 + 0x80);
+    }, &fctx));
+    TEST_CHECK_NEAR(fastXDuring, 115.0f, 1e-4f);
+
+    HeldFrameDiagStats hfStats = {};
+    HeldFrame_GetDiagStats(&hfStats);
+    TEST_CHECK(hfStats.lastTargetsCount == 2);
+    TEST_CHECK(hfStats.lastInterpolatedCount == 1);
+
+    *(BYTE**)(g_mockExeBuffer + 0xA317E8) = nullptr;
+    *(BYTE**)(g_mockExeBuffer + 0xA317F0) = nullptr;
+    Determinism_SetActiveForTest(false);
+    HeldFrame_Reset();
+    return true;
+}
+
+struct ScopedWinSocket {
+    SOCKET s;
+    explicit ScopedWinSocket(SOCKET sock = INVALID_SOCKET) : s(sock) {}
+    ~ScopedWinSocket() { if (s != INVALID_SOCKET) closesocket(s); }
+    ScopedWinSocket(const ScopedWinSocket&) = delete;
+    ScopedWinSocket& operator=(const ScopedWinSocket&) = delete;
+};
+
+static bool SubTest_ClientImmediateFlushAndNoDoubleSend()
+{
+    ResetMockWorldMemory();
+    LockstepNet_Bind(&g_mockHost);
+    Commands_Bind(&g_mockHost);
+    TEST_CHECK(NetworkInit());
+
+    ScopedWinSocket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    TEST_CHECK(listener.s != INVALID_SOCKET);
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_CHECK(bind(listener.s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    int addrLen = sizeof(addr);
+    TEST_CHECK(getsockname(listener.s, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+    const uint16_t port = ntohs(addr.sin_port);
+    TEST_CHECK(port != 0);
+    TEST_CHECK(listen(listener.s, 1) == 0);
+
+    std::atomic<SOCKET> acceptedSock{ INVALID_SOCKET };
+    std::thread acceptTh([&]() {
+        SOCKET a = accept(listener.s, nullptr, nullptr);
+        acceptedSock.store(a, std::memory_order_release);
+    });
+
+    LockstepNet_SetPortForTest(port);
+    volatile bool cancelJoin = false;
+    const bool joined = LockstepNet_Join("127.0.0.1", 3000, &cancelJoin);
+    acceptTh.join();
+    ScopedWinSocket peer(acceptedSock.load(std::memory_order_acquire));
+    TEST_CHECK(joined && peer.s != INVALID_SOCKET);
+    TEST_CHECK(LockstepNet_IsConnected() && !LockstepNet_IsHost());
+
+    Commands_SetSession(COMMANDS_PLAYER);
+    struct ClientFlushCleanup {
+        ~ClientFlushCleanup() {
+            Commands_SetSession(COMMANDS_OFF);
+            LockstepNet_Close();
+            LockstepNet_SetPortForTest(0);
+        }
+    } cleanupGuard;
+    const LsStateTransfer tr1 = { 2, 1, 111.0, 22.0 };
+    const LsStateTransfer tr2 = { 2, 1, 333.0, 44.0 };
+    Commands_Submit(LS_CMD_STATE_TRANSFER, &tr1, sizeof(tr1));
+    Commands_Submit(LS_CMD_STATE_TRANSFER, &tr2, sizeof(tr2));
+
+    // Must be flushed immediately over the wire without waiting for Commands_Boundary
+    TEST_CHECK(!Commands_Due(1));
+
+#pragma pack(push, 1)
+    struct WireHdr { unsigned type; unsigned size; };
+    struct WireCmdHead { unsigned long long afterTick; int kind; };
+#pragma pack(pop)
+    const double expectedRub[2] = { 111.0, 333.0 };
+    for (int i = 0; i < 2; ++i) {
+        TEST_CHECK(NetworkPollReadableBytes(peer.s, 1000, sizeof(WireHdr)) == 1);
+        WireHdr h = {};
+        TEST_CHECK(NetworkRecvExact(peer.s, &h, sizeof(h)));
+        TEST_CHECK(h.type == 2u); // LS_CMD
+        TEST_CHECK(h.size == sizeof(WireCmdHead) + sizeof(LsStateTransfer));
+        WireCmdHead ch = {};
+        LsStateTransfer body = {};
+        TEST_CHECK(NetworkRecvExact(peer.s, &ch, sizeof(ch)));
+        TEST_CHECK(NetworkRecvExact(peer.s, &body, sizeof(body)));
+        TEST_CHECK(ch.afterTick == 0ULL && ch.kind == LS_CMD_STATE_TRANSFER);
+        TEST_CHECK_NEAR(body.rubles, expectedRub[i], 1e-6);
+    }
+
+    // Calling Commands_Boundary after immediate flush must send zero duplicate frames
+    Commands_Boundary(1);
+    TEST_CHECK(NetworkPollReadable(peer.s, 50) == 0);
+
+    return true;
+}
+
+bool Test_PacingAndHeldFrameSmoothness()
+{
+    printf("    [Pacing-1: Adaptive window & proportional pacing formulas] ...\n"); fflush(stdout);
+    if (!SubTest_PacingFormulas()) return false;
+
+    printf("    [Pacing-2: 35/40/59 FPS phase & 144Hz-Host/20TPS-Client EMA + stall exit] ...\n"); fflush(stdout);
+    if (!SubTest_PacingFpsAndSlowClientSimulation()) return false;
+
+    printf("    [Pacing-3: HeldFrame speed distSq limits & FPS-invariant smooth decay] ...\n"); fflush(stdout);
+    if (!SubTest_HeldFrameSpeedLimitsAndSmoothDecay()) return false;
+
+    printf("    [Pacing-4: Client immediate Commands_Submit flush & zero double-send] ...\n"); fflush(stdout);
+    if (!SubTest_ClientImmediateFlushAndNoDoubleSend()) return false;
+
+    return true;
+}

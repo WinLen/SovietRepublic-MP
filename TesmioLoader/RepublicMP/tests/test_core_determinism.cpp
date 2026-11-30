@@ -360,6 +360,94 @@ static bool SubTest_Sub4GbHeapPointersAndDepotCheck()
     return true;
 }
 
+static bool SubTest_LowPtrValidCacheAndRoadSyncOpNew()
+{
+    void* page = nullptr;
+    for (uintptr_t addr = 0x10000000ULL; addr <= 0xEC000000ULL && !page; addr += 0x04000000ULL) {
+        page = VirtualAlloc(reinterpret_cast<LPVOID>(addr), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (!page) {
+        page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    TEST_CHECK(page != nullptr);
+    if (!page) return false;
+
+    *reinterpret_cast<volatile uint64_t*>(page) = 0xCAFEBABE12345678ULL;
+    const uint64_t pAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(page));
+    const bool isLow1Tb = ((pAddr >> 32) < 0x100ULL);
+
+    DiagPerfSnapshot snap = {};
+    DiagPerf_TakeSnapshot(&snap);
+    SafeMem_InvalidatePointerCache();
+
+    for (int i = 0; i < 5000; ++i) {
+        TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr));
+        if (isLow1Tb) {
+            TEST_CHECK(IsPointerLikeX64(pAddr));
+        }
+    }
+    TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr + 8ULL));
+    DiagPerf_TakeSnapshot(&snap);
+    TEST_CHECK(snap.buckets[DIAG_PERF_VIRTUAL_QUERY].count <= 2);
+
+    // Explicit invalidation forces a single VirtualQuery miss on next probe.
+    TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr));
+    for (int i = 0; i < 100; ++i) {
+        TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr));
+    }
+    SafeMem_InvalidatePointerCache();
+    TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr));
+    DiagPerf_TakeSnapshot(&snap);
+    TEST_CHECK(snap.buckets[DIAG_PERF_VIRTUAL_QUERY].count == 2);
+
+    // Negative results (PAGE_NOACCESS and unmapped) are never cached.
+    void* noAccessPage = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    TEST_CHECK(noAccessPage != nullptr);
+    const uint64_t noAccessAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(noAccessPage));
+    DiagPerf_TakeSnapshot(&snap);
+    TEST_CHECK(!SafeMem_IsLowPtrValidCached(noAccessAddr));
+    TEST_CHECK(!SafeMem_IsLowPtrValidCached(noAccessAddr));
+    TEST_CHECK(!SafeMem_IsLowPtrValidCached(0x00000002DEADBEE0ULL));
+    TEST_CHECK(!SafeMem_IsLowPtrValidCached(0x00000002DEADBEE0ULL));
+    DiagPerf_TakeSnapshot(&snap);
+    TEST_CHECK(snap.buckets[DIAG_PERF_VIRTUAL_QUERY].count == 4);
+
+    // __except fault in SafeReadPod / SafeBytesMatch invalidates the cache.
+    TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr));
+    uint64_t dummy = 0;
+    TEST_CHECK(!SafeReadPod(noAccessPage, &dummy));
+    TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr));
+    DiagPerf_TakeSnapshot(&snap);
+    TEST_CHECK(snap.buckets[DIAG_PERF_VIRTUAL_QUERY].count == 2);
+    TEST_CHECK(VirtualFree(noAccessPage, 0, MEM_RELEASE) != 0);
+
+    // Post-VirtualFree failure after invalidation.
+    TEST_CHECK(SafeMem_IsLowPtrValidCached(pAddr));
+    TEST_CHECK(VirtualFree(page, 0, MEM_RELEASE) != 0);
+    page = nullptr;
+    SafeMem_InvalidatePointerCache();
+    TEST_CHECK(!SafeMem_IsLowPtrValidCached(pAddr));
+    if (isLow1Tb) {
+        TEST_CHECK(!IsPointerLikeX64(pAddr));
+    }
+
+    // RoadSync OPERATOR_NEW_RVA (0x890C14) v1.2.0.9 entry signature (byte 15 = 0xCD)
+    ResetMockWorldMemory();
+    static const unsigned char kExpectedOpNew[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+        0xD9, 0xEB, 0x21, 0x48, 0x8B, 0xCB, 0xE8, 0xCD
+    };
+    static const unsigned char kOldOpNew[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+        0xD9, 0xEB, 0x21, 0x48, 0x8B, 0xCB, 0xE8, 0xD5
+    };
+    memcpy(g_mockExeBuffer + 0x890C14u, kExpectedOpNew, sizeof(kExpectedOpNew));
+    TEST_CHECK(SafeBytesMatch(g_mockExeBuffer + 0x890C14u, kExpectedOpNew, sizeof(kExpectedOpNew)));
+    TEST_CHECK(!SafeBytesMatch(g_mockExeBuffer + 0x890C14u, kOldOpNew, sizeof(kOldOpNew)));
+    ResetMockWorldMemory();
+    return true;
+}
+
 bool Test_RvaAndSafeMem()
 {
     ResetMockWorldMemory();
@@ -685,6 +773,7 @@ bool Test_RvaAndSafeMem()
     if (!SubTest_PowerHighAndLateToolStubRegressions()) return false;
     if (!SubTest_PurchaseV1209CaptureRegressions()) return false;
     if (!SubTest_PurchaseCapturePricesEdgeCases()) return false;
+    if (!SubTest_LowPtrValidCacheAndRoadSyncOpNew()) return false;
 
     return true;
 }

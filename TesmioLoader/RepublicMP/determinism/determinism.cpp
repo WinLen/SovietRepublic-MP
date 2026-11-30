@@ -738,9 +738,14 @@ static unsigned long long g_holdCount[2] = {}, g_speedChanges[2] = {};
 static volatile LONG g_pauseRequests = 0;
 static unsigned g_tickTimer[4] = {}, g_uiTimer[4] = {};
 static LARGE_INTEGER g_frameClock = {}, g_frameFrequency = {};
+static constexpr double kDefaultTickIntervalSec = 1.0 / static_cast<double>(DETERMINISM_FIXED_FPS);
 static double g_tickDebt = 0;
 static double g_subTickAlpha = 0;
-static double g_subTickSpan = 1.0;
+static double g_emaTickIntervalSec = kDefaultTickIntervalSec;
+static double g_lastFrameDtSec = kDefaultTickIntervalSec;
+static LARGE_INTEGER g_lastStepClock = {};
+static bool g_haveLastStepClock = false;
+static bool g_stalledSinceLastStep = false;
 // For the hang report: frames started and where the current one stands
 // (1 Prepare, 2 step Early, 3 held Early, 4 after Early, 5 Late, 6 after Late).
 static volatile unsigned long long g_frameBeats = 0;
@@ -1192,6 +1197,15 @@ static void RecordSample()
 // 105e56 prepares the view at speed 0. Early (30c790) and a tick's Late raise
 // the native speed; UI writes are requests and a held Late sees speed 0, with
 // the admitted tick's timer restored. (by SoylentGreed)
+static void ResetPacingTimingState()
+{
+    g_emaTickIntervalSec = kDefaultTickIntervalSec;
+    g_lastFrameDtSec = kDefaultTickIntervalSec;
+    g_lastStepClock = {};
+    g_haveLastStepClock = false;
+    g_stalledSinceLastStep = false;
+}
+
 static void ResetFrames()
 {
     g_afterLateEndQpc.store(0, std::memory_order_relaxed);
@@ -1205,10 +1219,15 @@ static void ResetFrames()
     InterlockedExchange(&g_uiFastHeld, 0);
     g_tickDebt = 1.0;
     g_subTickAlpha = 0.0;
-    g_subTickSpan = 1.0;
+    ResetPacingTimingState();
     QueryPerformanceCounter(&g_frameClock);
     QueryPerformanceFrequency(&g_frameFrequency);
     HeldFrame_Reset();
+}
+
+double Determinism_LastFrameDtSec()
+{
+    return g_lastFrameDtSec;
 }
 
 float Determinism_RenderAlpha()
@@ -1593,21 +1612,142 @@ static void ProbeAdmission(BYTE* timer)
 // LOCKSTEP_WINDOW ticks behind - and grants it; the player runs a tick only
 // once it was granted, at the host's speed. A selected tool does not stop the
 // ticks: what it does stays on this PC (Determinism_ToolScopeBegin).
-static void ResetSubTickOnStep()
+double Determinism_ComputeHostPacingRate(unsigned long long behind, int effectiveWindow)
 {
-    if (g_tickDebt <= 0.0) g_subTickAlpha = 0.0;
-    else if (g_tickDebt >= 0.95) g_subTickAlpha = 0.95;
-    else g_subTickAlpha = g_tickDebt;
-    g_subTickSpan = 1.0;
+    int targetLead = effectiveWindow / 2;
+    if (targetLead < 2) targetLead = 2;
+    if (behind <= static_cast<unsigned long long>(targetLead)) return 1.0;
+    if (effectiveWindow <= targetLead || behind >= static_cast<unsigned long long>(effectiveWindow)) return 0.55;
+    const double num = static_cast<double>(behind - static_cast<unsigned long long>(targetLead));
+    const double den = static_cast<double>(effectiveWindow - targetLead);
+    return 1.0 - 0.45 * (num / den);
 }
 
-static void AdvanceSubTickOnHold(double step)
+double Determinism_ComputeClientPacingRate(int backlog)
 {
-    g_subTickAlpha += step / g_subTickSpan;
-    if (g_subTickAlpha > 0.98) g_subTickAlpha = 0.98;
+    if (backlog <= 0) return 0.85;
+    const double rate = 1.0 + 0.045 * static_cast<double>(backlog - 2);
+    if (rate < 0.95) return 0.95;
+    if (rate > 1.35) return 1.35;
+    return rate;
 }
 
-static void SessionClientAdmission(BYTE* timer, double elapsed)
+static void ResetSubTickOnStepValue(double tickDebt, double& subTickAlpha)
+{
+    if (tickDebt <= 0.0) subTickAlpha = 0.0;
+    else if (tickDebt >= 0.95) subTickAlpha = 0.95;
+    else subTickAlpha = tickDebt;
+}
+
+static void AdvanceSubTickOnHold(double& subTickAlpha, double emaTickIntervalSec, double elapsedSec)
+{
+    const double spanSec = (emaTickIntervalSec > 0.01) ? emaTickIntervalSec : kDefaultTickIntervalSec;
+    subTickAlpha += elapsedSec / spanSec;
+    if (subTickAlpha > 0.98) subTickAlpha = 0.98;
+}
+
+static void UpdatePacingOnPause(double& tickDebt, double& subTickAlpha, double& emaTickIntervalSec,
+                                bool& haveLastStepClock, bool& stalledSinceLastStep)
+{
+    tickDebt = subTickAlpha;
+    haveLastStepClock = false;
+    stalledSinceLastStep = false;
+    emaTickIntervalSec = kDefaultTickIntervalSec;
+}
+
+static void AccumulatePacingDebt(double& tickDebt, bool& stalledSinceLastStep, double elapsedSec,
+                                 double rate, bool stallCondition, double maxDebt)
+{
+    tickDebt += elapsedSec * static_cast<double>(DETERMINISM_FIXED_FPS) * rate;
+    if (stallCondition) {
+        if (tickDebt >= 0.98) {
+            tickDebt = 0.98;
+            stalledSinceLastStep = true;
+        }
+    } else if (tickDebt > maxDebt) {
+        tickDebt = maxDebt;
+    }
+}
+
+static void FinalizeAdmittedStep(double& tickDebt, double& subTickAlpha, double& emaTickIntervalSec,
+                                 bool& haveLastStepClock, bool& stalledSinceLastStep,
+                                 bool hasStepDt, double stepDtSec, bool clampCarryDebt)
+{
+    if (hasStepDt) {
+        constexpr double kMinEmaIntervalSec = 1.0 / 45.0;
+        constexpr double kMaxEmaIntervalSec = 1.0 / 6.0;
+        double clamped = stepDtSec;
+        if (clamped < kMinEmaIntervalSec) clamped = kMinEmaIntervalSec;
+        else if (clamped > kMaxEmaIntervalSec) clamped = kMaxEmaIntervalSec;
+        emaTickIntervalSec = emaTickIntervalSec * 0.85 + clamped * 0.15;
+    }
+    haveLastStepClock = true;
+    if (stalledSinceLastStep) {
+        tickDebt = 0.0;
+        subTickAlpha = 0.0;
+        stalledSinceLastStep = false;
+    } else {
+        tickDebt -= 1.0;
+        if (clampCarryDebt && tickDebt > 0.95) tickDebt = 0.95;
+        ResetSubTickOnStepValue(tickDebt, subTickAlpha);
+    }
+}
+
+void Determinism_InitPacingTestState(DeterminismPacingTestState* state)
+{
+    if (!state) return;
+    state->tickDebt = 1.0;
+    state->subTickAlpha = 0.0;
+    state->emaTickIntervalSec = kDefaultTickIntervalSec;
+    state->lastFrameDtSec = kDefaultTickIntervalSec;
+    state->simClockSec = 0.0;
+    state->lastStepClockSec = 0.0;
+    state->haveLastStepClock = false;
+    state->stalledSinceLastStep = false;
+}
+
+bool Determinism_StepPacingForTest(DeterminismPacingTestState* state, double elapsedSec, bool isHost,
+                                   bool paused, bool mayRunOrHasGrant, int backlog,
+                                   unsigned long long behind, int effectiveWindow)
+{
+    if (!state) return false;
+    if (elapsedSec < 0.0) elapsedSec = 0.0;
+    if (elapsedSec > 0.1) elapsedSec = 0.1;
+    state->simClockSec += elapsedSec;
+    state->lastFrameDtSec = (elapsedSec > 0.0) ? elapsedSec : kDefaultTickIntervalSec;
+
+    const bool hold = isHost ? paused : (paused && backlog == 0);
+    if (hold) {
+        if (paused) {
+            UpdatePacingOnPause(state->tickDebt, state->subTickAlpha, state->emaTickIntervalSec,
+                                state->haveLastStepClock, state->stalledSinceLastStep);
+        }
+    } else {
+        const double rate = isHost
+            ? Determinism_ComputeHostPacingRate(behind, effectiveWindow)
+            : Determinism_ComputeClientPacingRate(backlog);
+        const bool stallCond = isHost ? !mayRunOrHasGrant : (backlog == 0);
+        const double maxDebt = (!isHost && backlog > 3) ? 2.0 : 1.95;
+        AccumulatePacingDebt(state->tickDebt, state->stalledSinceLastStep, elapsedSec, rate, stallCond, maxDebt);
+    }
+
+    if (mayRunOrHasGrant && state->tickDebt >= 1.0) {
+        const bool hadStepClock = state->haveLastStepClock;
+        const double stepDt = hadStepClock ? (state->simClockSec - state->lastStepClockSec) : 0.0;
+        state->lastStepClockSec = state->simClockSec;
+        const bool clampCarry = isHost || (backlog <= 3);
+        FinalizeAdmittedStep(state->tickDebt, state->subTickAlpha, state->emaTickIntervalSec,
+                             state->haveLastStepClock, state->stalledSinceLastStep,
+                             hadStepClock, stepDt, clampCarry);
+        return true;
+    }
+    if (!hold) {
+        AdvanceSubTickOnHold(state->subTickAlpha, state->emaTickIntervalSec, elapsedSec);
+    }
+    return false;
+}
+
+static void SessionClientAdmission(BYTE* timer, double elapsed, LARGE_INTEGER now)
 {
     // The Esc menu sets the timer's menu byte (timer+13), which the tick
     // would run with; the player waits instead, and the host stops
@@ -1621,30 +1761,30 @@ static void SessionClientAdmission(BYTE* timer, double elapsed)
     }
     int backlog = LockstepNet_GrantBacklog(g_stepCount + 1);
     bool hold = menu || g_frameFault || !LockstepNet_IsConnected() || (g_paused && backlog == 0);
-    double rate = 1.0;
     if (hold) {
-        if (g_paused && backlog == 0) g_tickDebt = g_subTickAlpha;
+        if (g_paused) {
+            UpdatePacingOnPause(g_tickDebt, g_subTickAlpha, g_emaTickIntervalSec,
+                                g_haveLastStepClock, g_stalledSinceLastStep);
+        }
     } else {
-        if (backlog == 0) rate = 0.85;       // waiting for next packet: advance sub-tick phase smoothly
-        else if (backlog == 1) rate = 0.95;  // 1 grant left: stretch slightly to avoid draining to 0
-        else if (backlog <= 3) rate = 1.00;  // ideal buffer (1..3 grants): exact 1.0x speed
-        else if (backlog <= 6) rate = 1.08;  // mild TCP burst: catch up smoothly (+8%)
-        else if (backlog <= 12) rate = 1.18; // larger backlog: catch up faster (+18%)
-        else rate = 1.35;                    // lag spike recovery (+35%)
-
-        g_tickDebt += elapsed * DETERMINISM_FIXED_FPS * rate;
-        if (backlog == 0 && g_tickDebt > 0.98) g_tickDebt = 0.98;
-        else if (backlog <= 3 && g_tickDebt > 1.25) g_tickDebt = 1.25;
-        else if (g_tickDebt > 2.0) g_tickDebt = 2.0;
+        const double rate = Determinism_ComputeClientPacingRate(backlog);
+        const double maxDebt = (backlog <= 3) ? 1.95 : 2.0;
+        AccumulatePacingDebt(g_tickDebt, g_stalledSinceLastStep, elapsed, rate, backlog == 0, maxDebt);
     }
-    if (!menu && !g_frameFault && g_tickDebt >= 1.0 && LockstepNet_TakeGrant(g_stepCount + 1, &speed)) {
+    if (!menu && !g_frameFault && LockstepNet_IsConnected() &&
+        g_tickDebt >= 1.0 && LockstepNet_TakeGrant(g_stepCount + 1, &speed)) {
         g_frameStep = true;
-        g_tickDebt -= 1.0;
-        if (backlog <= 3 && g_tickDebt > 0.95) g_tickDebt = 0.95;
-        ResetSubTickOnStep();
+        const bool hadStepClock = g_haveLastStepClock;
+        const double stepDt = (hadStepClock && g_frameFrequency.QuadPart)
+            ? static_cast<double>(now.QuadPart - g_lastStepClock.QuadPart) / static_cast<double>(g_frameFrequency.QuadPart)
+            : 0.0;
+        g_lastStepClock = now;
+        FinalizeAdmittedStep(g_tickDebt, g_subTickAlpha, g_emaTickIntervalSec,
+                             g_haveLastStepClock, g_stalledSinceLastStep,
+                             hadStepClock, stepDt, backlog <= 3);
         g_tickSpeed = speed < 1 ? 1 : speed > DETERMINISM_MAX_TICK_SPEED ? DETERMINISM_MAX_TICK_SPEED : speed;
     } else if (!hold) {
-        AdvanceSubTickOnHold(elapsed * DETERMINISM_FIXED_FPS * rate);
+        AdvanceSubTickOnHold(g_subTickAlpha, g_emaTickIntervalSec, elapsed);
     }
     int boost = LocalBoost();
     if (boost != g_sentBoost) {
@@ -1664,8 +1804,9 @@ static void SessionAdmission(BYTE* timer)
     g_frameClock = now;
     if (elapsed < 0.0) elapsed = 0.0;
     if (elapsed > 0.1) elapsed = 0.1;
+    g_lastFrameDtSec = (elapsed > 0.0) ? elapsed : kDefaultTickIntervalSec;
     if (!g_sessionHost) {
-        SessionClientAdmission(timer, elapsed);
+        SessionClientAdmission(timer, elapsed, now);
         return;
     }
     if (LockstepNet_TakePauseToggles() & 1) g_paused = !g_paused;
@@ -1682,17 +1823,25 @@ static void SessionAdmission(BYTE* timer)
     bool hold = g_paused || waitingLobby || timer[13] != 0 || !LockstepNet_IsConnected();
     bool mayRun = !hold && !g_frameFault && LockstepNet_MayRun(g_stepCount + 1);
     if (hold) {
-        if (g_paused) g_tickDebt = g_subTickAlpha;
+        if (g_paused) {
+            UpdatePacingOnPause(g_tickDebt, g_subTickAlpha, g_emaTickIntervalSec,
+                                g_haveLastStepClock, g_stalledSinceLastStep);
+        }
     } else {
-        g_tickDebt += elapsed * DETERMINISM_FIXED_FPS;
-        if (!mayRun && g_tickDebt > 0.98) g_tickDebt = 0.98;
-        else if (g_tickDebt > 1.25) g_tickDebt = 1.25;
+        const double hostRate = Determinism_ComputeHostPacingRate(
+            LockstepNet_Flow().behind, LockstepNet_EffectiveWindow());
+        AccumulatePacingDebt(g_tickDebt, g_stalledSinceLastStep, elapsed, hostRate, !mayRun, 1.95);
     }
     if (mayRun && g_tickDebt >= 1.0) {
         g_frameStep = true;
-        g_tickDebt -= 1.0;
-        if (g_tickDebt > 0.95) g_tickDebt = 0.95;
-        ResetSubTickOnStep();
+        const bool hadStepClock = g_haveLastStepClock;
+        const double stepDt = (hadStepClock && g_frameFrequency.QuadPart)
+            ? static_cast<double>(now.QuadPart - g_lastStepClock.QuadPart) / static_cast<double>(g_frameFrequency.QuadPart)
+            : 0.0;
+        g_lastStepClock = now;
+        FinalizeAdmittedStep(g_tickDebt, g_subTickAlpha, g_emaTickIntervalSec,
+                             g_haveLastStepClock, g_stalledSinceLastStep,
+                             hadStepClock, stepDt, true);
         int localBoost = LocalBoost();
         int boost = localBoost > g_remoteBoost ? localBoost : g_remoteBoost;
         if (boost > DETERMINISM_MAX_BOOST) boost = DETERMINISM_MAX_BOOST;
@@ -1700,7 +1849,7 @@ static void SessionAdmission(BYTE* timer)
         if (g_tickSpeed > DETERMINISM_MAX_TICK_SPEED) g_tickSpeed = DETERMINISM_MAX_TICK_SPEED;
         LockstepNet_Grant(g_stepCount + 1, g_tickSpeed);
     } else if (!hold) {
-        AdvanceSubTickOnHold(elapsed * DETERMINISM_FIXED_FPS);
+        AdvanceSubTickOnHold(g_subTickAlpha, g_emaTickIntervalSec, elapsed);
     }
 }
 
@@ -1960,6 +2109,9 @@ void Determinism_SetActive(bool active, unsigned long long seed)
         *(int*)(g_exeBase + 0xA1F4F0) = g_requestedSpeed;
         *(int*)(g_exeBase + 0xA1F4F4) = 0;
         g_buttonsArmed = false;
+        g_tickDebt = 1.0;
+        g_subTickAlpha = 0.0;
+        ResetPacingTimingState();
     }
     g_active = active;
     Logf("republicmp  DETERMINISM: %s (seed %016llx)", active ? "on" : "off", seed);
@@ -1974,6 +2126,9 @@ void Determinism_SetActiveForTest(bool active)
         *(int*)(g_exeBase + 0xA1F4EC) = 0;
         *(int*)(g_exeBase + 0xA1F4F4) = 0;
         g_buttonsArmed = false;
+        g_tickDebt = 1.0;
+        g_subTickAlpha = 0.0;
+        ResetPacingTimingState();
     }
     g_active = active;
 }
@@ -1992,6 +2147,9 @@ void Determinism_ResetSessionTelemetry()
 {
     if (!g_sessionRunning && !g_sessionLoadPending) {
         g_stepCount = 0;
+        g_tickDebt = 1.0;
+        g_subTickAlpha = 0.0;
+        ResetPacingTimingState();
     }
 }
 

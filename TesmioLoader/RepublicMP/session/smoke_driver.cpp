@@ -41,6 +41,8 @@ struct SmokeBasicStep {
     float pos[3];
     int category;
     unsigned long long savedWord;
+    ULONGLONG submitMs;
+    unsigned long long stage2SubmitTick;
     wchar_t prevName[64];
 };
 
@@ -315,6 +317,18 @@ static void LogSmokeAct(const char* step, const char* role, const char* status, 
                    step, role, status, detail ? detail : "");
 }
 
+static void EmitClientSmokeLatency(const char* step, const char* role, ULONGLONG submitMs)
+{
+    if (!step || !role || strcmp(role, "CLIENT") != 0 || submitMs == 0ULL) return;
+    const ULONGLONG applyMs = GetTickCount64();
+    const ULONGLONG latencyMs = (applyMs >= submitMs) ? (applyMs - submitMs) : 0ULL;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_LATENCY] step=%s role=CLIENT submit_ms=%llu apply_ms=%llu latency_ms=%llu",
+                   step, static_cast<unsigned long long>(submitMs),
+                   static_cast<unsigned long long>(applyMs),
+                   static_cast<unsigned long long>(latencyMs));
+}
+
 static bool IsFiniteMoneyMode()
 {
     if (!s_exeBase) return false;
@@ -359,6 +373,7 @@ static void StepBuyVehicle(const char* role, const char* stepName, int stateOwne
         if (Purchase_SubmitSmokeVehicleForOwner(stateOwner, &typeIdx, script, sizeof(script), &priceRub,
                                                 diag, sizeof(diag), preferredPos)) {
             st->expectedPrice = priceRub;
+            st->submitMs = GetTickCount64();
             st->phase = SMOKE_SUBMITTED;
             char detail[160] = {};
             _snprintf_s(detail, sizeof(detail), _TRUNCATE, "type=%u,script=%s,rub=%.0f", typeIdx, script, priceRub);
@@ -369,12 +384,15 @@ static void StepBuyVehicle(const char* role, const char* stepName, int stateOwne
         }
         return;
     }
-    if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 30ULL) {
+    if (st->phase == SMOKE_SUBMITTED) {
         StateSummary sum = {};
         (void)SmokeProbe_ReadSummary(&sum);
+        const bool vehGrew = (sum.vehicles > st->beforeA);
+        const bool timedOut = (tick >= submitTick + 30ULL);
+        if (!vehGrew && !timedOut) return;
         st->phase = SMOKE_DONE;
-        if (outVehIdx && sum.vehicles > st->beforeA) *outVehIdx = sum.vehicles - 1;
-        bool ok = (sum.vehicles > st->beforeA);
+        if (outVehIdx && vehGrew) *outVehIdx = sum.vehicles - 1;
+        bool ok = vehGrew;
         const double nowA = TwoStates_IsActive() ? sum.rubState[0] : sum.rub;
         const double nowB = TwoStates_IsActive() ? sum.rubState[1] : sum.rub;
         if (ok && TwoStates_IsActive() && IsFiniteMoneyMode()) {
@@ -384,6 +402,7 @@ static void StepBuyVehicle(const char* role, const char* stepName, int stateOwne
             const double maxNoise = (st->expectedPrice > 100.0) ? (st->expectedPrice * 0.25) : 5000.0;
             if (spentOwn <= minSpend || otherDropped > maxNoise) ok = false;
         }
+        if (ok) EmitClientSmokeLatency(stepName, role, st->submitMs);
         char detail[96] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "veh=%d->%d,rubW=%.0f,rubE=%.0f",
                     st->beforeA, sum.vehicles, nowA, nowB);
@@ -568,6 +587,7 @@ static void StepInviteCitizens(const char* role, const char* stepName, int state
         st->beforeA = sum.citizens;
         int freeFlats = 0;
         if (GameCalls_SubmitSmokeInviteCitizens(stateOwner, 2u, &freeFlats)) {
+            st->submitMs = GetTickCount64();
             st->phase = SMOKE_SUBMITTED;
             char detail[64] = {};
             _snprintf_s(detail, sizeof(detail), _TRUNCATE, "mode=2,freeFlats=%d", freeFlats);
@@ -578,13 +598,17 @@ static void StepInviteCitizens(const char* role, const char* stepName, int state
         }
         return;
     }
-    if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 25ULL) {
+    if (st->phase == SMOKE_SUBMITTED) {
         StateSummary sum = {};
         (void)SmokeProbe_ReadSummary(&sum);
+        const bool citGrew = (sum.citizens > st->beforeA);
+        const bool timedOut = (tick >= submitTick + 25ULL);
+        if (!citGrew && !timedOut) return;
         st->phase = SMOKE_DONE;
+        if (citGrew) EmitClientSmokeLatency(stepName, role, st->submitMs);
         char detail[64] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "cit=%d->%d", st->beforeA, sum.citizens);
-        LogSmokeAct(stepName, role, (sum.citizens > st->beforeA) ? "VERIFIED" : "FAILED", detail);
+        LogSmokeAct(stepName, role, citGrew ? "VERIFIED" : "FAILED", detail);
     }
 }
 
@@ -643,6 +667,7 @@ static void StepBankLoan(const char* role, const char* stepName, int stateOwner,
         st->beforeA = ownLoans;
         st->beforeRubA = isUsd ? TwoStates_GetDollars(stateOwner) : TwoStates_GetRubles(stateOwner);
         if (TwoStates_SubmitSmokeLoan(stateOwner, true, isUsd, amount)) {
+            st->submitMs = GetTickCount64();
             st->phase = SMOKE_SUBMITTED;
             LogSmokeAct(stepName, role, "SUBMITTED", isUsd ? "borrow_usd" : "borrow_rub");
         } else {
@@ -651,16 +676,21 @@ static void StepBankLoan(const char* role, const char* stepName, int stateOwner,
         }
         return;
     }
-    if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 15ULL) {
+    if (st->phase == SMOKE_SUBMITTED) {
         int ownLoans = 0;
         TwoStates_GetLoanDebt(stateOwner, nullptr, nullptr, &ownLoans);
         const double nowBal = isUsd ? TwoStates_GetDollars(stateOwner) : TwoStates_GetRubles(stateOwner);
-        if (ownLoans <= st->beforeA || nowBal <= st->beforeRubA) {
-            st->phase = SMOKE_DONE;
-            LogSmokeAct(stepName, role, "FAILED", "borrow_not_reflected");
+        const bool borrowed = (ownLoans > st->beforeA && nowBal > st->beforeRubA);
+        if (!borrowed) {
+            if (tick >= submitTick + 25ULL) {
+                st->phase = SMOKE_DONE;
+                LogSmokeAct(stepName, role, "FAILED", "borrow_not_reflected");
+            }
             return;
         }
         if (TwoStates_SubmitSmokeLoan(stateOwner, false, isUsd, amount)) {
+            st->submitMs = GetTickCount64();
+            st->stage2SubmitTick = tick;
             st->phase = SMOKE_STAGE2;
         } else {
             st->phase = SMOKE_DONE;
@@ -668,13 +698,17 @@ static void StepBankLoan(const char* role, const char* stepName, int stateOwner,
         }
         return;
     }
-    if (st->phase == SMOKE_STAGE2 && tick >= submitTick + 35ULL) {
+    if (st->phase == SMOKE_STAGE2) {
         int ownLoans = 0;
         TwoStates_GetLoanDebt(stateOwner, nullptr, nullptr, &ownLoans);
+        const bool repaid = (ownLoans == st->beforeA);
+        const bool timedOut = (tick >= st->stage2SubmitTick + 25ULL);
+        if (!repaid && !timedOut) return;
         st->phase = SMOKE_DONE;
+        if (repaid) EmitClientSmokeLatency(stepName, role, st->submitMs);
         char det[64] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "loans=%d->%d", st->beforeA, ownLoans);
-        LogSmokeAct(stepName, role, (ownLoans == st->beforeA) ? "VERIFIED" : "FAILED", det);
+        LogSmokeAct(stepName, role, repaid ? "VERIFIED" : "FAILED", det);
     }
 }
 
@@ -693,20 +727,25 @@ static void StepConcurrentResearch(const char* role, const char* stepName, int s
         LsResearchCommand rc = { stateOwner, techId, 0.0f };
         Commands_Submit(LS_CMD_RESEARCH, &rc, sizeof(rc));
         st->expectedId = techId;
+        st->submitMs = GetTickCount64();
         st->phase = SMOKE_SUBMITTED;
         char detail[64] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "owner=%d,tech=%d", stateOwner, techId);
         LogSmokeAct(stepName, role, "SUBMITTED", detail);
         return;
     }
-    if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 25ULL) {
+    if (st->phase == SMOKE_SUBMITTED) {
         const int activeTech = TwoStates_GetActiveTech(stateOwner);
         const bool unlocked = TwoStates_IsTechUnlocked(stateOwner, st->expectedId);
+        const bool applied = (activeTech == st->expectedId || unlocked);
+        const bool timedOut = (tick >= submitTick + 25ULL);
+        if (!applied && !timedOut) return;
         st->phase = SMOKE_DONE;
+        if (applied) EmitClientSmokeLatency(stepName, role, st->submitMs);
         char detail[64] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "owner=%d,active=%d,expected=%d",
                     stateOwner, activeTech, st->expectedId);
-        LogSmokeAct(stepName, role, (activeTech == st->expectedId || unlocked) ? "VERIFIED" : "FAILED", detail);
+        LogSmokeAct(stepName, role, applied ? "VERIFIED" : "FAILED", detail);
     }
 }
 
