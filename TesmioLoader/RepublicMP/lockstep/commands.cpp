@@ -2,6 +2,7 @@
 // See commands.h.
 #include "commands.h"
 #include "../determinism/determinism.h"
+#include "../determinism/sim_patches.h"
 #include "../world_sync/networks/road_sync.h"
 #include "../world_sync/buildings/build_sync.h"
 #include "../world_sync/replay_menus.h"
@@ -88,6 +89,11 @@ static void Unlock()
 bool Commands_Capturing()
 {
     return g_capturing;
+}
+
+bool Commands_IsApplying()
+{
+    return g_applying != 0;
 }
 
 bool Commands_TakeLocal()
@@ -287,6 +293,20 @@ static bool CancelsLocalDrag(int kind)
            kind == LS_CMD_PLACE || kind == LS_CMD_GROUP_TOOL || kind == LS_CMD_DIRECTION;
 }
 
+static size_t ReadStdVecSpanBytes(const BYTE* world, size_t offset)
+{
+    if (!world) return 0;
+    uint64_t span[2] = {};
+    if (!SafeMemcpyPod(span, world + offset, sizeof(span))) return 0;
+    return (span[1] >= span[0]) ? (size_t)(span[1] - span[0]) : 0;
+}
+
+static size_t ReadPendingVehDeleteSpanBytes(const BYTE* world)
+{
+    return ReadStdVecSpanBytes(world, WORLD_PENDING_VEH_DEL_A_OFFSET) +
+           ReadStdVecSpanBytes(world, WORLD_PENDING_VEH_DEL_B_OFFSET);
+}
+
 // Makes one command through the replay of its kind. The payload layout is the
 // wire layout of the replay multiplayer; a size that does not match refuses it.
 static void Apply(const Command& c)
@@ -331,8 +351,20 @@ static void Apply(const Command& c)
     if (CancelsLocalDrag(c.kind) && !isRemote)
         RoadSync_CancelLocalDrag();
     ReplayUiScope menus;
+    BYTE* world = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
+    const size_t pendingVehBefore = ReadPendingVehDeleteSpanBytes(world);
+    const size_t pendingCityBefore = ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET);
     if (isRemote) Commands_BeginRemoteReplayScope();
     bool ok = DispatchCommandPayload(c.kind, p, n);
+    if (world) {
+        const size_t pendingVehAfter = ReadPendingVehDeleteSpanBytes(world);
+        const size_t pendingCityAfter = ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET);
+        const bool drainVeh = pendingVehAfter > pendingVehBefore;
+        const bool drainCity = pendingCityAfter > pendingCityBefore;
+        if (drainVeh || drainCity) {
+            SimPatches_DrainDeferredDeletesInCommand(world, drainVeh, drainCity);
+        }
+    }
     if (isRemote) Commands_EndRemoteReplayScope();
     InputBlock_EndNeutral();
     InterlockedDecrement(&g_applying);

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See smoke_driver.h.
 #include "smoke_driver.h"
+#include "smoke_chaos_fuzz.h"
+#include "smoke_chaos_poison.h"
+#include "smoke_scenarios_capture.h"
 #include "smoke_scenarios_world.h"
 #include "smoke_world_probe.h"
 #include "save_sync.h"
@@ -62,12 +65,21 @@ struct SmokeParityMark {
 struct SmokeSchedule {
     bool isFull;
     bool isOneState;
+    bool isChaos;
+    bool isLifecycle;
     bool wantRoads;
     bool wantResync;
     unsigned long long baseline;
     unsigned long long afterBlock1;
     unsigned long long block2Offset;
     unsigned long long afterBlock2;
+    unsigned long long capBldSw;
+    unsigned long long capVehSw;
+    unsigned long long capSetting;
+    unsigned long long capRules;
+    unsigned long long netPower;
+    unsigned long long netPipe;
+    unsigned long long netRail;
     unsigned long long buyHost;
     unsigned long long buyClient;
     unsigned long long vehActions;
@@ -100,11 +112,18 @@ struct SmokeDriverState {
     bool discoveryLogged;
     bool resyncTriggered;
     bool resyncVerified;
+    bool resyncPendingVerify;
+    int resyncSubmittedFromGen;
     bool preResyncTimerDiverged;
     bool resyncTimerChecked;
+    bool lifecycleSitePlaced;
+    bool lifecyclePrePoisoned;
+    bool lifecyclePostChecked;
     int lastBoughtHostVeh;
     SmokeParityMark parity;
     SmokeWorldScenarios world;
+    SmokeCaptureState capture;
+    SmokeChaosState chaos;
     SmokeBasicStep hostVeh;
     SmokeBasicStep clientVeh;
     SmokeBasicStep vehActions;
@@ -129,6 +148,8 @@ struct SmokeDriverState {
 static INIT_ONCE s_envOnce = INIT_ONCE_STATIC_INIT;
 static bool s_smokeEnabled = false;
 static bool s_smokeResyncEnabled = false;
+static int s_smokeResyncCount = 1;
+static bool s_reconnectPhaseClient = false;
 static char s_profile[32] = "quick";
 static const BYTE* s_exeBase = nullptr;
 static SmokeDriverState s_state = {};
@@ -142,6 +163,15 @@ static BOOL CALLBACK InitSmokeEnvCallback(PINIT_ONCE, PVOID, PVOID*)
     buf[0] = '\0';
     if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_RESYNC", buf, sizeof(buf)) > 0 && strcmp(buf, "1") == 0) {
         s_smokeResyncEnabled = true;
+    }
+    buf[0] = '\0';
+    if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_RESYNC_COUNT", buf, sizeof(buf)) > 0 && buf[0] != '\0') {
+        const int parsed = atoi(buf);
+        if (parsed >= 1 && parsed <= 10) s_smokeResyncCount = parsed;
+    }
+    buf[0] = '\0';
+    if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_RECONNECT_PHASE", buf, sizeof(buf)) > 0 && strcmp(buf, "1") == 0) {
+        s_reconnectPhaseClient = true;
     }
     buf[0] = '\0';
     if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_PROFILE", buf, sizeof(buf)) > 0 && buf[0] != '\0') {
@@ -158,8 +188,11 @@ static void EnsureSmokeEnvInit()
 static SmokeSchedule BuildSchedule(bool twoStates)
 {
     SmokeSchedule sc = {};
+    sc.isChaos = (_stricmp(s_profile, "chaos") == 0);
+    sc.isLifecycle = (_stricmp(s_profile, "lifecycle") == 0);
     sc.isFull = (_stricmp(s_profile, "full") == 0);
-    sc.isOneState = (_stricmp(s_profile, "one_state") == 0) || !twoStates;
+    sc.isOneState = (!sc.isChaos && !sc.isLifecycle) &&
+                    ((_stricmp(s_profile, "one_state") == 0) || !twoStates);
     sc.wantRoads = sc.isFull || sc.isOneState;
     sc.wantResync = s_smokeResyncEnabled;
     sc.baseline = 55ULL;
@@ -168,6 +201,13 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBlock1 = 262ULL;
         sc.block2Offset = 0ULL;
         sc.afterBlock2 = 422ULL;
+        sc.capBldSw = 435ULL;
+        sc.netPower = 440ULL;
+        sc.netPipe = 510ULL;
+        sc.capVehSw = 515ULL;
+        sc.netRail = 580ULL;
+        sc.capSetting = 610ULL;
+        sc.capRules = 625ULL;
         sc.buyHost = 430ULL;
         sc.buyClient = 470ULL;
         sc.vehActions = 510ULL;
@@ -195,6 +235,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBlock1 = 152ULL;
         sc.block2Offset = 115ULL; // runs Block 2 at ticks 155..300
         sc.afterBlock2 = 305ULL;
+        sc.capBldSw = 320ULL;
+        sc.capVehSw = 375ULL;
+        sc.capSetting = 495ULL;
         sc.buyHost = 315ULL;
         sc.buyClient = 355ULL;
         sc.vehSell = 395ULL;
@@ -208,7 +251,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.demolishClean = 590ULL;
         sc.preResync = 630ULL;
         sc.liveResync = 655ULL;
-    } else {
+    } else if (!sc.isChaos && !sc.isLifecycle) {
         // quick profile
         sc.afterBlock1 = 155ULL;
         sc.buyHost = 165ULL;
@@ -230,12 +273,21 @@ static SmokeSchedule BuildSchedule(bool twoStates)
     return sc;
 }
 
-static void ResetPerGenSteps()
+static void ResetPerGenSteps(bool isHost, bool twoStates)
 {
     s_state.discoveryLogged = false;
+    s_state.resyncTriggered = false;
+    s_state.resyncVerified = false;
+    s_state.preResyncTimerDiverged = false;
+    s_state.resyncTimerChecked = false;
     s_state.lastBoughtHostVeh = -1;
     memset(&s_state.parity, 0, sizeof(s_state.parity));
     SmokeWorld_Reset(&s_state.world);
+    SmokeCapture_Reset(&s_state.capture);
+    if (_stricmp(s_profile, "chaos") == 0) {
+        SmokeChaos_ResetGen(&s_state.chaos, isHost, s_state.generation, SmokePoison_GetSeed());
+    }
+    (void)twoStates;
     memset(&s_state.hostVeh, 0, sizeof(s_state.hostVeh));
     memset(&s_state.clientVeh, 0, sizeof(s_state.clientVeh));
     memset(&s_state.vehActions, 0, sizeof(s_state.vehActions));
@@ -804,10 +856,7 @@ static void DivergeMidDayTimerBeforeResync(bool isHost)
 {
     if (!s_exeBase || s_state.preResyncTimerDiverged) return;
     s_state.preResyncTimerDiverged = true;
-    float existing = 0.0f;
-    if (SafeReadPod(s_exeBase + MIDDAY_PRICE_TIMER_RVA, &existing)) {
-        *reinterpret_cast<float*>(const_cast<BYTE*>(s_exeBase) + MIDDAY_PRICE_TIMER_RVA) = isHost ? 1.90f : 0.10f;
-    }
+    SmokePoison_DivergePreResyncTimers(s_exeBase, isHost);
 }
 
 static void CheckMidDayTimerResetAfterResync(bool isHost, unsigned long long tick)
@@ -825,27 +874,53 @@ static void CheckMidDayTimerResetAfterResync(bool isHost, unsigned long long tic
 
 static void StepHostLiveResync(unsigned long long triggerTick, unsigned long long tick)
 {
-    if (!s_smokeResyncEnabled || triggerTick == 0) return;
-    if (!s_state.resyncTriggered && s_state.generation == 0 && tick >= triggerTick) {
-        s_state.resyncTriggered = true;
-        DivergeMidDayTimerBeforeResync(true);
-        char detail[48] = {};
-        _snprintf_s(detail, sizeof(detail), _TRUNCATE, "gen0_tick%llu", tick);
-        LogSmokeAct("LIVE_RESYNC", "HOST", "SUBMITTED", detail);
-        SaveSync_RequestResync();
-        return;
-    }
-    if (s_state.resyncTriggered && !s_state.resyncVerified && s_state.generation >= 1 && tick >= 90ULL) {
+    if (!s_smokeResyncEnabled) return;
+    if (s_state.resyncPendingVerify && s_state.resyncSubmittedFromGen >= 0 &&
+        s_state.generation > s_state.resyncSubmittedFromGen && tick >= 90ULL) {
+        s_state.resyncPendingVerify = false;
         s_state.resyncVerified = true;
         char detail[32] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "gen%d", s_state.generation);
         LogSmokeAct("LIVE_RESYNC", "HOST", "VERIFIED", detail);
     }
+    if (s_state.generation >= s_smokeResyncCount) return;
+    const unsigned long long effTrigger = (s_state.generation == 0) ? triggerTick : 145ULL;
+    if (effTrigger == 0) return;
+
+    if (s_state.generation >= 1 && !s_state.world.postResyncPaidSubmitted && tick >= 100ULL) {
+        SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 980ULL);
+    }
+    if (s_state.generation >= 1 && !s_state.preResyncTimerDiverged && tick >= effTrigger - 5ULL) {
+        DivergeMidDayTimerBeforeResync(true);
+    }
+
+    if (!s_state.resyncTriggered && tick >= effTrigger) {
+        s_state.resyncTriggered = true;
+        s_state.resyncPendingVerify = true;
+        s_state.resyncSubmittedFromGen = s_state.generation;
+        DivergeMidDayTimerBeforeResync(true);
+        char detail[48] = {};
+        _snprintf_s(detail, sizeof(detail), _TRUNCATE, "gen%d_tick%llu", s_state.generation, tick);
+        LogSmokeAct("LIVE_RESYNC", "HOST", "SUBMITTED", detail);
+        SaveSync_RequestResync();
+    }
 }
 
 static void EmitParityCheckpoints(const SmokeSchedule& sc, bool isHost, unsigned long long tick)
 {
+    if (sc.isChaos) return;
     const char* role = isHost ? "HOST" : "CLIENT";
+    if (sc.isLifecycle) {
+        if (s_state.generation == 0 && !s_reconnectPhaseClient && !s_state.parity.baseline && tick >= 40ULL) {
+            s_state.parity.baseline = true;
+            SmokeProbe_LogParity("BASELINE", role, tick);
+        }
+        if ((s_state.generation >= 1 || s_reconnectPhaseClient) && !s_state.lifecyclePostChecked && tick >= 360ULL) {
+            s_state.lifecyclePostChecked = true;
+            SmokeProbe_LogParity("POST_RECONNECT", role, tick);
+        }
+        return;
+    }
     if (s_state.generation == 0) {
         if (!s_state.parity.baseline && tick >= sc.baseline) {
             s_state.parity.baseline = true;
@@ -877,12 +952,61 @@ static void EmitParityCheckpoints(const SmokeSchedule& sc, bool isHost, unsigned
         }
     } else if (!s_state.parity.postResync && tick >= 90ULL) {
         s_state.parity.postResync = true;
-        SmokeProbe_LogParity("POST_RESYNC", role, tick);
+        if (s_state.generation == 1) {
+            SmokeProbe_LogParity("POST_RESYNC", role, tick);
+        } else {
+            char tag[32] = {};
+            _snprintf_s(tag, sizeof(tag), _TRUNCATE, "POST_RESYNC_G%d", s_state.generation);
+            SmokeProbe_LogParity(tag, role, tick);
+        }
+    }
+}
+
+static void TickLifecycleScenario(bool isHost, unsigned long long tick)
+{
+    if (!s_state.discoveryLogged && tick >= 35ULL) {
+        s_state.discoveryLogged = true;
+        LogSmokeDiscovery(isHost ? "HOST" : "CLIENT");
+    }
+    if (s_state.generation == 0 && !s_reconnectPhaseClient) {
+        if (isHost && !s_state.lifecycleSitePlaced && tick >= 50ULL) {
+            s_state.lifecycleSitePlaced = true;
+            SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 980ULL);
+        }
+        if (!s_state.lifecyclePrePoisoned && tick >= 185ULL && tick < 220ULL) {
+            s_state.lifecyclePrePoisoned = true;
+            SmokePoison_DivergePreResyncTimers(s_exeBase, isHost);
+        }
+    }
+    if (!isHost && s_reconnectPhaseClient && !s_state.resyncTimerChecked && tick >= 1ULL) {
+        s_state.resyncTimerChecked = true;
+        float curTimer = -1.0f;
+        const bool ok = s_exeBase && SafeReadPod(s_exeBase + MIDDAY_PRICE_TIMER_RVA, &curTimer) &&
+                        curTimer >= 0.0f && curTimer <= 0.25f;
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "reconn_tick%llu_timer=%.4f", tick, curTimer);
+        LogSmokeAct("RESYNC_TIMER_RESET", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
     }
 }
 
 static void TickCommonScenarios(const SmokeSchedule& sc, bool isHost, bool twoStates, unsigned long long tick)
 {
+    if (SmokePoison_IsEnabled()) {
+        SmokePoison_ApplyFrameDivergence(s_exeBase, isHost, tick, SmokePoison_GetSeed());
+    }
+    if (sc.isChaos) {
+        if (!s_state.discoveryLogged && tick >= 35ULL) {
+            s_state.discoveryLogged = true;
+            LogSmokeDiscovery(isHost ? "HOST" : "CLIENT");
+        }
+        SmokeChaos_Tick(&s_state.chaos, s_exeBase, isHost, twoStates, s_state.generation,
+                        s_smokeResyncCount, sc.wantResync, s_reconnectPhaseClient, tick);
+        return;
+    }
+    if (sc.isLifecycle) {
+        TickLifecycleScenario(isHost, tick);
+        return;
+    }
     if (s_state.generation == 0) {
         if (tick >= 45ULL) {
             SmokeWorld_ApplyDivergentCamerasOnce(&s_state.world, isHost);
@@ -895,6 +1019,11 @@ static void TickCommonScenarios(const SmokeSchedule& sc, bool isHost, bool twoSt
         if (sc.wantRoads) {
             SmokeWorld_TickBlock2Roads(&s_state.world, isHost, twoStates, tick + sc.block2Offset);
         }
+        if (sc.isFull) {
+            SmokeWorld_TickMultiNetworks(&s_state.world, isHost, sc.netPower, sc.netPipe, sc.netRail, tick);
+        }
+        SmokeCapture_TickAll(&s_state.capture, s_exeBase, isHost, tick,
+                             sc.capBldSw, sc.capVehSw, sc.capSetting, sc.capRules);
         if (isHost) {
             const float* hostDep = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
             StepBuyVehicle("HOST", "BUY_VEHICLE_HOST", 1, hostDep, sc.buyHost, tick,
@@ -937,10 +1066,15 @@ static void TickCommonScenarios(const SmokeSchedule& sc, bool isHost, bool twoSt
                 DivergeMidDayTimerBeforeResync(false);
             }
         }
+    } else if (!isHost && sc.wantResync && s_state.generation < s_smokeResyncCount && tick >= 120ULL) {
+        DivergeMidDayTimerBeforeResync(false);
     }
     CheckMidDayTimerResetAfterResync(isHost, tick);
     if (isHost) {
         StepHostLiveResync(sc.liveResync, tick);
+    } else if (sc.wantResync && s_state.resyncTriggered == false && s_state.generation >= 1 &&
+               !s_state.resyncVerified && tick >= 90ULL) {
+        s_state.resyncVerified = true;
     }
 }
 
@@ -967,9 +1101,10 @@ void SmokeDriver_ResetForTest()
 {
     memset(&s_state, 0, sizeof(s_state));
     SmokeWorld_Reset(&s_state.world);
+    SmokeCapture_Reset(&s_state.capture);
 }
 
-static void SyncSmokeSessionGeneration(bool inGame)
+static void SyncSmokeSessionGeneration(bool inGame, bool isHost, bool twoStates)
 {
     if (!inGame) {
         s_state.wasInGame = false;
@@ -983,7 +1118,7 @@ static void SyncSmokeSessionGeneration(bool inGame)
         } else {
             ++s_state.generation;
         }
-        ResetPerGenSteps();
+        ResetPerGenSteps(isHost, twoStates);
     }
 }
 
@@ -995,12 +1130,12 @@ void SmokeDriver_Tick(bool worldLoaded)
     const bool isHost = (st == SESSION_HOST_IN_GAME);
     const bool isClient = (st == SESSION_CLIENT_IN_GAME);
     const bool inGame = worldLoaded && (isHost || isClient) && SaveSync_IsLockstepSession();
-    SyncSmokeSessionGeneration(inGame);
+    const bool twoStates = TwoStates_IsActive();
+    SyncSmokeSessionGeneration(inGame, isHost, twoStates);
     if (!inGame) {
         return;
     }
 
-    const bool twoStates = TwoStates_IsActive();
     const SmokeSchedule sc = BuildSchedule(twoStates);
     const unsigned long long tick = Determinism_StepCount();
     TickCommonScenarios(sc, isHost, twoStates, tick);
@@ -1010,10 +1145,15 @@ void SmokeDriver_OnSimStep(unsigned long long completedTick, bool isHost)
 {
     if (!SmokeDriver_IsEnabled()) return;
     if (!SaveSync_IsWorldLoaded() || !SaveSync_IsLockstepSession()) return;
-    SyncSmokeSessionGeneration(true);
     const bool twoStates = TwoStates_IsActive();
+    SyncSmokeSessionGeneration(true, isHost, twoStates);
     const SmokeSchedule sc = BuildSchedule(twoStates);
-    if (s_state.generation == 0) {
+    if (sc.isChaos) {
+        SmokeChaos_OnSimStep(&s_state.chaos, isHost, s_state.generation, s_smokeResyncCount,
+                             sc.wantResync, s_reconnectPhaseClient, completedTick);
+        return;
+    }
+    if (s_state.generation == 0 && !sc.isChaos && !sc.isLifecycle) {
         StepCollisionBurst(isHost, twoStates, sc.collisionBurst, completedTick,
                            &s_state.hostBurst, &s_state.clientBurst);
     }

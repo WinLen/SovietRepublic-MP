@@ -2281,6 +2281,77 @@ bool SimPatches_TestHookedUpdateSignalBlock(void* world, void* segPtr)
     return HookedUpdateSignalBlockImpl(world, segPtr);
 }
 
+static const BYTE kDrainVehDeleteExpect[16] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57,
+    0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+static const BYTE kDrainCityDeleteExpect[17] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x56, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0xB1, 0x08, 0x2A, 0x01, 0x00
+};
+typedef void(__fastcall* DrainDeleteQueueFn)(BYTE* world);
+static DrainDeleteQueueFn o_drainVehDeleteQueue = nullptr;
+static DrainDeleteQueueFn o_drainCityDeleteQueue = nullptr;
+static DrainDeleteQueueFn g_testDrainVehOverride = nullptr;
+static DrainDeleteQueueFn g_testDrainCityOverride = nullptr;
+
+static bool ShouldSuppressDeferredDelete(const BYTE* world, bool isStepFrame, bool isApplying)
+{
+    return Determinism_IsActive() &&
+           !Determinism_WorldLoading() &&
+           g_exeBase != nullptr &&
+           world == (g_exeBase + WORLD_RVA) &&
+           !isStepFrame &&
+           !isApplying;
+}
+
+static void HookedDrainQueueImpl(BYTE* world, bool isStepFrame, bool isApplying,
+                                 DrainDeleteQueueFn testOverride, DrainDeleteQueueFn original)
+{
+    if (ShouldSuppressDeferredDelete(world, isStepFrame, isApplying)) {
+        return;
+    }
+    DrainDeleteQueueFn fn = testOverride ? testOverride : original;
+    if (fn) {
+        fn(world);
+    }
+}
+
+static void __fastcall HookedDrainVehDeleteQueue(BYTE* world)
+{
+    HookedDrainQueueImpl(world, Determinism_IsStepFrame(), Commands_IsApplying(),
+                         g_testDrainVehOverride, o_drainVehDeleteQueue);
+}
+
+static void __fastcall HookedDrainCityDeleteQueue(BYTE* world)
+{
+    HookedDrainQueueImpl(world, Determinism_IsStepFrame(), Commands_IsApplying(),
+                         g_testDrainCityOverride, o_drainCityDeleteQueue);
+}
+
+void SimPatches_DrainDeferredDeletesInCommand(BYTE* world, bool drainVeh, bool drainCity)
+{
+    if (!world) return;
+    if (drainVeh) {
+        HookedDrainQueueImpl(world, true, true, g_testDrainVehOverride, o_drainVehDeleteQueue);
+    }
+    if (drainCity) {
+        HookedDrainQueueImpl(world, true, true, g_testDrainCityOverride, o_drainCityDeleteQueue);
+    }
+}
+
+void SimPatches_SetDeferredDeleteOverridesForTest(void (*vehFn)(BYTE*), void (*cityFn)(BYTE*))
+{
+    g_testDrainVehOverride = vehFn;
+    g_testDrainCityOverride = cityFn;
+}
+
+void SimPatches_InvokeDrainHooksForTest(BYTE* world, bool isStepFrame, bool isApplying)
+{
+    HookedDrainQueueImpl(world, isStepFrame, isApplying, g_testDrainVehOverride, o_drainVehDeleteQueue);
+    HookedDrainQueueImpl(world, isStepFrame, isApplying, g_testDrainCityOverride, o_drainCityDeleteQueue);
+}
+
 void SimPatches_TestBuildVehicleWaypoints(void* vehicle, unsigned char a2)
 {
     // Native SOVIET64.exe 0x683240 early-exits at 0x6832EB when veh[0x67D] != 0 && veh[0xD39] != 0.
@@ -2305,6 +2376,12 @@ bool SimPatches_Install()
     InstallInlineHook(g_exeBase + RVA_UPDATE_SIGNAL_BLOCK, (void*)&HookedUpdateSignalBlock,
                       (void**)&o_updateSignalBlock, kUpdateSignalBlockExpect,
                       sizeof(kUpdateSignalBlockExpect), "republicmp update_signal_block");
+    InstallInlineHook(g_exeBase + FN_DRAIN_VEH_DELETE_QUEUE_RVA, (void*)&HookedDrainVehDeleteQueue,
+                      (void**)&o_drainVehDeleteQueue, kDrainVehDeleteExpect,
+                      sizeof(kDrainVehDeleteExpect), "republicmp drain_veh_delete_queue");
+    InstallInlineHook(g_exeBase + FN_DRAIN_CITY_DELETE_QUEUE_RVA, (void*)&HookedDrainCityDeleteQueue,
+                      (void**)&o_drainCityDeleteQueue, kDrainCityDeleteExpect,
+                      sizeof(kDrainCityDeleteExpect), "republicmp drain_city_delete_queue");
 
     bool sitesOk = memcmp(g_exeBase + GETNODE_SITE, kGetNodeOriginal, 6) == 0 &&
                    memcmp(g_exeBase + SAPLING_RENDER_CALL, kSaplingRenderOriginal, 5) == 0 &&

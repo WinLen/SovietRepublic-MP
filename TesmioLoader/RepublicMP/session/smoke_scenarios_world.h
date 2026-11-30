@@ -10,6 +10,17 @@ enum SmokeWorldStepPhase {
     SW_DONE = 2,
 };
 
+struct SmokeMultiNetStep {
+    int stage; // 0=pending_build, 1=wait_build, 2=wait_demolish, 3=done
+    int category;
+    int beforeCount;
+    int builtCount;
+    int typeId;
+    int variant;
+    float midPos[3];
+    unsigned long long waitTick;
+};
+
 struct SmokeWorldScenarios {
     bool camerasDiverged;
 
@@ -88,6 +99,9 @@ struct SmokeWorldScenarios {
     int demolishAllPhase;
     int demolishBeforeBld;
     bool postResyncPaidSubmitted;
+    SmokeMultiNetStep powerStep;
+    SmokeMultiNetStep pipeStep;
+    SmokeMultiNetStep railStep;
 };
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase);
@@ -97,8 +111,16 @@ void SmokeWorld_TickBlock1(SmokeWorldScenarios* s, bool isHost, bool twoStates, 
                            unsigned long long tick);
 void SmokeWorld_TickBlock2Roads(SmokeWorldScenarios* s, bool isHost, bool twoStates,
                                 unsigned long long tick);
+void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
+                                  unsigned long long powerTick, unsigned long long pipeTick,
+                                  unsigned long long railTick, unsigned long long tick);
 void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
 void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
 void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
+void SmokeWorld_ResetPostResyncPaidSite(SmokeWorldScenarios* s);
+
+bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng);
+bool SmokeWorld_SubmitChaosNetSegment(int category, int stateOwner, unsigned long long* rng);
+bool SmokeWorld_SubmitChaosNetDemolish(int category, bool hoverOnly, unsigned long long* rng);
 
 void SmokeWorld_SubmitSetting(const float pos[3], int category, int fieldIdx, unsigned long long value);

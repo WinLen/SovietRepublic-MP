@@ -1,27 +1,27 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+set PYTHONUTF8=1
+set PYTHONUNBUFFERED=1
 
 echo ================================================================
-echo  [E2E 1/2] Live Two-States FULL Matrix + Resync (Strict Mode)
+echo  [E2E 1/3] Live Two-States HARDENED Matrix + Poison + 2x Resync
 echo ================================================================
-python "%~dp0run_live_smoke.py" --profile full --resync --strict-actions --ticks 1200 --timeout 600
-if errorlevel 1 (
-    echo [FAIL] Live E2E Pass 1 - Two-States FULL failed!
-    exit /b 1
-)
+python "%~dp0run_live_smoke.py" --profile full --poison --resync --resync-count 2 --strict-actions --ticks 1500 --timeout 780 %*
+if errorlevel 1 exit /b %ERRORLEVEL%
 
 echo ================================================================
-echo  [E2E 2/2] Live One-State Matrix (Strict Mode)
+echo  [E2E 2/3] Live One-State Matrix + Poison + Capture Roundtrips
 echo ================================================================
-python "%~dp0run_live_smoke.py" --profile one_state --mode 0 --strict-actions --ticks 650 --timeout 420
-if errorlevel 1 (
-    echo [FAIL] Live E2E Pass 2 - One-State failed!
-    exit /b 1
-)
+python "%~dp0run_live_smoke.py" --profile one_state --mode 0 --poison --strict-actions --ticks 650 --timeout 420 %*
+if errorlevel 1 exit /b %ERRORLEVEL%
 
 echo ================================================================
-echo  ALL LIVE E2E GAMEPLAY MATRICES PASSED (0 SKIPPED, 100%% PARITY)
+echo  [E2E 3/3] Live Lifecycle: UDP LAN Discovery + Live Reconnect
 echo ================================================================
-endlocal
+python "%~dp0run_live_smoke.py" --profile lifecycle --poison --lan-discovery --reconnect-at 220 --strict-actions --ticks 500 --timeout 480 %*
+if errorlevel 1 exit /b %ERRORLEVEL%
+
+echo ================================================================
+echo  ALL 3 LIVE E2E GAMEPLAY MATRICES PASSED (0 SKIPPED, 100%% PARITY)
+echo ================================================================
 exit /b 0

@@ -105,3 +105,9 @@ bool SimPatches_TestHookedUpdateSignalBlock(void* world, void* segPtr);
 bool SimPatches_HasToolCallForTest(unsigned siteRva, unsigned targetRva);
 size_t SimPatches_GetToolCallCountForTest();
 bool SimPatches_AllToolCallSitesUniqueForTest();
+
+// Drains deferred vehicle/city deletion queues created inside Apply(c) so held frames cannot
+// execute or misattribute vehicle sale refunds across Late/PrivateLate boundaries.
+void SimPatches_DrainDeferredDeletesInCommand(BYTE* world, bool drainVeh, bool drainCity);
+void SimPatches_SetDeferredDeleteOverridesForTest(void (*vehFn)(BYTE*), void (*cityFn)(BYTE*));
+void SimPatches_InvokeDrainHooksForTest(BYTE* world, bool isStepFrame, bool isApplying);

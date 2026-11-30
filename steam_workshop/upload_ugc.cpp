@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed build placement curve/aux & pickModes[1] desync (0x320 HUD buttons), post-resync price timer drift (0x9E0828 + DESYNC_DUMP[money]), hover-only road node demolish desync, and C3D_MESH::Render null submesh crash guard (C3DDLL64+0xACA04).",
+                "v%s (Protocol %d) - Fixed deferred vehicle-sale & city-delete queue (0x3FE2A0 / 0x3FF990) held-frame PrivateLate desync & spurious LS_CMD_MONEY capture; hardened Live E2E v2 suite + seeded 3000-tick Chaos Fuzzer.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

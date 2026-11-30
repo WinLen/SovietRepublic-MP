@@ -104,6 +104,13 @@ void SmokeProbe_ReadNetCounts(int* outRoads, int* outPaths)
     if (outPaths) *outPaths = RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_PEDESTRIAN);
 }
 
+int SmokeProbe_ReadNetCategoryCount(int category)
+{
+    if (!s_probeExeBase) return -1;
+    const __int64 thisPtr = reinterpret_cast<__int64>(s_probeExeBase + WORLD_RVA);
+    return RoadSync_SegmentCount(thisPtr, category);
+}
+
 static bool ContainsInsensitiveAscii(const char* haystack, const char* needle)
 {
     if (!haystack || !needle || !needle[0]) return false;
@@ -501,4 +508,55 @@ bool SmokeProbe_ReadBuildingFieldAtPos(const float pos[3], int category, unsigne
         return true;
     }
     return ReadBuildingFieldInVec(s_probeExeBase + VEC_CONSTRUCTIONS_BEGIN_RVA, pos, category, offset, size, outVal);
+}
+
+unsigned long long SmokeProbe_FindOwnedBuildingPtr(int stateOwner)
+{
+    if (!s_probeExeBase) return 0ULL;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!ReadPtrVecSeh(s_probeExeBase + VEC_BUILDINGS_BEGIN_RVA, &beg, &count)) return 0ULL;
+    const bool twoStatesActive = TwoStates_IsActive();
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t bld = 0;
+        float pos[3] = {};
+        int cat = -1;
+        float prog = 0.0f;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bld) ||
+            !ReadBuildingIdentity(bld, pos, &cat, &prog) ||
+            prog < 1.0f || cat == 0x14) {
+            continue;
+        }
+        if (twoStatesActive &&
+            TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(pos[0], pos[2]), pos[0], pos[2]) != stateOwner) {
+            continue;
+        }
+        return static_cast<unsigned long long>(bld);
+    }
+    return 0ULL;
+}
+
+unsigned long long SmokeProbe_FindOwnedVehiclePtr(int stateOwner)
+{
+    if (!s_probeExeBase) return 0ULL;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!ReadPtrVecSeh(s_probeExeBase + VEC_VEHICLES_BEGIN_RVA, &beg, &count)) return 0ULL;
+    const bool twoStatesActive = TwoStates_IsActive();
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t veh = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &veh) ||
+            !IsPointerLikeX64(veh)) {
+            continue;
+        }
+        if (twoStatesActive && stateOwner != 0) {
+            int vehId = 0;
+            if (!SafeReadPod(reinterpret_cast<const int*>(veh + VEH_ID_OFFSET), &vehId) ||
+                TwoStates_GetVehicleOwner(vehId, reinterpret_cast<const BYTE*>(veh)) != stateOwner) {
+                continue;
+            }
+        }
+        return static_cast<unsigned long long>(veh);
+    }
+    return 0ULL;
 }

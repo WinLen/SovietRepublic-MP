@@ -74,6 +74,8 @@ void Commands_Bind(const TsmHost* host);
 
 // True while local actions become commands instead of acting at once.
 bool Commands_Capturing();
+// True while Apply() is executing a command payload on a boundary.
+bool Commands_IsApplying();
 
 // For a hook: should the local action seen now become a command? False on
 // the simulation's own calls (anything during a step frame - tools are

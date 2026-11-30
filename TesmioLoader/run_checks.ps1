@@ -73,6 +73,7 @@ cl /nologo /c /O2 /MT /W3 /EHsc /std:c++20 /utf-8 ^
    tests\test_e2e_tiers_and_stress.cpp ^
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
+   tests\test_chaos_property_fuzz.cpp ^
    tests\test_main.cpp
 if errorlevel 1 exit /b 1
 link /nologo /LTCG /SUBSYSTEM:CONSOLE /OUT:"$buildDir\republicmp_tests.exe" ^
@@ -130,6 +131,9 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    session\weather.cpp ^
    session\save_sync.cpp ^
    session\smoke_driver.cpp ^
+   session\smoke_chaos_fuzz.cpp ^
+   session\smoke_chaos_poison.cpp ^
+   session\smoke_scenarios_capture.cpp ^
    session\smoke_scenarios_world.cpp ^
    session\smoke_world_probe.cpp ^
    determinism\state_hash.cpp ^
@@ -181,6 +185,7 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    tests\test_e2e_tiers_and_stress.cpp ^
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
+   tests\test_chaos_property_fuzz.cpp ^
    tests\test_main.cpp
 "@
 
@@ -201,7 +206,7 @@ if ($analyzeExit -ne 0 -or $warns.Count -gt 0) {
     Write-Error "MSVC /analyze failed with exit code $analyzeExit and $($warns.Count) warning(s)"
     exit 1
 }
-Write-Host "[PASS] MSVC /analyze completed cleanly across all 74 compilation units (0 warnings)." -ForegroundColor Green
+Write-Host "[PASS] MSVC /analyze completed cleanly across all 78 compilation units (0 warnings)." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host " [4/7] Running LLVM clang-tidy Static Analyzer" -ForegroundColor Cyan
@@ -250,6 +255,9 @@ cd /d "$repDir"
    session\mod_sync.cpp ^
    session\save_sync.cpp ^
    session\smoke_driver.cpp ^
+   session\smoke_chaos_fuzz.cpp ^
+   session\smoke_chaos_poison.cpp ^
+   session\smoke_scenarios_capture.cpp ^
    session\smoke_scenarios_world.cpp ^
    session\smoke_world_probe.cpp ^
    save\save_zip.cpp ^
@@ -269,6 +277,7 @@ cd /d "$repDir"
    tests\test_e2e_tiers_and_stress.cpp ^
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
+   tests\test_chaos_property_fuzz.cpp ^
    tests\test_main.cpp ^
    -- $tidyStd -fms-extensions -fms-compatibility -D_MT -DNDEBUG -D_WINDOWS -D_USRDLL -D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -Wno-microsoft-include -Wno-pragma-pack -I..\src -Ithird_party\imgui -Ithird_party\imgui\backends
 "@
@@ -370,6 +379,9 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    session\weather.cpp ^
    session\save_sync.cpp ^
    session\smoke_driver.cpp ^
+   session\smoke_chaos_fuzz.cpp ^
+   session\smoke_chaos_poison.cpp ^
+   session\smoke_scenarios_capture.cpp ^
    session\smoke_scenarios_world.cpp ^
    session\smoke_world_probe.cpp ^
    determinism\state_hash.cpp ^
@@ -421,6 +433,7 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    tests\test_e2e_tiers_and_stress.cpp ^
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
+   tests\test_chaos_property_fuzz.cpp ^
    tests\test_main.cpp
 if errorlevel 1 exit /b 1
 cl /nologo /c /fsanitize=address /Zi /Od /MD /W0 /EHsc /std:c++20 /utf-8 ^

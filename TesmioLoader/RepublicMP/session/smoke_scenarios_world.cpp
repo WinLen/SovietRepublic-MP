@@ -2,6 +2,7 @@
 // See smoke_scenarios_world.h.
 #include "smoke_scenarios_world.h"
 #include "smoke_world_probe.h"
+#include "smoke_chaos_poison.h"
 #include "settings_sync.h"
 #include "two_states.h"
 #include "../core/diag_log.h"
@@ -683,4 +684,182 @@ void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost, un
     }
     // Leave an active ruble-paid construction site running across LIVE_RESYNC -> POST_RESYNC (v1.8.9 Bug #2 guard).
     SubmitPlaceBuilding(resType, cands[0], true, 0);
+}
+
+void SmokeWorld_ResetPostResyncPaidSite(SmokeWorldScenarios* s)
+{
+    if (s) s->postResyncPaidSubmitted = false;
+}
+
+static bool SubmitDemolishSegment(int category, const RoadSyncRoadLink& link, bool hoverOnly)
+{
+    if (!Commands_Capturing()) return false;
+    if (hoverOnly) {
+        LsDemolishHoverMsg d = {};
+        d.m.category = category;
+        d.m.mode.rub = 1;
+        memcpy(d.m.cursor, link.edgeB, 12);
+        d.hover.nodeKind = 1;
+        memcpy(d.hover.node, link.edgeB, 12);
+        Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
+        return true;
+    }
+    RoadSyncDemolishMsg d = {};
+    d.category = category;
+    d.mode.rub = 1;
+    d.cursor[0] = (link.edgeA[0] + link.edgeB[0]) * 0.5f;
+    d.cursor[1] = (link.edgeA[1] + link.edgeB[1]) * 0.5f;
+    d.cursor[2] = (link.edgeA[2] + link.edgeB[2]) * 0.5f;
+    d.hasRange = 1;
+    memcpy(d.rangeA, link.edgeA, 12);
+    memcpy(d.rangeB, link.edgeB, 12);
+    d.pieceCount = 1;
+    memcpy(d.pieces[0].segStart, link.edgeA, 12);
+    memcpy(d.pieces[0].segEnd, link.edgeB, 12);
+    d.pieces[0].segPointCount = link.edgePoints;
+    Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
+    return true;
+}
+
+static void StepMultiNetBuildAndDemolish(SmokeMultiNetStep* st, int primaryCat, int fallbackCat,
+                                         int candSlot, float segLen, bool hoverDemolish,
+                                         unsigned long long buildTick, unsigned long long tick,
+                                         const char* stepName)
+{
+    if (!st || buildTick == 0 || st->stage == 3) return;
+
+    if (st->stage == 0 && tick >= buildTick) {
+        int cat = primaryCat;
+        int typeId = 0;
+        int variant = 0;
+        RoadSyncRoadLink sample = {};
+        if (!RoadSync_FindSmokeSampleSegment(cat, 0, false, &sample, nullptr, nullptr, &typeId, &variant) &&
+            fallbackCat >= 0 &&
+            RoadSync_FindSmokeSampleSegment(fallbackCat, 0, false, &sample, nullptr, nullptr, &typeId, &variant)) {
+            cat = fallbackCat;
+        }
+        float cands[4][3] = {};
+        const int nCand = SmokeProbe_FindClearBuildSites(1, false, 38.0f, cands, nullptr, 4);
+        if (nCand <= 0) {
+            st->stage = 3;
+            LogWorldAct(stepName, "HOST", "FAILED", "no_clear_site");
+            return;
+        }
+        const float* base = cands[candSlot % nCand];
+        const float half = segLen * 0.5f;
+        const float p0[3] = { base[0] - half, base[1], base[2] + 6.0f };
+        const float p1[3] = { base[0] + half, base[1], base[2] + 6.0f };
+        st->category = cat;
+        st->typeId = typeId;
+        st->variant = variant;
+        st->beforeCount = SmokeProbe_ReadNetCategoryCount(cat);
+        memcpy(st->midPos, base, 12);
+        st->midPos[2] += 6.0f;
+        SubmitStraightSegment(cat, p0, p1, typeId, variant, nullptr);
+        st->stage = 1;
+        st->waitTick = tick + 25ULL;
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "cat=%d,type=%d,var=%d", cat, typeId, variant);
+        LogWorldAct(stepName, "HOST", "SUBMITTED", det);
+        return;
+    }
+
+    if (st->stage == 1 && tick >= st->waitTick) {
+        const int nowCount = SmokeProbe_ReadNetCategoryCount(st->category);
+        if (nowCount <= st->beforeCount) {
+            st->stage = 3;
+            char det[64] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "build_failed=%d->%d", st->beforeCount, nowCount);
+            LogWorldAct(stepName, "HOST", "FAILED", det);
+            return;
+        }
+        st->builtCount = nowCount;
+        RoadSyncRoadLink link = {};
+        if (!RoadSync_FindSmokeSegmentNearPos(st->category, st->midPos, 45.0f, &link, nullptr, nullptr) ||
+            !SubmitDemolishSegment(st->category, link, hoverDemolish)) {
+            st->stage = 3;
+            LogWorldAct(stepName, "HOST", "FAILED", "demolish_target_missing");
+            return;
+        }
+        st->stage = 2;
+        st->waitTick = tick + 25ULL;
+        return;
+    }
+
+    if (st->stage == 2 && tick >= st->waitTick) {
+        const int afterCount = SmokeProbe_ReadNetCategoryCount(st->category);
+        st->stage = 3;
+        const bool ok = (afterCount < st->builtCount);
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "cat=%d,segs=%d->%d->%d",
+                    st->category, st->beforeCount, st->builtCount, afterCount);
+        LogWorldAct(stepName, "HOST", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
+                                  unsigned long long powerTick, unsigned long long pipeTick,
+                                  unsigned long long railTick, unsigned long long tick)
+{
+    if (!s || !isHost) return;
+    StepMultiNetBuildAndDemolish(&s->powerStep, ROAD_SYNC_CATEGORY_POWER_HIGH, ROAD_SYNC_CATEGORY_POWER_LOW,
+                                 1, 22.0f, false, powerTick, tick, "NET_POWER_BUILD_DEMOLISH");
+    StepMultiNetBuildAndDemolish(&s->pipeStep, ROAD_SYNC_CATEGORY_WATERPIPE, ROAD_SYNC_CATEGORY_PIPE,
+                                 2, 20.0f, false, pipeTick, tick, "NET_PIPE_BUILD_DEMOLISH");
+    StepMultiNetBuildAndDemolish(&s->railStep, ROAD_SYNC_CATEGORY_RAIL, -1,
+                                 3, 28.0f, false, railTick, tick, "NET_RAIL_BUILD_DEMOLISH");
+}
+
+bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng)
+{
+    if (!rng || !Commands_Capturing()) return false;
+    char typeName[64] = {};
+    static const char* const kFallbackNames[] = { "road_depot", "monument_emblem", "substation" };
+    if (!SmokeProbe_FindResidentialTypeInMenu(typeName, sizeof(typeName)) &&
+        !SmokeProbe_FindBuildingTypeInMenu(kFallbackNames, 3, 0x0Eu, typeName, sizeof(typeName))) {
+        return false;
+    }
+    float cands[4][3] = {};
+    const int n = SmokeProbe_FindClearBuildSites(stateOwner, conflictBorder, 40.0f, cands, nullptr, 4);
+    if (n <= 0) return false;
+    const size_t idx = static_cast<size_t>(SmokePoison_NextU64(rng) % static_cast<uint64_t>(n));
+    const int pickMode = static_cast<int>(SmokePoison_NextU64(rng) % 3ULL);
+    const bool payRub = (SmokePoison_NextU64(rng) % 4ULL) != 0ULL;
+    SubmitPlaceBuilding(typeName, cands[idx], payRub, pickMode);
+    return true;
+}
+
+bool SmokeWorld_SubmitChaosNetSegment(int category, int stateOwner, unsigned long long* rng)
+{
+    if (!rng || !Commands_Capturing()) return false;
+    int typeId = 0;
+    int variant = 0;
+    RoadSyncRoadLink sample = {};
+    (void)RoadSync_FindSmokeSampleSegment(category, 0, false, &sample, nullptr, nullptr, &typeId, &variant);
+    if (category == ROAD_SYNC_CATEGORY_ROAD) {
+        typeId = 0;
+        variant = 0;
+    }
+    float cands[4][3] = {};
+    const int n = SmokeProbe_FindClearBuildSites(stateOwner, false, 40.0f, cands, nullptr, 4);
+    if (n <= 0) return false;
+    const size_t idx = static_cast<size_t>(SmokePoison_NextU64(rng) % static_cast<uint64_t>(n));
+    const float ang = SmokePoison_NextFloat(rng, 0.0f, 3.14159f);
+    const float dx = cosf(ang) * 11.0f;
+    const float dz = sinf(ang) * 11.0f;
+    const float p0[3] = { cands[idx][0] - dx, cands[idx][1], cands[idx][2] - dz };
+    const float p1[3] = { cands[idx][0] + dx, cands[idx][1], cands[idx][2] + dz };
+    SubmitStraightSegment(category, p0, p1, typeId, variant, nullptr);
+    return true;
+}
+
+bool SmokeWorld_SubmitChaosNetDemolish(int category, bool hoverOnly, unsigned long long* rng)
+{
+    if (!rng || !Commands_Capturing()) return false;
+    RoadSyncRoadLink sample = {};
+    if (!RoadSync_FindSmokeSampleSegment(category, 1, false, &sample, nullptr, nullptr, nullptr, nullptr) &&
+        !RoadSync_FindSmokeSampleSegment(category, 0, false, &sample, nullptr, nullptr, nullptr, nullptr)) {
+        return false;
+    }
+    return SubmitDemolishSegment(category, sample, hoverOnly);
 }

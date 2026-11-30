@@ -1986,6 +1986,9 @@ static void TickTestbedAutomation(bool worldLoaded, int screenId, ImVec2 display
     static bool s_autoUnpausePending = false;
     static int  s_autoInGameFrames = 0;
     static bool s_autoJoinPending = false;
+    static bool s_autoJoinLan = false;
+    static bool s_lanScanStarted = false;
+    static int  s_lanProbeCooldown = 0;
     static int  s_menuReadyFrames = 0;
     if (!s_autoFlagsChecked) {
         s_autoFlagsChecked = true;
@@ -2008,10 +2011,13 @@ static void TickTestbedAutomation(bool worldLoaded, int screenId, ImVec2 display
             DiagLog_Printf("UI", "Dual-Window Testbed: REPUBLICMP_AUTO_HOST=1 active (targetSpeed=%d, will auto-load & host from Main Menu)",
                            s_autoTargetSpeed);
         }
+        envBuf[0] = '\0';
         if ((GetEnvironmentVariableA("REPUBLICMP_AUTO_JOIN", envBuf, sizeof(envBuf)) > 0 && envBuf[0] != '0') ||
             (cmdLine && strstr(cmdLine, "--mp-autojoin") != nullptr)) {
             s_autoJoinPending = true;
-            DiagLog_Printf("UI", "Dual-Window Testbed: REPUBLICMP_AUTO_JOIN=1 active (will auto-join 127.0.0.1 when local Host opens)");
+            s_autoJoinLan = (_stricmp(envBuf, "LAN") == 0);
+            DiagLog_Printf("UI", "Dual-Window Testbed: REPUBLICMP_AUTO_JOIN=%s active (will auto-join %s when Host opens)",
+                           s_autoJoinLan ? "LAN" : "1", s_autoJoinLan ? "via UDP LAN discovery" : "127.0.0.1");
         }
     }
 
@@ -2055,12 +2061,40 @@ static void TickTestbedAutomation(bool worldLoaded, int screenId, ImVec2 display
                 SetNativeMenuPage(NATIVE_PAGE_HOST);
             }
         } else if (s_autoJoinPending && s_menuReadyFrames >= 45) {
-            if (SaveSync_IsLocalPcHostWaiting()) {
+            bool joinedNow = false;
+            if (s_autoJoinLan) {
+                if (!s_lanScanStarted) {
+                    s_lanScanStarted = true;
+                    LanDiscovery_StartScan();
+                    LanDiscovery_ProbeNow();
+                    s_lanProbeCooldown = 45;
+                } else if (--s_lanProbeCooldown <= 0) {
+                    LanDiscovery_ProbeNow();
+                    s_lanProbeCooldown = 45;
+                }
+                const std::vector<LanHostEntry> hosts = LanDiscovery_GetHosts();
+                for (const LanHostEntry& h : hosts) {
+                    if (h.protocolMatch && h.connectIp[0] != '\0') {
+                        s_autoJoinPending = false;
+                        s_lanScanStarted = false;
+                        LanDiscovery_StopScan();
+                        strncpy_s(g_joinAddress, h.connectIp, _TRUNCATE);
+                        DiagLog_Printf("SMOKE",
+                                       "[SMOKE_ACT] step=LAN_DISCOVERY_JOIN role=CLIENT status=VERIFIED detail=ip=%s,port=%u,sameMachine=%d",
+                                       h.connectIp, static_cast<unsigned>(h.tcpPort), h.sameMachine ? 1 : 0);
+                        SaveSync_StartClient(h.connectIp);
+                        joinedNow = true;
+                        break;
+                    }
+                }
+            } else if (SaveSync_IsLocalPcHostWaiting()) {
                 s_autoJoinPending = false;
                 strncpy_s(g_joinAddress, "127.0.0.1", _TRUNCATE);
                 DiagLog_Printf("UI", "Dual-Window Testbed: detected open Local PC Host -> auto-connecting to 127.0.0.1");
                 SaveSync_StartClient("127.0.0.1");
-            } else {
+                joinedNow = true;
+            }
+            if (!joinedNow) {
                 ImGui::SetNextWindowPos(ImVec2(displaySize.x - 16.0f, 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
                 ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.14f, 0.10f, 0.07f, 0.95f));
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.75f, 0.25f, 0.95f));

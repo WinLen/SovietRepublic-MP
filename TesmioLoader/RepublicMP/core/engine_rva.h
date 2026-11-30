@@ -2462,6 +2462,21 @@ static_assert(FN_DISCARD_VEH_CARGO_RVA == 0x6F2F30u &&
 #ifndef WORLD_FILLING_VEHICLES_OFFSET
 #define WORLD_FILLING_VEHICLES_OFFSET       0x128E0u  // 0x9E7738 - WORLD_RVA (0x9D4F10)
 #endif
+#ifndef WORLD_PENDING_VEH_DEL_A_OFFSET
+#define WORLD_PENDING_VEH_DEL_A_OFFSET      0x129D0u  // std::vector of 16-byte deferred vehicle delete entries (type-6 immediate)
+#endif
+#ifndef WORLD_PENDING_VEH_DEL_B_OFFSET
+#define WORLD_PENDING_VEH_DEL_B_OFFSET      0x129E8u  // std::vector of 16-byte deferred vehicle sell/delete entries (0x3FE170)
+#endif
+#ifndef WORLD_PENDING_CITY_DEL_OFFSET
+#define WORLD_PENDING_CITY_DEL_OFFSET       0x12A00u  // std::vector of 8-byte deferred city delete ptrs
+#endif
+#ifndef FN_DRAIN_VEH_DELETE_QUEUE_RVA
+#define FN_DRAIN_VEH_DELETE_QUEUE_RVA       0x3FE2A0u // void __fastcall(BYTE* world) - drains world+0x129D0 & world+0x129E8 via 0x3FFA60
+#endif
+#ifndef FN_DRAIN_CITY_DELETE_QUEUE_RVA
+#define FN_DRAIN_CITY_DELETE_QUEUE_RVA      0x3FF990u // void __fastcall(BYTE* world) - drains world+0x12A00 via CITY_DELETE_RVA
+#endif
 #ifndef VEC_FILLING_VEHICLES_BEGIN_RVA
 #define VEC_FILLING_VEHICLES_BEGIN_RVA      (WORLD_RVA + WORLD_FILLING_VEHICLES_OFFSET) // 0x9E7738
 #endif

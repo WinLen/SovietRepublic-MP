@@ -237,6 +237,9 @@
     <ClCompile Include="transport\steam_p2p.cpp" />
     <ClCompile Include="session\save_sync.cpp" />
     <ClCompile Include="session\smoke_driver.cpp" />
+    <ClCompile Include="session\smoke_chaos_fuzz.cpp" />
+    <ClCompile Include="session\smoke_chaos_poison.cpp" />
+    <ClCompile Include="session\smoke_scenarios_capture.cpp" />
     <ClCompile Include="session\smoke_scenarios_world.cpp" />
     <ClCompile Include="session\smoke_world_probe.cpp" />
     <ClCompile Include="ui\native_menu.cpp" />
@@ -322,6 +325,9 @@
     <ClInclude Include="transport\steam_p2p.h" />
     <ClInclude Include="session\save_sync.h" />
     <ClInclude Include="session\smoke_driver.h" />
+    <ClInclude Include="session\smoke_chaos_fuzz.h" />
+    <ClInclude Include="session\smoke_chaos_poison.h" />
+    <ClInclude Include="session\smoke_scenarios_capture.h" />
     <ClInclude Include="session\smoke_scenarios_world.h" />
     <ClInclude Include="session\smoke_world_probe.h" />
     <ClInclude Include="ui\native_menu.h" />

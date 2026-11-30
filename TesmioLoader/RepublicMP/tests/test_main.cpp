@@ -135,6 +135,7 @@ int main()
         { "LiveE2eGameplayHelpers_ProbeParityAndBootstrap (MenuScan, PosKeyDepot, LoanCmd, BorderPlaceRefusal)", &Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap },
         { "SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry (StaleUnlimited, NewGameCam, LockstepPlanLog, TelemetryReset)", &Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry },
         { "V189DesyncAndCrashFixes (BuildCurvePickModes, MidDayTimerReset, HoverNodeDemolish, C3dMeshRender)", &Test_V189DesyncAndCrashFixes },
+        { "ChaosPropertyFuzz_DirtyGlobalsCaptureAndInterleaving (500x Poison/Timer, C3dMeshFuzz, SwitchCapture, TwoStates)", &Test_ChaosPropertyFuzz },
     };
 
     for (const auto& tc : kTests) {
