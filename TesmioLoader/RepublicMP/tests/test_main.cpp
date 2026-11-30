@@ -134,6 +134,7 @@ int main()
         { "V186DesyncFixes_BuildRayRoadLinkAndBldDump (CameraRayGuard, RoadEdgeGeoFallback, BldDumpNoBlindSpot)", &Test_V186DesyncFixes_BuildRayRoadLinkAndBldDump },
         { "LiveE2eGameplayHelpers_ProbeParityAndBootstrap (MenuScan, PosKeyDepot, LoanCmd, BorderPlaceRefusal)", &Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap },
         { "SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry (StaleUnlimited, NewGameCam, LockstepPlanLog, TelemetryReset)", &Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry },
+        { "V189DesyncAndCrashFixes (BuildCurvePickModes, MidDayTimerReset, HoverNodeDemolish, C3dMeshRender)", &Test_V189DesyncAndCrashFixes },
     };
 
     for (const auto& tc : kTests) {

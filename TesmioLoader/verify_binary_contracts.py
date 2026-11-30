@@ -1459,8 +1459,12 @@ def _decode_msvc_type(s: str, pos: int, backrefs: List[str], record_backref: boo
             raise ValueError(f"Truncated '_' type in '{s}'")
         sub = s[pos:pos + 2]
         if sub == "_N":
+            if record_backref and sub not in backrefs:
+                backrefs.append(sub)
             return "BOOL", pos + 2, sub
         if sub in ("_J", "_K", "_W"):
+            if record_backref and sub not in backrefs:
+                backrefs.append(sub)
             return "INT", pos + 2, sub
         raise ValueError(f"Unsupported '_' type '{sub}' in '{s}'")
     if ch == "Z":
@@ -1675,6 +1679,7 @@ def check_7_iat_abi(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]:
         ("determinism/sim_patches.cpp", "?SaveOriginalValues@C3D_MATERIAL@@QEAAXXZ", "typedef", "C3dSaveOriginalValuesFn"),
         ("determinism/sim_patches.cpp", "?ChangeValuesTo@C3D_MATERIAL@@QEAAXVC3DVECTOR4@@@Z", "typedef", "C3dChangeValuesToFn"),
         ("determinism/sim_patches.cpp", "?RestoreOriginalValues@C3D_MATERIAL@@QEAAXXZ", "typedef", "C3dRestoreOriginalValuesFn"),
+        ("determinism/sim_patches.cpp", "?Render@C3D_MESH@@QEAAXH_N0HHPEAVC3DAPI_SHADERS@@0PEAVC3DAPI_BUFFER@@II2IIM@Z", "typedef", "C3dMeshRenderFn"),
         ("determinism/held_frame.cpp", "?GetFragment@C3D_BUILDING@@QEAAPEAUFRAGMENT@1@HH@Z", "typedef", "FragmentFn"),
         ("determinism/held_frame.cpp", "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z", "typedef", "GetNodeFn"),
         ("determinism/held_frame.cpp", "?GetPosition@C3D_NODE@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "PositionFn"),

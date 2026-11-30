@@ -1123,12 +1123,15 @@ struct PlacementDeterminismGuard {
     bool active;
     float mouseRay[3];
     float cameraEye[3];
-    unsigned char keys[INPUT_KEY_ARRAY_BYTES];
+    unsigned char keys[INPUT_STATE_WITH_BUTTONS_BYTES];
+    uintptr_t netMgr[2];
+    float savedCurve[2];
+    float savedCurveAux[2];
 };
 
-// Isolates per-PC camera eye, world mouse ray (+0xF90), and keyboard key state
-// during g_origUniversal so auto-road picking (0x3E38B0) and modifier/mirror
-// key queries inside HOOK_UNIVERSAL_RVA behave identically on Host and Client.
+// Isolates per-PC camera eye, world mouse ray (+0xF90), keyboard/mouse button state,
+// and road/pedestrian manager curve state during g_origUniversal so auto-road picking
+// (0x3E38B0 -> fcaf0) and modifier/mirror key queries behave identically on Host and Client.
 static void ApplyPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
                                          float cx, float cy, float cz,
                                          PlacementDeterminismGuard* saved)
@@ -1148,6 +1151,23 @@ static void ApplyPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
     eye[1] = cy + 100.0f;
     eye[2] = cz;
     memset(keys, 0, sizeof(saved->keys));
+    static const unsigned kMgrOffsets[2] = { WORLD_ROAD_MANAGER_OFFSET, WORLD_PED_MANAGER_OFFSET };
+    for (int i = 0; i < 2; ++i) {
+        uintptr_t mgrAddr = 0;
+        if (SafeReadPod((const void*)(thisPtr + kMgrOffsets[i]), &mgrAddr) &&
+            IsPointerLikeX64(static_cast<uint64_t>(mgrAddr))) {
+            float c0 = 0.0f;
+            float c1 = 0.0f;
+            if (SafeReadPod((const void*)(mgrAddr + NET_MGR_CURVE_OFFSET), &c0) &&
+                SafeReadPod((const void*)(mgrAddr + NET_MGR_CURVE_AUX_OFFSET), &c1)) {
+                saved->netMgr[i] = mgrAddr;
+                saved->savedCurve[i] = c0;
+                saved->savedCurveAux[i] = c1;
+                *(float*)(mgrAddr + NET_MGR_CURVE_OFFSET) = 0.0f;
+                *(float*)(mgrAddr + NET_MGR_CURVE_AUX_OFFSET) = 2.0f;
+            }
+        }
+    }
     saved->active = true;
 }
 
@@ -1155,6 +1175,12 @@ static void RestorePlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
                                            const PlacementDeterminismGuard* saved)
 {
     if (!saved || !saved->active || !exeBase || !thisPtr) return;
+    for (int i = 0; i < 2; ++i) {
+        if (saved->netMgr[i] != 0) {
+            *(float*)(saved->netMgr[i] + NET_MGR_CURVE_OFFSET) = saved->savedCurve[i];
+            *(float*)(saved->netMgr[i] + NET_MGR_CURVE_AUX_OFFSET) = saved->savedCurveAux[i];
+        }
+    }
     memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
     memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
     memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
@@ -1208,6 +1234,9 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
             *mirror = msg.mirrored ? 1 : 0;
             *held = 0;
             *pressed = 0;
+            // Clear hover BEFORE writing *pickModes[1] because HoverGlobals_Clear zeroes
+            // 0xA2E658 (which aliases WORLD_PICK_MODE_B_OFFSET = WORLD_RVA + 0xF738).
+            RoadSync_ClearHover();
             *pickModes[0] = (msg.pickModes & 1) ? 1 : 0;
             *pickModes[1] = (msg.pickModes & 2) ? 1 : 0;
             BuildMode mode = msg.mode;
@@ -1219,9 +1248,6 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
             *selected = (__int64)g_replayEntry;
             for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) menus[kReplayUiFlagOffsets[i]] = 0;
             SnapshotBeforePlacement();
-            // The access road's planner reads what this PC's mouse hovers (the clicking PC's road under
-            // the cursor, the other PC's whatever it points at): one PC laid two pieces, the other one.
-            RoadSync_ClearHover();
             bool scoped = ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
                                               msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN);
             if (!scoped) {

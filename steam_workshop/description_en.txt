@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.9 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.10 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.9:[/b] Fixed stale unlimited-budget carry-over into custom/campaign saves, new-game camera framing, session transition telemetry reset, `CancelIoEx` socket shutdown unblock on Windows 11, and depot vehicle toggle-state crash guard (`0x6EB6C0`); added full dual-window Live E2E gameplay matrix (Two-States + One-State).
+[b]What's new in v1.8.10:[/b] Fixed building placement auto-road curve/aux & pickModes[1] desync and 0x320 HUD mouse button isolation, fixed post-resync ruble price drift (resetting unsaved midday price timer 0x9E0828 + DESYNC_DUMP[money]), fixed hover-only network node demolition desync, added H_C3dMeshRender null submesh crash guard (C3DDLL64+0xACA04), and expanded unit/ASan + live E2E coverage.
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.9[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.10[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).

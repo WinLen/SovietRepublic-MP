@@ -5,6 +5,8 @@
 #include "settings_sync.h"
 #include "two_states.h"
 #include "../core/diag_log.h"
+#include "../core/engine_rva.h"
+#include "../core/safe_mem.h"
 #include "../determinism/state_hash.h"
 #include "../lockstep/brush_tools.h"
 #include "../lockstep/commands.h"
@@ -27,20 +29,45 @@ void SmokeWorld_Reset(SmokeWorldScenarios* s)
     if (s) memset(s, 0, sizeof(*s));
 }
 
+static const unsigned char* s_worldExeBase = nullptr;
+
+void SmokeWorld_SetExeBase(const unsigned char* exeBase)
+{
+    s_worldExeBase = exeBase;
+}
+
+static void SetDivergentCurveRadius(bool isHost)
+{
+    if (!s_worldExeBase) return;
+    static const unsigned kMgrOffsets[2] = { WORLD_ROAD_MANAGER_OFFSET, WORLD_PED_MANAGER_OFFSET };
+    const float curveVal = isHost ? 8.0f : 42.0f;
+    for (int i = 0; i < 2; ++i) {
+        uintptr_t mgrAddr = 0;
+        if (SafeReadPod(s_worldExeBase + WORLD_RVA + kMgrOffsets[i], &mgrAddr) &&
+            IsPointerLikeX64(static_cast<uint64_t>(mgrAddr))) {
+            float existing = 0.0f;
+            if (SafeReadPod(reinterpret_cast<const void*>(mgrAddr + NET_MGR_CURVE_OFFSET), &existing)) {
+                *reinterpret_cast<float*>(mgrAddr + NET_MGR_CURVE_OFFSET) = curveVal;
+            }
+        }
+    }
+}
+
 void SmokeWorld_ApplyDivergentCamerasOnce(SmokeWorldScenarios* s, bool isHost)
 {
     if (!s || s->camerasDiverged) return;
     s->camerasDiverged = true;
+    SetDivergentCurveRadius(isHost);
     const float hostPos[3]   = { -1800.0f, 140.0f, -1600.0f };
     const float hostLook[3]  = { -1700.0f,  10.0f, -1500.0f };
     const float cliPos[3]    = {  1800.0f, 280.0f,  1600.0f };
     const float cliLook[3]   = {  1700.0f,  10.0f,  1500.0f };
     const bool ok = TwoStates_ApplyCameraView(isHost ? hostPos : cliPos, isHost ? hostLook : cliLook);
     LogWorldAct("DIVERGENT_CAMERAS", isHost ? "HOST" : "CLIENT", ok ? "VERIFIED" : "FAILED",
-                isHost ? "pos=(-1800,140,-1600)" : "pos=(1800,280,1600)");
+                isHost ? "pos=(-1800,140,-1600),curve=8" : "pos=(1800,280,1600),curve=42");
 }
 
-static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool payRubles)
+static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool payRubles, int pickModes = 0)
 {
     if (!typeName || !typeName[0] || !pos || !Commands_Capturing()) return;
     BuildSyncMsg m = {};
@@ -54,7 +81,7 @@ static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool p
     m.y = m.cursorY = pos[1];
     m.z = m.cursorZ = pos[2];
     m.cursorRot = 0.0f;
-    m.pickModes = 0;
+    m.pickModes = pickModes;
     Commands_Submit(LS_CMD_PLACE, &m, sizeof(m));
 }
 
@@ -119,7 +146,8 @@ static void StepPlaceRoleBuilding(int stateOwner, const char* stepName, const ch
         (void)SmokeProbe_ReadSummary(&s);
         *bldBefore = s.buildings;
         *tryIdx = 0;
-        SubmitPlaceBuilding(outType, cands[0], true);
+        const int pickModes = (stateOwner == 1 && !residential) ? 2 : 0;
+        SubmitPlaceBuilding(outType, cands[0], true, pickModes);
         *phase = SW_SUBMITTED;
         char det[128] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,at=(%.1f,%.1f),try=1/%d",
@@ -142,7 +170,8 @@ static void StepPlaceRoleBuilding(int stateOwner, const char* stepName, const ch
         }
         if (*tryIdx + 1 < *candCount) {
             ++(*tryIdx);
-            SubmitPlaceBuilding(outType, cands[*tryIdx], true);
+            const int pickModes = (stateOwner == 1 && !residential) ? 2 : 0;
+            SubmitPlaceBuilding(outType, cands[*tryIdx], true, pickModes);
             return;
         }
         *phase = SW_DONE;
@@ -509,19 +538,17 @@ static void StepRoadUpgradeAndDemolish(SmokeWorldScenarios* s, unsigned long lon
         int issued = 0;
         if (s->hasBuiltPath &&
             RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_PEDESTRIAN, s->pathEnd, 30.0f, &link, nullptr, nullptr)) {
-            RoadSyncDemolishMsg d = {};
-            d.category = ROAD_SYNC_CATEGORY_PEDESTRIAN;
-            d.mode.rub = 1;
-            d.cursor[0] = (link.edgeA[0] + link.edgeB[0]) * 0.5f;
-            d.cursor[1] = (link.edgeA[1] + link.edgeB[1]) * 0.5f;
-            d.cursor[2] = (link.edgeA[2] + link.edgeB[2]) * 0.5f;
-            d.hasRange = 1;
-            memcpy(d.rangeA, link.edgeA, 12);
-            memcpy(d.rangeB, link.edgeB, 12);
-            d.pieceCount = 1;
-            memcpy(d.pieces[0].segStart, link.edgeA, 12);
-            memcpy(d.pieces[0].segEnd, link.edgeB, 12);
-            d.pieces[0].segPointCount = link.edgePoints;
+            const float dAx = link.edgeA[0] - s->pathEnd[0];
+            const float dAz = link.edgeA[2] - s->pathEnd[2];
+            const float dBx = link.edgeB[0] - s->pathEnd[0];
+            const float dBz = link.edgeB[2] - s->pathEnd[2];
+            const float* hoverNodePos = ((dAx * dAx + dAz * dAz) <= (dBx * dBx + dBz * dBz)) ? link.edgeA : link.edgeB;
+            LsDemolishHoverMsg d = {};
+            d.m.category = ROAD_SYNC_CATEGORY_PEDESTRIAN;
+            d.m.mode.rub = 1;
+            memcpy(d.m.cursor, hoverNodePos, 12);
+            d.hover.nodeKind = 1;
+            memcpy(d.hover.node, hoverNodePos, 12);
             Commands_Submit(LS_CMD_NET_DEMOLISH, &d, sizeof(d));
             ++issued;
         }
@@ -640,4 +667,20 @@ void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost, unsigne
                     s->demolishBeforeBld, sum.buildings, demoSites);
         LogWorldAct("DEMOLISH_TEST_BUILDINGS", "HOST", ok ? "VERIFIED" : "FAILED", det);
     }
+}
+
+void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost, unsigned long long tick)
+{
+    if (!s || !isHost || s->postResyncPaidSubmitted || tick < 980ULL) return;
+    s->postResyncPaidSubmitted = true;
+    char resType[64] = {};
+    if (!SmokeProbe_FindResidentialTypeInMenu(resType, sizeof(resType))) {
+        return;
+    }
+    float cands[4][3] = {};
+    if (SmokeProbe_FindClearBuildSites(1, false, 45.0f, cands, nullptr, 4) <= 0) {
+        return;
+    }
+    // Leave an active ruble-paid construction site running across LIVE_RESYNC -> POST_RESYNC (v1.8.9 Bug #2 guard).
+    SubmitPlaceBuilding(resType, cands[0], true, 0);
 }

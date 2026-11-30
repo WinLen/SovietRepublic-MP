@@ -2943,6 +2943,36 @@ static_assert(WORLD_ORBIT_CLOCK_OFFSET == 0x18u &&
 #ifndef WORLD_PICK_MODE_B_OFFSET
 #define WORLD_PICK_MODE_B_OFFSET            0xF738u
 #endif
+#ifndef INPUT_STATE_WITH_BUTTONS_BYTES
+#define INPUT_STATE_WITH_BUTTONS_BYTES      0x320u
+#endif
+#ifndef WORLD_ROAD_MANAGER_OFFSET
+#define WORLD_ROAD_MANAGER_OFFSET           0xF840u
+#endif
+#ifndef WORLD_PED_MANAGER_OFFSET
+#define WORLD_PED_MANAGER_OFFSET            0xFA08u
+#endif
+#ifndef NET_MGR_CURVE_OFFSET
+#define NET_MGR_CURVE_OFFSET                0x48u
+#endif
+#ifndef NET_MGR_CURVE_AUX_OFFSET
+#define NET_MGR_CURVE_AUX_OFFSET            0x4Cu
+#endif
+#ifndef NET_MGR_UPG_NODE_OFFSET
+#define NET_MGR_UPG_NODE_OFFSET             0x378u
+#endif
+#ifndef MIDDAY_PRICE_TIMER_RVA
+#define MIDDAY_PRICE_TIMER_RVA              0x9E0828u
+#endif
+#ifndef WORLD_RESOURCE_RUB_PRICE_OFF
+#define WORLD_RESOURCE_RUB_PRICE_OFF        0x5Cu
+#endif
+#ifndef C3D_MESH_SUBMESH_COUNT_OFFSET
+#define C3D_MESH_SUBMESH_COUNT_OFFSET       0x44u
+#endif
+#ifndef C3D_MESH_SUBMESH_ARRAY_OFFSET
+#define C3D_MESH_SUBMESH_ARRAY_OFFSET       0x58u
+#endif
 
 static_assert(FN_UI_PLAY_SOUND_RVA == 0x422E60u &&
               RVA_HAS_PLANE_PROPS == 0x0319A0u &&
@@ -2961,9 +2991,19 @@ static_assert(FN_UI_PLAY_SOUND_RVA == 0x422E60u &&
               CIT_DORM_FLAG_OFFSET == 0x2D &&
               WORLD_MOUSE_RAY_OFFSET + 12u == CURSOR_X_OFFSET &&
               HUD_MOUSE_STATE_RVA + INPUT_KEY_ARRAY_BYTES == 0xA9EF50u &&
+              HUD_MOUSE_STATE_RVA + INPUT_STATE_WITH_BUTTONS_BYTES == 0xA9EF70u &&
               WORLD_PICK_MODE_A_OFFSET == 0xF6A0u &&
-              WORLD_PICK_MODE_B_OFFSET == 0xF738u,
-              "Purchase sound, citizen desync & placement ray v1.2.0.9 RVAs/offsets must match SOVIET64.exe");
+              WORLD_PICK_MODE_B_OFFSET == 0xF738u &&
+              WORLD_ROAD_MANAGER_OFFSET == 0xF840u &&
+              WORLD_PED_MANAGER_OFFSET == 0xFA08u &&
+              NET_MGR_CURVE_OFFSET == 0x48u &&
+              NET_MGR_CURVE_AUX_OFFSET == 0x4Cu &&
+              NET_MGR_UPG_NODE_OFFSET == 0x378u &&
+              MIDDAY_PRICE_TIMER_RVA == 0x9E0828u &&
+              WORLD_RESOURCE_RUB_PRICE_OFF == 0x5Cu &&
+              C3D_MESH_SUBMESH_COUNT_OFFSET == 0x44u &&
+              C3D_MESH_SUBMESH_ARRAY_OFFSET == 0x58u,
+              "Purchase sound, citizen desync, placement ray, and v1.8.9 RVAs/offsets must match SOVIET64.exe");
 
 
 

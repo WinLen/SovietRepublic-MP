@@ -1813,6 +1813,75 @@ void SimPatches_TestC3dRestoreOriginalValues(void* material)
     H_C3dRestoreOriginalValues(material);
 }
 
+typedef void (__fastcall* C3dMeshRenderFn)(
+    void* mesh, int p1, bool p2, bool p3, int p4, int p5,
+    void* shaders, bool p7, void* buf1, unsigned int p9, unsigned int p10,
+    void* buf2, unsigned int p12, unsigned int p13, float p14);
+static C3dMeshRenderFn o_c3dMeshRender = nullptr;
+
+static bool IsC3dMeshRenderSafe(const void* mesh, int p5)
+{
+    if (!mesh || !IsPointerLikeX64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mesh)))) {
+        return false;
+    }
+    const uint8_t* base = static_cast<const uint8_t*>(mesh);
+    int submeshCount = 0;
+    uint64_t submeshArr = 0;
+    if (!SafeReadPod(base + C3D_MESH_SUBMESH_COUNT_OFFSET, &submeshCount)) {
+        return false;
+    }
+    if (!SafeReadPod(base + C3D_MESH_SUBMESH_ARRAY_OFFSET, &submeshArr)) {
+        return false;
+    }
+    if (submeshCount < 0) {
+        return false;
+    }
+    if ((submeshCount > 0 || p5 != -1) && !IsPointerLikeX64(submeshArr)) {
+        return false;
+    }
+    return true;
+}
+
+static void __fastcall H_C3dMeshRender(
+    void* mesh, int p1, bool p2, bool p3, int p4, int p5,
+    void* shaders, bool p7, void* buf1, unsigned int p9, unsigned int p10,
+    void* buf2, unsigned int p12, unsigned int p13, float p14)
+{
+    if (!IsC3dMeshRenderSafe(mesh, p5)) {
+        static ULONGLONG s_lastWarnTick = 0;
+        static unsigned s_blockedCount = 0;
+        ++s_blockedCount;
+        const ULONGLONG now = GetTickCount64();
+        if (H && H->log && (s_lastWarnTick == 0 || (now - s_lastWarnTick) >= 2000ULL)) {
+            s_lastWarnTick = now;
+            Logf("republicmp  STABILITY: skipped invalid C3D_MESH (%p, p5=%d) in C3D_MESH::Render (count=%u)",
+                 mesh, p5, s_blockedCount);
+        }
+        return;
+    }
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (o_c3dMeshRender) {
+            o_c3dMeshRender(mesh, p1, p2, p3, p4, p5, shaders, p7, buf1, p9, p10, buf2, p12, p13, p14);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (H && H->log) {
+            Logf("republicmp  STABILITY: SEH caught exception in C3D_MESH::Render for mesh %p", mesh);
+        }
+    }
+    DiagLog_EndSafeSeh();
+}
+
+bool SimPatches_IsC3dMeshRenderSafeForTest(const void* mesh, int p5)
+{
+    return IsC3dMeshRenderSafe(mesh, p5);
+}
+
+void SimPatches_TestC3dMeshRender(void* mesh, int p1, bool p2, bool p3, int p4, int p5)
+{
+    H_C3dMeshRender(mesh, p1, p2, p3, p4, p5, nullptr, false, nullptr, 0u, 0u, nullptr, 0u, 0u, 0.0f);
+}
+
 // ---------------------------------------------------------------------------
 // Terminal & Attached Aircraft Stand Arrival/Corridor Lock Sanitizer (0x6CD1E0)
 // ---------------------------------------------------------------------------
@@ -2309,6 +2378,8 @@ bool SimPatches_Install()
              (void*)&H_C3dChangeValuesTo, (void**)&o_c3dChangeValuesTo, "c3d mat change");
     PatchIat(g_exe, DLL_ENGINE, "?RestoreOriginalValues@C3D_MATERIAL@@QEAAXXZ",
              (void*)&H_C3dRestoreOriginalValues, (void**)&o_c3dRestoreOriginalValues, "c3d mat restore");
+    PatchIat(g_exe, DLL_ENGINE, "?Render@C3D_MESH@@QEAAXH_N0HHPEAVC3DAPI_SHADERS@@0PEAVC3DAPI_BUFFER@@II2IIM@Z",
+             (void*)&H_C3dMeshRender, (void**)&o_c3dMeshRender, "c3d mesh render");
 
     Logf("republicmp  SIM_PATCHES: late hook %d, relays %d (building visibility, saplings, render before Early, interface searches, Prepare at speed 0, window cost display, placing press, buy press, route tools, pick ray), tool stubs %d (%d calls)%s",
          late, relays, tools, (int)TOOL_CALL_COUNT, sitesOk ? "" : " - unexpected bytes at a relay site");

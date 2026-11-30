@@ -105,6 +105,7 @@ static const unsigned int kHoverPtrRvas[] = { 0xA2E698, 0xA2E610, 0xA2E608, 0xA2
 #define MGR_SEGMENTS_END_OFFSET 0x2b8
 #endif
 // Upgrade branch of the commit (FUN_140518a80 line 303).
+#define MGR_UPG_NODE_OFFSET NET_MGR_UPG_NODE_OFFSET
 #define MGR_UPG_SEGMENT_OFFSET 0x380
 #define MGR_UPG_RANGE_START_OFFSET 0x388
 #define MGR_UPG_RANGE_END_OFFSET 0x38c
@@ -1877,7 +1878,8 @@ bool RoadSync_ReadDemolishHover(__int64 manager, RoadSyncDemolishHover* h)
 }
 
 // Sets this PC's hovered node / edge to the carried ones (after the replay cleared them).
-static void ApplyHoverRefs(__int64 manager, const RoadSyncDemolishHover& h)
+// Returns the resolved local hovered node pointer (with NET_NODES fallback for standalone nodes), or 0.
+static __int64 ApplyHoverRefs(__int64 manager, const RoadSyncDemolishHover& h)
 {
     __int64* begin = *(__int64**)(manager + MGR_SEGMENTS_BEGIN_OFFSET);
     __int64* end = *(__int64**)(manager + MGR_SEGMENTS_END_OFFSET);
@@ -1895,10 +1897,77 @@ static void ApplyHoverRefs(__int64 manager, const RoadSyncDemolishHover& h)
         }
         if (h.edgeKind && !edge && SamePos(p0, h.edgeA) && SamePos(p1, h.edgeB) && EdgePointCount(e) == h.edgePoints) edge = e;
     }
-    if (node) *(__int64*)((uintptr_t)g_exe + kHoverNodeRvas[h.nodeKind - 1]) = node;
-    if (edge) *(__int64*)((uintptr_t)g_exe + kHoverEdgeRvas[h.edgeKind - 1]) = edge;
+    if (h.nodeKind && !node) {
+        node = FindNetworkNodeAt(manager, h.node);
+    }
+    if (node && h.nodeKind >= 1 && h.nodeKind <= 2) *(__int64*)((uintptr_t)g_exe + kHoverNodeRvas[h.nodeKind - 1]) = node;
+    if (edge && h.edgeKind >= 1 && h.edgeKind <= 2) *(__int64*)((uintptr_t)g_exe + kHoverEdgeRvas[h.edgeKind - 1]) = edge;
     Logf("republicmp  ROAD_SYNC:   hover demolition: node %s, edge %s", !h.nodeKind ? "none" : node ? "found" : "MISSING",
          !h.edgeKind ? "none" : edge ? "found" : "MISSING");
+    return node;
+}
+
+struct DemolishInputGuard {
+    bool active;
+    float mouseRay[3];
+    float cameraEye[3];
+    unsigned char keys[INPUT_STATE_WITH_BUTTONS_BYTES];
+};
+
+static void ApplyDemolishInputGuard(uintptr_t exeBase, __int64 thisPtr, const float cursorPos[3],
+                                    DemolishInputGuard* saved)
+{
+    if (!saved || !exeBase || !thisPtr || !cursorPos) return;
+    memset(saved, 0, sizeof(*saved));
+    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
+    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
+    unsigned char* keys = (unsigned char*)(exeBase + HUD_MOUSE_STATE_RVA);
+    memcpy(saved->mouseRay, ray, sizeof(saved->mouseRay));
+    memcpy(saved->cameraEye, eye, sizeof(saved->cameraEye));
+    memcpy(saved->keys, keys, sizeof(saved->keys));
+    ray[0] = cursorPos[0];
+    ray[1] = cursorPos[1];
+    ray[2] = cursorPos[2];
+    eye[0] = cursorPos[0];
+    eye[1] = cursorPos[1] + 100.0f;
+    eye[2] = cursorPos[2];
+    memset(keys, 0, sizeof(saved->keys));
+    saved->active = true;
+}
+
+static void RestoreDemolishInputGuard(uintptr_t exeBase, __int64 thisPtr, const DemolishInputGuard* saved)
+{
+    if (!saved || !saved->active || !exeBase || !thisPtr) return;
+    memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
+    memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
+    memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
+}
+
+static bool ArmHoverNodeDemolish(__int64 manager, __int64 hoverNode)
+{
+    if (!manager || !hoverNode || !IsPointerLikeX64((uint64_t)hoverNode)) return false;
+    __int64 startNode = 0;
+    __int64 endNode = 0;
+    if (!SafeReadPod((const void*)(manager + MGR_START_NODE_OFFSET), &startNode) ||
+        !SafeReadPod((const void*)(manager + MGR_END_NODE_OFFSET), &endNode) ||
+        !IsPointerLikeX64((uint64_t)startNode) || !IsPointerLikeX64((uint64_t)endNode)) {
+        return false;
+    }
+    float nodePos[3] = {};
+    if (!SafeReadPod((const void*)(hoverNode + NODE_POS_OFFSET), &nodePos)) return false;
+    SetNodePos(startNode, nodePos);
+    SetNodePos(endNode, nodePos);
+    *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = hoverNode;
+    *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = 0;
+    *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -1;
+    *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = -1;
+    *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
+    return true;
+}
+
+bool RoadSync_TestArmHoverNodeDemolish(__int64 manager, __int64 hoverNode)
+{
+    return ArmHoverNodeDemolish(manager, hoverNode);
 }
 
 bool RoadSync_ApplyCommandDemolishHover(const LsDemolishHoverMsg& msg)
@@ -1914,6 +1983,13 @@ static bool ApplyDemolish(const RoadSyncDemolishMsg& m, bool* outRemoved)
     ScopeBox box = {};
     BoxAdd(box, m.cursor);
     if (m.hasRange) { BoxAdd(box, m.rangeA); BoxAdd(box, m.rangeB); }
+    if (g_applyHover) {
+        if (g_applyHover->nodeKind) BoxAdd(box, g_applyHover->node);
+        if (g_applyHover->edgeKind) {
+            BoxAdd(box, g_applyHover->edgeA);
+            BoxAdd(box, g_applyHover->edgeB);
+        }
+    }
     bool scoped = BeginScope(box, SCOPE_ROAD_MARGIN);
     bool ok = ApplyDemolishInner(m, outRemoved);
     if (scoped) ViewListScope_End();
@@ -1924,7 +2000,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
 {
     *outRemoved = false;
     int engineRs = 0, engineRe = 0, rs = 0, re = 0;
-    bool adopted = false, viaNode = false, direct = false;
+    bool adopted = false, viaNode = false, direct = false, hoverNodeDirect = false;
     const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(m.category);
     if (!info || !info->enabled) {
         Logf("republicmp  ROAD_SYNC: refusing demolish category=%d", m.category);
@@ -1952,7 +2028,9 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
             float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
             float savedCursor[3] = { cursor[0], cursor[1], cursor[2] };
             SavedManagerDragState savedDrag = {};
+            DemolishInputGuard inputGuard = {};
             __try {
+                ApplyDemolishInputGuard((uintptr_t)g_exe, thisPtr, m.cursor, &inputGuard);
                 if (*(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0) {
                     SaveManagerDragState(thisPtr, manager, &savedDrag);
                     ResetManagerDragState(manager);
@@ -1960,12 +2038,15 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                 }
                 BuildMode_Write(m.mode);
                 HoverGlobals_Clear();
-                if (g_applyHover) ApplyHoverRefs(manager, *g_applyHover);
+                __int64 resolvedHoverNode = g_applyHover ? ApplyHoverRefs(manager, *g_applyHover) : 0;
                 *lmbHeld = 0;
                 *lmbJustPressed = 0;
                 cursor[0] = m.cursor[0]; cursor[1] = m.cursor[1]; cursor[2] = m.cursor[2];
                 EnsureDragNode(manager, MGR_START_NODE_OFFSET);
                 EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+                SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), m.cursor);
+                SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), m.cursor);
+                *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
                 reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
                 float c[3] = { m.cursor[0], m.cursor[1], m.cursor[2] };
                 fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
@@ -2019,6 +2100,10 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                             direct = true;
                         }
                     }
+                } else if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) == 0 && !m.hasRange && resolvedHoverNode != 0) {
+                    EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+                    EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+                    hoverNodeDirect = ArmHoverNodeDemolish(manager, resolvedHoverNode);
                 }
                 if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0) {
                     adopted = AdoptSenderRange(manager, m, &engineRs, &engineRe, &rs, &re);
@@ -2039,7 +2124,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                     // Through the node, or armed directly, the engine's own pick
                     // is only a stand-in for the sender's piece - never cut it on
                     // its own.
-                    if (adopted || (!viaNode && !direct)) {
+                    if (adopted || hoverNodeDirect || (!viaNode && !direct)) {
                         commit(manager, 0, 0, 0, 0, 0, 0);
                         *outRemoved = true;
                     }
@@ -2049,6 +2134,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                 RestoreManagerDragState(thisPtr, manager, &savedDrag);
                 BuildMode_Write(savedMode);
                 HoverGlobals_Clear(); // the hovered node may be gone now
+                RestoreDemolishInputGuard((uintptr_t)g_exe, thisPtr, &inputGuard);
                 *lmbHeld = savedHeld;
                 *lmbJustPressed = savedPressed;
                 cursor[0] = savedCursor[0]; cursor[1] = savedCursor[1]; cursor[2] = savedCursor[2];
@@ -2061,7 +2147,9 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
     InterlockedDecrement(&g_applyingSegment);
     if (threw) Logf("republicmp  ROAD_SYNC: <exception applying demolish>");
     else if (*outRemoved) {
-        if (direct)
+        if (hoverNodeDirect)
+            Logf("republicmp  ROAD_SYNC:   hover-only node not armed by fcaf0 - armed directly on node");
+        else if (direct)
             Logf("republicmp  ROAD_SYNC:   not picked at the cursor or its nodes - armed directly on the piece");
         else if (viaNode)
             Logf("republicmp  ROAD_SYNC:   nothing picked at the cursor - armed through the piece's node");

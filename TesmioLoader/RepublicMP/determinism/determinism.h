@@ -165,3 +165,4 @@ void Determinism_GetSiteTableStatsForTest(bool privateTable, unsigned* outFlatCo
 bool Determinism_IsKeyDownSuppressedForTest(const void* retAddr, bool* outCacheHit = nullptr);
 bool Determinism_SetEventFastPathForTest(HANDLE h, bool* outMatchedFilling, bool* outUsedFastSkip);
 HANDLE Determinism_CreateEventForTest(LPCWSTR name);
+void Determinism_ResetFrameCountersForTest(unsigned char* exeBase);

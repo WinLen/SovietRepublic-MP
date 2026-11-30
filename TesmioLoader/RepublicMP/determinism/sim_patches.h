@@ -90,6 +90,8 @@ void SimPatches_TestBuildingRenderPassRestore(
 void SimPatches_TestC3dSaveOriginalValues(void* material);
 void SimPatches_TestC3dChangeValuesTo(void* material, const float color[4]);
 void SimPatches_TestC3dRestoreOriginalValues(void* material);
+bool SimPatches_IsC3dMeshRenderSafeForTest(const void* mesh, int p5);
+void SimPatches_TestC3dMeshRender(void* mesh, int p1, bool p2, bool p3, int p4, int p5);
 
 void SimPatches_TestSanitizeVehicleArrival(void* vehicle);
 void SimPatches_TestHookedVehicleArrivalStep(void* vehicle);

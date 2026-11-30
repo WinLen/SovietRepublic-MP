@@ -962,14 +962,36 @@ static void SetProbeStatus(const char* fmt, ...)
     Logf("republicmp  PROBE: %s", body);
 }
 
-// Frame counters the simulation steps by that live outside the world and
-// outside the save, and are never reset: a load starts from whatever the
-// frames before it left. The building pass updates a third of the
-// buildings per pass by exe+0x9962a8 mod 3 (13cb52 inc, 13dbdb read); Early
-// updates one of three agent buckets per frame by exe+0x9963f0 (30cd1e..).
-// Two loads of the same save (two PCs) then step different buildings and
-// agents from the first frame. A probe run starts both at 0.
-static const unsigned int kFrameCounters[] = { 0x9E03B8, 0x9E0400 };
+// Frame counters and static accumulation timers outside the world/save that are never
+// reset by MasterLoad: a load otherwise starts from whatever previous frames left.
+// - 0x9E03B8: building pass mod-3 frame counter (13cb52 inc, 13dbdb read)
+// - 0x9E0400: Early pass agent-bucket counter (30cd1e..)
+// - MIDDAY_PRICE_TIMER_RVA (0x9E0828): float timer in 0x3533E0 triggering 0x319760(world, 1) price recalc
+static const unsigned int kFrameCounters[] = { 0x9E03B8u, 0x9E0400u, MIDDAY_PRICE_TIMER_RVA };
+
+static void ResetFrameCounters(BYTE* exeBase, bool logChanges)
+{
+    if (!exeBase) return;
+    for (unsigned int rva : kFrameCounters) {
+        if (rva == MIDDAY_PRICE_TIMER_RVA) {
+            float prev = 0.0f;
+            memcpy(&prev, exeBase + rva, sizeof(prev));
+            if (logChanges) {
+                Logf("republicmp  PROBE: frame timer exe+0x%X was %.6f - set to 0.0", rva, prev);
+            }
+        } else if (logChanges) {
+            int prev = 0;
+            memcpy(&prev, exeBase + rva, sizeof(prev));
+            Logf("republicmp  PROBE: frame counter exe+0x%X was %d - set to 0", rva, prev);
+        }
+        memset(exeBase + rva, 0, sizeof(unsigned int));
+    }
+}
+
+void Determinism_ResetFrameCountersForTest(unsigned char* exeBase)
+{
+    ResetFrameCounters(exeBase, false);
+}
 
 // The exe's writable section (.data), compared between the two runs right
 // after the load: whatever differs there is state the save does not restore.
@@ -1106,10 +1128,7 @@ static void HookedLoadWorld(void)
         g_simDraws = 0;
         g_simDrawHash = 1469598103934665603ull;
         g_runStep = 0;
-        for (unsigned int rva : kFrameCounters) {
-            Logf("republicmp  PROBE: frame counter exe+0x%X was %d - set to 0", rva, *(int*)(g_exeBase + rva));
-            *(int*)(g_exeBase + rva) = 0;
-        }
+        ResetFrameCounters(g_exeBase, true);
     }
     Determinism_InvalidateFillingEventCache();
     SafeCallLoadWorld();

@@ -435,6 +435,7 @@ struct LsDemolishHoverMsg {
 // The hovered node / edge as they are now, when they belong to this network.
 bool RoadSync_ReadDemolishHover(__int64 manager, RoadSyncDemolishHover* out);
 bool RoadSync_ApplyCommandDemolishHover(const LsDemolishHoverMsg& msg);
+bool RoadSync_TestArmHoverNodeDemolish(__int64 manager, __int64 hoverNode);
 enum RoadLinkMatchMode {
     ROAD_LINK_MATCH_NONE = 0,
     ROAD_LINK_MATCH_EXACT = 1,

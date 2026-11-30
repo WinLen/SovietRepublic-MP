@@ -1002,10 +1002,45 @@ static void LogDesyncNetworks(BYTE* w, unsigned long long tick)
     }
 }
 
+static void LogDesyncMoneyPrices(BYTE* w, unsigned long long tick)
+{
+    float midTimer = 0.0f;
+    (void)SafeReadPod(g_exeBase + MIDDAY_PRICE_TIMER_RVA, &midTimer);
+    double prices[10] = {};
+    int count = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const BYTE* rb = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET);
+        const BYTE* re = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET + 8);
+        if (rb && re > rb && IsPointerLikeX64((uint64_t)(uintptr_t)rb)) {
+            long long n = (long long)((re - rb) / WORLD_RESOURCE_STRIDE);
+            if (n > 10) n = 10;
+            for (long long i = 0; i < n; ++i) {
+                float p = *(const float*)(rb + (size_t)i * WORLD_RESOURCE_STRIDE + WORLD_RESOURCE_RUB_PRICE_OFF);
+                prices[count++] = isfinite(p) ? (double)p : -1.0;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        count = 0;
+    }
+    DiagLog_EndSafeSeh();
+    char buf[256] = {};
+    size_t pos = 0;
+    for (int i = 0; i < count && pos + 16 < sizeof(buf); ++i) {
+        int written = _snprintf_s(buf + pos, sizeof(buf) - pos, _TRUNCATE, "%s%.5f", i > 0 ? "," : "", prices[i]);
+        if (written <= 0) break;
+        pos += (size_t)written;
+    }
+    Logf("republicmp  DESYNC_DUMP[money] t=%llu midDayTimer=%.6f rubPrices(%d)=[%s]", tick, midTimer, count, buf);
+}
+
 void StateHash_LogDesyncBreakdown(const char* what, unsigned long long tick)
 {
     if (!g_exeBase || !H || !H->log) return;
     BYTE* w = g_exeBase + WORLD_RVA;
+    if (!what || strstr(what, "money") != nullptr) {
+        LogDesyncMoneyPrices(w, tick);
+    }
     if (!what || strstr(what, "veh") != nullptr) {
         LogDesyncVehicles(w, tick);
     }

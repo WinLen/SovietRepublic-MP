@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed stale unlimited-budget carry-over, new-game camera framing, lockstep telemetry reset, CancelIoEx unblock on Win11, and depot vehicle toggle-state crash guard (0x6EB6C0); added full dual-window Live E2E gameplay matrix (Two-States + One-State).",
+                "v%s (Protocol %d) - Fixed build placement curve/aux & pickModes[1] desync (0x320 HUD buttons), post-resync price timer drift (0x9E0828 + DESYNC_DUMP[money]), hover-only road node demolish desync, and C3D_MESH::Render null submesh crash guard (C3DDLL64+0xACA04).",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

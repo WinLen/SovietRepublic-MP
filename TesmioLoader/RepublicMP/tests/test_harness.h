@@ -297,3 +297,4 @@ bool Test_NetworkFramingAndConcurrencyStress();
 bool Test_V186DesyncFixes_BuildRayRoadLinkAndBldDump();
 bool Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry();
 bool Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap();
+bool Test_V189DesyncAndCrashFixes();

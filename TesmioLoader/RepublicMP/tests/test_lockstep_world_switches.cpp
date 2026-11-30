@@ -2837,3 +2837,258 @@ bool Test_V186DesyncFixes_BuildRayRoadLinkAndBldDump()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Suite #79: v1.8.9 Real-World Desync & Crash Root-Cause Fixes
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct V189UniversalMockState {
+    int calls;
+    bool throwSeh;
+    bool curveNormalized;
+    bool pickModesPreserved;
+    bool extraButtonsZero;
+    uintptr_t roadMgrPtr;
+    uintptr_t pedMgrPtr;
+};
+
+static V189UniversalMockState g_v189Mock = {};
+
+static void V189_MockUniversal(__int64 thisPtr, char* typeName, char p3, char p4,
+                               unsigned __int64 p5, unsigned int p6, char p7, char p8)
+{
+    (void)typeName; (void)p3; (void)p4; (void)p5; (void)p6; (void)p7; (void)p8;
+    ++g_v189Mock.calls;
+    const float rC0 = *reinterpret_cast<const float*>(g_v189Mock.roadMgrPtr + NET_MGR_CURVE_OFFSET);
+    const float rC1 = *reinterpret_cast<const float*>(g_v189Mock.roadMgrPtr + NET_MGR_CURVE_AUX_OFFSET);
+    const float pC0 = *reinterpret_cast<const float*>(g_v189Mock.pedMgrPtr + NET_MGR_CURVE_OFFSET);
+    const float pC1 = *reinterpret_cast<const float*>(g_v189Mock.pedMgrPtr + NET_MGR_CURVE_AUX_OFFSET);
+    const bool curveOk = (fabsf(rC0) < 1e-6f && fabsf(rC1 - 2.0f) < 1e-6f &&
+                          fabsf(pC0) < 1e-6f && fabsf(pC1 - 2.0f) < 1e-6f);
+    g_v189Mock.curveNormalized = (g_v189Mock.calls == 1) ? curveOk : (g_v189Mock.curveNormalized && curveOk);
+
+    const unsigned char pmA = *reinterpret_cast<const unsigned char*>(thisPtr + WORLD_PICK_MODE_A_OFFSET);
+    const unsigned char pmB = *reinterpret_cast<const unsigned char*>(thisPtr + WORLD_PICK_MODE_B_OFFSET);
+    const bool pmOk = (pmA == 1u && pmB == 1u);
+    g_v189Mock.pickModesPreserved = (g_v189Mock.calls == 1) ? pmOk : (g_v189Mock.pickModesPreserved && pmOk);
+
+    bool extZero = true;
+    for (unsigned off = INPUT_KEY_ARRAY_BYTES + 2u; off < INPUT_STATE_WITH_BUTTONS_BYTES; ++off) {
+        if (g_mockExeBuffer[HUD_MOUSE_STATE_RVA + off] != 0u) {
+            extZero = false;
+            break;
+        }
+    }
+    g_v189Mock.extraButtonsZero = (g_v189Mock.calls == 1) ? extZero : (g_v189Mock.extraButtonsZero && extZero);
+    if (g_v189Mock.throwSeh) {
+        RaiseException(0xE0000002u, 0, 0, nullptr);
+    }
+}
+
+struct ScopedV189UniversalHook {
+    UniversalFn prev;
+    ScopedV189UniversalHook() : prev(g_origUniversal) { g_origUniversal = &V189_MockUniversal; }
+    ~ScopedV189UniversalHook() { g_origUniversal = prev; }
+};
+
+} // namespace
+
+static bool SubTest_V189_BuildCurvePickModesAndButtons()
+{
+    ResetMockWorldMemory();
+    BuildSync_Bind(&g_mockHost);
+    RoadSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x100, 0);
+    std::vector<BYTE> pedMgr(0x100, 0);
+    *reinterpret_cast<float*>(roadMgr.data() + NET_MGR_CURVE_OFFSET) = 45.0f;
+    *reinterpret_cast<float*>(roadMgr.data() + NET_MGR_CURVE_AUX_OFFSET) = 9.0f;
+    *reinterpret_cast<float*>(pedMgr.data() + NET_MGR_CURVE_OFFSET) = 12.0f;
+    *reinterpret_cast<float*>(pedMgr.data() + NET_MGR_CURVE_AUX_OFFSET) = 7.0f;
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_PED_MANAGER_OFFSET) = pedMgr.data();
+
+    // Dirty mouse buttons (+0x302 MMB, +0x304 RMB) read by C3D_INPUT::CommonInterfaceGetButtonDown
+    g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x302u] = 1u;
+    g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x304u] = 1u;
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 0u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 0u;
+
+    BuildSyncMsg msg = {};
+    strncpy_s(msg.typeName, "substation", _TRUNCATE);
+    msg.cursorX = 120.0f;
+    msg.cursorY = 10.0f;
+    msg.cursorZ = 240.0f;
+    msg.pickModes = 3; // bit 0 + bit 1 (0xA2E658 alias must NOT be wiped by RoadSync_ClearHover!)
+
+    g_v189Mock = {};
+    g_v189Mock.roadMgrPtr = reinterpret_cast<uintptr_t>(roadMgr.data());
+    g_v189Mock.pedMgrPtr = reinterpret_cast<uintptr_t>(pedMgr.data());
+    ScopedV189UniversalHook hook;
+
+    BuildSync_ApplyPlacementCommand(msg);
+
+    TEST_CHECK(g_v189Mock.calls >= 1);
+    TEST_CHECK(g_v189Mock.curveNormalized);
+    TEST_CHECK(g_v189Mock.pickModesPreserved);
+    TEST_CHECK(g_v189Mock.extraButtonsZero);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(roadMgr.data() + NET_MGR_CURVE_OFFSET), 45.0f, 1e-5f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(roadMgr.data() + NET_MGR_CURVE_AUX_OFFSET), 9.0f, 1e-5f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(pedMgr.data() + NET_MGR_CURVE_OFFSET), 12.0f, 1e-5f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(pedMgr.data() + NET_MGR_CURVE_AUX_OFFSET), 7.0f, 1e-5f);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x302u] == 1u);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x304u] == 1u);
+
+    // Must restore curves and extra mouse buttons even if g_origUniversal faults
+    g_v189Mock.calls = 0;
+    g_v189Mock.curveNormalized = false;
+    g_v189Mock.pickModesPreserved = false;
+    g_v189Mock.extraButtonsZero = false;
+    g_v189Mock.throwSeh = true;
+    BuildSync_ApplyPlacementCommand(msg);
+
+    TEST_CHECK(g_v189Mock.calls == 1);
+    TEST_CHECK(g_v189Mock.curveNormalized && g_v189Mock.pickModesPreserved && g_v189Mock.extraButtonsZero);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(roadMgr.data() + NET_MGR_CURVE_OFFSET), 45.0f, 1e-5f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(pedMgr.data() + NET_MGR_CURVE_OFFSET), 12.0f, 1e-5f);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x302u] == 1u);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x304u] == 1u);
+    return true;
+}
+
+static bool SubTest_V189_MidDayPriceTimerResetAndDump()
+{
+    ResetMockWorldMemory();
+    StateHash_Bind(&g_mockHost);
+
+    *reinterpret_cast<uint32_t*>(g_mockExeBuffer + 0x9E03B8u) = 7u;
+    *reinterpret_cast<uint32_t*>(g_mockExeBuffer + 0x9E0400u) = 19u;
+    *reinterpret_cast<float*>(g_mockExeBuffer + MIDDAY_PRICE_TIMER_RVA) = 1.85f;
+
+    Determinism_ResetFrameCountersForTest(g_mockExeBuffer);
+
+    TEST_CHECK(*reinterpret_cast<const uint32_t*>(g_mockExeBuffer + 0x9E03B8u) == 0u);
+    TEST_CHECK(*reinterpret_cast<const uint32_t*>(g_mockExeBuffer + 0x9E0400u) == 0u);
+    TEST_CHECK(*reinterpret_cast<const uint32_t*>(g_mockExeBuffer + MIDDAY_PRICE_TIMER_RVA) == 0u);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> resTable(3u * WORLD_RESOURCE_STRIDE, 0);
+    *reinterpret_cast<float*>(resTable.data() + 0u * WORLD_RESOURCE_STRIDE + WORLD_RESOURCE_RUB_PRICE_OFF) = 12.50f;
+    *reinterpret_cast<float*>(resTable.data() + 1u * WORLD_RESOURCE_STRIDE + WORLD_RESOURCE_RUB_PRICE_OFF) = 44.25f;
+    *reinterpret_cast<float*>(resTable.data() + 2u * WORLD_RESOURCE_STRIDE + WORLD_RESOURCE_RUB_PRICE_OFF) = 99.75f;
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
+    *reinterpret_cast<float*>(g_mockExeBuffer + MIDDAY_PRICE_TIMER_RVA) = 0.75f;
+
+    ScopedV186LogCapture cap;
+    StateHash_LogDesyncBreakdown("money ", 180);
+    TEST_CHECK(g_v186CapturedLog.find("DESYNC_DUMP[money] t=180 midDayTimer=0.750000 rubPrices(3)=[12.50000,44.25000,99.75000]") != std::string::npos);
+
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = nullptr;
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8) = nullptr;
+    return true;
+}
+
+static bool SubTest_V189_HoverNodeDemolishArming()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+
+    std::vector<BYTE> mgr(0x800, 0);
+    std::vector<BYTE> startNode(0x100, 0);
+    std::vector<BYTE> endNode(0x100, 0);
+    std::vector<BYTE> hoverNode(0x100, 0);
+
+    const float targetPos[3] = { 123.5f, 10.0f, -456.25f };
+    memcpy(hoverNode.data() + 0x04u, targetPos, sizeof(targetPos));
+    *reinterpret_cast<__int64*>(mgr.data() + 0x428u) = reinterpret_cast<__int64>(startNode.data());
+    *reinterpret_cast<__int64*>(mgr.data() + 0x430u) = reinterpret_cast<__int64>(endNode.data());
+    *reinterpret_cast<__int64*>(mgr.data() + 0x380u) = 0x12345678ll;
+    *reinterpret_cast<int*>(mgr.data() + 0x388u) = 4;
+    *reinterpret_cast<int*>(mgr.data() + 0x38Cu) = 9;
+    *(mgr.data() + 0x390u) = 0u;
+
+    const __int64 mgrPtr = reinterpret_cast<__int64>(mgr.data());
+    const __int64 hoverPtr = reinterpret_cast<__int64>(hoverNode.data());
+    TEST_CHECK(!RoadSync_TestArmHoverNodeDemolish(mgrPtr, 0));
+    TEST_CHECK(RoadSync_TestArmHoverNodeDemolish(mgrPtr, hoverPtr));
+
+    TEST_CHECK(*reinterpret_cast<const __int64*>(mgr.data() + NET_MGR_UPG_NODE_OFFSET) == hoverPtr);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(mgr.data() + 0x380u) == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(mgr.data() + 0x388u) == -1);
+    TEST_CHECK(*reinterpret_cast<const int*>(mgr.data() + 0x38Cu) == -1);
+    TEST_CHECK(*(mgr.data() + 0x390u) == 1u);
+
+    const float* sPos = reinterpret_cast<const float*>(startNode.data() + 0x04u);
+    const float* ePos = reinterpret_cast<const float*>(endNode.data() + 0x04u);
+    TEST_CHECK_NEAR(sPos[0], targetPos[0], 1e-5f);
+    TEST_CHECK_NEAR(sPos[1], targetPos[1], 1e-5f);
+    TEST_CHECK_NEAR(sPos[2], targetPos[2], 1e-5f);
+    TEST_CHECK_NEAR(ePos[0], targetPos[0], 1e-5f);
+    TEST_CHECK_NEAR(ePos[1], targetPos[1], 1e-5f);
+    TEST_CHECK_NEAR(ePos[2], targetPos[2], 1e-5f);
+
+    // Missing drag nodes must return false cleanly without mutating state
+    *reinterpret_cast<__int64*>(mgr.data() + 0x428u) = 0;
+    TEST_CHECK(!RoadSync_TestArmHoverNodeDemolish(mgrPtr, hoverPtr));
+    return true;
+}
+
+static bool SubTest_V189_C3dMeshRenderCrashGuard()
+{
+    SimPatches_Bind(&g_mockHost);
+
+    TEST_CHECK(!SimPatches_IsC3dMeshRenderSafeForTest(nullptr, 0));
+    TEST_CHECK(!SimPatches_IsC3dMeshRenderSafeForTest(reinterpret_cast<const void*>(0x1234ull), 0));
+
+    std::vector<BYTE> mesh(0x100, 0);
+    std::vector<BYTE> submeshArr(0x40, 0);
+
+    // Exact v1.8.9 C3DDLL64.dll+0xACA04 crash condition: count > 0 with null array
+    *reinterpret_cast<int*>(mesh.data() + C3D_MESH_SUBMESH_COUNT_OFFSET) = 3;
+    *reinterpret_cast<uint64_t*>(mesh.data() + C3D_MESH_SUBMESH_ARRAY_OFFSET) = 0ull;
+    TEST_CHECK(!SimPatches_IsC3dMeshRenderSafeForTest(mesh.data(), -1));
+
+    // Also unsafe when explicit submesh index p5 != -1 with null array
+    *reinterpret_cast<int*>(mesh.data() + C3D_MESH_SUBMESH_COUNT_OFFSET) = 0;
+    TEST_CHECK(!SimPatches_IsC3dMeshRenderSafeForTest(mesh.data(), 2));
+
+    // Negative count is invalid even if array pointer looks valid
+    *reinterpret_cast<int*>(mesh.data() + C3D_MESH_SUBMESH_COUNT_OFFSET) = -1;
+    *reinterpret_cast<uint64_t*>(mesh.data() + C3D_MESH_SUBMESH_ARRAY_OFFSET) = reinterpret_cast<uint64_t>(submeshArr.data());
+    TEST_CHECK(!SimPatches_IsC3dMeshRenderSafeForTest(mesh.data(), -1));
+
+    // Valid active mesh
+    *reinterpret_cast<int*>(mesh.data() + C3D_MESH_SUBMESH_COUNT_OFFSET) = 3;
+    TEST_CHECK(SimPatches_IsC3dMeshRenderSafeForTest(mesh.data(), 0));
+
+    // Valid empty mesh when p5 == -1
+    *reinterpret_cast<int*>(mesh.data() + C3D_MESH_SUBMESH_COUNT_OFFSET) = 0;
+    *reinterpret_cast<uint64_t*>(mesh.data() + C3D_MESH_SUBMESH_ARRAY_OFFSET) = 0ull;
+    TEST_CHECK(SimPatches_IsC3dMeshRenderSafeForTest(mesh.data(), -1));
+
+    // Invoking wrapper on invalid mesh must bail out cleanly without dereferencing nullptr
+    *reinterpret_cast<int*>(mesh.data() + C3D_MESH_SUBMESH_COUNT_OFFSET) = 3;
+    SimPatches_TestC3dMeshRender(mesh.data(), 0, false, false, 0, -1);
+    return true;
+}
+
+bool Test_V189DesyncAndCrashFixes()
+{
+    printf("    [V189-1: BuildSync curve/aux normalization, pickModes[1] order & 0x320 HUD buttons] ...\n"); fflush(stdout);
+    if (!SubTest_V189_BuildCurvePickModesAndButtons()) return false;
+
+    printf("    [V189-2: MIDDAY_PRICE_TIMER_RVA (0x9E0828) reset & DESYNC_DUMP[money]] ...\n"); fflush(stdout);
+    if (!SubTest_V189_MidDayPriceTimerResetAndDump()) return false;
+
+    printf("    [V189-3: RoadSync hover-only node demolition direct arming fallback] ...\n"); fflush(stdout);
+    if (!SubTest_V189_HoverNodeDemolishArming()) return false;
+
+    printf("    [V189-4: H_C3dMeshRender IAT null submesh array crash guard] ...\n"); fflush(stdout);
+    if (!SubTest_V189_C3dMeshRenderCrashGuard()) return false;
+
+    return true;
+}

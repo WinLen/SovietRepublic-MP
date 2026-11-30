@@ -758,6 +758,8 @@ def required_steps_for_profile(profile: str, resync: bool) -> Tuple[Tuple[str, s
         ])
     if resync:
         common.append(("LIVE_RESYNC", "HOST"))
+        common.append(("RESYNC_TIMER_RESET", "HOST"))
+        common.append(("RESYNC_TIMER_RESET", "CLIENT"))
     return tuple(common)
 
 

@@ -87,8 +87,10 @@ struct SmokeWorldScenarios {
     int terrainBrushPhase;
     int demolishAllPhase;
     int demolishBeforeBld;
+    bool postResyncPaidSubmitted;
 };
 
+void SmokeWorld_SetExeBase(const unsigned char* exeBase);
 void SmokeWorld_Reset(SmokeWorldScenarios* s);
 void SmokeWorld_ApplyDivergentCamerasOnce(SmokeWorldScenarios* s, bool isHost);
 void SmokeWorld_TickBlock1(SmokeWorldScenarios* s, bool isHost, bool twoStates, bool fullProfile,
@@ -97,5 +99,6 @@ void SmokeWorld_TickBlock2Roads(SmokeWorldScenarios* s, bool isHost, bool twoSta
                                 unsigned long long tick);
 void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
 void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
+void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
 
 void SmokeWorld_SubmitSetting(const float pos[3], int category, int fieldIdx, unsigned long long value);
