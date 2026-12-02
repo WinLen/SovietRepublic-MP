@@ -20,6 +20,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <system_error>
 #include <shellapi.h>
@@ -84,6 +85,8 @@ static CRITICAL_SECTION g_modLock;
 struct LocalModEntry {
     uint64_t id;
     bool     isWip;
+    bool     isDisabled;
+    bool     fromEngineMgr;
     int      itemType;
     char     title[128];
     char     folderPath[260];
@@ -96,6 +99,9 @@ struct InternalPluginEntry {
 };
 
 static ModPackMode g_packMode = MOD_PACK_HOST_ONLY;
+static ModPackMode g_sessionPackMode = MOD_PACK_HOST_ONLY;
+static bool        g_hasSessionPackMode = false;
+static bool        g_engineMgrSeen = false;
 static std::vector<LocalModEntry> g_mods;
 static std::vector<uint64_t> g_lastSaveUsedIds;
 static std::vector<InternalPluginEntry> g_plugins;
@@ -112,6 +118,28 @@ static PendingWorkshopMgrAction g_pendingMgrAction = MGR_ACTION_NONE;
 static int g_hiddenTailCount = 0;
 static std::vector<uint64_t> g_sessionAllowedIds;
 static char g_lastOfflineWarning[256] = {};
+
+// Deferred main-thread plugin override state (never patch .text from network thread)
+static bool        g_pendingPluginOverride = false;
+static bool        g_pendingPluginClear = false;
+static std::string g_pendingPluginIniDir;
+static std::string g_pendingPluginEnabledCsv;
+static std::atomic<bool> g_hasPendingMainThreadWork{false};
+
+static void UpdatePendingMainThreadWorkLocked()
+{
+    const bool any = (g_pendingMgrAction != MGR_ACTION_NONE) ||
+                     g_pendingPluginOverride || g_pendingPluginClear;
+    g_hasPendingMainThreadWork.store(any, std::memory_order_release);
+}
+
+// SOVIET64.exe v1.2.0.9 header.bin / headerE.bin section count offsets (0x4511B2..0x451BAC)
+static constexpr size_t   kHeaderBinVehCountOffset    = 0x1DCu;
+static constexpr size_t   kHeaderBinBldCountOffset    = 0x1E0u;
+static constexpr size_t   kHeaderBinScriptCountOffset = 0x204u;
+// SOVIET64.exe v1.2.0.9 WORLD running scripts vector (+0x13C70 -> script* +0xD8 -> item* +0x40F0)
+static constexpr unsigned kWorldRunningScriptsOffset    = 0x13C70u;
+static constexpr unsigned kRunningScriptWorkshopItemOff = 0xD8u;
 
 // SOVIET64.exe v1.2.0.9 (0x27AFB0 CheckOwnedDLCs): 5 owned-DLC bytes (dlc1..dlc5)
 // read by LoadBuildingTypes (0x790C), LoadVehicleTypes (0x41446F), and SpaceProgram (0x2AAFCD/0x305030).
@@ -412,6 +440,108 @@ static bool IsRepublicMpSelfId(uint64_t id)
     return id == 3834234182ULL || id == 3823543010ULL || id == 3822972914ULL;
 }
 
+static uint32_t DlcAppIdToMaskBit(uint32_t dlcAppId)
+{
+    switch (dlcAppId) {
+        case 1948180u: return 1u << 0; // dlc1: Help for Ukraine
+        case 2499360u: return 1u << 1; // dlc2: Biomes
+        case 3334790u: return 1u << 2; // dlc3: Early Start
+        case 3333420u: return 1u << 3; // dlc4: World Maps
+        case 5303130u: return 1u << 4; // dlc5: Space Program
+        default:       return 0u;
+    }
+}
+
+bool ModSync_CheckItemRequiredDlcsAllowed(const uint32_t* reqDlcAppIds, int count, uint32_t commonDlcMask)
+{
+    if (!reqDlcAppIds || count <= 0) return true;
+    for (int i = 0; i < count; ++i) {
+        const uint32_t bit = DlcAppIdToMaskBit(reqDlcAppIds[i]);
+        if (bit != 0u && (commonDlcMask & bit) == 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int SafeReadWorkshopItemRequiredDlcs(BYTE* exeBase, uint64_t workshopId, uint32_t* outAppIds, int maxOut)
+{
+    if (!exeBase || workshopId == 0 || !outAppIds || maxOut <= 0) return 0;
+    int count = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const BYTE* head = *(const BYTE* const*)(exeBase + WORKSHOP_REQ_DLC_MAP_RVA);
+        if (IsPointerLikeX64((uint64_t)(uintptr_t)head)) {
+            const BYTE* cur = *(const BYTE* const*)(head + 0x08); // _Parent (root)
+            const BYTE* lb  = head;
+            for (int depth = 0; depth < 64 && IsPointerLikeX64((uint64_t)(uintptr_t)cur); ++depth) {
+                if (*(const uint8_t*)(cur + 0x19) != 0) break; // _Isnil
+                const uint64_t key = *(const uint64_t*)(cur + 0x20);
+                if (key < workshopId) {
+                    cur = *(const BYTE* const*)(cur + 0x10); // _Right
+                } else {
+                    lb  = cur;
+                    cur = *(const BYTE* const*)(cur + 0x00); // _Left
+                }
+            }
+            if (lb != head && IsPointerLikeX64((uint64_t)(uintptr_t)lb) &&
+                *(const uint8_t*)(lb + 0x19) == 0 && *(const uint64_t*)(lb + 0x20) == workshopId) {
+                const uint32_t* vBegin = *(const uint32_t* const*)(lb + 0x30);
+                const uint32_t* vEnd   = *(const uint32_t* const*)(lb + 0x38);
+                if (IsPointerLikeX64((uint64_t)(uintptr_t)vBegin) && vEnd >= vBegin) {
+                    ptrdiff_t n = vEnd - vBegin;
+                    if (n > 0 && n <= 32) {
+                        int toCopy = ((int)n < maxOut) ? (int)n : maxOut;
+                        for (int i = 0; i < toCopy; ++i) {
+                            outAppIds[i] = vBegin[i];
+                        }
+                        count = toCopy;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        count = 0;
+    }
+    DiagLog_EndSafeSeh();
+    return count;
+}
+
+static bool SafeIsWorkshopItemAllowedByCommonDlc(BYTE* exeBase, uint64_t workshopId,
+                                                 uint32_t commonDlcMask, bool dlcMaskActive)
+{
+    if (!dlcMaskActive || !exeBase || workshopId == 0) return true;
+    uint32_t reqDlcs[32] = {};
+    int reqCount = SafeReadWorkshopItemRequiredDlcs(exeBase, workshopId, reqDlcs, 32);
+    return ModSync_CheckItemRequiredDlcsAllowed(reqDlcs, reqCount, commonDlcMask);
+}
+
+static void ConvertUtf16ToUtf8(const wchar_t* src, char* dst, size_t dstCap)
+{
+    if (!dst || dstCap == 0) return;
+    dst[0] = '\0';
+    if (!src || !src[0]) return;
+    int written = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)dstCap, nullptr, nullptr);
+    if (written <= 0) {
+        dst[0] = '\0';
+    } else {
+        dst[dstCap - 1] = '\0';
+    }
+}
+
+static uint64_t ParseWorkshopIdFromFolderStr(const char* folderStr)
+{
+    if (!folderStr || !folderStr[0]) return 0;
+    const char* p = folderStr;
+    if (_strnicmp(p, "workshop_subscribed/", 20) == 0 || _strnicmp(p, "workshop_subscribed\\", 20) == 0) {
+        p += 20;
+    } else if (_strnicmp(p, "workshop_wip/", 13) == 0 || _strnicmp(p, "workshop_wip\\", 13) == 0) {
+        p += 13;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    return _strtoui64(p, nullptr, 10);
+}
+
 static void* SafeGetEngineWorkshopMgr()
 {
     void* ptr = nullptr;
@@ -433,8 +563,8 @@ static int SafeGetWorkshopMgrCount(void* mgrPtr)
     DiagLog_BeginSafeSeh();
     __try {
         if (mgrPtr) {
-            BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + 0x00);
-            BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + 0x08);
+            BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+            BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_END_OFF);
             if (begin && end >= begin) {
                 ptrdiff_t n = end - begin;
                 if (n >= 0 && n <= 16384) result = (int)n;
@@ -447,66 +577,143 @@ static int SafeGetWorkshopMgrCount(void* mgrPtr)
     return result;
 }
 
-static bool SafeReadWorkshopMgrItem(void* mgrPtr, int index, uint64_t* idOut,
-                                    bool* isWipOut, int* typeOut, char* titleOut, size_t titleMax)
+static uint64_t SafeGetRawItemId(BYTE* item)
 {
-    bool ok = false;
+    uint64_t id = 0;
+    char folderBuf[128] = {};
     DiagLog_BeginSafeSeh();
     __try {
-        BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + 0x00);
-        BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + 0x08);
-        if (begin && begin + index < end) {
+        if (item) {
+            id = *(const uint64_t*)(item + ITEM_ID_QWORD_OFF);
+            if (id == 0) {
+                const char* fstr = (const char*)(item + ITEM_FOLDER_STR_OFF);
+                for (size_t i = 0; i + 1 < sizeof(folderBuf) && fstr[i]; ++i) {
+                    folderBuf[i] = fstr[i];
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        id = 0;
+        folderBuf[0] = '\0';
+    }
+    DiagLog_EndSafeSeh();
+    if (id == 0 && folderBuf[0]) {
+        id = ParseWorkshopIdFromFolderStr(folderBuf);
+    }
+    return id;
+}
+
+static int SafeGetRawItemType(BYTE* item)
+{
+    int t = WORKSHOP_ITEMTYPE_UNKNOWN;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (item) t = *(const int*)(item + ITEM_TYPE_OFF);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        t = WORKSHOP_ITEMTYPE_UNKNOWN;
+    }
+    DiagLog_EndSafeSeh();
+    return t;
+}
+
+static bool SafeGetRawItemDisabled(BYTE* item)
+{
+    bool disabled = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (item) disabled = (*(const uint8_t*)(item + ITEM_IS_DISABLED_OFF) != 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        disabled = false;
+    }
+    DiagLog_EndSafeSeh();
+    return disabled;
+}
+
+static bool SafeReadWorkshopMgrItem(void* mgrPtr, int index, uint64_t* idOut,
+                                    bool* isWipOut, bool* isDisabledOut, int* typeOut,
+                                    char* titleOut, size_t titleMax)
+{
+    bool ok = false;
+    uint64_t id = 0;
+    bool isWip = false;
+    bool isDisabled = false;
+    int itemType = WORKSHOP_ITEMTYPE_UNKNOWN;
+    wchar_t wname[256] = {};
+    char folderBuf[128] = {};
+
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+        BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_END_OFF);
+        if (begin && index >= 0 && begin + index < end) {
             BYTE* item = begin[index];
             if (item) {
-                WORD subWord = *(WORD*)(item + ITEM_IS_SUBSCRIBED_OFF);
-                *isWipOut = (subWord == 0);
-                *typeOut  = *(int*)(item + ITEM_TYPE_OFF);
+                const uint8_t isSub = *(const uint8_t*)(item + ITEM_IS_SUBSCRIBED_OFF);
+                const uint8_t isDis = *(const uint8_t*)(item + ITEM_IS_DISABLED_OFF);
+                isWip = (isSub == 0);
+                isDisabled = (isDis != 0);
+                itemType = *(const int*)(item + ITEM_TYPE_OFF);
+                id = *(const uint64_t*)(item + ITEM_ID_QWORD_OFF);
 
-                const char* idStr = (const char*)(item + ITEM_ID_STR_OFF);
-                uint64_t id = _strtoui64(idStr, nullptr, 10);
-                if (id == 0) id = *(uint64_t*)(item + ITEM_ID_QWORD_OFF);
-                *idOut = id;
+                const char* fstr = (const char*)(item + ITEM_FOLDER_STR_OFF);
+                for (size_t i = 0; i + 1 < sizeof(folderBuf) && fstr[i]; ++i) {
+                    folderBuf[i] = fstr[i];
+                }
 
-                const char* nameStr = (const char*)(item + ITEM_NAME_OFF);
-                strncpy_s(titleOut, titleMax, (nameStr && nameStr[0]) ? nameStr : idStr, _TRUNCATE);
-                ok = (id != 0);
+                const wchar_t* srcW = (const wchar_t*)(item + ITEM_NAME_OFF);
+                for (size_t i = 0; i + 1 < 256 && srcW[i] != L'\0'; ++i) {
+                    wname[i] = srcW[i];
+                }
+                ok = true;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
     DiagLog_EndSafeSeh();
-    return ok;
+
+    if (!ok) return false;
+    if (id == 0 && folderBuf[0]) {
+        id = ParseWorkshopIdFromFolderStr(folderBuf);
+    }
+    if (id == 0) return false;
+
+    if (idOut) *idOut = id;
+    if (isWipOut) *isWipOut = isWip;
+    if (isDisabledOut) *isDisabledOut = isDisabled;
+    if (typeOut) *typeOut = itemType;
+    if (titleOut && titleMax > 0) {
+        ConvertUtf16ToUtf8(wname, titleOut, titleMax);
+        if (!titleOut[0]) {
+            _snprintf_s(titleOut, titleMax, _TRUNCATE, isWip ? "WIP #%llu" : "Workshop #%llu",
+                        (unsigned long long)id);
+        }
+    }
+    return true;
 }
 
-static uint64_t SafeGetRawItemId(BYTE* item)
+bool ModSync_ReadWorkshopMgrItemForTest(void* mgrPtr, int index, uint64_t* idOut, bool* isWipOut,
+                                        bool* isDisabledOut, int* typeOut, char* titleOut, size_t titleMax)
 {
-    uint64_t id = 0;
+    return SafeReadWorkshopMgrItem(mgrPtr, index, idOut, isWipOut, isDisabledOut, typeOut, titleOut, titleMax);
+}
+
+// Clears SOVIET_WORKSHOP_MANAGER::uiFilteredItems (+0x18..+0x2F) so UI does not hold
+// stale pointers to hidden/reordered SOVIET_WORKSHOP_ITEM* entries.
+static void SafeClearWorkshopUiFiltered(void* mgrPtr)
+{
+    if (!mgrPtr) return;
     DiagLog_BeginSafeSeh();
     __try {
-        if (item) {
-            const char* idStr = (const char*)(item + ITEM_ID_STR_OFF);
-            id = _strtoui64(idStr, nullptr, 10);
-            if (id == 0) id = *(uint64_t*)(item + ITEM_ID_QWORD_OFF);
+        BYTE** uiBegin = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_UIFILTER_BEGIN_OFF);
+        BYTE** uiEnd   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_UIFILTER_END_OFF);
+        BYTE** uiCap   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_UIFILTER_CAP_OFF);
+        if (uiBegin && uiEnd > uiBegin && uiCap >= uiEnd && (uiEnd - uiBegin) <= 16384) {
+            *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_UIFILTER_END_OFF) = uiBegin;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        id = 0;
     }
     DiagLog_EndSafeSeh();
-    return id;
-}
-
-static int SafeGetRawItemType(BYTE* item)
-{
-    int t = -1;
-    DiagLog_BeginSafeSeh();
-    __try {
-        if (item) t = *(int*)(item + ITEM_TYPE_OFF);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        t = -1;
-    }
-    DiagLog_EndSafeSeh();
-    return t;
 }
 
 // Restores any excluded SOVIET_WORKSHOP_ITEM* pointers back into the active vector range
@@ -517,23 +724,36 @@ static void SafeRestoreWorkshopMgr(void* mgrPtr, int* ioHiddenTail)
     if (!mgrPtr || !ioHiddenTail || *ioHiddenTail <= 0) return;
     DiagLog_BeginSafeSeh();
     __try {
-        BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + 0x00);
-        BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + 0x08);
-        BYTE** cap   = *(BYTE***)((BYTE*)mgrPtr + 0x10);
+        BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+        BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_END_OFF);
+        BYTE** cap   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_CAP_OFF);
         if (begin && end >= begin && end + *ioHiddenTail <= cap) {
-            *(BYTE***)((BYTE*)mgrPtr + 0x08) = end + *ioHiddenTail;
+            *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_END_OFF) = end + *ioHiddenTail;
         }
         *ioHiddenTail = 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *ioHiddenTail = 0;
     }
     DiagLog_EndSafeSeh();
+    SafeClearWorkshopUiFiltered(mgrPtr);
+}
+
+static bool IsIdInArray(uint64_t id, const uint64_t* ids, int count)
+{
+    if (!ids || count <= 0) return false;
+    for (int k = 0; k < count; ++k) {
+        if (ids[k] == id) return true;
+    }
+    return false;
 }
 
 // Partitions and sorts the SOVIET_WORKSHOP_MANAGER vector in-place so only
-// allowedIds (plus pure text localization items) remain in [begin .. begin + kept)
-// in ascending ID order, while excluded items are preserved in [begin + kept .. begin + total).
-static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds, int allowedCount, int* ioHiddenTail)
+// allowedIds (plus pure text localization items, WORKSHOP_ITEMTYPE_TEXT == 0)
+// remain in [begin .. begin + kept) in ascending ID order, excluding disabled
+// and DLC-incompatible items, while excluded items are preserved in [kept .. total).
+static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedIds, int allowedCount,
+                                          int* ioHiddenTail, BYTE* exeBase,
+                                          uint32_t commonDlcMask, bool dlcMaskActive)
 {
     if (!mgrPtr) return 0;
     SafeRestoreWorkshopMgr(mgrPtr, ioHiddenTail);
@@ -541,8 +761,8 @@ static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds
     int result = 0;
     DiagLog_BeginSafeSeh();
     __try {
-        BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + 0x00);
-        BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + 0x08);
+        BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+        BYTE** end   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_END_OFF);
         if (begin && end > begin) {
             int total = (int)(end - begin);
             if (total > 0 && total <= 16384) {
@@ -550,18 +770,15 @@ static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds
                 for (int i = 0; i < total; ++i) {
                     BYTE* item = begin[i];
                     if (!item) continue;
-                    uint64_t id = SafeGetRawItemId(item);
-                    int itemType = SafeGetRawItemType(item);
+                    if (SafeGetRawItemDisabled(item)) continue;
 
-                    bool keep = (itemType == 4); // WORKSHOP_ITEMTYPE_TEXT (localization)
-                    if (!keep && allowedIds) {
-                        for (int k = 0; k < allowedCount; ++k) {
-                            if (allowedIds[k] == id) {
-                                keep = true;
-                                break;
-                            }
-                        }
+                    const uint64_t id = SafeGetRawItemId(item);
+                    if (!SafeIsWorkshopItemAllowedByCommonDlc(exeBase, id, commonDlcMask, dlcMaskActive)) {
+                        continue;
                     }
+                    const int itemType = SafeGetRawItemType(item);
+                    const bool keep = (itemType == WORKSHOP_ITEMTYPE_TEXT) ||
+                                      IsIdInArray(id, allowedIds, allowedCount);
                     if (keep) {
                         if (kept != i) {
                             BYTE* tmp = begin[kept];
@@ -585,7 +802,7 @@ static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds
                     begin[j + 1] = keyItem;
                 }
 
-                *(BYTE***)((BYTE*)mgrPtr + 0x08) = begin + kept;
+                *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_END_OFF) = begin + kept;
                 if (ioHiddenTail) *ioHiddenTail = total - kept;
                 result = kept;
             }
@@ -594,12 +811,82 @@ static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds
         result = -1;
     }
     DiagLog_EndSafeSeh();
+    SafeClearWorkshopUiFiltered(mgrPtr);
     return result;
+}
+
+static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds, int allowedCount, int* ioHiddenTail)
+{
+    return SafeFilterAndSortWorkshopMgrEx(mgrPtr, allowedIds, allowedCount, ioHiddenTail,
+                                          g_exeBase, g_lastAppliedDlcCommonMask, g_sessionDlcMaskApplied);
 }
 
 // ---------------------------------------------------------------------------
 // Parsing workshopconfig.ini & Save header.bin
 // ---------------------------------------------------------------------------
+
+static void ParseWorkshopConfigLine(const char* rawLine, char* titleOut, size_t titleMax, int* typeOut)
+{
+    if (!rawLine) return;
+    const char* p = rawLine;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p == '\0' || (p[0] == '/' && p[1] == '/')) return;
+
+    if (_strnicmp(p, "$ITEM_TYPE", 10) == 0 && (p[10] == ' ' || p[10] == '\t')) {
+        if (!typeOut) return;
+        const char* val = p + 10;
+        if (strstr(val, "WORKSHOP_ITEMTYPE_TEXT")) *typeOut = WORKSHOP_ITEMTYPE_TEXT;
+        else if (strstr(val, "WORKSHOP_ITEMTYPE_VEHICLESKIN")) *typeOut = WORKSHOP_ITEMTYPE_VEHICLESKIN;
+        else if (strstr(val, "WORKSHOP_ITEMTYPE_VEHICLE")) *typeOut = WORKSHOP_ITEMTYPE_VEHICLE;
+        else if (strstr(val, "WORKSHOP_ITEMTYPE_BUILDINGSKIN")) *typeOut = WORKSHOP_ITEMTYPE_BUILDINGSKIN;
+        else if (strstr(val, "WORKSHOP_ITEMTYPE_BUILDINGEDITOR_ELEMENT")) *typeOut = WORKSHOP_ITEMTYPE_BUILDINGEDITOR_ELEMENT;
+        else if (strstr(val, "WORKSHOP_ITEMTYPE_BUILDING")) *typeOut = WORKSHOP_ITEMTYPE_BUILDING;
+        else if (strstr(val, "WORKSHOP_ITEMTYPE_LANDSCAPE")) *typeOut = WORKSHOP_ITEMTYPE_LANDSCAPE;
+        else if (strstr(val, "WORKSHOP_ITEMTYPE_SCRIPT")) *typeOut = WORKSHOP_ITEMTYPE_SCRIPT;
+    } else if (_strnicmp(p, "$ITEM_NAME", 10) == 0 && (p[10] == ' ' || p[10] == '\t')) {
+        if (!titleOut || titleMax == 0) return;
+        const char* val = p + 10;
+        while (*val == ' ' || *val == '\t') ++val;
+        if (*val == '\0' || *val == '\r' || *val == '\n') return;
+
+        size_t len = 0;
+        if (*val == '"') {
+            ++val;
+            const char* q2 = strchr(val, '"');
+            len = q2 ? (size_t)(q2 - val) : strlen(val);
+            while (!q2 && len > 0 && (val[len - 1] == '\r' || val[len - 1] == '\n')) --len;
+        } else {
+            const char* comment = strstr(val, "//");
+            len = comment ? (size_t)(comment - val) : strlen(val);
+            while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+                               val[len - 1] == '\r' || val[len - 1] == '\n')) {
+                --len;
+            }
+        }
+        if (len > 0) {
+            if (len >= titleMax) len = titleMax - 1;
+            memcpy(titleOut, val, len);
+            titleOut[len] = '\0';
+        }
+    }
+}
+
+void ModSync_ParseWorkshopConfigBufferForTest(const char* text, char* titleOut, size_t titleMax, int* typeOut)
+{
+    if (!text) return;
+    const char* p = text;
+    while (*p) {
+        const char* nl = strchr(p, '\n');
+        size_t lineLen = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512] = {};
+        if (lineLen >= sizeof(line)) lineLen = sizeof(line) - 1;
+        memcpy(line, p, lineLen);
+        line[lineLen] = '\0';
+        ParseWorkshopConfigLine(line, titleOut, titleMax, typeOut);
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
 
 static void ReadWorkshopConfigBasic(const char* configPath, char* titleOut, size_t titleMax, int* typeOut)
 {
@@ -607,26 +894,7 @@ static void ReadWorkshopConfigBasic(const char* configPath, char* titleOut, size
     if (fopen_s(&f, configPath, "rb") != 0 || !f) return;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, "$ITEM_TYPE")) {
-            if (strstr(line, "WORKSHOP_ITEMTYPE_VEHICLE") && !strstr(line, "SKIN")) *typeOut = 0;
-            else if (strstr(line, "WORKSHOP_ITEMTYPE_BUILDING") && !strstr(line, "SKIN") && !strstr(line, "ELEMENT")) *typeOut = 1;
-            else if (strstr(line, "WORKSHOP_ITEMTYPE_LANDSCAPE")) *typeOut = 2;
-            else if (strstr(line, "WORKSHOP_ITEMTYPE_BUILDINGSKIN")) *typeOut = 3;
-            else if (strstr(line, "WORKSHOP_ITEMTYPE_TEXT")) *typeOut = 4;
-            else if (strstr(line, "WORKSHOP_ITEMTYPE_VEHICLESKIN")) *typeOut = 5;
-            else if (strstr(line, "WORKSHOP_ITEMTYPE_BUILDINGEDITOR_ELEMENT")) *typeOut = 6;
-            else if (strstr(line, "WORKSHOP_ITEMTYPE_SCRIPT")) *typeOut = 7;
-        } else if (strstr(line, "$ITEM_NAME")) {
-            const char* q1 = strchr(line, '"');
-            if (q1) {
-                ++q1;
-                const char* q2 = strrchr(q1, '"');
-                size_t len = q2 ? (size_t)(q2 - q1) : strlen(q1);
-                if (len > 0 && len < titleMax) {
-                    strncpy_s(titleOut, titleMax, q1, len);
-                }
-            }
-        }
+        ParseWorkshopConfigLine(line, titleOut, titleMax, typeOut);
     }
     fclose(f);
 }
@@ -641,57 +909,71 @@ static bool IsValidWorkshopModId(uint64_t id)
     return ModSync_FindLocalModFolder(id, tmp, sizeof(tmp));
 }
 
-void ModSync_ExtractHeaderBinModIdsFromBuffer(const void* data, size_t size, uint64_t* outIds, int maxOut, int* ioCount)
+static void AppendUniqueIdPod(uint64_t id, uint64_t* outIds, int maxOut, int* ioCount)
 {
-    if (!data || !outIds || maxOut <= 0 || !ioCount) return;
-    if (size < HEADER_BIN_DATA_OFFSET + HEADER_BIN_RECORD_SIZE) return;
+    if (id == 0 || !outIds || !ioCount || *ioCount >= maxOut) return;
+    for (int k = 0; k < *ioCount; ++k) {
+        if (outIds[k] == id) return;
+    }
+    outIds[(*ioCount)++] = id;
+}
 
-    const BYTE* base = (const BYTE*)data + HEADER_BIN_DATA_OFFSET;
-    size_t numRecords = (size - HEADER_BIN_DATA_OFFSET) / HEADER_BIN_RECORD_SIZE;
-    if (numRecords > 100000) numRecords = 100000;
+static void AppendUniqueValidWorkshopId(uint64_t wsId, uint64_t* outIds, int maxOut, int* ioCount)
+{
+    if (!IsValidWorkshopModId(wsId)) return;
+    AppendUniqueIdPod(wsId, outIds, maxOut, ioCount);
+}
 
+static void ParseHeaderBinAsciiRecords(const BYTE* base, size_t numRecords, uint64_t* outIds, int maxOut, int* ioCount)
+{
     for (size_t i = 0; i < numRecords; ++i) {
         const char* rec = (const char*)(base + i * HEADER_BIN_RECORD_SIZE);
         char nameBuf[104] = {};
         memcpy(nameBuf, rec, 100);
         nameBuf[100] = '\0';
-
-        const char* p = nameBuf;
-        if (_strnicmp(p, "MIRRORZ_", 8) == 0) {
-            p += 8;
-        }
-        if (_strnicmp(p, "media_soviet/", 13) == 0 || _strnicmp(p, "media_soviet\\", 13) == 0) {
-            p += 13;
-        }
-        if (_strnicmp(p, "workshop_wip/", 13) == 0 || _strnicmp(p, "workshop_wip\\", 13) == 0) {
-            p += 13;
-        } else if (_strnicmp(p, "workshop/", 9) == 0 || _strnicmp(p, "workshop\\", 9) == 0) {
-            p += 9;
-        }
-        const char* s1 = strchr(p, '/');
-        const char* s2 = strchr(p, '\\');
-        const char* slash = (!s1) ? s2 : (!s2 ? s1 : (s1 < s2 ? s1 : s2));
-        if (slash && slash > p && (slash - p) <= 20) {
-            bool allDigits = true;
-            for (const char* c = p; c < slash; ++c) {
-                if (*c < '0' || *c > '9') {
-                    allDigits = false;
-                    break;
-                }
-            }
-            if (allDigits) {
-                uint64_t wsId = _strtoui64(p, nullptr, 10);
-                if (!IsValidWorkshopModId(wsId)) continue;
-                bool exists = false;
-                for (int k = 0; k < *ioCount; ++k) {
-                    if (outIds[k] == wsId) { exists = true; break; }
-                }
-                if (!exists && *ioCount < maxOut) {
-                    outIds[(*ioCount)++] = wsId;
-                }
-            }
-        }
+        const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(nameBuf);
+        AppendUniqueValidWorkshopId(wsId, outIds, maxOut, ioCount);
     }
+}
+
+void ModSync_ExtractHeaderBinModIdsFromBuffer(const void* data, size_t size, uint64_t* outIds, int maxOut, int* ioCount)
+{
+    if (!data || !outIds || maxOut <= 0 || !ioCount) return;
+    if (size < HEADER_BIN_DATA_OFFSET) return;
+
+    const BYTE* raw = (const BYTE*)data;
+    uint32_t vehCount = 0;
+    uint32_t bldCount = 0;
+    uint32_t scriptCount = 0;
+    memcpy(&vehCount, raw + kHeaderBinVehCountOffset, sizeof(vehCount));
+    memcpy(&bldCount, raw + kHeaderBinBldCountOffset, sizeof(bldCount));
+    memcpy(&scriptCount, raw + kHeaderBinScriptCountOffset, sizeof(scriptCount));
+
+    const bool hasStructuredCounts = (bldCount > 0 || vehCount > 0 || scriptCount > 0);
+    if (hasStructuredCounts && bldCount <= 100000u && vehCount <= 100000u && scriptCount <= 100000u) {
+        const size_t asciiRecs = (size_t)bldCount + (size_t)vehCount;
+        const size_t availAscii = (size - HEADER_BIN_DATA_OFFSET) / HEADER_BIN_RECORD_SIZE;
+        const size_t recsToRead = (asciiRecs < availAscii) ? asciiRecs : availAscii;
+        ParseHeaderBinAsciiRecords(raw + HEADER_BIN_DATA_OFFSET, recsToRead, outIds, maxOut, ioCount);
+
+        const size_t scriptsOff = HEADER_BIN_DATA_OFFSET + asciiRecs * HEADER_BIN_RECORD_SIZE;
+        if (scriptCount > 0 && scriptsOff < size) {
+            const size_t availScripts = (size - scriptsOff) / sizeof(uint64_t);
+            const size_t scriptsToRead = ((size_t)scriptCount < availScripts) ? (size_t)scriptCount : availScripts;
+            for (size_t i = 0; i < scriptsToRead; ++i) {
+                uint64_t wsId = 0;
+                memcpy(&wsId, raw + scriptsOff + i * sizeof(uint64_t), sizeof(wsId));
+                AppendUniqueValidWorkshopId(wsId, outIds, maxOut, ioCount);
+            }
+        }
+        return;
+    }
+
+    // Legacy fallback when header counts are all zero (synthetic unit test buffers).
+    if (size < HEADER_BIN_DATA_OFFSET + HEADER_BIN_RECORD_SIZE) return;
+    size_t numRecords = (size - HEADER_BIN_DATA_OFFSET) / HEADER_BIN_RECORD_SIZE;
+    if (numRecords > 100000) numRecords = 100000;
+    ParseHeaderBinAsciiRecords(raw + HEADER_BIN_DATA_OFFSET, numRecords, outIds, maxOut, ioCount);
 }
 
 int ModSync_FilterAndSortWorkshopMgrForTest(void* mgrPtr, const uint64_t* allowedIds, int allowedCount, int* ioHiddenTail)
@@ -704,6 +986,14 @@ void ModSync_RestoreWorkshopMgrForTest(void* mgrPtr, int* ioHiddenTail)
     SafeRestoreWorkshopMgr(mgrPtr, ioHiddenTail);
 }
 
+static void PushUniqueValidModId(std::vector<uint64_t>& outIds, uint64_t id)
+{
+    if (!IsValidWorkshopModId(id)) return;
+    if (std::find(outIds.begin(), outIds.end(), id) == outIds.end()) {
+        outIds.push_back(id);
+    }
+}
+
 static void ExtractHeaderFileModIds(const char* headerPath, std::vector<uint64_t>& outIds)
 {
     FILE* f = nullptr;
@@ -712,36 +1002,107 @@ static void ExtractHeaderFileModIds(const char* headerPath, std::vector<uint64_t
     fseek(f, 0, SEEK_END);
     long fileSize = ftell(f);
     fseek(f, 0, SEEK_SET);
-    // header.bin / headerE.bin have a 0x260-byte header followed by 0x80-byte records.
-    if (fileSize < HEADER_BIN_DATA_OFFSET + HEADER_BIN_RECORD_SIZE) {
+    if (fileSize < HEADER_BIN_DATA_OFFSET || fileSize > 16 * 1024 * 1024) {
         fclose(f);
         return;
     }
 
-    auto pushUnique = [&](uint64_t id) {
-        if (!IsValidWorkshopModId(id)) return;
-        if (std::find(outIds.begin(), outIds.end(), id) == outIds.end())
-            outIds.push_back(id);
-    };
-
-    fseek(f, HEADER_BIN_DATA_OFFSET, SEEK_SET);
-    long numRecords = (fileSize - HEADER_BIN_DATA_OFFSET) / HEADER_BIN_RECORD_SIZE;
-    if (numRecords > 100000) numRecords = 100000;
-
-    char rec[HEADER_BIN_RECORD_SIZE];
-    for (long i = 0; i < numRecords; ++i) {
-        if (fread(rec, 1, HEADER_BIN_RECORD_SIZE, f) != HEADER_BIN_RECORD_SIZE) break;
-        uint64_t parsedId = 0;
-        int parsedCount = 0;
-        BYTE singleRecBuf[HEADER_BIN_DATA_OFFSET + HEADER_BIN_RECORD_SIZE] = {};
-        memcpy(singleRecBuf + HEADER_BIN_DATA_OFFSET, rec, HEADER_BIN_RECORD_SIZE);
-        ModSync_ExtractHeaderBinModIdsFromBuffer(singleRecBuf, sizeof(singleRecBuf), &parsedId, 1, &parsedCount);
-        if (parsedCount == 1) {
-            pushUnique(parsedId);
-        }
-    }
-
+    std::vector<BYTE> buf((size_t)fileSize);
+    size_t got = fread(buf.data(), 1, buf.size(), f);
     fclose(f);
+    if (got < HEADER_BIN_DATA_OFFSET) return;
+
+    std::vector<uint64_t> parsed(4096, 0);
+    int parsedCount = 0;
+    ModSync_ExtractHeaderBinModIdsFromBuffer(buf.data(), got, parsed.data(), (int)parsed.size(), &parsedCount);
+    for (int i = 0; i < parsedCount; ++i) {
+        PushUniqueValidModId(outIds, parsed[(size_t)i]);
+    }
+}
+
+static int SafeCollectLiveWorldWorkshopIds(BYTE* exeBase, uint64_t* outIds, int maxOut)
+{
+    if (!exeBase || !outIds || maxOut <= 0) return 0;
+    static constexpr int kMaxLiveRawIds = 512;
+    uint64_t rawIds[kMaxLiveRawIds] = {};
+    int rawCount = 0;
+
+    DiagLog_BeginSafeSeh();
+    __try {
+        // 1. Live placed buildings (VEC_BUILDINGS -> bld+BLD_TYPE_OFFSET -> typeName at +0x00)
+        BYTE** bBegin = *(BYTE***)(exeBase + VEC_BUILDINGS_BEGIN_RVA);
+        BYTE** bEnd   = *(BYTE***)(exeBase + VEC_BUILDINGS_END_RVA);
+        if (IsPointerLikeX64((uint64_t)(uintptr_t)bBegin) && bEnd > bBegin) {
+            ptrdiff_t n = bEnd - bBegin;
+            if (n > 200000) n = 200000;
+            for (ptrdiff_t i = 0; i < n && rawCount < kMaxLiveRawIds; ++i) {
+                BYTE* bld = bBegin[i];
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)bld)) continue;
+                const char* btype = *(const char* const*)(bld + BLD_TYPE_OFFSET);
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)btype)) continue;
+                char nameBuf[104] = {};
+                for (size_t k = 0; k + 1 < sizeof(nameBuf) && btype[k]; ++k) nameBuf[k] = btype[k];
+                AppendUniqueIdPod(ModSync_ParseWorkshopIdFromTypeName(nameBuf),
+                                  rawIds, kMaxLiveRawIds, &rawCount);
+            }
+        }
+        // 2. Live vehicles (VEC_VEHICLES -> veh+VEH_TYPE_PTR_OFFSET -> scriptName at +0x200)
+        BYTE** vBegin = *(BYTE***)(exeBase + VEC_VEHICLES_BEGIN_RVA);
+        BYTE** vEnd   = *(BYTE***)(exeBase + VEC_VEHICLES_END_RVA);
+        if (IsPointerLikeX64((uint64_t)(uintptr_t)vBegin) && vEnd > vBegin) {
+            ptrdiff_t n = vEnd - vBegin;
+            if (n > 200000) n = 200000;
+            for (ptrdiff_t i = 0; i < n && rawCount < kMaxLiveRawIds; ++i) {
+                BYTE* veh = vBegin[i];
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)veh)) continue;
+                const BYTE* vtype = *(const BYTE* const*)(veh + VEH_TYPE_PTR_OFFSET);
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)vtype)) continue;
+                const char* sname = (const char*)(vtype + VEH_TYPE_SCRIPT_NAME_OFFSET);
+                char nameBuf[104] = {};
+                for (size_t k = 0; k + 1 < sizeof(nameBuf) && sname[k]; ++k) nameBuf[k] = sname[k];
+                AppendUniqueIdPod(ModSync_ParseWorkshopIdFromTypeName(nameBuf),
+                                  rawIds, kMaxLiveRawIds, &rawCount);
+            }
+        }
+        // 3. Live running Workshop scripts (WORLD+0x13C70 -> script+0xD8 -> item+ITEM_ID_QWORD_OFF)
+        BYTE** sBegin = *(BYTE***)(exeBase + WORLD_RVA + kWorldRunningScriptsOffset);
+        BYTE** sEnd   = *(BYTE***)(exeBase + WORLD_RVA + kWorldRunningScriptsOffset + 8u);
+        if (IsPointerLikeX64((uint64_t)(uintptr_t)sBegin) && sEnd > sBegin) {
+            ptrdiff_t n = sEnd - sBegin;
+            if (n > 4096) n = 4096;
+            for (ptrdiff_t i = 0; i < n && rawCount < kMaxLiveRawIds; ++i) {
+                BYTE* scr = sBegin[i];
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)scr)) continue;
+                BYTE* wsItem = *(BYTE**)(scr + kRunningScriptWorkshopItemOff);
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)wsItem)) continue;
+                const uint64_t wsId = *(const uint64_t*)(wsItem + ITEM_ID_QWORD_OFF);
+                AppendUniqueIdPod(wsId, rawIds, kMaxLiveRawIds, &rawCount);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+
+    int validCount = 0;
+    for (int i = 0; i < rawCount && validCount < maxOut; ++i) {
+        AppendUniqueValidWorkshopId(rawIds[i], outIds, maxOut, &validCount);
+    }
+    return validCount;
+}
+
+int ModSync_CollectLiveWorldWorkshopIdsForTest(unsigned char* exeBase, uint64_t* outIds, int maxOut)
+{
+    return SafeCollectLiveWorldWorkshopIds(exeBase, outIds, maxOut);
+}
+
+static void InspectLiveWorldModsInternal(std::vector<uint64_t>& outIds)
+{
+    if (!g_exeBase || !SaveSync_IsWorldLoaded()) return;
+    std::vector<uint64_t> liveIds(512, 0);
+    int n = SafeCollectLiveWorldWorkshopIds(g_exeBase, liveIds.data(), (int)liveIds.size());
+    for (int i = 0; i < n; ++i) {
+        PushUniqueValidModId(outIds, liveIds[(size_t)i]);
+    }
 }
 
 static void InspectSaveModsInternal(const char* saveDir, std::vector<uint64_t>& outIds)
@@ -769,12 +1130,119 @@ static void InspectSaveModsInternal(const char* saveDir, std::vector<uint64_t>& 
 }
 
 // ---------------------------------------------------------------------------
-// Hook_WorkshopRefresh (RVA 0x8407C0)
+// Hook_WorkshopRefresh (RVA 0x8824A0)
 // ---------------------------------------------------------------------------
 
-static void CatalogFromEngineManager(void* mgrPtr)
+struct HiddenTailInfo {
+    uint64_t id;
+    int      itemType;
+    bool     isDisabled;
+};
+
+static int SafeReadHiddenTailItems(void* mgrPtr, int kept, int hiddenTail, HiddenTailInfo* outBuf, int maxOut)
 {
+    if (!mgrPtr || kept < 0 || hiddenTail <= 0 || !outBuf || maxOut <= 0) return 0;
+    int logged = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** begin = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+        BYTE** cap   = *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_CAP_OFF);
+        if (begin && begin + kept + hiddenTail <= cap) {
+            for (int i = 0; i < hiddenTail && logged < maxOut; ++i) {
+                BYTE* item = begin[kept + i];
+                if (!item) continue;
+                outBuf[logged].id = SafeGetRawItemId(item);
+                outBuf[logged].itemType = SafeGetRawItemType(item);
+                outBuf[logged].isDisabled = SafeGetRawItemDisabled(item);
+                ++logged;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    return logged;
+}
+
+static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, int hiddenTail)
+{
+    if (kept < 0) {
+        Logf("republicmp  MOD_SYNC: ERROR SafeFilterAndSortWorkshopMgr failed with SEH exception (before=%d, allowed=%zu)",
+             before, g_sessionAllowedIds.size());
+        DiagLog_Printf("MOD_SYNC", "ERROR SafeFilterAndSortWorkshopMgr SEH failure (before=%d, allowed=%zu)",
+                       before, g_sessionAllowedIds.size());
+        return;
+    }
+
+    Logf("republicmp  MOD_SYNC: filtered SOVIET_WORKSHOP_MANAGER for Co-op session (%d -> %d items, hidden=%d, allowed=%zu)",
+         before, kept, hiddenTail, g_sessionAllowedIds.size());
+
+    if (!mgrPtr) return;
+
+    // Collect kept IDs to detect any allowed IDs missing from engine manager.
+    std::vector<uint64_t> keptIds;
+    keptIds.reserve(kept > 0 ? (size_t)kept : 0u);
+    for (int i = 0; i < kept; ++i) {
+        uint64_t id = 0;
+        if (SafeReadWorkshopMgrItem(mgrPtr, i, &id, nullptr, nullptr, nullptr, nullptr, 0)) {
+            keptIds.push_back(id);
+        }
+    }
+
+    if (!g_sessionAllowedIds.empty()) {
+        std::string missingStr;
+        int missingCnt = 0;
+        for (uint64_t reqId : g_sessionAllowedIds) {
+            if (std::find(keptIds.begin(), keptIds.end(), reqId) == keptIds.end()) {
+                if (missingCnt < 10) {
+                    if (!missingStr.empty()) missingStr += ",";
+                    char num[32] = {};
+                    _snprintf_s(num, sizeof(num), _TRUNCATE, "%llu", (unsigned long long)reqId);
+                    missingStr += num;
+                }
+                ++missingCnt;
+            }
+        }
+        if (missingCnt > 0) {
+            Logf("republicmp  MOD_SYNC: WARNING engine SOVIET_WORKSHOP_MANAGER missing %d/%zu allowed mod(s): [%s%s]",
+                 missingCnt, g_sessionAllowedIds.size(), missingStr.c_str(), missingCnt > 10 ? ",..." : "");
+            DiagLog_Printf("MOD_SYNC", "WARNING engine manager missing %d/%zu allowed mod(s): [%s%s]",
+                           missingCnt, g_sessionAllowedIds.size(), missingStr.c_str(), missingCnt > 10 ? ",..." : "");
+        }
+    }
+
+    if (hiddenTail > 0) {
+        HiddenTailInfo hidden[10] = {};
+        const int logged = SafeReadHiddenTailItems(mgrPtr, kept, hiddenTail, hidden, 10);
+        if (logged > 0) {
+            std::string hiddenStr;
+            for (int i = 0; i < logged; ++i) {
+                char tok[48] = {};
+                _snprintf_s(tok, sizeof(tok), _TRUNCATE, "%llu(t=%d,dis=%d)",
+                            (unsigned long long)hidden[i].id, hidden[i].itemType,
+                            hidden[i].isDisabled ? 1 : 0);
+                if (!hiddenStr.empty()) hiddenStr += ",";
+                hiddenStr += tok;
+            }
+            DiagLog_Printf("MOD_SYNC", "Hidden %d item(s) (first %d): [%s%s]",
+                           hiddenTail, logged, hiddenStr.c_str(), hiddenTail > 10 ? ",..." : "");
+        }
+    }
+}
+
+static void CatalogFromEngineManagerLocked(void* mgrPtr, bool fromRefreshHook)
+{
+    if (!mgrPtr) return;
+
     int count = SafeGetWorkshopMgrCount(mgrPtr);
+    if (fromRefreshHook || count > 0) {
+        g_engineMgrSeen = true;
+    }
+
+    // Remove previously cataloged engine items so unsubscribed/removed items do not linger.
+    g_mods.erase(std::remove_if(g_mods.begin(), g_mods.end(),
+                                [](const LocalModEntry& m) { return m.fromEngineMgr; }),
+                 g_mods.end());
+
     if (count <= 0) return;
 
     const bool ugcOnline = ModSync_IsSteamUgcOnline();
@@ -784,36 +1252,45 @@ static void CatalogFromEngineManager(void* mgrPtr)
     for (int i = 0; i < count; ++i) {
         uint64_t id = 0;
         bool isWip = false;
-        int itemType = 1;
+        bool isDisabled = false;
+        int itemType = WORKSHOP_ITEMTYPE_UNKNOWN;
         char title[128] = {};
-        if (!SafeReadWorkshopMgrItem(mgrPtr, i, &id, &isWip, &itemType, title, sizeof(title)))
+        if (!SafeReadWorkshopMgrItem(mgrPtr, i, &id, &isWip, &isDisabled, &itemType, title, sizeof(title)))
             continue;
         if (!IsValidWorkshopModId(id))
             continue;
 
-        bool exists = false;
-        for (const auto& m : g_mods) {
-            if (m.id == id) { exists = true; break; }
-        }
-        if (!exists) {
-            LocalModEntry e = {};
-            e.id = id;
-            e.isWip = isWip;
-            e.itemType = itemType;
-            strncpy_s(e.title, sizeof(e.title), title, _TRUNCATE);
-            if (!ModSync_FindLocalModFolder(id, e.folderPath, sizeof(e.folderPath))) {
-                if (isWip && rootDir[0]) {
-                    _snprintf_s(e.folderPath, sizeof(e.folderPath), _TRUNCATE,
-                                "%s\\media_soviet\\workshop_wip\\%llu", rootDir, (unsigned long long)id);
-                } else if (!isWip && ugcOnline && VerifySteamUgcActiveLocked()) {
-                    uint64_t sz = 0;
-                    uint32_t ts = 0;
-                    char folder[MAX_PATH] = {};
-                    if (pUGC_GetItemInstallInfo(s_pSteamUGC, id, &sz, folder, sizeof(folder), &ts)) {
-                        strncpy_s(e.folderPath, sizeof(e.folderPath), folder, _TRUNCATE);
-                    }
+        LocalModEntry e = {};
+        e.id = id;
+        e.isWip = isWip;
+        e.isDisabled = isDisabled;
+        e.fromEngineMgr = true;
+        e.itemType = itemType;
+        strncpy_s(e.title, sizeof(e.title), title, _TRUNCATE);
+        if (!ModSync_FindLocalModFolder(id, e.folderPath, sizeof(e.folderPath))) {
+            if (isWip && rootDir[0]) {
+                _snprintf_s(e.folderPath, sizeof(e.folderPath), _TRUNCATE,
+                            "%s\\media_soviet\\workshop_wip\\%llu", rootDir, (unsigned long long)id);
+            } else if (!isWip && rootDir[0]) {
+                _snprintf_s(e.folderPath, sizeof(e.folderPath), _TRUNCATE,
+                            "%s\\media_soviet\\workshop_subscribed\\%llu", rootDir, (unsigned long long)id);
+            }
+            if (!e.folderPath[0] && !isWip && ugcOnline && VerifySteamUgcActiveLocked()) {
+                uint64_t sz = 0;
+                uint32_t ts = 0;
+                char folder[MAX_PATH] = {};
+                if (pUGC_GetItemInstallInfo(s_pSteamUGC, id, &sz, folder, sizeof(folder), &ts)) {
+                    strncpy_s(e.folderPath, sizeof(e.folderPath), folder, _TRUNCATE);
                 }
             }
+        }
+
+        // Replace any non-engine entry for the same ID so engine manager stays authoritative.
+        auto existing = std::find_if(g_mods.begin(), g_mods.end(),
+                                     [id](const LocalModEntry& m) { return m.id == id; });
+        if (existing != g_mods.end()) {
+            *existing = e;
+        } else {
             g_mods.push_back(e);
         }
     }
@@ -822,7 +1299,8 @@ static void CatalogFromEngineManager(void* mgrPtr)
 static bool g_inWorkshopRefreshHook = false;
 static bool g_rebuildHostActiveOnRefresh = false;
 static std::vector<uint64_t> g_pendingHostSaveIds;
-static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, std::vector<uint64_t>& outActiveIds);
+static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, std::vector<uint64_t>& outActiveIds,
+                                         uint32_t commonDlcMask, bool dlcMaskActive);
 
 static bool IsWorldLoadPending()
 {
@@ -836,8 +1314,21 @@ static bool IsWorldLoadPending()
 
 static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip, bool a4)
 {
+    // Guard against mid-session Steam OnItemInstalled (0x883156) calling RefreshItems
+    // while a live co-op world is running (including Waiting Lobby and Host Missing-Mod Modal):
+    // freeing SOVIET_WORKSHOP_ITEM* causes UAF on LoadScenarioScripts / runningScripts.bin raw pointers!
+    if (!IsWorldLoadPending() && SaveSync_IsWorldLoaded() &&
+        (Determinism_IsActive() || SaveSync_GetState() != SESSION_IDLE || ModSync_IsDownloadModalForHost())) {
+        Logf("republicmp  MOD_SYNC: blocked mid-session SOVIET_WORKSHOP_MANAGER::RefreshItems while world is active");
+        DiagLog_Printf("MOD_SYNC", "Blocked mid-session RefreshItems while world is active (prevents script UAF)");
+        return;
+    }
+
     if (!g_inWorkshopRefreshHook && IsWorldLoadPending()) {
         g_inWorkshopRefreshHook = true;
+        // Arm Co-op config.ini Workshop override BEFORE o_workshopRefresh (0x88258E/0x8829BF)
+        // and InitGameWorld (0x2AA161..0x2AAAD8), both of which read those keys before HookedLoadWorld.
+        Determinism_BeginCoopWorkshopConfigOverrideForLoad(g_exeBase, Determinism_IsCoopWorldLoadPending());
         ModSync_SanitizeEarlyStartYearOnSaveLoad(g_exeBase);
         SyncEngineDlcMaskFromSession();
         TwoStates_BeforeAnyWorldLoad();
@@ -850,14 +1341,18 @@ static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip
     SafeRestoreWorkshopMgr(thisPtr, &g_hiddenTailCount);
     UnlockMods();
 
-    o_workshopRefresh(thisPtr, a2, skipWip, a4);
+    if (o_workshopRefresh) {
+        o_workshopRefresh(thisPtr, a2, skipWip, a4);
+    }
 
     LockMods();
     g_pendingMgrAction = MGR_ACTION_NONE;
-    CatalogFromEngineManager(thisPtr);
+    UpdatePendingMainThreadWorkLocked();
+    CatalogFromEngineManagerLocked(thisPtr, true);
     if (g_rebuildHostActiveOnRefresh) {
         g_rebuildHostActiveOnRefresh = false;
-        BuildHostActiveModListLocked(g_pendingHostSaveIds, g_sessionAllowedIds);
+        BuildHostActiveModListLocked(g_pendingHostSaveIds, g_sessionAllowedIds,
+                                     g_lastAppliedDlcCommonMask, g_sessionDlcMaskApplied);
         g_pendingHostSaveIds.clear();
     }
 
@@ -868,10 +1363,17 @@ static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip
             g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
             (int)g_sessionAllowedIds.size(),
             &g_hiddenTailCount);
-        Logf("republicmp  MOD_SYNC: filtered SOVIET_WORKSHOP_MANAGER for Co-op session (%d -> %d items, hidden=%d, allowed=%zu)",
-             before, kept, g_hiddenTailCount, g_sessionAllowedIds.size());
+        LogWorkshopFilterResultLocked(thisPtr, before, kept, g_hiddenTailCount);
     }
     UnlockMods();
+}
+
+void ModSync_InvokeWorkshopRefreshForTest(void* mgrPtr, void (__fastcall* mockRefresh)(void*, bool, bool, bool))
+{
+    Fn_WorkshopRefresh prev = o_workshopRefresh;
+    o_workshopRefresh = mockRefresh;
+    Hook_WorkshopRefresh(mgrPtr, false, false, false);
+    o_workshopRefresh = prev;
 }
 
 // ---------------------------------------------------------------------------
@@ -912,7 +1414,9 @@ static void ScanSubscribedUgcModsLocked()
             LocalModEntry e = {};
             e.id = id;
             e.isWip = false;
-            e.itemType = 1;
+            e.isDisabled = false;
+            e.fromEngineMgr = false;
+            e.itemType = WORKSHOP_ITEMTYPE_UNKNOWN;
             _snprintf_s(e.title, sizeof(e.title), _TRUNCATE, "Workshop #%llu", (unsigned long long)id);
             strncpy_s(e.folderPath, sizeof(e.folderPath), folder, _TRUNCATE);
             ReadWorkshopConfigBasic(cfgPath, e.title, sizeof(e.title), &e.itemType);
@@ -942,15 +1446,17 @@ static void ScanWorkshopFolderIntoCatalogLocked(const std::filesystem::path& fol
         errno = 0;
         uint64_t id = _strtoui64(folderName.c_str(), &endPtr, 10);
         if (errno == ERANGE || !endPtr || *endPtr != '\0') continue;
-        if (id == 0 || IsRepublicMpSelfId(id) || CatalogContainsModLocked(id)) continue;
+        if (!IsValidWorkshopModId(id) || CatalogContainsModLocked(id)) continue;
 
         std::filesystem::path cfgFs = entry.path() / "workshopconfig.ini";
-        if (!isWip && !std::filesystem::is_regular_file(cfgFs, ec)) continue;
+        if (!std::filesystem::is_regular_file(cfgFs, ec)) continue;
 
         LocalModEntry e = {};
         e.id = id;
         e.isWip = isWip;
-        e.itemType = 1;
+        e.isDisabled = false;
+        e.fromEngineMgr = false;
+        e.itemType = WORKSHOP_ITEMTYPE_UNKNOWN;
         _snprintf_s(e.title, sizeof(e.title), _TRUNCATE, isWip ? "WIP #%llu" : "Workshop #%llu",
                     (unsigned long long)id);
         strncpy_s(e.folderPath, sizeof(e.folderPath), entry.path().string().c_str(), _TRUNCATE);
@@ -966,15 +1472,23 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
     char rootDir[MAX_PATH] = {};
     GetExeRootDir(rootDir, sizeof(rootDir));
 
-    // 1. Scan latest Co-op save for used Workshop IDs
+    // 1. Scan latest Co-op save for UI preview counter (never used as fallback for New Game!)
     g_lastSaveUsedIds.clear();
     if (rootDir[0]) {
         char lastName[128] = {};
         if (TwoStates_GetLatestCoopSaveName(lastName, sizeof(lastName)) && lastName[0]) {
-            char candidate[MAX_PATH];
-            _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, lastName);
-            if (GetFileAttributesA(candidate) == INVALID_FILE_ATTRIBUTES) {
+            const bool bankMounted = TwoStates_IsCoopBankMounted();
+            char candidate[MAX_PATH] = {};
+            if (bankMounted) {
                 _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\media_soviet\\save\\%s", rootDir, lastName);
+                if (GetFileAttributesA(candidate) == INVALID_FILE_ATTRIBUTES) {
+                    _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, lastName);
+                }
+            } else {
+                _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, lastName);
+                if (GetFileAttributesA(candidate) == INVALID_FILE_ATTRIBUTES) {
+                    _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\media_soviet\\save\\%s", rootDir, lastName);
+                }
             }
             if (GetFileAttributesA(candidate) != INVALID_FILE_ATTRIBUTES) {
                 InspectSaveModsInternal(candidate, g_lastSaveUsedIds);
@@ -982,31 +1496,53 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
         }
     }
 
-    // 2. Refresh Workshop & WIP catalog
-    g_mods.clear();
+    // 2. Refresh Workshop catalog.
+    // SOVIET_WORKSHOP_MANAGER is authoritative when observed; when allowEngineMgr=false
+    // (background handshake thread), NEVER wipe already-cataloged engine items!
+    const bool ugcOnline = ModSync_IsSteamUgcOnline();
     if (allowEngineMgr) {
+        g_mods.clear();
         if (void* mgrPtr = SafeGetEngineWorkshopMgr()) {
             SafeRestoreWorkshopMgr(mgrPtr, &g_hiddenTailCount);
-            CatalogFromEngineManager(mgrPtr);
+            CatalogFromEngineManagerLocked(mgrPtr, false);
             if (g_sessionFilterActive) {
-                SafeFilterAndSortWorkshopMgr(
+                int before = SafeGetWorkshopMgrCount(mgrPtr);
+                int kept = SafeFilterAndSortWorkshopMgr(
                     mgrPtr,
                     g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
                     (int)g_sessionAllowedIds.size(),
                     &g_hiddenTailCount);
+                LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
             }
             g_pendingMgrAction = MGR_ACTION_NONE;
+            UpdatePendingMainThreadWorkLocked();
+        } else {
+            g_engineMgrSeen = false;
         }
+    } else if (!g_engineMgrSeen) {
+        // Keep test-injected catalog entries only when neither engine nor disk/Steam is replacing;
+        // rebuild non-engine catalog from SteamUGC / disk.
+        g_mods.clear();
     }
 
-    // Scan SteamUGC if online, plus all 3 local disk paths (works completely Steam-free)
-    ScanSubscribedUgcModsLocked();
-    if (rootDir[0]) {
-        std::filesystem::path rootPath(rootDir);
-        ScanWorkshopFolderIntoCatalogLocked(rootPath / "media_soviet" / "workshop_wip", true);
-        ScanWorkshopFolderIntoCatalogLocked(rootPath / "media_soviet" / "workshop", false);
-        ScanWorkshopFolderIntoCatalogLocked(
-            (rootPath / ".." / ".." / "workshop" / "content" / "784150").lexically_normal(), false);
+    if (!g_engineMgrSeen) {
+        if (ugcOnline) {
+            // Online: only real Steam-subscribed items + engine workshop_subscribed folder;
+            // NEVER dump orphaned ../../workshop/content/784150 or workshop_wip into Host manifest!
+            ScanSubscribedUgcModsLocked();
+            if (rootDir[0]) {
+                std::filesystem::path rootPath(rootDir);
+                ScanWorkshopFolderIntoCatalogLocked(rootPath / "media_soviet" / "workshop_subscribed", false);
+            }
+        } else if (rootDir[0]) {
+            // Offline Steam-free LAN: scan local engine & Steam content folders.
+            std::filesystem::path rootPath(rootDir);
+            ScanWorkshopFolderIntoCatalogLocked(rootPath / "media_soviet" / "workshop_subscribed", false);
+            ScanWorkshopFolderIntoCatalogLocked(rootPath / "media_soviet" / "workshop", false);
+            ScanWorkshopFolderIntoCatalogLocked(
+                (rootPath / ".." / ".." / "workshop" / "content" / "784150").lexically_normal(), false);
+            ScanWorkshopFolderIntoCatalogLocked(rootPath / "media_soviet" / "workshop_wip", true);
+        }
     }
 
     // 3. Refresh TesmioLoader plugins (for transparent ini sync if any are enabled in tesmioloader.ini)
@@ -1026,14 +1562,19 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
         }
     }
 
-    DiagLog_Printf("MOD_SYNC", "Catalog refreshed: %zu Workshop/WIP mod(s), %zu used in latest save",
-                   g_mods.size(), g_lastSaveUsedIds.size());
+    DiagLog_Printf("MOD_SYNC", "Catalog refreshed (engineAuth=%d, ugcOnline=%d): %zu mod(s), %zu used in latest save",
+                   g_engineMgrSeen ? 1 : 0, ugcOnline ? 1 : 0, g_mods.size(), g_lastSaveUsedIds.size());
     UnlockMods();
 }
 
 void ModSync_RefreshCatalog()
 {
     ModSync_RefreshCatalogInternal(true);
+}
+
+void ModSync_RequestCatalogRefresh()
+{
+    ModSync_RefreshCatalogInternal(false);
 }
 
 void ModSync_Init()
@@ -1052,19 +1593,27 @@ void ModSync_Init()
     }
 }
 
+static bool IsValidPackModeValue(int mode)
+{
+    return mode == (int)MOD_PACK_HOST_ONLY ||
+           mode == (int)MOD_PACK_SAVE_ONLY ||
+           mode == (int)MOD_PACK_VANILLA_ONLY;
+}
+
 ModPackMode ModSync_GetPackMode()
 {
     LockMods();
-    ModPackMode mode = g_packMode;
+    ModPackMode mode = (g_sessionFilterActive && g_hasSessionPackMode) ? g_sessionPackMode : g_packMode;
     UnlockMods();
     return mode;
 }
 
 void ModSync_SetPackMode(ModPackMode mode)
 {
-    if (mode != MOD_PACK_HOST_ONLY && mode != MOD_PACK_SAVE_ONLY) mode = MOD_PACK_HOST_ONLY;
+    if (!IsValidPackModeValue((int)mode)) mode = MOD_PACK_HOST_ONLY;
     LockMods();
     g_packMode = mode;
+    g_hasSessionPackMode = false;
     UnlockMods();
     DiagLog_Printf("MOD_SYNC", "Server ModPackMode changed to %d", (int)mode);
     TwoStates_SaveSettings();
@@ -1073,7 +1622,10 @@ void ModSync_SetPackMode(ModPackMode mode)
 void ModSync_CyclePackMode()
 {
     LockMods();
-    ModPackMode next = (g_packMode == MOD_PACK_HOST_ONLY) ? MOD_PACK_SAVE_ONLY : MOD_PACK_HOST_ONLY;
+    ModPackMode next = MOD_PACK_HOST_ONLY;
+    if (g_packMode == MOD_PACK_HOST_ONLY) next = MOD_PACK_SAVE_ONLY;
+    else if (g_packMode == MOD_PACK_SAVE_ONLY) next = MOD_PACK_VANILLA_ONLY;
+    else next = MOD_PACK_HOST_ONLY;
     UnlockMods();
     ModSync_SetPackMode(next);
 }
@@ -1088,14 +1640,26 @@ int ModSync_GetModCount()
 
 int ModSync_GetActiveServerModCount()
 {
+    std::vector<uint64_t> liveWorldIds;
+    bool useLiveWorld = false;
+    if (SaveSync_GetState() == SESSION_IDLE && SaveSync_IsWorldLoaded() &&
+        ModSync_GetPackMode() == MOD_PACK_SAVE_ONLY) {
+        InspectLiveWorldModsInternal(liveWorldIds);
+        useLiveWorld = true;
+    }
+
     LockMods();
     int count = 0;
     if (g_sessionFilterActive) {
         count = (int)g_sessionAllowedIds.size();
-    } else if (g_packMode == MOD_PACK_SAVE_ONLY) {
-        count = (int)g_lastSaveUsedIds.size();
+    } else if (g_packMode == MOD_PACK_VANILLA_ONLY) {
+        count = 0;
     } else {
-        count = (int)g_mods.size();
+        const std::vector<uint64_t>& saveRef =
+            (useLiveWorld && g_packMode == MOD_PACK_SAVE_ONLY) ? liveWorldIds : g_lastSaveUsedIds;
+        std::vector<uint64_t> activeIds;
+        BuildHostActiveModListLocked(saveRef, activeIds, 0xFFFFFFFFu, false);
+        count = (int)activeIds.size();
     }
     UnlockMods();
     return count;
@@ -1106,7 +1670,7 @@ void ModSync_LoadSettingsFromIni(const char* iniPath)
     if (!iniPath || !iniPath[0]) return;
     LockMods();
     int mode = GetPrivateProfileIntA("mods", "auto_sync_mode", (int)MOD_PACK_HOST_ONLY, iniPath);
-    if (mode != (int)MOD_PACK_HOST_ONLY && mode != (int)MOD_PACK_SAVE_ONLY) mode = (int)MOD_PACK_HOST_ONLY;
+    if (!IsValidPackModeValue(mode)) mode = (int)MOD_PACK_HOST_ONLY;
     g_packMode = (ModPackMode)mode;
     DiagLog_Printf("MOD_SYNC", "Loaded settings from [%s]: auto_sync_mode=%d", iniPath, (int)g_packMode);
     UnlockMods();
@@ -1129,7 +1693,7 @@ void ModSync_SaveSettingsToIni(const char* iniPath)
 #pragma pack(push, 1)
 struct WireModManifestHeader {
     char     magic[8];       // "RPMPMOD3"
-    uint32_t packMode;       // ModPackMode (0=HostOnly, 1=SaveOnly)
+    uint32_t packMode;       // ModPackMode (0=HostOnly, 1=SaveOnly, 2=VanillaOnly)
     uint32_t modCount;       // Number of WireModEntry records from Host
     uint32_t pluginCount;    // Number of WirePluginIniHeader records from Host
     char     enabledPluginsCsv[256];
@@ -1176,6 +1740,25 @@ static bool TryCopyPathChecked(const std::string& src, char* outPath, size_t out
     return true;
 }
 
+bool ModSync_IsUgcStateInstalledAndCurrent(uint32_t ugcItemState)
+{
+    return (ugcItemState & k_EItemStateSubscribed) != 0 &&
+           (ugcItemState & k_EItemStateInstalled) != 0 &&
+           (ugcItemState & k_EItemStateNeedsUpdate) == 0;
+}
+
+static bool IsUgcItemNeedsUpdateSafe(uint64_t workshopId)
+{
+    LockMods();
+    bool needsUpdate = false;
+    if (VerifySteamUgcActiveLocked()) {
+        uint32_t st = pUGC_GetItemState(s_pSteamUGC, workshopId);
+        needsUpdate = (st & k_EItemStateNeedsUpdate) != 0;
+    }
+    UnlockMods();
+    return needsUpdate;
+}
+
 static bool TryFindUgcInstallFolder(uint64_t workshopId, char* outPath, size_t outPathCap)
 {
     LockMods();
@@ -1184,7 +1767,7 @@ static bool TryFindUgcInstallFolder(uint64_t workshopId, char* outPath, size_t o
         return false;
     }
     uint32_t st = pUGC_GetItemState(s_pSteamUGC, workshopId);
-    if ((st & k_EItemStateInstalled) == 0) {
+    if (!ModSync_IsUgcStateInstalledAndCurrent(st)) {
         UnlockMods();
         return false;
     }
@@ -1208,10 +1791,21 @@ static bool IsUgcItemInstalledSafe(uint64_t workshopId)
     bool installed = false;
     if (VerifySteamUgcActiveLocked()) {
         uint32_t st = pUGC_GetItemState(s_pSteamUGC, workshopId);
-        installed = (st & k_EItemStateInstalled) != 0;
+        installed = ModSync_IsUgcStateInstalledAndCurrent(st);
     }
     UnlockMods();
     return installed;
+}
+
+static bool HasEngineSubscribedFolder(uint64_t workshopId)
+{
+    if (workshopId == 0) return false;
+    char rootDir[MAX_PATH] = {};
+    if (!GetExeRootDir(rootDir, sizeof(rootDir)) || !rootDir[0]) return false;
+    char idStr[32] = {};
+    _snprintf_s(idStr, sizeof(idStr), _TRUNCATE, "%llu", (unsigned long long)workshopId);
+    std::filesystem::path subDir = std::filesystem::path(rootDir) / "media_soviet" / "workshop_subscribed" / idStr;
+    return IsRegularFile(subDir / "workshopconfig.ini");
 }
 
 static bool FindLocalModFolderAtRootEx(uint64_t workshopId, const char* exeDir, bool ugcOnline,
@@ -1221,6 +1815,9 @@ static bool FindLocalModFolderAtRootEx(uint64_t workshopId, const char* exeDir, 
     if (isWipOut) *isWipOut = false;
     if (workshopId == 0 || !outPath || outPathCap == 0) return false;
 
+    std::filesystem::path rootPath;
+    char idStr[32] = {};
+    bool hasRoot = false;
     if (exeDir && exeDir[0]) {
         std::string cleanRoot(exeDir);
         while (!cleanRoot.empty() && (cleanRoot.back() == '\\' || cleanRoot.back() == '/')) {
@@ -1228,34 +1825,37 @@ static bool FindLocalModFolderAtRootEx(uint64_t workshopId, const char* exeDir, 
             cleanRoot.pop_back();
         }
         if (!cleanRoot.empty()) {
-            std::filesystem::path rootPath(cleanRoot);
-            char idStr[32] = {};
+            rootPath = std::filesystem::path(cleanRoot);
             _snprintf_s(idStr, sizeof(idStr), _TRUNCATE, "%llu", (unsigned long long)workshopId);
-
-            struct Candidate {
-                std::filesystem::path dir;
-                bool isWip;
-            };
-            const Candidate kCandidates[3] = {
-                { rootPath / "media_soviet" / "workshop_wip" / idStr, true },
-                { rootPath / "media_soviet" / "workshop" / idStr, false },
-                { (rootPath / ".." / ".." / "workshop" / "content" / "784150" / idStr).lexically_normal(), false },
-            };
-            for (const auto& cand : kCandidates) {
-                if (IsRegularFile(cand.dir / "workshopconfig.ini")) {
-                    if (!TryCopyPathChecked(cand.dir.string(), outPath, outPathCap)) {
-                        return false;
-                    }
-                    if (isWipOut) *isWipOut = cand.isWip;
-                    return true;
-                }
-            }
+            hasRoot = true;
         }
     }
 
+    auto tryDir = [&](const std::filesystem::path& dir, bool isWip) -> bool {
+        if (IsRegularFile(dir / "workshopconfig.ini")) {
+            if (!TryCopyPathChecked(dir.string(), outPath, outPathCap)) {
+                return false;
+            }
+            if (isWipOut) *isWipOut = isWip;
+            return true;
+        }
+        return false;
+    };
+
+    // Always prefer non-WIP subscribed/installed sources over media_soviet/workshop_wip!
+    if (hasRoot) {
+        if (tryDir(rootPath / "media_soviet" / "workshop_subscribed" / idStr, false)) return true;
+        if (tryDir(rootPath / "media_soviet" / "workshop" / idStr, false)) return true;
+    }
     if (ugcOnline && TryFindUgcInstallFolder(workshopId, outPath, outPathCap)) {
         if (isWipOut) *isWipOut = false;
         return true;
+    }
+    if (hasRoot) {
+        if (tryDir((rootPath / ".." / ".." / "workshop" / "content" / "784150" / idStr).lexically_normal(), false)) {
+            return true;
+        }
+        if (tryDir(rootPath / "media_soviet" / "workshop_wip" / idStr, true)) return true;
     }
     return false;
 }
@@ -1282,39 +1882,213 @@ static bool FindLocalModFolder(uint64_t id, char* outFolder, size_t outSize, boo
                                        ModSync_IsSteamUgcOnline(), outFolder, outSize, isWipOut);
 }
 
-static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, std::vector<uint64_t>& outActiveIds)
+static bool IsModDisabledInCatalogLocked(uint64_t id)
 {
-    outActiveIds = saveIds;
-    if (g_packMode != MOD_PACK_SAVE_ONLY) {
+    for (const auto& m : g_mods) {
+        if (m.id == id) return m.isDisabled;
+    }
+    return false;
+}
+
+static bool IsModEligibleForHostManifestLocked(const LocalModEntry& m, uint32_t commonDlcMask, bool dlcMaskActive)
+{
+    if (m.isWip || m.isDisabled) return false;
+    if (m.itemType == WORKSHOP_ITEMTYPE_TEXT || m.itemType == WORKSHOP_ITEMTYPE_LANDSCAPE) return false;
+    if (!IsValidWorkshopModId(m.id) || IsRepublicMpSelfId(m.id)) return false;
+    if (!SafeIsWorkshopItemAllowedByCommonDlc(g_exeBase, m.id, commonDlcMask, dlcMaskActive)) return false;
+    return true;
+}
+
+static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, std::vector<uint64_t>& outActiveIds,
+                                         uint32_t commonDlcMask, bool dlcMaskActive)
+{
+    outActiveIds.clear();
+    if (g_packMode == MOD_PACK_VANILLA_ONLY) {
+        return; // Vanilla: 0 Workshop gameplay mods (only TEXT localization kept by filter)
+    }
+
+    for (uint64_t id : saveIds) {
+        if (!IsValidWorkshopModId(id) || IsRepublicMpSelfId(id)) continue;
+        if (IsModDisabledInCatalogLocked(id)) continue;
+        if (!SafeIsWorkshopItemAllowedByCommonDlc(g_exeBase, id, commonDlcMask, dlcMaskActive)) continue;
+        if (std::find(outActiveIds.begin(), outActiveIds.end(), id) == outActiveIds.end()) {
+            outActiveIds.push_back(id);
+        }
+    }
+
+    if (g_packMode == MOD_PACK_HOST_ONLY) {
         for (const auto& m : g_mods) {
-            if (m.itemType == 4) continue; // skip pure local text translation mods
-            if (std::find(outActiveIds.begin(), outActiveIds.end(), m.id) == outActiveIds.end())
+            if (!IsModEligibleForHostManifestLocked(m, commonDlcMask, dlcMaskActive)) continue;
+            if (std::find(outActiveIds.begin(), outActiveIds.end(), m.id) == outActiveIds.end()) {
                 outActiveIds.push_back(m.id);
+            }
         }
     }
     std::sort(outActiveIds.begin(), outActiveIds.end());
 }
 
+void ModSync_ResetCatalogForTest()
+{
+    LockMods();
+    g_mods.clear();
+    g_lastSaveUsedIds.clear();
+    g_engineMgrSeen = false;
+    UnlockMods();
+}
+
+void ModSync_InjectCatalogModForTest(uint64_t id, bool isWip, bool isDisabled, int itemType, const char* title)
+{
+    LockMods();
+    LocalModEntry e = {};
+    e.id = id;
+    e.isWip = isWip;
+    e.isDisabled = isDisabled;
+    e.fromEngineMgr = true;
+    e.itemType = itemType;
+    strncpy_s(e.title, sizeof(e.title), title ? title : "", _TRUNCATE);
+    g_mods.push_back(e);
+    g_engineMgrSeen = true;
+    UnlockMods();
+}
+
+int ModSync_BuildHostActiveModIdsForTest(const uint64_t* saveIds, int saveCount, uint64_t* outIds, int maxOut)
+{
+    std::vector<uint64_t> inSave;
+    if (saveIds && saveCount > 0) {
+        inSave.assign(saveIds, saveIds + saveCount);
+    }
+    std::vector<uint64_t> active;
+    LockMods();
+    BuildHostActiveModListLocked(inSave, active, 0xFFFFFFFFu, false);
+    UnlockMods();
+    int n = 0;
+    if (outIds && maxOut > 0) {
+        for (uint64_t id : active) {
+            if (n >= maxOut) break;
+            outIds[n++] = id;
+        }
+    }
+    return (int)active.size();
+}
+
 // ---------------------------------------------------------------------------
-// Non-Blocking Batch Workshop Download Tracking & Game Restart
+// Non-Blocking Batch Workshop Download Consent, Tracking, Stall Detection & Restart
 // ---------------------------------------------------------------------------
 
 struct DownloadItemTracker {
-    uint64_t id;
-    char     title[64];
-    bool     installed;
-    uint64_t bytesDownloaded;
-    uint64_t bytesTotal;
+    uint64_t  id;
+    char      title[64];
+    bool      installed;
+    bool      failed;
+    char      failReason[96];
+    uint64_t  bytesDownloaded;
+    uint64_t  bytesTotal;
+    ULONGLONG lastProgressTickMs;
 };
 
+static constexpr ULONGLONG kDownloadTickIntervalMs = 250ULL;   // 4 Hz max IPC poll rate
+static constexpr ULONGLONG kDownloadStallTimeoutMs = 20000ULL; // 20s stall/unavailable timeout
+
 static std::vector<DownloadItemTracker> g_downloadItems;
+static std::vector<WireModEntry>        g_pendingConsentMods;
 static volatile bool g_downloadActive = false;
+static volatile bool g_awaitingDownloadConsent = false;
 static volatile bool g_downloadAllCompleted = false;
+static volatile bool g_downloadHasFailures = false;
+static int           g_pendingConsentUnavailable = 0;
+static ULONGLONG     g_lastDownloadTickMs = 0;
+static volatile bool g_restartRequiredAfterModDownload = false;
+static volatile bool g_downloadModalForHost = false;
+static bool          g_testForceOnlineMissingConsent = false;
+static std::atomic<bool> g_restartRequested{false};
+static std::atomic<bool> g_restartExecuting{false};
+
+static bool IsEffectiveUgcOnline()
+{
+    return g_testForceOnlineMissingConsent || ModSync_IsSteamUgcOnline();
+}
+
+static void FormatConsentPreviewLocked(char* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return;
+    outBuf[0] = '\0';
+    const size_t limit = g_pendingConsentMods.size() < 6 ? g_pendingConsentMods.size() : 6;
+    for (size_t i = 0; i < limit; ++i) {
+        const auto& wm = g_pendingConsentMods[i];
+        char line[96] = {};
+        _snprintf_s(line, sizeof(line), _TRUNCATE, "%s• %.63s (#%llu)",
+                    i > 0 ? "\n" : "",
+                    wm.title[0] ? wm.title : "Workshop Mod",
+                    (unsigned long long)wm.id);
+        strncat_s(outBuf, outCap, line, _TRUNCATE);
+    }
+    if (g_pendingConsentMods.size() > limit) {
+        char more[64] = {};
+        _snprintf_s(more, sizeof(more), _TRUNCATE, "\n... (+%zu)",
+                    g_pendingConsentMods.size() - limit);
+        strncat_s(outBuf, outCap, more, _TRUNCATE);
+    }
+}
+
+static void FormatFailedListLocked(char* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return;
+    outBuf[0] = '\0';
+    int shown = 0;
+    int totalFailed = 0;
+    for (const auto& item : g_downloadItems) {
+        if (!item.failed) continue;
+        ++totalFailed;
+        if (shown < 5) {
+            char line[144] = {};
+            _snprintf_s(line, sizeof(line), _TRUNCATE, "%s• %.63s (#%llu)",
+                        shown > 0 ? "\n" : "",
+                        item.title[0] ? item.title : "Workshop Mod",
+                        (unsigned long long)item.id);
+            strncat_s(outBuf, outCap, line, _TRUNCATE);
+            ++shown;
+        }
+    }
+    if (totalFailed > shown) {
+        char more[48] = {};
+        _snprintf_s(more, sizeof(more), _TRUNCATE, "\n... (+%d)", totalFailed - shown);
+        strncat_s(outBuf, outCap, more, _TRUNCATE);
+    }
+}
+
+static void ModSync_QueueDownloadConsent(const std::vector<WireModEntry>& missingMods, int unavailableCount,
+                                         bool forHost = false)
+{
+    LockMods();
+    g_downloadItems.clear();
+    g_pendingConsentMods.clear();
+    for (WireModEntry wm : missingMods) {
+        wm.title[sizeof(wm.title) - 1] = '\0';
+        if (wm.isWip != 0 || !IsValidWorkshopModId(wm.id) || IsRepublicMpSelfId(wm.id)) continue;
+        g_pendingConsentMods.push_back(wm);
+    }
+    g_pendingConsentUnavailable = unavailableCount;
+    g_downloadAllCompleted = false;
+    g_downloadHasFailures = false;
+    g_lastDownloadTickMs = 0;
+    g_awaitingDownloadConsent = !g_pendingConsentMods.empty();
+    g_downloadActive = !g_pendingConsentMods.empty();
+    g_downloadModalForHost = (forHost && g_awaitingDownloadConsent);
+    if (g_awaitingDownloadConsent) {
+        DiagLog_Printf("MOD_SYNC", "Queued %s download consent modal for %zu missing mod(s) (unavailable=%d)",
+                       forHost ? "Host" : "Client", g_pendingConsentMods.size(), unavailableCount);
+    }
+    UnlockMods();
+}
 
 static void ModSync_StartBatchDownload(const std::vector<WireModEntry>& missingMods)
 {
     LockMods();
     g_downloadItems.clear();
+    g_pendingConsentMods.clear();
+    g_awaitingDownloadConsent = false;
+    g_downloadHasFailures = false;
+    g_lastDownloadTickMs = 0;
     if (missingMods.empty() || !ModSync_IsSteamUgcOnline() || !VerifySteamUgcActiveLocked() || !pUGC_DownloadItem) {
         g_downloadActive = false;
         g_downloadAllCompleted = false;
@@ -1327,21 +2101,128 @@ static void ModSync_StartBatchDownload(const std::vector<WireModEntry>& missingM
         return;
     }
 
+    const ULONGLONG nowMs = GetTickCount64();
     g_downloadItems.reserve(missingMods.size());
+    int immediateFailCount = 0;
 
     for (const auto& wm : missingMods) {
-        if (!IsValidWorkshopModId(wm.id)) continue;
-        if (pUGC_SubscribeItem) pUGC_SubscribeItem(s_pSteamUGC, wm.id);
-        pUGC_DownloadItem(s_pSteamUGC, wm.id, true);
+        if (wm.isWip != 0 || !IsValidWorkshopModId(wm.id) || IsRepublicMpSelfId(wm.id)) continue;
+
+        uint64_t subCall = 1ULL;
+        if (pUGC_SubscribeItem) {
+            subCall = pUGC_SubscribeItem(s_pSteamUGC, wm.id);
+        }
+        const bool dlStarted = pUGC_DownloadItem(s_pSteamUGC, wm.id, true);
 
         DownloadItemTracker tracker = {};
         tracker.id = wm.id;
         tracker.installed = false;
-        strncpy_s(tracker.title, sizeof(tracker.title), wm.title, _TRUNCATE);
+        tracker.lastProgressTickMs = nowMs;
+        strncpy_s(tracker.title, sizeof(tracker.title), wm.title[0] ? wm.title : "Workshop Mod", _TRUNCATE);
+        if (!dlStarted || subCall == 0ULL) {
+            tracker.failed = true;
+            strncpy_s(tracker.failReason, sizeof(tracker.failReason),
+                      "Steam rejected download (private/deleted/unavailable)", _TRUNCATE);
+            ++immediateFailCount;
+            DiagLog_Printf("MOD_SYNC", "DownloadItem/SubscribeItem failed for #%llu (%s): sub=%llu dl=%d",
+                           (unsigned long long)wm.id, tracker.title, (unsigned long long)subCall, dlStarted ? 1 : 0);
+        }
         g_downloadItems.push_back(tracker);
     }
+
     g_downloadActive = !g_downloadItems.empty();
     g_downloadAllCompleted = g_downloadItems.empty();
+    g_downloadHasFailures = (immediateFailCount > 0 && immediateFailCount >= (int)g_downloadItems.size());
+    DiagLog_Printf("MOD_SYNC", "Started batch Steam UGC download: %zu item(s), immediateFail=%d",
+                   g_downloadItems.size(), immediateFailCount);
+    UnlockMods();
+}
+
+bool ModSync_IsAwaitingDownloadConsent()
+{
+    return g_awaitingDownloadConsent;
+}
+
+void ModSync_ConfirmPendingDownload()
+{
+    std::vector<WireModEntry> toDownload;
+    LockMods();
+    if (!g_awaitingDownloadConsent || g_pendingConsentMods.empty()) {
+        g_awaitingDownloadConsent = false;
+        UnlockMods();
+        return;
+    }
+    toDownload.swap(g_pendingConsentMods);
+    g_awaitingDownloadConsent = false;
+    UnlockMods();
+
+    ModSync_StartBatchDownload(toDownload);
+}
+
+static bool ClearDownloadModalStateLocked(bool clearPendingMods, bool resetLastTick)
+{
+    const bool wasForHost = g_downloadModalForHost;
+    g_awaitingDownloadConsent = false;
+    g_downloadActive = false;
+    g_downloadAllCompleted = false;
+    g_downloadHasFailures = false;
+    g_downloadModalForHost = false;
+    g_pendingConsentUnavailable = 0;
+    if (resetLastTick) {
+        g_lastDownloadTickMs = 0;
+    }
+    g_downloadItems.clear();
+    if (clearPendingMods) {
+        g_pendingConsentMods.clear();
+    }
+    return wasForHost;
+}
+
+static void FinalizeHostModalAbandon(bool wasForHost)
+{
+    if (wasForHost && SaveSync_GetState() == SESSION_IDLE) {
+        ModSync_EndSession();
+        TwoStates_MountSaveBank(false);
+    }
+}
+
+void ModSync_DeclinePendingDownload()
+{
+    LockMods();
+    const bool wasForHost = ClearDownloadModalStateLocked(true, false);
+    DiagLog_Printf("MOD_SYNC", "User declined Steam Workshop mod download consent");
+    UnlockMods();
+    FinalizeHostModalAbandon(wasForHost);
+}
+
+void ModSync_RetryFailedDownloads()
+{
+    std::vector<WireModEntry> retryList;
+    LockMods();
+    for (const auto& item : g_downloadItems) {
+        if (!item.failed) continue;
+        WireModEntry wm = {};
+        wm.id = item.id;
+        wm.isWip = 0;
+        wm.itemType = WORKSHOP_ITEMTYPE_UNKNOWN;
+        strncpy_s(wm.title, sizeof(wm.title), item.title, _TRUNCATE);
+        retryList.push_back(wm);
+    }
+    UnlockMods();
+    if (!retryList.empty()) {
+        ModSync_StartBatchDownload(retryList);
+    }
+}
+
+bool ModSync_IsRestartRequiredAfterDownload()
+{
+    return g_restartRequiredAfterModDownload;
+}
+
+void ModSync_SetRestartRequiredForTest(bool required)
+{
+    LockMods();
+    g_restartRequiredAfterModDownload = required;
     UnlockMods();
 }
 
@@ -1352,97 +2233,296 @@ bool ModSync_GetDownloadProgress(ModDownloadProgress* outProgress)
 
     LockMods();
     outProgress->active = g_downloadActive;
+    outProgress->awaitingConsent = g_awaitingDownloadConsent;
     outProgress->allCompleted = g_downloadAllCompleted;
-    outProgress->totalCount = (int)g_downloadItems.size();
+    outProgress->hasFailures = g_downloadHasFailures;
+    outProgress->unavailableCount = g_pendingConsentUnavailable;
 
+    if (g_awaitingDownloadConsent) {
+        outProgress->totalCount = (int)g_pendingConsentMods.size();
+        FormatConsentPreviewLocked(outProgress->previewList, sizeof(outProgress->previewList));
+        UnlockMods();
+        return outProgress->active;
+    }
+
+    outProgress->totalCount = (int)g_downloadItems.size();
     int doneCount = 0;
+    int failCount = 0;
     uint64_t sumDown = 0;
     uint64_t sumTotal = 0;
-    const char* currentTitle = "";
+    double fracSum = 0.0;
+    const DownloadItemTracker* activeCandidate = nullptr;
+    const DownloadItemTracker* firstPending = nullptr;
 
     for (const auto& item : g_downloadItems) {
         if (item.installed) {
-            doneCount++;
-            sumDown += (item.bytesTotal > 0) ? item.bytesTotal : (5 * 1024 * 1024);
-            sumTotal += (item.bytesTotal > 0) ? item.bytesTotal : (5 * 1024 * 1024);
-        } else {
-            if (!currentTitle[0]) {
-                currentTitle = item.title;
-                outProgress->currentBytesDownloaded = item.bytesDownloaded;
-                outProgress->currentBytesTotal = item.bytesTotal;
+            ++doneCount;
+            fracSum += 1.0;
+            if (item.bytesTotal > 0) {
+                sumDown += item.bytesTotal;
+                sumTotal += item.bytesTotal;
             }
-            sumDown += item.bytesDownloaded;
-            sumTotal += (item.bytesTotal > 0) ? item.bytesTotal : (item.bytesDownloaded + 5 * 1024 * 1024);
+        } else if (item.failed) {
+            ++failCount;
+            fracSum += 1.0;
+        } else {
+            if (!firstPending) firstPending = &item;
+            if (!activeCandidate && (item.bytesDownloaded > 0 || item.bytesTotal > 0)) {
+                activeCandidate = &item;
+            }
+            if (item.bytesTotal > 0) {
+                const uint64_t clampedDown = (item.bytesDownloaded <= item.bytesTotal)
+                                             ? item.bytesDownloaded : item.bytesTotal;
+                sumDown += clampedDown;
+                sumTotal += item.bytesTotal;
+                fracSum += (double)clampedDown / (double)item.bytesTotal;
+            }
         }
     }
 
+    const DownloadItemTracker* shown = activeCandidate ? activeCandidate : firstPending;
+    if (shown) {
+        strncpy_s(outProgress->currentTitle, sizeof(outProgress->currentTitle), shown->title, _TRUNCATE);
+        outProgress->currentBytesDownloaded = shown->bytesDownloaded;
+        outProgress->currentBytesTotal = shown->bytesTotal;
+    } else if (failCount > 0) {
+        strncpy_s(outProgress->currentTitle, sizeof(outProgress->currentTitle), "Some items failed", _TRUNCATE);
+    } else {
+        strncpy_s(outProgress->currentTitle, sizeof(outProgress->currentTitle), "All items downloaded", _TRUNCATE);
+    }
+
     outProgress->completedCount = doneCount;
-    strncpy_s(outProgress->currentTitle, sizeof(outProgress->currentTitle),
-              currentTitle[0] ? currentTitle : (doneCount == outProgress->totalCount ? "All items downloaded" : "Downloading..."),
-              _TRUNCATE);
+    outProgress->failedCount = failCount;
     outProgress->totalBytesDownloaded = sumDown;
     outProgress->totalBytesTotal = (sumTotal >= sumDown) ? sumTotal : sumDown;
+    outProgress->aggregateFraction = (outProgress->totalCount > 0)
+                                     ? (float)(fracSum / (double)outProgress->totalCount) : 0.0f;
+    if (outProgress->aggregateFraction < 0.0f) outProgress->aggregateFraction = 0.0f;
+    if (outProgress->aggregateFraction > 1.0f) outProgress->aggregateFraction = 1.0f;
+    if (failCount > 0) {
+        FormatFailedListLocked(outProgress->failedList, sizeof(outProgress->failedList));
+    }
 
     UnlockMods();
     return outProgress->active;
 }
 
-void ModSync_TickDownloadProgress()
+static bool TickDownloadProgressInternal(ULONGLONG nowMs, bool useMock,
+                                         uint32_t (*mockStateFn)(uint64_t),
+                                         bool (*mockDlInfoFn)(uint64_t, uint64_t*, uint64_t*))
 {
     LockMods();
-    if (!g_downloadActive) {
+    if (!g_downloadActive || g_awaitingDownloadConsent || g_downloadAllCompleted || g_downloadHasFailures) {
         UnlockMods();
-        return;
+        return false;
     }
+    if (g_lastDownloadTickMs != 0 && nowMs >= g_lastDownloadTickMs &&
+        (nowMs - g_lastDownloadTickMs) < kDownloadTickIntervalMs) {
+        UnlockMods();
+        return false;
+    }
+    g_lastDownloadTickMs = nowMs;
 
-    if (!ModSync_IsSteamUgcOnline()) {
+    if (!useMock && !ModSync_IsSteamUgcOnline()) {
         g_downloadItems.clear();
         g_downloadActive = false;
         g_downloadAllCompleted = false;
+        g_downloadHasFailures = false;
         SetOfflineWarningLocked("Steam Workshop went offline during mod download");
         DiagLog_Printf("MOD_SYNC", "TickDownloadProgress aborted: Steam Workshop offline");
         UnlockMods();
-        return;
+        return true;
     }
+
+    std::vector<uint32_t> states(g_downloadItems.size(), 0u);
+    bool batchMadeProgress = false;
     int finishedCount = 0;
-    int totalCount = (int)g_downloadItems.size();
+    int failedCount = 0;
+    const int totalCount = (int)g_downloadItems.size();
 
-    for (auto& item : g_downloadItems) {
+    for (size_t i = 0; i < g_downloadItems.size(); ++i) {
+        auto& item = g_downloadItems[i];
         if (item.installed) {
-            finishedCount++;
+            ++finishedCount;
+            continue;
+        }
+        if (item.failed) {
+            ++failedCount;
             continue;
         }
 
-        char folder[MAX_PATH] = {};
-        bool isWip = false;
-        if (FindLocalModFolder(item.id, folder, sizeof(folder), &isWip)) {
+        uint32_t st = 0u;
+        if (useMock) {
+            st = mockStateFn ? mockStateFn(item.id) : 0u;
+        } else if (VerifySteamUgcActiveLocked()) {
+            st = pUGC_GetItemState(s_pSteamUGC, item.id);
+        }
+        states[i] = st;
+
+        const bool activeTransfer = (st & (k_EItemStateDownloading | k_EItemStateDownloadPending)) != 0;
+        const bool needsUpdate = (st & k_EItemStateNeedsUpdate) != 0;
+
+        if (ModSync_IsUgcStateInstalledAndCurrent(st) && !activeTransfer) {
             item.installed = true;
-            finishedCount++;
+            g_restartRequiredAfterModDownload = true;
+            batchMadeProgress = true;
+            ++finishedCount;
+            DiagLog_Printf("MOD_SYNC", "Workshop mod downloaded & installed: #%llu (%s)",
+                           (unsigned long long)item.id, item.title);
             continue;
         }
 
-        if (VerifySteamUgcActiveLocked()) {
-            uint32_t st = pUGC_GetItemState(s_pSteamUGC, item.id);
-            if (st & k_EItemStateInstalled) {
-                item.installed = true;
-                finishedCount++;
-                continue;
-            }
+        if (!useMock && !needsUpdate && !activeTransfer && HasEngineSubscribedFolder(item.id)) {
+            item.installed = true;
+            g_restartRequiredAfterModDownload = true;
+            batchMadeProgress = true;
+            ++finishedCount;
+            continue;
         }
 
-        if (VerifySteamUgcActiveLocked() && pUGC_GetItemDownloadInfo) {
-            uint64_t done = 0, total = 0;
-            if (pUGC_GetItemDownloadInfo(s_pSteamUGC, item.id, &done, &total)) {
+        uint64_t done = 0, total = 0;
+        bool gotDl = false;
+        if (useMock) {
+            gotDl = mockDlInfoFn ? mockDlInfoFn(item.id, &done, &total) : false;
+        } else if (VerifySteamUgcActiveLocked() && pUGC_GetItemDownloadInfo) {
+            gotDl = pUGC_GetItemDownloadInfo(s_pSteamUGC, item.id, &done, &total);
+        }
+        if (gotDl) {
+            if (done > item.bytesDownloaded || (total > 0 && item.bytesTotal == 0)) {
                 item.bytesDownloaded = done;
                 item.bytesTotal = total;
+                item.lastProgressTickMs = nowMs;
+                batchMadeProgress = true;
+            } else {
+                item.bytesTotal = (total > item.bytesTotal) ? total : item.bytesTotal;
             }
         }
     }
 
-    if (finishedCount >= totalCount && totalCount > 0) {
-        g_downloadAllCompleted = true;
+    // Pass 2: stall / failure detection (never hang forever on private/deleted items like "Govno")
+    for (size_t i = 0; i < g_downloadItems.size(); ++i) {
+        auto& item = g_downloadItems[i];
+        if (item.installed || item.failed) continue;
+        const uint32_t st = states[i];
+        const bool isDownloading = (st & k_EItemStateDownloading) != 0;
+        const bool isPending = (st & k_EItemStateDownloadPending) != 0;
+
+        if (batchMadeProgress && isPending && !isDownloading) {
+            item.lastProgressTickMs = nowMs;
+            continue;
+        }
+        if (nowMs >= item.lastProgressTickMs && (nowMs - item.lastProgressTickMs) >= kDownloadStallTimeoutMs) {
+            item.failed = true;
+            strncpy_s(item.failReason, sizeof(item.failReason),
+                      (!isDownloading && !isPending)
+                          ? "Unavailable or private in Steam Workshop (20s timeout)"
+                          : "Download stalled with zero progress (20s timeout)",
+                      _TRUNCATE);
+            ++failedCount;
+            DiagLog_Printf("MOD_SYNC", "Workshop mod download FAILED #%llu (%s): %s (st=0x%X)",
+                           (unsigned long long)item.id, item.title, item.failReason, st);
+        }
     }
+
+    if (totalCount > 0 && (finishedCount + failedCount) >= totalCount) {
+        g_downloadAllCompleted = (failedCount == 0);
+        g_downloadHasFailures = (failedCount > 0);
+        if (finishedCount > 0) {
+            g_restartRequiredAfterModDownload = true;
+        }
+        DiagLog_Printf("MOD_SYNC", "Batch Workshop download settled: installed=%d failed=%d total=%d",
+                       finishedCount, failedCount, totalCount);
+    }
+
     UnlockMods();
+    return true;
+}
+
+void ModSync_TickDownloadProgress()
+{
+    (void)TickDownloadProgressInternal(GetTickCount64(), false, nullptr, nullptr);
+}
+
+void ModSync_QueueDownloadConsentForTest(const uint64_t* modIds, const char* const* titles, int count,
+                                         int unavailableCount, bool forHost)
+{
+    std::vector<WireModEntry> list;
+    for (int i = 0; i < count; ++i) {
+        WireModEntry wm = {};
+        wm.id = modIds[i];
+        wm.isWip = 0;
+        wm.itemType = WORKSHOP_ITEMTYPE_BUILDING;
+        if (titles && titles[i]) {
+            strncpy_s(wm.title, sizeof(wm.title), titles[i], _TRUNCATE);
+        }
+        list.push_back(wm);
+    }
+    ModSync_QueueDownloadConsent(list, unavailableCount, forHost);
+}
+
+void ModSync_SetForceOnlineMissingConsentForTest(bool force)
+{
+    LockMods();
+    g_testForceOnlineMissingConsent = force;
+    UnlockMods();
+}
+
+void ModSync_StartMockBatchDownloadForTest(const uint64_t* modIds, const char* const* titles, const bool* dlAccepted,
+                                           int count, ULONGLONG startMs)
+{
+    LockMods();
+    g_downloadItems.clear();
+    g_pendingConsentMods.clear();
+    g_awaitingDownloadConsent = false;
+    g_downloadHasFailures = false;
+    g_lastDownloadTickMs = 0;
+    int failCount = 0;
+    for (int i = 0; i < count; ++i) {
+        DownloadItemTracker t = {};
+        t.id = modIds[i];
+        t.lastProgressTickMs = startMs;
+        if (titles && titles[i]) {
+            strncpy_s(t.title, sizeof(t.title), titles[i], _TRUNCATE);
+        }
+        if (dlAccepted && !dlAccepted[i]) {
+            t.failed = true;
+            strncpy_s(t.failReason, sizeof(t.failReason), "Steam rejected download", _TRUNCATE);
+            ++failCount;
+        }
+        g_downloadItems.push_back(t);
+    }
+    g_downloadActive = !g_downloadItems.empty();
+    g_downloadAllCompleted = g_downloadItems.empty();
+    g_downloadHasFailures = (failCount > 0 && failCount >= (int)g_downloadItems.size());
+    UnlockMods();
+}
+
+bool ModSync_TickDownloadProgressMockForTest(ULONGLONG nowMs,
+                                             uint32_t (*stateFn)(uint64_t),
+                                             bool (*dlInfoFn)(uint64_t, uint64_t*, uint64_t*))
+{
+    return TickDownloadProgressInternal(nowMs, true, stateFn, dlInfoFn);
+}
+
+static void ShutdownSteamCleanlyBeforeRestart()
+{
+    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    if (!hSteam) return;
+    typedef void (*Fn_SteamAPI_Shutdown)();
+    Fn_SteamAPI_Shutdown fnShutdown = (Fn_SteamAPI_Shutdown)GetProcAddress(hSteam, "SteamAPI_Shutdown");
+    if (fnShutdown) {
+        fnShutdown();
+    }
+}
+
+void ModSync_RequestRestartGame()
+{
+    g_restartRequested.store(true, std::memory_order_release);
+}
+
+bool ModSync_ConsumeRestartRequest()
+{
+    return g_restartRequested.exchange(false, std::memory_order_acq_rel);
 }
 
 void ModSync_RestartGameNow()
@@ -1451,21 +2531,46 @@ void ModSync_RestartGameNow()
     DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (exeLen == 0 || exeLen >= MAX_PATH) return;
 
+    bool expected = false;
+    if (!g_restartExecuting.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+
     wchar_t workDir[MAX_PATH] = {};
     wcsncpy_s(workDir, exePath, _TRUNCATE);
     wchar_t* lastSlash = wcsrchr(workDir, L'\\');
     if (lastSlash) *lastSlash = L'\0';
 
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = {};
-    LPCWSTR cmdLine = GetCommandLineW();
-    std::vector<wchar_t> mutableCmd;
-    if (cmdLine && cmdLine[0]) {
-        mutableCmd.assign(cmdLine, cmdLine + wcslen(cmdLine) + 1);
-    }
+    // Stop any active SaveSync session thread (sets g_processShuttingDown=true, disconnects
+    // sockets, joins Host/Client thread) and unregister SteamP2P callbacks BEFORE unmounting
+    // save_coop or calling SteamAPI_Shutdown, so no worker calls SteamAPI_RunCallbacks concurrently.
+    SaveSync_Shutdown(2000);
+    SteamP2P_UnregisterCallbacks();
+    LockMods();
+    ClearSteamUgcPointersLocked();
+    g_downloadActive = false;
+    g_awaitingDownloadConsent = false;
+    g_downloadModalForHost = false;
+    UnlockMods();
 
-    if (CreateProcessW(exePath, mutableCmd.empty() ? nullptr : mutableCmd.data(),
-                       nullptr, nullptr, FALSE, 0, nullptr, workDir, &si, &pi)) {
+    // Unmount Co-op save bank cleanly before exiting so save_coop is never left mounted in save/
+    TwoStates_MountSaveBank(false);
+    // Release Steam AppID lock cleanly before launching replacement instance
+    ShutdownSteamCleanlyBeforeRestart();
+
+    // Spawn a delayed post-exit relaunch helper so the current SOVIET64.exe exits BEFORE
+    // the new instance starts (prevents two competing instances racing over Steam/logs/config.ini).
+    wchar_t cmdBuf[2048] = {};
+    _snwprintf_s(cmdBuf, _TRUNCATE,
+                 L"cmd.exe /c \"ping -n 3 127.0.0.1 >nul & start \"\" /D \"%s\" \"%s\"\"",
+                 workDir, exePath);
+
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+
+    if (CreateProcessW(nullptr, cmdBuf, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, workDir, &si, &pi)) {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     } else {
@@ -1477,15 +2582,24 @@ void ModSync_RestartGameNow()
 void ModSync_CancelDownloadModal()
 {
     LockMods();
-    g_downloadActive = false;
-    g_downloadAllCompleted = false;
-    g_downloadItems.clear();
+    const bool wasForHost = ClearDownloadModalStateLocked(true, true);
     UnlockMods();
+    FinalizeHostModalAbandon(wasForHost);
 }
 
 bool ModSync_IsDownloadActive()
 {
     return g_downloadActive;
+}
+
+bool ModSync_IsDownloadModalActive()
+{
+    return ModSync_IsDownloadActive();
+}
+
+bool ModSync_IsDownloadModalForHost()
+{
+    return g_downloadModalForHost;
 }
 
 void ModSync_SetDownloadStateForTest(int totalCount, int completedCount, bool active)
@@ -1497,6 +2611,10 @@ void ModSync_SetDownloadStateForTest(int totalCount, int completedCount, bool ac
 
     LockMods();
     g_downloadItems.clear();
+    g_pendingConsentMods.clear();
+    g_awaitingDownloadConsent = false;
+    g_downloadHasFailures = false;
+    g_lastDownloadTickMs = 0;
     for (int i = 0; i < totalCount; ++i) {
         DownloadItemTracker tracker = {};
         tracker.id = 3000000000ULL + static_cast<uint64_t>(i);
@@ -1617,7 +2735,52 @@ static bool IsValidEnabledPluginsCsv(const char* csv)
     return true;
 }
 
-static bool ReceivePluginPayloads(SOCKET sock, uint32_t pluginCount, const char* enabledCsv, char* errOut, size_t errSize)
+static bool VerifyRequiredPluginsInstalled(const char* enabledCsv, char* missingOut, size_t missingCap)
+{
+    if (missingOut && missingCap > 0) missingOut[0] = '\0';
+    if (!enabledCsv || !enabledCsv[0]) return true;
+    if (!g_pluginMgr && g_host && g_host->consume) {
+        g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
+    }
+    if (!g_pluginMgr) return true; // no plugin manager service active (e.g., standalone test harness)
+
+    std::vector<std::string> installedIds;
+    const int n = g_pluginMgr->count();
+    for (int i = 0; i < n; ++i) {
+        char id[64] = {};
+        char ini[260] = {};
+        int locEn = 0, effEn = 0;
+        if (g_pluginMgr->getInfo(i, id, sizeof(id), ini, sizeof(ini), &locEn, &effEn) && id[0]) {
+            installedIds.emplace_back(id);
+        }
+    }
+
+    const char* p = enabledCsv;
+    for (;;) {
+        const char* comma = strchr(p, ',');
+        const size_t tokLen = comma ? (size_t)(comma - p) : strlen(p);
+        std::string req(p, tokLen);
+        bool found = false;
+        for (const auto& inst : installedIds) {
+            if (_stricmp(inst.c_str(), req.c_str()) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (missingOut && missingCap > 0) {
+                strncpy_s(missingOut, missingCap, req.c_str(), _TRUNCATE);
+            }
+            return false;
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return true;
+}
+
+static bool ReceivePluginPayloads(SOCKET sock, uint32_t pluginCount, const char* enabledCsv,
+                                  std::filesystem::path& outSessionIniDir, char* errOut, size_t errSize)
 {
     char rootDir[MAX_PATH] = {};
     if (!GetExeRootDir(rootDir, sizeof(rootDir)) || !rootDir[0]) {
@@ -1667,12 +2830,14 @@ static bool ReceivePluginPayloads(SOCKET sock, uint32_t pluginCount, const char*
         }
     }
 
-    if (!g_pluginMgr && g_host && g_host->consume) {
-        g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
+    char missingPlugin[64] = {};
+    if (!VerifyRequiredPluginsInstalled(enabledCsv, missingPlugin, sizeof(missingPlugin))) {
+        char msg[160] = {};
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "missing required host plugin: %s", missingPlugin);
+        return failCleanup(msg);
     }
-    if (g_pluginMgr) {
-        g_pluginMgr->setSessionOverride(sessionIniDir.string().c_str(), enabledCsv);
-    }
+
+    outSessionIniDir = sessionIniDir;
     return true;
 }
 
@@ -1682,10 +2847,55 @@ static void ScheduleSessionWorkshopFilterLocked(const std::vector<uint64_t>& all
     std::sort(g_sessionAllowedIds.begin(), g_sessionAllowedIds.end());
     g_sessionFilterActive = true;
     g_pendingMgrAction = MGR_ACTION_APPLY;
+    UpdatePendingMainThreadWorkLocked();
+}
+
+static void ApplyPendingPluginOverrideOnMainThread()
+{
+    bool doClear = false;
+    bool doApply = false;
+    std::string iniDir;
+    std::string enabledCsv;
+
+    LockMods();
+    if (g_pendingPluginClear) {
+        doClear = true;
+        g_pendingPluginClear = false;
+        g_pendingPluginOverride = false;
+        g_pendingPluginIniDir.clear();
+        g_pendingPluginEnabledCsv.clear();
+    } else if (g_pendingPluginOverride && g_sessionFilterActive) {
+        doApply = true;
+        iniDir = g_pendingPluginIniDir;
+        enabledCsv = g_pendingPluginEnabledCsv;
+        g_pendingPluginOverride = false;
+    }
+    UpdatePendingMainThreadWorkLocked();
+    UnlockMods();
+
+    if (!doClear && !doApply) return;
+    if (!g_pluginMgr && g_host && g_host->consume) {
+        g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
+    }
+    if (!g_pluginMgr) return;
+    if (doClear) {
+        g_pluginMgr->clearSessionOverride();
+    } else if (doApply) {
+        g_pluginMgr->setSessionOverride(iniDir.c_str(), enabledCsv.c_str());
+    }
+}
+
+bool ModSync_HasPendingMainThreadWork()
+{
+    return g_hasPendingMainThreadWork.load(std::memory_order_acquire) ||
+           Determinism_IsCoopWorkshopConfigOverrideArmed();
 }
 
 void ModSync_TickMainThread()
 {
+    if (!IsWorldLoadPending()) {
+        Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
+    }
     if (Determinism_WorldLoading()) return;
     bool restoreDlc = false;
     LockMods();
@@ -1695,42 +2905,51 @@ void ModSync_TickMainThread()
             if (action == MGR_ACTION_RESTORE || !g_sessionFilterActive) {
                 SafeRestoreWorkshopMgr(mgrPtr, &g_hiddenTailCount);
             } else if (action == MGR_ACTION_APPLY && g_sessionFilterActive) {
-                SafeFilterAndSortWorkshopMgr(
+                int before = SafeGetWorkshopMgrCount(mgrPtr) + g_hiddenTailCount;
+                int kept = SafeFilterAndSortWorkshopMgr(
                     mgrPtr,
                     g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
                     (int)g_sessionAllowedIds.size(),
                     &g_hiddenTailCount);
+                LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
             }
         }
         restoreDlc = (action == MGR_ACTION_RESTORE || !g_sessionFilterActive);
         g_pendingMgrAction = MGR_ACTION_NONE;
     }
+    UpdatePendingMainThreadWorkLocked();
     UnlockMods();
+    ApplyPendingPluginOverrideOnMainThread();
     if (restoreDlc) {
         ModSync_RestoreSessionDlcMask(g_exeBase);
     }
 }
 
-static void RecordOfflineMissingModsWarning(const std::vector<WireModEntry>& missingMods, const char* contextTag)
+static std::string FormatModIdSample(const std::vector<WireModEntry>& mods, size_t maxShown)
 {
     std::string idList;
-    const size_t limit = missingMods.size() < 4 ? missingMods.size() : 4;
+    const size_t limit = mods.size() < maxShown ? mods.size() : maxShown;
     for (size_t i = 0; i < limit; ++i) {
         if (!idList.empty()) idList += ", ";
         char num[32] = {};
-        _snprintf_s(num, sizeof(num), _TRUNCATE, "%llu", (unsigned long long)missingMods[i].id);
+        _snprintf_s(num, sizeof(num), _TRUNCATE, "%llu", (unsigned long long)mods[i].id);
         idList += num;
     }
-    if (missingMods.size() > limit) {
+    if (mods.size() > limit) {
         char more[32] = {};
-        _snprintf_s(more, sizeof(more), _TRUNCATE, " (+%zu)", missingMods.size() - limit);
+        _snprintf_s(more, sizeof(more), _TRUNCATE, " (+%zu)", mods.size() - limit);
         idList += more;
     }
+    return idList;
+}
 
+static void RecordOfflineMissingModsWarning(const std::vector<WireModEntry>& missingMods, const char* contextTag)
+{
+    const std::string idList = FormatModIdSample(missingMods, 4);
     char warnBuf[256] = {};
     _snprintf_s(warnBuf, sizeof(warnBuf), _TRUNCATE,
-                Tr("Steam Workshop недоступен: пропущена загрузка %zu модов [%s]",
-                   "Steam Workshop offline: skipped download of %zu missing mod(s) [%s]"),
+                Tr("Steam Workshop недоступен: отсутствуют %zu модов [%s]",
+                   "Steam Workshop offline: missing %zu required mod(s) [%s]"),
                 missingMods.size(), idList.c_str());
 
     LockMods();
@@ -1750,6 +2969,7 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
 {
     ModSync_SanitizeEarlyStartYearOnSaveLoad(g_exeBase);
     SyncEngineDlcMaskFromSession();
+    ApplyPendingPluginOverrideOnMainThread();
     if (isHostStart) {
         LockMods();
         SetOfflineWarningLocked(nullptr);
@@ -1761,8 +2981,8 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
             InspectSaveModsInternal(saveDir, saveIds);
         }
 
-        // If Host lacks mods from save, start batch download only when SteamUGC is online
-        if (!saveIds.empty()) {
+        // If Host lacks mods from save (and isn't in Vanilla Only mode), request download consent when online
+        if (!saveIds.empty() && ModSync_GetPackMode() != MOD_PACK_VANILLA_ONLY) {
             std::vector<WireModEntry> missingSaveMods;
             for (uint64_t id : saveIds) {
                 char folder[MAX_PATH] = {};
@@ -1771,14 +2991,14 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
                     WireModEntry wm = {};
                     wm.id = id;
                     wm.isWip = 0;
-                    wm.itemType = 1;
+                    wm.itemType = WORKSHOP_ITEMTYPE_UNKNOWN;
                     _snprintf_s(wm.title, sizeof(wm.title), _TRUNCATE, "Save Mod #%llu", (unsigned long long)id);
                     missingSaveMods.push_back(wm);
                 }
             }
             if (!missingSaveMods.empty()) {
-                if (ModSync_IsSteamUgcOnline()) {
-                    ModSync_StartBatchDownload(missingSaveMods);
+                if (IsEffectiveUgcOnline()) {
+                    ModSync_QueueDownloadConsent(missingSaveMods, 0, true);
                 } else {
                     RecordOfflineMissingModsWarning(missingSaveMods, "HOST");
                 }
@@ -1786,7 +3006,8 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
         }
 
         LockMods();
-        BuildHostActiveModListLocked(saveIds, g_sessionAllowedIds);
+        BuildHostActiveModListLocked(saveIds, g_sessionAllowedIds,
+                                     g_lastAppliedDlcCommonMask, g_sessionDlcMaskApplied);
         g_sessionFilterActive = true;
         if (g_inWorkshopRefreshHook) {
             g_pendingHostSaveIds = saveIds;
@@ -1799,8 +3020,8 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
                 (int)g_sessionAllowedIds.size(),
                 &g_hiddenTailCount);
             g_pendingMgrAction = MGR_ACTION_NONE;
-            Logf("republicmp  MOD_SYNC: [HOST] pre-filtered SOVIET_WORKSHOP_MANAGER before world load (%d -> %d items, packMode=%d, saveMods=%zu)",
-                 before, kept, (int)g_packMode, saveIds.size());
+            UpdatePendingMainThreadWorkLocked();
+            LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
         }
         UnlockMods();
         return;
@@ -1814,15 +3035,18 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
     if (mgrPtr) {
         LockMods();
         if (g_sessionFilterActive) {
-            SafeFilterAndSortWorkshopMgr(
+            int before = SafeGetWorkshopMgrCount(mgrPtr) + g_hiddenTailCount;
+            int kept = SafeFilterAndSortWorkshopMgr(
                 mgrPtr,
                 g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
                 (int)g_sessionAllowedIds.size(),
                 &g_hiddenTailCount);
+            LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
         } else if (g_hiddenTailCount > 0) {
             SafeRestoreWorkshopMgr(mgrPtr, &g_hiddenTailCount);
         }
         g_pendingMgrAction = MGR_ACTION_NONE;
+        UpdatePendingMainThreadWorkLocked();
         UnlockMods();
     }
 }
@@ -1837,7 +3061,6 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
     ModSync_RefreshCatalogInternal(false);
 
     std::vector<uint64_t> saveIds;
-    bool inspectedSaveHeader = false;
     if (saveDir && saveDir[0]) {
         char resolvedDir[MAX_PATH] = {};
         if (strchr(saveDir, '\\') || strchr(saveDir, '/')) {
@@ -1845,46 +3068,58 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
         } else {
             char rootDir[MAX_PATH] = {};
             if (GetExeRootDir(rootDir, sizeof(rootDir))) {
-                _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, saveDir);
-                if (GetFileAttributesA(resolvedDir) == INVALID_FILE_ATTRIBUTES) {
+                const bool bankMounted = TwoStates_IsCoopBankMounted();
+                if (bankMounted) {
                     _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save\\%s", rootDir, saveDir);
+                    if (GetFileAttributesA(resolvedDir) == INVALID_FILE_ATTRIBUTES) {
+                        _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, saveDir);
+                    }
+                } else {
+                    _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, saveDir);
+                    if (GetFileAttributesA(resolvedDir) == INVALID_FILE_ATTRIBUTES) {
+                        _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save\\%s", rootDir, saveDir);
+                    }
                 }
             }
         }
         if (resolvedDir[0]) {
-            std::filesystem::path dirFs(resolvedDir);
-            if (IsRegularFile(dirFs / "header.bin") || IsRegularFile(dirFs / "headerE.bin")) {
-                inspectedSaveHeader = true;
-            }
             InspectSaveModsInternal(resolvedDir, saveIds);
         }
     }
-    LockMods();
-    if (!inspectedSaveHeader && saveIds.empty() && !g_lastSaveUsedIds.empty()) {
-        saveIds = g_lastSaveUsedIds;
-    }
+    // Also inspect live loaded WORLD buildings/vehicles/scripts (catches newly placed mods
+    // on New Game or after load without ever falling back to an unrelated previous save!).
+    InspectLiveWorldModsInternal(saveIds);
 
+    uint32_t hostDlcMask = 0, clientDlcMask = 0, commonDlcMask = 0;
+    SaveSync_GetDlcMasks(&hostDlcMask, &clientDlcMask, &commonDlcMask);
+    const bool peerDlcMismatch = (hostDlcMask != clientDlcMask);
+
+    LockMods();
     std::vector<uint64_t> hostActiveIds;
-    BuildHostActiveModListLocked(saveIds, hostActiveIds);
+    BuildHostActiveModListLocked(saveIds, hostActiveIds, commonDlcMask, peerDlcMismatch);
 
     std::vector<WireModEntry> hostWireMods;
     hostWireMods.reserve(hostActiveIds.size());
     for (uint64_t id : hostActiveIds) {
         WireModEntry wm = {};
         wm.id = id;
-        wm.itemType = 1;
+        wm.itemType = (uint8_t)WORKSHOP_ITEMTYPE_UNKNOWN;
         _snprintf_s(wm.title, sizeof(wm.title), _TRUNCATE, "Mod #%llu", (unsigned long long)id);
+        bool authoritativeNonWip = false;
         for (const auto& m : g_mods) {
             if (m.id == id) {
                 wm.isWip = m.isWip ? 1 : 0;
                 wm.itemType = (uint8_t)m.itemType;
                 strncpy_s(wm.title, sizeof(wm.title), m.title, _TRUNCATE);
+                if (m.fromEngineMgr && !m.isWip) {
+                    authoritativeNonWip = true;
+                }
                 break;
             }
         }
         bool diskWip = false;
         char folder[MAX_PATH] = {};
-        if (FindLocalModFolder(id, folder, sizeof(folder), &diskWip)) {
+        if (!authoritativeNonWip && FindLocalModFolder(id, folder, sizeof(folder), &diskWip)) {
             wm.isWip = diskWip ? 1 : 0;
         }
         hostWireMods.push_back(wm);
@@ -1938,21 +3173,6 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
         return MOD_SYNC_HOST_ERROR;
     }
 
-    if (resp.missingCount > 0) {
-        char warnBuf[256] = {};
-        _snprintf_s(warnBuf, sizeof(warnBuf), _TRUNCATE,
-                    Tr("У клиента отсутствует %u мод(ов) (Steam офлайн) — не размещайте эти моды",
-                       "Client is missing %u mod(s) (Steam offline) — avoid placing unshared mods"),
-                    resp.missingCount);
-        LockMods();
-        SetOfflineWarningLocked(warnBuf);
-        UnlockMods();
-        DiagLog_Printf("MOD_SYNC", "[HOST] Client offline-skip: missing=%u details='%s'",
-                       resp.missingCount, resp.details);
-        SaveStatus("[HOST] %s", warnBuf);
-        TwoStates_AddToast(warnBuf, 2);
-    }
-
     LockMods();
     ScheduleSessionWorkshopFilterLocked(hostActiveIds);
     size_t allowedCount = g_sessionAllowedIds.size();
@@ -1961,6 +3181,18 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
     DiagLog_Printf("MOD_SYNC", "[HOST] Pre-save mod handshake complete: %zu active session mods enabled",
                    allowedCount);
     return MOD_SYNC_HOST_OK;
+}
+
+static void SendClientModResponse(SOCKET sock, ModSyncStatus status, uint32_t missingCount, const char* details)
+{
+    WireModSyncResponse resp = {};
+    memcpy(resp.magic, "RPMPRESP", 8);
+    resp.status = (uint32_t)status;
+    resp.missingCount = missingCount;
+    if (details && details[0]) {
+        strncpy_s(resp.details, sizeof(resp.details), details, _TRUNCATE);
+    }
+    (void)NetworkSendExact(sock, &resp, sizeof(resp));
 }
 
 ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t errSize)
@@ -1983,73 +3215,128 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
         SetModErrOut(errOut, errSize, "lost connection receiving mod list from host");
         return MOD_SYNC_CLIENT_ERROR;
     }
+    for (auto& wm : hostWireMods) {
+        wm.title[sizeof(wm.title) - 1] = '\0';
+    }
 
     DiagLog_Printf("MOD_SYNC", "[CLIENT] Received manifest from host: %u mod(s), packMode=%u, %u plugin config(s)",
                    hdr.modCount, hdr.packMode, hdr.pluginCount);
 
-    if (!ReceivePluginPayloads(sock, hdr.pluginCount, hdr.enabledPluginsCsv, errOut, errSize)) {
+    std::filesystem::path sessionIniDir;
+    if (!ReceivePluginPayloads(sock, hdr.pluginCount, hdr.enabledPluginsCsv, sessionIniDir, errOut, errSize)) {
+        SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, 0, errOut);
         return MOD_SYNC_CLIENT_ERROR;
     }
 
-    const bool ugcOnline = ModSync_IsSteamUgcOnline();
+    auto cleanupStagedPlugins = [&]() {
+        if (!sessionIniDir.empty()) {
+            std::error_code rmEc;
+            std::filesystem::remove_all(sessionIniDir, rmEc);
+        }
+    };
+
+    if (g_restartRequiredAfterModDownload) {
+        cleanupStagedPlugins();
+        const char* restartErr = Tr(
+            "Перезапустите игру перед подключением, чтобы загрузить скачанные моды Мастерской",
+            "Restart the game before joining so newly downloaded Workshop mods load into the engine");
+        SetModErrOut(errOut, errSize, restartErr);
+        SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, 0, "client restart required for new mods");
+        return MOD_SYNC_CLIENT_ERROR;
+    }
+
+    const bool ugcOnline = IsEffectiveUgcOnline();
     std::vector<WireModEntry> missingMods;
+    std::vector<WireModEntry> unavailableWipMods;
     std::vector<uint64_t> locallyAvailableIds;
     locallyAvailableIds.reserve(hostWireMods.size());
 
     for (const auto& wm : hostWireMods) {
-        char folder[MAX_PATH] = {};
-        bool isWip = false;
-        if (FindLocalModFolder(wm.id, folder, sizeof(folder), &isWip)) {
-            locallyAvailableIds.push_back(wm.id);
-            continue;
+        if (wm.id == 0 || IsRepublicMpSelfId(wm.id)) continue;
+
+        if (ugcOnline) {
+            // Online: SOVIET64.exe RefreshItems (0x8825DD..0x8826B9) loads ONLY subscribed Steam UGC
+            // items (k_EItemStateSubscribed) and media_soviet/workshop_subscribed; NEVER accept
+            // unsubscribed orphaned folders in ../../workshop/content/784150 as engine-ready!
+            if (wm.isWip == 0) {
+                if (IsUgcItemInstalledSafe(wm.id) ||
+                    (!IsUgcItemNeedsUpdateSafe(wm.id) && HasEngineSubscribedFolder(wm.id))) {
+                    locallyAvailableIds.push_back(wm.id);
+                    continue;
+                }
+            } else {
+                char folder[MAX_PATH] = {};
+                bool isWip = false;
+                if (FindLocalModFolder(wm.id, folder, sizeof(folder), &isWip)) {
+                    locallyAvailableIds.push_back(wm.id);
+                    continue;
+                }
+            }
+        } else {
+            char folder[MAX_PATH] = {};
+            bool isWip = false;
+            if (FindLocalModFolder(wm.id, folder, sizeof(folder), &isWip)) {
+                locallyAvailableIds.push_back(wm.id);
+                continue;
+            }
         }
-        if (ugcOnline && IsUgcItemInstalledSafe(wm.id)) {
-            locallyAvailableIds.push_back(wm.id);
+        if (wm.isWip != 0 || !IsValidWorkshopModId(wm.id)) {
+            unavailableWipMods.push_back(wm);
             continue;
         }
         missingMods.push_back(wm);
     }
 
-    if (!missingMods.empty()) {
-        uint32_t missingCount = (uint32_t)missingMods.size();
-        if (ugcOnline) {
-            DiagLog_Printf("MOD_SYNC", "[CLIENT] Missing %u mod(s) from Host - starting batch Steam download", missingCount);
-            ModSync_StartBatchDownload(missingMods);
+    if (!missingMods.empty() || !unavailableWipMods.empty()) {
+        cleanupStagedPlugins();
+        const uint32_t totalMissing = (uint32_t)(missingMods.size() + unavailableWipMods.size());
 
-            WireModSyncResponse resp = {};
-            memcpy(resp.magic, "RPMPRESP", 8);
-            resp.status = MOD_SYNC_STATUS_MISSING;
-            resp.missingCount = missingCount;
-            _snprintf_s(resp.details, sizeof(resp.details), _TRUNCATE, "%u mods missing", missingCount);
-            NetworkSendExact(sock, &resp, sizeof(resp));
+        if (ugcOnline && !missingMods.empty()) {
+            const std::string idSample = FormatModIdSample(missingMods, 10);
+            DiagLog_Printf("MOD_SYNC", "[CLIENT] Missing %zu downloadable mod(s) [%s] (+%zu WIP/unavailable) — opening consent modal",
+                           missingMods.size(), idSample.c_str(), unavailableWipMods.size());
+            ModSync_QueueDownloadConsent(missingMods, (int)unavailableWipMods.size(), false);
+
+            char details[64] = {};
+            _snprintf_s(details, sizeof(details), _TRUNCATE, "%zu mods missing", missingMods.size());
+            SendClientModResponse(sock, MOD_SYNC_STATUS_MISSING, (uint32_t)missingMods.size(), details);
 
             if (errOut && errSize > 0) {
-                _snprintf_s(errOut, errSize, _TRUNCATE, "%u", missingCount);
+                _snprintf_s(errOut, errSize, _TRUNCATE, "%zu", missingMods.size());
             }
             return MOD_SYNC_CLIENT_MISSING;
         }
 
-        // Steam Workshop offline: never hang download modal or block LAN join.
-        RecordOfflineMissingModsWarning(missingMods, "CLIENT");
-
-        WireModSyncResponse resp = {};
-        memcpy(resp.magic, "RPMPRESP", 8);
-        resp.status = MOD_SYNC_STATUS_OK;
-        resp.missingCount = missingCount;
-        strncpy_s(resp.details, sizeof(resp.details), "offline-skip", _TRUNCATE);
-        if (!NetworkSendExact(sock, &resp, sizeof(resp))) {
-            SetModErrOut(errOut, errSize, "lost connection sending mod sync response to host");
+        if (ugcOnline && missingMods.empty() && !unavailableWipMods.empty()) {
+            const std::string wipIds = FormatModIdSample(unavailableWipMods, 6);
+            char msg[256] = {};
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        Tr("У хоста включены локальные WIP-моды, недоступные в Steam Workshop: [%s]",
+                           "Host has local WIP mods unavailable on Steam Workshop: [%s]"),
+                        wipIds.c_str());
+            SetModErrOut(errOut, errSize, msg);
+            SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, totalMissing, "host local WIP mods unavailable");
             return MOD_SYNC_CLIENT_ERROR;
         }
 
-        LockMods();
-        ScheduleSessionWorkshopFilterLocked(locallyAvailableIds);
-        size_t allowedCount = g_sessionAllowedIds.size();
-        UnlockMods();
+        // Steam Workshop offline & Client is missing >= 1 required Host mod -> REFUSE cleanly!
+        std::vector<WireModEntry> allMissing = missingMods;
+        allMissing.insert(allMissing.end(), unavailableWipMods.begin(), unavailableWipMods.end());
+        RecordOfflineMissingModsWarning(allMissing, "CLIENT");
+        const std::string idSample = FormatModIdSample(allMissing, 6);
 
-        DiagLog_Printf("MOD_SYNC", "[CLIENT] Offline mod sync complete: %zu local mod(s) active, %u missing mod(s) skipped",
-                       allowedCount, missingCount);
-        return MOD_SYNC_CLIENT_OK;
+        char msg[256] = {};
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    Tr("Steam Workshop недоступен: отсутствуют обязательные моды хоста (%u): [%s]",
+                       "Steam Workshop offline: missing %u required host mod(s): [%s]"),
+                    totalMissing, idSample.c_str());
+        SetModErrOut(errOut, errSize, msg);
+
+        char details[64] = {};
+        _snprintf_s(details, sizeof(details), _TRUNCATE, "offline missing %u mod(s): %s",
+                    totalMissing, idSample.c_str());
+        SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, totalMissing, details);
+        return MOD_SYNC_CLIENT_ERROR;
     }
 
     WireModSyncResponse resp = {};
@@ -2057,18 +3344,36 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
     resp.status = MOD_SYNC_STATUS_OK;
     resp.missingCount = 0;
     if (!NetworkSendExact(sock, &resp, sizeof(resp))) {
+        cleanupStagedPlugins();
         SetModErrOut(errOut, errSize, "lost connection sending mod sync response to host");
         return MOD_SYNC_CLIENT_ERROR;
     }
 
+    const ModPackMode hostPackMode = IsValidPackModeValue((int)hdr.packMode)
+                                     ? (ModPackMode)hdr.packMode : MOD_PACK_HOST_ONLY;
     LockMods();
+    g_sessionPackMode = hostPackMode;
+    g_hasSessionPackMode = true;
     ScheduleSessionWorkshopFilterLocked(locallyAvailableIds);
+    g_pendingPluginClear = false;
+    g_pendingPluginOverride = true;
+    g_pendingPluginIniDir = sessionIniDir.string();
+    g_pendingPluginEnabledCsv = hdr.enabledPluginsCsv;
+    UpdatePendingMainThreadWorkLocked();
     size_t allowedCount = g_sessionAllowedIds.size();
     UnlockMods();
 
-    DiagLog_Printf("MOD_SYNC", "[CLIENT] Pre-save mod handshake complete: all %zu host mods present",
-                   allowedCount);
+    DiagLog_Printf("MOD_SYNC", "[CLIENT] Pre-save mod handshake complete: all %zu host mods present (packMode=%d)",
+                   allowedCount, (int)hostPackMode);
     return MOD_SYNC_CLIENT_OK;
+}
+
+void ModSync_OnPartnerDisconnected()
+{
+    LockMods();
+    SetOfflineWarningLocked(nullptr);
+    UnlockMods();
+    DiagLog_Printf("MOD_SYNC", "Partner disconnected while Host remains listening — preserving live Co-op mod filter");
 }
 
 void ModSync_EndSession()
@@ -2076,20 +3381,28 @@ void ModSync_EndSession()
     bool wasActive = false;
     LockMods();
     SetOfflineWarningLocked(nullptr);
-    if (g_sessionFilterActive || g_hiddenTailCount > 0 || g_pendingMgrAction != MGR_ACTION_NONE || g_sessionDlcMaskApplied) {
+    const bool alreadyRestoring = (!g_sessionFilterActive &&
+                                   g_pendingMgrAction == MGR_ACTION_RESTORE &&
+                                   !g_sessionDlcMaskApplied);
+    if (!alreadyRestoring &&
+        (g_sessionFilterActive || g_hiddenTailCount > 0 ||
+         g_pendingMgrAction == MGR_ACTION_APPLY || g_sessionDlcMaskApplied ||
+         g_hasSessionPackMode || g_pendingPluginOverride)) {
         wasActive = true;
         g_sessionFilterActive = false;
+        g_hasSessionPackMode = false;
         g_sessionAllowedIds.clear();
         g_pendingMgrAction = MGR_ACTION_RESTORE;
+        g_pendingPluginOverride = false;
+        g_pendingPluginClear = true;
+        g_pendingPluginIniDir.clear();
+        g_pendingPluginEnabledCsv.clear();
+        UpdatePendingMainThreadWorkLocked();
     }
     UnlockMods();
 
     if (!Determinism_WorldLoading()) {
         ModSync_RestoreSessionDlcMask(g_exeBase);
-    }
-
-    if (g_pluginMgr) {
-        g_pluginMgr->clearSessionOverride();
     }
 
     if (wasActive) {
@@ -2111,7 +3424,9 @@ uint64_t ModSync_ParseWorkshopIdFromTypeName(const char* typeName)
     if (_strnicmp(p, "media_soviet/", 13) == 0 || _strnicmp(p, "media_soviet\\", 13) == 0) {
         p += 13;
     }
-    if (_strnicmp(p, "workshop_wip/", 13) == 0 || _strnicmp(p, "workshop_wip\\", 13) == 0) {
+    if (_strnicmp(p, "workshop_subscribed/", 20) == 0 || _strnicmp(p, "workshop_subscribed\\", 20) == 0) {
+        p += 20;
+    } else if (_strnicmp(p, "workshop_wip/", 13) == 0 || _strnicmp(p, "workshop_wip\\", 13) == 0) {
         p += 13;
     } else if (_strnicmp(p, "workshop/", 9) == 0 || _strnicmp(p, "workshop\\", 9) == 0) {
         p += 9;

@@ -19,122 +19,1164 @@
 #include <memory>
 
 // ---------------------------------------------------------------------------
-// Test 6: ModSync header.bin Binary Parser (Invariant #9) & Workshop Manager Filter (Invariant #6)
+// Test 6: ModSync header.bin Binary Parser (Invariant #9), Workshop Layout/Enum,
+//         Pack Modes, Download Consent/Stall/Throttle, and Offline Refusal
 // ---------------------------------------------------------------------------
 
-bool Test_ModSync_HeaderBinAndWorkshopFilter()
+static std::vector<BYTE> MakeV1209WorkshopItem(uint64_t id, int itemType, bool isSubscribed,
+                                               bool isDisabled, const wchar_t* titleW, int32_t visibility = 2)
 {
-    ResetMockWorldMemory();
+    std::vector<BYTE> item(0x4900, 0);
+    *(uint8_t*)(item.data() + ITEM_IS_SUBSCRIBED_OFF) = isSubscribed ? 1u : 0u;
+    *(uint8_t*)(item.data() + ITEM_IS_DISABLED_OFF)   = isDisabled ? 1u : 0u;
+    *(int32_t*)(item.data() + ITEM_TYPE_OFF)          = itemType;
+    *(int32_t*)(item.data() + ITEM_VISIBILITY_OFF)    = visibility;
+    if (titleW) {
+        wcsncpy_s((wchar_t*)(item.data() + ITEM_NAME_OFF), 256, titleW, _TRUNCATE);
+    }
+    *(uint64_t*)(item.data() + ITEM_ID_QWORD_OFF) = id;
+    _snprintf_s((char*)(item.data() + ITEM_FOLDER_STR_OFF), 0x400, _TRUNCATE,
+                "%s/%llu", isSubscribed ? "workshop_subscribed" : "workshop_wip",
+                (unsigned long long)id);
+    _snprintf_s((char*)(item.data() + ITEM_PREVIEW_STR_OFF), 0x400, _TRUNCATE,
+                "%s/%llu/previewimage.png", isSubscribed ? "workshop_subscribed" : "workshop_wip",
+                (unsigned long long)id);
+    return item;
+}
 
-    // 1. Test ModSync_ExtractHeaderBinModIdsFromBuffer (Invariant #9: 0x260 header + 0x80 records)
+static bool SubTest_ModSync_HeaderBinThreeSectionsAndConfig()
+{
+    // 1. Legacy 0-count header.bin fallback (synthetic buffer with 0x80 records after 0x260)
     const size_t numRecs = 6;
     std::vector<BYTE> hdrBin(HEADER_BIN_DATA_OFFSET + numRecs * HEADER_BIN_RECORD_SIZE, 0);
-
-    auto writeRec = [&](size_t idx, const char* str) {
-        char* dst = (char*)(hdrBin.data() + HEADER_BIN_DATA_OFFSET + idx * HEADER_BIN_RECORD_SIZE);
+    auto writeRec = [&](std::vector<BYTE>& buf, size_t idx, const char* str) {
+        char* dst = (char*)(buf.data() + HEADER_BIN_DATA_OFFSET + idx * HEADER_BIN_RECORD_SIZE);
         strncpy_s(dst, HEADER_BIN_RECORD_SIZE, str, _TRUNCATE);
     };
 
-    writeRec(0, "2850123456/custom_heating_plant");
-    writeRec(1, "MIRRORZ_2999888777/mirrored_bus_station");
-    writeRec(2, "vanilla_building_without_slash");
-    writeRec(3, "2850123456/duplicate_id_another_building");
-    writeRec(4, "3823543010/republicmp_self_id_must_be_ignored");
-    writeRec(5, "1911223344\\backslash_vehicle_item");
+    writeRec(hdrBin, 0, "2850123456/custom_heating_plant");
+    writeRec(hdrBin, 1, "MIRRORZ_2999888777/mirrored_bus_station");
+    writeRec(hdrBin, 2, "vanilla_building_without_slash");
+    writeRec(hdrBin, 3, "2850123456/duplicate_id_another_building");
+    writeRec(hdrBin, 4, "3823543010/republicmp_self_id_must_be_ignored");
+    writeRec(hdrBin, 5, "media_soviet/workshop_subscribed/1911223344\\backslash_vehicle_item");
 
     uint64_t extracted[16] = {};
     int extractedCount = 0;
     ModSync_ExtractHeaderBinModIdsFromBuffer(hdrBin.data(), hdrBin.size(), extracted, 16, &extractedCount);
-
     TEST_CHECK(extractedCount == 3);
     TEST_CHECK(extracted[0] == 2850123456ULL);
     TEST_CHECK(extracted[1] == 2999888777ULL);
     TEST_CHECK(extracted[2] == 1911223344ULL);
 
-    // Truncated buffer smaller than 0x260 + 0x80 must extract 0 records safely
+    // Truncated buffer smaller than 0x260 + 0x80 with 0 counts extracts 0 safely
     int shortCount = 0;
     ModSync_ExtractHeaderBinModIdsFromBuffer(hdrBin.data(), HEADER_BIN_DATA_OFFSET + 10, extracted, 16, &shortCount);
     TEST_CHECK(shortCount == 0);
 
-    // 2. Test SafeFilterAndSortWorkshopMgr & SafeRestoreWorkshopMgr (Invariant #6)
-    auto makeMockWorkshopItem = [](uint64_t id, int itemType, bool isSubscribed) -> std::vector<BYTE> {
-        std::vector<BYTE> item(0x4900, 0);
-        *(WORD*)(item.data() + ITEM_IS_SUBSCRIBED_OFF) = isSubscribed ? 1 : 0;
-        *(int*)(item.data() + ITEM_TYPE_OFF)           = itemType;
-        *(uint64_t*)(item.data() + ITEM_ID_QWORD_OFF)  = id;
-        _snprintf_s((char*)(item.data() + ITEM_ID_STR_OFF), 0x400, _TRUNCATE, "%llu", (unsigned long long)id);
-        _snprintf_s((char*)(item.data() + ITEM_NAME_OFF), 0x400, _TRUNCATE, "Mod_%llu", (unsigned long long)id);
-        return item;
+    // 2. Real v1.2.0.9 3-section header.bin: [+0x1E0] blds + [+0x1DC] vehs + [+0x204] uint64 scripts!
+    const uint32_t bldCount = 2u;
+    const uint32_t vehCount = 2u;
+    const uint32_t scrCount = 4u;
+    const size_t scriptsOff = HEADER_BIN_DATA_OFFSET + (size_t)(bldCount + vehCount) * HEADER_BIN_RECORD_SIZE;
+    std::vector<BYTE> hdr3(scriptsOff + (size_t)scrCount * sizeof(uint64_t), 0);
+    *(uint32_t*)(hdr3.data() + 0x1DCu) = vehCount;
+    *(uint32_t*)(hdr3.data() + 0x1E0u) = bldCount;
+    *(uint32_t*)(hdr3.data() + 0x204u) = scrCount;
+    writeRec(hdr3, 0, "workshop_subscribed/2850123456/heating_plant");
+    writeRec(hdr3, 1, "vanilla_school");
+    writeRec(hdr3, 2, "MIRRORZ_2999888777/tatra_tram");
+    writeRec(hdr3, 3, "media_soviet/vehicles/bus_vanilla");
+    const uint64_t scriptIds[4] = {
+        3111222333ULL, // valid script mod
+        3823543010ULL, // RepublicMP self ID -> ignored
+        2850123456ULL, // duplicate of building -> deduplicated
+        3444555666ULL, // second valid script mod
     };
+    memcpy(hdr3.data() + scriptsOff, scriptIds, sizeof(scriptIds));
 
-    auto itemA = makeMockWorkshopItem(3000000003ULL, 1 /*Building*/, true);
-    auto itemB = makeMockWorkshopItem(1000000001ULL, 0 /*Vehicle*/,  true);
-    auto itemC = makeMockWorkshopItem(2000000002ULL, 1 /*Building*/, false);
-    auto itemD = makeMockWorkshopItem(4000000004ULL, 4 /*Text localization - always kept!*/, true);
-    auto itemE = makeMockWorkshopItem(1500000005ULL, 1 /*Building*/, true);
+    uint64_t out3[16] = {};
+    int out3Count = 0;
+    ModSync_ExtractHeaderBinModIdsFromBuffer(hdr3.data(), hdr3.size(), out3, 16, &out3Count);
+    TEST_CHECK(out3Count == 4);
+    TEST_CHECK(out3[0] == 2850123456ULL);
+    TEST_CHECK(out3[1] == 2999888777ULL);
+    TEST_CHECK(out3[2] == 3111222333ULL);
+    TEST_CHECK(out3[3] == 3444555666ULL);
+
+    // Script-only header.bin (0 buildings, 0 vehicles, 1 script -> total size = 0x260 + 8 < 0x260 + 0x80)
+    std::vector<BYTE> scrOnly(HEADER_BIN_DATA_OFFSET + sizeof(uint64_t), 0);
+    *(uint32_t*)(scrOnly.data() + 0x204u) = 1u;
+    uint64_t onlyScr = 3555666777ULL;
+    memcpy(scrOnly.data() + HEADER_BIN_DATA_OFFSET, &onlyScr, sizeof(onlyScr));
+    uint64_t outScr[4] = {};
+    int outScrCount = 0;
+    ModSync_ExtractHeaderBinModIdsFromBuffer(scrOnly.data(), scrOnly.size(), outScr, 4, &outScrCount);
+    TEST_CHECK(outScrCount == 1);
+    TEST_CHECK(outScr[0] == 3555666777ULL);
+
+    // 3. workshop_subscribed/ prefix stripping in ModSync_ParseWorkshopIdFromTypeName
+    TEST_CHECK(ModSync_ParseWorkshopIdFromTypeName("media_soviet/workshop_subscribed/2850123456/bld") == 2850123456ULL);
+    TEST_CHECK(ModSync_ParseWorkshopIdFromTypeName("workshop_subscribed\\2850123456\\veh") == 2850123456ULL);
+
+    // 4. ReadWorkshopConfigBasic parser: exact 0..7 engine enum, // comments skipped, quoted + unquoted + long names
+    struct CfgCase { const char* token; int expected; };
+    const CfgCase kCases[8] = {
+        { "WORKSHOP_ITEMTYPE_TEXT", WORKSHOP_ITEMTYPE_TEXT },
+        { "WORKSHOP_ITEMTYPE_VEHICLESKIN", WORKSHOP_ITEMTYPE_VEHICLESKIN },
+        { "WORKSHOP_ITEMTYPE_VEHICLE", WORKSHOP_ITEMTYPE_VEHICLE },
+        { "WORKSHOP_ITEMTYPE_BUILDING", WORKSHOP_ITEMTYPE_BUILDING },
+        { "WORKSHOP_ITEMTYPE_LANDSCAPE", WORKSHOP_ITEMTYPE_LANDSCAPE },
+        { "WORKSHOP_ITEMTYPE_BUILDINGSKIN", WORKSHOP_ITEMTYPE_BUILDINGSKIN },
+        { "WORKSHOP_ITEMTYPE_BUILDINGEDITOR_ELEMENT", WORKSHOP_ITEMTYPE_BUILDINGEDITOR_ELEMENT },
+        { "WORKSHOP_ITEMTYPE_SCRIPT", WORKSHOP_ITEMTYPE_SCRIPT },
+    };
+    for (const auto& c : kCases) {
+        char buf[256] = {};
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                    "// $ITEM_TYPE WORKSHOP_ITEMTYPE_TEXT\n$ITEM_TYPE %s\n// $ITEM_NAME \"Ignored\"\n", c.token);
+        char title[128] = {};
+        int parsedType = -1;
+        ModSync_ParseWorkshopConfigBufferForTest(buf, title, sizeof(title), &parsedType);
+        TEST_CHECK(parsedType == c.expected);
+        TEST_CHECK(title[0] == '\0');
+    }
+    {
+        char title[32] = {};
+        int t = -1;
+        ModSync_ParseWorkshopConfigBufferForTest("$ITEM_TYPE WORKSHOP_ITEMTYPE_BUILDING\n$ITEM_NAME Unquoted_Plant // note\n",
+                                                 title, sizeof(title), &t);
+        TEST_CHECK(t == WORKSHOP_ITEMTYPE_BUILDING);
+        TEST_CHECK(strcmp(title, "Unquoted_Plant") == 0);
+    }
+    {
+        char title[16] = {};
+        int t = -1;
+        ModSync_ParseWorkshopConfigBufferForTest("$ITEM_NAME \"A_Very_Long_Workshop_Item_Name_Exceeding_Buffer\"\n",
+                                                 title, sizeof(title), &t);
+        TEST_CHECK(strlen(title) == 15);
+        TEST_CHECK(strncmp(title, "A_Very_Long_Wor", 15) == 0);
+    }
+    return true;
+}
+
+static bool SubTest_ModSync_WorkshopLayoutEnumAndDlcFilter()
+{
+    // 1. Verify v1.2.0.9 SOVIET_WORKSHOP_ITEM layout: u8 isSubscribed, u8 isDisabled, UTF-16 title at +0x70, visibility at +0x6C
+    auto itemBld = MakeV1209WorkshopItem(3000000003ULL, WORKSHOP_ITEMTYPE_BUILDING, true, false, L"Heating Plant", 2);
+    auto itemVeh = MakeV1209WorkshopItem(1000000001ULL, WORKSHOP_ITEMTYPE_VEHICLE,  true, false, L"Tatra T3", 1);
+    auto itemWipDup = MakeV1209WorkshopItem(2000000002ULL, WORKSHOP_ITEMTYPE_BUILDING, false, true, L"WIP Duplicate", 0);
+    auto itemText = MakeV1209WorkshopItem(4000000004ULL, WORKSHOP_ITEMTYPE_TEXT, true, false, L"RU Localization", 0);
+    auto itemLandscape = MakeV1209WorkshopItem(5000000005ULL, WORKSHOP_ITEMTYPE_LANDSCAPE, true, false, L"Siberia Map", 0);
+    auto itemDisabledAllowed = MakeV1209WorkshopItem(6000000006ULL, WORKSHOP_ITEMTYPE_VEHICLE, true, true, L"Missing DLC Veh", 0);
 
     std::vector<BYTE*> mgrItems = {
-        itemA.data(), itemB.data(), itemC.data(), itemD.data(), itemE.data()
+        itemBld.data(), itemVeh.data(), itemWipDup.data(),
+        itemText.data(), itemLandscape.data(), itemDisabledAllowed.data()
     };
-    BYTE mgrHeader[24] = {};
-    WriteMockVectorHeader(mgrHeader, mgrItems);
+    std::vector<BYTE*> uiItems = { itemBld.data(), itemLandscape.data() };
+    BYTE mgrHeader[0xE8] = {};
+    WriteMockVectorHeader(mgrHeader + WORKSHOP_MGR_ITEMS_BEGIN_OFF, mgrItems);
+    WriteMockVectorHeader(mgrHeader + WORKSHOP_MGR_UIFILTER_BEGIN_OFF, uiItems);
 
-    // Allow only 3000000003 and 1000000001 (plus itemD 4000000004 which is itemType == 4 text localization)
-    uint64_t allowed[2] = { 3000000003ULL, 1000000001ULL };
+    // Check UTF-16 title & u8 flags (WIP with isDisabled=1 MUST still report isWip=true, NOT misread as WORD 0x0100!)
+    uint64_t rId = 0;
+    bool rWip = false, rDis = false;
+    int rType = -1;
+    char rTitle[128] = {};
+    TEST_CHECK(ModSync_ReadWorkshopMgrItemForTest(mgrHeader, 0, &rId, &rWip, &rDis, &rType, rTitle, sizeof(rTitle)));
+    TEST_CHECK(rId == 3000000003ULL && !rWip && !rDis && rType == WORKSHOP_ITEMTYPE_BUILDING);
+    TEST_CHECK(strcmp(rTitle, "Heating Plant") == 0);
+
+    TEST_CHECK(ModSync_ReadWorkshopMgrItemForTest(mgrHeader, 2, &rId, &rWip, &rDis, &rType, rTitle, sizeof(rTitle)));
+    TEST_CHECK(rId == 2000000002ULL && rWip && rDis && rType == WORKSHOP_ITEMTYPE_BUILDING);
+    TEST_CHECK(strcmp(rTitle, "WIP Duplicate") == 0);
+
+    // 2. Filter with allowed = {3000000003, 1000000001, 6000000006}:
+    //    - Keeps 1000000001 (allowed), 3000000003 (allowed), 4000000004 (WORKSHOP_ITEMTYPE_TEXT == 0)
+    //    - Hides 5000000005 (WORKSHOP_ITEMTYPE_LANDSCAPE == 4 MUST NOT leak!)
+    //    - Hides 6000000006 (isDisabled == 1 MUST be excluded even if allowed!)
+    //    - Hides 2000000002 (not allowed & disabled)
+    //    - Clears uiFilteredItems (+0x18..+0x20)
+    uint64_t allowed[3] = { 3000000003ULL, 1000000001ULL, 6000000006ULL };
     int hiddenTail = 0;
-    int kept = ModSync_FilterAndSortWorkshopMgrForTest(mgrHeader, allowed, 2, &hiddenTail);
-
+    int kept = ModSync_FilterAndSortWorkshopMgrForTest(mgrHeader, allowed, 3, &hiddenTail);
     TEST_CHECK(kept == 3);
-    TEST_CHECK(hiddenTail == 2); // 5 total - 3 kept = 2 preserved in tail
+    TEST_CHECK(hiddenTail == 3);
 
-    BYTE** activeBegin = *(BYTE***)(mgrHeader + 0x00);
-    BYTE** activeEnd   = *(BYTE***)(mgrHeader + 0x08);
+    BYTE** activeBegin = *(BYTE***)(mgrHeader + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+    BYTE** activeEnd   = *(BYTE***)(mgrHeader + WORKSHOP_MGR_ITEMS_END_OFF);
     TEST_CHECK((activeEnd - activeBegin) == 3);
+    TEST_CHECK(activeBegin[0] == itemVeh.data());
+    TEST_CHECK(activeBegin[1] == itemBld.data());
+    TEST_CHECK(activeBegin[2] == itemText.data());
 
-    // Verify ascending ID sort order in [0 .. kept - 1]: 1000000001, 3000000003, 4000000004
-    TEST_CHECK(activeBegin[0] == itemB.data());
-    TEST_CHECK(activeBegin[1] == itemA.data());
-    TEST_CHECK(activeBegin[2] == itemD.data());
+    // uiFilteredItems cleared
+    BYTE** uiBegin = *(BYTE***)(mgrHeader + WORKSHOP_MGR_UIFILTER_BEGIN_OFF);
+    BYTE** uiEnd   = *(BYTE***)(mgrHeader + WORKSHOP_MGR_UIFILTER_END_OFF);
+    TEST_CHECK(uiEnd == uiBegin);
 
-    // Verify excluded items are preserved in the tail [kept .. total) so nothing is leaked
-    TEST_CHECK((activeBegin[3] == itemC.data() && activeBegin[4] == itemE.data()) ||
-               (activeBegin[3] == itemE.data() && activeBegin[4] == itemC.data()));
+    // Vanilla (allowed = nullptr, 0): keeps ONLY WORKSHOP_ITEMTYPE_TEXT(0), hides LANDSCAPE(4)!
+    int keptVanilla = ModSync_FilterAndSortWorkshopMgrForTest(mgrHeader, nullptr, 0, &hiddenTail);
+    TEST_CHECK(keptVanilla == 1);
+    TEST_CHECK(hiddenTail == 5);
+    TEST_CHECK(activeBegin[0] == itemText.data());
 
-    // Restore manager vector and verify all 5 items are back in the active vector
+    // Restore brings all 6 back and clears uiFilteredItems
     ModSync_RestoreWorkshopMgrForTest(mgrHeader, &hiddenTail);
-    activeEnd = *(BYTE***)(mgrHeader + 0x08);
+    activeEnd = *(BYTE***)(mgrHeader + WORKSHOP_MGR_ITEMS_END_OFF);
     TEST_CHECK(hiddenTail == 0);
-    TEST_CHECK((activeEnd - activeBegin) == 5);
+    TEST_CHECK((activeEnd - activeBegin) == 6);
 
-    // 3. Test Layer 2 Mod Checks (ModSync_IsModIdAllowedInSession, ModSync_CheckBuildingTypeAllowed, ModSync_CheckVehicleTypeAllowed)
-    // When filter is inactive, all are allowed
+    // 3. DLC consistency helper
+    const uint32_t reqBiomes[1] = { 2499360u }; // dlc2 (bit 1)
+    const uint32_t reqEarly[1]  = { 3334790u }; // dlc3 (bit 2)
+    TEST_CHECK(!ModSync_CheckItemRequiredDlcsAllowed(reqBiomes, 1, 0x01u)); // only dlc1
+    TEST_CHECK(ModSync_CheckItemRequiredDlcsAllowed(reqBiomes, 1, 0x03u));  // dlc1 + dlc2
+    TEST_CHECK(!ModSync_CheckItemRequiredDlcsAllowed(reqEarly, 1, 0x03u));  // missing dlc3
+    TEST_CHECK(ModSync_CheckItemRequiredDlcsAllowed(reqEarly, 1, 0x07u));   // has dlc3
+    return true;
+}
+
+static bool SubTest_ModSync_PackModesAndCatalogFiltering()
+{
+    ModPackMode prevMode = ModSync_GetPackMode();
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+
+    // Inject mixed catalog entries: only subscribed non-WIP non-disabled gameplay mods belong in MOD_PACK_HOST_ONLY!
+    ModSync_InjectCatalogModForTest(1100000001ULL, false, false, WORKSHOP_ITEMTYPE_BUILDING, "Good Building");
+    ModSync_InjectCatalogModForTest(1100000002ULL, false, false, WORKSHOP_ITEMTYPE_VEHICLE,  "Good Vehicle");
+    ModSync_InjectCatalogModForTest(1100000003ULL, false, false, WORKSHOP_ITEMTYPE_TEXT,     "Text Pack");
+    ModSync_InjectCatalogModForTest(1100000004ULL, false, false, WORKSHOP_ITEMTYPE_LANDSCAPE,"Map Mod");
+    ModSync_InjectCatalogModForTest(1100000005ULL, true,  false, WORKSHOP_ITEMTYPE_BUILDING, "Local WIP");
+    ModSync_InjectCatalogModForTest(1100000006ULL, false, true,  WORKSHOP_ITEMTYPE_BUILDING, "Disabled DLC Mod");
+
+    // 1. Cycle through all 3 modes: HOST_ONLY(0) -> SAVE_ONLY(1) -> VANILLA_ONLY(2) -> HOST_ONLY(0)
+    ModSync_SetPackMode(MOD_PACK_HOST_ONLY);
+    TEST_CHECK(ModSync_GetPackMode() == MOD_PACK_HOST_ONLY);
+    ModSync_CyclePackMode();
+    TEST_CHECK(ModSync_GetPackMode() == MOD_PACK_SAVE_ONLY);
+    ModSync_CyclePackMode();
+    TEST_CHECK(ModSync_GetPackMode() == MOD_PACK_VANILLA_ONLY);
+    ModSync_CyclePackMode();
+    TEST_CHECK(ModSync_GetPackMode() == MOD_PACK_HOST_ONLY);
+
+    // 2. MOD_PACK_HOST_ONLY excludes TEXT, LANDSCAPE, WIP, and disabled items; ActiveServerModCount agrees!
+    uint64_t outIds[16] = {};
+    int cntHost = ModSync_BuildHostActiveModIdsForTest(nullptr, 0, outIds, 16);
+    TEST_CHECK(cntHost == 2);
+    TEST_CHECK(outIds[0] == 1100000001ULL);
+    TEST_CHECK(outIds[1] == 1100000002ULL);
+    TEST_CHECK(ModSync_GetActiveServerModCount() == 2);
+
+    // 3. MOD_PACK_SAVE_ONLY: New Game (no saveIds) yields 0 cleanly (never drags catalog/unrelated saves!)
+    ModSync_SetPackMode(MOD_PACK_SAVE_ONLY);
+    int cntSaveEmpty = ModSync_BuildHostActiveModIdsForTest(nullptr, 0, outIds, 16);
+    TEST_CHECK(cntSaveEmpty == 0);
+    const uint64_t saveMod[1] = { 1100000001ULL };
+    int cntSaveOne = ModSync_BuildHostActiveModIdsForTest(saveMod, 1, outIds, 16);
+    TEST_CHECK(cntSaveOne == 1 && outIds[0] == 1100000001ULL);
+
+    // 4. MOD_PACK_VANILLA_ONLY: yields 0 even with saveIds and populated catalog!
+    ModSync_SetPackMode(MOD_PACK_VANILLA_ONLY);
+    int cntVanilla = ModSync_BuildHostActiveModIdsForTest(saveMod, 1, outIds, 16);
+    TEST_CHECK(cntVanilla == 0);
+    TEST_CHECK(ModSync_GetActiveServerModCount() == 0);
+
+    // 5. Partner disconnect preserves Host's active session filter; EndSession clears it idempotently
+    ModSync_SetTestSessionFilter(true, saveMod, 1);
+    TEST_CHECK(ModSync_IsModIdAllowedInSession(1100000001ULL));
+    TEST_CHECK(!ModSync_IsModIdAllowedInSession(9999999999ULL));
+    ModSync_OnPartnerDisconnected();
+    TEST_CHECK(!ModSync_IsModIdAllowedInSession(9999999999ULL)); // still filtered!
+    ModSync_EndSession();
+    ModSync_EndSession(); // idempotent second call
+    TEST_CHECK(ModSync_IsModIdAllowedInSession(9999999999ULL));
+
+    ModSync_ResetCatalogForTest();
+    ModSync_SetPackMode(prevMode);
+    return true;
+}
+
+static bool SubTest_ModSync_DownloadConsentThrottleStallAndRestart()
+{
+    ModSync_CancelDownloadModal();
+    ModSync_SetRestartRequiredForTest(false);
+
+    // 1. Require BOTH k_EItemStateSubscribed(1) AND k_EItemStateInstalled(4) AND !k_EItemStateNeedsUpdate(8)
+    TEST_CHECK(ModSync_IsUgcStateInstalledAndCurrent(1u | 4u));
+    TEST_CHECK(!ModSync_IsUgcStateInstalledAndCurrent(4u));            // unsubscribed orphaned cache MUST fail!
+    TEST_CHECK(!ModSync_IsUgcStateInstalledAndCurrent(1u | 4u | 8u));  // needs update MUST fail!
+    TEST_CHECK(!ModSync_IsUgcStateInstalledAndCurrent(1u));            // subscribed but not installed
+    TEST_CHECK(!ModSync_IsUgcStateInstalledAndCurrent(0u));
+
+    // 2. Pre-download consent state & decline without subscribing
+    const uint64_t cIds[2] = { 2100000001ULL, 2100000002ULL };
+    const char* const cTitles[2] = { "Soviet Tram Pack", "Govno" };
+    ModSync_QueueDownloadConsentForTest(cIds, cTitles, 2, 1);
+    TEST_CHECK(ModSync_IsDownloadActive());
+    TEST_CHECK(ModSync_IsAwaitingDownloadConsent());
+    ModDownloadProgress prog = {};
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.awaitingConsent && prog.totalCount == 2 && prog.unavailableCount == 1);
+    TEST_CHECK(strstr(prog.previewList, "Soviet Tram Pack") != nullptr);
+    TEST_CHECK(strstr(prog.previewList, "Govno") != nullptr);
+    ModSync_DeclinePendingDownload();
+    TEST_CHECK(!ModSync_IsDownloadActive());
+    TEST_CHECK(!ModSync_IsAwaitingDownloadConsent());
+
+    // 3. 250ms throttle + real aggregate progress + 20s stall detection on "Govno" (st == 0)
+    static uint32_t s_goodState = 16u; // k_EItemStateDownloading
+    static uint64_t s_goodDown = 500000ULL;
+    static uint64_t s_goodTotal = 1000000ULL;
+    s_goodState = 16u;
+    s_goodDown = 500000ULL;
+    s_goodTotal = 1000000ULL;
+
+    auto mockState = [](uint64_t id) -> uint32_t {
+        return (id == 2100000001ULL) ? s_goodState : 0u; // "Govno" returns st == 0
+    };
+    auto mockDlInfo = [](uint64_t id, uint64_t* down, uint64_t* total) -> bool {
+        if (id == 2100000001ULL) {
+            *down = s_goodDown;
+            *total = s_goodTotal;
+            return true;
+        }
+        return false;
+    };
+
+    const bool accepted[2] = { true, true };
+    ModSync_StartMockBatchDownloadForTest(cIds, cTitles, accepted, 2, 1000ULL);
+    TEST_CHECK(ModSync_IsDownloadActive());
+
+    // First poll at t=1000 runs; polls at t=1100 and t=1249 are throttled (< 250ms); t=1250 runs
+    TEST_CHECK(ModSync_TickDownloadProgressMockForTest(1000ULL, mockState, mockDlInfo));
+    TEST_CHECK(!ModSync_TickDownloadProgressMockForTest(1100ULL, mockState, mockDlInfo));
+    TEST_CHECK(!ModSync_TickDownloadProgressMockForTest(1249ULL, mockState, mockDlInfo));
+    TEST_CHECK(ModSync_TickDownloadProgressMockForTest(1250ULL, mockState, mockDlInfo));
+
+    // Real aggregate bytes (no fake 5 MB!) and active item selection
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.totalBytesDownloaded == 500000ULL);
+    TEST_CHECK(prog.totalBytesTotal == 1000000ULL);
+    TEST_CHECK(strcmp(prog.currentTitle, "Soviet Tram Pack") == 0);
+    TEST_CHECK_NEAR(prog.aggregateFraction, 0.25f, 1e-3f);
+
+    // Good mod finishes at t=2000 (k_EItemStateSubscribed|k_EItemStateInstalled); "Govno" remains st==0 -> at t=21500 (>=20s), "Govno" fails cleanly!
+    s_goodState = 1u | 4u; // k_EItemStateSubscribed | k_EItemStateInstalled
+    TEST_CHECK(ModSync_TickDownloadProgressMockForTest(2000ULL, mockState, mockDlInfo));
+    TEST_CHECK(ModSync_IsRestartRequiredAfterDownload());
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.completedCount == 1 && prog.failedCount == 0 && !prog.hasFailures);
+
+    TEST_CHECK(ModSync_TickDownloadProgressMockForTest(21500ULL, mockState, mockDlInfo));
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.completedCount == 1);
+    TEST_CHECK(prog.failedCount == 1);
+    TEST_CHECK(prog.hasFailures && !prog.allCompleted);
+    TEST_CHECK(strstr(prog.failedList, "Govno") != nullptr);
+    TEST_CHECK(strstr(prog.failedList, "2100000002") != nullptr);
+
+    // Closing modal preserves restart-required flag until process restarts
+    ModSync_CancelDownloadModal();
+    TEST_CHECK(!ModSync_IsDownloadActive());
+    TEST_CHECK(ModSync_IsRestartRequiredAfterDownload());
+
+    // Immediate DownloadItem == false rejection marks failed immediately without hanging
+    const bool rejected[1] = { false };
+    ModSync_StartMockBatchDownloadForTest(&cIds[1], &cTitles[1], rejected, 1, 30000ULL);
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.hasFailures && prog.failedCount == 1);
+
+    ModSync_CancelDownloadModal();
+    ModSync_SetRestartRequiredForTest(false);
+    return true;
+}
+
+static bool CreateLoopbackPairForModSyncTest(SOCKET* outSrv, SOCKET* outCli)
+{
+    *outSrv = INVALID_SOCKET;
+    *outCli = INVALID_SOCKET;
+    if (!NetworkInit()) return false;
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) return false;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(ls, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(ls, 1) != 0) {
+        closesocket(ls);
+        return false;
+    }
+    int len = (int)sizeof(addr);
+    if (getsockname(ls, (sockaddr*)&addr, &len) != 0) {
+        closesocket(ls);
+        return false;
+    }
+    SOCKET cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (cli == INVALID_SOCKET || connect(cli, (sockaddr*)&addr, sizeof(addr)) != 0) {
+        if (cli != INVALID_SOCKET) closesocket(cli);
+        closesocket(ls);
+        return false;
+    }
+    SOCKET srv = accept(ls, nullptr, nullptr);
+    closesocket(ls);
+    if (srv == INVALID_SOCKET) {
+        closesocket(cli);
+        return false;
+    }
+    *outSrv = srv;
+    *outCli = cli;
+    return true;
+}
+
+static bool SubTest_ModSync_LoopbackVanillaTelemetryAndRestartGate()
+{
+    ModPackMode prevMode = ModSync_GetPackMode();
+    ModSync_EndSession();
+    ModSync_SetRestartRequiredForTest(false);
+    ModSync_SetPackMode(MOD_PACK_HOST_ONLY); // Client's own local setting is 0
+
+    // 1. Mock Host sends packMode=MOD_PACK_VANILLA_ONLY(2) with 0 mods ->
+    //    Client's ModSync_GetPackMode() reflects 2 during session and reverts to 0 after EndSession!
+    SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+    TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+    std::thread hostVan([&]() {
+#pragma pack(push, 1)
+        struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+        memcpy(hdr.magic, "RPMPMOD3", 8);
+        hdr.packMode = (uint32_t)MOD_PACK_VANILLA_ONLY;
+        if (NetworkSendExact(srv, &hdr, sizeof(hdr))) {
+            (void)NetworkRecvExact(srv, &resp, sizeof(resp));
+        }
+    });
+    char err[256] = {};
+    ModSyncClientResult cres = ModSync_ClientHandshake(cli, err, sizeof(err));
+    hostVan.join();
+    closesocket(srv);
+    closesocket(cli);
+    TEST_CHECK(cres == MOD_SYNC_CLIENT_OK);
+    TEST_CHECK(ModSync_GetPackMode() == MOD_PACK_VANILLA_ONLY);
+    ModSync_EndSession();
+    TEST_CHECK(ModSync_GetPackMode() == MOD_PACK_HOST_ONLY);
+
+    // 2. Client with restartRequired==true refuses join cleanly until restarted!
+    ModSync_SetRestartRequiredForTest(true);
+    TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+    uint32_t restartRespStatus = 0;
+    std::thread hostRestart([&]() {
+#pragma pack(push, 1)
+        struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+        memcpy(hdr.magic, "RPMPMOD3", 8);
+        if (NetworkSendExact(srv, &hdr, sizeof(hdr)) && NetworkRecvExact(srv, &resp, sizeof(resp))) {
+            restartRespStatus = resp.status;
+        }
+    });
+    cres = ModSync_ClientHandshake(cli, err, sizeof(err));
+    hostRestart.join();
+    closesocket(srv);
+    closesocket(cli);
+    TEST_CHECK(cres == MOD_SYNC_CLIENT_ERROR);
+    TEST_CHECK(restartRespStatus == 2 /* MOD_SYNC_STATUS_ERROR */);
+    ModSync_SetRestartRequiredForTest(false);
+
+    // 3. Host MOD_PACK_SAVE_ONLY on a New Game ("default" / missing header.bin) yields 0 mods cleanly!
+    ModSync_SetPackMode(MOD_PACK_SAVE_ONLY);
+    TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+    uint32_t seenMods = 999u;
+    std::thread cliNewGame([&]() {
+#pragma pack(push, 1)
+        struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+        if (NetworkRecvExact(cli, &hdr, sizeof(hdr))) {
+            seenMods = hdr.modCount;
+            memcpy(resp.magic, "RPMPRESP", 8);
+            resp.status = 0;
+            (void)NetworkSendExact(cli, &resp, sizeof(resp));
+        }
+    });
+    ModSyncHostResult hres = ModSync_HostHandshake(srv, "default", err, sizeof(err));
+    cliNewGame.join();
+    closesocket(srv);
+    closesocket(cli);
+    TEST_CHECK(hres == MOD_SYNC_HOST_OK);
+    TEST_CHECK(seenMods == 0u);
+
+    ModSync_EndSession();
+    ModSync_SetPackMode(prevMode);
+
+    // 4. Review fix #2: Subscribed / 784150 folder preferred over leftover workshop_wip/<id>,
+    //    AND HostHandshake never downgrades an authoritative non-WIP engine mod to isWip=1!
+    {
+        std::error_code ec;
+        std::filesystem::path tmpRoot = std::filesystem::path(g_mockBaseDir) / "mod_review_prio_tmp";
+        std::filesystem::path fakeExe = tmpRoot / "common" / "SovietRepublic";
+        std::filesystem::path wipDir  = fakeExe / "media_soviet" / "workshop_wip" / "2600000001";
+        std::filesystem::path c784Dir = tmpRoot / "workshop" / "content" / "784150" / "2600000001";
+        std::filesystem::create_directories(wipDir, ec);
+        std::filesystem::create_directories(c784Dir, ec);
+        {
+            std::ofstream f1(wipDir / "workshopconfig.ini");
+            f1 << "$ITEM_TYPE WORKSHOP_ITEMTYPE_BUILDING\n$ITEM_NAME \"WIP Copy\"\n";
+            std::ofstream f2(c784Dir / "workshopconfig.ini");
+            f2 << "$ITEM_TYPE WORKSHOP_ITEMTYPE_BUILDING\n$ITEM_NAME \"Steam Copy\"\n";
+        }
+        char resolved[MAX_PATH] = {};
+        TEST_CHECK(ModSync_FindLocalModFolderAtRoot(2600000001ULL, fakeExe.string().c_str(), false, resolved, sizeof(resolved)));
+        TEST_CHECK(strstr(resolved, "workshop_wip") == nullptr);
+        TEST_CHECK(strstr(resolved, "784150") != nullptr);
+
+        // Also test authoritative non-WIP engine mod NOT downgraded to isWip=1 even if only workshop_wip exists on disk
+        std::filesystem::path realWip = std::filesystem::path(g_mockBaseDir) / "media_soviet" / "workshop_wip" / "2600000002";
+        std::filesystem::create_directories(realWip, ec);
+        {
+            std::ofstream f3(realWip / "workshopconfig.ini");
+            f3 << "$ITEM_TYPE WORKSHOP_ITEMTYPE_BUILDING\n$ITEM_NAME \"Leftover WIP\"\n";
+        }
+        ModSync_ResetCatalogForTest();
+        ModSync_InjectCatalogModForTest(2600000002ULL, false, false, WORKSHOP_ITEMTYPE_BUILDING, "Auth Subscribed");
+        ModSync_SetPackMode(MOD_PACK_HOST_ONLY);
+        TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+        uint8_t wireWip = 99;
+        std::thread cliWipChk([&]() {
+#pragma pack(push, 1)
+            struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+            struct RawMod { uint64_t id; uint8_t isWip; uint8_t itemType; char title[64]; } m = {};
+            struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+            if (NetworkRecvExact(cli, &hdr, sizeof(hdr)) && hdr.modCount == 1 &&
+                NetworkRecvExact(cli, &m, sizeof(m))) {
+                wireWip = m.isWip;
+                memcpy(resp.magic, "RPMPRESP", 8);
+                resp.status = 0;
+                (void)NetworkSendExact(cli, &resp, sizeof(resp));
+            }
+        });
+        ModSyncHostResult hrWip = ModSync_HostHandshake(srv, "", err, sizeof(err));
+        cliWipChk.join();
+        closesocket(srv);
+        closesocket(cli);
+        TEST_CHECK(hrWip == MOD_SYNC_HOST_OK);
+        TEST_CHECK(wireWip == 0);
+        ModSync_EndSession();
+        ModSync_ResetCatalogForTest();
+        std::filesystem::remove_all(tmpRoot, ec);
+        std::filesystem::remove_all(realWip, ec);
+    }
+
+    // 5. Review fix #3: Empty pre-refresh SOVIET_WORKSHOP_MANAGER (count == 0 before Hook_WorkshopRefresh)
+    //    must NOT set g_engineMgrSeen=true or suppress Steam/disk fallback scan!
+    {
+        std::error_code ec;
+        std::filesystem::path subModDir = std::filesystem::path(g_mockBaseDir) / "media_soviet" / "workshop_subscribed" / "2600000003";
+        std::filesystem::create_directories(subModDir, ec);
+        {
+            std::ofstream f(subModDir / "workshopconfig.ini");
+            f << "$ITEM_TYPE WORKSHOP_ITEMTYPE_BUILDING\n$ITEM_NAME \"Disk Subscribed Fallback\"\n";
+        }
+        ModSync_ResetCatalogForTest();
+        BYTE emptyMgr[0xE8] = {};
+        std::vector<BYTE*> noItems;
+        WriteMockVectorHeader(emptyMgr + WORKSHOP_MGR_ITEMS_BEGIN_OFF, noItems);
+        *(BYTE**)(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = emptyMgr;
+
+        ModSync_RefreshCatalog();
+        TEST_CHECK(ModSync_GetModCount() >= 1);
+
+        *(BYTE**)(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = nullptr;
+        ModSync_ResetCatalogForTest();
+        std::filesystem::remove_all(subModDir, ec);
+    }
+
+    ModSync_SetPackMode(prevMode);
+    return true;
+}
+
+extern void SaveSync_GetHostActiveAndRestoreNamesForTest(char* outActive, size_t activeCap,
+                                                        char* outRestoreField, size_t fieldCap,
+                                                        char* outRestoreDat, size_t datCap);
+
+static std::vector<BYTE>* g_testCfgEntries = nullptr;
+static int g_testRefreshSawZeroKeys = 0;
+static int g_testLoadSawZeroKeys = 0;
+static bool g_testLoadSawWorldLoading = false;
+static bool g_testLoadSawCoopBankMounted = false;
+static bool g_testLoadSawModFilterBlocked = false;
+
+static int ReadTestCfgInt(const std::vector<BYTE>& entries, size_t idx)
+{
+    int32_t v = -1;
+    memcpy(&v, entries.data() + idx * 0x90u + 0x44u, sizeof(v));
+    return v;
+}
+
+static void __fastcall MockWorkshopRefreshForLoadOrderTest(void*, bool, bool, bool)
+{
+    if (!g_testCfgEntries) return;
+    if (ReadTestCfgInt(*g_testCfgEntries, 0) == 0 &&
+        ReadTestCfgInt(*g_testCfgEntries, 1) == 0 &&
+        ReadTestCfgInt(*g_testCfgEntries, 2) == 0 &&
+        ReadTestCfgInt(*g_testCfgEntries, 3) == 3 &&
+        Determinism_IsCoopWorkshopConfigGuardArmedForTest()) {
+        ++g_testRefreshSawZeroKeys;
+    }
+}
+
+static void MockLoadWorldForOrderTest(void)
+{
+    if (!g_testCfgEntries) return;
+    if (ReadTestCfgInt(*g_testCfgEntries, 0) == 0 &&
+        ReadTestCfgInt(*g_testCfgEntries, 1) == 0 &&
+        ReadTestCfgInt(*g_testCfgEntries, 2) == 0 &&
+        ReadTestCfgInt(*g_testCfgEntries, 3) == 3) {
+        ++g_testLoadSawZeroKeys;
+    }
+    g_testLoadSawWorldLoading = Determinism_WorldLoading();
+    g_testLoadSawCoopBankMounted = TwoStates_IsCoopBankMounted();
+    g_testLoadSawModFilterBlocked = !ModSync_IsModIdAllowedInSession(9876543210ULL);
+}
+
+static bool SubTest_ModSync_WorkshopCfgPreArmHookOrderAndAbortFallback()
+{
+    ResetMockWorldMemory();
+    TwoStates_MountSaveBank(false);
+    TwoStates_OnSessionEnded();
+    TwoStates_OnAnyWorldLoaded(false);
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+    Determinism_EndCoopWorkshopConfigOverrideForLoad(g_mockExeBuffer);
+
+    constexpr uintptr_t kCfgRva = 0xA07FD0u;
+    constexpr size_t kStride = 0x90u;
+    std::vector<BYTE> entries(4 * kStride, 0);
+    auto setCfg = [&](size_t idx, const char* name, int32_t val) {
+        BYTE* e = entries.data() + idx * kStride;
+        memset(e, 0, kStride);
+        strncpy_s((char*)e, 0x40u, name, _TRUNCATE);
+        int32_t typeInt = 0;
+        memcpy(e + 0x40u, &typeInt, sizeof(typeInt));
+        memcpy(e + 0x44u, &val, sizeof(val));
+    };
+    setCfg(0, "WORKSHOP_ENUMERATE_USED_ONLY", 1);
+    setCfg(1, "DISABLESUBSCRIBED", 1);
+    setCfg(2, "DISABLEWORKSHOP", 1);
+    setCfg(3, "GRAPHICS_SHADOWS", 3);
+    *(uintptr_t*)(g_mockExeBuffer + kCfgRva) = (uintptr_t)entries.data();
+    *(uintptr_t*)(g_mockExeBuffer + kCfgRva + 8u) = (uintptr_t)(entries.data() + entries.size());
+    g_testCfgEntries = &entries;
+
+    // 1. Full InitGameWorld sequence: Hook_WorkshopRefresh arms guard BEFORE o_workshopRefresh,
+    //    HookedLoadWorld keeps it idempotently armed, and restores all 3 keys on completion.
+    g_testRefreshSawZeroKeys = 0;
+    g_testLoadSawZeroKeys = 0;
+    g_testLoadSawWorldLoading = false;
+    g_testLoadSawCoopBankMounted = false;
+    g_testLoadSawModFilterBlocked = false;
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 1;
+    NativeMenu_SetHostOnNextLoadForTest(true);
+    TEST_CHECK(Determinism_IsCoopWorldLoadPending());
+
+    ModSync_InvokeWorkshopRefreshForTest(nullptr, &MockWorkshopRefreshForLoadOrderTest);
+    TEST_CHECK(g_testRefreshSawZeroKeys == 1);
+    TEST_CHECK(Determinism_IsCoopWorkshopConfigGuardArmedForTest());
+    // Second Begin call must be idempotent (0 new changes, does not overwrite saved originals)
+    TEST_CHECK(Determinism_BeginCoopWorkshopConfigOverrideForLoad(g_mockExeBuffer, true) == 0);
+
+    Determinism_RunHookedLoadWorldForTest(&MockLoadWorldForOrderTest);
+    TEST_CHECK(g_testLoadSawZeroKeys == 1);
+    TEST_CHECK(g_testLoadSawWorldLoading);
+    TEST_CHECK(!Determinism_IsCoopWorkshopConfigGuardArmedForTest());
+    TEST_CHECK(ReadTestCfgInt(entries, 0) == 1);
+    TEST_CHECK(ReadTestCfgInt(entries, 1) == 1);
+    TEST_CHECK(ReadTestCfgInt(entries, 2) == 1);
+    TEST_CHECK(ReadTestCfgInt(entries, 3) == 3);
+
+    // 2. Direct HookedLoadWorld order check (HIGH #2): TwoStates_BeforeAnyWorldLoad() runs BEFORE
+    //    g_inLoadWorldCall = true so Determinism_WorldLoading() == false inside BeforeAnyWorldLoad
+    //    and wantCoopHost activates save bank + ModSync host filter!
+    TwoStates_MountSaveBank(false);
+    TwoStates_OnSessionEnded();
+    TwoStates_OnAnyWorldLoaded(false);
+    ModSync_EndSession();
+    ModSync_SetPackMode(MOD_PACK_SAVE_ONLY);
+    g_testLoadSawZeroKeys = 0;
+    g_testLoadSawWorldLoading = false;
+    g_testLoadSawCoopBankMounted = false;
+    g_testLoadSawModFilterBlocked = false;
+    NativeMenu_SetHostOnNextLoadForTest(true);
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 1;
+    Determinism_RunHookedLoadWorldForTest(&MockLoadWorldForOrderTest);
+    TEST_CHECK(g_testLoadSawZeroKeys == 1);
+    TEST_CHECK(g_testLoadSawWorldLoading);
+    TEST_CHECK(g_testLoadSawCoopBankMounted);
+    TEST_CHECK(g_testLoadSawModFilterBlocked);
+    TEST_CHECK(ReadTestCfgInt(entries, 0) == 1 && ReadTestCfgInt(entries, 1) == 1 && ReadTestCfgInt(entries, 2) == 1);
+
+    // 3. Aborted InitGameWorld fallback: Hook_WorkshopRefresh arms guard, then LOAD_TRIGGER clears
+    //    without reaching HookedLoadWorld -> ModSync_TickMainThread() restores original keys!
+    TwoStates_MountSaveBank(false);
+    TwoStates_OnSessionEnded();
+    TwoStates_OnAnyWorldLoaded(false);
+    ModSync_EndSession();
+    g_testRefreshSawZeroKeys = 0;
+    NativeMenu_SetHostOnNextLoadForTest(true);
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 1;
+    ModSync_InvokeWorkshopRefreshForTest(nullptr, &MockWorkshopRefreshForLoadOrderTest);
+    TEST_CHECK(g_testRefreshSawZeroKeys == 1);
+    TEST_CHECK(Determinism_IsCoopWorkshopConfigGuardArmedForTest());
+    TEST_CHECK(ReadTestCfgInt(entries, 0) == 0 && ReadTestCfgInt(entries, 1) == 0 && ReadTestCfgInt(entries, 2) == 0);
+
+    NativeMenu_SetHostOnNextLoadForTest(false);
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    ModSync_TickMainThread();
+    TEST_CHECK(!Determinism_IsCoopWorkshopConfigGuardArmedForTest());
+    TEST_CHECK(ReadTestCfgInt(entries, 0) == 1 && ReadTestCfgInt(entries, 1) == 1 && ReadTestCfgInt(entries, 2) == 1);
+
+    g_testCfgEntries = nullptr;
+    *(uintptr_t*)(g_mockExeBuffer + kCfgRva) = 0;
+    *(uintptr_t*)(g_mockExeBuffer + kCfgRva + 8u) = 0;
+    TwoStates_OnAnyWorldLoaded(false);
+    TwoStates_MountSaveBank(false);
+    TwoStates_OnSessionEnded();
+    ModSync_EndSession();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_ModSync_RbTreeRequiredDlcExclusionInHostManifest()
+{
+    ResetMockWorldMemory();
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+    ModPackMode prevMode = ModSync_GetPackMode();
+    ModSync_SetPackMode(MOD_PACK_HOST_ONLY);
+
+    // Build an authentic MSVC std::map<uint64_t, std::vector<uint32_t>> RB-tree at WORKSHOP_REQ_DLC_MAP_RVA:
+    // Node layout: +0x00 _Left, +0x08 _Parent, +0x10 _Right, +0x19 _Isnil, +0x20 uint64_t key, +0x30 vBegin, +0x38 vEnd
+    struct alignas(16) MockRbNode {
+        const MockRbNode* left;
+        const MockRbNode* parent;
+        const MockRbNode* right;
+        uint8_t color;
+        uint8_t isNil;
+        uint8_t pad[6];
+        uint64_t key;
+        uint64_t padKey;
+        const uint32_t* vBegin;
+        const uint32_t* vEnd;
+        const uint32_t* vCap;
+    };
+    alignas(16) const uint32_t dlc1Arr[1] = { 1948180u };             // dlc1: Help for Ukraine
+    alignas(16) const uint32_t dlc2Arr[1] = { 2499360u };             // dlc2: Biomes
+    alignas(16) const uint32_t dlc23Arr[2] = { 3334790u, 2499360u };  // dlc3 + dlc2
+
+    MockRbNode head = {};
+    MockRbNode n1 = {};
+    MockRbNode n2 = {};
+    MockRbNode n3 = {};
+
+    head.isNil = 1;
+    head.left = &n1;
+    head.parent = &n2;
+    head.right = &n3;
+
+    n1.left = &head; n1.parent = &n2; n1.right = &head; n1.isNil = 0; n1.key = 1500000001ULL;
+    n1.vBegin = dlc1Arr; n1.vEnd = dlc1Arr + 1; n1.vCap = dlc1Arr + 1;
+
+    n2.left = &n1; n2.parent = &head; n2.right = &n3; n2.isNil = 0; n2.key = 1500000002ULL;
+    n2.vBegin = dlc2Arr; n2.vEnd = dlc2Arr + 1; n2.vCap = dlc2Arr + 1;
+
+    n3.left = &head; n3.parent = &n2; n3.right = &head; n3.isNil = 0; n3.key = 1500000003ULL;
+    n3.vBegin = dlc23Arr; n3.vEnd = dlc23Arr + 2; n3.vCap = dlc23Arr + 2;
+
+    *(const MockRbNode**)(g_mockExeBuffer + WORKSHOP_REQ_DLC_MAP_RVA) = &head;
+
+    ModSync_InjectCatalogModForTest(1500000001ULL, false, false, WORKSHOP_ITEMTYPE_BUILDING, "DLC1 OK Mod");
+    ModSync_InjectCatalogModForTest(1500000002ULL, false, false, WORKSHOP_ITEMTYPE_BUILDING, "DLC2 Biomes Mod");
+    ModSync_InjectCatalogModForTest(1500000003ULL, false, false, WORKSHOP_ITEMTYPE_VEHICLE, "DLC2+3 Mod");
+
+    // Host has dlc1+dlc2, Client has only dlc1 -> commonMask = 0x01 (dlc2 excluded!)
+    SaveSync_SetTestDlcLists("dlc1,dlc2", "dlc1");
+    SaveSync_SetTestSessionState(SESSION_HOST_JOINING, false, "");
+
+    SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+    TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+    std::vector<uint64_t> recvIds;
+    std::thread cliThread([&]() {
+#pragma pack(push, 1)
+        struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+        struct RawMod { uint64_t id; uint8_t isWip; uint8_t itemType; char title[64]; } m = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+        if (NetworkRecvExact(cli, &hdr, sizeof(hdr)) && hdr.modCount <= 64) {
+            for (uint32_t i = 0; i < hdr.modCount; ++i) {
+                if (!NetworkRecvExact(cli, &m, sizeof(m))) break;
+                recvIds.push_back(m.id);
+            }
+            memcpy(resp.magic, "RPMPRESP", 8);
+            resp.status = 0;
+            (void)NetworkSendExact(cli, &resp, sizeof(resp));
+        }
+    });
+
+    char err[256] = {};
+    ModSyncHostResult hr = ModSync_HostHandshake(srv, "", err, sizeof(err));
+    cliThread.join();
+    closesocket(srv);
+    closesocket(cli);
+
+    TEST_CHECK(hr == MOD_SYNC_HOST_OK);
+    TEST_CHECK(recvIds.size() == 1);
+    TEST_CHECK(recvIds[0] == 1500000001ULL);
+
+    *(const MockRbNode**)(g_mockExeBuffer + WORKSHOP_REQ_DLC_MAP_RVA) = nullptr;
+    SaveSync_SetTestDlcLists("", "");
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+    ModSync_SetPackMode(prevMode);
+    return true;
+}
+
+static bool SubTest_ModSync_LiveWorldIdsAndSpSidebarCount()
+{
+    ResetMockWorldMemory();
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+    ModPackMode prevMode = ModSync_GetPackMode();
+
+    // 1. Buildings: valid, vanilla, and < 100000000ULL small ID (filtered out outside SEH)
+    std::vector<BYTE> bldValid(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> bldVanilla(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> bldSmall(BUILDING_STRUCT_BYTES, 0);
+    const char* bTypeValid = "2700000001/heating_plant";
+    const char* bTypeVanilla = "media_soviet/buildings/hospital";
+    const char* bTypeSmall = "999/small_local_bld";
+    *(const char**)(bldValid.data() + BLD_TYPE_OFFSET) = bTypeValid;
+    *(const char**)(bldVanilla.data() + BLD_TYPE_OFFSET) = bTypeVanilla;
+    *(const char**)(bldSmall.data() + BLD_TYPE_OFFSET) = bTypeSmall;
+    BYTE* bldPtrs[3] = { bldValid.data(), bldVanilla.data(), bldSmall.data() };
+    *(BYTE***)(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA) = bldPtrs;
+    *(BYTE***)(g_mockExeBuffer + VEC_BUILDINGS_END_RVA) = bldPtrs + 3;
+
+    // 2. Vehicles: valid, duplicate of building, and < 100000000ULL small ID
+    std::vector<BYTE> vtypeValid(0x280, 0), vtypeDup(0x280, 0), vtypeSmall(0x280, 0);
+    strncpy_s((char*)(vtypeValid.data() + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "2700000002/bus_mod", _TRUNCATE);
+    strncpy_s((char*)(vtypeDup.data() + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "2700000001/dup_veh", _TRUNCATE);
+    strncpy_s((char*)(vtypeSmall.data() + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "42/tiny_veh", _TRUNCATE);
+    std::vector<BYTE> veh1(0x1800, 0), veh2(0x1800, 0), veh3(0x1800, 0);
+    *(const BYTE**)(veh1.data() + VEH_TYPE_PTR_OFFSET) = vtypeValid.data();
+    *(const BYTE**)(veh2.data() + VEH_TYPE_PTR_OFFSET) = vtypeDup.data();
+    *(const BYTE**)(veh3.data() + VEH_TYPE_PTR_OFFSET) = vtypeSmall.data();
+    BYTE* vehPtrs[3] = { veh1.data(), veh2.data(), veh3.data() };
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA) = vehPtrs;
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_END_RVA) = vehPtrs + 3;
+
+    // 3. Running scripts at WORLD+0x13C70 -> script+0xD8 -> item+ITEM_ID_QWORD_OFF
+    auto wsItemValid = MakeV1209WorkshopItem(2700000003ULL, WORKSHOP_ITEMTYPE_SCRIPT, true, false, L"Script Mod");
+    auto wsItemSelf  = MakeV1209WorkshopItem(3823543010ULL, WORKSHOP_ITEMTYPE_SCRIPT, true, false, L"Self Mod");
+    auto wsItemSmall = MakeV1209WorkshopItem(12345ULL, WORKSHOP_ITEMTYPE_SCRIPT, true, false, L"Small Script");
+    std::vector<BYTE> scr1(0x100, 0), scr2(0x100, 0), scr3(0x100, 0);
+    *(BYTE**)(scr1.data() + 0xD8u) = wsItemValid.data();
+    *(BYTE**)(scr2.data() + 0xD8u) = wsItemSelf.data();
+    *(BYTE**)(scr3.data() + 0xD8u) = wsItemSmall.data();
+    BYTE* scrPtrs[3] = { scr1.data(), scr2.data(), scr3.data() };
+    *(BYTE***)(g_mockExeBuffer + WORLD_RVA + 0x13C70u) = scrPtrs;
+    *(BYTE***)(g_mockExeBuffer + WORLD_RVA + 0x13C78u) = scrPtrs + 3;
+
+    uint64_t liveIds[16] = {};
+    int liveCount = ModSync_CollectLiveWorldWorkshopIdsForTest(g_mockExeBuffer, liveIds, 16);
+    TEST_CHECK(liveCount == 3);
+    TEST_CHECK(liveIds[0] == 2700000001ULL);
+    TEST_CHECK(liveIds[1] == 2700000002ULL);
+    TEST_CHECK(liveIds[2] == 2700000003ULL);
+
+    // 4. SP sidebar active count in MOD_PACK_SAVE_ONLY uses live world (never stale g_lastSaveUsedIds)
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    *(__int64*)(g_mockExeBuffer + 0xA2E760) = 1;
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    TEST_CHECK(SaveSync_IsWorldLoaded());
+    ModSync_SetPackMode(MOD_PACK_SAVE_ONLY);
+    TEST_CHECK(ModSync_GetActiveServerModCount() == 3);
+
+    *(BYTE***)(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA) = nullptr;
+    *(BYTE***)(g_mockExeBuffer + VEC_BUILDINGS_END_RVA) = nullptr;
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA) = nullptr;
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_END_RVA) = nullptr;
+    *(BYTE***)(g_mockExeBuffer + WORLD_RVA + 0x13C70u) = nullptr;
+    *(BYTE***)(g_mockExeBuffer + WORLD_RVA + 0x13C78u) = nullptr;
+    TEST_CHECK(ModSync_GetActiveServerModCount() == 0);
+
+    ModSync_SetPackMode(prevMode);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_ModSync_WireEntryNonNulTitle64OverLoopback()
+{
+    struct ScopedConsentForceReset {
+        ~ScopedConsentForceReset() {
+            ModSync_SetForceOnlineMissingConsentForTest(false);
+            ModSync_CancelDownloadModal();
+        }
+    } resetGuard;
+
+    ModSync_CancelDownloadModal();
+    ModSync_SetRestartRequiredForTest(false);
+    ModSync_SetForceOnlineMissingConsentForTest(true);
+
+    SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+    TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+    std::thread hostThread([&]() {
+#pragma pack(push, 1)
+        struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+        struct RawMod { uint64_t id; uint8_t isWip; uint8_t itemType; char title[64]; } m = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+        memcpy(hdr.magic, "RPMPMOD3", 8);
+        hdr.packMode = (uint32_t)MOD_PACK_HOST_ONLY;
+        hdr.modCount = 1;
+        m.id = 2900000099ULL;
+        m.isWip = 0;
+        m.itemType = (uint8_t)WORKSHOP_ITEMTYPE_BUILDING;
+        memset(m.title, 'A', sizeof(m.title)); // 64 non-NUL bytes!
+        if (NetworkSendExact(srv, &hdr, sizeof(hdr)) && NetworkSendExact(srv, &m, sizeof(m))) {
+            (void)NetworkRecvExact(srv, &resp, sizeof(resp));
+        }
+    });
+
+    char err[256] = {};
+    ModSyncClientResult cres = ModSync_ClientHandshake(cli, err, sizeof(err));
+    hostThread.join();
+    closesocket(srv);
+    closesocket(cli);
+
+    TEST_CHECK(cres == MOD_SYNC_CLIENT_MISSING);
+    TEST_CHECK(ModSync_IsDownloadModalActive());
+    TEST_CHECK(!ModSync_IsDownloadModalForHost());
+
+    ModDownloadProgress prog = {};
+    TEST_CHECK(ModSync_GetDownloadProgress(&prog));
+    TEST_CHECK(prog.awaitingConsent && prog.totalCount == 1);
+    TEST_CHECK(strstr(prog.previewList, "2900000099") != nullptr);
+    const std::string expected63A(63, 'A');
+    TEST_CHECK(strstr(prog.previewList, expected63A.c_str()) != nullptr);
+    return true;
+}
+
+static bool SubTest_ModSync_HostModalGateAndNewCoopSaveLeakFix()
+{
+    ResetMockWorldMemory();
+    ModSync_EndSession();
+    ModSync_CancelDownloadModal();
+    ModSync_SetRestartRequiredForTest(false);
+    ModPackMode prevMode = ModSync_GetPackMode();
+
+    struct ScopedHostTestCleanup {
+        std::filesystem::path saveCoopLast;
+        std::filesystem::path saveNormalLast;
+        std::filesystem::path saveMissing;
+        ~ScopedHostTestCleanup() {
+            ModSync_SetForceOnlineMissingConsentForTest(false);
+            ModSync_CancelDownloadModal();
+            ModSync_SetRestartRequiredForTest(false);
+            ModSync_EndSession();
+            std::error_code ec;
+            std::filesystem::remove_all(saveCoopLast, ec);
+            std::filesystem::remove_all(saveNormalLast, ec);
+            std::filesystem::remove_all(saveMissing, ec);
+        }
+    } cleanup{
+        std::filesystem::path(g_mockBaseDir) / "media_soviet" / "save_coop" / "coop_last_session",
+        std::filesystem::path(g_mockBaseDir) / "media_soviet" / "save" / "coop_last_session",
+        std::filesystem::path(g_mockBaseDir) / "media_soviet" / "save" / "save_with_missing_mod"
+    };
+
+    auto writeHeaderMod = [](const std::filesystem::path& dir, uint64_t modId) -> bool {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::vector<BYTE> hdr(HEADER_BIN_DATA_OFFSET + HEADER_BIN_RECORD_SIZE, 0);
+        *(uint32_t*)(hdr.data() + 0x1E0u) = 1u;
+        _snprintf_s((char*)(hdr.data() + HEADER_BIN_DATA_OFFSET), HEADER_BIN_RECORD_SIZE, _TRUNCATE,
+                    "%llu/test_building", (unsigned long long)modId);
+        std::ofstream f(dir / "header.bin", std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        return f.good();
+    };
+
+    TEST_CHECK(writeHeaderMod(cleanup.saveCoopLast, 2850999888ULL));
+    TEST_CHECK(writeHeaderMod(cleanup.saveNormalLast, 2850999888ULL));
+    TEST_CHECK(writeHeaderMod(cleanup.saveMissing, 2950111222ULL));
+
+    // 1. Host missing-save-mod modal gating: ModSync_BeforeWorldLoad(true, ...) arms Host modal
+    //    and SaveSync_StartHost() refuses while modal OR restart-required is active.
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    *(__int64*)(g_mockExeBuffer + 0xA2E760) = 1;
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    ModSync_SetPackMode(MOD_PACK_SAVE_ONLY);
+    ModSync_SetForceOnlineMissingConsentForTest(true);
+    ModSync_BeforeWorldLoad(true, cleanup.saveMissing.string().c_str());
+
+    TEST_CHECK(ModSync_IsDownloadModalActive());
+    TEST_CHECK(ModSync_IsAwaitingDownloadConsent());
+    TEST_CHECK(ModSync_IsDownloadModalForHost());
+    TEST_CHECK(!ModSync_IsModIdAllowedInSession(999888777ULL));
+
+    SaveSync_StartHost();
+    TEST_CHECK(SaveSync_GetState() == SESSION_IDLE);
+    TEST_CHECK(SaveSync_GetLastError()[0] != '\0');
+
+    ModSync_DeclinePendingDownload();
+    TEST_CHECK(!ModSync_IsDownloadModalActive());
+    TEST_CHECK(!ModSync_IsDownloadModalForHost());
+    TEST_CHECK(ModSync_IsModIdAllowedInSession(999888777ULL));
+    TEST_CHECK(ModSync_HasPendingMainThreadWork());
+    ModSync_TickMainThread();
+    TEST_CHECK(!ModSync_HasPendingMainThreadWork());
+
+    // Host Cancel after 100% download completion must also release SP mod filter while
+    // keeping g_restartRequiredAfterModDownload armed until process restart.
+    const uint64_t doneHostId = 2950111223ULL;
+    const char* doneHostTitle = "Host Downloaded Mod";
+    ModSync_QueueDownloadConsentForTest(&doneHostId, &doneHostTitle, 1, 0, true);
+    ModSync_SetTestSessionFilter(true, &doneHostId, 1);
+    ModSync_SetDownloadStateForTest(1, 1, false);
+    ModSync_SetRestartRequiredForTest(true);
+    TEST_CHECK(ModSync_IsDownloadModalForHost());
+    TEST_CHECK(!ModSync_IsModIdAllowedInSession(999888777ULL));
+    ModSync_CancelDownloadModal();
+    TEST_CHECK(!ModSync_IsDownloadModalActive());
+    TEST_CHECK(!ModSync_IsDownloadModalForHost());
+    TEST_CHECK(ModSync_IsModIdAllowedInSession(999888777ULL));
+    TEST_CHECK(ModSync_IsRestartRequiredAfterDownload());
+    ModSync_TickMainThread();
+
+    SaveSync_StartHost();
+    TEST_CHECK(SaveSync_GetState() == SESSION_IDLE);
+    TEST_CHECK(SaveSync_GetLastError()[0] != '\0');
+    ModSync_SetRestartRequiredForTest(false);
+    ModSync_SetForceOnlineMissingConsentForTest(false);
+
+    // 2. HIGH #3: New Co-op Game (empty or mp_syncsave_* in WORLD+SAVE_NAME_FIELD_OFFSET)
+    //    must keep restore fallback "save/coop_last_session" while passing empty activeName
+    //    to HostPerformHandshake -> ModSync_HostHandshake (never leaking old coop_last_session mods!).
+    char activeName[128] = {};
+    char restoreField[128] = {};
+    char restoreDat[128] = {};
+    char* worldField = (char*)(g_mockExeBuffer + WORLD_THIS_RVA + SAVE_NAME_FIELD_OFFSET);
+    char* datField = (char*)(g_mockExeBuffer + SAVE_NAME_DAT_RVA);
+
+    worldField[0] = '\0';
+    strncpy_s(datField, 64, "terrain4", _TRUNCATE);
+    SaveSync_GetHostActiveAndRestoreNamesForTest(activeName, sizeof(activeName),
+                                                 restoreField, sizeof(restoreField),
+                                                 restoreDat, sizeof(restoreDat));
+    TEST_CHECK(activeName[0] == '\0');
+    TEST_CHECK(strcmp(restoreField, "save/coop_last_session") == 0);
+    TEST_CHECK(strcmp(restoreDat, "terrain4") == 0);
+
+    strncpy_s(worldField, SAVE_NAME_FIELD_MAX_LEN, "save/mp_syncsave_deadbeef", _TRUNCATE);
+    strncpy_s(datField, 64, "save\\mp_syncsave_deadbeef", _TRUNCATE);
+    SaveSync_GetHostActiveAndRestoreNamesForTest(activeName, sizeof(activeName),
+                                                 restoreField, sizeof(restoreField),
+                                                 restoreDat, sizeof(restoreDat));
+    TEST_CHECK(activeName[0] == '\0');
+    TEST_CHECK(strcmp(restoreField, "save/coop_last_session") == 0);
+    TEST_CHECK(strcmp(restoreDat, "save\\coop_last_session") == 0);
+
+    // Freshly loaded Host save before first in-session save leaves worldField empty
+    // while SAVE_NAME_DAT_RVA holds "save\\<name>" -> must pass explicit save into ModSync_HostHandshake!
+    worldField[0] = '\0';
+    strncpy_s(datField, 64, "save\\_e2e_loaded_save", _TRUNCATE);
+    SaveSync_GetHostActiveAndRestoreNamesForTest(activeName, sizeof(activeName),
+                                                 restoreField, sizeof(restoreField),
+                                                 restoreDat, sizeof(restoreDat));
+    TEST_CHECK(strcmp(activeName, "save\\_e2e_loaded_save") == 0);
+    TEST_CHECK(strcmp(restoreField, "save\\_e2e_loaded_save") == 0);
+    TEST_CHECK(strcmp(restoreDat, "save\\_e2e_loaded_save") == 0);
+
+    SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+    TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+    uint32_t seenMods = 999u;
+    std::thread cliThread([&]() {
+#pragma pack(push, 1)
+        struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+        if (NetworkRecvExact(cli, &hdr, sizeof(hdr))) {
+            seenMods = hdr.modCount;
+            memcpy(resp.magic, "RPMPRESP", 8);
+            resp.status = 0;
+            (void)NetworkSendExact(cli, &resp, sizeof(resp));
+        }
+    });
+    char err[256] = {};
+    ModSyncHostResult hr = ModSync_HostHandshake(srv, activeName, err, sizeof(err));
+    cliThread.join();
+    closesocket(srv);
+    closesocket(cli);
+    TEST_CHECK(hr == MOD_SYNC_HOST_OK);
+    TEST_CHECK(seenMods == 0u);
+
+    strncpy_s(worldField, SAVE_NAME_FIELD_MAX_LEN, "save/save_with_missing_mod", _TRUNCATE);
+    SaveSync_GetHostActiveAndRestoreNamesForTest(activeName, sizeof(activeName),
+                                                 restoreField, sizeof(restoreField),
+                                                 restoreDat, sizeof(restoreDat));
+    TEST_CHECK(strcmp(activeName, "save/save_with_missing_mod") == 0);
+    TEST_CHECK(strcmp(restoreField, "save/save_with_missing_mod") == 0);
+
+    ModSync_SetPackMode(prevMode);
+    ResetMockWorldMemory();
+    return true;
+}
+
+bool Test_ModSync_HeaderBinAndWorkshopFilter()
+{
+    ResetMockWorldMemory();
+
+    if (!SubTest_ModSync_HeaderBinThreeSectionsAndConfig()) return false;
+    if (!SubTest_ModSync_WorkshopLayoutEnumAndDlcFilter()) return false;
+    if (!SubTest_ModSync_PackModesAndCatalogFiltering()) return false;
+    if (!SubTest_ModSync_DownloadConsentThrottleStallAndRestart()) return false;
+    if (!SubTest_ModSync_LoopbackVanillaTelemetryAndRestartGate()) return false;
+    if (!SubTest_ModSync_WorkshopCfgPreArmHookOrderAndAbortFallback()) return false;
+    if (!SubTest_ModSync_RbTreeRequiredDlcExclusionInHostManifest()) return false;
+    if (!SubTest_ModSync_LiveWorldIdsAndSpSidebarCount()) return false;
+    if (!SubTest_ModSync_WireEntryNonNulTitle64OverLoopback()) return false;
+    if (!SubTest_ModSync_HostModalGateAndNewCoopSaveLeakFix()) return false;
+
+    // Layer 2 Mod Checks (ModSync_IsModIdAllowedInSession, ModSync_CheckBuildingTypeAllowed, ModSync_CheckVehicleTypeAllowed)
+    uint64_t allowed[2] = { 3000000003ULL, 1000000001ULL };
     ModSync_SetTestSessionFilter(false, nullptr, 0);
     TEST_CHECK(ModSync_IsModIdAllowedInSession(9999999999ULL) == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("9999999999/some_building") == true);
 
-    // Activate session filter with allowed IDs { 1000000001ULL, 3000000003ULL }
     ModSync_SetTestSessionFilter(true, allowed, 2);
-
     TEST_CHECK(ModSync_IsModIdAllowedInSession(1000000001ULL) == true);
     TEST_CHECK(ModSync_IsModIdAllowedInSession(3000000003ULL) == true);
     TEST_CHECK(ModSync_IsModIdAllowedInSession(2000000002ULL) == false);
-    TEST_CHECK(ModSync_IsModIdAllowedInSession(3823543010ULL) == true); // RepublicMP mod itself is always allowed
+    TEST_CHECK(ModSync_IsModIdAllowedInSession(3823543010ULL) == true);
     TEST_CHECK(ModSync_IsModIdAllowedInSession(0) == true);
 
-    // Building type strings
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed(nullptr) == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("") == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("media_soviet/buildings/hospital") == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("dlc1_school") == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("3000000003/large_school") == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("MIRRORZ_1000000001/bus_station") == true);
+    TEST_CHECK(ModSync_CheckBuildingTypeAllowed("workshop_subscribed/1000000001/truck_depot") == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("1000000001\\truck_depot") == true);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("9999999999/super_plant") == false);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("MIRRORZ_8888888888/factory") == false);
 
-    // Vehicle type pointers with name at offset +0x200
     TEST_CHECK(ModSync_CheckVehicleTypeAllowed(nullptr) == true);
-
     std::vector<BYTE> vehVanilla(0x250, 0);
     strncpy_s((char*)(vehVanilla.data() + 0x200), 64, "media_soviet/vehicles/bus_vanilla", _TRUNCATE);
     TEST_CHECK(ModSync_CheckVehicleTypeAllowed(vehVanilla.data()) == true);
@@ -147,7 +1189,6 @@ bool Test_ModSync_HeaderBinAndWorkshopFilter()
     strncpy_s((char*)(vehUnallowed.data() + 0x200), 64, "7777777777/electric_locomotive", _TRUNCATE);
     TEST_CHECK(ModSync_CheckVehicleTypeAllowed(vehUnallowed.data()) == false);
 
-    // Restore / deactivate filter
     ModSync_SetTestSessionFilter(false, nullptr, 0);
     TEST_CHECK(ModSync_CheckBuildingTypeAllowed("9999999999/super_plant") == true);
     TEST_CHECK(ModSync_CheckVehicleTypeAllowed(vehUnallowed.data()) == true);

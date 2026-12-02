@@ -547,9 +547,11 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
 
         ModPackMode pm = ModSync_GetPackMode();
         if (pm == MOD_PACK_HOST_ONLY) {
-            addEntry(SACT_MODS, TrW(L"Моды: Только Хоста", L"Mods: Host Only"));
+            addEntry(SACT_MODS, TrW(L"Моды: Моды Хоста", L"Mods: Host Mods"));
+        } else if (pm == MOD_PACK_SAVE_ONLY) {
+            addEntry(SACT_MODS, TrW(L"Моды: Только из сейва", L"Mods: Save Only"));
         } else {
-            addEntry(SACT_MODS, TrW(L"Моды: Из сейва", L"Mods: Save Only"));
+            addEntry(SACT_MODS, TrW(L"Моды: Без модов (Ваниль)", L"Mods: Vanilla (0 Mods)"));
         }
 
         bool dlc = SaveSync_GetDlcCheck();
@@ -601,11 +603,14 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             ModSync_CyclePackMode();
             ModPackMode pm = ModSync_GetPackMode();
             if (pm == MOD_PACK_HOST_ONLY) {
-                TwoStates_AddToast(Tr("Моды: Все моды Хоста и сейва включены автоматически (Клиент докачивает моды Хоста)",
-                                      "Mods: All Host & Save mods enabled automatically (Client auto-downloads Host mods)"), 0);
+                TwoStates_AddToast(Tr("Моды: Подписанные игровые моды Хоста и сейва (Клиент подтверждает загрузку)",
+                                      "Mods: Host's subscribed gameplay & save mods (Client confirms download)"), 0);
+            } else if (pm == MOD_PACK_SAVE_ONLY) {
+                TwoStates_AddToast(Tr("Моды: Только моды, использованные в текущем сохранении или мире",
+                                      "Mods: Only mods used in the active save or world"), 0);
             } else {
-                TwoStates_AddToast(Tr("Моды: Только моды, уже использованные в сохранении",
-                                      "Mods: Only mods already used in the save"), 0);
+                TwoStates_AddToast(Tr("Моды: Ваниль (0 модов Мастерской — без загрузок для друзей)",
+                                      "Mods: Vanilla (0 Workshop mods — zero downloads for friends)"), 0);
             }
         } else if (act == SACT_DLC_CHECK) {
             SaveSync_SetDlcCheck(!SaveSync_GetDlcCheck());
@@ -1440,6 +1445,23 @@ static void DrawSidebarSingleplayerSection(BYTE* menuObj, float leftX, float& cu
                               "editor/mp_icon_border.png")) {
             TwoStates_SetShow3DBorder(!show3D);
             TwoStates_SaveSettings();
+        }
+        currentY += btnStep;
+    }
+
+    {
+        ModPackMode pm = ModSync_GetPackMode();
+        int activeMods = ModSync_GetActiveServerModCount();
+        wchar_t modLabel[96] = {};
+        if (pm == MOD_PACK_HOST_ONLY) {
+            _snwprintf_s(modLabel, _TRUNCATE, TrW(L"Моды: Хоста (%d)", L"Mods: Host (%d)"), activeMods);
+        } else if (pm == MOD_PACK_SAVE_ONLY) {
+            _snwprintf_s(modLabel, _TRUNCATE, TrW(L"Моды: Из сейва (%d)", L"Mods: Save (%d)"), activeMods);
+        } else {
+            wcsncpy_s(modLabel, TrW(L"Моды: Ваниль (0)", L"Mods: Vanilla (0)"), _TRUNCATE);
+        }
+        if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420, modLabel, "editor/mp_icon_mode.png")) {
+            ModSync_CyclePackMode();
         }
         currentY += btnStep;
     }
@@ -2285,7 +2307,10 @@ void NativeMenu_DrawOverlay(void)
         if (g_hostOnNextLoad) {
             g_hostOnNextLoad = false;
             SetNativeMenuPage(NATIVE_PAGE_ROOT);
-            if (SaveSync_GetState() == SESSION_IDLE) {
+            if (ModSync_IsDownloadModalActive() || ModSync_IsRestartRequiredAfterDownload()) {
+                DiagLog_Printf("SESSION",
+                               "World finished loading with HostOnNextLoad=1, but Workshop mod download/restart is pending -> skipping SaveSync_StartHost()");
+            } else if (SaveSync_GetState() == SESSION_IDLE) {
                 DiagLog_Printf("SESSION", "World finished loading with HostOnNextLoad=1 -> auto-starting Co-op Host server");
                 SaveSync_StartHost();
             }

@@ -7,6 +7,8 @@
 #include "demolish_hook.h" // DemolishHook_CallOriginal
 #include "../../session/game_speed.h"    // GameSpeed_OnRemote
 #include "../../session/save_sync.h"               // SaveSync_OnResyncAnnounced
+#include "../../session/mod_sync.h"                // ModSync_CheckBuildingTypeAllowed
+#include "../../determinism/determinism.h"         // Determinism_SessionRunning
 #include "../../session/money.h"         // Money_OnRemote
 #include "../../session/settings_sync.h"           // SettingsSync_ClickedRecently
 #include "../view_list_scope.h"
@@ -610,12 +612,115 @@ static bool PlacementGuardBusy(__int64 thisPtr)
     return SafeIsToolGuardBusy((uintptr_t)thisPtr);
 }
 
+// Verified against SOVIET64.exe v1.2.0.9 LoadBuildingTypes (0x136080..0x136B58) and
+// LoadSingleBuildingType (0x1267F0 -> push_back at 0x135FA0 / 0x21A079):
+// exe+0xA30AF0 (WORLD+0x11BD0) is std::vector<BUILDING_TYPE> (stride 0xE98):
+//   +0x000 char typeName[], +0xBE5/+0xBE6/+0xBE7/+0xBE8 loader flags, +0xBEC dlcId, +0xBF0 isCwc.
+// Across all 5 callers of 0x1267F0 (0x13621A vanilla, 0x1363C4 CWC, 0x13655F DLC1..5,
+// 0x1366EC Workshop, 0x136B43 buildingeditor/userbuildings), ONLY userbuildings sets
+// +0xBE5=1, +0xBE6=1, +0xBE7=1, +0xBE8=0, +0xBEC=0, +0xBF0=0.
+static constexpr uintptr_t kWorldBldTypesVecRva = 0xA30AF0u;
+static constexpr size_t    kBldTypeStride = 0xE98u;
+static constexpr size_t    kBldTypeFlagBE5Off = 0xBE5u;
+static constexpr size_t    kBldTypeFlagBE6Off = 0xBE6u;
+static constexpr size_t    kBldTypeFlagBE7Off = 0xBE7u;
+static constexpr size_t    kBldTypeFlagBE8Off = 0xBE8u;
+static constexpr size_t    kBldTypeDlcIdOff = 0xBECu;
+static constexpr size_t    kBldTypeIsCwcOff = 0xBF0u;
+static constexpr size_t    kMaxBldTypesScan = 16384u;
+
+static bool IsEditorUserBuildingType(const unsigned char* exeBase, const char* typeName)
+{
+    if (!exeBase || !typeName || !typeName[0]) return false;
+    const unsigned char* beginPtr = nullptr;
+    const unsigned char* endPtr = nullptr;
+    if (!SafeReadPod(exeBase + kWorldBldTypesVecRva, &beginPtr) ||
+        !SafeReadPod(exeBase + kWorldBldTypesVecRva + 8u, &endPtr)) {
+        return false;
+    }
+    if (!IsPointerLikeX64((uint64_t)(uintptr_t)beginPtr) ||
+        !IsPointerLikeX64((uint64_t)(uintptr_t)endPtr) || endPtr <= beginPtr) {
+        return false;
+    }
+    const size_t totalBytes = (size_t)(endPtr - beginPtr);
+    if ((totalBytes % kBldTypeStride) != 0) return false;
+    const size_t count = totalBytes / kBldTypeStride;
+    if (count == 0 || count > kMaxBldTypesScan) return false;
+
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned char* rec = beginPtr + i * kBldTypeStride;
+        char recName[64] = {};
+        if (!SafeReadAsciiDirect((const char*)rec, recName, sizeof(recName)) || !recName[0]) continue;
+        if (_stricmp(recName, typeName) != 0) continue;
+
+        uint8_t fBE5 = 0, fBE6 = 0, fBE7 = 0, fBE8 = 0, isCwc = 0;
+        int32_t dlcId = 0;
+        if (!SafeReadPod(rec + kBldTypeFlagBE5Off, &fBE5) ||
+            !SafeReadPod(rec + kBldTypeFlagBE6Off, &fBE6) ||
+            !SafeReadPod(rec + kBldTypeFlagBE7Off, &fBE7) ||
+            !SafeReadPod(rec + kBldTypeFlagBE8Off, &fBE8) ||
+            !SafeReadPod(rec + kBldTypeDlcIdOff, &dlcId) ||
+            !SafeReadPod(rec + kBldTypeIsCwcOff, &isCwc)) {
+            return false;
+        }
+        return fBE5 == 1u && fBE6 == 1u && fBE7 == 1u && fBE8 == 0u && dlcId == 0 && isCwc == 0u;
+    }
+    return false;
+}
+
+bool BuildSync_IsEditorUserBuildingType(const char* typeName)
+{
+    return IsEditorUserBuildingType(g_exeBase, typeName);
+}
+
+static bool CheckUserBuildingAllowedWithBase(const unsigned char* exeBase, const char* typeName, const char* logTag)
+{
+    const bool inCoop = (SaveSync_GetState() != SESSION_IDLE || Determinism_SessionRunning() ||
+                         BuildSync_IsConnected() || TwoStates_IsActive());
+    if (inCoop && IsEditorUserBuildingType(exeBase, typeName)) {
+        Logf("republicmp  %s: placement type=[%s] - refused (local buildingeditor/userbuildings type)",
+             logTag, (typeName && typeName[0]) ? typeName : "<empty>");
+        static ULONGLONG s_lastUserBldToastMs = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now - s_lastUserBldToastMs >= 1500) {
+            s_lastUserBldToastMs = now;
+            TwoStates_AddToast(Tr("Постройка заблокирована: локальные здания редактора (userbuildings) не синхронизируются в кооперативе",
+                                  "Construction blocked: local editor userbuildings are not shared in Co-op"), 3);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool BuildSync_CheckUserBuildingAllowed(const char* typeName)
+{
+    return CheckUserBuildingAllowedWithBase(g_exeBase, typeName, "LOCAL_BUILD");
+}
+
+static bool IsRemoteBuildingPlacementModAllowed(const unsigned char* exeBase, const char* typeName)
+{
+    if (!ModSync_CheckBuildingTypeAllowed(typeName)) {
+        Logf("republicmp  BUILD_SYNC: placement type=[%s] - refused (Workshop mod not allowed in session)",
+             (typeName && typeName[0]) ? typeName : "<empty>");
+        return false;
+    }
+    return CheckUserBuildingAllowedWithBase(exeBase, typeName, "BUILD_SYNC");
+}
+
+bool BuildSync_CheckPlacementModAllowedForTest(const unsigned char* exeBase, const char* typeName)
+{
+    return IsRemoteBuildingPlacementModAllowed(exeBase, typeName);
+}
+
 // Replays one placement through the engine's placement function with the
 // sender's inputs, then applies the sender's exact rotation to the main new
 // object. The local player's cursor/yaw/mirror are restored even if the call
 // throws. Returns true if a building was created.
 static bool ApplyOneRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, int attempt)
 {
+    if (!IsRemoteBuildingPlacementModAllowed(g_exeBase, msg.typeName)) {
+        return false;
+    }
     bool placed = false;
     __try {
         float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
@@ -1188,6 +1293,9 @@ static void RestorePlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
 
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
 {
+    if (!IsRemoteBuildingPlacementModAllowed(g_exeBase, msg.typeName)) {
+        return false;
+    }
     if (TwoStates_IsActive() && TwoStates_GetCommandOwner() != 0 &&
         !TwoStates_CanBuildAt(msg.cursorX, msg.cursorZ, TwoStates_GetCommandOwner())) {
         Logf("republicmp  BUILD_SYNC: command placement type=[%s] cursor=(%.2f,%.2f,%.2f) - refused (foreign territory owner=%d)",

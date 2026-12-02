@@ -368,7 +368,7 @@ static bool SubTest_M2_F7_DiskFallbackAndCatalog(M2LoopbackEnvGuard& guard)
     TEST_CHECK(WriteTextFile(dir784150 / "3823543010" / "workshopconfig.ini",
                              "$ITEM_TYPE WORKSHOP_ITEMTYPE_SCRIPT\n$ITEM_NAME \"784150 Mod\"\n"));
 
-    // Priority test: same ID in all 3 locations -> workshop_wip wins over workshop > 784150
+    // Priority test: same ID in all 3 locations -> workshop > 784150 > workshop_wip (non-WIP wins)
     TEST_CHECK(WriteTextFile(exeDir / "media_soviet" / "workshop_wip" / "1300000003" / "workshopconfig.ini",
                              "$ITEM_NAME \"Prio WIP\"\n"));
     TEST_CHECK(WriteTextFile(exeDir / "media_soviet" / "workshop" / "1300000003" / "workshopconfig.ini",
@@ -394,8 +394,10 @@ static bool SubTest_M2_F7_DiskFallbackAndCatalog(M2LoopbackEnvGuard& guard)
     TEST_CHECK(ModSync_FindLocalModFolderAtRoot(kModSteam784150, exeTrailingFwd.c_str(), true, found, sizeof(found)));
     TEST_CHECK(strstr(found, "784150\\3823543010") != nullptr);
 
+    // Non-WIP subscribed/workshop folders must take precedence over leftover workshop_wip/<id>
     TEST_CHECK(ModSync_FindLocalModFolderAtRoot(kModPriority, exeStr.c_str(), false, found, sizeof(found)));
-    TEST_CHECK(strstr(found, "workshop_wip\\1300000003") != nullptr);
+    TEST_CHECK(strstr(found, "media_soviet\\workshop\\1300000003") != nullptr);
+    TEST_CHECK(strstr(found, "workshop_wip") == nullptr);
 
     // Negative & boundary cases
     TEST_CHECK(!ModSync_FindLocalModFolderAtRoot(kModDirIni, exeStr.c_str(), false, found, sizeof(found)));
@@ -505,13 +507,13 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
     ModSync_EndSession();
     TEST_CHECK(ModSync_GetLastOfflineWarning()[0] == '\0');
 
-    // 2. Offline loopback handshake with missing mod -> proceeds non-blocking (OK + warning + filtered)
+    // 2. Offline loopback handshake with missing mod -> REFUSED cleanly (no silent mismatched join!)
     SOCKET hostSock = INVALID_SOCKET;
     SOCKET clientSock = INVALID_SOCKET;
     TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
 
-    ModSyncHostResult hostRes = MOD_SYNC_HOST_ERROR;
-    ModSyncClientResult cliRes = MOD_SYNC_CLIENT_ERROR;
+    ModSyncHostResult hostRes = MOD_SYNC_HOST_OK;
+    ModSyncClientResult cliRes = MOD_SYNC_CLIENT_OK;
     char hostErr[256] = {};
     char cliErr[256] = {};
 
@@ -527,31 +529,34 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
     NetworkCloseSocket(hostSock);
     NetworkCloseSocket(clientSock);
 
-    TEST_CHECK(hostRes == MOD_SYNC_HOST_OK);
-    TEST_CHECK(cliRes == MOD_SYNC_CLIENT_OK);
+    TEST_CHECK(hostRes == MOD_SYNC_HOST_ERROR);
+    TEST_CHECK(cliRes == MOD_SYNC_CLIENT_ERROR);
     TEST_CHECK(!ModSync_IsDownloadActive());
+    TEST_CHECK(strstr(cliErr, "1600000002") != nullptr);
     TEST_CHECK(ModSync_GetLastOfflineWarning()[0] != '\0');
     ModSync_EndSession();
 
-    // 2b. Verify ClientHandshake offline filter & WireModSyncResponse directly against a mock Host manifest
-    //     with SOVIET_WORKSHOP_MANAGER populated (avoids hostThread overwriting process-global filter).
+    // 2b. Verify ClientHandshake offline refusal on missing mod + deferred main-thread filter when all mods present
+    //     with SOVIET_WORKSHOP_MANAGER populated (v1.2.0.9 offsets & WORKSHOP_ITEMTYPE_TEXT == 0).
     auto makeMockItem = [](uint64_t id, int itemType) -> std::vector<BYTE> {
         std::vector<BYTE> item(0x4900, 0);
-        *(WORD*)(item.data() + ITEM_IS_SUBSCRIBED_OFF) = 1;
+        *(uint8_t*)(item.data() + ITEM_IS_SUBSCRIBED_OFF) = 1;
+        *(uint8_t*)(item.data() + ITEM_IS_DISABLED_OFF) = 0;
         *(int*)(item.data() + ITEM_TYPE_OFF) = itemType;
         *(uint64_t*)(item.data() + ITEM_ID_QWORD_OFF) = id;
-        _snprintf_s((char*)(item.data() + ITEM_ID_STR_OFF), 0x400, _TRUNCATE, "%llu", (unsigned long long)id);
-        _snprintf_s((char*)(item.data() + ITEM_NAME_OFF), 0x400, _TRUNCATE, "M2_%llu", (unsigned long long)id);
+        _snprintf_s((char*)(item.data() + ITEM_FOLDER_STR_OFF), 0x400, _TRUNCATE, "workshop_subscribed/%llu", (unsigned long long)id);
+        _snwprintf_s((wchar_t*)(item.data() + ITEM_NAME_OFF), 256, _TRUNCATE, L"M2_%llu", (unsigned long long)id);
         return item;
     };
-    auto itemPresent = makeMockItem(kPresentModId, 1);
-    auto itemMissing = makeMockItem(kMissingModId, 1);
-    auto itemLocText = makeMockItem(4000000004ULL, 4);
+    auto itemPresent = makeMockItem(kPresentModId, WORKSHOP_ITEMTYPE_BUILDING);
+    auto itemMissing = makeMockItem(kMissingModId, WORKSHOP_ITEMTYPE_BUILDING);
+    auto itemLocText = makeMockItem(4000000004ULL, WORKSHOP_ITEMTYPE_TEXT);
     std::vector<BYTE*> mgrPtrs = { itemPresent.data(), itemMissing.data(), itemLocText.data() };
-    BYTE mgrHdr[24] = {};
+    BYTE mgrHdr[0xE8] = {};
     WriteMockVectorHeader(mgrHdr, mgrPtrs);
     *(BYTE**)(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = mgrHdr;
 
+    // 2b-i. Missing required mod offline -> MOD_SYNC_STATUS_ERROR & manager untouched
     TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
     uint32_t respStatus = 99;
     uint32_t respMissing = 0;
@@ -583,10 +588,10 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
         hdr.modCount = 2;
         mods[0].id = kPresentModId;
         mods[0].isWip = 1;
-        mods[0].itemType = 1;
+        mods[0].itemType = WORKSHOP_ITEMTYPE_BUILDING;
         mods[1].id = kMissingModId;
         mods[1].isWip = 0;
-        mods[1].itemType = 1;
+        mods[1].itemType = WORKSHOP_ITEMTYPE_BUILDING;
         if (NetworkSendExact(hostSock, &hdr, sizeof(hdr)) &&
             NetworkSendExact(hostSock, mods, sizeof(mods)) &&
             NetworkRecvExact(hostSock, &resp, sizeof(resp)) &&
@@ -597,7 +602,7 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
             mockHostOk = true;
         }
     });
-    cliRes = MOD_SYNC_CLIENT_ERROR;
+    cliRes = MOD_SYNC_CLIENT_OK;
     std::thread realCli([&]() {
         cliRes = ModSync_ClientHandshake(clientSock, cliErr, sizeof(cliErr));
     });
@@ -607,20 +612,48 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
     NetworkCloseSocket(clientSock);
 
     TEST_CHECK(mockHostOk);
-    TEST_CHECK(cliRes == MOD_SYNC_CLIENT_OK);
-    TEST_CHECK(respStatus == 0 /* MOD_SYNC_STATUS_OK */);
+    TEST_CHECK(cliRes == MOD_SYNC_CLIENT_ERROR);
+    TEST_CHECK(respStatus == 2 /* MOD_SYNC_STATUS_ERROR */);
     TEST_CHECK(respMissing == 1);
-    TEST_CHECK(strcmp(respDetails, "offline-skip") == 0);
+    TEST_CHECK(strstr(respDetails, "1600000002") != nullptr);
+    BYTE** mgrBegin = *(BYTE***)(mgrHdr + 0x00);
+    BYTE** mgrEnd = *(BYTE***)(mgrHdr + 0x08);
+    TEST_CHECK((mgrEnd - mgrBegin) == 3);
+
+    // 2b-ii. Present mod offline -> MOD_SYNC_CLIENT_OK, deferred main-thread filter & restore
+    TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
+    std::thread mockHostPresent([&]() {
+        uint8_t hdrBuf[8 + 12 + 256] = {};
+        memcpy(hdrBuf, "RPMPMOD3", 8);
+        uint32_t oneMod = 1;
+        memcpy(hdrBuf + 12, &oneMod, 4);
+#pragma pack(push, 1)
+        struct RawMod { uint64_t id; uint8_t isWip; uint8_t itemType; char title[64]; } m = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } r = {};
+#pragma pack(pop)
+        m.id = kPresentModId; m.isWip = 1; m.itemType = WORKSHOP_ITEMTYPE_BUILDING;
+        NetworkSendExact(hostSock, hdrBuf, sizeof(hdrBuf));
+        NetworkSendExact(hostSock, &m, sizeof(m));
+        NetworkRecvExact(hostSock, &r, sizeof(r));
+    });
+    cliRes = MOD_SYNC_CLIENT_ERROR;
+    std::thread realCliPresent([&]() {
+        cliRes = ModSync_ClientHandshake(clientSock, cliErr, sizeof(cliErr));
+    });
+    mockHostPresent.join();
+    realCliPresent.join();
+    NetworkCloseSocket(hostSock);
+    NetworkCloseSocket(clientSock);
+    TEST_CHECK(cliRes == MOD_SYNC_CLIENT_OK);
     TEST_CHECK(ModSync_IsModIdAllowedInSession(kPresentModId));
     TEST_CHECK(!ModSync_IsModIdAllowedInSession(kMissingModId));
     TEST_CHECK(!ModSync_IsModIdAllowedInSession(9999999998ULL));
-    BYTE** mgrBegin = *(BYTE***)(mgrHdr + 0x00);
-    BYTE** mgrEnd = *(BYTE***)(mgrHdr + 0x08);
     // Worker thread MUST NOT mutate SOVIET_WORKSHOP_MANAGER directly; deferred until main-thread tick!
+    mgrEnd = *(BYTE***)(mgrHdr + 0x08);
     TEST_CHECK((mgrEnd - mgrBegin) == 3);
     ModSync_TickMainThread();
     mgrEnd = *(BYTE***)(mgrHdr + 0x08);
-    TEST_CHECK((mgrEnd - mgrBegin) == 2); // kPresentModId + itemType==4 text localization
+    TEST_CHECK((mgrEnd - mgrBegin) == 2); // kPresentModId + WORKSHOP_ITEMTYPE_TEXT (0)
     ModSync_EndSession();
     mgrEnd = *(BYTE***)(mgrHdr + 0x08);
     TEST_CHECK((mgrEnd - mgrBegin) == 2); // still hidden until main-thread restore
@@ -639,7 +672,7 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
         struct RawMod { uint64_t id; uint8_t isWip; uint8_t itemType; char title[64]; } m = {};
         struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } r = {};
 #pragma pack(pop)
-        m.id = kPresentModId; m.isWip = 1; m.itemType = 1;
+        m.id = kPresentModId; m.isWip = 1; m.itemType = WORKSHOP_ITEMTYPE_BUILDING;
         NetworkSendExact(hostSock, hdrBuf, sizeof(hdrBuf));
         NetworkSendExact(hostSock, &m, sizeof(m));
         NetworkRecvExact(hostSock, &r, sizeof(r));
@@ -658,17 +691,16 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
     TEST_CHECK((*(BYTE***)(mgrHdr + 0x08) - *(BYTE***)(mgrHdr + 0x00)) == 3);
     *(BYTE**)(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = nullptr;
 
-    // 2c. ModSync_HostHandshake receiving MOD_SYNC_STATUS_OK with missingCount > 0 ("offline-skip")
-    //     must warn Host via ModSync_GetLastOfflineWarning() & warning toast (colorKind == 2).
+    // 2c. ModSync_HostHandshake receiving MOD_SYNC_STATUS_ERROR (offline client missing mods)
+    //     must return MOD_SYNC_HOST_ERROR with the client's details and NOT activate session filter.
     {
-        TwoStates_ClearToastsForTest();
         TEST_CHECK(WriteMockHeaderBinWithMod(saveDir, kPresentModId, 0));
         TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
-        hostRes = MOD_SYNC_HOST_ERROR;
-        std::thread hostWarnThread([&]() {
+        hostRes = MOD_SYNC_HOST_OK;
+        std::thread hostRefuseThread([&]() {
             hostRes = ModSync_HostHandshake(hostSock, saveDir.string().c_str(), hostErr, sizeof(hostErr));
         });
-        std::thread mockCliWarn([&]() {
+        std::thread mockCliRefuse([&]() {
 #pragma pack(push, 1)
             struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
             struct RawMod { uint64_t id; uint8_t isWip; uint8_t itemType; char title[64]; };
@@ -680,24 +712,19 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
                     NetworkRecvExact(clientSock, ms.data(), ms.size() * sizeof(RawMod));
                 }
                 memcpy(resp.magic, "RPMPRESP", 8);
-                resp.status = 0; // MOD_SYNC_STATUS_OK
+                resp.status = 2; // MOD_SYNC_STATUS_ERROR
                 resp.missingCount = 2;
-                strncpy_s(resp.details, sizeof(resp.details), "offline-skip", _TRUNCATE);
+                strncpy_s(resp.details, sizeof(resp.details), "offline missing 2 mod(s)", _TRUNCATE);
                 NetworkSendExact(clientSock, &resp, sizeof(resp));
             }
         });
-        hostWarnThread.join();
-        mockCliWarn.join();
+        hostRefuseThread.join();
+        mockCliRefuse.join();
         NetworkCloseSocket(hostSock);
         NetworkCloseSocket(clientSock);
-        TEST_CHECK(hostRes == MOD_SYNC_HOST_OK);
-        TEST_CHECK(ModSync_GetLastOfflineWarning()[0] != '\0');
-        TEST_CHECK(TwoStates_GetToastCountForTest() >= 1);
-        char toastTxt[128] = {};
-        int toastKind = -1;
-        TEST_CHECK(TwoStates_GetToastForTest(TwoStates_GetToastCountForTest() - 1, toastTxt, sizeof(toastTxt), &toastKind, nullptr));
-        TEST_CHECK(toastKind == 2);
-        TwoStates_ClearToastsForTest();
+        TEST_CHECK(hostRes == MOD_SYNC_HOST_ERROR);
+        TEST_CHECK(strstr(hostErr, "offline missing 2 mod(s)") != nullptr);
+        TEST_CHECK(ModSync_IsModIdAllowedInSession(9999999998ULL));
         ModSync_EndSession();
         ModSync_TickMainThread();
     }

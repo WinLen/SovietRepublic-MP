@@ -1223,6 +1223,23 @@ static char* g_placeType = nullptr;
 static unsigned __int64 g_placeParam5 = 0;
 static bool g_placeOpen = false;
 
+static bool CheckLocalClickBuildingAllowed(const char* typeName, float cursorX, float cursorZ)
+{
+    if (!ModSync_CheckBuildingTypeAllowed(typeName)) return false;
+    if (!BuildSync_CheckUserBuildingAllowed(typeName)) return false;
+    if (LooksLikeValidType(typeName) && !SaveSync_CheckBuildingDlcAllowed(typeName)) return false;
+    if (TwoStates_IsActive() &&
+        !TwoStates_CheckBuildAllowed(cursorX, cursorZ, Tr("строительство здания", "building construction"))) {
+        return false;
+    }
+    return true;
+}
+
+bool LocalBuilds_CheckClickAllowedForTest(const char* typeName, float cursorX, float cursorZ)
+{
+    return CheckLocalClickBuildingAllowed(typeName, cursorX, cursorZ);
+}
+
 static void PlacementAsCommand(__int64 param_1, char* param_2, char param_3, char param_4,
                                unsigned __int64 param_5, unsigned int param_6, char param_7, char param_8)
 {
@@ -1234,15 +1251,9 @@ static void PlacementAsCommand(__int64 param_1, char* param_2, char param_3, cha
         if (lmbDown) {
             char typeName[64] = {};
             SafeReadCStringDirect(param_2, typeName, sizeof(typeName));
-            bool modOk = ModSync_CheckBuildingTypeAllowed(typeName);
-            bool dlcOk = modOk && (!LooksLikeValidType(typeName) || SaveSync_CheckBuildingDlcAllowed(typeName));
-            bool terrOk = true;
-            if (dlcOk && TwoStates_IsActive()) {
-                float cx = *(float*)(param_1 + CURSOR_X_OFFSET);
-                float cz = *(float*)(param_1 + CURSOR_Z_OFFSET);
-                terrOk = TwoStates_CheckBuildAllowed(cx, cz, Tr("строительство здания", "building construction"));
-            }
-            if (!modOk || !dlcOk || !terrOk) {
+            float cx = *(float*)(param_1 + CURSOR_X_OFFSET);
+            float cz = *(float*)(param_1 + CURSOR_Z_OFFSET);
+            if (!CheckLocalClickBuildingAllowed(typeName, cx, cz)) {
                 *(g_exeBase + PLACE_LMB_HELD_RVA) = 0;
                 *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA) = 0;
             }
@@ -1297,6 +1308,8 @@ bool LocalBuilds_PlacementPress()
     }
     if (!ModSync_CheckBuildingTypeAllowed(msg.typeName))
         return true; // swallow click so unshared Workshop building is not placed
+    if (!BuildSync_CheckUserBuildingAllowed(msg.typeName))
+        return true; // swallow click so local editor userbuildings are not placed in co-op
     if (!SaveSync_CheckBuildingDlcAllowed(msg.typeName))
         return true; // swallow click so unshared DLC building is not placed
     if (!TwoStates_CheckBuildAllowed(msg.x, msg.z, Tr("строительство здания", "building construction")))
@@ -1366,10 +1379,7 @@ void HookedUniversal(__int64 param_1, char* param_2, char param_3, char param_4,
     __try {
         lmbDown = *(g_exeBase + PLACE_LMB_HELD_RVA) || *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA);
         if (lmbDown && !BuildSync_IsApplyingRemote()) {
-            bool modOk = ModSync_CheckBuildingTypeAllowed(typeName);
-            bool dlcOk = modOk && (!LooksLikeValidType(typeName) || SaveSync_CheckBuildingDlcAllowed(typeName));
-            bool terrOk = !TwoStates_IsActive() || TwoStates_CheckBuildAllowed(cursorX, cursorZ, Tr("строительство здания", "building construction"));
-            if (!modOk || !dlcOk || !terrOk) {
+            if (!CheckLocalClickBuildingAllowed(typeName, cursorX, cursorZ)) {
                 *(g_exeBase + PLACE_LMB_HELD_RVA) = 0;
                 *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA) = 0;
                 lmbDown = false;

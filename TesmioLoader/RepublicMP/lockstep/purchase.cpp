@@ -125,8 +125,9 @@ static uint32_t DetectSingleVehicleTypeDlcBit(const void* vehTypePtr, bool fullS
     return 0;
 }
 
-static bool CheckSubVehicleVectorDlcAllowed(const void* parentType, unsigned vecOff, size_t stride,
-                                            unsigned maxItems, uint32_t commonMask)
+template <typename CheckFn>
+static bool CheckSubVehicleVector(const void* parentType, unsigned vecOff, size_t stride,
+                                  unsigned maxItems, CheckFn isAllowed)
 {
     BYTE* v = nullptr;
     BYTE* e = nullptr;
@@ -140,8 +141,79 @@ static bool CheckSubVehicleVectorDlcAllowed(const void* parentType, unsigned vec
     for (size_t i = 0; i < count; ++i) {
         BYTE* subType = nullptr;
         if (!SafeReadPod(v + i * stride + 0x100u, &subType) || !subType) continue;
+        if (!isAllowed(subType)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool CheckSubVehicleVectorDlcAllowed(const void* parentType, unsigned vecOff, size_t stride,
+                                            unsigned maxItems, uint32_t commonMask)
+{
+    return CheckSubVehicleVector(parentType, vecOff, stride, maxItems, [commonMask](const BYTE* subType) {
         const uint32_t bit = DetectSingleVehicleTypeDlcBit(subType, IsVehicleTypeInWorldTable(subType));
-        if (bit != 0 && (commonMask & bit) == 0) {
+        return bit == 0 || (commonMask & bit) != 0;
+    });
+}
+
+static void NotifySubVehicleModBlocked(const char* kind, const char* name, uint64_t wsId)
+{
+    Logf("republicmp  PURCHASE_MOD: blocked %s [%s] (workshopId=%llu not allowed in session)",
+         kind, (name && name[0]) ? name : "<unnamed>", (unsigned long long)wsId);
+    static ULONGLONG s_lastSubVehModToastMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - s_lastSubVehModToastMs >= 1500) {
+        s_lastSubVehModToastMs = now;
+        TwoStates_AddToast(Tr("Покупка заблокирована: эта техника из Мастерской не установлена на сервере Хоста",
+                              "Purchase blocked: this Workshop vehicle is not installed on the Host server"), 3);
+    }
+}
+
+static bool CheckSingleVehicleTypeWorkshopIdAllowed(const void* vehTypePtr, const char* kindLabel)
+{
+    if (!vehTypePtr) return true;
+    char scriptBuf[64] = {};
+    if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET, scriptBuf, sizeof(scriptBuf)) &&
+        scriptBuf[0]) {
+        const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(scriptBuf);
+        if (wsId != 0 && !ModSync_IsModIdAllowedInSession(wsId)) {
+            NotifySubVehicleModBlocked(kindLabel, scriptBuf, wsId);
+            return false;
+        }
+    }
+    char pathBuf[64] = {};
+    if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_PATH_OFFSET, pathBuf, sizeof(pathBuf)) &&
+        pathBuf[0]) {
+        const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(pathBuf);
+        if (wsId != 0 && !ModSync_IsModIdAllowedInSession(wsId)) {
+            NotifySubVehicleModBlocked(kindLabel, pathBuf, wsId);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Purchase_CheckVehicleModAllowed(const void* vehicleTypePtr)
+{
+    if (!Purchase_CheckVehicleDlcAllowed(vehicleTypePtr)) {
+        return false;
+    }
+    if (!vehicleTypePtr) return true;
+    if (!CheckSingleVehicleTypeWorkshopIdAllowed(vehicleTypePtr, "vehicle")) {
+        return false;
+    }
+    if (IsVehicleTypeInWorldTable(vehicleTypePtr)) {
+        if (!CheckSubVehicleVector(vehicleTypePtr, VEH_TYPE_TRAILERS_OFFSET, 0x110u, 64u,
+                                   [](const BYTE* subType) {
+                                       return CheckSingleVehicleTypeWorkshopIdAllowed(subType, "trailer");
+                                   })) {
+            return false;
+        }
+        if (!CheckSubVehicleVector(vehicleTypePtr, VEH_TYPE_ROCKET_PARTS_OFFSET, 0x2A8u, 32u,
+                                   [](const BYTE* subType) {
+                                       return CheckSingleVehicleTypeWorkshopIdAllowed(subType, "rocket_part");
+                                   })) {
             return false;
         }
     }
@@ -622,7 +694,7 @@ bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
             NotifyVehicleDlcBlocked();
             return false;
         }
-        if (!ModSync_CheckVehicleTypeAllowed(vehType)) {
+        if (!Purchase_CheckVehicleModAllowed(vehType)) {
             InterlockedIncrement64((volatile LONG64*)&g_vehDiag.purchasesBlockedMod);
             return false;
         }
@@ -632,7 +704,7 @@ bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
                 NotifyVehicleDlcBlocked();
                 return false;
             }
-            if (targetType && !ModSync_CheckVehicleTypeAllowed(targetType)) {
+            if (targetType && !Purchase_CheckVehicleModAllowed(targetType)) {
                 InterlockedIncrement64((volatile LONG64*)&g_vehDiag.purchasesBlockedMod);
                 return false;
             }
@@ -704,6 +776,11 @@ bool Purchase_SubmitAutoReplaceClear(BYTE* targetType)
     if (!Purchase_CheckVehicleDlcAllowed(targetType)) {
         InterlockedIncrement64((volatile LONG64*)&g_vehDiag.purchasesBlockedDlc);
         Logf("republicmp  PURCHASE: auto-replace clear refused (target DLC not allowed in session)");
+        return false;
+    }
+    if (!Purchase_CheckVehicleModAllowed(targetType)) {
+        InterlockedIncrement64((volatile LONG64*)&g_vehDiag.purchasesBlockedMod);
+        Logf("republicmp  PURCHASE: auto-replace clear refused (target mod not allowed in session)");
         return false;
     }
     Commands_Submit(LS_CMD_PURCHASE, &m, sizeof(m));
@@ -784,7 +861,7 @@ static const char* ReplayBlueprint(BYTE* world, const PurchaseMsg& m, BYTE* type
         return "refused (licence not held)";
     }
     if (!Purchase_CheckVehicleDlcAllowed(type)) return "refused (DLC not allowed in session)";
-    if (!ModSync_CheckVehicleTypeAllowed(type)) return "refused (mod not allowed in session)";
+    if (!Purchase_CheckVehicleModAllowed(type)) return "refused (mod not allowed in session)";
     bool fail = !CanPay(world, m.rubles, m.dollars);
     if (campaign != -1) fail = ((CampaignFn)(g_exeBase + 0x64FA50))(world, depot, type + 0x200) != 0;
     if (fail) return "refused (money or campaign)";
@@ -941,7 +1018,7 @@ static const char* ValidateVehiclePurchase(BYTE* world, const PurchaseMsg& m, BY
     }
     if (!CanPay(world, m.rubles, m.dollars) && !fail) fail = "refused (money)";
     if (!Purchase_CheckVehicleDlcAllowed(type)) return "refused (DLC not allowed in session)";
-    if (!ModSync_CheckVehicleTypeAllowed(type)) return "refused (mod not allowed in session)";
+    if (!Purchase_CheckVehicleModAllowed(type)) return "refused (mod not allowed in session)";
     if (campaign != -1) fail = ((CampaignFn)(g_exeBase + 0x64FA50))(world, depot, type + 0x200) ? "refused (campaign)" : nullptr;
     if (fail) return fail;
     if (Banned(world, m.kind, cat)) return "refused (banned)";
@@ -1186,6 +1263,7 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
         BYTE* targetType = TypeFor(world, m.typeIndex, m.typeCheck, m.scriptName);
         if (!targetType) return "the target vehicle type is not in this PC's list";
         if (!Purchase_CheckVehicleDlcAllowed(targetType)) return "refused (target DLC not allowed in session)";
+        if (!Purchase_CheckVehicleModAllowed(targetType)) return "refused (target mod not allowed in session)";
         ((SetAutoReplaceFn)(g_exeBase + RVA_SET_AUTO_REPLACE))(mgr, targetType, nullptr);
         DiagLog_Printf("VEH_REP", "Replay Auto-Replace Clear Success: Script='%s' | TargetIdx=%u",
                        m.scriptName, m.typeIndex);
@@ -1194,6 +1272,7 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
     BYTE* newType = TypeFor(world, m.typeIndex, m.typeCheck, m.scriptName);
     if (!newType) return "the new vehicle type is not in this PC's list";
     if (!Purchase_CheckVehicleDlcAllowed(newType)) return "refused (new DLC not allowed in session)";
+    if (!Purchase_CheckVehicleModAllowed(newType)) return "refused (new mod not allowed in session)";
     BYTE* targetType = nullptr;
     if (m.targetScriptName[0]) {
         targetType = Purchase_FindVehicleTypeByScriptName(world, m.targetScriptName);
@@ -1211,10 +1290,29 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
     if (targetType && !Purchase_CheckVehicleDlcAllowed(targetType)) {
         return "refused (target DLC not allowed in session)";
     }
+    if (targetType && !Purchase_CheckVehicleModAllowed(targetType)) {
+        return "refused (target mod not allowed in session)";
+    }
     ((SetAutoReplaceFn)(g_exeBase + RVA_SET_AUTO_REPLACE))(mgr, targetType, newType);
     DiagLog_Printf("VEH_REP", "Replay Auto-Replace Success: Script='%s' | NewIdx=%u | Target='%s' (Idx=%d)",
                    m.scriptName, m.typeIndex, m.targetScriptName, m.resIndex);
     return nullptr;
+}
+
+const char* Purchase_ValidateAutoReplaceForTest(unsigned char* world, unsigned typeIndex, unsigned typeCheck,
+                                                const char* scriptName, int targetIdx, unsigned targetCheck,
+                                                const char* targetScriptName, bool isClear)
+{
+    PurchaseMsg m = {};
+    m.kind = 0xB;
+    m.used = isClear ? 2 : 0;
+    m.typeIndex = typeIndex;
+    m.typeCheck = typeCheck;
+    m.resIndex = targetIdx;
+    m.targetTypeCheck = targetCheck;
+    if (scriptName) strncpy_s(m.scriptName, scriptName, _TRUNCATE);
+    if (targetScriptName) strncpy_s(m.targetScriptName, targetScriptName, _TRUNCATE);
+    return ReplayAutoReplace(world, m);
 }
 
 static const char* Replay(const PurchaseMsg& m)
@@ -1404,7 +1502,7 @@ static int CollectSmokeRoadTypes(BYTE* world, BYTE** outTypes, int maxTypes, BYT
         int var = -1;
         float availThresh = 0.0f;
         if (!ReadSmokePurchaseTypeMeta(t, &check, &var, &availThresh)) continue;
-        if (!Purchase_CheckVehicleDlcAllowed(t) || !ModSync_CheckVehicleTypeAllowed(t)) continue;
+        if (!Purchase_CheckVehicleDlcAllowed(t) || !Purchase_CheckVehicleModAllowed(t)) continue;
         outTypes[count++] = t;
     }
     return count;

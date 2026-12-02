@@ -2704,14 +2704,15 @@ static bool T2_F7_03_MissingModOfflineDoesNotHangDownloadModal() {
     ScopedModSyncGuard modGuard;
     LAN_CHECK(WriteHeaderBinWithMods(tmp.dir, { 777001999ULL }));
 
-    ModSyncHostResult hostRes = MOD_SYNC_HOST_ERROR;
-    ModSyncClientResult cliRes = MOD_SYNC_CLIENT_ERROR;
-    LAN_CHECK(RunModSync(tmp.dir, &hostRes, &cliRes, nullptr, 0));
+    ModSyncHostResult hostRes = MOD_SYNC_HOST_OK;
+    ModSyncClientResult cliRes = MOD_SYNC_CLIENT_OK;
+    char cliErr[256] = {};
+    LAN_CHECK(RunModSync(tmp.dir, &hostRes, &cliRes, cliErr, sizeof(cliErr)));
     LAN_CHECK(!ModSync_IsDownloadActive());
-    LAN_CHECK(cliRes == MOD_SYNC_CLIENT_OK);
-    LAN_CHECK(hostRes == MOD_SYNC_HOST_OK);
+    LAN_CHECK(cliRes == MOD_SYNC_CLIENT_ERROR);
+    LAN_CHECK(hostRes == MOD_SYNC_HOST_ERROR);
+    LAN_CHECK(std::strstr(cliErr, "777001999") != nullptr);
     LAN_CHECK(ModSync_GetLastOfflineWarning()[0] != '\0');
-    LAN_CHECK(!ModSync_IsModIdAllowedInSession(9999999998ULL));
     return true;
 }
 
@@ -3204,6 +3205,17 @@ static bool T3_07_FullLoopbackModSyncHandshakeSteamFree() {
     const uint64_t kModId = 998877665ULL;
     LAN_CHECK(CheckModDir(tmp.dir / "common" / "SovietRepublic",
                           tmp.dir / "workshop" / "content" / "784150" / "998877665", kModId, true));
+    // Install mod under g_mockBaseDir/media_soviet/workshop_subscribed so Client finds it offline!
+    const std::filesystem::path installedModDir =
+        std::filesystem::path(g_mockBaseDir) / "media_soviet" / "workshop_subscribed" / "998877665";
+    struct ScopedDirCleanup {
+        std::filesystem::path path;
+        ~ScopedDirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } installedModCleanup{ installedModDir };
+    LAN_CHECK(CreateWorkshopDir(installedModDir, true));
     const std::filesystem::path saveWithMod = tmp.dir / "save_with_mod";
     LAN_CHECK(WriteHeaderBinWithMods(saveWithMod, { kModId }));
 

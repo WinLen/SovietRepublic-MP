@@ -162,7 +162,7 @@ bool SafeMem_IsLowPtrValidCached(uint64_t v)
         DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
         return false;
     }
-    uint64_t probe = 0;
+    uint8_t probe = 0;
     const bool ok = SafeMemcpyPod(&probe, reinterpret_cast<const void*>(static_cast<uintptr_t>(v)), sizeof(probe));
     DiagPerf_RecordVirtualQuery(DiagPerf_Now() - vqT0);
     if (ok && gen > 0 && InterlockedCompareExchange(&g_ptrCacheGen, 0, 0) == gen) {

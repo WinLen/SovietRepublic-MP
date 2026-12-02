@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed hover road demolish/drag-cancel/mode-12 network desyncs, mixed-DLC (dlc5) engine mask + vehicle filter, Early Start WORLD+0xD98 0.85x reload price drift, unsupported-EXE safe startup abort, main-thread camera restore, and full-map building desync buckets.",
+                "v%s (Protocol %d) - Overhauled Workshop ModSync (v1.2.0.9 layout, Host/Save/Vanilla modes, download consent, offline checks, pre-load config.ini normalization, UAF guards & full trailer/rocket/userbuilding checks).",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

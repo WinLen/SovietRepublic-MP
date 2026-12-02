@@ -80,6 +80,11 @@ void NormalizeVehicleScriptName(const char* src, char* out, size_t outSize);
 // and rocket stage parts (+0x9F60) against the session's negotiated common DLC bitmask.
 bool Purchase_CheckVehicleDlcAllowed(const void* vehicleTypePtr);
 
+// Authoritative co-op vehicle Workshop mod check: validates DLC first, then lead +0x200,
+// lead +0x000 (VEH_TYPE_PATH_OFFSET), coupled trailers (+0x7C58), and rocket stage parts (+0x9F60)
+// against the session's active Workshop mod whitelist.
+bool Purchase_CheckVehicleModAllowed(const void* vehicleTypePtr);
+
 // Pure sound-key selection matching SOVIET64.exe v1.2.0.9 (0x852EE5..0x85302E).
 const char* Purchase_SelectSoundKey(unsigned kind, unsigned cat, bool isElectricRail,
                                     bool isPropPlane, bool isTramTagged);

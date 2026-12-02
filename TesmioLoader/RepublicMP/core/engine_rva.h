@@ -656,12 +656,16 @@ struct SovietStatResEntry {
 #define VEC_VEHICLES_END_RVA        (WORLD_RVA + WORLD_VEHICLES_OFFSET + 8)
 #endif
 
-// Invariant #6: SOVIET_WORKSHOP_MANAGER* is at 0x9E22B8 (WORLD_RVA + 0xD3A8), NEVER 0x9E7750.
+// Invariant #6: SOVIET_WORKSHOP_MANAGER* is at 0xA2C368 (WORLD_RVA + 0xD448, v1.2.0.9), NEVER 0x9E7750.
 #ifndef WORKSHOP_MGR_PTR_RVA
 #define WORKSHOP_MGR_PTR_RVA        0xA2C368
 #endif
 #ifndef RVA_WORKSHOP_REFRESH
 #define RVA_WORKSHOP_REFRESH        0x8824A0
+#endif
+// std::map<uint64_t, std::vector<uint32_t>> mapping Workshop ID -> required Steam DLC AppIDs (v1.2.0.9 0x88270D).
+#ifndef WORKSHOP_REQ_DLC_MAP_RVA
+#define WORKSHOP_REQ_DLC_MAP_RVA    0xA9FE88
 #endif
 
 // ---------------------------------------------------------------------------
@@ -972,21 +976,53 @@ struct SovietStatResEntry {
 #define HEADER_BIN_RECORD_SIZE      0x80
 #endif
 
-// Offsets inside SOVIET_WORKSHOP_ITEM (0x21118 bytes)
+// Offsets inside SOVIET_WORKSHOP_MANAGER (0xE8 bytes, v1.2.0.9 ctor 0x8808E0)
+#ifndef WORKSHOP_MGR_ITEMS_BEGIN_OFF
+#define WORKSHOP_MGR_ITEMS_BEGIN_OFF    0x00
+#endif
+#ifndef WORKSHOP_MGR_ITEMS_END_OFF
+#define WORKSHOP_MGR_ITEMS_END_OFF      0x08
+#endif
+#ifndef WORKSHOP_MGR_ITEMS_CAP_OFF
+#define WORKSHOP_MGR_ITEMS_CAP_OFF      0x10
+#endif
+#ifndef WORKSHOP_MGR_UIFILTER_BEGIN_OFF
+#define WORKSHOP_MGR_UIFILTER_BEGIN_OFF 0x18
+#endif
+#ifndef WORKSHOP_MGR_UIFILTER_END_OFF
+#define WORKSHOP_MGR_UIFILTER_END_OFF   0x20
+#endif
+#ifndef WORKSHOP_MGR_UIFILTER_CAP_OFF
+#define WORKSHOP_MGR_UIFILTER_CAP_OFF   0x28
+#endif
+
+// Offsets inside SOVIET_WORKSHOP_ITEM (0xB4118 bytes, v1.2.0.9 ReadWorkshopItemFromDisk 0x880FA0..0x881C55)
+#ifndef SOVIET_WORKSHOP_ITEM_SIZE
+#define SOVIET_WORKSHOP_ITEM_SIZE       0xB4118
+#endif
 #ifndef ITEM_IS_SUBSCRIBED_OFF
-#define ITEM_IS_SUBSCRIBED_OFF      0x0000
+#define ITEM_IS_SUBSCRIBED_OFF          0x0000 // uint8_t: 1=Steam subscribed, 0=local WIP
+#endif
+#ifndef ITEM_IS_DISABLED_OFF
+#define ITEM_IS_DISABLED_OFF            0x0001 // uint8_t: 1=missing required DLC or WIP duplicate
 #endif
 #ifndef ITEM_TYPE_OFF
-#define ITEM_TYPE_OFF               0x0004
+#define ITEM_TYPE_OFF                   0x0004 // int32_t: 0=TEXT, 1=VEHICLESKIN, 2=VEHICLE, 3=BUILDING, 4=LANDSCAPE, 5=BUILDINGSKIN, 6=BUILDINGEDITOR_ELEMENT, 7=SCRIPT, 8=UNKNOWN
+#endif
+#ifndef ITEM_VISIBILITY_OFF
+#define ITEM_VISIBILITY_OFF             0x006C // int32_t: $VISIBILITY
 #endif
 #ifndef ITEM_NAME_OFF
-#define ITEM_NAME_OFF               0x006C
+#define ITEM_NAME_OFF                   0x0070 // wchar_t[256]: UTF-16 $ITEM_NAME
 #endif
 #ifndef ITEM_ID_QWORD_OFF
-#define ITEM_ID_QWORD_OFF           0x40F0
+#define ITEM_ID_QWORD_OFF               0x40F0 // uint64_t: $ITEM_ID
 #endif
-#ifndef ITEM_ID_STR_OFF
-#define ITEM_ID_STR_OFF             0x4500
+#ifndef ITEM_FOLDER_STR_OFF
+#define ITEM_FOLDER_STR_OFF             0x4100 // char[0x400]: "workshop_subscribed/%llu" or "workshop_wip/%llu"
+#endif
+#ifndef ITEM_PREVIEW_STR_OFF
+#define ITEM_PREVIEW_STR_OFF            0x4500 // char[0x400]: "%s/previewimage.png"
 #endif
 
 // Residential building invite citizens (0x6F8CC0: 0x6FEE1E / 0x6FF31A / 0x6FF52D / 0x6FFA4E -> 0x823470)

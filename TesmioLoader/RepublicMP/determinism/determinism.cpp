@@ -12,6 +12,7 @@
 #include "../lockstep/vehicle_switches.h"
 #include "../game/save_load.h"
 #include "../session/game_speed.h"
+#include "../session/mod_sync.h"
 #include "../session/save_sync.h" // SaveSync_IsBusy - no probe during a session
 #include "../session/smoke_driver.h"
 #include "../session/two_states.h"
@@ -320,10 +321,16 @@ static std::atomic<int64_t> g_afterLateEndQpc{0};
 // the game speed right after. The render thread must not be reading it then.
 static void H_timerStart(void* timer)
 {
-    if ((BYTE*)timer == g_exeBase + GAME_TIMER_RVA && TwoStates_HasPendingSessionHooksInstall()) {
-        // Frame loop start runs before DetFrameLock acquires renderer + 0x80 (avoids AB-BA with render thread).
-        SimPatches_WaitRenderForHookInstall();
-        TwoStates_InstallPendingSessionHooksOnMainThread();
+    if ((BYTE*)timer == g_exeBase + GAME_TIMER_RVA) {
+        if (TwoStates_HasPendingSessionHooksInstall()) {
+            // Frame loop start runs before DetFrameLock acquires renderer + 0x80 (avoids AB-BA with render thread).
+            SimPatches_WaitRenderForHookInstall();
+            TwoStates_InstallPendingSessionHooksOnMainThread();
+        }
+        if (ModSync_HasPendingMainThreadWork()) {
+            SimPatches_WaitRenderForHookInstall();
+            ModSync_TickMainThread();
+        }
     }
     if (g_active && (BYTE*)timer == g_exeBase + GAME_TIMER_RVA) {
         if (!Determinism_WorldLoading()) {
@@ -1095,6 +1102,205 @@ static void EmptySearchPool()
 
 static volatile bool g_inLoadWorldCall = false;
 
+// Verified against SOVIET64.exe v1.2.0.9 (0x2AA161, 0x2AAA23, 0x2AAAD8, 0x88258E, 0x8829BF)
+// and C3DDLL64.dll C3D_CONFIGURATOR::GetValueInteger (0x56D30):
+// Global C3D_CONFIGURATOR at exe+0xA07FD0 holds std::vector<ConfigEntry> (stride 0x90):
+//   +0x00 char name[0x40], +0x40 int32_t type (0 = int), +0x44 int32_t intValue.
+// Missing keys return 0, so normalizing any existing integer entry for these 3 per-PC
+// config.ini Workshop switches to 0 during Co-op LoadWorld guarantees identical catalog
+// enumeration across Host and Client while leaving Singleplayer untouched.
+static constexpr uintptr_t kConfiguratorRva = 0xA07FD0u;
+static constexpr size_t    kConfiguratorEntryStride = 0x90u;
+static constexpr size_t    kConfiguratorNameBytes = 0x40u;
+static constexpr size_t    kConfiguratorTypeOff = 0x40u;
+static constexpr size_t    kConfiguratorIntValOff = 0x44u;
+static constexpr int32_t   kConfiguratorTypeInt = 0;
+static constexpr size_t    kConfiguratorMaxEntries = 4096u;
+static constexpr size_t    kMaxSavedWorkshopCfgSlots = 12u;
+
+struct SavedWorkshopConfigSlot {
+    const char* key;
+    size_t      entryIndex;
+    int32_t     origValue;
+};
+
+struct CoopWorkshopConfigGuard {
+    SavedWorkshopConfigSlot slots[kMaxSavedWorkshopCfgSlots];
+    size_t count;
+    bool   active;
+};
+
+static const char* MatchNormalizedWorkshopConfigKey(const char* name)
+{
+    static const char* const kKeys[] = {
+        "WORKSHOP_ENUMERATE_USED_ONLY",
+        "DISABLESUBSCRIBED",
+        "DISABLEWORKSHOP",
+    };
+    if (!name || !name[0]) return nullptr;
+    for (const char* k : kKeys) {
+        if (strcmp(name, k) == 0) return k;
+    }
+    return nullptr;
+}
+
+static bool ReadConfiguratorRange(BYTE* exeBase, BYTE** outBegin, size_t* outCount)
+{
+    if (!exeBase || !outBegin || !outCount) return false;
+    BYTE* beginPtr = nullptr;
+    BYTE* endPtr = nullptr;
+    if (!SafeReadPod(exeBase + kConfiguratorRva, &beginPtr) ||
+        !SafeReadPod(exeBase + kConfiguratorRva + 8u, &endPtr)) {
+        return false;
+    }
+    if (!IsPointerLikeX64((uint64_t)(uintptr_t)beginPtr) ||
+        !IsPointerLikeX64((uint64_t)(uintptr_t)endPtr) || endPtr <= beginPtr) {
+        return false;
+    }
+    const size_t totalBytes = (size_t)(endPtr - beginPtr);
+    if ((totalBytes % kConfiguratorEntryStride) != 0) return false;
+    const size_t entryCount = totalBytes / kConfiguratorEntryStride;
+    if (entryCount == 0 || entryCount > kConfiguratorMaxEntries) return false;
+    *outBegin = beginPtr;
+    *outCount = entryCount;
+    return true;
+}
+
+static bool ReadConfiguratorIntEntry(const BYTE* entry, char* outName, size_t nameCap, int32_t* outValue)
+{
+    if (!entry || !outName || nameCap < kConfiguratorNameBytes || !outValue) return false;
+    if (!SafeMemcpyPod(outName, entry, kConfiguratorNameBytes)) return false;
+    outName[kConfiguratorNameBytes - 1] = '\0';
+    int32_t typeVal = -1;
+    if (!SafeReadPod(entry + kConfiguratorTypeOff, &typeVal) || typeVal != kConfiguratorTypeInt) {
+        return false;
+    }
+    return SafeReadPod(entry + kConfiguratorIntValOff, outValue);
+}
+
+static int BeginCoopWorkshopConfigOverride(BYTE* exeBase, bool isCoopLoad, CoopWorkshopConfigGuard* outGuard)
+{
+    if (!outGuard) return 0;
+    memset(outGuard, 0, sizeof(*outGuard));
+    if (!isCoopLoad || !exeBase) return 0;
+
+    BYTE* beginPtr = nullptr;
+    size_t entryCount = 0;
+    if (!ReadConfiguratorRange(exeBase, &beginPtr, &entryCount)) return 0;
+
+    const int32_t zeroVal = 0;
+    for (size_t i = 0; i < entryCount && outGuard->count < kMaxSavedWorkshopCfgSlots; ++i) {
+        BYTE* entry = beginPtr + i * kConfiguratorEntryStride;
+        char name[kConfiguratorNameBytes] = {};
+        int32_t curVal = 0;
+        if (!ReadConfiguratorIntEntry(entry, name, sizeof(name), &curVal)) continue;
+        const char* matchedKey = MatchNormalizedWorkshopConfigKey(name);
+        if (!matchedKey || curVal == 0) continue;
+        if (SafeWritePod(entry + kConfiguratorIntValOff, zeroVal)) {
+            SavedWorkshopConfigSlot& slot = outGuard->slots[outGuard->count++];
+            slot.key = matchedKey;
+            slot.entryIndex = i;
+            slot.origValue = curVal;
+            Logf("republicmp  MOD_SYNC: normalized config.ini [%s] %d -> 0 for Co-op LoadWorld",
+                 matchedKey, curVal);
+        }
+    }
+    outGuard->active = (outGuard->count > 0);
+    return (int)outGuard->count;
+}
+
+static void EndCoopWorkshopConfigOverride(BYTE* exeBase, CoopWorkshopConfigGuard* guard)
+{
+    if (!guard || !guard->active || !exeBase) return;
+    BYTE* beginPtr = nullptr;
+    size_t entryCount = 0;
+    if (ReadConfiguratorRange(exeBase, &beginPtr, &entryCount)) {
+        for (size_t s = 0; s < guard->count; ++s) {
+            const SavedWorkshopConfigSlot& slot = guard->slots[s];
+            bool restored = false;
+            if (slot.entryIndex < entryCount) {
+                BYTE* entry = beginPtr + slot.entryIndex * kConfiguratorEntryStride;
+                char name[kConfiguratorNameBytes] = {};
+                int32_t curVal = 0;
+                if (ReadConfiguratorIntEntry(entry, name, sizeof(name), &curVal) &&
+                    strcmp(name, slot.key) == 0) {
+                    restored = SafeWritePod(entry + kConfiguratorIntValOff, slot.origValue);
+                }
+            }
+            if (!restored) {
+                for (size_t i = 0; i < entryCount; ++i) {
+                    BYTE* entry = beginPtr + i * kConfiguratorEntryStride;
+                    char name[kConfiguratorNameBytes] = {};
+                    int32_t curVal = 0;
+                    if (ReadConfiguratorIntEntry(entry, name, sizeof(name), &curVal) &&
+                        strcmp(name, slot.key) == 0) {
+                        SafeWritePod(entry + kConfiguratorIntValOff, slot.origValue);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    guard->active = false;
+    guard->count = 0;
+}
+
+static INIT_ONCE g_workshopCfgGuardLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_workshopCfgGuardLock;
+static CoopWorkshopConfigGuard g_activeWorkshopCfgGuard = {};
+static bool g_workshopCfgGuardArmed = false;
+static std::atomic<bool> g_workshopCfgGuardArmedAtomic{false};
+
+bool Determinism_IsCoopWorldLoadPending(void)
+{
+    return g_sessionLoadPending || g_sessionRunning ||
+           SaveSync_GetState() != SESSION_IDLE ||
+           NativeMenu_IsHostOnNextLoad() ||
+           SaveSync_IsWaitingLobbyActive();
+}
+
+int Determinism_BeginCoopWorkshopConfigOverrideForLoad(unsigned char* exeBase, bool isCoopLoad)
+{
+    TsmScopedCsLock lock(&g_workshopCfgGuardLockOnce, &g_workshopCfgGuardLock);
+    if (g_workshopCfgGuardArmed) return 0;
+    const int normalized = BeginCoopWorkshopConfigOverride(exeBase, isCoopLoad, &g_activeWorkshopCfgGuard);
+    if (g_activeWorkshopCfgGuard.active) {
+        g_workshopCfgGuardArmed = true;
+        g_workshopCfgGuardArmedAtomic.store(true, std::memory_order_release);
+    }
+    return normalized;
+}
+
+void Determinism_EndCoopWorkshopConfigOverrideForLoad(unsigned char* exeBase)
+{
+    TsmScopedCsLock lock(&g_workshopCfgGuardLockOnce, &g_workshopCfgGuardLock);
+    if (!g_workshopCfgGuardArmed) return;
+    EndCoopWorkshopConfigOverride(exeBase, &g_activeWorkshopCfgGuard);
+    memset(&g_activeWorkshopCfgGuard, 0, sizeof(g_activeWorkshopCfgGuard));
+    g_workshopCfgGuardArmed = false;
+    g_workshopCfgGuardArmedAtomic.store(false, std::memory_order_release);
+}
+
+bool Determinism_IsCoopWorkshopConfigOverrideArmed(void)
+{
+    return g_workshopCfgGuardArmedAtomic.load(std::memory_order_acquire);
+}
+
+bool Determinism_IsCoopWorkshopConfigGuardArmedForTest(void)
+{
+    return Determinism_IsCoopWorkshopConfigOverrideArmed();
+}
+
+int Determinism_RunCoopWorkshopConfigGuardForTest(unsigned char* exeBase, bool isCoopLoad,
+                                                  void (*onLoadFn)(void*), void* ctx)
+{
+    CoopWorkshopConfigGuard guard = {};
+    int normalized = BeginCoopWorkshopConfigOverride(exeBase, isCoopLoad, &guard);
+    if (onLoadFn) onLoadFn(ctx);
+    EndCoopWorkshopConfigOverride(exeBase, &guard);
+    return normalized;
+}
+
 static void SafeCallLoadWorld()
 {
     DiagLog_BeginSafeSeh();
@@ -1111,8 +1317,10 @@ static void HookedLoadWorld(void)
     // A probe run starts its generator epoch exactly at the load, so the
     // random numbers the load itself draws are the same in both runs.
     bool session = g_sessionLoadPending;
-    g_inLoadWorldCall = true;
+    bool isCoopLoad = Determinism_IsCoopWorldLoadPending();
+    Determinism_BeginCoopWorkshopConfigOverrideForLoad(g_exeBase, isCoopLoad);
     TwoStates_BeforeAnyWorldLoad();
+    g_inLoadWorldCall = true;
     if (GetProbeState() == PROBE_WAIT_LOAD || session) {
         if (!SimPatches_Apply()) {
             if (session) {
@@ -1122,8 +1330,9 @@ static void HookedLoadWorld(void)
                 InterlockedExchange(&g_probeState, PROBE_FAILED);
             }
             Determinism_InvalidateFillingEventCache();
-    SafeCallLoadWorld();
-    Determinism_InvalidateFillingEventCache();
+            SafeCallLoadWorld();
+            Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
+            Determinism_InvalidateFillingEventCache();
             TwoStates_OnAnyWorldLoaded(false);
             g_inLoadWorldCall = false;
             return;
@@ -1137,6 +1346,7 @@ static void HookedLoadWorld(void)
     }
     Determinism_InvalidateFillingEventCache();
     SafeCallLoadWorld();
+    Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
     Determinism_InvalidateFillingEventCache();
     if (session) {
         // The same start on both PCs as a probe run gets: the shared
@@ -1178,6 +1388,14 @@ static void HookedLoadWorld(void)
         Commands_ProbeRun(g_probeRun, g_probeRecord);
         InterlockedExchange(&g_probeState, PROBE_RUNNING);
     }
+}
+
+void Determinism_RunHookedLoadWorldForTest(void (*mockLoadWorld)(void))
+{
+    LoadWorldFn prevLoadWorld = o_loadWorld;
+    o_loadWorld = mockLoadWorld;
+    HookedLoadWorld();
+    o_loadWorld = prevLoadWorld;
 }
 
 static void RecordSample()

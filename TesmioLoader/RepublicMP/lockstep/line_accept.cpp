@@ -4,9 +4,11 @@
 // of 1.1.1.9).
 #include "line_accept.h"
 #include "commands.h"
+#include "purchase.h"
 #include "world_refs.h"
 #include "../core/safe_mem.h"
 #include "../session/save_sync.h"
+#include "../session/mod_sync.h"
 #include <string.h>
 #include <vector>
 
@@ -141,6 +143,17 @@ static U64 GuardedAt(U64 (*fn)(const RouteRef&), const RouteRef& r)
 // The clicking PC
 // ---------------------------------------------------------------------------
 
+static const char* EncodeDefAndCheckAllowed(U64 defPtr, BYTE* defEnc, size_t defCap, size_t& defLen, bool cargo)
+{
+    if (!Ref_EncodeDefPtrBytes(defPtr, defEnc, defCap, defLen))
+        return cargo ? "a cargo definition is unknown" : "a definition is unknown";
+    if ((defEnc[0] == 2u || defEnc[0] == 5u) && !Purchase_CheckVehicleDlcAllowed((const void*)defPtr))
+        return cargo ? "a cargo vehicle type is from an unshared DLC" : "a vehicle type is from an unshared DLC";
+    if ((defEnc[0] == 2u || defEnc[0] == 5u) && !Purchase_CheckVehicleModAllowed((const void*)defPtr))
+        return cargo ? "a cargo vehicle type is from an unallowed Workshop mod" : "a vehicle type is from an unallowed Workshop mod";
+    return nullptr;
+}
+
 static const char* Encode(U64 line, U64 copy, Writer& w)
 {
     U64 world = (U64)World();
@@ -203,10 +216,8 @@ static const char* Encode(U64 line, U64 copy, Writer& w)
                 U64 defPtr = *(const U64*)&bytes[k];
                 BYTE defEnc[136];
                 size_t defLen = 0;
-                if (!Ref_EncodeDefPtrBytes(defPtr, defEnc, sizeof(defEnc), defLen))
-                    return "a cargo definition is unknown";
-                if ((defEnc[0] == 2u || defEnc[0] == 5u) && !SaveSync_CheckVehicleDlcAllowed((const void*)defPtr))
-                    return "a cargo vehicle type is from an unshared DLC";
+                if (const char* err = EncodeDefAndCheckAllowed(defPtr, defEnc, sizeof(defEnc), defLen, true))
+                    return err;
                 w.raw(defEnc, defLen);
                 w.u64(*(U64*)&bytes[k + 8]);
             }
@@ -222,10 +233,8 @@ static const char* Encode(U64 line, U64 copy, Writer& w)
                     U64 defPtr = *(const U64*)&bytes[k];
                     BYTE defEnc[136];
                     size_t defLen = 0;
-                    if (!Ref_EncodeDefPtrBytes(defPtr, defEnc, sizeof(defEnc), defLen))
-                        return "a definition is unknown";
-                    if ((defEnc[0] == 2u || defEnc[0] == 5u) && !SaveSync_CheckVehicleDlcAllowed((const void*)defPtr))
-                        return "a vehicle type is from an unshared DLC";
+                    if (const char* err = EncodeDefAndCheckAllowed(defPtr, defEnc, sizeof(defEnc), defLen, false))
+                        return err;
                     w.raw(defEnc, defLen);
                 }
             }
@@ -459,4 +468,10 @@ bool LineAccept_ApplyCommand(const void* data, size_t size)
     Logf("republicmp  LINE: accept, %u station(s), %u stop record(s), %u vehicle(s): %s", (unsigned)s.stations.size(),
          (unsigned)(s.records.size() / RECORD_BYTES), vehicles, why ? why : "done");
     return why == nullptr;
+}
+
+const char* LineAccept_EncodeCopyForTest(unsigned __int64 line, unsigned __int64 lineCopy)
+{
+    Writer w;
+    return Encode(line, lineCopy, w);
 }

@@ -748,6 +748,214 @@ static void EndGosplanModalCard()
     ImGui::PopStyleColor(2);
 }
 
+static void DrawWorkshopConsentBody(const ModDownloadProgress& prog, float winW)
+{
+    const bool forHost = ModSync_IsDownloadModalForHost();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.85f, 0.38f, 1.0f));
+    ImGui::Text(forHost
+                    ? Tr("Для этого сохранения требуется %d мод(ов) из Steam Workshop:",
+                         "This save requires %d Steam Workshop mod(s):")
+                    : Tr("На сервере хоста требуется %d мод(ов) из Steam Workshop:",
+                         "The host server requires %d Steam Workshop mod(s):"),
+                prog.totalCount);
+    ImGui::PopStyleColor();
+
+    if (prog.previewList[0]) {
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.90f, 0.84f, 1.0f));
+        ImGui::TextWrapped("%s", prog.previewList);
+        ImGui::PopStyleColor();
+    }
+
+    if (prog.unavailableCount > 0) {
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.56f, 0.44f, 1.0f));
+        ImGui::TextWrapped(Tr("Внимание: %d локальных/WIP модов хоста недоступны в Steam Workshop.",
+                              "Warning: %d host local/WIP mod(s) are unavailable on Steam Workshop."),
+                           prog.unavailableCount);
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.86f, 0.80f, 0.64f, 1.0f));
+    ImGui::TextWrapped(Tr("Подтверждение подпишет ваш аккаунт Steam на указанные моды и начнёт их загрузку.",
+                          "Confirming will subscribe your Steam account to these mods and begin downloading."));
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    char confirmBtn[96] = {};
+    _snprintf_s(confirmBtn, sizeof(confirmBtn), _TRUNCATE,
+                Tr("★ ПОДПИСАТЬСЯ И СКАЧАТЬ (%d) ★", "★ SUBSCRIBE & DOWNLOAD (%d) ★"),
+                prog.totalCount);
+    PushSovietButtonStyle(true);
+    float btnW = 420.0f;
+    if (btnW > winW - 60.0f) btnW = winW - 60.0f;
+    ImGui::SetCursorPosX((winW - 40.0f - btnW) * 0.5f);
+    if (ImGui::Button(confirmBtn, ImVec2(btnW, 36.0f))) {
+        ModSync_ConfirmPendingDownload();
+    }
+    PopSovietButtonStyle();
+
+    ImGui::Spacing();
+    PushSovietButtonStyle(false);
+    float declineW = 180.0f;
+    ImGui::SetCursorPosX((winW - 40.0f - declineW) * 0.5f);
+    if (ImGui::Button(Tr("Отказаться", "Decline"), ImVec2(declineW, 28.0f))) {
+        ModSync_DeclinePendingDownload();
+    }
+    PopSovietButtonStyle();
+}
+
+static void DrawWorkshopCompletedBody(const ModDownloadProgress& prog, float winW)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.40f, 0.90f, 0.40f, 1.0f));
+    ImGui::TextUnformatted(Tr("✔ ВСЕ МОДЫ УСПЕШНО ЗАГРУЖЕНЫ ИЗ STEAM WORKSHOP!",
+                              "✔ ALL MODS SUCCESSFULLY DOWNLOADED FROM STEAM WORKSHOP!"));
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    ImGui::Text(Tr("Загружено модов: %d из %d.", "Mods downloaded: %d of %d."),
+                prog.completedCount, prog.totalCount);
+
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.20f, 0.70f, 0.20f, 1.0f));
+    ImGui::ProgressBar(1.0f, ImVec2(-1.0f, 24.0f), "100%");
+    ImGui::PopStyleColor();
+
+    const bool forHost = ModSync_IsDownloadModalForHost();
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.85f, 0.60f, 1.0f));
+    ImGui::TextWrapped(forHost
+                           ? Tr("Для применения новых моделей, текстур и скриптов игра должна быть перезапущена.\n"
+                                "После перезапуска загрузите это сохранение снова в Кооперативе.",
+                                "To load newly downloaded models, textures and scripts, the game must be restarted.\n"
+                                "After restart, load this save in Co-op again.")
+                           : Tr("Для применения новых моделей, текстур и скриптов игра должна быть перезапущена.\n"
+                                "После перезапуска откройте «Кооператив» -> «Подключиться», чтобы войти в игру к хосту.",
+                                "To load newly downloaded models, textures and scripts, the game must be restarted.\n"
+                                "After restart, open 'Co-op' -> 'Join Server' to join the host."));
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    PushSovietButtonStyle(true);
+    float restartW = 420.0f;
+    if (restartW > winW - 60.0f) restartW = winW - 60.0f;
+    ImGui::SetCursorPosX((winW - 40.0f - restartW) * 0.5f);
+    if (ImGui::Button(Tr("★ ПЕРЕЗАПУСТИТЬ ИГРУ СЕЙЧАС ★", "★ RESTART GAME NOW ★"), ImVec2(restartW, 36.0f))) {
+        ModSync_RequestRestartGame();
+    }
+    PopSovietButtonStyle();
+
+    ImGui::Spacing();
+    PushSovietButtonStyle(false);
+    float closeW = 140.0f;
+    ImGui::SetCursorPosX((winW - 40.0f - closeW) * 0.5f);
+    if (ImGui::Button(Tr("Закрыть", "Close"), ImVec2(closeW, 28.0f))) {
+        const bool modalForHost = ModSync_IsDownloadModalForHost();
+        ModSync_CancelDownloadModal();
+        TwoStates_AddToast(
+            modalForHost
+                ? Tr("Внимание: перезапустите игру перед запуском кооператива, иначе новые моды не загрузятся",
+                     "Warning: restart the game before hosting, otherwise newly downloaded mods will not load")
+                : Tr("Внимание: перезапустите игру перед подключением, иначе новые моды не загрузятся",
+                     "Warning: restart the game before joining, otherwise newly downloaded mods will not load"),
+            2);
+    }
+    PopSovietButtonStyle();
+}
+
+static void DrawWorkshopFailedBody(const ModDownloadProgress& prog, float winW)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.48f, 0.42f, 1.0f));
+    ImGui::Text(Tr("✖ НЕ УДАЛОСЬ ЗАГРУЗИТЬ %d ИЗ %d МОДОВ (удалены, приватные или таймаут Steam)",
+                   "✖ FAILED TO DOWNLOAD %d OF %d MOD(S) (deleted, private, or Steam timeout)"),
+                prog.failedCount, prog.totalCount);
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    ImGui::Text(Tr("Успешно загружено: %d | Ошибок: %d", "Downloaded: %d | Failed: %d"),
+                prog.completedCount, prog.failedCount);
+
+    if (prog.failedList[0]) {
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.80f, 0.72f, 1.0f));
+        ImGui::TextWrapped("%s", prog.failedList);
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::Spacing();
+    PushSovietButtonStyle(true);
+    float retryW = 240.0f;
+    ImGui::SetCursorPosX((winW - 40.0f - retryW) * 0.5f);
+    if (ImGui::Button(Tr("Повторить загрузку", "Retry Failed Mods"), ImVec2(retryW, 34.0f))) {
+        ModSync_RetryFailedDownloads();
+    }
+    PopSovietButtonStyle();
+
+    if (prog.completedCount > 0 || ModSync_IsRestartRequiredAfterDownload()) {
+        ImGui::Spacing();
+        PushSovietButtonStyle(false);
+        float restartW = 300.0f;
+        ImGui::SetCursorPosX((winW - 40.0f - restartW) * 0.5f);
+        if (ImGui::Button(Tr("Перезапустить игру", "Restart Game Now"), ImVec2(restartW, 30.0f))) {
+            ModSync_RequestRestartGame();
+        }
+        PopSovietButtonStyle();
+    }
+
+    ImGui::Spacing();
+    PushSovietButtonStyle(false);
+    float closeW = 140.0f;
+    ImGui::SetCursorPosX((winW - 40.0f - closeW) * 0.5f);
+    if (ImGui::Button(Tr("Закрыть", "Close"), ImVec2(closeW, 28.0f))) {
+        ModSync_CancelDownloadModal();
+    }
+    PopSovietButtonStyle();
+}
+
+static void DrawWorkshopProgressBody(const ModDownloadProgress& prog, float winW)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.85f, 0.38f, 1.0f));
+    ImGui::Text(Tr("Загрузка недостающих модов из Steam Workshop (%d из %d)...",
+                   "Downloading missing mods from Steam Workshop (%d of %d)..."),
+                prog.completedCount, prog.totalCount);
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    ImGui::Text(Tr("Текущий мод: %s", "Current mod: %s"),
+                prog.currentTitle[0] ? prog.currentTitle : Tr("Ожидание Steam...", "Waiting for Steam..."));
+
+    const uint64_t showDown = (prog.totalBytesTotal > 0) ? prog.totalBytesDownloaded : prog.currentBytesDownloaded;
+    const uint64_t showTotal = (prog.totalBytesTotal > 0) ? prog.totalBytesTotal : prog.currentBytesTotal;
+    if (showTotal > 0) {
+        double mbCur = (double)showDown / (1024.0 * 1024.0);
+        double mbTot = (double)showTotal / (1024.0 * 1024.0);
+        double pct = (mbTot > 0.0) ? (mbCur / mbTot * 100.0) : 0.0;
+        ImGui::Text(Tr("Загружено: %.1f МБ / %.1f МБ (%.0f%%)", "Downloaded: %.1f MB / %.1f MB (%.0f%%)"),
+                    mbCur, mbTot, pct);
+    }
+
+    float frac = prog.aggregateFraction;
+    if (frac > 0.99f) frac = 0.99f;
+    if (frac < 0.0f) frac = 0.0f;
+
+    char barOverlay[64];
+    _snprintf_s(barOverlay, sizeof(barOverlay), _TRUNCATE, "%d / %d (%.0f%%)",
+                prog.completedCount, prog.totalCount, frac * 100.0f);
+
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.84f, 0.67f, 0.24f, 1.0f));
+    ImGui::ProgressBar(frac, ImVec2(-1.0f, 24.0f), barOverlay);
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
+    PushSovietButtonStyle(false);
+    float cancelW = 160.0f;
+    ImGui::SetCursorPosX((winW - 40.0f - cancelW) * 0.5f);
+    if (ImGui::Button(Tr("Отмена", "Cancel"), ImVec2(cancelW, 30.0f))) {
+        ModSync_CancelDownloadModal();
+    }
+    PopSovietButtonStyle();
+}
+
 static void DrawWorkshopDownloadModal(const ImGuiIO& io)
 {
     ModDownloadProgress prog = {};
@@ -755,8 +963,9 @@ static void DrawWorkshopDownloadModal(const ImGuiIO& io)
 
     DrawFullscreenDimmer(io, "##republicmp_workshop_dimmer");
 
-    const char* headerTitle = Tr("★ ГОСПЛАН СССР — ЗАГРУЗКА МОДИФИКАЦИЙ ★",
-                                 "★ GOSPLAN USSR — DOWNLOADING WORKSHOP MODS ★");
+    const char* headerTitle = prog.awaitingConsent
+        ? Tr("★ ГОСПЛАН СССР — ТРЕБУЮТСЯ МОДЫ ★", "★ GOSPLAN USSR — WORKSHOP MODS REQUIRED ★")
+        : Tr("★ ГОСПЛАН СССР — ЗАГРУЗКА МОДИФИКАЦИЙ ★", "★ GOSPLAN USSR — DOWNLOADING WORKSHOP MODS ★");
     const char* subTitle = Tr("СИНХРОНИЗАЦИЯ МОДОВ STEAM WORKSHOP ДЛЯ КООП-СЕССИИ",
                               "STEAM WORKSHOP MOD SYNCHRONIZATION FOR CO-OP SESSION");
     float winW = 700.0f;
@@ -766,89 +975,14 @@ static void DrawWorkshopDownloadModal(const ImGuiIO& io)
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.07f, 0.05f, 0.04f, 0.88f));
         if (ImGui::BeginChild("##ws_dl_inner", ImVec2(winW - 40.0f, 0.0f),
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-            if (prog.allCompleted) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.40f, 0.90f, 0.40f, 1.0f));
-                ImGui::TextUnformatted(Tr("✔ ВСЕ МОДЫ УСПЕШНО ЗАГРУЖЕНЫ ИЗ STEAM WORKSHOP!",
-                                          "✔ ALL MODS SUCCESSFULLY DOWNLOADED FROM STEAM WORKSHOP!"));
-                ImGui::PopStyleColor();
-
-                ImGui::Spacing();
-                ImGui::Text(Tr("Загружено модов: %d из %d.", "Mods downloaded: %d of %d."),
-                            prog.completedCount, prog.totalCount);
-
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.20f, 0.70f, 0.20f, 1.0f));
-                ImGui::ProgressBar(1.0f, ImVec2(-1.0f, 24.0f), "100%");
-                ImGui::PopStyleColor();
-
-                ImGui::Spacing();
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.85f, 0.60f, 1.0f));
-                ImGui::TextWrapped(Tr("Для применения новых моделей, текстур и скриптов игра должна быть перезапущена.\n"
-                                      "После перезапуска откройте «Кооператив» -> «Подключиться», чтобы войти в игру к хосту.",
-                                      "To load newly downloaded models, textures and scripts, the game must be restarted.\n"
-                                      "After restart, open 'Co-op' -> 'Join Server' to join the host."));
-                ImGui::PopStyleColor();
-
-                ImGui::Spacing();
-                PushSovietButtonStyle(true);
-                float restartW = 420.0f;
-                if (restartW > winW - 60.0f) restartW = winW - 60.0f;
-                ImGui::SetCursorPosX((winW - 40.0f - restartW) * 0.5f);
-                if (ImGui::Button(Tr("★ ПЕРЕЗАПУСТИТЬ ИГРУ СЕЙЧАС ★", "★ RESTART GAME NOW ★"), ImVec2(restartW, 36.0f))) {
-                    ModSync_RestartGameNow();
-                }
-                PopSovietButtonStyle();
-
-                ImGui::Spacing();
-                PushSovietButtonStyle(false);
-                float closeW = 120.0f;
-                ImGui::SetCursorPosX((winW - 40.0f - closeW) * 0.5f);
-                if (ImGui::Button(Tr("Закрыть", "Close"), ImVec2(closeW, 28.0f))) {
-                    ModSync_CancelDownloadModal();
-                }
-                PopSovietButtonStyle();
+            if (prog.awaitingConsent) {
+                DrawWorkshopConsentBody(prog, winW);
+            } else if (prog.allCompleted) {
+                DrawWorkshopCompletedBody(prog, winW);
+            } else if (prog.hasFailures) {
+                DrawWorkshopFailedBody(prog, winW);
             } else {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.85f, 0.38f, 1.0f));
-                ImGui::Text(Tr("Загрузка недостающих модов из Steam Workshop (%d из %d)...",
-                               "Downloading missing mods from Steam Workshop (%d of %d)..."),
-                            prog.completedCount, prog.totalCount);
-                ImGui::PopStyleColor();
-
-                ImGui::Spacing();
-                ImGui::Text(Tr("Текущий мод: %s", "Current mod: %s"),
-                            prog.currentTitle[0] ? prog.currentTitle : Tr("Ожидание Steam...", "Waiting for Steam..."));
-
-                if (prog.currentBytesTotal > 0) {
-                    double mbCur = (double)prog.currentBytesDownloaded / (1024.0 * 1024.0);
-                    double mbTot = (double)prog.currentBytesTotal / (1024.0 * 1024.0);
-                    double pct = (mbTot > 0.0) ? (mbCur / mbTot * 100.0) : 0.0;
-                    ImGui::Text(Tr("Размер: %.1f МБ / %.1f МБ (%.0f%%)", "Size: %.1f MB / %.1f MB (%.0f%%)"),
-                                mbCur, mbTot, pct);
-                }
-
-                float frac = (prog.totalCount > 0) ? ((float)prog.completedCount / (float)prog.totalCount) : 0.0f;
-                if (prog.currentBytesTotal > 0 && prog.totalCount > 0) {
-                    float curFrac = (float)prog.currentBytesDownloaded / (float)prog.currentBytesTotal;
-                    frac += (curFrac / (float)prog.totalCount);
-                }
-                if (frac > 0.99f) frac = 0.99f;
-                if (frac < 0.0f) frac = 0.0f;
-
-                char barOverlay[64];
-                _snprintf_s(barOverlay, sizeof(barOverlay), _TRUNCATE, "%d / %d (%.0f%%)",
-                            prog.completedCount, prog.totalCount, frac * 100.0f);
-
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.84f, 0.67f, 0.24f, 1.0f));
-                ImGui::ProgressBar(frac, ImVec2(-1.0f, 24.0f), barOverlay);
-                ImGui::PopStyleColor();
-
-                ImGui::Spacing();
-                PushSovietButtonStyle(false);
-                float cancelW = 160.0f;
-                ImGui::SetCursorPosX((winW - 40.0f - cancelW) * 0.5f);
-                if (ImGui::Button(Tr("Отмена", "Cancel"), ImVec2(cancelW, 30.0f))) {
-                    ModSync_CancelDownloadModal();
-                }
-                PopSovietButtonStyle();
+                DrawWorkshopProgressBody(prog, winW);
             }
         }
         ImGui::EndChild();
@@ -959,9 +1093,8 @@ void SyncBlock_Draw()
     SyncBlock_UpdateMapInspectState((int)st, syncActive);
 
     bool worldLoadedNow = SaveSync_IsWorldLoaded();
-    bool inActiveGameplay = (st == SESSION_CLIENT_IN_GAME || st == SESSION_HOST_IN_GAME ||
-                             (!waitingLobby && !syncActive && worldLoadedNow));
-    if (inActiveGameplay && ModSync_IsDownloadActive()) {
+    bool inActiveCoopGameplay = (st == SESSION_CLIENT_IN_GAME || st == SESSION_HOST_IN_GAME);
+    if (inActiveCoopGameplay && ModSync_IsDownloadActive()) {
         ModSync_CancelDownloadModal();
     }
 
@@ -975,12 +1108,6 @@ void SyncBlock_Draw()
 
     if (ModSync_IsDownloadActive()) {
         ModSync_TickDownloadProgress();
-        ModDownloadProgress prog = {};
-        if (ModSync_GetDownloadProgress(&prog) && prog.allCompleted &&
-            (st == SESSION_HOST_JOINING || st == SESSION_CLIENT_JOINING || inActiveGameplay)) {
-            ModSync_CancelDownloadModal();
-            return;
-        }
         ImGuiIO& io = ImGui::GetIO();
         DrawWorkshopDownloadModal(io);
         return;

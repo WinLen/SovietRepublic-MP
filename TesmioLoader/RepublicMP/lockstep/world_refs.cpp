@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See world_refs.h.
 #include "world_refs.h"
+#include "purchase.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include "../session/save_sync.h"
+#include "../session/mod_sync.h"
 #include "../session/two_states.h"
 #include <string.h>
 
@@ -274,12 +276,13 @@ bool Ref_DecodeDefPtrBytes(const unsigned char* data, size_t size, size_t& at, U
         name[len] = '\0';
         at += len;
         BYTE* found = Ref_FindVehicleTypeByScriptName(World(), name);
-        if (!found || !SaveSync_CheckVehicleDlcAllowed(found)) return false;
+        if (!found || !Purchase_CheckVehicleDlcAllowed(found) || !Purchase_CheckVehicleModAllowed(found)) return false;
         p = (U64)found;
         return true;
     }
     if (!Ref_DefPtrAt(tag, index, p)) return false;
-    if (tag == 2u && p && !SaveSync_CheckVehicleDlcAllowed((const void*)p)) {
+    if (tag == 2u && p &&
+        (!Purchase_CheckVehicleDlcAllowed((const void*)p) || !Purchase_CheckVehicleModAllowed((const void*)p))) {
         p = 0;
         return false;
     }

@@ -544,6 +544,505 @@ static bool SubTest_EarlyStartYearModeSanitizationOnSaveLoad()
     return true;
 }
 
+extern int Determinism_RunCoopWorkshopConfigGuardForTest(unsigned char* exeBase, bool isCoopLoad,
+                                                         void (*onLoadFn)(void*), void* ctx);
+extern const char* Purchase_ValidateAutoReplaceForTest(unsigned char* world, unsigned typeIndex, unsigned typeCheck,
+                                                       const char* scriptName, int targetIdx, unsigned targetCheck,
+                                                       const char* targetScriptName, bool isClear);
+extern const char* CargoSettings_EncodeSingleDefForTest(unsigned __int64 defPtr);
+extern const char* LineAccept_EncodeCopyForTest(unsigned __int64 line, unsigned __int64 lineCopy);
+extern bool BuildSync_CheckPlacementModAllowedForTest(const unsigned char* exeBase, const char* typeName);
+extern bool LocalBuilds_CheckClickAllowedForTest(const char* typeName, float cursorX, float cursorZ);
+extern void TwoStates_SetForcePendingLoadInfoFailForTest(bool forceFail);
+
+static bool SubTest_CoopWorkshopConfigNormalizationAndSpPreservation()
+{
+    ResetMockWorldMemory();
+    constexpr uintptr_t kCfgRva = 0xA07FD0u;
+    constexpr size_t kStride = 0x90u;
+    constexpr size_t kTypeOff = 0x40u;
+    constexpr size_t kValOff = 0x44u;
+
+    std::vector<BYTE> entries(5u * kStride, 0);
+    auto setEntry = [&](size_t idx, const char* name, int32_t type, int32_t val) {
+        BYTE* e = entries.data() + idx * kStride;
+        strncpy_s((char*)e, 0x40u, name, _TRUNCATE);
+        *(int32_t*)(e + kTypeOff) = type;
+        *(int32_t*)(e + kValOff) = val;
+    };
+    auto getVal = [&](size_t idx) -> int32_t {
+        return *(const int32_t*)(entries.data() + idx * kStride + kValOff);
+    };
+
+    setEntry(0, "WORKSHOP_ENUMERATE_USED_ONLY", 0, 1);
+    setEntry(1, "DISABLESUBSCRIBED", 0, 1);
+    setEntry(2, "DISABLEWORKSHOP", 0, 1);
+    setEntry(3, "FULLSCREEN", 0, 1);
+    setEntry(4, "WORKSHOP_ENUMERATE_USED_ONLY", 1, 7); // non-int entry must stay untouched
+
+    *(BYTE**)(g_mockExeBuffer + kCfgRva) = entries.data();
+    *(BYTE**)(g_mockExeBuffer + kCfgRva + 8u) = entries.data() + entries.size();
+
+    struct LoadProbe {
+        BYTE* base;
+        int32_t seen[5];
+    };
+    auto onLoad = [](void* ctx) {
+        auto* p = (LoadProbe*)ctx;
+        for (size_t i = 0; i < 5u; ++i) {
+            p->seen[i] = *(const int32_t*)(p->base + i * 0x90u + 0x44u);
+        }
+    };
+
+    // 1. Co-op LoadWorld: normalizes all 3 Workshop int keys to 0 during load, restores exact originals after
+    LoadProbe coopProbe = { entries.data(), { -1, -1, -1, -1, -1 } };
+    int normalized = Determinism_RunCoopWorkshopConfigGuardForTest(g_mockExeBuffer, true, onLoad, &coopProbe);
+    TEST_CHECK(normalized == 3);
+    TEST_CHECK(coopProbe.seen[0] == 0 && coopProbe.seen[1] == 0 && coopProbe.seen[2] == 0);
+    TEST_CHECK(coopProbe.seen[3] == 1 && coopProbe.seen[4] == 7);
+    TEST_CHECK(getVal(0) == 1 && getVal(1) == 1 && getVal(2) == 1);
+    TEST_CHECK(getVal(3) == 1 && getVal(4) == 7);
+
+    // 2. Singleplayer LoadWorld: 100% untouched during and after load
+    LoadProbe spProbe = { entries.data(), { -1, -1, -1, -1, -1 } };
+    int spNormalized = Determinism_RunCoopWorkshopConfigGuardForTest(g_mockExeBuffer, false, onLoad, &spProbe);
+    TEST_CHECK(spNormalized == 0);
+    TEST_CHECK(spProbe.seen[0] == 1 && spProbe.seen[1] == 1 && spProbe.seen[2] == 1);
+    TEST_CHECK(getVal(0) == 1 && getVal(1) == 1 && getVal(2) == 1);
+
+    // 3. Already-zero Workshop keys & null/empty guards
+    setEntry(0, "WORKSHOP_ENUMERATE_USED_ONLY", 0, 0);
+    setEntry(1, "DISABLESUBSCRIBED", 0, 0);
+    setEntry(2, "DISABLEWORKSHOP", 0, 0);
+    TEST_CHECK(Determinism_RunCoopWorkshopConfigGuardForTest(g_mockExeBuffer, true, nullptr, nullptr) == 0);
+    TEST_CHECK(Determinism_RunCoopWorkshopConfigGuardForTest(nullptr, true, nullptr, nullptr) == 0);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool CheckVehicleLayer2GuardsState(const BYTE* vehType, unsigned tag2Idx, bool expectAllowed,
+                                          const char* expectedErrSubstr, U64 mockLinePtr,
+                                          U64* pairEntry, U64* ptrEntry, const BYTE* allowedFallback)
+{
+    TEST_CHECK(Purchase_CheckVehicleModAllowed(vehType) == expectAllowed);
+
+    BYTE encBuf[136] = {};
+    size_t encLen = 0;
+    TEST_CHECK(Ref_EncodeDefPtrBytes((U64)vehType, encBuf, sizeof(encBuf), encLen));
+    TEST_CHECK(encBuf[0] == 5u);
+    size_t decAt = 0;
+    U64 decPtr = 0;
+    TEST_CHECK(Ref_DecodeDefPtrBytes(encBuf, encLen, decAt, decPtr) == expectAllowed);
+    TEST_CHECK(expectAllowed ? (decPtr == (U64)vehType) : (decPtr == 0));
+
+    BYTE tag2Buf[5] = { 2u, (BYTE)(tag2Idx & 0xFFu), (BYTE)((tag2Idx >> 8) & 0xFFu),
+                        (BYTE)((tag2Idx >> 16) & 0xFFu), (BYTE)((tag2Idx >> 24) & 0xFFu) };
+    decAt = 0;
+    decPtr = 0;
+    TEST_CHECK(Ref_DecodeDefPtrBytes(tag2Buf, sizeof(tag2Buf), decAt, decPtr) == expectAllowed);
+    TEST_CHECK(expectAllowed ? (decPtr == (U64)vehType) : (decPtr == 0));
+
+    const char* cargoErr = CargoSettings_EncodeSingleDefForTest((U64)vehType);
+    if (expectAllowed) {
+        TEST_CHECK(cargoErr == nullptr);
+    } else {
+        TEST_CHECK(cargoErr && strstr(cargoErr, expectedErrSubstr) != nullptr);
+    }
+
+    pairEntry[0] = (U64)vehType;
+    *ptrEntry = (U64)allowedFallback;
+    const char* linePairErr = LineAccept_EncodeCopyForTest(mockLinePtr, mockLinePtr);
+    if (expectAllowed) {
+        TEST_CHECK(linePairErr == nullptr);
+    } else {
+        TEST_CHECK(linePairErr && strstr(linePairErr, expectedErrSubstr) != nullptr);
+    }
+
+    pairEntry[0] = (U64)allowedFallback;
+    *ptrEntry = (U64)vehType;
+    const char* linePtrErr = LineAccept_EncodeCopyForTest(mockLinePtr, mockLinePtr);
+    if (expectAllowed) {
+        TEST_CHECK(linePtrErr == nullptr);
+    } else {
+        TEST_CHECK(linePtrErr && strstr(linePtrErr, expectedErrSubstr) != nullptr);
+    }
+    return true;
+}
+
+static bool SubTest_Layer2WorkshopModGuardsAllPaths()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    TwoStates_ClearToastsForTest();
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "127.0.0.1:5556");
+    SaveSync_SetTestDlcLists("dlc2,dlc3", "dlc2");
+    const uint64_t kAllowedWsId = 1111111111ULL;
+    ModSync_SetTestSessionFilter(true, &kAllowedWsId, 1);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    const size_t kStride = WORLD_VEHICLE_TYPE_STRIDE;
+    const size_t kCount = 7u;
+    std::vector<BYTE> vehPool(kStride * kCount, 0);
+    BYTE* tVanilla      = vehPool.data() + 0 * kStride;
+    BYTE* tAllowedMod   = vehPool.data() + 1 * kStride;
+    BYTE* tBlockedMod   = vehPool.data() + 2 * kStride;
+    BYTE* tBlockedSub   = vehPool.data() + 3 * kStride; // +0x000-only workshop_subscribed (no prefix on +0x200!)
+    BYTE* tTrailerLead  = vehPool.data() + 4 * kStride;
+    BYTE* tRocketLead   = vehPool.data() + 5 * kStride;
+    BYTE* tDlc3Vehicle  = vehPool.data() + 6 * kStride;
+
+    strncpy_s((char*)tVanilla + 0x200, 64, "media_soviet/vehicles/bus.ini", _TRUNCATE);
+    strncpy_s((char*)tAllowedMod + 0x200, 64, "workshop/1111111111/truck_ok.ini", _TRUNCATE);
+    strncpy_s((char*)tBlockedMod + 0x200, 64, "workshop/2222222222/truck_bad.ini", _TRUNCATE);
+    strncpy_s((char*)tBlockedSub + 0x000, 64, "workshop_subscribed/3333333333/bus_sub", _TRUNCATE);
+    strncpy_s((char*)tBlockedSub + 0x200, 64, "vehicles/bus_sub.ini", _TRUNCATE);
+    strncpy_s((char*)tTrailerLead + 0x200, 64, "media_soviet/vehicles/loco_lead.ini", _TRUNCATE);
+    strncpy_s((char*)tRocketLead + 0x200, 64, "media_soviet/vehicles/rocket_lead.ini", _TRUNCATE);
+    strncpy_s((char*)tDlc3Vehicle + 0x200, 64, "dlc3/vehicles/steam_p36.ini", _TRUNCATE);
+
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET)     = vehPool.data();
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET + 8) = vehPool.data() + vehPool.size();
+
+    std::vector<BYTE> mockLine(0x290u, 0);
+    *(unsigned*)(mockLine.data() + 0x04) = 0x12345678u;
+    BYTE linesMgr[0x30] = {};
+    U64 linePtr = (U64)mockLine.data();
+    *(U64*)(linesMgr + 0x00) = (U64)&linePtr;
+    *(U64*)(linesMgr + 0x08) = (U64)(&linePtr + 1);
+    *(U64*)(world + WORLD_LINES_OFFSET) = (U64)linesMgr;
+    std::vector<BYTE> stopRec(0x198u, 0);
+    *(BYTE**)(mockLine.data() + 0x228u) = stopRec.data();
+    *(BYTE**)(mockLine.data() + 0x230u) = stopRec.data() + stopRec.size();
+    U64 pairEntry[2] = { (U64)tAllowedMod, 0ULL };
+    *(BYTE**)(stopRec.data() + 0x08u) = (BYTE*)pairEntry;
+    *(BYTE**)(stopRec.data() + 0x10u) = (BYTE*)(pairEntry + 2);
+    U64 ptrEntry = (U64)tAllowedMod;
+    *(BYTE**)(stopRec.data() + 0x68u) = (BYTE*)&ptrEntry;
+    *(BYTE**)(stopRec.data() + 0x70u) = (BYTE*)(&ptrEntry + 1);
+
+    // 1. Coupled trailer (+0x7C58, stride 0x110) & rocket stage parts (+0x9F60, stride 0x2A8)
+    //    plus +0x000-only fallback (ModSync_CheckVehicleTypeAllowed alone passes tBlockedSub,
+    //    whereas Purchase_CheckVehicleModAllowed catches +0x000) and zero double-toast.
+    std::vector<BYTE> trailerRec(0x110u, 0);
+    *(BYTE**)(trailerRec.data() + 0x100u) = tBlockedMod;
+    *(BYTE**)(tTrailerLead + 0x7C58u) = trailerRec.data();
+    *(BYTE**)(tTrailerLead + 0x7C60u) = trailerRec.data() + trailerRec.size();
+
+    std::vector<BYTE> rocketRec(0x2A8u, 0);
+    *(BYTE**)(rocketRec.data() + 0x100u) = tBlockedMod;
+    *(BYTE**)(tRocketLead + 0x9F60u) = rocketRec.data();
+    *(BYTE**)(tRocketLead + 0x9F68u) = rocketRec.data() + rocketRec.size();
+
+    TEST_CHECK(ModSync_CheckVehicleTypeAllowed(tBlockedSub)); // proves +0x200 has no workshop prefix
+    TwoStates_ClearToastsForTest();
+    TEST_CHECK(!Purchase_CheckVehicleModAllowed(tBlockedSub));
+    TEST_CHECK(!Purchase_CheckVehicleModAllowed(tBlockedMod));
+    TEST_CHECK(TwoStates_GetToastCountForTest() <= 1); // zero double-toast across +0x000 / +0x200
+
+    // 2. Full Layer-2 symmetry across Purchase_CheckVehicleModAllowed, Ref_DecodeDefPtrBytes,
+    //    CargoSettings, and LineAccept for lead, +0x000-only, coupled trailer, rocket stage, and DLC.
+    if (!CheckVehicleLayer2GuardsState(tVanilla, 0u, true, nullptr, linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tAllowedMod, 1u, true, nullptr, linePtr, pairEntry, &ptrEntry, tVanilla)) return false;
+    if (!CheckVehicleLayer2GuardsState(tBlockedMod, 2u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tBlockedSub, 3u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tTrailerLead, 4u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tRocketLead, 5u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+
+    // Also test +0x000-only trailer & rocket stage blocking across all Layer-2 paths, then allow
+    *(BYTE**)(trailerRec.data() + 0x100u) = tBlockedSub;
+    *(BYTE**)(rocketRec.data() + 0x100u) = tBlockedSub;
+    if (!CheckVehicleLayer2GuardsState(tTrailerLead, 4u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tRocketLead, 5u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+
+    // DLC preservation on trailer/rocket & direct DLC vehicle
+    *(BYTE**)(trailerRec.data() + 0x100u) = tDlc3Vehicle;
+    *(BYTE**)(rocketRec.data() + 0x100u) = tDlc3Vehicle;
+    if (!CheckVehicleLayer2GuardsState(tDlc3Vehicle, 6u, false, "unshared DLC", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tTrailerLead, 4u, false, "unshared DLC", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tRocketLead, 5u, false, "unshared DLC", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+
+    *(BYTE**)(trailerRec.data() + 0x100u) = tAllowedMod;
+    *(BYTE**)(rocketRec.data() + 0x100u) = tAllowedMod;
+    if (!CheckVehicleLayer2GuardsState(tTrailerLead, 4u, true, nullptr, linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    if (!CheckVehicleLayer2GuardsState(tRocketLead, 5u, true, nullptr, linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    TEST_CHECK(TwoStates_GetToastCountForTest() <= 1);
+
+    // 3. Purchase_SubmitAutoReplaceClear & ReplayAutoReplace (lines 704, 1188, 1196, 1211)
+    Purchase_ResetDiagStatsForTest();
+    TEST_CHECK(!Purchase_SubmitAutoReplaceClear(tBlockedMod));
+    VehicleSyncDiagStats diagAfterClear = {};
+    Purchase_GetDiagStats(&diagAfterClear);
+    TEST_CHECK(diagAfterClear.purchasesBlockedMod == 1);
+
+    BYTE fakeAutoReplaceMgr[64] = {};
+    *(BYTE**)(world + WORLD_AUTO_REPLACE_MGR_OFFSET) = fakeAutoReplaceMgr;
+    const char* errClear = Purchase_ValidateAutoReplaceForTest(
+        world, 2u, 0u, "workshop/2222222222/truck_bad.ini", -1, 0u, nullptr, true);
+    TEST_CHECK(errClear && strstr(errClear, "target mod") != nullptr);
+    const char* errNew = Purchase_ValidateAutoReplaceForTest(
+        world, 2u, 0u, "workshop/2222222222/truck_bad.ini", 0, 0u, "media_soviet/vehicles/bus.ini", false);
+    TEST_CHECK(errNew && strstr(errNew, "new mod") != nullptr);
+    const char* errTarget = Purchase_ValidateAutoReplaceForTest(
+        world, 1u, 0u, "workshop/1111111111/truck_ok.ini", 2, 0u, "workshop/2222222222/truck_bad.ini", false);
+    TEST_CHECK(errTarget && strstr(errTarget, "target mod") != nullptr);
+
+    // 4. build_sync.cpp + local_builds.cpp BuildSync_IsEditorUserBuildingType & non-lockstep guard
+    constexpr uintptr_t kBldTypesVecRva = 0xA30AF0u;
+    constexpr size_t kBldTypeStride = 0xE98u;
+    std::vector<BYTE> bldTypes(6u * kBldTypeStride, 0);
+    auto setBldType = [&](size_t idx, const char* name, uint8_t fBE5, uint8_t fBE6,
+                          uint8_t fBE7, uint8_t fBE8, int32_t dlcId, uint8_t isCwc) {
+        BYTE* r = bldTypes.data() + idx * kBldTypeStride;
+        strncpy_s((char*)r, 64, name, _TRUNCATE);
+        r[0xBE5u] = fBE5;
+        r[0xBE6u] = fBE6;
+        r[0xBE7u] = fBE7;
+        r[0xBE8u] = fBE8;
+        *(int32_t*)(r + 0xBECu) = dlcId;
+        r[0xBF0u] = isCwc;
+    };
+    setBldType(0, "vanilla_house", 0, 0, 0, 0, 0, 0);
+    setBldType(1, "cwc_tower", 1, 1, 1, 0, 0, 1);
+    setBldType(2, "dlc2_farm", 1, 1, 1, 0, 2, 0);
+    setBldType(3, "1111111111/mod_ok", 0, 1, 1, 1, 0, 0);
+    setBldType(4, "2222222222/mod_bad", 0, 1, 1, 1, 0, 0);
+    setBldType(5, "my_editor_userbld", 1, 1, 1, 0, 0, 0);
+
+    *(BYTE**)(g_mockExeBuffer + kBldTypesVecRva)      = bldTypes.data();
+    *(BYTE**)(g_mockExeBuffer + kBldTypesVecRva + 8u) = bldTypes.data() + bldTypes.size();
+
+    TEST_CHECK(!BuildSync_IsEditorUserBuildingType(nullptr));
+    TEST_CHECK(!BuildSync_IsEditorUserBuildingType(""));
+    TEST_CHECK(!BuildSync_IsEditorUserBuildingType("vanilla_house"));
+    TEST_CHECK(!BuildSync_IsEditorUserBuildingType("cwc_tower"));
+    TEST_CHECK(!BuildSync_IsEditorUserBuildingType("dlc2_farm"));
+    TEST_CHECK(!BuildSync_IsEditorUserBuildingType("1111111111/mod_ok"));
+    TEST_CHECK(!BuildSync_IsEditorUserBuildingType("2222222222/mod_bad"));
+    TEST_CHECK(BuildSync_IsEditorUserBuildingType("my_editor_userbld"));
+
+    TEST_CHECK(BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "vanilla_house"));
+    TEST_CHECK(BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "cwc_tower"));
+    TEST_CHECK(BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "dlc2_farm"));
+    TEST_CHECK(BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "1111111111/mod_ok"));
+    TEST_CHECK(!BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "2222222222/mod_bad"));
+    TEST_CHECK(!BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "my_editor_userbld"));
+
+    TwoStates_ClearToastsForTest();
+    TEST_CHECK(LocalBuilds_CheckClickAllowedForTest("vanilla_house", 0.0f, 0.0f));
+    TEST_CHECK(LocalBuilds_CheckClickAllowedForTest("cwc_tower", 0.0f, 0.0f));
+    TEST_CHECK(LocalBuilds_CheckClickAllowedForTest("dlc2_farm", 0.0f, 0.0f));
+    TEST_CHECK(LocalBuilds_CheckClickAllowedForTest("1111111111/mod_ok", 0.0f, 0.0f));
+    TEST_CHECK(!LocalBuilds_CheckClickAllowedForTest("my_editor_userbld", 0.0f, 0.0f));
+    TEST_CHECK(!BuildSync_CheckUserBuildingAllowed("my_editor_userbld"));
+    TEST_CHECK(TwoStates_GetToastCountForTest() <= 1);
+    TEST_CHECK(!LocalBuilds_CheckClickAllowedForTest("2222222222/mod_bad", 0.0f, 0.0f));
+
+    BuildSyncMsg blockedWsMsg = {};
+    blockedWsMsg.kind = BUILD_SYNC_KIND_PLACE;
+    strncpy_s(blockedWsMsg.typeName, "2222222222/mod_bad", _TRUNCATE);
+    TEST_CHECK(!BuildSync_ApplyPlacementCommand(blockedWsMsg));
+
+    BuildSyncMsg userBldMsg = {};
+    userBldMsg.kind = BUILD_SYNC_KIND_PLACE;
+    strncpy_s(userBldMsg.typeName, "my_editor_userbld", _TRUNCATE);
+    TEST_CHECK(!BuildSync_ApplyPlacementCommand(userBldMsg));
+
+    // In Singleplayer (SESSION_IDLE), userbuildings & all vehicles remain allowed (zero regressions)
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    SaveSync_SetTestDlcLists("", "");
+    ModSync_SetTestSessionFilter(false, nullptr, 0);
+    TEST_CHECK(BuildSync_IsEditorUserBuildingType("my_editor_userbld"));
+    TEST_CHECK(BuildSync_CheckUserBuildingAllowed("my_editor_userbld"));
+    TEST_CHECK(LocalBuilds_CheckClickAllowedForTest("my_editor_userbld", 0.0f, 0.0f));
+    TEST_CHECK(BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "my_editor_userbld"));
+    if (!CheckVehicleLayer2GuardsState(tBlockedMod, 2u, true, nullptr, linePtr, pairEntry, &ptrEntry, tVanilla)) return false;
+    if (!CheckVehicleLayer2GuardsState(tBlockedSub, 3u, true, nullptr, linePtr, pairEntry, &ptrEntry, tVanilla)) return false;
+
+    Purchase_ResetDiagStatsForTest();
+    TwoStates_ClearToastsForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool CreateSyncLoopbackPair(SOCKET* outSrv, SOCKET* outCli)
+{
+    if (!outSrv || !outCli) return false;
+    *outSrv = INVALID_SOCKET;
+    *outCli = INVALID_SOCKET;
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) return false;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int addrLen = (int)sizeof(addr);
+    SOCKET cli = INVALID_SOCKET;
+    SOCKET srv = INVALID_SOCKET;
+    if (bind(listener, (const sockaddr*)&addr, addrLen) == 0 &&
+        getsockname(listener, (sockaddr*)&addr, &addrLen) == 0 &&
+        listen(listener, 1) == 0) {
+        cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (cli != INVALID_SOCKET && connect(cli, (const sockaddr*)&addr, addrLen) == 0) {
+            srv = accept(listener, nullptr, nullptr);
+        }
+    }
+    closesocket(listener);
+    if (srv == INVALID_SOCKET || cli == INVALID_SOCKET) {
+        if (srv != INVALID_SOCKET) closesocket(srv);
+        if (cli != INVALID_SOCKET) closesocket(cli);
+        return false;
+    }
+    *outSrv = srv;
+    *outCli = cli;
+    return true;
+}
+
+static bool SubTest_VanillaOnlyHandshakeToLayer2GuardsIntegration()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+    TwoStates_ClearToastsForTest();
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    SaveSync_SetTestDlcLists("", "");
+
+    const ModPackMode prevMode = ModSync_GetPackMode();
+    constexpr uint64_t kSubscribedModId = 4444444444ULL;
+    ModSync_InjectCatalogModForTest(kSubscribedModId, false, false, WORKSHOP_ITEMTYPE_VEHICLE, "Subscribed Truck");
+    ModSync_SetPackMode(MOD_PACK_VANILLA_ONLY);
+
+    SOCKET srv = INVALID_SOCKET;
+    SOCKET cli = INVALID_SOCKET;
+    TEST_CHECK(CreateSyncLoopbackPair(&srv, &cli));
+
+    char hostErr[256] = {};
+    char cliErr[256] = {};
+    ModSyncHostResult hRes = MOD_SYNC_HOST_ERROR;
+    std::thread hostTh([&]() {
+        hRes = ModSync_HostHandshake(srv, "default", hostErr, sizeof(hostErr));
+    });
+    const ModSyncClientResult cRes = ModSync_ClientHandshake(cli, cliErr, sizeof(cliErr));
+    hostTh.join();
+    closesocket(srv);
+    closesocket(cli);
+
+    TEST_CHECK(hRes == MOD_SYNC_HOST_OK);
+    TEST_CHECK(cRes == MOD_SYNC_CLIENT_OK);
+    TEST_CHECK(ModSync_GetActiveServerModCount() == 0);
+    TEST_CHECK(!ModSync_IsModIdAllowedInSession(kSubscribedModId));
+
+    // Post-handshake active co-op session: Layer-2 guards must reject Workshop assets and allow vanilla
+    SaveSync_SetTestSessionState(SESSION_CLIENT_IN_GAME, false, "127.0.0.1:5556");
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    const size_t kStride = WORLD_VEHICLE_TYPE_STRIDE;
+    std::vector<BYTE> vehPool(kStride * 4u, 0);
+    BYTE* tVanilla     = vehPool.data() + 0 * kStride;
+    BYTE* tWsScript    = vehPool.data() + 1 * kStride;
+    BYTE* tWsPathOnly  = vehPool.data() + 2 * kStride;
+    BYTE* tWsTrailer   = vehPool.data() + 3 * kStride;
+
+    strncpy_s((char*)tVanilla + 0x200, 64, "media_soviet/vehicles/skoda_706.ini", _TRUNCATE);
+    strncpy_s((char*)tWsScript + 0x200, 64, "workshop/4444444444/ws_truck.ini", _TRUNCATE);
+    strncpy_s((char*)tWsPathOnly + 0x200, 64, "vehicles/ws_sub_truck.ini", _TRUNCATE);
+    strncpy_s((char*)tWsPathOnly + 0x000, 64, "workshop_subscribed/4444444444/ws_sub", _TRUNCATE);
+    strncpy_s((char*)tWsTrailer + 0x200, 64, "media_soviet/vehicles/loco_vanilla.ini", _TRUNCATE);
+
+    std::vector<BYTE> trailerRec(0x110u, 0);
+    *(BYTE**)(trailerRec.data() + 0x100u) = tWsScript;
+    *(BYTE**)(tWsTrailer + 0x7C58u) = trailerRec.data();
+    *(BYTE**)(tWsTrailer + 0x7C60u) = trailerRec.data() + trailerRec.size();
+
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET)     = vehPool.data();
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET + 8) = vehPool.data() + vehPool.size();
+
+    TEST_CHECK(Purchase_CheckVehicleModAllowed(tVanilla));
+    TEST_CHECK(!Purchase_CheckVehicleModAllowed(tWsScript));
+    TEST_CHECK(!Purchase_CheckVehicleModAllowed(tWsPathOnly));
+    TEST_CHECK(!Purchase_CheckVehicleModAllowed(tWsTrailer));
+
+    // Ref_DecodeDefPtrBytes allows vanilla and blocks Workshop assets (tag 5 & tag 2)
+    BYTE enc[136] = {};
+    size_t encLen = 0, decAt = 0;
+    U64 decPtr = 0;
+    TEST_CHECK(Ref_EncodeDefPtrBytes((U64)tVanilla, enc, sizeof(enc), encLen));
+    TEST_CHECK(Ref_DecodeDefPtrBytes(enc, encLen, decAt, decPtr) && decPtr == (U64)tVanilla);
+
+    for (size_t idx = 1; idx <= 3; ++idx) {
+        BYTE* blocked = vehPool.data() + idx * kStride;
+        TEST_CHECK(Ref_EncodeDefPtrBytes((U64)blocked, enc, sizeof(enc), encLen));
+        decAt = 0;
+        decPtr = 0;
+        TEST_CHECK(!Ref_DecodeDefPtrBytes(enc, encLen, decAt, decPtr) && decPtr == 0);
+        BYTE tag2[5] = { 2u, (BYTE)idx, 0u, 0u, 0u };
+        decAt = 0;
+        decPtr = 0;
+        TEST_CHECK(!Ref_DecodeDefPtrBytes(tag2, sizeof(tag2), decAt, decPtr) && decPtr == 0);
+    }
+
+    // BuildSync_ApplyPlacementCommand & building mod guard reject Workshop, allow vanilla
+    BuildSyncMsg wsBldMsg = {};
+    wsBldMsg.kind = BUILD_SYNC_KIND_PLACE;
+    strncpy_s(wsBldMsg.typeName, "4444444444/ws_factory", _TRUNCATE);
+    TEST_CHECK(!BuildSync_ApplyPlacementCommand(wsBldMsg));
+    TEST_CHECK(!BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "4444444444/ws_factory"));
+    TEST_CHECK(BuildSync_CheckPlacementModAllowedForTest(g_mockExeBuffer, "vanilla_factory"));
+
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+    ModSync_SetPackMode(prevMode);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    TwoStates_ClearToastsForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_TwoStatesBeforeWorldLoadFallbackOnPendingReadFail()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    ModSync_ResetDlcMaskCacheForTest();
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "127.0.0.1:5556");
+    SaveSync_SetTestDlcLists("dlc1,dlc2", "dlc1");
+
+    constexpr uintptr_t kDlcBytesRva = 0x9E0838u;
+    constexpr unsigned kStartYearModeOff = 0xD98u;
+    g_mockExeBuffer[kDlcBytesRva + 0] = 1;
+    g_mockExeBuffer[kDlcBytesRva + 1] = 1;
+    g_mockExeBuffer[TERRAIN_FLAG_DAT_RVA] = 0;
+    *(int32_t*)(g_mockExeBuffer + WORLD_RVA + kStartYearModeOff) = 3;
+
+    TwoStates_OnAnyWorldLoaded(false);
+    TwoStates_SetForcePendingLoadInfoFailForTest(true);
+    TwoStates_BeforeAnyWorldLoad();
+    TwoStates_SetForcePendingLoadInfoFailForTest(false);
+
+    // ModSync_BeforeWorldLoad MUST still have run despite SafeReadPendingLoadInfo failing:
+    // - DLC2 byte masked to 0 (commonMask = dlc1)
+    // - Early Start year mode 3 sanitized to 1
+    TEST_CHECK(g_mockExeBuffer[kDlcBytesRva + 0] == 1);
+    TEST_CHECK(g_mockExeBuffer[kDlcBytesRva + 1] == 0);
+    TEST_CHECK(*(int32_t*)(g_mockExeBuffer + WORLD_RVA + kStartYearModeOff) == 1);
+
+    // Singleplayer with unreadable pending load info must NOT trigger co-op ModSync fallback
+    ModSync_RestoreSessionDlcMask(g_mockExeBuffer);
+    ModSync_ResetDlcMaskCacheForTest();
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    SaveSync_SetTestDlcLists("", "");
+    *(int32_t*)(g_mockExeBuffer + WORLD_RVA + kStartYearModeOff) = 3;
+
+    TwoStates_OnAnyWorldLoaded(false);
+    TwoStates_SetForcePendingLoadInfoFailForTest(true);
+    TwoStates_BeforeAnyWorldLoad();
+    TwoStates_SetForcePendingLoadInfoFailForTest(false);
+    TEST_CHECK(*(int32_t*)(g_mockExeBuffer + WORLD_RVA + kStartYearModeOff) == 3);
+
+    TwoStates_OnAnyWorldLoaded(false);
+    ResetMockWorldMemory();
+    return true;
+}
+
 bool Test_VehicleDlcFilter_ScriptName_DiagLog()
 {
     return SubTest_DlcTokenExtractionAndMasks() &&
@@ -553,7 +1052,11 @@ bool Test_VehicleDlcFilter_ScriptName_DiagLog()
            SubTest_CabinCategoryHandling() &&
            SubTest_TelemetryCountersAndMemorySafety() &&
            SubTest_MixedDlcEngineMaskAndAuthoritativeVehicleFilter() &&
-           SubTest_EarlyStartYearModeSanitizationOnSaveLoad();
+           SubTest_EarlyStartYearModeSanitizationOnSaveLoad() &&
+           SubTest_CoopWorkshopConfigNormalizationAndSpPreservation() &&
+           SubTest_Layer2WorkshopModGuardsAllPaths() &&
+           SubTest_VanillaOnlyHandshakeToLayer2GuardsIntegration() &&
+           SubTest_TwoStatesBeforeWorldLoadFallbackOnPendingReadFail();
 }
 
 // ---------------------------------------------------------------------------

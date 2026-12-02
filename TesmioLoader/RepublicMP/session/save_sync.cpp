@@ -1249,21 +1249,45 @@ static void GetHostDisplayMapName(char* outMap, size_t outSize)
     }
 }
 
-static void SafeSaveHostWorldSaveNames(char* outField, size_t fieldSize, char* outDat, size_t datSize)
+static bool IsUsableHostSaveName(const char* name)
+{
+    return name && name[0] && strstr(name, "mp_syncsave_") == nullptr;
+}
+
+static bool IsExplicitSavePath(const char* name)
+{
+    return IsUsableHostSaveName(name) &&
+           (_strnicmp(name, "save/", 5) == 0 || _strnicmp(name, "save\\", 5) == 0) &&
+           name[5] != '\0';
+}
+
+static void SafeSaveHostWorldSaveNames(char* outField, size_t fieldSize, char* outDat, size_t datSize,
+                                       char* outActiveName, size_t activeSize)
 {
     outField[0] = '\0';
     outDat[0] = '\0';
+    if (outActiveName && activeSize > 0) outActiveName[0] = '\0';
     if (!g_exe) return;
     DiagLog_BeginSafeSeh();
     __try {
         const char* curField = (const char*)((uintptr_t)g_exe + WORLD_THIS_RVA + SAVE_NAME_FIELD_OFFSET);
-        if (curField && curField[0] && strstr(curField, "mp_syncsave_") == nullptr) {
+        const char* curDat = (const char*)((uintptr_t)g_exe + SAVE_NAME_DAT_RVA);
+        if (IsUsableHostSaveName(curField)) {
             strncpy_s(outField, fieldSize, curField, _TRUNCATE);
+            if (outActiveName && activeSize > 0) {
+                strncpy_s(outActiveName, activeSize, curField, _TRUNCATE);
+            }
+        } else if (IsExplicitSavePath(curDat)) {
+            // After TriggerLoadSave, SOVIET64.exe leaves WORLD_THIS+SAVE_NAME_FIELD_OFFSET empty
+            // until the first in-session save while SAVE_NAME_DAT_RVA holds "save\\<name>".
+            strncpy_s(outField, fieldSize, curDat, _TRUNCATE);
+            if (outActiveName && activeSize > 0) {
+                strncpy_s(outActiveName, activeSize, curDat, _TRUNCATE);
+            }
         } else {
             strncpy_s(outField, fieldSize, "save/coop_last_session", _TRUNCATE);
         }
-        const char* curDat = (const char*)((uintptr_t)g_exe + SAVE_NAME_DAT_RVA);
-        if (curDat && curDat[0] && strstr(curDat, "mp_syncsave_") == nullptr) {
+        if (IsUsableHostSaveName(curDat)) {
             strncpy_s(outDat, datSize, curDat, _TRUNCATE);
         } else {
             strncpy_s(outDat, datSize, "save\\coop_last_session", _TRUNCATE);
@@ -1271,6 +1295,19 @@ static void SafeSaveHostWorldSaveNames(char* outField, size_t fieldSize, char* o
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
+}
+
+void SaveSync_GetHostActiveAndRestoreNamesForTest(char* outActive, size_t activeCap,
+                                                 char* outRestoreField, size_t fieldCap,
+                                                 char* outRestoreDat, size_t datCap)
+{
+    char dummyField[128] = {};
+    char dummyDat[128] = {};
+    SafeSaveHostWorldSaveNames(outRestoreField ? outRestoreField : dummyField,
+                               outRestoreField ? fieldCap : sizeof(dummyField),
+                               outRestoreDat ? outRestoreDat : dummyDat,
+                               outRestoreDat ? datCap : sizeof(dummyDat),
+                               outActive, activeCap);
 }
 
 static void SafeRestoreHostWorldSaveNames(const char* origField, const char* origDat)
@@ -1385,6 +1422,7 @@ static bool HostPerformHandshake(SOCKET sock, const char* activeName, SessionHel
                     Tr("Клиент скачивает %s недостающих модов из Steam Workshop...",
                        "Client is downloading %s missing mods from Steam Workshop..."),
                     modWhy[0] ? modWhy : "N");
+        SetSessionError("%s", missingToast);
         SaveStatus("[HOST] %s", missingToast);
         TwoStates_AddToast(missingToast, 5);
         return false;
@@ -1535,12 +1573,14 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
     char madeZip[MAX_PATH] = {};
     char origSaveField[128] = {};
     char origSaveDat[128] = {};
-    SafeSaveHostWorldSaveNames(origSaveField, sizeof(origSaveField), origSaveDat, sizeof(origSaveDat));
+    char activeSaveName[128] = {};
+    SafeSaveHostWorldSaveNames(origSaveField, sizeof(origSaveField),
+                               origSaveDat, sizeof(origSaveDat),
+                               activeSaveName, sizeof(activeSaveName));
 
     do {
         SessionHello mine = {};
-        const char* activeName = origSaveField[0] ? origSaveField : (origSaveDat[0] ? origSaveDat : nullptr);
-        if (!HostPerformHandshake(sock, activeName, &mine)) break;
+        if (!HostPerformHandshake(sock, activeSaveName, &mine)) break;
         modHandshakeOk = true;
 
         char liveSaveName[64];
@@ -1585,7 +1625,11 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
     } while (false);
 
     if (!joined && modHandshakeOk) {
-        ModSync_EndSession();
+        if (g_disconnectRequested || fatalHostError) {
+            ModSync_EndSession();
+        } else {
+            ModSync_OnPartnerDisconnected();
+        }
     }
 
     CleanupHostStaging(madeZip, madeSaveDir, origSaveField, origSaveDat);
@@ -1692,7 +1736,7 @@ static void RunHostSession()
         SetState(SESSION_HOST_LISTENING);
         EnsureGamePaused();
         ResetChannels();
-        ModSync_EndSession();
+        ModSync_OnPartnerDisconnected();
         SetSessionError(Tr("Связь с %s прервана (%s) — игра на паузе, ждём переподключения",
                            "%s disconnected (%s) - game paused, waiting for reconnect"), peer, why);
         SaveStatus("[HOST] %s left (%s) - waiting for a player again", peer, why);
@@ -2270,6 +2314,24 @@ static bool SafeGetCurrentWorldSaveRel(char* outRel, size_t outSize)
 void SaveSync_StartHost()
 {
     if (g_processShuttingDown.load() || g_state != SESSION_IDLE) return;
+    if (ModSync_IsDownloadModalActive()) {
+        const char* msg = Tr(
+            "Сначала завершите загрузку недостающих модов Мастерской или закройте окно загрузки",
+            "Finish downloading missing Steam Workshop mods or close the download dialog first");
+        SetSessionError("%s", msg);
+        SaveStatus("[HOST] %s", msg);
+        TwoStates_AddToast(msg, 2);
+        return;
+    }
+    if (ModSync_IsRestartRequiredAfterDownload()) {
+        const char* msg = Tr(
+            "Перезапустите игру перед созданием сервера, чтобы загрузить новые моды Мастерской",
+            "Restart the game before hosting so newly downloaded Workshop mods load");
+        SetSessionError("%s", msg);
+        SaveStatus("[HOST] %s", msg);
+        TwoStates_AddToast(msg, 2);
+        return;
+    }
     if (!SaveSync_IsWorldLoaded()) {
         // A joining player gets the host's world: there has to be one.
         SaveStatus("[HOST] no world loaded - load a city first, then host");
@@ -2312,6 +2374,7 @@ void SaveSync_StartHost()
     LockstepNet_ResetTelemetry();
     Determinism_ResetSessionTelemetry();
     TwoStates_RequestSessionHooksInstall();
+    ModSync_RequestCatalogRefresh();
     SetState(SESSION_HOST_LISTENING);
     SaveSync_EnforceWaitingLobbyHold();
     TwoStates_CaptureLobbyBaseMoney();
@@ -2336,6 +2399,15 @@ void SaveSync_StartHost()
 static bool StartClientInternal(const char* hostIp, bool fromHostLost, const ClientHostLostInfo* priorHostLost)
 {
     if (g_processShuttingDown.load() || g_state != SESSION_IDLE) return false;
+    if (ModSync_IsRestartRequiredAfterDownload()) {
+        const char* msg = Tr(
+            "Перезапустите игру перед подключением, чтобы загрузить новые моды Мастерской",
+            "Restart the game before joining so newly downloaded Workshop mods load");
+        SetSessionError("%s", msg);
+        SaveStatus("[CLIENT] %s", msg);
+        TwoStates_AddToast(msg, 2);
+        return false;
+    }
     if (fromHostLost && priorHostLost) {
         SetHostLostReconnectPending(*priorHostLost);
     } else {
@@ -2565,9 +2637,13 @@ void SaveSync_SetClientHostLostForTest(bool active, const char* hostAddr,
 
 void SaveSync_Tick()
 {
+    if (ModSync_ConsumeRestartRequest()) {
+        ModSync_RestartGameNow();
+        return;
+    }
+    if (g_processShuttingDown.load()) return;
     SteamP2P_FrameTick();
     DiagLog_FrameTick();
-    ModSync_TickMainThread();
     const bool worldLoaded = SaveSync_IsWorldLoaded();
     if (!worldLoaded && SaveSync_IsClientHostLost()) {
         ClearClientHostLost();

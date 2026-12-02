@@ -3,10 +3,12 @@
 // (RepublicLAN, read against the disassembly of 1.1.1.9).
 #include "cargo_settings.h"
 #include "commands.h"
+#include "purchase.h"
 #include "world_refs.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include "../session/save_sync.h"
+#include "../session/mod_sync.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
 #include <algorithm>
@@ -287,8 +289,10 @@ static const char* Encode(int kind, const RouteRef& ref, const RouteRef& targetR
             size_t defLen = 0;
             if (!Ref_EncodeDefPtrBytes(defPtr, defEnc, sizeof(defEnc), defLen))
                 return "a resource or vehicle type is unknown";
-            if ((defEnc[0] == 2u || defEnc[0] == 5u) && !SaveSync_CheckVehicleDlcAllowed((const void*)defPtr))
+            if ((defEnc[0] == 2u || defEnc[0] == 5u) && !Purchase_CheckVehicleDlcAllowed((const void*)defPtr))
                 return "a vehicle type is from an unshared DLC";
+            if ((defEnc[0] == 2u || defEnc[0] == 5u) && !Purchase_CheckVehicleModAllowed((const void*)defPtr))
+                return "a vehicle type is from an unallowed Workshop mod";
             w.raw(defEnc, defLen);
             if (kVecElem[i] == 16) w.u64(*(const U64*)&v[k + 8]);
         }
@@ -652,4 +656,13 @@ unsigned __int64 CargoSettings_AddStationTool(unsigned __int64 world)
 unsigned __int64 CargoSettings_AddStationDistTool(unsigned __int64 world)
 {
     return RunAddStationTool(world, ADD_STATION_DIST_RVA);
+}
+
+const char* CargoSettings_EncodeSingleDefForTest(unsigned __int64 defPtr)
+{
+    Half h = {};
+    h.vec[0].resize(16, 0);
+    memcpy(h.vec[0].data(), &defPtr, sizeof(defPtr));
+    Writer w;
+    return Encode(KIND_LINK, kNoRef, kNoRef, 1, 0, 1, 0, 0, h, w);
 }

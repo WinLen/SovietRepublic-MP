@@ -144,6 +144,15 @@ bool Determinism_BeginSession(bool host);
 bool Determinism_SessionRunning();
 // A world load for the layer is pending (a session's or the probe's).
 bool Determinism_WorldLoading();
+// True when the current/next world load belongs to a Co-op session or Host launch.
+bool Determinism_IsCoopWorldLoadPending(void);
+// Idempotently normalizes config.ini Workshop switches before RefreshItems / LoadWorld.
+int Determinism_BeginCoopWorkshopConfigOverrideForLoad(unsigned char* exeBase, bool isCoopLoad);
+// Restores config.ini Workshop switches normalized by BeginCoopWorkshopConfigOverrideForLoad.
+void Determinism_EndCoopWorkshopConfigOverrideForLoad(unsigned char* exeBase);
+bool Determinism_IsCoopWorkshopConfigOverrideArmed(void);
+bool Determinism_IsCoopWorkshopConfigGuardArmedForTest(void);
+void Determinism_RunHookedLoadWorldForTest(void (*mockLoadWorld)(void));
 void Determinism_EndSession();
 // Resets session-scoped step counter telemetry when no session is running or loading.
 void Determinism_ResetSessionTelemetry();

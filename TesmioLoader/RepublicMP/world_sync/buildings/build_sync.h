@@ -175,3 +175,12 @@ bool BuildSync_IsConnected();
 bool BuildSync_IsConnecting();
 bool BuildSync_IsHostRole();
 const char* BuildSync_GetTargetIp();
+
+// True when typeName belongs to a local buildingeditor (userbuildings) type
+// in the loaded building-types table.
+bool BuildSync_IsEditorUserBuildingType(const char* typeName);
+
+// Co-op guard for local/remote building placement: returns false (with a
+// 1500ms-debounced localized toast) when typeName is an editor userbuilding
+// during an active co-op session; always true in singleplayer.
+bool BuildSync_CheckUserBuildingAllowed(const char* typeName);

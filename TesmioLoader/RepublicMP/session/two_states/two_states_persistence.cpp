@@ -623,9 +623,16 @@ void SafeWriteWorldMoney(double rub, double usd)
     DiagLog_EndSafeSeh();
 }
 
+static bool g_forcePendingLoadInfoFailForTest = false;
+
+void TwoStates_SetForcePendingLoadInfoFailForTest(bool forceFail)
+{
+    g_forcePendingLoadInfoFailForTest = forceFail;
+}
+
 static bool SafeReadPendingLoadInfo(BYTE* outTerrainFlag, char* outSaveRel, size_t outSaveRelSize)
 {
-    if (!g_exeBase) return false;
+    if (g_forcePendingLoadInfoFailForTest || !g_exeBase) return false;
     bool ok = false;
     DiagLog_BeginSafeSeh();
     __try {
@@ -1963,6 +1970,16 @@ void TwoStates_BeforeAnyWorldLoad()
     BYTE terrainFlag = 0;
     char saveRel[128] = {};
     if (!SafeReadPendingLoadInfo(&terrainFlag, saveRel, sizeof(saveRel))) {
+        if (wantCoopHost || isSessionLoad) {
+            Logf("republicmp  TWO_STATES: SafeReadPendingLoadInfo failed during co-op load "
+                 "(wantCoopHost=%d, isSessionLoad=%d) - calling ModSync_BeforeWorldLoad with empty saveDir fallback",
+                 wantCoopHost ? 1 : 0, isSessionLoad ? 1 : 0);
+            if (wantCoopHost && !TwoStates_IsCoopBankMounted()) {
+                TwoStates_MountSaveBank(true);
+            }
+            g_importingSpSave = false;
+            ModSync_BeforeWorldLoad(wantCoopHost, "");
+        }
         return;
     }
 
