@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Cached low-ptr VirtualQuery (4KB page cache), adaptive Lockstep window (6..16) + proportional Host pacing + immediate Client cmd flush (~63ms latency), smooth SubTickAlpha EMA & speed-scaled HeldFrame interpolation, SteamP2P 1ms timer, and RoadSync drag-node demolish hardening.",
+                "v%s (Protocol %d) - Fixed hover road demolish/drag-cancel/mode-12 network desyncs, mixed-DLC (dlc5) engine mask + vehicle filter, Early Start WORLD+0xD98 0.85x reload price drift, unsupported-EXE safe startup abort, main-thread camera restore, and full-map building desync buckets.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

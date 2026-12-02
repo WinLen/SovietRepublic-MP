@@ -19,11 +19,15 @@ bool  g_hasSavedCam2 = false;
 float g_savedCam2Pos[3] = { 0.0f, 0.0f, 0.0f };
 float g_savedCam2Look[3] = { 0.0f, 0.0f, 0.0f };
 
-PendingCameraRestore g_pendingCamRestore = {};
+static INIT_ONCE g_camRestoreLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_camRestoreLock;
+static std::atomic<bool> g_pendingCamRestoreActive{ false };
+static PendingCameraRestore g_pendingCamRestore = {};
+static uint64_t g_camRestoreGen = 0;
 
-bool  g_hasResyncCam = false;
-float g_resyncCamPos[3] = { 0.0f, 0.0f, 0.0f };
-float g_resyncCamLook[3] = { 0.0f, 0.0f, 0.0f };
+static bool  g_hasResyncCam = false;
+static float g_resyncCamPos[3] = { 0.0f, 0.0f, 0.0f };
+static float g_resyncCamLook[3] = { 0.0f, 0.0f, 0.0f };
 
 bool g_localPingActive = false;
 CollisionTerrainHeightFn g_collisionTerrainHeight = nullptr;
@@ -136,9 +140,7 @@ void ResetSavedCameraState()
     g_hasSavedCam2 = false;
     memset(g_savedCam2Pos, 0, sizeof(g_savedCam2Pos));
     memset(g_savedCam2Look, 0, sizeof(g_savedCam2Look));
-    g_pendingCamRestore.active = false;
-    MemoryBarrier();
-    g_pendingCamRestore = {};
+    TwoStates_ClearPendingCameraRestore();
 }
 
 bool IsValidCameraPair(const float pos[3], const float look[3])
@@ -382,6 +384,23 @@ static bool ApplyInitialCoopCamera(float posX, float posZ, float lookX, float lo
     return TwoStates_ApplyCameraView(pos, lookAt);
 }
 
+void TwoStates_ComputeInitialFramingFallback(bool isHost, bool isTwoStates,
+                                             float outPos[3], float outLook[3])
+{
+    float pos[3] = {};
+    float look[3] = {};
+    if (isTwoStates) {
+        const float sign = isHost ? -1.0f : 1.0f;
+        pos[0] = sign * 80.0f;  pos[1] = 180.0f; pos[2] = 0.0f;
+        look[0] = sign * 450.0f; look[1] = 30.0f; look[2] = 0.0f;
+    } else {
+        pos[0] = 0.0f;  pos[1] = 180.0f; pos[2] = 370.0f;
+        look[0] = 0.0f; look[1] = 30.0f;  look[2] = 0.0f;
+    }
+    if (outPos) memcpy(outPos, pos, sizeof(pos));
+    if (outLook) memcpy(outLook, look, sizeof(look));
+}
+
 void TwoStates_ApplyInitialFraming(bool isHost, bool isTwoStates,
                                    float outPos[3], float outLook[3])
 {
@@ -393,49 +412,166 @@ void TwoStates_ApplyInitialFraming(bool isHost, bool isTwoStates,
     }
 }
 
+void TwoStates_ClearPendingCameraRestore()
+{
+    TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
+    ++g_camRestoreGen;
+    g_pendingCamRestore = {};
+    g_pendingCamRestore.generation = g_camRestoreGen;
+    g_pendingCamRestoreActive.store(false, std::memory_order_release);
+}
+
+void TwoStates_SchedulePendingCameraRestore(int kind, const float pos[3], const float look[3],
+                                            bool needsInitialFraming, bool framingIsHost,
+                                            bool framingTwoStates, bool alreadyAppliedFirstFrame)
+{
+    if (!pos || !look || !IsValidCameraPair(pos, look)) return;
+    TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
+    ++g_camRestoreGen;
+    g_pendingCamRestore = {};
+    g_pendingCamRestore.active = true;
+    g_pendingCamRestore.needsInitialFraming = needsInitialFraming;
+    g_pendingCamRestore.framingIsHost = framingIsHost;
+    g_pendingCamRestore.framingTwoStates = framingTwoStates;
+    g_pendingCamRestore.appliedFirstFrame = alreadyAppliedFirstFrame;
+    g_pendingCamRestore.kind = kind;
+    memcpy(g_pendingCamRestore.pos, pos, sizeof(g_pendingCamRestore.pos));
+    memcpy(g_pendingCamRestore.look, look, sizeof(g_pendingCamRestore.look));
+    g_pendingCamRestore.framesRemaining = 10;
+    g_pendingCamRestore.checkFrameCounter = 0;
+    g_pendingCamRestore.generation = g_camRestoreGen;
+    g_pendingCamRestoreActive.store(true, std::memory_order_release);
+}
+
 void TwoStates_CapturePreResyncCamera()
 {
     float pos[3] = { 0.0f, 0.0f, 0.0f };
     float look[3] = { 0.0f, 0.0f, 0.0f };
     if (TwoStates_GetCameraView(pos, look) && IsValidCameraPair(pos, look)) {
-        g_resyncCamPos[0] = pos[0]; g_resyncCamPos[1] = pos[1]; g_resyncCamPos[2] = pos[2];
-        g_resyncCamLook[0] = look[0]; g_resyncCamLook[1] = look[1]; g_resyncCamLook[2] = look[2];
-        g_hasResyncCam = true;
+        {
+            TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
+            g_resyncCamPos[0] = pos[0]; g_resyncCamPos[1] = pos[1]; g_resyncCamPos[2] = pos[2];
+            g_resyncCamLook[0] = look[0]; g_resyncCamLook[1] = look[1]; g_resyncCamLook[2] = look[2];
+            g_hasResyncCam = true;
+        }
         Logf("republicmp  CAMERA: captured pre-resync camera (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
              pos[0], pos[1], pos[2], look[0], look[1], look[2]);
     }
 }
 
+bool TwoStates_ConsumePreResyncCamera(float outPos[3], float outLook[3])
+{
+    TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
+    if (!g_hasResyncCam) return false;
+    if (outPos) memcpy(outPos, g_resyncCamPos, sizeof(g_resyncCamPos));
+    if (outLook) memcpy(outLook, g_resyncCamLook, sizeof(g_resyncCamLook));
+    g_hasResyncCam = false;
+    return true;
+}
+
+void TwoStates_ClearPreResyncCamera()
+{
+    TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
+    g_hasResyncCam = false;
+}
+
+static void LogAppliedCoopCamera(int kind, const float pos[3], const float look[3],
+                                 bool isHost, bool twoStates)
+{
+    if (kind == PENDING_CAM_RESYNC) {
+        Logf("republicmp  CAMERA: restored pre-resync view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
+             pos[0], pos[1], pos[2], look[0], look[1], look[2]);
+    } else if (kind == PENDING_CAM_SAVED_HOST) {
+        Logf("republicmp  CAMERA: restored saved Host view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
+             pos[0], pos[1], pos[2], look[0], look[1], look[2]);
+    } else if (kind == PENDING_CAM_SAVED_CLIENT) {
+        Logf("republicmp  CAMERA: restored saved Client view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
+             pos[0], pos[1], pos[2], look[0], look[1], look[2]);
+    } else if (kind == PENDING_CAM_INITIAL_FRAMING) {
+        Logf("republicmp  CAMERA: applied initial %s framing (mode=%s)",
+             isHost ? "Host (West)" : "Client (East)", twoStates ? "TwoStates" : "OneState");
+    }
+}
+
 void TwoStates_TickPendingCameraRestore()
 {
-    if (!g_pendingCamRestore.active) return;
+    if (!g_pendingCamRestoreActive.load(std::memory_order_acquire)) return;
     if (!SaveSync_IsWorldLoaded() || Determinism_WorldLoading()) return;
 
-    if (g_pendingCamRestore.framesRemaining > 0) {
-        TwoStates_ApplyCameraView(g_pendingCamRestore.pos, g_pendingCamRestore.look);
-        --g_pendingCamRestore.framesRemaining;
+    PendingCameraRestore snap = {};
+    {
+        TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
+        if (!g_pendingCamRestore.active) {
+            g_pendingCamRestoreActive.store(false, std::memory_order_release);
+            return;
+        }
+        snap = g_pendingCamRestore;
     }
 
-    ++g_pendingCamRestore.checkFrameCounter;
-    if (g_pendingCamRestore.checkFrameCounter >= 60) {
+    float appliedPos[3] = { snap.pos[0], snap.pos[1], snap.pos[2] };
+    float appliedLook[3] = { snap.look[0], snap.look[1], snap.look[2] };
+    bool didInitialFraming = false;
+    bool didApply = false;
+    if (snap.framesRemaining > 0) {
+        if (snap.needsInitialFraming) {
+            TwoStates_ApplyInitialFraming(snap.framingIsHost, snap.framingTwoStates,
+                                          appliedPos, appliedLook);
+            didInitialFraming = true;
+        } else {
+            TwoStates_ApplyCameraView(appliedPos, appliedLook);
+        }
+        didApply = true;
+    }
+
+    bool doFrame60Log = false;
+    float checkTargetPos[3] = {};
+    {
+        TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
+        if (!g_pendingCamRestore.active || g_pendingCamRestore.generation != snap.generation) {
+            return;
+        }
+        if (didInitialFraming) {
+            memcpy(g_pendingCamRestore.pos, appliedPos, sizeof(g_pendingCamRestore.pos));
+            memcpy(g_pendingCamRestore.look, appliedLook, sizeof(g_pendingCamRestore.look));
+            g_pendingCamRestore.needsInitialFraming = false;
+        }
+        if (didApply && g_pendingCamRestore.framesRemaining > 0) {
+            --g_pendingCamRestore.framesRemaining;
+            g_pendingCamRestore.appliedFirstFrame = true;
+        }
+        ++g_pendingCamRestore.checkFrameCounter;
+        if (g_pendingCamRestore.checkFrameCounter >= 60) {
+            memcpy(checkTargetPos, g_pendingCamRestore.pos, sizeof(checkTargetPos));
+            g_pendingCamRestore.active = false;
+            g_pendingCamRestoreActive.store(false, std::memory_order_release);
+            doFrame60Log = true;
+        }
+    }
+
+    if (didApply && !snap.appliedFirstFrame) {
+        LogAppliedCoopCamera(snap.kind, appliedPos, appliedLook,
+                             snap.framingIsHost, snap.framingTwoStates);
+    }
+
+    if (doFrame60Log) {
         float curPos[3] = {};
         float curLook[3] = {};
         if (TwoStates_GetCameraView(curPos, curLook)) {
-            float dx = curPos[0] - g_pendingCamRestore.pos[0];
-            float dy = curPos[1] - g_pendingCamRestore.pos[1];
-            float dz = curPos[2] - g_pendingCamRestore.pos[2];
+            float dx = curPos[0] - checkTargetPos[0];
+            float dy = curPos[1] - checkTargetPos[1];
+            float dz = curPos[2] - checkTargetPos[2];
             float dist = sqrtf(dx * dx + dy * dy + dz * dz);
             Logf("republicmp  CAMERA: post-load check frame 60 (curPos=[%.1f, %.1f, %.1f], targetPos=[%.1f, %.1f, %.1f], diff=%.2f)",
                  curPos[0], curPos[1], curPos[2],
-                 g_pendingCamRestore.pos[0], g_pendingCamRestore.pos[1], g_pendingCamRestore.pos[2],
+                 checkTargetPos[0], checkTargetPos[1], checkTargetPos[2],
                  dist);
         }
-        g_pendingCamRestore.active = false;
     }
 }
 
 bool TwoStates_GetPendingCameraRestoreForTest(float outPos[3], float outLook[3], int* outRemaining, int* outFrameCount)
 {
+    TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
     if (outPos) memcpy(outPos, g_pendingCamRestore.pos, sizeof(g_pendingCamRestore.pos));
     if (outLook) memcpy(outLook, g_pendingCamRestore.look, sizeof(g_pendingCamRestore.look));
     if (outRemaining) *outRemaining = g_pendingCamRestore.framesRemaining;
@@ -445,6 +581,7 @@ bool TwoStates_GetPendingCameraRestoreForTest(float outPos[3], float outLook[3],
 
 bool TwoStates_HasCapturedResyncCamera()
 {
+    TsmScopedCsLock lock(&g_camRestoreLockOnce, &g_camRestoreLock);
     return g_hasResyncCam;
 }
 
@@ -1358,7 +1495,7 @@ static void DrawToastsOverlay(ImDrawList* dl, const ImVec2& displaySize)
 
 void TwoStates_DrawOverlay()
 {
-    TwoStates_TickPendingCameraRestore();
+    // Pending post-load camera restore ticks once per PresentFrame() before ImGui init.
     if (!ImGui::GetCurrentContext()) return;
 
     const bool inCoop = g_inSession || SaveSync_IsBusy() || SaveSync_IsWaitingLobbyActive();

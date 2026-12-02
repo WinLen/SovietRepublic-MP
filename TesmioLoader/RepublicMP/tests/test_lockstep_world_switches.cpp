@@ -4,6 +4,7 @@
 
 #include "test_harness.h"
 #include <limits>
+#include <mutex>
 
 // ---------------------------------------------------------------------------
 // Test 7: BuildingSwitches Exclusions (Invariant #12), Lockstep Commands & SaveZip
@@ -2528,6 +2529,7 @@ struct ScopedV186UniversalHook {
 };
 
 static std::string g_v186CapturedLog;
+static std::mutex g_v186LogMutex;
 
 static void V186_LogSink(const char* fmt, ...)
 {
@@ -2536,6 +2538,7 @@ static void V186_LogSink(const char* fmt, ...)
     va_start(ap, fmt);
     _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
     va_end(ap);
+    std::lock_guard<std::mutex> lk(g_v186LogMutex);
     g_v186CapturedLog.append(buf);
     g_v186CapturedLog.push_back('\n');
 }
@@ -2543,12 +2546,16 @@ static void V186_LogSink(const char* fmt, ...)
 struct ScopedV186LogCapture {
     explicit ScopedV186LogCapture()
     {
-        g_v186CapturedLog.clear();
+        {
+            std::lock_guard<std::mutex> lk(g_v186LogMutex);
+            g_v186CapturedLog.clear();
+        }
         g_mockHost.log = &V186_LogSink;
     }
     ~ScopedV186LogCapture()
     {
         g_mockHost.log = &MockHost_Log;
+        std::lock_guard<std::mutex> lk(g_v186LogMutex);
         g_v186CapturedLog.clear();
     }
 };
@@ -3076,6 +3083,386 @@ static bool SubTest_V189_C3dMeshRenderCrashGuard()
     return true;
 }
 
+extern bool RepublicMP_ReadExePeInfo(const BYTE* exeBase, uint32_t* outStamp, uint32_t* outSizeOfImage);
+extern bool RepublicMP_IsExePeSupported(bool hasValidPe, uint32_t peTimeDateStamp, uint32_t peSizeOfImage);
+extern bool RepublicMP_ShouldProceedWithStartup(bool peSupported, bool okUniversal);
+extern void RepublicMP_BindForTest(const TsmHost* host);
+extern "C" int TsmPluginStart(void);
+
+static int g_v1814InlineHookAttempts = 0;
+static int V1814_FailInlineHook(void*, void*, void**, const unsigned char*, size_t, const char*)
+{
+    ++g_v1814InlineHookAttempts;
+    return 0;
+}
+
+static void WriteSyntheticPe64(BYTE* buf, LONG lfanew, uint16_t optMagic, uint32_t stamp, uint32_t sizeOfImage)
+{
+    memset(buf, 0, 0x400);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(buf);
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = lfanew;
+    if (lfanew >= static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) && lfanew <= 0x200) {
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(buf + lfanew);
+        nt->Signature = IMAGE_NT_SIGNATURE;
+        nt->FileHeader.TimeDateStamp = stamp;
+        nt->OptionalHeader.Magic = optMagic;
+        nt->OptionalHeader.SizeOfImage = sizeOfImage;
+    }
+}
+
+static bool SubTest_V1814_UnsupportedBuildStartupGuard()
+{
+    ResetMockWorldMemory();
+
+    // 1. PE parser validation (null, blank, out-of-range e_lfanew, 32-bit, old pirated, small image, v1.2.0.9)
+    uint32_t stamp = 1u, imgSize = 1u;
+    TEST_CHECK(!RepublicMP_ReadExePeInfo(nullptr, &stamp, &imgSize));
+    TEST_CHECK(stamp == 0u && imgSize == 0u);
+
+    std::vector<BYTE> peBuf(0x400, 0);
+    TEST_CHECK(!RepublicMP_ReadExePeInfo(peBuf.data(), &stamp, &imgSize));
+
+    WriteSyntheticPe64(peBuf.data(), 0x2000, IMAGE_NT_OPTIONAL_HDR64_MAGIC, 0x6B05A574u, 0xAE9000u);
+    TEST_CHECK(!RepublicMP_ReadExePeInfo(peBuf.data(), &stamp, &imgSize));
+
+    WriteSyntheticPe64(peBuf.data(), 0x80, IMAGE_NT_OPTIONAL_HDR32_MAGIC, 0x6B05A574u, 0xAE9000u);
+    TEST_CHECK(!RepublicMP_ReadExePeInfo(peBuf.data(), &stamp, &imgSize));
+
+    // Exact production pirated/old build from DESKTOP-DHHLF54 (0x694042F9)
+    WriteSyntheticPe64(peBuf.data(), 0x80, IMAGE_NT_OPTIONAL_HDR64_MAGIC, 0x694042F9u, 0x900000u);
+    TEST_CHECK(RepublicMP_ReadExePeInfo(peBuf.data(), &stamp, &imgSize));
+    TEST_CHECK(stamp == 0x694042F9u && imgSize == 0x900000u);
+    TEST_CHECK(!RepublicMP_IsExePeSupported(true, stamp, imgSize));
+
+    // Supported timestamp but SizeOfImage too small for 0xA9EF50
+    TEST_CHECK(!RepublicMP_IsExePeSupported(true, 0x6B05A574u, 0x900000u));
+    TEST_CHECK(!RepublicMP_IsExePeSupported(false, 0x6B05A574u, 0xAE9000u));
+    TEST_CHECK(RepublicMP_IsExePeSupported(true, 0x6B05A574u, 0xAE9000u));
+
+    TEST_CHECK(!RepublicMP_ShouldProceedWithStartup(false, false));
+    TEST_CHECK(!RepublicMP_ShouldProceedWithStartup(false, true));
+    TEST_CHECK(!RepublicMP_ShouldProceedWithStartup(true, false));
+    TEST_CHECK(RepublicMP_ShouldProceedWithStartup(true, true));
+
+    // 2. Live TsmPluginStart() guard tests without leaking handles or launching PresentHookThread
+    ScopedV186LogCapture logCap;
+    TsmHost startHost = g_mockHost;
+    startHost.log = &V186_LogSink;
+    startHost.installInlineHook = &V1814_FailInlineHook;
+    struct ScopedMainBindRestore {
+        ~ScopedMainBindRestore() { RepublicMP_BindForTest(&g_mockHost); }
+    } bindRestore;
+    RepublicMP_BindForTest(&startHost);
+
+    // Case A: Unsupported PE build -> abort BEFORE any inline hook or PresentHookThread
+    WriteSyntheticPe64(g_mockExeBuffer, 0x80, IMAGE_NT_OPTIONAL_HDR64_MAGIC, 0x694042F9u, 0x900000u);
+    g_v1814InlineHookAttempts = 0;
+    g_v186CapturedLog.clear();
+    TEST_CHECK(TsmPluginStart() == 1);
+    TEST_CHECK(g_v1814InlineHookAttempts == 0);
+    TEST_CHECK(g_v186CapturedLog.find("UNSUPPORTED GAME BUILD") != std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find("present hook thread started") == std::string::npos);
+
+    // Case B: Matching PE build but universal hook fails -> abort after 1 hook attempt, no PresentHookThread
+    WriteSyntheticPe64(g_mockExeBuffer, 0x80, IMAGE_NT_OPTIONAL_HDR64_MAGIC, 0x6B05A574u, 0xAE9000u);
+    g_v1814InlineHookAttempts = 0;
+    g_v186CapturedLog.clear();
+    TEST_CHECK(TsmPluginStart() == 1);
+    TEST_CHECK(g_v1814InlineHookAttempts == 1);
+    TEST_CHECK(g_v186CapturedLog.find("CRITICAL HOOK FAILED") != std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find("present hook thread started") == std::string::npos);
+
+    return true;
+}
+
+static bool SubTest_V1814_DeferredCameraRestoreAndThreadSafety()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> mockCamMgr(CAM_MGR_STRUCT_BYTES, 0);
+    *reinterpret_cast<BYTE**>(world + WORLD_CAMERA_MGR_PTR_OFF) = mockCamMgr.data();
+    struct ScopedCamCleanup {
+        BYTE* w;
+        ~ScopedCamCleanup()
+        {
+            *reinterpret_cast<BYTE**>(w + WORLD_CAMERA_MGR_PTR_OFF) = nullptr;
+            TwoStates_OnSessionEnded();
+        }
+    } cleanup{ world };
+
+    double initRub[2] = { 500000.0, 500000.0 };
+    double initUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+
+    // Seed sentinel camera & dirty camMgr state (representing half-initialized load state)
+    const float sentinelPos[3]  = { 11.0f, 22.0f, 33.0f };
+    const float sentinelLook[3] = { 44.0f, 55.0f, 66.0f };
+    TEST_CHECK(TwoStates_ApplyCameraView(sentinelPos, sentinelLook));
+    mockCamMgr[CAM_MGR_FOLLOW_ACTIVE_OFF] = 1u;
+
+    // 1. Deferred Host saved camera restore (exact TseltumTST crash path)
+    const float savedHostPos[3]  = { 3436.2f, 154.6f, -994.7f };
+    const float savedHostLook[3] = { 3583.8f, -205.1f, -1309.1f };
+    TwoStates_SetSavedCameraForTest(1, savedHostPos, savedHostLook);
+
+    // World is still loading (road network ptr == 0, load trigger == 1)
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E760) = 0;
+    *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 1;
+
+    ScopedV186LogCapture logCap;
+    TwoStates_ScheduleCameraRestoreForTest(true);
+
+    // Loader thread MUST NOT have mutated C3D_CAMERA or camMgr!
+    float curPos[3] = {}, curLook[3] = {};
+    TEST_CHECK(TwoStates_GetCameraView(curPos, curLook));
+    TEST_CHECK_NEAR(curPos[0], sentinelPos[0], 1e-3f);
+    TEST_CHECK_NEAR(curPos[2], sentinelPos[2], 1e-3f);
+    TEST_CHECK(mockCamMgr[CAM_MGR_FOLLOW_ACTIVE_OFF] == 1u);
+    TEST_CHECK(g_v186CapturedLog.find("deferred saved Host view restore") != std::string::npos);
+
+    int rem = -1, cnt = -1;
+    float pendPos[3] = {}, pendLook[3] = {};
+    TEST_CHECK(TwoStates_GetPendingCameraRestoreForTest(pendPos, pendLook, &rem, &cnt));
+    TEST_CHECK(rem == 10 && cnt == 0);
+    TEST_CHECK_NEAR(pendPos[0], savedHostPos[0], 1e-2f);
+
+    // Ticking while world is still loading must remain a no-op
+    TwoStates_TickPendingCameraRestore();
+    TEST_CHECK(TwoStates_GetCameraView(curPos, curLook));
+    TEST_CHECK_NEAR(curPos[0], sentinelPos[0], 1e-3f);
+    TEST_CHECK(TwoStates_GetPendingCameraRestoreForTest(nullptr, nullptr, &rem, &cnt));
+    TEST_CHECK(rem == 10 && cnt == 0);
+
+    // Mark world loaded -> first render-thread tick applies camera & clears camMgr snapback
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E760) = 1;
+    *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    g_v186CapturedLog.clear();
+    TwoStates_TickPendingCameraRestore();
+    TEST_CHECK(TwoStates_GetCameraView(curPos, curLook));
+    TEST_CHECK_NEAR(curPos[0], savedHostPos[0], 1e-2f);
+    TEST_CHECK_NEAR(curLook[2], savedHostLook[2], 1e-2f);
+    TEST_CHECK(mockCamMgr[CAM_MGR_FOLLOW_ACTIVE_OFF] == 0u);
+    TEST_CHECK(g_v186CapturedLog.find("CAMERA: restored saved Host view") != std::string::npos);
+    TEST_CHECK(TwoStates_GetPendingCameraRestoreForTest(nullptr, nullptr, &rem, &cnt));
+    TEST_CHECK(rem == 9 && cnt == 1);
+
+    // Frame 2 must not spam the restored log line again
+    g_v186CapturedLog.clear();
+    TwoStates_TickPendingCameraRestore();
+    TEST_CHECK(g_v186CapturedLog.find("CAMERA: restored saved Host view") == std::string::npos);
+    TEST_CHECK(TwoStates_GetPendingCameraRestoreForTest(nullptr, nullptr, &rem, &cnt));
+    TEST_CHECK(rem == 8 && cnt == 2);
+
+    // 1b. Direct TwoStates_OnAnyWorldLoaded(true) production path (exact TseltumTST load-thread path):
+    // must schedule deferred camera restore without mutating C3D_CAMERA or camMgr.
+    {
+        std::filesystem::path deferDir = std::filesystem::path(g_mockBaseDir) / "media_soviet" / "save" / "v1814_defer_cam";
+        std::error_code ec;
+        std::filesystem::remove_all(deferDir, ec);
+        std::filesystem::create_directories(deferDir, ec);
+
+        TwoStates_SetSavedCameraForTest(1, savedHostPos, savedHostLook);
+        TEST_CHECK(TwoStates_ApplyCameraView(savedHostPos, savedHostLook));
+        TEST_CHECK(TwoStates_WriteSaveMetaToDir(deferDir.string().c_str()));
+
+        // Reset live camera back to sentinel and mark camMgr dirty before simulating world load
+        TEST_CHECK(TwoStates_ApplyCameraView(sentinelPos, sentinelLook));
+        mockCamMgr[CAM_MGR_FOLLOW_ACTIVE_OFF] = 1u;
+        *reinterpret_cast<BYTE*>(g_mockExeBuffer + TERRAIN_FLAG_DAT_RVA) = 0;
+        strncpy_s(reinterpret_cast<char*>(g_mockExeBuffer + SAVE_NAME_DAT_RVA), 128, "save\\v1814_defer_cam", _TRUNCATE);
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E760) = 0;
+        *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 1;
+
+        TwoStates_OnAnyWorldLoaded(true);
+
+        // Camera and camMgr MUST still hold sentinel values until post-load render tick
+        TEST_CHECK(TwoStates_GetCameraView(curPos, curLook));
+        TEST_CHECK_NEAR(curPos[0], sentinelPos[0], 1e-3f);
+        TEST_CHECK(mockCamMgr[CAM_MGR_FOLLOW_ACTIVE_OFF] == 1u);
+
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E760) = 1;
+        *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+        TwoStates_TickPendingCameraRestore();
+        TEST_CHECK(TwoStates_GetCameraView(curPos, curLook));
+        TEST_CHECK_NEAR(curPos[0], savedHostPos[0], 0.05f);
+        TEST_CHECK(mockCamMgr[CAM_MGR_FOLLOW_ACTIVE_OFF] == 0u);
+
+        std::filesystem::remove_all(deferDir, ec);
+    }
+
+    // 2. Deferred initial framing (no saved camera -> must not touch camera until main-thread tick)
+    TEST_CHECK(TwoStates_ApplyCameraView(sentinelPos, sentinelLook));
+    TwoStates_ScheduleCameraRestoreForTest(false); // Client has no saved cam2
+    TEST_CHECK(TwoStates_GetCameraView(curPos, curLook));
+    TEST_CHECK_NEAR(curPos[0], sentinelPos[0], 1e-3f);
+
+    TwoStates_TickPendingCameraRestore();
+    TEST_CHECK(TwoStates_GetCameraView(curPos, curLook));
+    TEST_CHECK_NEAR(curPos[0], 80.0f, 1e-2f);
+    TEST_CHECK_NEAR(curLook[0], 450.0f, 1e-2f);
+
+    // 3. Concurrent loader-thread schedule/clear vs render-thread tick: zero torn (pos, look) pairs
+    TwoStates_BeforeAnyWorldLoad();
+    const float pairAPos[3]  = { -1500.0f, 200.0f,  300.0f };
+    const float pairALook[3] = { -1900.0f,  40.0f,  500.0f };
+    const float pairBPos[3]  = {  2500.0f, 220.0f, -400.0f };
+    const float pairBLook[3] = {  2900.0f,  50.0f, -600.0f };
+    TwoStates_SetSavedCameraForTest(1, pairAPos, pairALook);
+    TwoStates_SetSavedCameraForTest(2, pairBPos, pairBLook);
+
+    std::atomic<bool> tornDetected{ false };
+    std::atomic<bool> stopReader{ false };
+    std::thread loaderThread([&]() {
+        for (int i = 0; i < 300; ++i) {
+            if ((i % 7) == 0) {
+                TwoStates_BeforeAnyWorldLoad();
+            } else {
+                TwoStates_ScheduleCameraRestoreForTest((i & 1) == 0);
+            }
+        }
+        stopReader.store(true, std::memory_order_release);
+    });
+
+    while (!stopReader.load(std::memory_order_acquire)) {
+        float p[3] = {}, l[3] = {};
+        if (TwoStates_GetPendingCameraRestoreForTest(p, l, nullptr, nullptr)) {
+            const bool matchA = (fabsf(p[0] - pairAPos[0]) < 0.1f && fabsf(l[0] - pairALook[0]) < 0.1f);
+            const bool matchB = (fabsf(p[0] - pairBPos[0]) < 0.1f && fabsf(l[0] - pairBLook[0]) < 0.1f);
+            if (!matchA && !matchB) {
+                tornDetected.store(true, std::memory_order_release);
+            }
+        }
+        TwoStates_TickPendingCameraRestore();
+    }
+    loaderThread.join();
+    TEST_CHECK(!tornDetected.load(std::memory_order_acquire));
+
+    return true;
+}
+
+static std::string ExtractLogLineContaining(const std::string& log, const std::string& needle)
+{
+    const size_t pos = log.find(needle);
+    if (pos == std::string::npos) return {};
+    const size_t end = log.find('\n', pos);
+    return (end == std::string::npos) ? log.substr(pos) : log.substr(pos, end - pos);
+}
+
+static void InitSingleResourceSlot(const char* resName, float amount,
+                                   std::vector<BYTE>& outEntry, std::vector<BYTE>& outSlot)
+{
+    outEntry.assign(0x10, 0);
+    *reinterpret_cast<const char**>(outEntry.data() + 0x00) = resName;
+    *reinterpret_cast<float*>(outEntry.data() + 0x08) = amount;
+    outSlot.assign(BLD_STORAGE_SLOT_SIZE, 0);
+    *reinterpret_cast<BYTE**>(outSlot.data() + 0x00) = outEntry.data();
+    *reinterpret_cast<BYTE**>(outSlot.data() + 0x08) = outEntry.data() + outEntry.size();
+    *reinterpret_cast<BYTE**>(outSlot.data() + 0x10) = outEntry.data() + outEntry.size();
+}
+
+static void AttachSingleSlotToBuilding(BYTE* bld, std::vector<BYTE>& slot)
+{
+    *reinterpret_cast<BYTE**>(bld + BLD_STORAGE_OFFSET + 0x00) = slot.data();
+    *reinterpret_cast<BYTE**>(bld + BLD_STORAGE_OFFSET + 0x08) = slot.data() + slot.size();
+    *reinterpret_cast<BYTE**>(bld + BLD_STORAGE_OFFSET + 0x10) = slot.data() + slot.size();
+}
+
+static bool SubTest_V1814_DesyncDumpBldBucketsOver256()
+{
+    ResetMockWorldMemory();
+    StateHash_Bind(&g_mockHost);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    ScopedV186LogCapture logCap;
+
+    std::vector<BYTE> btype(0x400, 0);
+    *reinterpret_cast<int*>(btype.data() + BLD_TYPE_CAT_OFF) = 12;
+
+    static const char kSteelRes[] = "steel";
+    constexpr int kNumBlds = 500;
+    std::vector<std::vector<BYTE>> blds(kNumBlds, std::vector<BYTE>(BUILDING_STRUCT_BYTES, 0));
+    std::vector<BYTE*> bldPtrs(kNumBlds, nullptr);
+    std::vector<BYTE*> dummyWorkers(2, nullptr);
+
+    for (int i = 0; i < kNumBlds; ++i) {
+        BYTE* b = blds[static_cast<size_t>(i)].data();
+        *reinterpret_cast<int*>(b + 0x00) = 1000 + i;
+        *reinterpret_cast<BYTE**>(b + BLD_TYPE_OFFSET) = btype.data();
+        *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        // First 300 buildings are active (workers=2) so primary cap=256 is exhausted inside 0..255
+        if (i < 300) {
+            WriteMockVectorHeader(b + BLD_WORKERS_OFFSET, dummyWorkers);
+        }
+        bldPtrs[static_cast<size_t>(i)] = b;
+    }
+
+    // Building i=400 (past index 256!) holds non-empty storage: steel=10.0
+    std::vector<BYTE> storEntries400;
+    std::vector<BYTE> storSlots400;
+    InitSingleResourceSlot(kSteelRes, 10.0f, storEntries400, storSlots400);
+    AttachSingleSlotToBuilding(blds[400].data(), storSlots400);
+
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+
+    g_v186CapturedLog.clear();
+    StateHash_LogDesyncBreakdown("bld-storage ", 300);
+    const std::string log1 = g_v186CapturedLog;
+
+    // Must cover all 4 buckets (0..127, 128..255, 256..383, 384..499) AND dump storage building i=400
+    const std::string b0_1 = ExtractLogLineContaining(log1, "DESYNC_DUMP[bld_bucket] t=300 range=0..127 ");
+    const std::string b1_1 = ExtractLogLineContaining(log1, "DESYNC_DUMP[bld_bucket] t=300 range=128..255 ");
+    const std::string b2_1 = ExtractLogLineContaining(log1, "DESYNC_DUMP[bld_bucket] t=300 range=256..383 ");
+    const std::string b3_1 = ExtractLogLineContaining(log1, "DESYNC_DUMP[bld_bucket] t=300 range=384..499 ");
+    TEST_CHECK(!b0_1.empty() && !b1_1.empty() && !b2_1.empty() && !b3_1.empty());
+    TEST_CHECK(log1.find("DESYNC_DUMP[bld] t=300 i=400 id=1400 ") != std::string::npos);
+    TEST_CHECK(log1.find("stor=[steel=10.000]") != std::string::npos);
+    TEST_CHECK(log1.find("DESYNC_DUMP[bld_sum] t=300 total=500 dumped=257 ") != std::string::npos);
+
+    // Mutate storage at i=400 -> ONLY bucket 384..499 changes; buckets 0..383 stay identical
+    *reinterpret_cast<float*>(storEntries400.data() + 0x08) = 12.5f;
+    g_v186CapturedLog.clear();
+    StateHash_LogDesyncBreakdown("bld-storage ", 300);
+    const std::string log2 = g_v186CapturedLog;
+
+    const std::string b0_2 = ExtractLogLineContaining(log2, "DESYNC_DUMP[bld_bucket] t=300 range=0..127 ");
+    const std::string b1_2 = ExtractLogLineContaining(log2, "DESYNC_DUMP[bld_bucket] t=300 range=128..255 ");
+    const std::string b2_2 = ExtractLogLineContaining(log2, "DESYNC_DUMP[bld_bucket] t=300 range=256..383 ");
+    const std::string b3_2 = ExtractLogLineContaining(log2, "DESYNC_DUMP[bld_bucket] t=300 range=384..499 ");
+    TEST_CHECK(b0_1 == b0_2 && b1_1 == b1_2 && b2_1 == b2_2);
+    TEST_CHECK(b3_1 != b3_2);
+    TEST_CHECK(log2.find("stor=[steel=12.500]") != std::string::npos);
+
+    // Overflow cap test: give buildings 256..499 non-empty storage (>128 overflow) and mutate i=490
+    std::vector<BYTE> sharedStorEntry;
+    std::vector<BYTE> sharedStorSlot;
+    InitSingleResourceSlot(kSteelRes, 5.0f, sharedStorEntry, sharedStorSlot);
+
+    std::vector<BYTE> storEntry490;
+    std::vector<BYTE> storSlot490;
+    InitSingleResourceSlot(kSteelRes, 20.0f, storEntry490, storSlot490);
+
+    for (int i = 256; i < kNumBlds; ++i) {
+        AttachSingleSlotToBuilding(blds[static_cast<size_t>(i)].data(),
+                                   (i == 490) ? storSlot490 : sharedStorSlot);
+    }
+
+    g_v186CapturedLog.clear();
+    StateHash_LogDesyncBreakdown("bld-storage ", 301);
+    const std::string log3 = g_v186CapturedLog;
+    const std::string b3_3 = ExtractLogLineContaining(log3, "DESYNC_DUMP[bld_bucket] t=301 range=384..499 ");
+    TEST_CHECK(log3.find("DESYNC_DUMP[bld_sum] t=301 total=500 dumped=384 ") != std::string::npos);
+
+    *reinterpret_cast<float*>(storEntry490.data() + 0x08) = 21.0f;
+    g_v186CapturedLog.clear();
+    StateHash_LogDesyncBreakdown("bld-storage ", 301);
+    const std::string log4 = g_v186CapturedLog;
+    const std::string b3_4 = ExtractLogLineContaining(log4, "DESYNC_DUMP[bld_bucket] t=301 range=384..499 ");
+    TEST_CHECK(!b3_3.empty() && !b3_4.empty() && b3_3 != b3_4);
+
+    return true;
+}
+
 bool Test_V189DesyncAndCrashFixes()
 {
     printf("    [V189-1: BuildSync curve/aux normalization, pickModes[1] order & 0x320 HUD buttons] ...\n"); fflush(stdout);
@@ -3089,6 +3476,15 @@ bool Test_V189DesyncAndCrashFixes()
 
     printf("    [V189-4: H_C3dMeshRender IAT null submesh array crash guard] ...\n"); fflush(stdout);
     if (!SubTest_V189_C3dMeshRenderCrashGuard()) return false;
+
+    printf("    [V1814-1: Unsupported EXE PE & critical hook startup guard] ...\n"); fflush(stdout);
+    if (!SubTest_V1814_UnsupportedBuildStartupGuard()) return false;
+
+    printf("    [V1814-2: Deferred post-load camera restore & thread-safe handoff] ...\n"); fflush(stdout);
+    if (!SubTest_V1814_DeferredCameraRestoreAndThreadSafety()) return false;
+
+    printf("    [V1814-3: DESYNC_DUMP[bld_bucket] >256 full-map coverage & storage overflow] ...\n"); fflush(stdout);
+    if (!SubTest_V1814_DesyncDumpBldBucketsOver256()) return false;
 
     return true;
 }

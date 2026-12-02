@@ -111,3 +111,16 @@ void ModSync_RestoreWorkshopMgrForTest(void* mgrPtr, int* ioHiddenTail);
 void ModSync_SetTestSessionFilter(bool active, const uint64_t* allowedIds, int count);
 void ModSync_SetDownloadStateForTest(int totalCount, int completedCount, bool active);
 
+// Masks engine DLC ownership bytes (0x9E0838..0x9E083C, dlc1..dlc5) to the session's common DLC
+// bitmask before LoadWorld builds building/vehicle catalogs, and restores original bytes when
+// leaving co-op or when both sides own identical DLCs.
+bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clientMask, bool sessionActive);
+void ModSync_RestoreSessionDlcMask(BYTE* exeBase);
+void ModSync_ResetDlcMaskCacheForTest();
+
+// Clears stale New-Game Early Start year mode (WORLD + 0xD98, modes 3..6 = 1930/1940/1950/1920
+// or custom > 1000) to the engine's fresh-launch default (1) before loading a save
+// (TERRAIN_FLAG_DAT_RVA == 0), preventing DailyPriceUpdate (0x31A275) from re-multiplying
+// saved rubPrices/usdPrices/money by 0.40/0.60/0.85/0.35 on reload.
+bool ModSync_SanitizeEarlyStartYearOnSaveLoad(BYTE* exeBase);
+

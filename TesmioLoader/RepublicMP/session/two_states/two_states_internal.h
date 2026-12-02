@@ -98,12 +98,26 @@ struct StateEngineVehLicenses {
     bool loadedFromMeta = false;
 };
 
+enum PendingCameraKind : int {
+    PENDING_CAM_NONE            = 0,
+    PENDING_CAM_RESYNC          = 1,
+    PENDING_CAM_SAVED_HOST      = 2,
+    PENDING_CAM_SAVED_CLIENT    = 3,
+    PENDING_CAM_INITIAL_FRAMING = 4,
+};
+
 struct PendingCameraRestore {
-    volatile bool active;
+    bool active;
+    bool needsInitialFraming;
+    bool framingIsHost;
+    bool framingTwoStates;
+    bool appliedFirstFrame;
+    int kind;
     float pos[3];
     float look[3];
     int framesRemaining;
     int checkFrameCounter;
+    uint64_t generation;
 };
 
 struct StateEconScalars {
@@ -243,10 +257,6 @@ extern float g_savedCam1Look[3];
 extern bool g_hasSavedCam2;
 extern float g_savedCam2Pos[3];
 extern float g_savedCam2Look[3];
-extern PendingCameraRestore g_pendingCamRestore;
-extern bool g_hasResyncCam;
-extern float g_resyncCamPos[3];
-extern float g_resyncCamLook[3];
 extern bool g_localPingActive;
 extern CollisionTerrainHeightFn g_collisionTerrainHeight;
 
@@ -439,6 +449,14 @@ void ParseOrbitOwners(const std::string& val);
 // Owned by two_states_overlay.cpp
 void ResetSavedCameraState();
 bool IsValidCameraPair(const float pos[3], const float look[3]);
+void TwoStates_ClearPendingCameraRestore();
+void TwoStates_SchedulePendingCameraRestore(int kind, const float pos[3], const float look[3],
+                                            bool needsInitialFraming, bool framingIsHost,
+                                            bool framingTwoStates, bool alreadyAppliedFirstFrame);
+void TwoStates_ComputeInitialFramingFallback(bool isHost, bool isTwoStates,
+                                             float outPos[3], float outLook[3]);
+bool TwoStates_ConsumePreResyncCamera(float outPos[3], float outLook[3]);
+void TwoStates_ClearPreResyncCamera();
 
 // Owned by two_states_persistence.cpp
 void SafeWriteWorldMoney(double rub, double usd);

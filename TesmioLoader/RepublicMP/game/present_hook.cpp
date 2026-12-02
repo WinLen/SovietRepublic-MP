@@ -151,6 +151,7 @@ static HRESULT PresentFrame(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     SettingsSync_Tick(); // building window settings: send local changes, apply received ones
     RoadSync_Tick(); // apply infrastructure received over the network
     LocalBuilds_Tick(); // drag state, captured commits, F9 debug spawn
+    TwoStates_TickPendingCameraRestore(); // apply deferred post-load camera view safely on render thread
 
     ImGuiHook_EnsureInit(pSwapChain); // one-time: grabs device/hwnd, sets up ImGui + WndProc hook
     ImGuiHook_NewFrameAndRender();    // draws the overlay on top of the game's own frame

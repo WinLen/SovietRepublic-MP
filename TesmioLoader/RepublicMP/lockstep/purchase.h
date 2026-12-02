@@ -75,6 +75,11 @@ BYTE* Purchase_FindVehicleTypeByScriptName(BYTE* world, const char* scriptName);
 // Normalizes path separators to '/', converts ASCII to lowercase, and strips leading "media_soviet/".
 void NormalizeVehicleScriptName(const char* src, char* out, size_t outSize);
 
+// Authoritative co-op vehicle DLC check: validates +0x200 (with shadow_/shadow_g_/MIRRORZ_ prefix
+// stripping), +0x000 folder path, +0x9CF4 engine DLC index (1..5), coupled trailers (+0x7C58),
+// and rocket stage parts (+0x9F60) against the session's negotiated common DLC bitmask.
+bool Purchase_CheckVehicleDlcAllowed(const void* vehicleTypePtr);
+
 // Pure sound-key selection matching SOVIET64.exe v1.2.0.9 (0x852EE5..0x85302E).
 const char* Purchase_SelectSoundKey(unsigned kind, unsigned cat, bool isElectricRail,
                                     bool isPropPlane, bool isTramTagged);

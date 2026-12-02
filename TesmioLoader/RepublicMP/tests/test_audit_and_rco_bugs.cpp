@@ -6,6 +6,7 @@
 //   - Hotfix v1.7.1 (#60) and RCO Rail Construction fixes (#61)
 
 #include "test_harness.h"
+#include "../world_sync/view_list_scope.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include <cmath>
@@ -2881,6 +2882,469 @@ static bool SubTest_A7_Bug7_GameRulesRebuildStorages()
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v1.8.14 Networks Desync Fixes: Hover Demolish, Drag-Cancel/Upgrade & Mode 12
+// ---------------------------------------------------------------------------
+
+struct V1814RoadMockState {
+    int fc040Calls = 0;
+    int fcaf0Calls = 0;
+    int commitCalls = 0;
+    int shiftCancelCalls = 0;
+    BYTE* tempStartNode = nullptr;
+    BYTE* tempEndNode = nullptr;
+    int fcaf0Mode = 0; // 0: leave gate=0, 1: set gate=1 with empty seg/node, 2: set gate=1 with seg+range
+    int lastCommitOldType = 0;
+    __int64 lastCommitUpgNode = 0;
+    __int64 lastCommitUpgSeg = 0;
+    int lastCommitRangeStart = 0;
+    int lastCommitRangeEnd = 0;
+    unsigned char lastCommitGate = 0;
+    unsigned char lastCommitEndAttached = 0;
+    __int64 lastCommitField740 = 0;
+    unsigned char lastCommitKeyByte = 0;
+    float lastCommitMouseRay[3] = {};
+    float lastCommitCameraEye[3] = {};
+    unsigned char lastFcaf0HoverFlag = 0;
+    float lastFcaf0HoverPos[3] = {};
+    __int64 lastFcaf0HoverEdge = 0;
+    int lastFcaf0OldType = 0;
+    std::vector<BYTE*>* removeNodeVecOnCommit = nullptr;
+    // Mode 12 observation
+    int32_t mode12SeenModalI32 = -1;
+    unsigned char mode12SeenModalU8 = 0xFF;
+    unsigned char mode12SeenHeldKey = 0xFF;
+    unsigned char mode12SeenPress = 0;
+    float mode12SeenRay[3] = {};
+    float mode12SeenEye[3] = {};
+    size_t mode12SeenViewListCount = 0;
+    BYTE* mode12SeenViewListFirst = nullptr;
+    BYTE* mode12TargetMgr = nullptr;
+};
+
+static V1814RoadMockState g_v1814Mock;
+
+static void __fastcall MockV1814Fc040(__int64 manager, float*, unsigned __int64, char, int, unsigned __int64, float*)
+{
+    ++g_v1814Mock.fc040Calls;
+    BYTE* mgr = (BYTE*)(uintptr_t)manager;
+    if (g_v1814Mock.tempStartNode) *(BYTE**)(mgr + 0x428) = g_v1814Mock.tempStartNode;
+    if (g_v1814Mock.tempEndNode) *(BYTE**)(mgr + 0x430) = g_v1814Mock.tempEndNode;
+}
+
+static void __fastcall MockV1814Fcaf0(__int64 manager, const float*, int, unsigned int,
+                                      unsigned char, unsigned char, unsigned char, __int64, unsigned char, unsigned char)
+{
+    ++g_v1814Mock.fcaf0Calls;
+    BYTE* mgr = (BYTE*)(uintptr_t)manager;
+    if (g_v1814Mock.tempStartNode && !*(BYTE**)(mgr + 0x428)) *(BYTE**)(mgr + 0x428) = g_v1814Mock.tempStartNode;
+    if (g_v1814Mock.tempEndNode && !*(BYTE**)(mgr + 0x430)) *(BYTE**)(mgr + 0x430) = g_v1814Mock.tempEndNode;
+    g_v1814Mock.lastFcaf0HoverFlag = g_mockExeBuffer[0xA2E618];
+    memcpy(g_v1814Mock.lastFcaf0HoverPos, g_mockExeBuffer + 0xA2E61C, 12);
+    g_v1814Mock.lastFcaf0HoverEdge = *(__int64*)(g_mockExeBuffer + 0xA2E608);
+    g_v1814Mock.lastFcaf0OldType = *(int*)(mgr + 0x394);
+    if (g_v1814Mock.fcaf0Mode == 1) {
+        *(unsigned char*)(mgr + 0x390) = 1;
+        *(__int64*)(mgr + 0x380) = 0;
+        *(__int64*)(mgr + NET_MGR_UPG_NODE_OFFSET) = 0;
+    } else if (g_v1814Mock.fcaf0Mode == 2) {
+        *(unsigned char*)(mgr + 0x390) = 1;
+    }
+}
+
+static void __fastcall MockV1814Commit(__int64 manager, unsigned char, unsigned char, unsigned char,
+                                       unsigned char, unsigned char, unsigned char)
+{
+    ++g_v1814Mock.commitCalls;
+    BYTE* mgr = (BYTE*)(uintptr_t)manager;
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    g_v1814Mock.lastCommitOldType = *(int*)(mgr + 0x394);
+    g_v1814Mock.lastCommitUpgNode = *(__int64*)(mgr + NET_MGR_UPG_NODE_OFFSET);
+    g_v1814Mock.lastCommitUpgSeg = *(__int64*)(mgr + 0x380);
+    g_v1814Mock.lastCommitRangeStart = *(int*)(mgr + 0x388);
+    g_v1814Mock.lastCommitRangeEnd = *(int*)(mgr + 0x38C);
+    g_v1814Mock.lastCommitGate = *(unsigned char*)(mgr + 0x390);
+    g_v1814Mock.lastCommitEndAttached = *(unsigned char*)(mgr + 0x749);
+    g_v1814Mock.lastCommitField740 = *(__int64*)(mgr + 0x740);
+    g_v1814Mock.lastCommitKeyByte = g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x20];
+    memcpy(g_v1814Mock.lastCommitMouseRay, world + WORLD_MOUSE_RAY_OFFSET, 12);
+    memcpy(g_v1814Mock.lastCommitCameraEye, g_mockExeBuffer + CAMERA_EYE_RVA, 12);
+    if (g_v1814Mock.removeNodeVecOnCommit) {
+        g_v1814Mock.removeNodeVecOnCommit->clear();
+        *(BYTE**)(mgr + NET_NODES_OFFSET) = nullptr;
+        *(BYTE**)(mgr + NET_NODES_OFFSET + 8) = nullptr;
+    }
+}
+
+static void* __fastcall MockV1814GameAlloc(size_t count, size_t stride)
+{
+    size_t bytes = count * stride;
+    return calloc(1, bytes > 0 ? bytes : 16);
+}
+
+static void __fastcall MockV1814GameRelease(void* p, size_t, size_t)
+{
+    free(p);
+}
+
+static void __fastcall MockV1814ShiftCancel(__int64 worldPtr)
+{
+    ++g_v1814Mock.shiftCancelCalls;
+    BYTE* world = (BYTE*)(uintptr_t)worldPtr;
+    g_v1814Mock.mode12SeenModalI32 = *(int32_t*)(world + 0xBEA8);
+    g_v1814Mock.mode12SeenModalU8 = *(unsigned char*)(world + 0xBEAC);
+    g_v1814Mock.mode12SeenHeldKey = g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x2A];
+    g_v1814Mock.mode12SeenPress = g_mockExeBuffer[0xA9EF51];
+    memcpy(g_v1814Mock.mode12SeenRay, world + WORLD_MOUSE_RAY_OFFSET, 12);
+    memcpy(g_v1814Mock.mode12SeenEye, g_mockExeBuffer + CAMERA_EYE_RVA, 12);
+    if (g_v1814Mock.mode12TargetMgr) {
+        BYTE** beg = *(BYTE***)(g_v1814Mock.mode12TargetMgr + 0xAA0);
+        BYTE** end = *(BYTE***)(g_v1814Mock.mode12TargetMgr + 0xAA8);
+        g_v1814Mock.mode12SeenViewListCount = (beg && end > beg) ? (size_t)(end - beg) : 0u;
+        g_v1814Mock.mode12SeenViewListFirst = (g_v1814Mock.mode12SeenViewListCount > 0) ? beg[0] : nullptr;
+        // Cancel the first planned segment found in +0xAA0..+0xAA8, mirroring 0x22F270
+        if (g_v1814Mock.mode12SeenModalI32 == 0 && g_v1814Mock.mode12SeenModalU8 == 0 &&
+            g_v1814Mock.mode12SeenPress != 0 && g_v1814Mock.mode12SeenViewListFirst != nullptr) {
+            *(unsigned char*)(g_v1814Mock.mode12SeenViewListFirst + 0x140) = 0;
+        }
+    }
+}
+
+static bool SubTest_V1814_HoverDemolishCaptureAndReplay()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    g_v1814Mock = {};
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> roadMgr(0x1000, 0);
+    std::vector<BYTE> node0(0x100, 0), node1(0x100, 0), standaloneNode(0x100, 0);
+    std::vector<BYTE> tempStart(0x100, 0), tempEnd(0x100, 0);
+    std::vector<BYTE> seg(0x200, 0);
+    const float p0[3] = { 100.0f, 5.0f, 200.0f };
+    const float p1[3] = { 120.0f, 5.0f, 200.0f };
+    const float pSolo[3] = { 350.0f, 7.0f, 410.0f };
+    memcpy(node0.data() + 4, p0, 12);
+    memcpy(node1.data() + 4, p1, 12);
+    memcpy(standaloneNode.data() + 4, pSolo, 12);
+
+    *(BYTE**)(seg.data() + 0x20) = node0.data();
+    *(BYTE**)(seg.data() + 0x28) = node1.data();
+    *(int*)(seg.data() + 0x120) = 1;
+
+    std::vector<BYTE*> segList = { seg.data() };
+    std::vector<BYTE*> nodeList = { node0.data(), node1.data(), standaloneNode.data() };
+    WriteMockVectorHeader(roadMgr.data() + 0x2B0, segList);
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, nodeList);
+    *(BYTE**)(world + 0xF840) = roadMgr.data();
+
+    // 1. RoadSync_ReadDemolishHover reads manager+0x378 (MGR_UPG_NODE_OFFSET) even when hover globals are 0
+    *(__int64*)(roadMgr.data() + NET_MGR_UPG_NODE_OFFSET) = (__int64)(uintptr_t)node0.data();
+    *(__int64*)(roadMgr.data() + 0x380) = (__int64)(uintptr_t)seg.data();
+    RoadSyncDemolishHover h = {};
+    TEST_CHECK(RoadSync_ReadDemolishHover((__int64)(uintptr_t)roadMgr.data(), &h));
+    TEST_CHECK(h.nodeKind == 1 && fabsf(h.node[0] - p0[0]) < 1e-4f && fabsf(h.node[2] - p0[2]) < 1e-4f);
+    TEST_CHECK(h.edgeKind == 1 && h.edgePoints == 0);
+    TEST_CHECK(fabsf(h.edgeA[0] - p0[0]) < 1e-4f && fabsf(h.edgeB[0] - p1[0]) < 1e-4f);
+
+    // 2. RoadSync_ReadDemolishHover reads standalone degree-0 node from NET_NODES via kHoverNodeRvas
+    *(__int64*)(roadMgr.data() + NET_MGR_UPG_NODE_OFFSET) = 0;
+    *(__int64*)(roadMgr.data() + 0x380) = 0;
+    *(__int64*)(g_mockExeBuffer + 0xA2E610) = (__int64)(uintptr_t)standaloneNode.data();
+    TEST_CHECK(RoadSync_ReadDemolishHover((__int64)(uintptr_t)roadMgr.data(), &h));
+    TEST_CHECK(h.nodeKind == 1 && fabsf(h.node[0] - pSolo[0]) < 1e-4f && fabsf(h.node[2] - pSolo[2]) < 1e-4f);
+    *(__int64*)(g_mockExeBuffer + 0xA2E610) = 0;
+
+    // Install replay mocks
+    g_mockExeBuffer[0x238310] = 0xC3; // VEC_ASSIGN_RVA
+    g_mockExeBuffer[0x568EF0] = 0xC3; // MANAGER_RESET_RVA
+    g_mockExeBuffer[0x568DC0] = 0xC3; // queueDeleteMesh
+    WriteAbsJmp12(g_mockExeBuffer + 0x5230E0, (void*)&MockV1814Fcaf0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x53F070, (void*)&MockV1814Commit);
+    g_v1814Mock.tempStartNode = tempStart.data();
+    g_v1814Mock.tempEndNode = tempEnd.data();
+
+    // 3. Missing carried hover node (122517 #22) must abort cleanly without calling fcaf0/commit
+    LsDemolishHoverMsg missingMsg = {};
+    missingMsg.m.category = ROAD_SYNC_CATEGORY_ROAD;
+    missingMsg.m.demolishType = 0x65;
+    missingMsg.m.cursor[0] = 110.0f; missingMsg.m.cursor[1] = 5.0f; missingMsg.m.cursor[2] = 200.0f;
+    missingMsg.hover.nodeKind = 1;
+    missingMsg.hover.node[0] = 999.0f; missingMsg.hover.node[1] = 5.0f; missingMsg.hover.node[2] = 999.0f;
+    TEST_CHECK(!RoadSync_ApplyCommandDemolishHover(missingMsg));
+    TEST_CHECK(g_v1814Mock.fcaf0Calls == 0 && g_v1814Mock.commitCalls == 0);
+
+    // 4. Stale real network node in MGR_START_NODE & stale MGR_UPG_OLD_TYPE >= 0 from prior upgrade:
+    //    must NOT mutate real node0 coords, must set 0xA2E618=1/pos, must arm ArmHoverNodeDemolish even
+    //    when fcaf0 leaves gate=1 with seg=0 && upgNode=0, and must pass MGR_UPG_OLD_TYPE == -1 to commit.
+    *(BYTE**)(roadMgr.data() + 0x428) = node0.data();
+    *(unsigned char*)(roadMgr.data() + 0x748) = 1;
+    *(int*)(roadMgr.data() + 0x394) = 7; // stale upgrade type
+    *(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 0;
+
+    g_v1814Mock.fcaf0Mode = 1; // gate=1, seg=0, upgNode=0
+    LsDemolishHoverMsg nodeMsg = {};
+    nodeMsg.m.category = ROAD_SYNC_CATEGORY_ROAD;
+    nodeMsg.m.demolishType = 0x65;
+    nodeMsg.m.cursor[0] = 111.0f; nodeMsg.m.cursor[1] = 5.0f; nodeMsg.m.cursor[2] = 201.0f;
+    nodeMsg.hover.nodeKind = 1;
+    memcpy(nodeMsg.hover.node, p0, 12);
+    // Also attach reversed edge (p1 -> p0) to verify reversed hover edge lookup
+    nodeMsg.hover.edgeKind = 1;
+    memcpy(nodeMsg.hover.edgeA, p1, 12);
+    memcpy(nodeMsg.hover.edgeB, p0, 12);
+    nodeMsg.hover.edgePoints = 0;
+
+    TEST_CHECK(RoadSync_ApplyCommandDemolishHover(nodeMsg));
+    TEST_CHECK(g_v1814Mock.fcaf0Calls == 1 && g_v1814Mock.commitCalls == 1);
+    TEST_CHECK(g_v1814Mock.lastFcaf0HoverFlag == 1);
+    TEST_CHECK(fabsf(g_v1814Mock.lastFcaf0HoverPos[0] - p0[0]) < 1e-4f);
+    TEST_CHECK(g_v1814Mock.lastFcaf0HoverEdge == (__int64)(uintptr_t)seg.data());
+    TEST_CHECK(g_v1814Mock.lastFcaf0OldType == -1);
+    TEST_CHECK(g_v1814Mock.lastCommitUpgNode == (__int64)(uintptr_t)node0.data());
+    TEST_CHECK(g_v1814Mock.lastCommitOldType == -1);
+    TEST_CHECK(g_v1814Mock.lastCommitGate == 1);
+    // Real network node0 coordinates MUST remain untouched
+    TEST_CHECK(fabsf(*(float*)(node0.data() + 4) - p0[0]) < 1e-4f);
+    TEST_CHECK(fabsf(*(float*)(node0.data() + 12) - p0[2]) < 1e-4f);
+
+    // 5. Hover edge fallback (nodeKind=0, edgeKind=1 reversed, 0-point segment, fcaf0 leaves gate=0)
+    g_v1814Mock.fcaf0Calls = 0;
+    g_v1814Mock.commitCalls = 0;
+    g_v1814Mock.fcaf0Mode = 0;
+    LsDemolishHoverMsg edgeMsg = {};
+    edgeMsg.m.category = ROAD_SYNC_CATEGORY_ROAD;
+    edgeMsg.m.demolishType = 0x65;
+    edgeMsg.m.cursor[0] = 110.0f; edgeMsg.m.cursor[1] = 5.0f; edgeMsg.m.cursor[2] = 200.0f;
+    edgeMsg.hover.edgeKind = 1;
+    memcpy(edgeMsg.hover.edgeA, p1, 12);
+    memcpy(edgeMsg.hover.edgeB, p0, 12);
+    edgeMsg.hover.edgePoints = 0;
+    TEST_CHECK(RoadSync_ApplyCommandDemolishHover(edgeMsg));
+    TEST_CHECK(g_v1814Mock.commitCalls == 1);
+    TEST_CHECK(g_v1814Mock.lastCommitUpgSeg == (__int64)(uintptr_t)seg.data());
+    TEST_CHECK(g_v1814Mock.lastCommitRangeStart == -1 && g_v1814Mock.lastCommitRangeEnd == 0);
+    TEST_CHECK(g_v1814Mock.lastCommitOldType == -1);
+
+    *(BYTE**)(world + 0xF840) = nullptr;
+    return true;
+}
+
+static bool SubTest_V1814_DragCancelAndUpgradeStateIsolation()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    g_v1814Mock = {};
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> roadMgr(0x1000, 0);
+    std::vector<BYTE> node0(0x100, 0), node1(0x100, 0), tempStart(0x100, 0), tempEnd(0x100, 0);
+    std::vector<BYTE> seg(0x200, 0);
+    const float p0[3] = { 50.0f, 3.0f, 60.0f };
+    const float p1[3] = { 90.0f, 3.0f, 60.0f };
+    memcpy(node0.data() + 4, p0, 12);
+    memcpy(node1.data() + 4, p1, 12);
+    *(BYTE**)(seg.data() + 0x20) = node0.data();
+    *(BYTE**)(seg.data() + 0x28) = node1.data();
+    *(int*)(seg.data() + 0x120) = 1;
+    std::vector<BYTE*> segList = { seg.data() };
+    std::vector<BYTE*> nodeList = { node0.data(), node1.data() };
+    WriteMockVectorHeader(roadMgr.data() + 0x2B0, segList);
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, nodeList);
+    *(BYTE**)(world + 0xF840) = roadMgr.data();
+
+    g_mockExeBuffer[0x238310] = 0xC3;
+    g_mockExeBuffer[0x568EF0] = 0xC3;
+    g_mockExeBuffer[0x568DC0] = 0xC3;
+    WriteAbsJmp12(g_mockExeBuffer + 0x522630, (void*)&MockV1814Fc040);
+    WriteAbsJmp12(g_mockExeBuffer + 0x5230E0, (void*)&MockV1814Fcaf0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x53F070, (void*)&MockV1814Commit);
+    g_v1814Mock.tempStartNode = tempStart.data();
+    g_v1814Mock.tempEndNode = tempEnd.data();
+
+    // 1. RoadSync_CancelLocalDrag clears drag scratch (0xD350..0xD367, SNAP_*, CONTINUING_Y) & manager upg/snap fields
+    *(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 1;
+    *(long long*)(world + 0xF778) = 0x12345678ll;
+    *(unsigned char*)(world + 0xF6F8) = 1;
+    *(unsigned char*)(world + 0xF708) = 1;
+    *(float*)(world + 0xFC0) = 4.5f;
+    *(float*)(world + 0xD350) = 77.0f;
+    *(int*)(world + 0xD364) = 99;
+    *(unsigned char*)(roadMgr.data() + 0x312) = 1;
+    *(__int64*)(roadMgr.data() + NET_MGR_UPG_NODE_OFFSET) = (__int64)(uintptr_t)node0.data();
+    *(int*)(roadMgr.data() + 0x388) = 3;
+    *(int*)(roadMgr.data() + 0x38C) = 8;
+    *(int*)(roadMgr.data() + 0x394) = 4;
+    *(int*)(roadMgr.data() + 0x398) = 2;
+    *(int*)(roadMgr.data() + 0x39C) = 1;
+    *(float*)(roadMgr.data() + 0x74C) = 12.0f;
+    *(float*)(roadMgr.data() + 0x758) = 34.0f;
+
+    RoadSync_CancelLocalDrag();
+    TEST_CHECK(*(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 0);
+    TEST_CHECK(*(long long*)(world + 0xF778) == 0);
+    TEST_CHECK(*(unsigned char*)(world + 0xF6F8) == 0 && *(unsigned char*)(world + 0xF708) == 0);
+    TEST_CHECK(fabsf(*(float*)(world + 0xFC0)) < 1e-6f);
+    TEST_CHECK(fabsf(*(float*)(world + 0xD350)) < 1e-6f && *(int*)(world + 0xD364) == 0);
+    TEST_CHECK(*(unsigned char*)(roadMgr.data() + 0x312) == 0);
+    TEST_CHECK(*(__int64*)(roadMgr.data() + NET_MGR_UPG_NODE_OFFSET) == 0);
+    TEST_CHECK(*(int*)(roadMgr.data() + 0x388) == -1 && *(int*)(roadMgr.data() + 0x38C) == -1);
+    TEST_CHECK(*(int*)(roadMgr.data() + 0x394) == -1 && *(int*)(roadMgr.data() + 0x398) == 0);
+    TEST_CHECK(*(int*)(roadMgr.data() + 0x39C) == -1);
+    TEST_CHECK(fabsf(*(float*)(roadMgr.data() + 0x74C)) < 1e-6f && fabsf(*(float*)(roadMgr.data() + 0x758)) < 1e-6f);
+
+    // 2. RestoreManagerDragState cancels local drag instead of restoring a deleted/dangling attached node
+    *(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 1;
+    *(BYTE**)(roadMgr.data() + 0x428) = node0.data();
+    *(unsigned char*)(roadMgr.data() + 0x748) = 1;
+    *(long long*)(world + 0xF778) = 0x5555ll;
+    g_v1814Mock.fcaf0Mode = 2;
+    g_v1814Mock.removeNodeVecOnCommit = &nodeList; // simulate demolish deleting node0 from NET_NODES
+    RoadSyncDemolishMsg demMsg = {};
+    demMsg.category = ROAD_SYNC_CATEGORY_ROAD;
+    demMsg.demolishType = 0x65;
+    demMsg.cursor[0] = 50.0f; demMsg.cursor[1] = 3.0f; demMsg.cursor[2] = 60.0f;
+    TEST_CHECK(RoadSync_ApplyCommandDemolish(demMsg));
+    TEST_CHECK(*(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 0);
+    TEST_CHECK(*(__int64*)(roadMgr.data() + 0x428) == 0);
+    TEST_CHECK(*(long long*)(world + 0xF778) == 0);
+    g_v1814Mock.removeNodeVecOnCommit = nullptr;
+
+    // Restore nodeList and verify live anchor drag IS preserved across replay
+    nodeList = { node0.data(), node1.data() };
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, nodeList);
+    *(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 1;
+    *(BYTE**)(roadMgr.data() + 0x428) = node0.data();
+    *(unsigned char*)(roadMgr.data() + 0x748) = 1;
+    TEST_CHECK(RoadSync_ApplyCommandDemolish(demMsg));
+    TEST_CHECK(*(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 1);
+    TEST_CHECK(*(BYTE**)(roadMgr.data() + 0x428) == node0.data());
+    *(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 0;
+
+    // 3. ApplyUpgrade resets stale drag/upg/input state even when TOOL_DRAG_ACTIVE == 0
+    g_v1814Mock.commitCalls = 0;
+    *(BYTE**)(roadMgr.data() + 0x430) = node1.data(); // stale attached end node
+    *(__int64*)(roadMgr.data() + NET_MGR_UPG_NODE_OFFSET) = (__int64)(uintptr_t)node0.data();
+    *(unsigned char*)(roadMgr.data() + 0x749) = 1;
+    *(__int64*)(roadMgr.data() + 0x740) = (__int64)(uintptr_t)node1.data();
+    g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x20] = 0x7F;
+    *(float*)(world + WORLD_MOUSE_RAY_OFFSET) = -123.0f;
+    *(float*)(g_mockExeBuffer + CAMERA_EYE_RVA) = -456.0f;
+    *(float*)(world + CURSOR_X_OFFSET) = 11.0f;
+
+    RoadSyncUpgradeMsg upg = {};
+    upg.category = ROAD_SYNC_CATEGORY_ROAD;
+    upg.newType = 2;
+    upg.pieceCount = 1;
+    memcpy(upg.pieces[0].segStart, p0, 12);
+    memcpy(upg.pieces[0].segEnd, p1, 12);
+    upg.pieces[0].segPointCount = 0;
+    upg.pieces[0].rangeStart = -1;
+    upg.pieces[0].rangeEnd = 0;
+    upg.pieces[0].oldType = 1;
+    TEST_CHECK(RoadSync_ApplyCommandUpgrade(upg));
+    TEST_CHECK(g_v1814Mock.commitCalls == 1);
+    TEST_CHECK(g_v1814Mock.lastCommitUpgNode == 0);
+    TEST_CHECK(g_v1814Mock.lastCommitEndAttached == 0 && g_v1814Mock.lastCommitField740 == 0);
+    TEST_CHECK(g_v1814Mock.lastCommitKeyByte == 0);
+    TEST_CHECK(fabsf(g_v1814Mock.lastCommitMouseRay[0] - p1[0]) < 1e-4f);
+    TEST_CHECK(fabsf(g_v1814Mock.lastCommitCameraEye[0] - p1[0]) < 1e-4f);
+    // Input/cursor restored and manager arming state reset after upgrade
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x20] == 0x7F);
+    TEST_CHECK(fabsf(*(float*)(world + WORLD_MOUSE_RAY_OFFSET) - (-123.0f)) < 1e-4f);
+    TEST_CHECK(fabsf(*(float*)(g_mockExeBuffer + CAMERA_EYE_RVA) - (-456.0f)) < 1e-4f);
+    TEST_CHECK(fabsf(*(float*)(world + CURSOR_X_OFFSET) - 11.0f) < 1e-4f);
+    TEST_CHECK(*(unsigned char*)(roadMgr.data() + 0x390) == 0);
+    TEST_CHECK(*(__int64*)(roadMgr.data() + 0x380) == 0);
+    TEST_CHECK(*(__int64*)(roadMgr.data() + NET_MGR_UPG_NODE_OFFSET) == 0);
+
+    *(BYTE**)(world + 0xF840) = nullptr;
+    return true;
+}
+
+static bool SubTest_V1814_GroupToolMode12ViewListAndModalBlock()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    ViewListScope_Bind(&g_mockHost);
+    Commands_SetSession(COMMANDS_OFF);
+    g_v1814Mock = {};
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // Mock renderer lock + allocators so ViewListScope_Begin populates +0xAA0..+0xAA8 from +0x2B0..+0x2B8
+    std::vector<BYTE> mockRenderer(0x200, 0);
+    CRITICAL_SECTION* cs = (CRITICAL_SECTION*)(mockRenderer.data() + 0x80);
+    InitializeCriticalSection(cs);
+    *(BYTE**)(g_mockExeBuffer + 0x9E03A0) = mockRenderer.data();
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A20, (void*)&MockV1814GameAlloc);
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A90, (void*)&MockV1814GameRelease);
+    WriteAbsJmp12(g_mockExeBuffer + 0x22F270, (void*)&MockV1814ShiftCancel);
+
+    std::vector<BYTE> roadMgr(0x1000, 0);
+    std::vector<BYTE> node0(0x100, 0), node1(0x100, 0);
+    std::vector<BYTE> plannedSeg(0x200, 0);
+    const float p0[3] = { 300.0f, 10.0f, 400.0f };
+    const float p1[3] = { 320.0f, 10.0f, 400.0f };
+    memcpy(node0.data() + 4, p0, 12);
+    memcpy(node1.data() + 4, p1, 12);
+    *(BYTE**)(plannedSeg.data() + 0x20) = node0.data();
+    *(BYTE**)(plannedSeg.data() + 0x28) = node1.data();
+    *(unsigned char*)(plannedSeg.data() + 0x140) = 1; // EDGE_PLANNED_OFFSET
+
+    std::vector<BYTE*> segList = { plannedSeg.data() };
+    WriteMockVectorHeader(roadMgr.data() + 0x2B0, segList);
+    // Leave +0xAA0..+0xAA8 empty (Host camera looking elsewhere!)
+    *(BYTE**)(world + 0xF840) = roadMgr.data();
+    *(int*)(world + 0x140EC) = 1;
+    *(BYTE**)(world + 0x140F0) = roadMgr.data();
+
+    // Seed modal blockers and held key
+    *(int32_t*)(world + 0xBEA8) = 7;
+    *(unsigned char*)(world + 0xBEAC) = 1;
+    g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x2A] = 0x55;
+    g_v1814Mock.mode12TargetMgr = roadMgr.data();
+
+    // 1. Local ShiftCancelTool must NOT submit a command when world+0xBEA8/0xBEAC are non-zero
+    Commands_SetSession(COMMANDS_HOST);
+    g_mockExeBuffer[0xA9EF51] = 1;
+    RoadSync_ShiftCancelTool((__int64)(uintptr_t)world);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+    g_mockExeBuffer[0xA9EF51] = 0;
+    Commands_SetSession(COMMANDS_OFF);
+
+    // 2. ApplyCommandGroupTool mode 12 must populate +0xAA0 via ViewListScope, clear 0xBEA8/0xBEAC and keys,
+    //    cancel the off-camera planned piece, and restore all state cleanly.
+    g_v1814Mock.shiftCancelCalls = 0;
+    RoadSyncGroupToolMsg m = {};
+    m.category = ROAD_SYNC_GROUP_TOOL_CATEGORY;
+    m.mode = 12;
+    m.cursor[0] = 310.0f; m.cursor[1] = 10.0f; m.cursor[2] = 400.0f;
+    m.box[0] = 0.0f; m.box[1] = -1.0f; m.box[2] = 0.0f;    // mouseRay
+    m.box[3] = 310.0f; m.box[4] = 80.0f; m.box[5] = 400.0f; // cameraEye
+    strncpy_s(m.toolName, sizeof(m.toolName), "road_asphalt", _TRUNCATE);
+
+    TEST_CHECK(RoadSync_ApplyCommandGroupTool(m));
+    TEST_CHECK(g_v1814Mock.shiftCancelCalls == 1);
+    TEST_CHECK(g_v1814Mock.mode12SeenModalI32 == 0 && g_v1814Mock.mode12SeenModalU8 == 0);
+    TEST_CHECK(g_v1814Mock.mode12SeenHeldKey == 0 && g_v1814Mock.mode12SeenPress == 1);
+    TEST_CHECK(fabsf(g_v1814Mock.mode12SeenRay[1] - (-1.0f)) < 1e-4f);
+    TEST_CHECK(fabsf(g_v1814Mock.mode12SeenEye[0] - 310.0f) < 1e-4f);
+    TEST_CHECK(g_v1814Mock.mode12SeenViewListCount == 1);
+    TEST_CHECK(g_v1814Mock.mode12SeenViewListFirst == plannedSeg.data());
+    TEST_CHECK(*(unsigned char*)(plannedSeg.data() + 0x140) == 0); // planned piece cancelled!
+    // Restored after replay
+    TEST_CHECK(*(int32_t*)(world + 0xBEA8) == 7);
+    TEST_CHECK(*(unsigned char*)(world + 0xBEAC) == 1);
+    TEST_CHECK(g_mockExeBuffer[HUD_MOUSE_STATE_RVA + 0x2A] == 0x55);
+    TEST_CHECK(*(BYTE**)(roadMgr.data() + 0xAA0) == nullptr && *(BYTE**)(roadMgr.data() + 0xAA8) == nullptr);
+
+    *(BYTE**)(world + 0xF840) = nullptr;
+    *(int*)(world + 0x140EC) = 0;
+    *(BYTE**)(g_mockExeBuffer + 0x9E03A0) = nullptr;
+    DeleteCriticalSection(cs);
+    return true;
+}
+
 bool Test_Audit7Fixes_M1()
 {
     printf("    [Audit7-1: RVA_RESEARCH_RECOMPUTE Prologue, Fallback Clear & SP Isolation] ...\n"); fflush(stdout);
@@ -2900,6 +3364,15 @@ bool Test_Audit7Fixes_M1()
 
     printf("    [Audit7-7: Pre-0x3370F0 Building Storage Rebuild & ApplyGameRules] ...\n"); fflush(stdout);
     if (!SubTest_A7_Bug7_GameRulesRebuildStorages()) return false;
+
+    printf("    [V1814-1: Hover Demolish Capture, Node Safety & Edge Fallback] ...\n"); fflush(stdout);
+    if (!SubTest_V1814_HoverDemolishCaptureAndReplay()) return false;
+
+    printf("    [V1814-2: Drag-Cancel Cleanup, Stale Anchor Invalidation & Upgrade Isolation] ...\n"); fflush(stdout);
+    if (!SubTest_V1814_DragCancelAndUpgradeStateIsolation()) return false;
+
+    printf("    [V1814-3: Group Tool Mode 12 ViewListScope & Modal Blocker Parity] ...\n"); fflush(stdout);
+    if (!SubTest_V1814_GroupToolMode12ViewListAndModalBlock()) return false;
 
     return true;
 }

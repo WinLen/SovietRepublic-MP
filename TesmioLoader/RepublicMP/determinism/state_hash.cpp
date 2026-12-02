@@ -808,35 +808,108 @@ static void LogDesyncVehicles(BYTE* w, unsigned long long tick)
     }
 }
 
+struct DesyncBldBucketAcc {
+    long long startIdx;
+    int count;
+    int active;
+    unsigned long long storH;
+    unsigned long long progH;
+    double storSum;
+};
+
+static void ResetDesyncBldBucket(DesyncBldBucketAcc* acc, long long startIdx, unsigned long long seed)
+{
+    acc->startIdx = startIdx;
+    acc->count = 0;
+    acc->active = 0;
+    acc->storH = seed;
+    acc->progH = seed;
+    acc->storSum = 0.0;
+}
+
+static bool IsInertDesyncBld(const DesyncBldInfo& info, unsigned long long seed)
+{
+    return info.storageHash == seed && info.progress >= 0.9999f &&
+           info.produced == 0.0f && info.workers == 0;
+}
+
+static void MixDesyncBldBucket(DesyncBldBucketAcc* acc, long long idx, bool valid, const DesyncBldInfo& info)
+{
+    MixInt(acc->storH, static_cast<int>(idx));
+    MixInt(acc->progH, static_cast<int>(idx));
+    if (!valid) {
+        MixInt(acc->storH, -1);
+        MixInt(acc->progH, -1);
+        return;
+    }
+    ++acc->count;
+    MixInt(acc->storH, info.id);
+    Mix(acc->storH, &info.storageHash, sizeof(info.storageHash));
+    if (isfinite(info.storageSum)) {
+        acc->storSum += info.storageSum;
+    }
+    MixInt(acc->progH, info.id);
+    MixInt(acc->progH, info.category);
+    MixQuantizedFloat(acc->progH, info.progress);
+    MixQuantizedFloat(acc->progH, info.produced);
+    MixInt(acc->progH, static_cast<int>(info.workers));
+}
+
 static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* tag,
                                               long long cap, bool onlyActive, unsigned long long tick)
 {
     long long n = ListCount(listOff);
     if (n <= 0) return;
-    long long limit = (n > cap) ? cap : n;
+    static constexpr long long kBucketSize = 128;
+    static constexpr int kStorageOverflowCap = 128;
     const unsigned long long seed = 0xcbf29ce484222325ull;
-    const bool allowSkipInert = onlyActive && (n > 128);
+    const bool allowSkipInert = onlyActive && (n > kBucketSize);
+    const bool emitBuckets = (n > kBucketSize);
     int dumped = 0;
+    int storageOverflow = 0;
+    int omittedActive = 0;
     int inertSkipped = 0;
     unsigned long long inertH = seed;
-    for (long long i = 0; i < limit; i++) {
+    DesyncBldBucketAcc bucket = {};
+    ResetDesyncBldBucket(&bucket, 0, seed);
+
+    for (long long i = 0; i < n; i++) {
         DesyncBldInfo info = {};
-        if (!ReadDesyncBldRow(w, listOff, i, &info)) continue;
-        if (allowSkipInert && info.storageHash == seed && info.progress >= 0.9999f &&
-            info.produced == 0.0f && info.workers == 0) {
-            ++inertSkipped;
-            MixInt(inertH, (int)i);
-            MixInt(inertH, info.id);
-            MixInt(inertH, info.category);
-            continue;
+        const bool valid = ReadDesyncBldRow(w, listOff, i, &info);
+        if (emitBuckets) {
+            MixDesyncBldBucket(&bucket, i, valid, info);
         }
-        Logf("republicmp  DESYNC_DUMP[%s] t=%llu i=%lld id=%d cat=%d prog=%.4f prod=%.2f wrk=%lld storH=%016llX storSum=%.3f stor=[%s]",
-             tag, tick, i, info.id, info.category, info.progress, info.produced, info.workers,
-             info.storageHash, info.storageSum, info.storDetail);
-        ++dumped;
+        if (valid) {
+            if (allowSkipInert && IsInertDesyncBld(info, seed)) {
+                ++inertSkipped;
+                MixInt(inertH, static_cast<int>(i));
+                MixInt(inertH, info.id);
+                MixInt(inertH, info.category);
+            } else {
+                ++bucket.active;
+                const bool withinCap = (dumped < cap);
+                const bool priorityStorage = (!withinCap && info.storageHash != seed &&
+                                              storageOverflow < kStorageOverflowCap);
+                if (withinCap || priorityStorage) {
+                    Logf("republicmp  DESYNC_DUMP[%s] t=%llu i=%lld id=%d cat=%d prog=%.4f prod=%.2f wrk=%lld storH=%016llX storSum=%.3f stor=[%s]",
+                         tag, tick, i, info.id, info.category, info.progress, info.produced, info.workers,
+                         info.storageHash, info.storageSum, info.storDetail);
+                    ++dumped;
+                    if (priorityStorage) ++storageOverflow;
+                } else {
+                    ++omittedActive;
+                }
+            }
+        }
+        if (emitBuckets && (i == n - 1 || (i - bucket.startIdx + 1) >= kBucketSize)) {
+            Logf("republicmp  DESYNC_DUMP[%s_bucket] t=%llu range=%lld..%lld n=%d active=%d storH=%016llX progH=%016llX storSum=%.3f",
+                 tag, tick, bucket.startIdx, i, bucket.count, bucket.active,
+                 bucket.storH, bucket.progH, bucket.storSum);
+            ResetDesyncBldBucket(&bucket, i + 1, seed);
+        }
     }
-    Logf("republicmp  DESYNC_DUMP[%s_sum] t=%llu total=%lld dumped=%d inertSkipped=%d inertH=%016llX",
-         tag, tick, n, dumped, inertSkipped, inertH);
+    Logf("republicmp  DESYNC_DUMP[%s_sum] t=%llu total=%lld dumped=%d inertSkipped=%d inertH=%016llX omittedActive=%d",
+         tag, tick, n, dumped, inertSkipped, inertH, omittedActive);
 }
 
 static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)

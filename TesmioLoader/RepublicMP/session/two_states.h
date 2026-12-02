@@ -254,6 +254,7 @@ void   TwoStates_CalcStoredResourcesForTest(BYTE* world, int* outBuildingCount, 
 bool   TwoStates_GetSavedCameraForTest(int state, float outPos[3], float outLook[3]);
 void   TwoStates_SetSavedCameraForTest(int state, const float pos[3], const float look[3]);
 void   TwoStates_RestoreOrFrameCameraForTest(bool isHost);
+void   TwoStates_ScheduleCameraRestoreForTest(bool isHost);
 void*  TwoStates_BuildRegPreservingRelayStub(void* targetCppFn, bool keepXmm0Result, bool zeroRcxOnExit);
 
 // University & per-state engine research vector (world + 0x1175C..0x11780) isolation and Lockstep sync

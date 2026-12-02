@@ -312,6 +312,238 @@ static bool SubTest_TelemetryCountersAndMemorySafety()
     return true;
 }
 
+static bool SubTest_MixedDlcEngineMaskAndAuthoritativeVehicleFilter()
+{
+    ResetMockWorldMemory();
+    ModSync_ResetDlcMaskCacheForTest();
+    Commands_SetSession(COMMANDS_OFF);
+
+    constexpr unsigned kDlcOwnedRva = 0x9E0838u;
+    constexpr unsigned kDlcIdxOff   = 0x9CF4u;
+    constexpr unsigned kRocketOff   = 0x9F60u;
+
+    // 1. Engine owned-DLC byte masking (0x9E0838..0x9E083C, dlc1..dlc5)
+    TEST_CHECK(!ModSync_ApplySessionDlcMask(nullptr, 0x000Fu, 0x001Fu, true));
+
+    const BYTE clientAllFive[5] = { 1, 1, 1, 1, 1 };
+    memcpy(g_mockExeBuffer + kDlcOwnedRva, clientAllFive, 5);
+
+    // Exact TseltumTST scenario: Host=0x000F (dlc1..4), Client=0x001F (dlc1..5) -> Common=0x000F (dlc5 disabled)
+    TEST_CHECK(ModSync_ApplySessionDlcMask(g_mockExeBuffer, 0x000Fu, 0x001Fu, true));
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 0] == 1);
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 1] == 1);
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 2] == 1);
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 3] == 1);
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 4] == 0);
+
+    // Idempotent re-application keeps original snapshot intact
+    TEST_CHECK(ModSync_ApplySessionDlcMask(g_mockExeBuffer, 0x000Fu, 0x001Fu, true));
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 4] == 0);
+
+    // Host has 0 DLCs vs Client has all 5 -> all 5 disabled during co-op
+    TEST_CHECK(ModSync_ApplySessionDlcMask(g_mockExeBuffer, 0x0000u, 0x001Fu, true));
+    for (unsigned i = 0; i < 5; ++i) {
+        TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + i] == 0);
+    }
+
+    // Session end restores Client's original singleplayer DLC ownership bytes
+    ModSync_RestoreSessionDlcMask(g_mockExeBuffer);
+    for (unsigned i = 0; i < 5; ++i) {
+        TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + i] == 1);
+    }
+
+    // Matching DLC sets restore original ownership if previously masked
+    TEST_CHECK(ModSync_ApplySessionDlcMask(g_mockExeBuffer, 0x000Fu, 0x001Fu, true));
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 4] == 0);
+    TEST_CHECK(!ModSync_ApplySessionDlcMask(g_mockExeBuffer, 0x001Fu, 0x001Fu, true));
+    TEST_CHECK(g_mockExeBuffer[kDlcOwnedRva + 4] == 1);
+
+    // 2. Authoritative Purchase_CheckVehicleDlcAllowed (+0x9CF4, +0x000, shadow_g_, trailers, rocket parts)
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> typePool(5u * WORLD_VEHICLE_TYPE_STRIDE, 0);
+    BYTE* vtVanilla     = typePool.data() + 0u * WORLD_VEHICLE_TYPE_STRIDE;
+    BYTE* vtDlc5IdxOnly = typePool.data() + 1u * WORLD_VEHICLE_TYPE_STRIDE;
+    BYTE* vtDlc5Path    = typePool.data() + 2u * WORLD_VEHICLE_TYPE_STRIDE;
+    BYTE* vtDlc5Shadow  = typePool.data() + 3u * WORLD_VEHICLE_TYPE_STRIDE;
+    BYTE* vtLeadRocket  = typePool.data() + 4u * WORLD_VEHICLE_TYPE_STRIDE;
+
+    strcpy_s((char*)(vtVanilla + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "skoda_706");
+    strcpy_s((char*)(vtVanilla + 0x000), 64, "vehicles/skoda_706");
+
+    // Classified ONLY by engine +0x9CF4 = 5 (dlc5) without DLC5_ prefix in +0x200 or +0x000
+    strcpy_s((char*)(vtDlc5IdxOnly + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "bus_start_custom");
+    *(int32_t*)(vtDlc5IdxOnly + kDlcIdxOff) = 5;
+
+    // Classified ONLY by +0x000 folder path
+    strcpy_s((char*)(vtDlc5Path + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "bus_junost");
+    strcpy_s((char*)(vtDlc5Path + 0x000), 64, "dlc5/vehicles/bus_junost");
+
+    // Shadow clone with shadow_g_ prefix before DLC5_
+    strcpy_s((char*)(vtDlc5Shadow + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "shadow_g_DLC5_an22");
+
+    // Vanilla lead vehicle referencing vtDlc5IdxOnly as a rocket stage part (+0x9F60, stride 0x2A8, ptr at +0x100)
+    strcpy_s((char*)(vtLeadRocket + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "generic_launcher");
+    std::vector<BYTE> rocketPartRec(0x2A8, 0);
+    *(BYTE**)(rocketPartRec.data() + 0x100) = vtDlc5IdxOnly;
+    *(BYTE**)(vtLeadRocket + kRocketOff)     = rocketPartRec.data();
+    *(BYTE**)(vtLeadRocket + kRocketOff + 8) = rocketPartRec.data() + rocketPartRec.size();
+
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET)     = typePool.data();
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET + 8) = typePool.data() + typePool.size();
+
+    SaveSync_SetTestSessionState(SESSION_CLIENT_IN_GAME, true, "127.0.0.1:5556");
+    SaveSync_SetTestDlcLists("dlc1,dlc2,dlc3,dlc4", "dlc1,dlc2,dlc3,dlc4,dlc5");
+
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtVanilla));
+    TEST_CHECK(ModSync_CheckVehicleTypeAllowed(vtVanilla));
+    TEST_CHECK(!Purchase_CheckVehicleDlcAllowed(vtDlc5IdxOnly));
+    TEST_CHECK(!ModSync_CheckVehicleTypeAllowed(vtDlc5IdxOnly));
+    TEST_CHECK(!Purchase_CheckVehicleDlcAllowed(vtDlc5Path));
+    TEST_CHECK(!ModSync_CheckVehicleTypeAllowed(vtDlc5Path));
+    TEST_CHECK(!Purchase_CheckVehicleDlcAllowed(vtDlc5Shadow));
+    TEST_CHECK(!ModSync_CheckVehicleTypeAllowed(vtDlc5Shadow));
+    TEST_CHECK(!Purchase_CheckVehicleDlcAllowed(vtLeadRocket));
+    TEST_CHECK(!ModSync_CheckVehicleTypeAllowed(vtLeadRocket));
+
+    // Coupled trailer using +0x9CF4 = 5 (no DLC5_ string) must also be blocked
+    *(BYTE**)(vtLeadRocket + kRocketOff)     = nullptr;
+    *(BYTE**)(vtLeadRocket + kRocketOff + 8) = nullptr;
+    std::vector<BYTE> trailerRec(0x110, 0);
+    *(BYTE**)(trailerRec.data() + 0x100) = vtDlc5IdxOnly;
+    *(BYTE**)(vtLeadRocket + 0x7C58) = trailerRec.data();
+    *(BYTE**)(vtLeadRocket + 0x7C60) = trailerRec.data() + trailerRec.size();
+    TEST_CHECK(!Purchase_CheckVehicleDlcAllowed(vtLeadRocket));
+    *(BYTE**)(vtLeadRocket + 0x7C58) = nullptr;
+    *(BYTE**)(vtLeadRocket + 0x7C60) = nullptr;
+
+    // 3. End-to-end Purchase_OnPress (window kind 2 = rubles): blocks vtDlc5IdxOnly before submit
+    std::vector<BYTE> depot(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> depotType(0x400, 0);
+    *(int*)(depot.data()) = 669;
+    *(BYTE**)(depot.data() + BLD_TYPE_OFFSET) = depotType.data();
+    std::vector<BYTE*> blds = { depot.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, blds);
+
+    std::vector<BYTE> buyWin(0x700, 0);
+    buyWin[0x20] = 1; // hovered
+    *(unsigned*)(buyWin.data() + 0x23C) = 2u; // window kind 2 (rubles)
+    *(BYTE**)(buyWin.data() + 0x240) = depot.data();
+
+    BYTE fakeStack[0x100] = {};
+    *(BYTE**)(fakeStack + 0x68) = buyWin.data();
+    *(BYTE**)(fakeStack + 0x70) = vtDlc5IdxOnly;
+
+    CONTEXT ctx = {};
+    ctx.Rip = (DWORD64)(uintptr_t)(g_mockExeBuffer + 0x852B08);
+    ctx.R14 = (DWORD64)(uintptr_t)world;
+    ctx.Rsp = (DWORD64)(uintptr_t)fakeStack;
+    double rubCost = 1269.0;
+    double usdCost = 0.0;
+    float avail = 1.0f;
+    memcpy(&ctx.Xmm9, &rubCost, 8);
+    memcpy(&ctx.Xmm10, &usdCost, 8);
+    memcpy(&ctx.Xmm8, &avail, 4);
+
+    // Seed Purchase routine signatures so RoutinesOk() succeeds
+    static const struct { unsigned rva; BYTE bytes[16]; } kPurchaseSigs[] = {
+        { 0x4033A0, { 0x44, 0x89, 0x4c, 0x24, 0x20, 0x53, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x48, 0x83, 0xec } },
+        { 0x64FA50, { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 } },
+        { 0x7A76D0, { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0xee, 0x01, 0x00, 0x00, 0x48, 0x89, 0x5c, 0x24, 0x20, 0x57, 0x48 } },
+        { 0x403E6F, { 0x48, 0x83, 0xec, 0x70, 0x48, 0xc7, 0x45, 0xd8, 0xfe, 0xff, 0xff, 0xff, 0x48, 0x89, 0x58, 0x08 } },
+        { 0x420960, { 0x44, 0x89, 0x4c, 0x24, 0x20, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48 } },
+        { 0x003430, { 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0xfa, 0x48, 0x8b, 0xf1 } },
+        { 0x2C7380, { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0xef, 0x05, 0x00, 0x00, 0x4c, 0x8b, 0xdc, 0x4d, 0x89, 0x43, 0x18 } },
+        { 0x054960, { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x41, 0x08, 0x48, 0x8b } },
+        { 0x409EB0, { 0x40, 0x55, 0x56, 0x57, 0x48, 0x8d, 0xac, 0x24, 0x70, 0xff, 0xff, 0xff, 0x48, 0x81, 0xec, 0x90 } },
+        { 0x409930, { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 } },
+        { 0x0E42F0, { 0x48, 0x83, 0xec, 0x28, 0x4c, 0x8b, 0x49, 0x10, 0x4c, 0x8b, 0xc1, 0x48, 0x8b, 0x51, 0x08, 0x49 } },
+        { 0x68A0B0, { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0x26, 0x01, 0x00, 0x00, 0x57, 0x48, 0x83, 0xec, 0x20, 0x66, 0x0f } },
+        { 0x688650, { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0xde, 0x00, 0x00, 0x00, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b } },
+        { 0x63C410, { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0xf0, 0x00, 0x00, 0x00, 0x57, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x82 } },
+    };
+    for (const auto& s : kPurchaseSigs) {
+        memcpy(g_mockExeBuffer + s.rva, s.bytes, 16);
+    }
+
+    Purchase_ResetDiagStatsForTest();
+    Commands_SetSession(COMMANDS_HOST);
+    TEST_CHECK(Purchase_OnPress(true, &ctx) == false);
+    TEST_CHECK(!Commands_Due(0)); // blocked before submit!
+    VehicleSyncDiagStats diag = {};
+    Purchase_GetDiagStats(&diag);
+    TEST_CHECK(diag.purchasesAttempted == 1);
+    TEST_CHECK(diag.purchasesBlockedDlc == 1);
+
+    // 4. ReplayBlueprint (kind 5 = licence) also enforces DLC check on unshared dlc5
+    *(int*)(g_mockExeBuffer + 0xA32150) = -1; // not a campaign
+    *(int*)(world + 0x5A0) = 1;               // free money so CanPay passes
+    PurchaseMsg bpMsg = {};
+    bpMsg.kind = 5u;
+    bpMsg.typeIndex = 1u; // vtDlc5IdxOnly
+    bpMsg.depot.place = 0;
+    bpMsg.depot.id = 669;
+    strcpy_s(bpMsg.scriptName, sizeof(bpMsg.scriptName), "bus_start_custom");
+    TEST_CHECK(!Purchase_ReplayForTest(bpMsg));
+    TEST_CHECK(vtDlc5IdxOnly[VEH_TYPE_HAS_LICENCE_OFFSET] == 0);
+
+    // 5. Shared dlc5 or singleplayer allows all of them
+    SaveSync_SetTestDlcLists("dlc1,dlc2,dlc3,dlc4,dlc5", "dlc1,dlc2,dlc3,dlc4,dlc5");
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtDlc5IdxOnly));
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtDlc5Path));
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtDlc5Shadow));
+
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    SaveSync_SetTestDlcLists("dlc1,dlc2,dlc3,dlc4", "dlc1,dlc2,dlc3,dlc4,dlc5");
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtDlc5IdxOnly));
+
+    Commands_SetSession(COMMANDS_OFF);
+    SaveSync_SetTestDlcLists("", "");
+    ModSync_ResetDlcMaskCacheForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_EarlyStartYearModeSanitizationOnSaveLoad()
+{
+    ResetMockWorldMemory();
+    constexpr unsigned kStartYearModeOff = 0xD98u;
+    int32_t* modePtr = (int32_t*)(g_mockExeBuffer + WORLD_RVA + kStartYearModeOff);
+
+    TEST_CHECK(!ModSync_SanitizeEarlyStartYearOnSaveLoad(nullptr));
+
+    // Save load (TERRAIN_FLAG_DAT_RVA == 0): Early Start modes 3..6 (1930/1940/1950/1920)
+    // and custom > 1000 MUST be sanitized to default mode 1 so 0x31A275 never re-scales prices
+    const int32_t kStaleModes[] = { 3, 4, 5, 6, 1955 };
+    for (int32_t stale : kStaleModes) {
+        g_mockExeBuffer[TERRAIN_FLAG_DAT_RVA] = 0;
+        *modePtr = stale;
+        TEST_CHECK(ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+        TEST_CHECK(*modePtr == 1);
+        // Second call is idempotent no-op
+        TEST_CHECK(!ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+        TEST_CHECK(*modePtr == 1);
+    }
+
+    // Standard non-Early-Start modes 0/1/2 on save load are left untouched
+    for (int32_t stdMode : { 0, 1, 2 }) {
+        g_mockExeBuffer[TERRAIN_FLAG_DAT_RVA] = 0;
+        *modePtr = stdMode;
+        TEST_CHECK(!ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+        TEST_CHECK(*modePtr == stdMode);
+    }
+
+    // New Game (TERRAIN_FLAG_DAT_RVA == 1): MUST preserve chosen Early Start year mode
+    for (int32_t newGameMode : { 3, 4, 5, 6 }) {
+        g_mockExeBuffer[TERRAIN_FLAG_DAT_RVA] = 1;
+        *modePtr = newGameMode;
+        TEST_CHECK(!ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+        TEST_CHECK(*modePtr == newGameMode);
+    }
+
+    ResetMockWorldMemory();
+    return true;
+}
+
 bool Test_VehicleDlcFilter_ScriptName_DiagLog()
 {
     return SubTest_DlcTokenExtractionAndMasks() &&
@@ -319,7 +551,9 @@ bool Test_VehicleDlcFilter_ScriptName_DiagLog()
            SubTest_TrailerDlcValidation() &&
            SubTest_ScriptNameResolutionWithShiftedIndices() &&
            SubTest_CabinCategoryHandling() &&
-           SubTest_TelemetryCountersAndMemorySafety();
+           SubTest_TelemetryCountersAndMemorySafety() &&
+           SubTest_MixedDlcEngineMaskAndAuthoritativeVehicleFilter() &&
+           SubTest_EarlyStartYearModeSanitizationOnSaveLoad();
 }
 
 // ---------------------------------------------------------------------------

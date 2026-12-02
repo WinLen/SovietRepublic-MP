@@ -4,6 +4,7 @@
 #include "save_sync.h"
 #include "two_states.h"
 #include "../determinism/determinism.h"
+#include "../lockstep/purchase.h"
 #include "../save/save_zip.h"
 #include "../transport/steam_p2p.h"
 #include "../ui/sync_block.h"
@@ -111,6 +112,22 @@ static PendingWorkshopMgrAction g_pendingMgrAction = MGR_ACTION_NONE;
 static int g_hiddenTailCount = 0;
 static std::vector<uint64_t> g_sessionAllowedIds;
 static char g_lastOfflineWarning[256] = {};
+
+// SOVIET64.exe v1.2.0.9 (0x27AFB0 CheckOwnedDLCs): 5 owned-DLC bytes (dlc1..dlc5)
+// read by LoadBuildingTypes (0x790C), LoadVehicleTypes (0x41446F), and SpaceProgram (0x2AAFCD/0x305030).
+static constexpr unsigned kEngineDlcOwnedFlagsRva    = 0x9E0838u;
+static constexpr unsigned kEngineDlcCount            = 5u;
+// SOVIET64.exe v1.2.0.9 (0x279F39 / 0x2A9FEC / 0x31A282): New-Game Starting Year Mode
+// (0=1960, 1=1970 default, 2=1980, 3=1930, 4=1940, 5=1950, 6=1920, >1000=custom).
+// Never saved/loaded and never cleared for modes 3..6, causing DailyPriceUpdate (0x31A275)
+// to re-multiply rubPrices/usdPrices/money by 0.40/0.60/0.85/0.35 on every Month-1 save reload!
+static constexpr unsigned kWorldStartYearModeOffset  = 0xD98u;
+static constexpr int32_t  kDefaultStartYearMode      = 1;
+
+static bool     g_origDlcOwnedCaptured     = false;
+static BYTE     g_origDlcOwned[kEngineDlcCount] = {};
+static bool     g_sessionDlcMaskApplied    = false;
+static uint32_t g_lastAppliedDlcCommonMask = 0xFFFFFFFFu;
 
 static void LockMods()
 {
@@ -283,6 +300,107 @@ static void SetOfflineWarningLocked(const char* msg)
     } else {
         g_lastOfflineWarning[0] = '\0';
     }
+}
+
+bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clientMask, bool sessionActive)
+{
+    if (!exeBase) return false;
+
+    LockMods();
+    const bool shouldMask = sessionActive && (hostMask != clientMask);
+    if (!shouldMask) {
+        if (g_sessionDlcMaskApplied && g_origDlcOwnedCaptured) {
+            if (SafeMemcpyPod(exeBase + kEngineDlcOwnedFlagsRva, g_origDlcOwned, sizeof(g_origDlcOwned))) {
+                Logf("republicmp  DLC_SYNC: restored engine owned-DLC flags [%u,%u,%u,%u,%u]",
+                     g_origDlcOwned[0], g_origDlcOwned[1], g_origDlcOwned[2],
+                     g_origDlcOwned[3], g_origDlcOwned[4]);
+            }
+            g_sessionDlcMaskApplied = false;
+            g_lastAppliedDlcCommonMask = 0xFFFFFFFFu;
+        }
+        UnlockMods();
+        return false;
+    }
+
+    if (!g_origDlcOwnedCaptured) {
+        if (!SafeMemcpyPod(g_origDlcOwned, exeBase + kEngineDlcOwnedFlagsRva, sizeof(g_origDlcOwned))) {
+            UnlockMods();
+            return false;
+        }
+        g_origDlcOwnedCaptured = true;
+    }
+
+    const uint32_t commonMask = hostMask & clientMask;
+    BYTE masked[kEngineDlcCount] = {};
+    for (unsigned i = 0; i < kEngineDlcCount; ++i) {
+        masked[i] = (g_origDlcOwned[i] != 0 && ((commonMask >> i) & 1u) != 0) ? 1u : 0u;
+    }
+    const bool wrote = SafeMemcpyPod(exeBase + kEngineDlcOwnedFlagsRva, masked, sizeof(masked));
+    if (wrote) {
+        if (!g_sessionDlcMaskApplied || g_lastAppliedDlcCommonMask != commonMask) {
+            Logf("republicmp  DLC_SYNC: masked engine owned-DLC flags for co-op (host=0x%04X client=0x%04X common=0x%04X -> [%u,%u,%u,%u,%u])",
+                 hostMask, clientMask, commonMask,
+                 masked[0], masked[1], masked[2], masked[3], masked[4]);
+            DiagLog_Printf("DLC", "Engine DLC ownership masked to common=0x%04X (orig=[%u,%u,%u,%u,%u] -> active=[%u,%u,%u,%u,%u])",
+                           commonMask,
+                           g_origDlcOwned[0], g_origDlcOwned[1], g_origDlcOwned[2], g_origDlcOwned[3], g_origDlcOwned[4],
+                           masked[0], masked[1], masked[2], masked[3], masked[4]);
+        }
+        g_sessionDlcMaskApplied = true;
+        g_lastAppliedDlcCommonMask = commonMask;
+    }
+    UnlockMods();
+    return wrote;
+}
+
+void ModSync_RestoreSessionDlcMask(BYTE* exeBase)
+{
+    (void)ModSync_ApplySessionDlcMask(exeBase, 0, 0, false);
+}
+
+void ModSync_ResetDlcMaskCacheForTest()
+{
+    LockMods();
+    g_origDlcOwnedCaptured = false;
+    memset(g_origDlcOwned, 0, sizeof(g_origDlcOwned));
+    g_sessionDlcMaskApplied = false;
+    g_lastAppliedDlcCommonMask = 0xFFFFFFFFu;
+    UnlockMods();
+}
+
+static void SyncEngineDlcMaskFromSession()
+{
+    if (!g_exeBase) return;
+    const SessionState st = SaveSync_GetState();
+    const bool inPeerSession = (st == SESSION_HOST_JOINING || st == SESSION_CLIENT_JOINING ||
+                                st == SESSION_HOST_IN_GAME || st == SESSION_CLIENT_IN_GAME);
+    uint32_t hostMask = 0, clientMask = 0, commonMask = 0;
+    SaveSync_GetDlcMasks(&hostMask, &clientMask, &commonMask);
+    (void)ModSync_ApplySessionDlcMask(g_exeBase, hostMask, clientMask, inPeerSession);
+}
+
+bool ModSync_SanitizeEarlyStartYearOnSaveLoad(BYTE* exeBase)
+{
+    if (!exeBase) return false;
+    BYTE terrainFlag = 0;
+    if (!SafeReadPod(exeBase + TERRAIN_FLAG_DAT_RVA, &terrainFlag) || terrainFlag != 0) {
+        return false; // New game: preserve chosen Early Start year mode
+    }
+    int32_t startYearMode = 0;
+    BYTE* modeAddr = exeBase + WORLD_RVA + kWorldStartYearModeOffset;
+    if (!SafeReadPod(modeAddr, &startYearMode)) {
+        return false;
+    }
+    if ((startYearMode >= 3 && startYearMode <= 6) || startYearMode > 1000) {
+        if (SafeWritePod(modeAddr, kDefaultStartYearMode)) {
+            Logf("republicmp  LOAD_SYNC: sanitized stale Early Start yearMode=%d -> %d before save load (prevents 0.40/0.60/0.85/0.35 price re-scaling)",
+                 startYearMode, kDefaultStartYearMode);
+            DiagLog_Printf("ECONOMY", "Sanitized stale WORLD+0xD98 startYearMode=%d -> %d before save load (TERRAIN_FLAG=0)",
+                           startYearMode, kDefaultStartYearMode);
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -720,6 +838,8 @@ static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip
 {
     if (!g_inWorkshopRefreshHook && IsWorldLoadPending()) {
         g_inWorkshopRefreshHook = true;
+        ModSync_SanitizeEarlyStartYearOnSaveLoad(g_exeBase);
+        SyncEngineDlcMaskFromSession();
         TwoStates_BeforeAnyWorldLoad();
         g_inWorkshopRefreshHook = false;
     }
@@ -1567,6 +1687,7 @@ static void ScheduleSessionWorkshopFilterLocked(const std::vector<uint64_t>& all
 void ModSync_TickMainThread()
 {
     if (Determinism_WorldLoading()) return;
+    bool restoreDlc = false;
     LockMods();
     const PendingWorkshopMgrAction action = g_pendingMgrAction;
     if (action != MGR_ACTION_NONE) {
@@ -1581,9 +1702,13 @@ void ModSync_TickMainThread()
                     &g_hiddenTailCount);
             }
         }
+        restoreDlc = (action == MGR_ACTION_RESTORE || !g_sessionFilterActive);
         g_pendingMgrAction = MGR_ACTION_NONE;
     }
     UnlockMods();
+    if (restoreDlc) {
+        ModSync_RestoreSessionDlcMask(g_exeBase);
+    }
 }
 
 static void RecordOfflineMissingModsWarning(const std::vector<WireModEntry>& missingMods, const char* contextTag)
@@ -1623,6 +1748,8 @@ static void RecordOfflineMissingModsWarning(const std::vector<WireModEntry>& mis
 
 void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
 {
+    ModSync_SanitizeEarlyStartYearOnSaveLoad(g_exeBase);
+    SyncEngineDlcMaskFromSession();
     if (isHostStart) {
         LockMods();
         SetOfflineWarningLocked(nullptr);
@@ -1949,13 +2076,17 @@ void ModSync_EndSession()
     bool wasActive = false;
     LockMods();
     SetOfflineWarningLocked(nullptr);
-    if (g_sessionFilterActive || g_hiddenTailCount > 0 || g_pendingMgrAction != MGR_ACTION_NONE) {
+    if (g_sessionFilterActive || g_hiddenTailCount > 0 || g_pendingMgrAction != MGR_ACTION_NONE || g_sessionDlcMaskApplied) {
         wasActive = true;
         g_sessionFilterActive = false;
         g_sessionAllowedIds.clear();
         g_pendingMgrAction = MGR_ACTION_RESTORE;
     }
     UnlockMods();
+
+    if (!Determinism_WorldLoading()) {
+        ModSync_RestoreSessionDlcMask(g_exeBase);
+    }
 
     if (g_pluginMgr) {
         g_pluginMgr->clearSessionOverride();
@@ -2033,7 +2164,7 @@ bool ModSync_CheckBuildingTypeAllowed(const char* typeName)
 
 bool ModSync_CheckVehicleTypeAllowed(const void* vehicleTypePtr)
 {
-    if (!SaveSync_CheckVehicleDlcAllowed(vehicleTypePtr)) {
+    if (!Purchase_CheckVehicleDlcAllowed(vehicleTypePtr)) {
         return false;
     }
     if (!vehicleTypePtr || !g_sessionFilterActive) return true;

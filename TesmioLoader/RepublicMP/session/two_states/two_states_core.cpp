@@ -1047,9 +1047,7 @@ void TwoStates_OnSessionEnded()
     TwoStates_InvalidateUiCitizenCache();
     TwoStates_InvalidateUiHistBackupCache();
     TwoStates_InvalidateMountCaches();
-    g_pendingCamRestore.active = false;
-    MemoryBarrier();
-    g_pendingCamRestore = {};
+    TwoStates_ClearPendingCameraRestore();
     g_inSession = false;
     g_inSimStep = false;
     g_stepUnlimitedMoney = false;
@@ -1080,7 +1078,7 @@ void TwoStates_OnSessionEnded()
     }
 
     g_localPingActive = false;
-    g_hasResyncCam = false;
+    TwoStates_ClearPreResyncCamera();
 
     // Preserve g_toasts across session teardown so join-failure, disconnect, and
     // copy notifications remain visible after returning to SESSION_IDLE.

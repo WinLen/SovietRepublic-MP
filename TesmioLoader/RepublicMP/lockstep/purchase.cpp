@@ -10,6 +10,7 @@
 #include "world_refs.h"
 #include "../core/safe_mem.h"
 #include "../core/diag_log.h"
+#include "../determinism/determinism.h"
 #include "../session/save_sync.h"
 #include "../session/two_states.h"
 #include "../session/mod_sync.h"
@@ -56,11 +57,142 @@ static const char* VehicleCategoryName(unsigned cat)
     return (cat < sizeof(kCats)/sizeof(kCats[0])) ? kCats[cat] : "UNKNOWN";
 }
 
-static const char* DetectVehicleOrigin(const char* scriptName, char* outBuf, size_t outSize)
+static constexpr unsigned VEH_TYPE_PATH_OFFSET         = 0x000u; // "dlc5/vehicles/<dir>" (0x40B241)
+static constexpr unsigned VEH_TYPE_TRAILERS_OFFSET     = 0x7C58u; // vector of 0x110-byte trailer entries (+0x100 = type*)
+static constexpr unsigned VEH_TYPE_DLC_INDEX_OFFSET    = 0x9CF4u; // int32_t 1..5 for dlc1..dlc5 (0x410C79 / 0x8552D7)
+static constexpr unsigned VEH_TYPE_ROCKET_PARTS_OFFSET = 0x9F60u; // vector of 0x2A8-byte rocket part entries (+0x100 = type*)
+
+static uint32_t ExtractDlcBitFromVehicleString(const char* raw)
 {
+    if (!raw || !raw[0]) return 0;
+    const char* p = raw;
+    for (int pass = 0; pass < 4; ++pass) {
+        if (_strnicmp(p, "media_soviet/", 13) == 0 || _strnicmp(p, "media_soviet\\", 13) == 0) {
+            p += 13;
+        } else if (_strnicmp(p, "MIRRORZ_", 8) == 0) {
+            p += 8;
+        } else if (_strnicmp(p, "shadow_g_", 9) == 0) {
+            p += 9;
+        } else if (_strnicmp(p, "shadow_", 7) == 0) {
+            p += 7;
+        } else {
+            break;
+        }
+    }
     char dlcTok[16] = {};
-    if (SaveSync_ExtractDlcToken(scriptName, dlcTok, sizeof(dlcTok))) {
-        _snprintf_s(outBuf, outSize, _TRUNCATE, "DLC(%s)", dlcTok);
+    if (!SaveSync_ExtractDlcToken(p, dlcTok, sizeof(dlcTok))) return 0;
+    return SaveSync_GetDlcMask(dlcTok);
+}
+
+static bool IsVehicleTypeInWorldTable(const void* vehTypePtr)
+{
+    if (!vehTypePtr || !g_exeBase) return false;
+    BYTE* vBeg = nullptr;
+    BYTE* vEnd = nullptr;
+    const BYTE* world = g_exeBase + WORLD_RVA;
+    if (!SafeReadPod(world + WORLD_VEHICLE_TYPES_OFFSET, &vBeg) ||
+        !SafeReadPod(world + WORLD_VEHICLE_TYPES_OFFSET + 8, &vEnd) ||
+        !vBeg || vEnd <= vBeg) {
+        return false;
+    }
+    const uintptr_t p = (uintptr_t)vehTypePtr;
+    const uintptr_t b = (uintptr_t)vBeg;
+    const uintptr_t e = (uintptr_t)vEnd;
+    if (p < b || p + WORLD_VEHICLE_TYPE_STRIDE > e) return false;
+    return ((p - b) % WORLD_VEHICLE_TYPE_STRIDE) == 0;
+}
+
+static uint32_t DetectSingleVehicleTypeDlcBit(const void* vehTypePtr, bool fullStructSafe)
+{
+    if (!vehTypePtr) return 0;
+    char scriptBuf[64] = {};
+    if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET, scriptBuf, sizeof(scriptBuf)) && scriptBuf[0]) {
+        uint32_t bit = ExtractDlcBitFromVehicleString(scriptBuf);
+        if (bit != 0) return bit;
+    }
+    char pathBuf[64] = {};
+    if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_PATH_OFFSET, pathBuf, sizeof(pathBuf)) && pathBuf[0]) {
+        uint32_t bit = ExtractDlcBitFromVehicleString(pathBuf);
+        if (bit != 0) return bit;
+    }
+    if (fullStructSafe) {
+        int32_t dlcIdx = 0;
+        if (SafeReadPod((const char*)vehTypePtr + VEH_TYPE_DLC_INDEX_OFFSET, &dlcIdx) &&
+            dlcIdx >= 1 && dlcIdx <= 31) {
+            return (1u << (unsigned)(dlcIdx - 1));
+        }
+    }
+    return 0;
+}
+
+static bool CheckSubVehicleVectorDlcAllowed(const void* parentType, unsigned vecOff, size_t stride,
+                                            unsigned maxItems, uint32_t commonMask)
+{
+    BYTE* v = nullptr;
+    BYTE* e = nullptr;
+    if (!SafeReadPod((const char*)parentType + vecOff, &v) ||
+        !SafeReadPod((const char*)parentType + vecOff + 8u, &e) ||
+        !v || e <= v || ((size_t)(e - v) % stride) != 0) {
+        return true;
+    }
+    size_t count = (size_t)(e - v) / stride;
+    if (count > maxItems) count = maxItems;
+    for (size_t i = 0; i < count; ++i) {
+        BYTE* subType = nullptr;
+        if (!SafeReadPod(v + i * stride + 0x100u, &subType) || !subType) continue;
+        const uint32_t bit = DetectSingleVehicleTypeDlcBit(subType, IsVehicleTypeInWorldTable(subType));
+        if (bit != 0 && (commonMask & bit) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Purchase_CheckVehicleDlcAllowed(const void* vehicleTypePtr)
+{
+    if (!SaveSync_CheckVehicleDlcAllowed(vehicleTypePtr)) {
+        return false;
+    }
+    if (!vehicleTypePtr) return true;
+    if (SaveSync_GetState() == SESSION_IDLE && !Determinism_SessionRunning() && !SaveSync_IsDualTestbed()) {
+        return true;
+    }
+    uint32_t hostMask = 0, clientMask = 0, commonMask = 0;
+    SaveSync_GetDlcMasks(&hostMask, &clientMask, &commonMask);
+    if ((hostMask | clientMask) == 0 || hostMask == clientMask) {
+        return true;
+    }
+
+    const bool fullSafe = IsVehicleTypeInWorldTable(vehicleTypePtr);
+    const uint32_t leadBit = DetectSingleVehicleTypeDlcBit(vehicleTypePtr, fullSafe);
+    if (leadBit != 0 && (commonMask & leadBit) == 0) {
+        char scriptBuf[64] = {};
+        SafeReadAsciiDirect((const char*)vehicleTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET, scriptBuf, sizeof(scriptBuf));
+        Logf("republicmp  PURCHASE_DLC: blocked vehicle [%s] (dlcBit=0x%X not in common=0x%X, host=0x%X, client=0x%X)",
+             scriptBuf[0] ? scriptBuf : "<unnamed>", leadBit, commonMask, hostMask, clientMask);
+        return false;
+    }
+    if (fullSafe) {
+        if (!CheckSubVehicleVectorDlcAllowed(vehicleTypePtr, VEH_TYPE_TRAILERS_OFFSET, 0x110u, 64u, commonMask)) {
+            return false;
+        }
+        if (!CheckSubVehicleVectorDlcAllowed(vehicleTypePtr, VEH_TYPE_ROCKET_PARTS_OFFSET, 0x2A8u, 32u, commonMask)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char* DetectVehicleOrigin(const char* scriptName, const void* vehType, char* outBuf, size_t outSize)
+{
+    const uint32_t dlcBit = vehType
+        ? DetectSingleVehicleTypeDlcBit(vehType, IsVehicleTypeInWorldTable(vehType))
+        : ExtractDlcBitFromVehicleString(scriptName);
+    if (dlcBit != 0) {
+        int dlcNum = 1;
+        uint32_t m = dlcBit;
+        while ((m & 1u) == 0 && dlcNum < 32) { m >>= 1; ++dlcNum; }
+        _snprintf_s(outBuf, outSize, _TRUNCATE, "DLC(dlc%d)", dlcNum);
         return outBuf;
     }
     uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(scriptName);
@@ -486,7 +618,7 @@ bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
     if (o == PRESS_TAKE) {
         InterlockedIncrement64((volatile LONG64*)&g_vehDiag.purchasesAttempted);
         const void* vehType = capturedType;
-        if (!SaveSync_CheckVehicleDlcAllowed(vehType)) {
+        if (!Purchase_CheckVehicleDlcAllowed(vehType)) {
             NotifyVehicleDlcBlocked();
             return false;
         }
@@ -496,7 +628,7 @@ bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
         }
         if (m.kind == 0xB) {
             BYTE* targetType = (m.resIndex >= 0) ? TypeAt(g_exeBase + WORLD_RVA, (unsigned)m.resIndex) : nullptr;
-            if (targetType && !SaveSync_CheckVehicleDlcAllowed(targetType)) {
+            if (targetType && !Purchase_CheckVehicleDlcAllowed(targetType)) {
                 NotifyVehicleDlcBlocked();
                 return false;
             }
@@ -520,7 +652,7 @@ bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
                 char originBuf[32] = {};
                 int stateOwner = TwoStates_GetBuildingOwner(m.depot.id, x, z);
                 DiagLog_Printf("VEH_BUY", "Purchase Submitted: Category=%s | Script='%s' | Origin=%s | LocalIdx=%u (Check=0x%08X) | Depot=#%d(id=%d, x=%.1f, z=%.1f) | Cost=%.0f %s | Owner=State%d | Status=ALLOWED",
-                               VehicleCategoryName(cat), m.scriptName, DetectVehicleOrigin(m.scriptName, originBuf, sizeof(originBuf)),
+                               VehicleCategoryName(cat), m.scriptName, DetectVehicleOrigin(m.scriptName, vehType, originBuf, sizeof(originBuf)),
                                m.typeIndex, m.typeCheck, m.depot.place, m.depot.id, x, z,
                                (m.kind == 2) ? m.dollars : m.rubles, (m.kind == 2) ? "USD" : "RUB",
                                stateOwner);
@@ -569,7 +701,7 @@ bool Purchase_SubmitAutoReplaceClear(BYTE* targetType)
         Logf("republicmp  PURCHASE: auto-replace clear refused (invalid target vehicle type)");
         return false;
     }
-    if (!SaveSync_CheckVehicleDlcAllowed(targetType)) {
+    if (!Purchase_CheckVehicleDlcAllowed(targetType)) {
         InterlockedIncrement64((volatile LONG64*)&g_vehDiag.purchasesBlockedDlc);
         Logf("republicmp  PURCHASE: auto-replace clear refused (target DLC not allowed in session)");
         return false;
@@ -651,6 +783,8 @@ static const char* ReplayBlueprint(BYTE* world, const PurchaseMsg& m, BYTE* type
     if (!licence && *(const unsigned*)(type + VEH_TYPE_CATEGORY_OFFSET) != 9 && !type[VEH_TYPE_HAS_LICENCE_OFFSET]) {
         return "refused (licence not held)";
     }
+    if (!Purchase_CheckVehicleDlcAllowed(type)) return "refused (DLC not allowed in session)";
+    if (!ModSync_CheckVehicleTypeAllowed(type)) return "refused (mod not allowed in session)";
     bool fail = !CanPay(world, m.rubles, m.dollars);
     if (campaign != -1) fail = ((CampaignFn)(g_exeBase + 0x64FA50))(world, depot, type + 0x200) != 0;
     if (fail) return "refused (money or campaign)";
@@ -806,7 +940,7 @@ static const char* ValidateVehiclePurchase(BYTE* world, const PurchaseMsg& m, BY
         }
     }
     if (!CanPay(world, m.rubles, m.dollars) && !fail) fail = "refused (money)";
-    if (!SaveSync_CheckVehicleDlcAllowed(type)) return "refused (DLC not allowed in session)";
+    if (!Purchase_CheckVehicleDlcAllowed(type)) return "refused (DLC not allowed in session)";
     if (!ModSync_CheckVehicleTypeAllowed(type)) return "refused (mod not allowed in session)";
     if (campaign != -1) fail = ((CampaignFn)(g_exeBase + 0x64FA50))(world, depot, type + 0x200) ? "refused (campaign)" : nullptr;
     if (fail) return fail;
@@ -1051,7 +1185,7 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
     if (m.used == 2) {
         BYTE* targetType = TypeFor(world, m.typeIndex, m.typeCheck, m.scriptName);
         if (!targetType) return "the target vehicle type is not in this PC's list";
-        if (!SaveSync_CheckVehicleDlcAllowed(targetType)) return "refused (target DLC not allowed in session)";
+        if (!Purchase_CheckVehicleDlcAllowed(targetType)) return "refused (target DLC not allowed in session)";
         ((SetAutoReplaceFn)(g_exeBase + RVA_SET_AUTO_REPLACE))(mgr, targetType, nullptr);
         DiagLog_Printf("VEH_REP", "Replay Auto-Replace Clear Success: Script='%s' | TargetIdx=%u",
                        m.scriptName, m.typeIndex);
@@ -1059,7 +1193,7 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
     }
     BYTE* newType = TypeFor(world, m.typeIndex, m.typeCheck, m.scriptName);
     if (!newType) return "the new vehicle type is not in this PC's list";
-    if (!SaveSync_CheckVehicleDlcAllowed(newType)) return "refused (new DLC not allowed in session)";
+    if (!Purchase_CheckVehicleDlcAllowed(newType)) return "refused (new DLC not allowed in session)";
     BYTE* targetType = nullptr;
     if (m.targetScriptName[0]) {
         targetType = Purchase_FindVehicleTypeByScriptName(world, m.targetScriptName);
@@ -1074,7 +1208,7 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
             : TypeAt(world, (unsigned)m.resIndex);
         if (!targetType) return "the target vehicle type is not in this PC's list";
     }
-    if (targetType && !SaveSync_CheckVehicleDlcAllowed(targetType)) {
+    if (targetType && !Purchase_CheckVehicleDlcAllowed(targetType)) {
         return "refused (target DLC not allowed in session)";
     }
     ((SetAutoReplaceFn)(g_exeBase + RVA_SET_AUTO_REPLACE))(mgr, targetType, newType);
@@ -1270,7 +1404,7 @@ static int CollectSmokeRoadTypes(BYTE* world, BYTE** outTypes, int maxTypes, BYT
         int var = -1;
         float availThresh = 0.0f;
         if (!ReadSmokePurchaseTypeMeta(t, &check, &var, &availThresh)) continue;
-        if (!SaveSync_CheckVehicleDlcAllowed(t) || !ModSync_CheckVehicleTypeAllowed(t)) continue;
+        if (!Purchase_CheckVehicleDlcAllowed(t) || !ModSync_CheckVehicleTypeAllowed(t)) continue;
         outTypes[count++] = t;
     }
     return count;

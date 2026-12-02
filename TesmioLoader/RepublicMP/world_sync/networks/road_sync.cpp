@@ -81,6 +81,10 @@ static const unsigned int kHoverPtrRvas[] = { 0xA2E698, 0xA2E610, 0xA2E608, 0xA2
 #define SNAP_TARGET_PTR_OFFSET 0xf778     // drag-start snap target
 #define SNAP_MODE_A_OFFSET 0xf6f8
 #define SNAP_MODE_B_OFFSET 0xf708
+#define WORLD_DRAG_START_POS_OFFSET 0xD350 // float[3] drag start + 0xD35C..0xD367 hold timer/flags
+#define WORLD_DRAG_SCRATCH_BYTES    24
+#define WORLD_MODAL_BLOCK_I32_OFFSET 0xBEA8 // int32: UI modal blocker checked by 0x22E8C0/0x22F270/0x22F580
+#define WORLD_MODAL_BLOCK_U8_OFFSET  0xBEAC // byte: UI modal blocker checked by 0x22E8C0/0x22F270/0x22F580
 
 // Manager fields.
 #define MGR_CURVE_OFFSET 0x48
@@ -824,6 +828,77 @@ static bool BeginScope(const ScopeBox& b, float margin)
 
 static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAccepted);
 
+static void ClearManagerUpgradeDemolishState(__int64 manager)
+{
+    *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
+    *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = 0;
+    *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -1;
+    *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = -1;
+    *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 0;
+    *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
+    *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET) = 0;
+    *(int*)(manager + MGR_UPG_DIR_OFFSET) = -1;
+    *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) = 0;
+}
+
+static void ClearWorldToolDragScratch(__int64 thisPtr)
+{
+    if (!IsPointerLikeX64((uint64_t)thisPtr)) return;
+    SafeWritePod((void*)(thisPtr + SNAP_TARGET_PTR_OFFSET), (long long)0);
+    SafeWritePod((void*)(thisPtr + SNAP_MODE_A_OFFSET), (unsigned char)0);
+    SafeWritePod((void*)(thisPtr + SNAP_MODE_B_OFFSET), (unsigned char)0);
+    SafeWritePod((void*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET), 0.0f);
+    unsigned char zeroScratch[WORLD_DRAG_SCRATCH_BYTES] = {};
+    unsigned char probe = 0;
+    if (SafeMemcpyPod(&probe, (const void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET + WORLD_DRAG_SCRATCH_BYTES - 1), 1)) {
+        SafeMemcpyPod((void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET), zeroScratch, sizeof(zeroScratch));
+    }
+}
+
+struct RoadReplayInputGuard {
+    bool active;
+    float mouseRay[3];
+    float cameraEye[3];
+    unsigned char keys[INPUT_STATE_WITH_BUTTONS_BYTES];
+};
+
+static void UpdateRoadReplayInputRay(uintptr_t exeBase, __int64 thisPtr, const float cursorPos[3])
+{
+    if (!exeBase || !thisPtr || !cursorPos) return;
+    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
+    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
+    ray[0] = cursorPos[0];
+    ray[1] = cursorPos[1];
+    ray[2] = cursorPos[2];
+    eye[0] = cursorPos[0];
+    eye[1] = cursorPos[1] + 100.0f;
+    eye[2] = cursorPos[2];
+}
+
+static void ApplyRoadReplayInputGuard(uintptr_t exeBase, __int64 thisPtr, const float cursorPos[3],
+                                      RoadReplayInputGuard* saved)
+{
+    if (!saved || !exeBase || !thisPtr || !cursorPos) return;
+    memset(saved, 0, sizeof(*saved));
+    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
+    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
+    unsigned char* keys = (unsigned char*)(exeBase + HUD_MOUSE_STATE_RVA);
+    memcpy(saved->mouseRay, ray, sizeof(saved->mouseRay));
+    memcpy(saved->cameraEye, eye, sizeof(saved->cameraEye));
+    memcpy(saved->keys, keys, sizeof(saved->keys));
+    UpdateRoadReplayInputRay(exeBase, thisPtr, cursorPos);
+    memset(keys, 0, sizeof(saved->keys));
+    saved->active = true;
+}
+
+static void RestoreRoadReplayInputGuard(uintptr_t exeBase, __int64 thisPtr, const RoadReplayInputGuard* saved)
+{
+    if (!saved || !saved->active || !exeBase || !thisPtr) return;
+    memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
+    memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
+    memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
+}
+
 static void ResetManagerDragState(__int64 manager)
 {
     if (!IsPointerLikeX64((uint64_t)manager)) return;
@@ -840,6 +915,7 @@ static void ResetManagerDragState(__int64 manager)
                 *(void**)(manager + off) = nullptr;
             }
         }
+        *(unsigned char*)(manager + 0x312) = 0;
         *(long long*)(manager + MGR_ROAD_LINK_OFFSET) = 0;
         *(long long*)(manager + MGR_ROAD_LINK_EXTRA_OFFSET) = 0;
         *(long long*)(manager + 0x340) = 0;
@@ -849,7 +925,10 @@ static void ResetManagerDragState(__int64 manager)
         *(long long*)(manager + 0x360) = 0;
         *(int*)(manager + 0x368) = 0;
         *(long long*)(manager + 0x370) = 0;
+        *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
         *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = 0;
+        *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -1;
+        *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = -1;
         *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 0;
         *(long long*)(manager + MGR_HOVER_SEGMENT_COPY_OFFSET) = 0;
         *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) = 0;
@@ -863,6 +942,9 @@ static void ResetManagerDragState(__int64 manager)
         *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 0;
         *(unsigned char*)(manager + 0x74A) = 0;
         *(unsigned char*)(manager + 0x74B) = 0;
+        if (SafeMemcpyPod(&tailProbe, (const void*)(manager + 0x763), 1)) {
+            memset((void*)(manager + 0x74C), 0, 24);
+        }
         *(__int64*)(manager + MGR_START_NODE_OFFSET) = 0;
         *(__int64*)(manager + MGR_END_NODE_OFFSET) = 0;
         ((ManagerResetFn)((uintptr_t)g_exe + MANAGER_RESET_RVA))(manager, manager + MANAGER_RESET_STATE_OFFSET);
@@ -1042,6 +1124,13 @@ static void RestoreManagerRoute(__int64 manager, const RoadSyncPoint* pts, int c
 
 struct SavedManagerDragState {
     unsigned char dragActive;
+    bool managerHadDrag;
+    bool startNodeWasInNet;
+    bool field740WasInNet;
+    bool edge340WasInMgr;
+    bool node348WasInMgr;
+    bool seg360WasInRoad;
+    bool node370WasInRoad;
     void* previewA;
     void* previewB;
     __int64 startNode;
@@ -1064,18 +1153,40 @@ struct SavedManagerDragState {
     int routeCount;
 };
 
+static bool SavedDragAnchorsValid(__int64 manager, const SavedManagerDragState& st)
+{
+    if (st.startNodeWasInNet && !InPointerList(manager + NET_NODES_OFFSET, st.startNode)) return false;
+    if (st.field740WasInNet && !InPointerList(manager + NET_NODES_OFFSET, st.field740)) return false;
+    if (st.edge340WasInMgr && !InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, st.portBldStart)) return false;
+    if (st.node348WasInMgr && !InPointerList(manager + NET_NODES_OFFSET, st.portIdxStart)) return false;
+    __int64 roadNet = (st.seg360WasInRoad || st.node370WasInRoad) ? RoadNetwork() : 0;
+    if (st.seg360WasInRoad && (!roadNet || !InPointerList(roadNet + MGR_SEGMENTS_BEGIN_OFFSET, st.ownSegStart))) return false;
+    if (st.node370WasInRoad && (!roadNet || !InPointerList(roadNet + NET_NODES_OFFSET, st.ownNodeStart))) return false;
+    return true;
+}
+
 static void SaveManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerDragState* out)
 {
     memset(out, 0, sizeof(*out));
     if (!thisPtr || !manager) return;
     out->dragActive = *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET);
     if (out->dragActive == 0) return;
-    out->previewA = *(void**)(manager + 0x5F8);
-    out->previewB = *(void**)(manager + 0x600);
+    void* previewA = *(void**)(manager + 0x5F8);
+    void* previewB = *(void**)(manager + 0x600);
+    __int64 startNode = *(__int64*)(manager + MGR_START_NODE_OFFSET);
+    __int64 endNode = *(__int64*)(manager + MGR_END_NODE_OFFSET);
+    RoadSyncPoint* routePts = SnapshotManagerRoute(manager, &out->routeCount);
+    if (!previewA && !previewB && !startNode && !endNode && out->routeCount == 0) {
+        if (routePts) free(routePts);
+        return;
+    }
+    out->managerHadDrag = true;
+    out->previewA = previewA;
+    out->previewB = previewB;
     *(void**)(manager + 0x5F8) = nullptr;
     *(void**)(manager + 0x600) = nullptr;
-    out->startNode = *(__int64*)(manager + MGR_START_NODE_OFFSET);
-    out->endNode = *(__int64*)(manager + MGR_END_NODE_OFFSET);
+    out->startNode = startNode;
+    out->endNode = endNode;
     out->field740 = *(__int64*)(manager + 0x740);
     out->startAttached = *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET);
     out->endAttached = *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET);
@@ -1090,35 +1201,57 @@ static void SaveManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerD
     out->ownSegStart = *(long long*)(manager + 0x360);
     out->ownPtStart = *(int*)(manager + 0x368);
     out->ownNodeStart = *(long long*)(manager + 0x370);
-    out->routePts = SnapshotManagerRoute(manager, &out->routeCount);
+    out->routePts = routePts;
+    out->startNodeWasInNet = (out->startNode != 0 && InPointerList(manager + NET_NODES_OFFSET, out->startNode));
+    out->field740WasInNet = (out->field740 != 0 && InPointerList(manager + NET_NODES_OFFSET, out->field740));
+    out->edge340WasInMgr = (out->portBldStart != 0 && InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, out->portBldStart));
+    out->node348WasInMgr = (out->portIdxStart != 0 && InPointerList(manager + NET_NODES_OFFSET, out->portIdxStart));
+    __int64 roadNet = (out->ownSegStart != 0 || out->ownNodeStart != 0) ? RoadNetwork() : 0;
+    out->seg360WasInRoad = (roadNet != 0 && out->ownSegStart != 0 &&
+                            InPointerList(roadNet + MGR_SEGMENTS_BEGIN_OFFSET, out->ownSegStart));
+    out->node370WasInRoad = (roadNet != 0 && out->ownNodeStart != 0 &&
+                             InPointerList(roadNet + NET_NODES_OFFSET, out->ownNodeStart));
 }
 
 static void RestoreManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerDragState* st)
 {
     if (!st) return;
     if (thisPtr && manager && st->dragActive != 0) {
-        *(void**)(manager + 0x5F8) = st->previewA;
-        *(void**)(manager + 0x600) = st->previewB;
-        if (st->startNode) *(__int64*)(manager + MGR_START_NODE_OFFSET) = st->startNode;
-        if (st->endNode) *(__int64*)(manager + MGR_END_NODE_OFFSET) = st->endNode;
-        EnsureDragNode(manager, MGR_START_NODE_OFFSET);
-        EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-        *(__int64*)(manager + 0x740) = st->field740;
-        *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) = st->startAttached;
-        *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = st->endAttached;
-        *(unsigned char*)(manager + 0x74A) = st->snapModeStart;
-        *(unsigned char*)(manager + 0x74B) = st->snapModeEnd;
-        memcpy((void*)(manager + 0x74C), st->snapOffsetStart, 12);
-        memcpy((void*)(manager + 0x758), st->snapOffsetEnd, 12);
-        *(long long*)(manager + 0x340) = st->portBldStart;
-        *(long long*)(manager + 0x348) = st->portIdxStart;
-        *(long long*)(manager + 0x350) = st->portBldEnd;
-        *(int*)(manager + 0x358) = st->portIdxEnd;
-        *(long long*)(manager + 0x360) = st->ownSegStart;
-        *(int*)(manager + 0x368) = st->ownPtStart;
-        *(long long*)(manager + 0x370) = st->ownNodeStart;
-        RestoreManagerRoute(manager, st->routePts, st->routeCount);
-        *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = st->dragActive;
+        if (!st->managerHadDrag) {
+            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = st->dragActive;
+        } else if (!SavedDragAnchorsValid(manager, *st)) {
+            typedef void (*QueueDeleteMeshFn)(__int64 mgr, void* mesh);
+            QueueDeleteMeshFn queueDeleteMesh = (QueueDeleteMeshFn)((uintptr_t)g_exe + 0x568DC0);
+            if (st->previewA) queueDeleteMesh(manager, st->previewA);
+            if (st->previewB) queueDeleteMesh(manager, st->previewB);
+            ResetManagerDragState(manager);
+            ClearWorldToolDragScratch(thisPtr);
+            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
+            Logf("republicmp  ROAD_SYNC: cancelled saved local drag because replayed command invalidated its anchor");
+        } else {
+            *(void**)(manager + 0x5F8) = st->previewA;
+            *(void**)(manager + 0x600) = st->previewB;
+            if (st->startNode) *(__int64*)(manager + MGR_START_NODE_OFFSET) = st->startNode;
+            if (st->endNode) *(__int64*)(manager + MGR_END_NODE_OFFSET) = st->endNode;
+            EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+            EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+            *(__int64*)(manager + 0x740) = st->field740;
+            *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) = st->startAttached;
+            *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = st->endAttached;
+            *(unsigned char*)(manager + 0x74A) = st->snapModeStart;
+            *(unsigned char*)(manager + 0x74B) = st->snapModeEnd;
+            memcpy((void*)(manager + 0x74C), st->snapOffsetStart, 12);
+            memcpy((void*)(manager + 0x758), st->snapOffsetEnd, 12);
+            *(long long*)(manager + 0x340) = st->portBldStart;
+            *(long long*)(manager + 0x348) = st->portIdxStart;
+            *(long long*)(manager + 0x350) = st->portBldEnd;
+            *(int*)(manager + 0x358) = st->portIdxEnd;
+            *(long long*)(manager + 0x360) = st->ownSegStart;
+            *(int*)(manager + 0x368) = st->ownPtStart;
+            *(long long*)(manager + 0x370) = st->ownNodeStart;
+            RestoreManagerRoute(manager, st->routePts, st->routeCount);
+            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = st->dragActive;
+        }
     }
     if (st->routePts) {
         free(st->routePts);
@@ -1158,13 +1291,15 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
     }
 
     bool saved = false;
-    unsigned char savedLmbHeld = 0, savedLmbJustPressed = 0, savedSnapModeA = 0, savedSnapModeB = 0;
+    unsigned char savedSnapModeA = 0, savedSnapModeB = 0;
     long long savedSnapTarget = 0;
     float savedContinuingY = 0.0f, savedCurve = 0.0f, savedRelax = 0.0f;
     float savedCursor[3] = { 0.0f, 0.0f, 0.0f };
+    unsigned char savedDragScratch[WORLD_DRAG_SCRATCH_BYTES] = {};
     int savedPresetCurveMode = -1;
     bool threw = false;
     SavedManagerDragState savedDrag = {};
+    RoadReplayInputGuard inputGuard = {};
 
     __try {
         __try {
@@ -1173,12 +1308,12 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
                  seg.startNode[0], seg.startNode[1], seg.startNode[2],
                  seg.endNode[0], seg.endNode[1], seg.endNode[2]);
 
-            // Save and neutralise the local player's input state before clearing hover globals.
-            savedLmbHeld = *lmbHeld;
-            savedLmbJustPressed = *lmbJustPressed;
+            // Save and neutralise the local player's input/camera ray state before clearing hover globals.
+            ApplyRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, seg.startNode, &inputGuard);
             savedSnapTarget = *(long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET);
             savedSnapModeA = *(unsigned char*)(thisPtr + SNAP_MODE_A_OFFSET);
             savedSnapModeB = *(unsigned char*)(thisPtr + SNAP_MODE_B_OFFSET);
+            memcpy(savedDragScratch, (const void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET), sizeof(savedDragScratch));
             HoverGlobals_Clear();
             savedContinuingY = *(float*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET);
             savedCursor[0] = *(float*)(thisPtr + CURSOR_X_OFFSET);
@@ -1192,10 +1327,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             savedPresetCurveMode = *presetCurveMode;
             saved = true;
 
-            *(long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET) = 0;
-            *(unsigned char*)(thisPtr + SNAP_MODE_A_OFFSET) = 0;
-            *(unsigned char*)(thisPtr + SNAP_MODE_B_OFFSET) = 0;
-            *(float*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET) = 0.0f;
+            ClearWorldToolDragScratch(thisPtr);
             *presetCurveMode = -1;
             *(float*)(manager + MGR_CURVE_OFFSET) = seg.curveValue;
 
@@ -1308,6 +1440,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
                 memcpy((void*)((uintptr_t)g_exe + 0xA2E61C), (const void*)(endHoverNode + NODE_POS_OFFSET), 12);
             }
             float end[3] = { seg.endNode[0], seg.endNode[1], seg.endNode[2] };
+            UpdateRoadReplayInputRay((uintptr_t)g_exe, thisPtr, seg.endNode);
             *(float*)(thisPtr + CURSOR_X_OFFSET) = seg.endNode[0];
             *(float*)(thisPtr + CURSOR_Y_OFFSET) = seg.endNode[1];
             *(float*)(thisPtr + CURSOR_Z_OFFSET) = seg.endNode[2];
@@ -1377,9 +1510,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
                 *(unsigned char*)((uintptr_t)g_exe + 0xA2E618) = 1;
                 memcpy((void*)((uintptr_t)g_exe + 0xA2E61C), (const void*)(endHoverNode + NODE_POS_OFFSET), 12);
             }
-            *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = 0;
-            *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 0;
-            *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) = 0;
+            ClearManagerUpgradeDemolishState(manager);
             *(unsigned char*)(manager + MGR_VALID_OFFSET) = 1;
             *(int*)(manager + MGR_ERROR_CATEGORY_OFFSET) = -1;
             *(unsigned int*)(manager + MGR_ERROR_SUBCODE_OFFSET) = 0;
@@ -1406,11 +1537,10 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             if (endHoverNode) *(long long*)((uintptr_t)g_exe + HOVER_NODE_RVA) = 0;
         } __finally {
             if (saved) {
-                *lmbHeld = savedLmbHeld;
-                *lmbJustPressed = savedLmbJustPressed;
                 *(long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET) = savedSnapTarget;
                 *(unsigned char*)(thisPtr + SNAP_MODE_A_OFFSET) = savedSnapModeA;
                 *(unsigned char*)(thisPtr + SNAP_MODE_B_OFFSET) = savedSnapModeB;
+                memcpy((void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET), savedDragScratch, sizeof(savedDragScratch));
                 *(float*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET) = savedContinuingY;
                 *(float*)(thisPtr + CURSOR_X_OFFSET) = savedCursor[0];
                 *(float*)(thisPtr + CURSOR_Y_OFFSET) = savedCursor[1];
@@ -1420,6 +1550,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
                 *(float*)(manager + MGR_RELAX_TIMER_OFFSET) = savedRelax;
                 RestoreManagerDragState(thisPtr, manager, &savedDrag);
             }
+            RestoreRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, &inputGuard);
             *(unsigned char*)((uintptr_t)g_exe + 0xA2E628) = 0;
             ClearHoveredPort();
             HoverGlobals_Clear();
@@ -1546,11 +1677,14 @@ static bool ApplyUpgradePiece(int category, const RoadSyncUpgradeMsg& msg, const
     return ok;
 }
 
+static void DetachDragNode(__int64 manager, int nodeOffset, int attachedOffset, const float target[3]);
+
 static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, const RoadSyncUpgradePiece& piece)
 {
     const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(category);
     __try {
-        __int64 manager = *(__int64*)(GetWorldThisPtr() + info->managerOffset);
+        __int64 thisPtr = GetWorldThisPtr();
+        __int64 manager = *(__int64*)(thisPtr + info->managerOffset);
         if (!manager) return false;
 
         bool reversed = false;
@@ -1581,23 +1715,6 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
         float splitStart[3] = { a[0], a[1], a[2] };
         float splitEnd[3] = { b[0], b[1], b[2] };
 
-        float noDirection[3] = { 0.0f, 0.0f, 0.0f };
-        EnsureDragNode(manager, MGR_START_NODE_OFFSET);
-        EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-        ((Fc040Fn)((uintptr_t)g_exe + FC040_RVA))(manager, splitStart, 0, 1,
-            Fc040Param5ForCategory(category, msg.newType), 0, noDirection);
-        EnsureDragNode(manager, MGR_START_NODE_OFFSET);
-        EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-        *(long long*)(manager + MGR_HOVER_SEGMENT_COPY_OFFSET) = 0;
-        if (*(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0)
-            SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), splitStart);
-        SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), splitEnd);
-
-        // Route buffer = the segment's own records strictly inside the range.
-        int first = rs + 1, n = re - first;
-        RawVectorHeader route = { pts + first, pts + first + (n > 0 ? n : 0), pts + first + (n > 0 ? n : 0) };
-        ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
-
         const int type394 = (piece.oldType >= 0) ? piece.oldType : msg.newType;
         const int var398 = (piece.oldType >= 0) ? piece.oldVariant : msg.newVariant;
         if (type394 < 0) {
@@ -1605,48 +1722,81 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
             return false;
         }
 
-        *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = seg;
-        *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = rs;
-        *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = re;
-        *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
-        *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) = 0;
-        *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = type394;
-        *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET) = var398;
-        *(int*)(manager + MGR_UPG_DIR_OFFSET) = dir;
-        *(int*)(manager + MGR_TYPE_OFFSET) = msg.newType;
-        *(int*)(manager + MGR_VARIANT_OFFSET) = msg.newVariant;
-        *(int*)(manager + MGR_FLAG_5C4_OFFSET) = msg.flag5c4;
-
-        __int64 thisPtr = GetWorldThisPtr();
+        float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
+        float savedCursor[3] = { cursor[0], cursor[1], cursor[2] };
+        RoadReplayInputGuard inputGuard = {};
         __int64 pedMgr = 0;
-        if (category == ROAD_SYNC_CATEGORY_ROAD) {
-            pedMgr = *(__int64*)(thisPtr + 0xFA08);
-            __int64 anchorNode = ResolvePedestrianAnchorNode(pedMgr, seg, rs, re, count);
-            *(long long*)(manager + MGR_ROAD_LINK_OFFSET) = seg;
-            *(long long*)(manager + MGR_ROAD_LINK_EXTRA_OFFSET) = anchorNode;
-            if (pedMgr) {
-                *(long long*)(pedMgr + MGR_ROAD_LINK_OFFSET) = seg;
-                *(long long*)(pedMgr + MGR_ROAD_LINK_EXTRA_OFFSET) = anchorNode;
-            }
-        }
-
-        Logf("republicmp  ROAD_SYNC: %s %s%s range=(%d,%d)/%d type %d/%d -> %d/%d type394=%d dir=%d",
-             type394 == 0x65 ? "DEMOLISH" : "upgrade",
-             info->name, reversed ? " (reversed)" : "", rs, re, count,
-             *(int*)(seg + SEG_TYPE_OFFSET), *(int*)(seg + SEG_VARIANT_OFFSET), msg.newType, msg.newVariant,
-             type394, dir);
-
-        RoadCommitFn commit = g_origRoadCommit ? g_origRoadCommit : (RoadCommitFn)((uintptr_t)g_exe + COMMIT_RVA);
+        bool ok = false;
         __try {
+            ApplyRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, splitEnd, &inputGuard);
+            cursor[0] = splitEnd[0]; cursor[1] = splitEnd[1]; cursor[2] = splitEnd[2];
+            HoverGlobals_Clear();
+            ResetManagerDragState(manager);
+
+            float noDirection[3] = { 0.0f, 0.0f, 0.0f };
+            EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+            EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+            ((Fc040Fn)((uintptr_t)g_exe + FC040_RVA))(manager, splitStart, 0, 1,
+                Fc040Param5ForCategory(category, msg.newType), 0, noDirection);
+            EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+            EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+            *(long long*)(manager + MGR_HOVER_SEGMENT_COPY_OFFSET) = 0;
+            *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
+            *(__int64*)(manager + 0x740) = 0;
+            *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 0;
+            if (*(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0)
+                SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), splitStart);
+            DetachDragNode(manager, MGR_END_NODE_OFFSET, MGR_END_ATTACHED_OFFSET, splitEnd);
+            SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), splitEnd);
+
+            // Route buffer = the segment's own records strictly inside the range.
+            int first = rs + 1, n = re - first;
+            RawVectorHeader route = { pts + first, pts + first + (n > 0 ? n : 0), pts + first + (n > 0 ? n : 0) };
+            ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
+
+            *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = seg;
+            *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = rs;
+            *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = re;
+            *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
+            *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) = 0;
+            *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = type394;
+            *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET) = var398;
+            *(int*)(manager + MGR_UPG_DIR_OFFSET) = dir;
+            *(int*)(manager + MGR_TYPE_OFFSET) = msg.newType;
+            *(int*)(manager + MGR_VARIANT_OFFSET) = msg.newVariant;
+            *(int*)(manager + MGR_FLAG_5C4_OFFSET) = msg.flag5c4;
+
+            if (category == ROAD_SYNC_CATEGORY_ROAD) {
+                pedMgr = *(__int64*)(thisPtr + 0xFA08);
+                __int64 anchorNode = ResolvePedestrianAnchorNode(pedMgr, seg, rs, re, count);
+                *(long long*)(manager + MGR_ROAD_LINK_OFFSET) = seg;
+                *(long long*)(manager + MGR_ROAD_LINK_EXTRA_OFFSET) = anchorNode;
+                if (pedMgr) {
+                    *(long long*)(pedMgr + MGR_ROAD_LINK_OFFSET) = seg;
+                    *(long long*)(pedMgr + MGR_ROAD_LINK_EXTRA_OFFSET) = anchorNode;
+                }
+            }
+
+            Logf("republicmp  ROAD_SYNC: %s %s%s range=(%d,%d)/%d type %d/%d -> %d/%d type394=%d dir=%d",
+                 type394 == 0x65 ? "DEMOLISH" : "upgrade",
+                 info->name, reversed ? " (reversed)" : "", rs, re, count,
+                 *(int*)(seg + SEG_TYPE_OFFSET), *(int*)(seg + SEG_VARIANT_OFFSET), msg.newType, msg.newVariant,
+                 type394, dir);
+
+            RoadCommitFn commit = g_origRoadCommit ? g_origRoadCommit : (RoadCommitFn)((uintptr_t)g_exe + COMMIT_RVA);
             commit(manager, 0, 0, 0, 0, 0, 0);
+            ok = true;
         } __finally {
             if (pedMgr) {
                 *(long long*)(pedMgr + MGR_ROAD_LINK_OFFSET) = 0;
                 *(long long*)(pedMgr + MGR_ROAD_LINK_EXTRA_OFFSET) = 0;
             }
+            ResetManagerDragState(manager);
+            HoverGlobals_Clear();
+            RestoreRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, &inputGuard);
+            cursor[0] = savedCursor[0]; cursor[1] = savedCursor[1]; cursor[2] = savedCursor[2];
         }
-        ResetManagerDragState(manager);
-        return true;
+        return ok;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logf("republicmp  ROAD_SYNC: <exception applying upgrade piece>");
         return false;
@@ -1673,8 +1823,9 @@ static int ApplyUpgrade(const RoadSyncUpgradeMsg& msg)
     SavedManagerDragState savedDrag = {};
     __try {
         manager = *(__int64*)(thisPtr + info->managerOffset);
-        if (manager && *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0) {
-            SaveManagerDragState(thisPtr, manager, &savedDrag);
+        if (manager) {
+            if (*(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0)
+                SaveManagerDragState(thisPtr, manager, &savedDrag);
             ResetManagerDragState(manager);
             *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
         }
@@ -1850,33 +2001,60 @@ static int EdgePointCount(__int64 edge)
     return (int)((*(__int64*)(edge + SEG_POINTS_END_OFFSET) - *(__int64*)(edge + SEG_POINTS_BEGIN_OFFSET)) / 0x18);
 }
 
+static bool NodeBelongsToManager(__int64 manager, __int64* segBegin, __int64* segEnd, __int64 node)
+{
+    if (!node || !IsPointerLikeX64((uint64_t)node)) return false;
+    for (__int64* it = segBegin; it && it < segEnd; ++it) {
+        if (*it && (*(__int64*)(*it + SEG_NODE0_OFFSET) == node || *(__int64*)(*it + SEG_NODE1_OFFSET) == node))
+            return true;
+    }
+    return InPointerList(manager + NET_NODES_OFFSET, node);
+}
+
+static bool RecordDemolishHoverEdge(__int64 edge, __int64* segBegin, __int64* segEnd, int kind, RoadSyncDemolishHover* h)
+{
+    if (!edge || !IsPointerLikeX64((uint64_t)edge)) return false;
+    for (__int64* it = segBegin; it && it < segEnd; ++it) {
+        if (*it == edge) {
+            __int64 n0 = *(__int64*)(edge + SEG_NODE0_OFFSET);
+            __int64 n1 = *(__int64*)(edge + SEG_NODE1_OFFSET);
+            if (!n0 || !n1) return false;
+            h->edgeKind = kind;
+            memcpy(h->edgeA, (const float*)(n0 + NODE_POS_OFFSET), 12);
+            memcpy(h->edgeB, (const float*)(n1 + NODE_POS_OFFSET), 12);
+            h->edgePoints = EdgePointCount(edge);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool RoadSync_ReadDemolishHover(__int64 manager, RoadSyncDemolishHover* h)
 {
     memset(h, 0, sizeof(*h));
+    if (!manager || !IsPointerLikeX64((uint64_t)manager)) return false;
     __try {
         __int64* begin = *(__int64**)(manager + MGR_SEGMENTS_BEGIN_OFFSET);
         __int64* end = *(__int64**)(manager + MGR_SEGMENTS_END_OFFSET);
+        __int64 armedNode = *(__int64*)(manager + MGR_UPG_NODE_OFFSET);
+        if (NodeBelongsToManager(manager, begin, end, armedNode)) {
+            h->nodeKind = 1;
+            memcpy(h->node, (const float*)(armedNode + NODE_POS_OFFSET), 12);
+        }
         for (int k = 0; k < 2 && !h->nodeKind; k++) {
             __int64 node = *(__int64*)((uintptr_t)g_exe + kHoverNodeRvas[k]);
-            for (__int64* it = begin; node && it && it < end; ++it)
-                if (*it && (*(__int64*)(*it + SEG_NODE0_OFFSET) == node || *(__int64*)(*it + SEG_NODE1_OFFSET) == node)) {
-                    h->nodeKind = k + 1;
-                    memcpy(h->node, (const float*)(node + NODE_POS_OFFSET), 12);
-                    break;
-                }
+            if (NodeBelongsToManager(manager, begin, end, node)) {
+                h->nodeKind = k + 1;
+                memcpy(h->node, (const float*)(node + NODE_POS_OFFSET), 12);
+            }
         }
         for (int k = 0; k < 2 && !h->edgeKind; k++) {
             __int64 edge = *(__int64*)((uintptr_t)g_exe + kHoverEdgeRvas[k]);
-            for (__int64* it = begin; edge && it && it < end; ++it)
-                if (*it == edge) {
-                    __int64 n0 = *(__int64*)(edge + SEG_NODE0_OFFSET), n1 = *(__int64*)(edge + SEG_NODE1_OFFSET);
-                    if (!n0 || !n1) break;
-                    h->edgeKind = k + 1;
-                    memcpy(h->edgeA, (const float*)(n0 + NODE_POS_OFFSET), 12);
-                    memcpy(h->edgeB, (const float*)(n1 + NODE_POS_OFFSET), 12);
-                    h->edgePoints = EdgePointCount(edge);
-                    break;
-                }
+            RecordDemolishHoverEdge(edge, begin, end, k + 1, h);
+        }
+        if (!h->edgeKind) {
+            __int64 armedEdge = *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET);
+            RecordDemolishHoverEdge(armedEdge, begin, end, 1, h);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         memset(h, 0, sizeof(*h));
@@ -1885,13 +2063,22 @@ bool RoadSync_ReadDemolishHover(__int64 manager, RoadSyncDemolishHover* h)
     return h->nodeKind || h->edgeKind;
 }
 
+static void WriteHoveredNodeGlobals(int nodeKind, __int64 node)
+{
+    if (!node || nodeKind < 1 || nodeKind > 2) return;
+    *(__int64*)((uintptr_t)g_exe + kHoverNodeRvas[nodeKind - 1]) = node;
+    *(unsigned char*)((uintptr_t)g_exe + 0xA2E618) = 1;
+    memcpy((void*)((uintptr_t)g_exe + 0xA2E61C), (const void*)(node + NODE_POS_OFFSET), 12);
+}
+
 // Sets this PC's hovered node / edge to the carried ones (after the replay cleared them).
 // Returns the resolved local hovered node pointer (with NET_NODES fallback for standalone nodes), or 0.
-static __int64 ApplyHoverRefs(__int64 manager, const RoadSyncDemolishHover& h)
+static __int64 ApplyHoverRefs(__int64 manager, const RoadSyncDemolishHover& h, __int64* outEdge)
 {
+    if (outEdge) *outEdge = 0;
     __int64* begin = *(__int64**)(manager + MGR_SEGMENTS_BEGIN_OFFSET);
     __int64* end = *(__int64**)(manager + MGR_SEGMENTS_END_OFFSET);
-    __int64 node = 0, edge = 0;
+    __int64 node = 0, edge = 0, nearEdge = 0;
     for (__int64* it = begin; it && it < end; ++it) {
         __int64 e = *it;
         if (!e) continue;
@@ -1903,52 +2090,27 @@ static __int64 ApplyHoverRefs(__int64 manager, const RoadSyncDemolishHover& h)
             if (SamePos(p0, h.node)) node = n0;
             else if (SamePos(p1, h.node)) node = n1;
         }
-        if (h.edgeKind && !edge && SamePos(p0, h.edgeA) && SamePos(p1, h.edgeB) && EdgePointCount(e) == h.edgePoints) edge = e;
+        if (h.edgeKind && !edge && EdgePointCount(e) == h.edgePoints) {
+            if ((SamePos(p0, h.edgeA) && SamePos(p1, h.edgeB)) ||
+                (SamePos(p0, h.edgeB) && SamePos(p1, h.edgeA))) {
+                edge = e;
+            } else if (!nearEdge &&
+                       ((NodeNear(n0, h.edgeA) && NodeNear(n1, h.edgeB)) ||
+                        (NodeNear(n0, h.edgeB) && NodeNear(n1, h.edgeA)))) {
+                nearEdge = e;
+            }
+        }
     }
+    if (!edge) edge = nearEdge;
     if (h.nodeKind && !node) {
         node = FindNetworkNodeAt(manager, h.node);
     }
-    if (node && h.nodeKind >= 1 && h.nodeKind <= 2) *(__int64*)((uintptr_t)g_exe + kHoverNodeRvas[h.nodeKind - 1]) = node;
+    if (node) WriteHoveredNodeGlobals(h.nodeKind, node);
     if (edge && h.edgeKind >= 1 && h.edgeKind <= 2) *(__int64*)((uintptr_t)g_exe + kHoverEdgeRvas[h.edgeKind - 1]) = edge;
+    if (outEdge) *outEdge = edge;
     Logf("republicmp  ROAD_SYNC:   hover demolition: node %s, edge %s", !h.nodeKind ? "none" : node ? "found" : "MISSING",
          !h.edgeKind ? "none" : edge ? "found" : "MISSING");
     return node;
-}
-
-struct DemolishInputGuard {
-    bool active;
-    float mouseRay[3];
-    float cameraEye[3];
-    unsigned char keys[INPUT_STATE_WITH_BUTTONS_BYTES];
-};
-
-static void ApplyDemolishInputGuard(uintptr_t exeBase, __int64 thisPtr, const float cursorPos[3],
-                                    DemolishInputGuard* saved)
-{
-    if (!saved || !exeBase || !thisPtr || !cursorPos) return;
-    memset(saved, 0, sizeof(*saved));
-    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
-    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
-    unsigned char* keys = (unsigned char*)(exeBase + HUD_MOUSE_STATE_RVA);
-    memcpy(saved->mouseRay, ray, sizeof(saved->mouseRay));
-    memcpy(saved->cameraEye, eye, sizeof(saved->cameraEye));
-    memcpy(saved->keys, keys, sizeof(saved->keys));
-    ray[0] = cursorPos[0];
-    ray[1] = cursorPos[1];
-    ray[2] = cursorPos[2];
-    eye[0] = cursorPos[0];
-    eye[1] = cursorPos[1] + 100.0f;
-    eye[2] = cursorPos[2];
-    memset(keys, 0, sizeof(saved->keys));
-    saved->active = true;
-}
-
-static void RestoreDemolishInputGuard(uintptr_t exeBase, __int64 thisPtr, const DemolishInputGuard* saved)
-{
-    if (!saved || !saved->active || !exeBase || !thisPtr) return;
-    memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
-    memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
-    memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
 }
 
 static bool ArmHoverNodeDemolish(__int64 manager, __int64 hoverNode)
@@ -1969,8 +2131,105 @@ static bool ArmHoverNodeDemolish(__int64 manager, __int64 hoverNode)
     *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = 0;
     *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -1;
     *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = -1;
+    *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
+    *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET) = 0;
+    *(int*)(manager + MGR_UPG_DIR_OFFSET) = -1;
+    *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) = 0;
     *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
     return true;
+}
+
+static bool TryArmHoverEdgeDemolish(__int64 manager, __int64 hoverEdge, const float cursorPos[3], int demType,
+                                    ManagerResetFn reset, Fcaf0Fn fcaf0, bool* outViaNode, bool* outDirect)
+{
+    if (!manager || !hoverEdge || !IsPointerLikeX64((uint64_t)hoverEdge)) return false;
+    __int64 n0 = *(__int64*)(hoverEdge + SEG_NODE0_OFFSET);
+    __int64 n1 = *(__int64*)(hoverEdge + SEG_NODE1_OFFSET);
+    __int64 tryNodes[2] = { n0, n1 };
+    float c[3] = { cursorPos[0], cursorPos[1], cursorPos[2] };
+    for (int k = 0; k < 2; k++) {
+        if (!tryNodes[k]) continue;
+        WriteHoveredNodeGlobals(1, tryNodes[k]);
+        reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
+        fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
+        if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0) {
+            if (outViaNode) *outViaNode = true;
+            return true;
+        }
+    }
+    if (EdgePointCount(hoverEdge) != 0 || !n0 || !n1) return false;
+    EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+    EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+    __int64 startNode = *(__int64*)(manager + MGR_START_NODE_OFFSET);
+    __int64 endNode = *(__int64*)(manager + MGR_END_NODE_OFFSET);
+    if (!startNode || !endNode) return false;
+    SetNodePos(startNode, (const float*)(n0 + NODE_POS_OFFSET));
+    SetNodePos(endNode, (const float*)(n1 + NODE_POS_OFFSET));
+    const RoadSyncPoint* pts = *(const RoadSyncPoint**)(hoverEdge + SEG_POINTS_BEGIN_OFFSET);
+    RawVectorHeader emptyRoute = { pts, pts, pts };
+    ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &emptyRoute);
+    *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
+    *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = hoverEdge;
+    *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -1;
+    *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = 0;
+    *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
+    *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET) = 0;
+    *(int*)(manager + MGR_UPG_DIR_OFFSET) = -1;
+    *(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) = 0;
+    *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
+    if (outDirect) *outDirect = true;
+    return true;
+}
+
+static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m, int demType,
+                                   __int64 resolvedHoverNode, __int64 resolvedHoverEdge,
+                                   ManagerResetFn reset, Fcaf0Fn fcaf0,
+                                   bool* viaNode, bool* direct, bool* hoverNodeDirect)
+{
+    unsigned char gate = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET);
+    __int64 upgSeg = *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET);
+    __int64 upgNode = *(__int64*)(manager + MGR_UPG_NODE_OFFSET);
+    float c[3] = { m.cursor[0], m.cursor[1], m.cursor[2] };
+
+    if (gate == 0 && m.hasRange) {
+        __int64 seg = FindSegmentWithRange(manager, m.rangeA, m.rangeB);
+        if (!seg) return;
+        int ia = IndexOnSegment(seg, m.rangeA), ib = IndexOnSegment(seg, m.rangeB);
+        int lo = ia < ib ? ia : ib, hi = ia < ib ? ib : ia;
+        const RoadSyncPoint* pb = *(const RoadSyncPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
+        const RoadSyncPoint* pe = *(const RoadSyncPoint**)(seg + SEG_POINTS_END_OFFSET);
+        int count = (pb && pe > pb) ? (int)(pe - pb) : 0;
+        __int64 first = *(__int64*)(seg + (lo < 0 || hi < count ? SEG_NODE0_OFFSET : SEG_NODE1_OFFSET));
+        __int64 other = *(__int64*)(seg + (lo < 0 || hi < count ? SEG_NODE1_OFFSET : SEG_NODE0_OFFSET));
+        __int64 tryNodes[2] = { first, other };
+        for (int k = 0; k < 2 && !*viaNode; k++) {
+            if (!tryNodes[k]) continue;
+            WriteHoveredNodeGlobals(1, tryNodes[k]);
+            reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
+            fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
+            *viaNode = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0;
+        }
+        if (!*viaNode) {
+            EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+            EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+        }
+        if (!*viaNode && *(__int64*)(manager + MGR_START_NODE_OFFSET) &&
+            *(__int64*)(manager + MGR_END_NODE_OFFSET)) {
+            *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
+            *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = seg;
+            *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -2;
+            *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = -2;
+            *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
+            *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
+            *direct = true;
+        }
+    } else if (!m.hasRange && resolvedHoverNode != 0 && (gate == 0 || (upgSeg == 0 && upgNode == 0))) {
+        EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+        EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+        *hoverNodeDirect = ArmHoverNodeDemolish(manager, resolvedHoverNode);
+    } else if (gate == 0 && !m.hasRange && resolvedHoverNode == 0 && resolvedHoverEdge != 0) {
+        TryArmHoverEdgeDemolish(manager, resolvedHoverEdge, m.cursor, demType, reset, fcaf0, viaNode, direct);
+    }
 }
 
 bool RoadSync_TestArmHoverNodeDemolish(__int64 manager, __int64 hoverNode)
@@ -2034,122 +2293,70 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
         if (manager) {
             int demType = (m.demolishType >= 100 || m.demolishType == -20) ? m.demolishType : ROAD_DEMOLISH_TYPE;
             BuildMode savedMode = BuildMode_Read();
-            unsigned char savedHeld = *lmbHeld, savedPressed = *lmbJustPressed;
             float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
             float savedCursor[3] = { cursor[0], cursor[1], cursor[2] };
             SavedManagerDragState savedDrag = {};
-            DemolishInputGuard inputGuard = {};
+            RoadReplayInputGuard inputGuard = {};
             __try {
-                ApplyDemolishInputGuard((uintptr_t)g_exe, thisPtr, m.cursor, &inputGuard);
-                if (*(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0) {
+                ApplyRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, m.cursor, &inputGuard);
+                if (*(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0)
                     SaveManagerDragState(thisPtr, manager, &savedDrag);
-                    ResetManagerDragState(manager);
-                    *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
-                }
+                // Always reset manager state before demolish so Host and Client start from
+                // identical fresh drag nodes (never mutating a real network node via SetNodePos
+                // or inheriting stale upgrade/demolish fields such as +0x394 != -1).
+                ResetManagerDragState(manager);
+                *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
                 BuildMode_Write(m.mode);
                 HoverGlobals_Clear();
-                __int64 resolvedHoverNode = g_applyHover ? ApplyHoverRefs(manager, *g_applyHover) : 0;
+                __int64 resolvedHoverEdge = 0;
+                __int64 resolvedHoverNode = g_applyHover ? ApplyHoverRefs(manager, *g_applyHover, &resolvedHoverEdge) : 0;
                 *lmbHeld = 0;
                 *lmbJustPressed = 0;
                 cursor[0] = m.cursor[0]; cursor[1] = m.cursor[1]; cursor[2] = m.cursor[2];
-                EnsureDragNode(manager, MGR_START_NODE_OFFSET);
-                EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-                SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), m.cursor);
-                SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), m.cursor);
-                *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
-                reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
-                float c[3] = { m.cursor[0], m.cursor[1], m.cursor[2] };
-                fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
-                if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) == 0 && m.hasRange) {
-                    // Picking by cursor skips short segments; the tool removes
-                    // those through the hovered node (FUN_1403abc90 ~290-320,
-                    // fcaf0 ~1833 / ~2032). Do the same: hover the local node
-                    // at an end of the sender's piece and run the frame again.
-                    __int64 seg = FindSegmentWithRange(manager, m.rangeA, m.rangeB);
-                    if (seg) {
-                        int ia = IndexOnSegment(seg, m.rangeA), ib = IndexOnSegment(seg, m.rangeB);
-                        int lo = ia < ib ? ia : ib, hi = ia < ib ? ib : ia;
-                        const RoadSyncPoint* pb = *(const RoadSyncPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
-                        const RoadSyncPoint* pe = *(const RoadSyncPoint**)(seg + SEG_POINTS_END_OFFSET);
-                        int count = (pb && pe > pb) ? (int)(pe - pb) : 0;
-                        // The node the piece touches (node 0 for an interior piece)
-                        // first, then the other end: a building's whole access
-                        // road starts at the building's port node, whose first
-                        // edge is not the road.
-                        __int64 first = *(__int64*)(seg + (lo < 0 || hi < count ? SEG_NODE0_OFFSET : SEG_NODE1_OFFSET));
-                        __int64 other = *(__int64*)(seg + (lo < 0 || hi < count ? SEG_NODE1_OFFSET : SEG_NODE0_OFFSET));
-                        __int64 tryNodes[2] = { first, other };
-                        for (int k = 0; k < 2 && !viaNode; k++) {
-                            if (!tryNodes[k]) continue;
-                            *(__int64*)((uintptr_t)g_exe + HOVER_NODE_RVA) = tryNodes[k];
-                            reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
-                            fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
-                            viaNode = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0;
-                        }
-                        // The sender's tool hit this piece with its camera's ray
-                        // (the hover edge, 0xA2E600); the replay has only the
-                        // cursor, and next to a building neither the cursor nor
-                        // a node picks it. Arm it the way fcaf0's node path does
-                        // (0x4FEA52: +0x380 piece, +0x388/+0x38c range, +0x390
-                        // hit) - AdoptSenderRange then writes the sender's range,
-                        // route and cut points - if the drag nodes are there.
-                        // The drag nodes exist only where this network's tool was
-                        // used: a PC without them made the fallback, the other did not
-                        // (a forklift junction stayed on one PC). They are made here
-                        // as fcaf0 makes them (operator new 0xe8, node constructor ff950).
-                        if (!viaNode) {
-                            EnsureDragNode(manager, MGR_START_NODE_OFFSET);
-                            EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-                        }
-                        if (!viaNode && *(__int64*)(manager + MGR_START_NODE_OFFSET) &&
-                            *(__int64*)(manager + MGR_END_NODE_OFFSET)) {
-                            *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = seg;
-                            *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -2; // never the sender's, so it is written
-                            *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = -2;
-                            *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
-                            direct = true;
-                        }
-                    }
-                } else if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) == 0 && !m.hasRange && resolvedHoverNode != 0) {
+                if (g_applyHover && g_applyHover->nodeKind != 0 && resolvedHoverNode == 0 && resolvedHoverEdge == 0) {
+                    Logf("republicmp  ROAD_SYNC:   hover demolition aborted: carried node missing locally (refusing blind cursor cut)");
+                } else {
                     EnsureDragNode(manager, MGR_START_NODE_OFFSET);
                     EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-                    hoverNodeDirect = ArmHoverNodeDemolish(manager, resolvedHoverNode);
-                }
-                gate = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET);
-                hasStartNode = (*(__int64*)(manager + MGR_START_NODE_OFFSET) != 0);
-                hasEndNode = (*(__int64*)(manager + MGR_END_NODE_OFFSET) != 0);
-                if (gate != 0) {
-                    adopted = AdoptSenderRange(manager, m, &engineRs, &engineRe, &rs, &re);
-                    if ((viaNode || direct) && m.hasRange) {
-                        // For the log: what the fallback is about to cut.
-                        __int64 seg = *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET);
-                        if (seg) {
-                            const float* n0 = (const float*)(*(__int64*)(seg + SEG_NODE0_OFFSET) + NODE_POS_OFFSET);
-                            const float* n1 = (const float*)(*(__int64*)(seg + SEG_NODE1_OFFSET) + NODE_POS_OFFSET);
-                            const RoadSyncPoint* pb = *(const RoadSyncPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
-                            const RoadSyncPoint* pe = *(const RoadSyncPoint**)(seg + SEG_POINTS_END_OFFSET);
-                            Logf("republicmp  ROAD_SYNC:   fallback segment (%.2f,%.2f,%.2f)-(%.2f,%.2f,%.2f) %d point(s), cut (%d,%d); sender's piece (%.2f,%.2f,%.2f)-(%.2f,%.2f,%.2f)",
-                                 n0[0], n0[1], n0[2], n1[0], n1[1], n1[2], (pb && pe > pb) ? (int)(pe - pb) : 0,
-                                 *(int*)(manager + MGR_UPG_RANGE_START_OFFSET), *(int*)(manager + MGR_UPG_RANGE_END_OFFSET),
-                                 m.rangeA[0], m.rangeA[1], m.rangeA[2], m.rangeB[0], m.rangeB[1], m.rangeB[2]);
+                    SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), m.cursor);
+                    SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), m.cursor);
+                    ClearManagerUpgradeDemolishState(manager);
+                    reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
+                    float c[3] = { m.cursor[0], m.cursor[1], m.cursor[2] };
+                    fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
+                    TryArmDemolishFallback(manager, m, demType, resolvedHoverNode, resolvedHoverEdge,
+                                           reset, fcaf0, &viaNode, &direct, &hoverNodeDirect);
+                    gate = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET);
+                    hasStartNode = (*(__int64*)(manager + MGR_START_NODE_OFFSET) != 0);
+                    hasEndNode = (*(__int64*)(manager + MGR_END_NODE_OFFSET) != 0);
+                    if (gate != 0) {
+                        adopted = AdoptSenderRange(manager, m, &engineRs, &engineRe, &rs, &re);
+                        if ((viaNode || direct) && m.hasRange) {
+                            __int64 seg = *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET);
+                            if (seg) {
+                                const float* n0 = (const float*)(*(__int64*)(seg + SEG_NODE0_OFFSET) + NODE_POS_OFFSET);
+                                const float* n1 = (const float*)(*(__int64*)(seg + SEG_NODE1_OFFSET) + NODE_POS_OFFSET);
+                                const RoadSyncPoint* pb = *(const RoadSyncPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
+                                const RoadSyncPoint* pe = *(const RoadSyncPoint**)(seg + SEG_POINTS_END_OFFSET);
+                                Logf("republicmp  ROAD_SYNC:   fallback segment (%.2f,%.2f,%.2f)-(%.2f,%.2f,%.2f) %d point(s), cut (%d,%d); sender's piece (%.2f,%.2f,%.2f)-(%.2f,%.2f,%.2f)",
+                                     n0[0], n0[1], n0[2], n1[0], n1[1], n1[2], (pb && pe > pb) ? (int)(pe - pb) : 0,
+                                     *(int*)(manager + MGR_UPG_RANGE_START_OFFSET), *(int*)(manager + MGR_UPG_RANGE_END_OFFSET),
+                                     m.rangeA[0], m.rangeA[1], m.rangeA[2], m.rangeB[0], m.rangeB[1], m.rangeB[2]);
+                            }
+                        }
+                        if (adopted || hoverNodeDirect || (!m.hasRange && (viaNode || direct)) || (!viaNode && !direct)) {
+                            *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
+                            commit(manager, 0, 0, 0, 0, 0, 0);
+                            *outRemoved = true;
                         }
                     }
-                    // Through the node, or armed directly, the engine's own pick
-                    // is only a stand-in for the sender's piece - never cut it on
-                    // its own.
-                    if (adopted || hoverNodeDirect || (!viaNode && !direct)) {
-                        commit(manager, 0, 0, 0, 0, 0, 0);
-                        *outRemoved = true;
-                    }
+                    ResetManagerDragState(manager);
                 }
-                reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
             } __finally {
                 RestoreManagerDragState(thisPtr, manager, &savedDrag);
                 BuildMode_Write(savedMode);
                 HoverGlobals_Clear(); // the hovered node may be gone now
-                RestoreDemolishInputGuard((uintptr_t)g_exe, thisPtr, &inputGuard);
-                *lmbHeld = savedHeld;
-                *lmbJustPressed = savedPressed;
+                RestoreRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, &inputGuard);
                 cursor[0] = savedCursor[0]; cursor[1] = savedCursor[1]; cursor[2] = savedCursor[2];
             }
         }
@@ -2944,6 +3151,7 @@ void RoadSync_ClearCategoryPreview(int category)
             IsPointerLikeX64((uint64_t)manager)) {
             ResetManagerDragState(manager);
         }
+        ClearWorldToolDragScratch(thisPtr);
         SafeWritePod((void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), (unsigned char)0);
         if (category == ROAD_SYNC_CATEGORY_PEDESTRIAN) {
             *(long long*)((uintptr_t)g_exe + HOVER_ROAD_EDGE_RVA) = 0;
@@ -2972,8 +3180,12 @@ void RoadSync_CancelLocalDrag()
         }
         for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; c++) {
             __int64 manager = *(__int64*)(thisPtr + g_categories[c].managerOffset);
-            if (manager) ResetManagerDragState(manager);
+            if (manager) {
+                ClearManagerUpgradeDemolishState(manager);
+                ResetManagerDragState(manager);
+            }
         }
+        ClearWorldToolDragScratch(thisPtr);
         ClearHoveredPort();
         HoverGlobals_Clear();
         *(char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
@@ -3057,6 +3269,7 @@ bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName
 
 bool RoadSync_ApplyCommandSegment(const RoadSyncMsg& msg)
 {
+    ReplayUiScope menus;
     const RoadSyncSegment& seg = msg.seg;
     ClearCommandPreview(seg.category);
     if (!SaveSync_CheckRoadDlcAllowed(seg.category, seg.typeId, nullptr)) {
@@ -3077,6 +3290,7 @@ bool RoadSync_ApplyCommandSegment(const RoadSyncMsg& msg)
 
 bool RoadSync_ApplyCommandUpgrade(const RoadSyncUpgradeMsg& msg)
 {
+    ReplayUiScope menus;
     ClearCommandPreview(msg.category);
     if (!SaveSync_CheckRoadDlcAllowed(msg.category, msg.newType, nullptr)) {
         Logf("republicmp  ROAD_SYNC: command upgrade %s type=%d blocked: unshared DLC in session", CategoryName(msg.category), msg.newType);
@@ -3092,6 +3306,7 @@ bool RoadSync_ApplyCommandUpgrade(const RoadSyncUpgradeMsg& msg)
 
 bool RoadSync_ApplyCommandDemolish(const RoadSyncDemolishMsg& msg)
 {
+    ReplayUiScope menus;
     bool removed = false;
     bool ok = msg.pieceCount > 0 ? ApplyDemolishPieces(msg, &removed) : ApplyDemolish(msg, &removed);
     return ok && removed;
@@ -3865,6 +4080,18 @@ static __int64 HookedGroupTool(__int64 world, int mode)
     return result;
 }
 
+static bool IsModalUiBlocked(__int64 world)
+{
+    if (!IsPointerLikeX64((uint64_t)world)) return false;
+    int32_t modalI32 = 0;
+    unsigned char modalU8 = 0;
+    if (SafeReadPod((const void*)(world + WORLD_MODAL_BLOCK_I32_OFFSET), &modalI32) && modalI32 != 0)
+        return true;
+    if (SafeReadPod((const void*)(world + WORLD_MODAL_BLOCK_U8_OFFSET), &modalU8) && modalU8 != 0)
+        return true;
+    return false;
+}
+
 static void HandleCtrlRectTool(__int64 world, int mode, unsigned int rva)
 {
     typedef void (*RectToolFn)(__int64);
@@ -3884,7 +4111,7 @@ static void HandleCtrlRectTool(__int64 world, int mode, unsigned int rva)
         __try {
             BYTE* w = (BYTE*)world;
             ReadGroupToolState(world, s);
-            commit = !w[0xfec] && !w[0xfee] && !w[0xff3] && !s.down && s.drag;
+            commit = !w[0xfec] && !w[0xfee] && !w[0xff3] && !IsModalUiBlocked(world) && !s.down && s.drag;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             commit = false;
         }
@@ -3943,7 +4170,8 @@ static bool CheckShiftCancelClicked(__int64 world, const BYTE* press, float* out
 {
     __try {
         const BYTE* w = (const BYTE*)world;
-        if (w[TOOL_GUARD1_OFFSET] || w[TOOL_GUARD2_OFFSET] || w[TOOL_GUARD3_OFFSET] || *press == 0)
+        if (w[TOOL_GUARD1_OFFSET] || w[TOOL_GUARD2_OFFSET] || w[TOOL_GUARD3_OFFSET] ||
+            IsModalUiBlocked(world) || *press == 0)
             return false;
         *outCx = *(const float*)(world + WORLD_CURSOR_OFFSET);
         *outCz = *(const float*)(world + WORLD_CURSOR_OFFSET + 8);
@@ -4027,45 +4255,73 @@ static bool CallGroupTool(__int64 world, const RoadSyncGroupToolMsg& m)
         memset(s_fakeToolRecord, 0, sizeof(s_fakeToolRecord));
         strncpy_s(s_fakeToolRecord, sizeof(s_fakeToolRecord), m.toolName, _TRUNCATE);
         void* savedTool = *(void**)(world + 0xD4C8);
-        *(void**)(world + 0xD4C8) = s_fakeToolRecord;
-        if (m.mode == 10) {
-            ((void(*)(__int64))(g_exeBase + CTRL_RECT_DEMOLISH_RVA))(world);
-        } else if (m.mode == 11) {
-            int savedTypes[ROAD_SYNC_CATEGORY_COUNT] = {};
-            int savedVars[ROAD_SYNC_CATEGORY_COUNT] = {};
-            for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; c++) {
-                __int64 mgr = *(__int64*)(world + g_categories[c].managerOffset);
-                if (mgr) {
-                    savedTypes[c] = *(int*)(mgr + MGR_TYPE_OFFSET);
-                    savedVars[c] = *(int*)(mgr + MGR_VARIANT_OFFSET);
-                    *(int*)(mgr + MGR_TYPE_OFFSET) = m.managerTypes[c];
-                    *(int*)(mgr + MGR_VARIANT_OFFSET) = m.managerVariants[c];
+        int32_t savedModalI32 = *(int32_t*)(world + WORLD_MODAL_BLOCK_I32_OFFSET);
+        unsigned char savedModalU8 = *(unsigned char*)(world + WORLD_MODAL_BLOCK_U8_OFFSET);
+        __try {
+            *(void**)(world + 0xD4C8) = s_fakeToolRecord;
+            *(int32_t*)(world + WORLD_MODAL_BLOCK_I32_OFFSET) = 0;
+            *(unsigned char*)(world + WORLD_MODAL_BLOCK_U8_OFFSET) = 0;
+            if (m.mode == 10) {
+                ((void(*)(__int64))(g_exeBase + CTRL_RECT_DEMOLISH_RVA))(world);
+            } else if (m.mode == 11) {
+                int savedTypes[ROAD_SYNC_CATEGORY_COUNT] = {};
+                int savedVars[ROAD_SYNC_CATEGORY_COUNT] = {};
+                for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; c++) {
+                    __int64 mgr = *(__int64*)(world + g_categories[c].managerOffset);
+                    if (mgr) {
+                        savedTypes[c] = *(int*)(mgr + MGR_TYPE_OFFSET);
+                        savedVars[c] = *(int*)(mgr + MGR_VARIANT_OFFSET);
+                        *(int*)(mgr + MGR_TYPE_OFFSET) = m.managerTypes[c];
+                        *(int*)(mgr + MGR_VARIANT_OFFSET) = m.managerVariants[c];
+                    }
+                }
+                __try {
+                    ((void(*)(__int64))(g_exeBase + CTRL_RECT_UPGRADE_RVA))(world);
+                } __finally {
+                    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; c++) {
+                        __int64 mgr = *(__int64*)(world + g_categories[c].managerOffset);
+                        if (mgr) {
+                            *(int*)(mgr + MGR_TYPE_OFFSET) = savedTypes[c];
+                            *(int*)(mgr + MGR_VARIANT_OFFSET) = savedVars[c];
+                        }
+                    }
+                }
+            } else if (m.mode == 12) {
+                RoadReplayInputGuard inputGuard = {};
+                ApplyRoadReplayInputGuard((uintptr_t)g_exeBase, world, m.cursor, &inputGuard);
+                __try {
+                    memcpy((void*)(world + WORLD_MOUSE_RAY_OFFSET), m.box, 12);
+                    memcpy((void*)(g_exeBase + CAMERA_EYE_RVA), m.box + 3, 12);
+                    g_exeBase[GROUP_TOOL_PRESS_RVA] = 1;
+                    ((void(*)(__int64))(g_exeBase + SHIFT_CANCEL_PLAN_RVA))(world);
+                } __finally {
+                    RestoreRoadReplayInputGuard((uintptr_t)g_exeBase, world, &inputGuard);
                 }
             }
-            ((void(*)(__int64))(g_exeBase + CTRL_RECT_UPGRADE_RVA))(world);
-            for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; c++) {
-                __int64 mgr = *(__int64*)(world + g_categories[c].managerOffset);
-                if (mgr) {
-                    *(int*)(mgr + MGR_TYPE_OFFSET) = savedTypes[c];
-                    *(int*)(mgr + MGR_VARIANT_OFFSET) = savedVars[c];
-                }
-            }
-        } else if (m.mode == 12) {
-            float savedRay[3], savedEye[3];
-            memcpy(savedRay, (const void*)(world + 0xF90), 12);
-            memcpy(savedEye, (const void*)(g_exeBase + 0xA33DD0), 12);
-            memcpy((void*)(world + 0xF90), m.box, 12);
-            memcpy((void*)(g_exeBase + 0xA33DD0), m.box + 3, 12);
-            g_exeBase[GROUP_TOOL_PRESS_RVA] = 1;
-            ((void(*)(__int64))(g_exeBase + SHIFT_CANCEL_PLAN_RVA))(world);
-            memcpy((void*)(world + 0xF90), savedRay, 12);
-            memcpy((void*)(g_exeBase + 0xA33DD0), savedEye, 12);
+        } __finally {
+            *(int32_t*)(world + WORLD_MODAL_BLOCK_I32_OFFSET) = savedModalI32;
+            *(unsigned char*)(world + WORLD_MODAL_BLOCK_U8_OFFSET) = savedModalU8;
+            *(void**)(world + 0xD4C8) = savedTool;
         }
-        *(void**)(world + 0xD4C8) = savedTool;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+static ScopeBox BuildGroupToolScopeBox(const RoadSyncGroupToolMsg& m, float* outMargin)
+{
+    ScopeBox box = {};
+    if (m.mode == 12) {
+        BoxAdd(box, m.cursor);
+        if (outMargin) *outMargin = SCOPE_ROAD_MARGIN * 3.0f;
+    } else {
+        BoxAdd(box, m.box);
+        BoxAdd(box, m.box + 3);
+        BoxAdd(box, m.cursor);
+        if (outMargin) *outMargin = SCOPE_ROAD_MARGIN * 2.0f;
+    }
+    return box;
 }
 
     // The menus are already closed by the caller's ReplayUiScope.
@@ -4073,7 +4329,8 @@ static void ApplyGroupToolAndAck(const RoadSyncGroupToolMsg& m, bool fromLockste
 {
     __int64 world = GetWorldThisPtr();
     bool validMode = (m.mode >= 0 && m.mode <= 3) || (m.mode >= 10 && m.mode <= 12);
-    if (!g_origGroupTool || !validMode) {
+    bool canRun = validMode && ((m.mode <= 3) ? (g_origGroupTool != nullptr) : (g_exeBase != nullptr));
+    if (!canRun) {
         Logf("republicmp  ROAD_SYNC: group tool seq=%d mode %d - not applied", m.seq, m.mode);
         SendAck(m.seq, m.category, false, 1);
         return;
@@ -4095,11 +4352,15 @@ static void ApplyGroupToolAndAck(const RoadSyncGroupToolMsg& m, bool fromLockste
     replay.press = 0;
     WriteGroupToolState(world, replay);
     BuildMode_Write(m.buildMode);
+    float scopeMargin = SCOPE_ROAD_MARGIN * 2.0f;
+    ScopeBox scopeBox = BuildGroupToolScopeBox(m, &scopeMargin);
+    bool scoped = BeginScope(scopeBox, scopeMargin);
     InterlockedIncrement(&g_applyingSegment);
     TerrainSync_BeginForeignReplay();
     bool ok = CallGroupTool(world, m);
     TerrainSync_EndForeignReplay();
     InterlockedDecrement(&g_applyingSegment);
+    if (scoped) ViewListScope_End();
     WriteGroupToolState(world, own); // this PC's own drag, cursor, camera and input
     BuildMode_Write(mine);
     if (ok && m.mode <= 3) RegisterNewConstructionsForOwner(conBefore, cmdOwner);

@@ -1924,9 +1924,7 @@ bool TwoStates_ReadSaveMetaFromDir(const char* fullSaveDir, bool updateBudgetsAn
 
 void TwoStates_BeforeAnyWorldLoad()
 {
-    g_pendingCamRestore.active = false;
-    MemoryBarrier();
-    g_pendingCamRestore = {};
+    TwoStates_ClearPendingCameraRestore();
     RoadSync_ClearPlannedSegments();
     if (!g_exeBase) return;
     if (g_beforeLoadPrepared) return;
@@ -2031,58 +2029,74 @@ void TwoStates_BeforeAnyWorldLoad()
     ModSync_BeforeWorldLoad(true, hasFullDir ? fullDir : nullptr);
 }
 
-static void RestoreOrFrameCoopCamera(bool isHost)
+static const char* PendingCameraLabel(int kind)
 {
-    bool twoStates = (g_inSession ? g_sessionMode : g_chosenMode) == COOP_MODE_TWO_STATES;
+    if (kind == PENDING_CAM_RESYNC) return "pre-resync";
+    if (kind == PENDING_CAM_SAVED_HOST) return "saved Host";
+    return "saved Client";
+}
+
+static void RestoreOrFrameCoopCamera(bool isHost, bool applyImmediately)
+{
+    const bool twoStates = (g_inSession ? g_sessionMode : g_chosenMode) == COOP_MODE_TWO_STATES;
     float targetPos[3] = {};
     float targetLook[3] = {};
-    bool hasTarget = false;
+    int kind = PENDING_CAM_NONE;
+    bool needsInitialFraming = false;
 
-    if (g_hasResyncCam) {
-        memcpy(targetPos, g_resyncCamPos, sizeof(targetPos));
-        memcpy(targetLook, g_resyncCamLook, sizeof(targetLook));
-        hasTarget = true;
-        g_hasResyncCam = false;
-        TwoStates_ApplyCameraView(targetPos, targetLook);
-        Logf("republicmp  CAMERA: restored pre-resync view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
-             targetPos[0], targetPos[1], targetPos[2],
-             targetLook[0], targetLook[1], targetLook[2]);
+    if (TwoStates_ConsumePreResyncCamera(targetPos, targetLook)) {
+        kind = PENDING_CAM_RESYNC;
     } else if (isHost && g_hasSavedCam1) {
         memcpy(targetPos, g_savedCam1Pos, sizeof(targetPos));
         memcpy(targetLook, g_savedCam1Look, sizeof(targetLook));
-        hasTarget = true;
-        TwoStates_ApplyCameraView(targetPos, targetLook);
-        Logf("republicmp  CAMERA: restored saved Host view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
-             targetPos[0], targetPos[1], targetPos[2],
-             targetLook[0], targetLook[1], targetLook[2]);
+        kind = PENDING_CAM_SAVED_HOST;
     } else if (!isHost && g_hasSavedCam2) {
         memcpy(targetPos, g_savedCam2Pos, sizeof(targetPos));
         memcpy(targetLook, g_savedCam2Look, sizeof(targetLook));
-        hasTarget = true;
-        TwoStates_ApplyCameraView(targetPos, targetLook);
-        Logf("republicmp  CAMERA: restored saved Client view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
-             targetPos[0], targetPos[1], targetPos[2],
-             targetLook[0], targetLook[1], targetLook[2]);
+        kind = PENDING_CAM_SAVED_CLIENT;
     } else {
-        TwoStates_ApplyInitialFraming(isHost, twoStates, targetPos, targetLook);
-        hasTarget = true;
-        Logf("republicmp  CAMERA: applied initial %s framing (mode=%s)",
-             isHost ? "Host (West)" : "Client (East)", twoStates ? "TwoStates" : "OneState");
+        TwoStates_ComputeInitialFramingFallback(isHost, twoStates, targetPos, targetLook);
+        kind = PENDING_CAM_INITIAL_FRAMING;
+        needsInitialFraming = true;
     }
 
-    if (hasTarget) {
-        memcpy(g_pendingCamRestore.pos, targetPos, sizeof(targetPos));
-        memcpy(g_pendingCamRestore.look, targetLook, sizeof(targetLook));
-        g_pendingCamRestore.framesRemaining = 10;
-        g_pendingCamRestore.checkFrameCounter = 0;
-        MemoryBarrier();
-        g_pendingCamRestore.active = true;
+    if (applyImmediately) {
+        if (needsInitialFraming) {
+            TwoStates_ApplyInitialFraming(isHost, twoStates, targetPos, targetLook);
+            Logf("republicmp  CAMERA: applied initial %s framing (mode=%s)",
+                 isHost ? "Host (West)" : "Client (East)", twoStates ? "TwoStates" : "OneState");
+        } else {
+            TwoStates_ApplyCameraView(targetPos, targetLook);
+            Logf("republicmp  CAMERA: restored %s view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
+                 PendingCameraLabel(kind), targetPos[0], targetPos[1], targetPos[2],
+                 targetLook[0], targetLook[1], targetLook[2]);
+        }
+        TwoStates_SchedulePendingCameraRestore(kind, targetPos, targetLook, false, isHost, twoStates, true);
+        return;
+    }
+
+    // Production world-load path runs on the loader worker thread before C3DDLL64.dll finishes
+    // graphics/scene init: never touch C3D_CAMERA, camMgr, or C3D_TERRAIN here. Defer to
+    // PresentFrame() -> TwoStates_TickPendingCameraRestore() once WorldLoaded is true.
+    TwoStates_SchedulePendingCameraRestore(kind, targetPos, targetLook, needsInitialFraming, isHost, twoStates, false);
+    if (needsInitialFraming) {
+        Logf("republicmp  CAMERA: deferred initial %s framing until post-load render frame (mode=%s)",
+             isHost ? "Host (West)" : "Client (East)", twoStates ? "TwoStates" : "OneState");
+    } else {
+        Logf("republicmp  CAMERA: deferred %s view restore until post-load render frame (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
+             PendingCameraLabel(kind), targetPos[0], targetPos[1], targetPos[2],
+             targetLook[0], targetLook[1], targetLook[2]);
     }
 }
 
 void TwoStates_RestoreOrFrameCameraForTest(bool isHost)
 {
-    RestoreOrFrameCoopCamera(isHost);
+    RestoreOrFrameCoopCamera(isHost, true);
+}
+
+void TwoStates_ScheduleCameraRestoreForTest(bool isHost)
+{
+    RestoreOrFrameCoopCamera(isHost, false);
 }
 
 void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
@@ -2109,7 +2123,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
             ResetSavedCameraState();
         }
         TwoStates_OnWorldLoaded();
-        RestoreOrFrameCoopCamera(g_isHost);
+        RestoreOrFrameCoopCamera(g_isHost, false);
         return;
     }
 
@@ -2140,7 +2154,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
             TwoStates_AddToast(Tr("Загружен кооп-сейв «Одно государство»",
                                   "Loaded 'One State' Co-op save"), 1);
         }
-        RestoreOrFrameCoopCamera(g_isHost);
+        RestoreOrFrameCoopCamera(g_isHost, false);
     } else {
         TwoStates_ResetResearch();
         g_loadedFromCoopSave = false;
@@ -2170,7 +2184,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
         TwoStates_InvalidateUiHistBackupCache();
         ResetSavedCameraState();
         if (inCoop) {
-            RestoreOrFrameCoopCamera(g_isHost);
+            RestoreOrFrameCoopCamera(g_isHost, false);
         }
     }
 }

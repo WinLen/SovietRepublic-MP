@@ -35,7 +35,54 @@
 #include "../ui/native_menu.h"
 #include "diag_log.h"
 #include "crash_upload.h"
+#include "safe_mem.h"
 #include "version.h"
+
+static constexpr uint32_t kSupportedExePeStamp     = 0x6B05A574u; // SOVIET64.exe v1.2.0.9
+static constexpr uint32_t kMinRequiredExeImageSize = 0xAA0000u;   // Covers all hardcoded RVAs (up to 0xA9EF70+)
+
+bool RepublicMP_ReadExePeInfo(const BYTE* exeBase, uint32_t* outStamp, uint32_t* outSizeOfImage)
+{
+    if (outStamp) *outStamp = 0;
+    if (outSizeOfImage) *outSizeOfImage = 0;
+    if (!exeBase) return false;
+
+    IMAGE_DOS_HEADER dos = {};
+    if (!SafeMemcpyPod(&dos, exeBase, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        return false;
+    }
+    if (dos.e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) || dos.e_lfanew > 0x1000) {
+        return false;
+    }
+
+    IMAGE_NT_HEADERS64 nt = {};
+    if (!SafeMemcpyPod(&nt, exeBase + dos.e_lfanew, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return false;
+    }
+
+    if (outStamp) *outStamp = nt.FileHeader.TimeDateStamp;
+    if (outSizeOfImage) *outSizeOfImage = nt.OptionalHeader.SizeOfImage;
+    return true;
+}
+
+bool RepublicMP_IsExePeSupported(bool hasValidPe, uint32_t peTimeDateStamp, uint32_t peSizeOfImage)
+{
+    return hasValidPe &&
+           peSizeOfImage >= kMinRequiredExeImageSize &&
+           peTimeDateStamp == kSupportedExePeStamp;
+}
+
+bool RepublicMP_ShouldProceedWithStartup(bool peSupported, bool okUniversal)
+{
+    return peSupported && okUniversal;
+}
+
+void RepublicMP_BindForTest(const TsmHost* host)
+{
+    TsmBind(host);
+}
 
 extern "C" __declspec(dllexport) unsigned TsmPluginApiVersion(void)
 {
@@ -88,10 +135,34 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
 {
     Logf("republicmp  version=%s", REPUBLICMP_VERSION);
 
+    uint32_t peStamp = 0;
+    uint32_t peSizeOfImage = 0;
+    const bool hasValidPe = RepublicMP_ReadExePeInfo(g_exeBase, &peStamp, &peSizeOfImage);
+    const bool peSupported = RepublicMP_IsExePeSupported(hasValidPe, peStamp, peSizeOfImage);
+    if (!peSupported) {
+        DiagLog_LogStartupSummary();
+        Logf("republicmp  UNSUPPORTED GAME BUILD: SOVIET64.exe PE valid=%d TimeDateStamp=0x%08X SizeOfImage=0x%X "
+             "(expected v1.2.0.9 TimeDateStamp=0x%08X, min SizeOfImage=0x%X) - disabling RepublicMP cleanly",
+             (int)hasValidPe, peStamp, peSizeOfImage, kSupportedExePeStamp, kMinRequiredExeImageSize);
+        DiagLog_Printf("STARTUP",
+                       "UNSUPPORTED GAME BUILD: PE valid=%d TimeDateStamp=0x%08X SizeOfImage=0x%X "
+                       "(expected v1.2.0.9 TimeDateStamp=0x%08X, min SizeOfImage=0x%X) - RepublicMP disabled cleanly",
+                       (int)hasValidPe, peStamp, peSizeOfImage, kSupportedExePeStamp, kMinRequiredExeImageSize);
+        return 1;
+    }
+
     bool okUniversal = InstallInlineHook(g_exeBase + HOOK_UNIVERSAL_RVA, (void*)HookedUniversal,
                                           (void**)&g_origUniversal, kUniversalExpect,
                                           sizeof(kUniversalExpect), "republicmp universal");
     Logf("republicmp  universal hook: %d", okUniversal);
+    if (!RepublicMP_ShouldProceedWithStartup(peSupported, okUniversal)) {
+        DiagLog_LogStartupSummary();
+        Logf("republicmp  CRITICAL HOOK FAILED (universal hook=0) - incompatible or modified SOVIET64.exe build; "
+             "disabling RepublicMP cleanly before starting UI/render threads");
+        DiagLog_Printf("STARTUP",
+                       "CRITICAL HOOK FAILED (universal hook=0) - RepublicMP disabled cleanly (no PresentHookThread)");
+        return 1;
+    }
 
     bool okRoadCommit = InstallInlineHook(g_exeBase + HOOK_ROAD_COMMIT_RVA, (void*)HookedRoadCommit,
                                            (void**)&g_origRoadCommit, kRoadCommitExpect,
@@ -138,8 +209,10 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
 
     HANDLE presentHook = CreateThread(nullptr, 0, PresentHookThread, nullptr, 0, nullptr);
     Logf("republicmp  present hook thread started: %d", presentHook != nullptr);
+    if (presentHook) {
+        CloseHandle(presentHook);
+    }
 
-    if (!okUniversal) return 1;
     return 0;
 }
 
