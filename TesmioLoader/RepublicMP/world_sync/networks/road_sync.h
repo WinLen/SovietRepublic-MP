@@ -444,7 +444,9 @@ enum RoadLinkMatchMode {
 };
 
 int RoadSync_GetPlannedSegmentOwner(__int64 seg);
+void RoadSync_RegisterPlannedSegmentOwner(__int64 seg, int owner);
 void RoadSync_SetPlannedSegmentOwnerForTest(__int64 seg, int owner);
+bool RoadSync_ReadSegOwnerCoordsForTest(__int64 seg, float* outX, float* outZ);
 void RoadSync_ClearPlannedSegments();
 __int64 RoadSync_FindNetworkLinkEdgeForTest(__int64 network, const RoadSyncRoadLink& l, const float* joinPos,
                                             bool requireInteriorPoint, int* outPointIndex, int* outMatchMode);

@@ -267,10 +267,22 @@ bool SaveSync_ExchangeCustomHelloOverSocketForTest(uintptr_t sock, bool isHost,
                                                    const char* customMagic, int customProtocol,
                                                    const char* customVersion, unsigned int customDllCrc,
                                                    char* whyOut, size_t whyCap);
+struct SaveDeltaManifest;
+struct SaveDeltaStats;
+
 bool SaveSync_ExchangeHandshakeOverSocketForTest(uintptr_t sock, bool isHost,
                                                const char* dlcList, bool dlcCheck,
                                                const char* activeSaveDir,
                                                char* whyOut, size_t whyCap);
+bool SaveSync_ExchangeDeltaManifestForTest(uintptr_t sock, bool isHost,
+                                           const char* clientBackupDir,
+                                           SaveDeltaManifest* outHostManifest);
+void SaveSync_ResetDisconnectForTest();
+void SaveSync_SetSkipDeltaManifestOnceForTest(bool skip);
+bool SaveSync_GetSkipDeltaManifestOnceForTest();
+bool SaveSync_ClientApplyZipForTest(const char* zipPath, const char* backupDir,
+                                    const char* destDir, SaveDeltaStats* outStats = nullptr);
+void SaveSync_LogHostDeltaStatsForTest(const SaveDeltaStats& stats);
 
 // True when running in dual-window automation (REPUBLICMP_ROLE, CLI flags, or test-host/test-client).
 bool SaveSync_IsDualTestbed();

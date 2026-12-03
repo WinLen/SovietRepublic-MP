@@ -515,12 +515,12 @@ bool NetworkSendExact(SOCKET sock, const void* data, size_t size)
 bool NetworkRecvExact(SOCKET sock, void* data, size_t size, volatile bool* cancelFlag)
 {
     if (SteamP2P_IsSteamSocket(sock)) {
-        return SteamP2P_RecvExact(sock, data, size);
+        return SteamP2P_RecvExact(sock, data, size, cancelFlag);
     }
     char* bytes = (char*)data;
     size_t received = 0;
     while (received < size) {
-        if (cancelFlag) {
+        if (cancelFlag != nullptr) {
             for (;;) {
                 if (*cancelFlag) return false;
                 const int pr = NetworkPollReadable(sock, 100);
@@ -579,22 +579,32 @@ static bool OpenReadableFileAndSize(const char* filePath, FILE** outFile, unsign
 }
 
 static bool RecvFileSizeHeaderAndOpenOut(SOCKET sock, const char* outFilePath,
-                                         unsigned long long* outSize, FILE** outFile)
+                                         unsigned long long* outSize, FILE** outFile,
+                                         volatile bool* cancelFlag = nullptr,
+                                         const char** outErr = nullptr)
 {
     if (outSize) *outSize = 0;
     if (outFile) *outFile = nullptr;
+    if (outErr) *outErr = "none";
     if (!outFilePath || !outFilePath[0]) {
         Logf("republicmp  NETWORK: file receive called with empty outFilePath");
+        if (outErr) *outErr = "io_err";
         return false;
     }
     unsigned long long fileSize = 0;
-    if (!NetworkRecvExact(sock, &fileSize, sizeof(fileSize))) {
+    if (!NetworkRecvExact(sock, &fileSize, sizeof(fileSize), cancelFlag)) {
+        if (outErr) {
+            if (cancelFlag != nullptr && *cancelFlag) *outErr = "cancel";
+            else if (NetworkPeerGone(sock)) *outErr = "peer_gone";
+            else *outErr = "header_err";
+        }
         return false;
     }
     static constexpr unsigned long long kMaxReceiveFileBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     if (fileSize > kMaxReceiveFileBytes) {
         Logf("republicmp  NETWORK: rejected oversized file payload (%llu > %llu bytes)",
              fileSize, kMaxReceiveFileBytes);
+        if (outErr) *outErr = "header_err";
         return false;
     }
     std::filesystem::path fp(outFilePath);
@@ -602,6 +612,7 @@ static bool RecvFileSizeHeaderAndOpenOut(SOCKET sock, const char* outFilePath,
     _wfopen_s(&f, fp.c_str(), L"wb");
     if (!f) {
         Logf("republicmp  NETWORK: couldn't open [%s] for writing", outFilePath);
+        if (outErr) *outErr = "io_err";
         return false;
     }
     if (outSize) *outSize = fileSize;
@@ -705,218 +716,379 @@ bool NetworkReceiveFile(SOCKET sock, const char* outFilePath, NetworkProgressFn 
     return true;
 }
 
-static bool DrainSenderAcks(SOCKET sock, unsigned long long fileSize,
+static ULONGLONG NetQpcDeltaUs(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER freq)
+{
+    if (freq.QuadPart <= 0 || end.QuadPart <= start.QuadPart) return 0ULL;
+    const unsigned long long diff = static_cast<unsigned long long>(end.QuadPart - start.QuadPart);
+    const unsigned long long f = static_cast<unsigned long long>(freq.QuadPart);
+    return (diff / f) * 1000000ULL + ((diff % f) * 1000000ULL) / f;
+}
+
+static double NetComputeMbps(unsigned long long bytes, ULONGLONG elapsedUs)
+{
+    if (bytes == 0ULL) return 0.0;
+    const double secs = (elapsedUs > 0ULL)
+        ? (static_cast<double>(elapsedUs) / 1000000.0)
+        : 0.000001;
+    return (static_cast<double>(bytes) / (1024.0 * 1024.0)) / secs;
+}
+
+struct NetBulkTelemetry {
+    const char* dir = "SEND";
+    bool isSteam = false;
+    unsigned long long bytes = 0;
+    size_t windowCap = 0;
+    unsigned long long peakInFlight = 0;
+    uint32_t winWaits = 0;
+    ULONGLONG winWaitMs = 0;
+    uint32_t acks = 0;
+    uint32_t chunks = 0;
+    LARGE_INTEGER qpcStart = {};
+    LARGE_INTEGER qpcFreq = {};
+};
+
+static void LogNetBulkSummary(const NetBulkTelemetry& st, bool ok, const char* err)
+{
+    LARGE_INTEGER qpcEnd = {};
+    QueryPerformanceCounter(&qpcEnd);
+    const ULONGLONG elapsedUs = NetQpcDeltaUs(st.qpcStart, qpcEnd, st.qpcFreq);
+    const unsigned long long elapsedMs = static_cast<unsigned long long>(elapsedUs / 1000ULL);
+    const double mbps = NetComputeMbps(st.bytes, elapsedUs);
+    Logf("republicmp  [NET_BULK] dir=%s transport=%s bytes=%llu ms=%llu mbps=%.2f window=%zu peakInFlight=%llu winWaits=%u(%llums) acks=%u chunks=%u ok=%d err=%s",
+         st.dir,
+         st.isSteam ? "SteamP2P" : "TCP",
+         st.bytes,
+         elapsedMs,
+         mbps,
+         st.windowCap,
+         st.peakInFlight,
+         st.winWaits,
+         static_cast<unsigned long long>(st.winWaitMs),
+         st.acks,
+         st.chunks,
+         ok ? 1 : 0,
+         ok ? "none" : (err ? err : "io_err"));
+}
+
+static bool DrainSenderAcks(SOCKET sock, unsigned long long sentTotal, unsigned long long fileSize,
                             unsigned long long* ackedTotal, bool* finalAckReceived,
                             ULONGLONG* lastAckTick, DWORD initialWaitMs,
-                            NetworkProgressFn onProgress, void* userData)
+                            NetworkProgressFn onProgress, void* userData,
+                            uint32_t* outAckCount, const char** outErr)
 {
     DWORD pollMs = initialWaitMs;
     for (;;) {
         if (*finalAckReceived) return true;
         const int pollRes = NetworkPollReadableBytes(sock, pollMs, sizeof(uint64_t));
         pollMs = 0;
-        if (pollRes < 0) return false;
-        if (pollRes == 0) return true;
-        uint64_t ackBytes = 0;
-        if (!NetworkRecvExact(sock, &ackBytes, sizeof(ackBytes))) return false;
-        if (ackBytes > fileSize) {
-            Logf("republicmp  NETWORK: invalid ACK %llu > %llu bytes",
-                 static_cast<unsigned long long>(ackBytes), fileSize);
+        if (pollRes < 0) {
+            if (outErr != nullptr) *outErr = "peer_gone";
             return false;
         }
-        if (ackBytes >= *ackedTotal) {
-            if (ackBytes > *ackedTotal) {
-                *ackedTotal = ackBytes;
-                if (onProgress) onProgress(*ackedTotal, fileSize, userData);
-            }
-            *lastAckTick = GetTickCount64();
-            if (ackBytes == fileSize) {
-                *finalAckReceived = true;
-                if (fileSize == 0 && onProgress) onProgress(0, 0, userData);
-                return true;
-            }
+        if (pollRes == 0) return true;
+        uint64_t ackBytes = 0;
+        if (!NetworkRecvExact(sock, &ackBytes, sizeof(ackBytes))) {
+            if (outErr != nullptr) *outErr = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
+            return false;
+        }
+        if (ackBytes > sentTotal || ackBytes > fileSize || ackBytes < *ackedTotal) {
+            Logf("republicmp  NETWORK: invalid ACK %llu (sent=%llu, acked=%llu, file=%llu)",
+                 static_cast<unsigned long long>(ackBytes), sentTotal, *ackedTotal, fileSize);
+            if (outErr != nullptr) *outErr = "invalid_ack";
+            return false;
+        }
+        if (outAckCount != nullptr) ++(*outAckCount);
+        if (ackBytes > *ackedTotal) {
+            *ackedTotal = ackBytes;
+            if (onProgress) onProgress(*ackedTotal, fileSize, userData);
+        }
+        *lastAckTick = GetTickCount64();
+        if (ackBytes == fileSize) {
+            *finalAckReceived = true;
+            if (fileSize == 0 && onProgress) onProgress(0, 0, userData);
+            return true;
         }
     }
 }
+
+struct ScopedSteamBulkMode {
+    SOCKET sock;
+    explicit ScopedSteamBulkMode(SOCKET s) : sock(s)
+    {
+        if (SteamP2P_IsSteamSocket(sock)) SteamP2P_SetBulkMode(sock, true);
+    }
+    ~ScopedSteamBulkMode()
+    {
+        if (SteamP2P_IsSteamSocket(sock)) SteamP2P_SetBulkMode(sock, false);
+    }
+};
 
 bool NetworkSendFileAckPaced(SOCKET sock, const char* filePath,
                              NetworkProgressFn onProgress, void* userData,
                              volatile bool* cancelFlag, size_t maxWindowBytes,
                              DWORD ackTimeoutMs)
 {
+    const size_t windowCap = (maxWindowBytes > 0) ? maxWindowBytes : NETWORK_ACK_DEFAULT_WINDOW_BYTES;
+    NetBulkTelemetry bulkLog = {};
+    bulkLog.dir = "SEND";
+    bulkLog.isSteam = SteamP2P_IsSteamSocket(sock);
+    bulkLog.windowCap = windowCap;
+    QueryPerformanceFrequency(&bulkLog.qpcFreq);
+    QueryPerformanceCounter(&bulkLog.qpcStart);
+
     FILE* f = nullptr;
     unsigned long long fileSize = 0;
-    if (!OpenReadableFileAndSize(filePath, &f, &fileSize)) {
-        return false;
-    }
-    if (!NetworkSendExact(sock, &fileSize, sizeof(fileSize))) {
-        fclose(f);
-        return false;
-    }
+    const char* errCode = "io_err";
+    bool ok = false;
 
-    const size_t windowCap = (maxWindowBytes > 0) ? maxWindowBytes : (1024u * 1024u);
-    static constexpr size_t kChunkMax = 32768u;
-    std::vector<char> buffer(kChunkMax);
-    const DWORD stallLimitMs = (ackTimeoutMs > 0) ? ackTimeoutMs : 60000u;
-
-    Logf("republicmp  NETWORK: ACK-paced sending [%s], %llu bytes (window=%zu)...",
-         filePath, fileSize, windowCap);
-
-    unsigned long long sentTotal = 0;
-    unsigned long long ackedTotal = 0;
-    bool finalAckReceived = false;
-    ULONGLONG lastAckTick = GetTickCount64();
-
-    while (sentTotal < fileSize) {
-        if (cancelFlag && *cancelFlag) {
-            fclose(f);
-            return false;
+    do {
+        if (!OpenReadableFileAndSize(filePath, &f, &fileSize)) {
+            errCode = "io_err";
+            break;
         }
-        while ((sentTotal - ackedTotal) >= windowCap) {
-            if (cancelFlag && *cancelFlag) {
-                fclose(f);
-                return false;
+        ScopedSteamBulkMode bulkGuard(sock);
+        if (!NetworkSendExact(sock, &fileSize, sizeof(fileSize))) {
+            errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
+            break;
+        }
+
+        static constexpr size_t kChunkMax = 65536u;
+        std::vector<char> buffer(kChunkMax);
+        const DWORD stallLimitMs = (ackTimeoutMs > 0) ? ackTimeoutMs : 60000u;
+
+        Logf("republicmp  NETWORK: ACK-paced sending [%s], %llu bytes (window=%zu)...",
+             filePath, fileSize, windowCap);
+
+        unsigned long long sentTotal = 0;
+        unsigned long long ackedTotal = 0;
+        bool finalAckReceived = false;
+        ULONGLONG lastAckTick = GetTickCount64();
+        bool loopFailed = false;
+
+        while (sentTotal < fileSize) {
+            if (cancelFlag != nullptr && *cancelFlag) {
+                errCode = "cancel";
+                loopFailed = true;
+                break;
             }
-            if (!DrainSenderAcks(sock, fileSize, &ackedTotal, &finalAckReceived, &lastAckTick, 50u, onProgress, userData)) {
-                fclose(f);
-                return false;
+            if ((sentTotal - ackedTotal) >= windowCap) {
+                ++bulkLog.winWaits;
+                const ULONGLONG waitStart = GetTickCount64();
+                while ((sentTotal - ackedTotal) >= windowCap) {
+                    if (cancelFlag != nullptr && *cancelFlag) {
+                        errCode = "cancel";
+                        loopFailed = true;
+                        break;
+                    }
+                    if (!DrainSenderAcks(sock, sentTotal, fileSize, &ackedTotal, &finalAckReceived,
+                                         &lastAckTick, 50u, onProgress, userData, &bulkLog.acks, &errCode)) {
+                        loopFailed = true;
+                        break;
+                    }
+                    if ((sentTotal - ackedTotal) < windowCap) break;
+                    if (NetworkPeerGone(sock)) {
+                        errCode = "peer_gone";
+                        loopFailed = true;
+                        break;
+                    }
+                    if ((GetTickCount64() - lastAckTick) >= stallLimitMs) {
+                        Logf("republicmp  NETWORK: ACK-paced send stalled waiting for client ACK (%llu/%llu acked)",
+                             ackedTotal, fileSize);
+                        errCode = "ack_timeout";
+                        loopFailed = true;
+                        break;
+                    }
+                }
+                bulkLog.winWaitMs += (GetTickCount64() - waitStart);
+                if (loopFailed) break;
             }
-            if ((sentTotal - ackedTotal) < windowCap) break;
+            const unsigned long long winAvail = windowCap - (sentTotal - ackedTotal);
+            size_t toRead = static_cast<size_t>(std::min<unsigned long long>(kChunkMax, std::min(winAvail, fileSize - sentTotal)));
+            if (toRead == 0) toRead = 1u;
+            const size_t bytesRead = fread(buffer.data(), 1, toRead, f);
+            if (bytesRead == 0) {
+                Logf("republicmp  NETWORK: fread() returned 0 early (sent %llu of %llu bytes)", sentTotal, fileSize);
+                errCode = "io_err";
+                loopFailed = true;
+                break;
+            }
+            if (bulkLog.isSteam && (sentTotal + bytesRead) == fileSize) {
+                SteamP2P_SetBulkMode(sock, false);
+            }
+            if (!NetworkSendExact(sock, buffer.data(), bytesRead)) {
+                errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
+                loopFailed = true;
+                break;
+            }
+            sentTotal += bytesRead;
+            bulkLog.bytes = sentTotal;
+            ++bulkLog.chunks;
+            const unsigned long long inFlight = sentTotal - ackedTotal;
+            if (inFlight > bulkLog.peakInFlight) bulkLog.peakInFlight = inFlight;
+            if (!DrainSenderAcks(sock, sentTotal, fileSize, &ackedTotal, &finalAckReceived,
+                                 &lastAckTick, 0u, onProgress, userData, &bulkLog.acks, &errCode)) {
+                loopFailed = true;
+                break;
+            }
+        }
+        fclose(f);
+        f = nullptr;
+        if (loopFailed) break;
+
+        while (!finalAckReceived) {
+            if (cancelFlag != nullptr && *cancelFlag) {
+                errCode = "cancel";
+                loopFailed = true;
+                break;
+            }
+            if (!DrainSenderAcks(sock, sentTotal, fileSize, &ackedTotal, &finalAckReceived,
+                                 &lastAckTick, 50u, onProgress, userData, &bulkLog.acks, &errCode)) {
+                loopFailed = true;
+                break;
+            }
+            if (finalAckReceived) break;
             if (NetworkPeerGone(sock)) {
-                fclose(f);
-                return false;
+                errCode = "peer_gone";
+                loopFailed = true;
+                break;
             }
             if ((GetTickCount64() - lastAckTick) >= stallLimitMs) {
-                Logf("republicmp  NETWORK: ACK-paced send stalled waiting for client ACK (%llu/%llu acked)",
-                     ackedTotal, fileSize);
-                fclose(f);
-                return false;
+                Logf("republicmp  NETWORK: ACK-paced final confirmation timeout (%llu/%llu acked)", ackedTotal, fileSize);
+                errCode = "ack_timeout";
+                loopFailed = true;
+                break;
             }
         }
-        const unsigned long long winAvail = windowCap - (sentTotal - ackedTotal);
-        size_t toRead = static_cast<size_t>(std::min<unsigned long long>(kChunkMax, std::min(winAvail, fileSize - sentTotal)));
-        if (toRead == 0) toRead = 1u;
-        const size_t bytesRead = fread(buffer.data(), 1, toRead, f);
-        if (bytesRead == 0) {
-            Logf("republicmp  NETWORK: fread() returned 0 early (sent %llu of %llu bytes)", sentTotal, fileSize);
-            fclose(f);
-            return false;
-        }
-        if (!NetworkSendExact(sock, buffer.data(), bytesRead)) {
-            fclose(f);
-            return false;
-        }
-        sentTotal += bytesRead;
-        if (!DrainSenderAcks(sock, fileSize, &ackedTotal, &finalAckReceived, &lastAckTick, 0u, onProgress, userData)) {
-            fclose(f);
-            return false;
-        }
-    }
-    fclose(f);
+        if (loopFailed) break;
 
-    while (!finalAckReceived) {
-        if (cancelFlag && *cancelFlag) return false;
-        if (!DrainSenderAcks(sock, fileSize, &ackedTotal, &finalAckReceived, &lastAckTick, 50u, onProgress, userData)) {
-            return false;
-        }
-        if (finalAckReceived) break;
-        if (NetworkPeerGone(sock)) return false;
-        if ((GetTickCount64() - lastAckTick) >= stallLimitMs) {
-            Logf("republicmp  NETWORK: ACK-paced final confirmation timeout (%llu/%llu acked)", ackedTotal, fileSize);
-            return false;
-        }
-    }
+        bulkLog.bytes = ackedTotal;
+        ok = true;
+        errCode = "none";
+        Logf("republicmp  NETWORK: finished ACK-paced send [%s], %llu bytes", filePath, ackedTotal);
+    } while (false);
 
-    Logf("republicmp  NETWORK: finished ACK-paced send [%s], %llu bytes", filePath, ackedTotal);
-    return true;
+    if (f != nullptr) fclose(f);
+    LogNetBulkSummary(bulkLog, ok, errCode);
+    return ok;
 }
 
 bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
                                 NetworkProgressFn onProgress, void* userData,
                                 volatile bool* cancelFlag)
 {
-    unsigned long long fileSize = 0;
-    FILE* f = nullptr;
-    if (!RecvFileSizeHeaderAndOpenOut(sock, outFilePath, &fileSize, &f)) {
-        return false;
-    }
+    NetBulkTelemetry bulkLog = {};
+    bulkLog.dir = "RECV";
+    bulkLog.isSteam = SteamP2P_IsSteamSocket(sock);
+    QueryPerformanceFrequency(&bulkLog.qpcFreq);
+    QueryPerformanceCounter(&bulkLog.qpcStart);
 
-    std::filesystem::path fp(outFilePath);
-    auto removePartialFile = [&fp]() {
-        std::error_code ec;
-        std::filesystem::remove(fp, ec);
-    };
+    const char* errCode = "io_err";
+    bool ok = false;
 
-    Logf("republicmp  NETWORK: ACK-paced receiving [%s], expecting %llu bytes...", outFilePath, fileSize);
-
-    char buffer[8192];
-    unsigned long long receivedTotal = 0;
-    unsigned long long lastAckSentBytes = 0;
-    ULONGLONG lastAckSentTick = GetTickCount64();
-    unsigned long long nextLogMark = 4ULL * 1024ULL * 1024ULL;
-    static constexpr unsigned long long kAckStepBytes = 65536ULL;
-    static constexpr ULONGLONG kAckStepMs = 200ULL;
-
-    while (receivedTotal < fileSize) {
-        if (cancelFlag && *cancelFlag) {
-            fclose(f);
-            removePartialFile();
-            return false;
+    do {
+        ScopedSteamBulkMode bulkGuard(sock);
+        unsigned long long fileSize = 0;
+        FILE* f = nullptr;
+        if (!RecvFileSizeHeaderAndOpenOut(sock, outFilePath, &fileSize, &f, cancelFlag, &errCode)) {
+            break;
         }
-        size_t toRead = static_cast<size_t>(std::min<unsigned long long>(sizeof(buffer), fileSize - receivedTotal));
-        if (!NetworkRecvExact(sock, buffer, toRead, cancelFlag)) {
-            Logf("republicmp  NETWORK: ACK-paced receive interrupted at %llu / %llu bytes", receivedTotal, fileSize);
-            fclose(f);
-            removePartialFile();
-            return false;
-        }
-        if (fwrite(buffer, 1, toRead, f) != toRead) {
-            Logf("republicmp  NETWORK: fwrite() failed during ACK-paced receive (disk full?)");
-            fclose(f);
-            removePartialFile();
-            return false;
-        }
-        receivedTotal += toRead;
-        if (receivedTotal >= nextLogMark || receivedTotal == fileSize) {
-            Logf("republicmp  NETWORK: received %llu / %llu bytes (%llu%%)",
-                 receivedTotal, fileSize, fileSize ? (receivedTotal * 100ULL) / fileSize : 100ULL);
-            nextLogMark = receivedTotal + (4ULL * 1024ULL * 1024ULL);
-        }
-        if (onProgress) onProgress(receivedTotal, fileSize, userData);
 
-        const ULONGLONG now = GetTickCount64();
-        const bool bufferDrained = (receivedTotal > lastAckSentBytes) &&
-                                   (NetworkPollReadableBytes(sock, 0u, 1u) == 0);
-        if (receivedTotal < fileSize &&
-            (bufferDrained ||
-             (receivedTotal - lastAckSentBytes) >= kAckStepBytes ||
-             (now - lastAckSentTick) >= kAckStepMs)) {
-            const uint64_t ackVal = static_cast<uint64_t>(receivedTotal);
-            if (!NetworkSendExact(sock, &ackVal, sizeof(ackVal))) {
-                fclose(f);
-                removePartialFile();
-                return false;
+        std::filesystem::path fp(outFilePath);
+        auto removePartialFile = [&fp]() {
+            std::error_code ec;
+            std::filesystem::remove(fp, ec);
+        };
+
+        Logf("republicmp  NETWORK: ACK-paced receiving [%s], expecting %llu bytes...", outFilePath, fileSize);
+
+        std::vector<char> buffer(65536u);
+        unsigned long long receivedTotal = 0;
+        unsigned long long lastAckSentBytes = 0;
+        ULONGLONG lastAckSentTick = GetTickCount64();
+        unsigned long long nextLogMark = 4ULL * 1024ULL * 1024ULL;
+        static constexpr unsigned long long kAckStepBytes = 262144ULL;
+        static constexpr ULONGLONG kAckStepMs = 200ULL;
+        bool loopFailed = false;
+
+        while (receivedTotal < fileSize) {
+            if (cancelFlag != nullptr && *cancelFlag) {
+                errCode = "cancel";
+                loopFailed = true;
+                break;
             }
-            lastAckSentBytes = receivedTotal;
-            lastAckSentTick = now;
+            size_t toRead = static_cast<size_t>(std::min<unsigned long long>(buffer.size(), fileSize - receivedTotal));
+            if (!NetworkRecvExact(sock, buffer.data(), toRead, cancelFlag)) {
+                Logf("republicmp  NETWORK: ACK-paced receive interrupted at %llu / %llu bytes", receivedTotal, fileSize);
+                errCode = (cancelFlag != nullptr && *cancelFlag) ? "cancel"
+                        : (NetworkPeerGone(sock) ? "peer_gone" : "io_err");
+                loopFailed = true;
+                break;
+            }
+            if (fwrite(buffer.data(), 1, toRead, f) != toRead) {
+                Logf("republicmp  NETWORK: fwrite() failed during ACK-paced receive (disk full?)");
+                errCode = "io_err";
+                loopFailed = true;
+                break;
+            }
+            receivedTotal += toRead;
+            bulkLog.bytes = receivedTotal;
+            ++bulkLog.chunks;
+            if (receivedTotal >= nextLogMark || receivedTotal == fileSize) {
+                Logf("republicmp  NETWORK: received %llu / %llu bytes (%llu%%)",
+                     receivedTotal, fileSize, fileSize ? (receivedTotal * 100ULL) / fileSize : 100ULL);
+                nextLogMark = receivedTotal + (4ULL * 1024ULL * 1024ULL);
+            }
+            if (onProgress) onProgress(receivedTotal, fileSize, userData);
+
+            const ULONGLONG now = GetTickCount64();
+            const bool bufferDrained = (receivedTotal > lastAckSentBytes) &&
+                                       (NetworkPollReadableBytes(sock, 0u, 1u) == 0);
+            if (receivedTotal < fileSize &&
+                (bufferDrained ||
+                 (receivedTotal - lastAckSentBytes) >= kAckStepBytes ||
+                 (now - lastAckSentTick) >= kAckStepMs)) {
+                const uint64_t ackVal = static_cast<uint64_t>(receivedTotal);
+                if (!NetworkSendExact(sock, &ackVal, sizeof(ackVal))) {
+                    errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
+                    loopFailed = true;
+                    break;
+                }
+                ++bulkLog.acks;
+                lastAckSentBytes = receivedTotal;
+                lastAckSentTick = now;
+            }
         }
-    }
 
-    if (fclose(f) != 0) {
-        Logf("republicmp  NETWORK: fclose() failed flushing [%s] (disk full?)", outFilePath);
-        removePartialFile();
-        return false;
-    }
+        if (loopFailed) {
+            fclose(f);
+            removePartialFile();
+            break;
+        }
 
-    const uint64_t finalAck = static_cast<uint64_t>(fileSize);
-    if (!NetworkSendExact(sock, &finalAck, sizeof(finalAck))) {
-        return false;
-    }
-    if (fileSize == 0 && onProgress) {
-        onProgress(0, 0, userData);
-    }
-    Logf("republicmp  NETWORK: finished ACK-paced receive [%s], %llu bytes", outFilePath, receivedTotal);
-    return true;
+        if (fclose(f) != 0) {
+            Logf("republicmp  NETWORK: fclose() failed flushing [%s] (disk full?)", outFilePath);
+            removePartialFile();
+            errCode = "io_err";
+            break;
+        }
+
+        const uint64_t finalAck = static_cast<uint64_t>(fileSize);
+        if (!NetworkSendExact(sock, &finalAck, sizeof(finalAck))) {
+            removePartialFile();
+            errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
+            break;
+        }
+        ++bulkLog.acks;
+        if (fileSize == 0 && onProgress) {
+            onProgress(0, 0, userData);
+        }
+        ok = true;
+        errCode = "none";
+        Logf("republicmp  NETWORK: finished ACK-paced receive [%s], %llu bytes", outFilePath, receivedTotal);
+    } while (false);
+
+    LogNetBulkSummary(bulkLog, ok, errCode);
+    return ok;
 }
 
 bool NetworkPeerGone(SOCKET sock)

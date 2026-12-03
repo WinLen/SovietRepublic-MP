@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.16 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.17 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.16:[/b] Fixed crash when clicking "Join two segments" (`SOVIET64.exe+0x5AA0BF`/`0x59F082` — exact 64-bit node pointer ABI, `0x50` network table stride, vehicle/construction blocker guard), fixed `DESYNC: networks` when placing/toggling road signs (`road_sign_*` via `cursor2` `world+0xFA8` sync), and expanded live E2E road/sign test coverage.
+[b]What's new in v1.8.17 (Protocol 69):[/b] Fixed silent CargoSettings / ApplyGoThere / ApplyVehicleCopy crashes on forklifts, trains, trolleybuses and vehicles (`0x124C10` + `memset(0)`), fixed `CALL_ADD_BORDER_STOP` `r14` crash (`AV 0x265`) with SafeSEH guards, fixed `ROUTE_JOIN_HUB` (`money` / `bld-storage`) desyncs & `WORLD+0xC838` `BuildMode` + `TwoStates` owner sync, added 64 KB block-level Delta Save Sync + 4 MB ACK window + Steam P2P 64 KB bulk mode (cutting resync/rejoin transfer traffic up to 5x), and hardened `diag_log` UEF/VEH/terminate crash capture & structured diagnostics.
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.16[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.17[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).

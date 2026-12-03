@@ -11,6 +11,7 @@
 #include "mod_sync.h"
 #include "../game/save_load.h"
 #include "../save/save_zip.h"
+#include "../save/save_delta.h"
 #include "../ui/ui_log.h"
 #include "../ui/sync_block.h"
 #include "../ui/native_menu.h"
@@ -41,6 +42,7 @@
 
 static std::atomic<bool> g_inSaveTransfer{false};
 static std::atomic<bool> g_testWorldLoadInProgress{false};
+static std::atomic<bool> g_skipDeltaManifestOnce{false};
 
 struct SaveTransferGuard {
     SaveTransferGuard() { g_inSaveTransfer.store(true, std::memory_order_relaxed); }
@@ -1376,7 +1378,107 @@ static bool WaitForJoinControlMsg(SOCKET sock, int targetCode, bool isHost,
     }
 }
 
-static bool HostPerformHandshake(SOCKET sock, const char* activeName, SessionHello* outMine)
+static void LogSaveSyncTransferDone(const char* role, bool rejoin, bool usedDelta,
+                                    bool isSteam, uint64_t bytes,
+                                    LARGE_INTEGER startQpc, LARGE_INTEGER endQpc,
+                                    LARGE_INTEGER freq, bool ok)
+{
+    ULONGLONG elapsedUs = 0ULL;
+    if (freq.QuadPart > 0 && endQpc.QuadPart > startQpc.QuadPart) {
+        const unsigned long long ticks = static_cast<unsigned long long>(endQpc.QuadPart - startQpc.QuadPart);
+        const unsigned long long hz = static_cast<unsigned long long>(freq.QuadPart);
+        elapsedUs = (ticks / hz) * 1000000ULL + ((ticks % hz) * 1000000ULL) / hz;
+    }
+    const ULONGLONG ms = elapsedUs / 1000ULL;
+    const double secs = (elapsedUs > 0ULL) ? (static_cast<double>(elapsedUs) / 1000000.0) : 0.000001;
+    const double mbps = (bytes > 0ULL) ? ((static_cast<double>(bytes) / (1024.0 * 1024.0)) / secs) : 0.0;
+    SaveStatus("[SAVE_SYNC] transfer_done role=%s rejoin=%d delta=%d transport=%s bytes=%llu ms=%llu mbps=%.2f ok=%d",
+               role, rejoin ? 1 : 0, usedDelta ? 1 : 0,
+               isSteam ? "SteamP2P" : "TCP",
+               static_cast<unsigned long long>(bytes),
+               static_cast<unsigned long long>(ms),
+               mbps, ok ? 1 : 0);
+}
+
+static void HostLogDeltaPackStats(const SaveDeltaStats& deltaStats)
+{
+    SaveStatus("[SAVE_DELTA] host: used=%d raw=%llu archive=%llu reused=%llu files=%u (skipped=%u patched=%u full=%u) aborts80=%u blkStream=%llu packMs=%llu reason=%s",
+               deltaStats.usedDelta ? 1 : 0,
+               static_cast<unsigned long long>(deltaStats.rawBytes),
+               static_cast<unsigned long long>(deltaStats.archiveBytes),
+               static_cast<unsigned long long>(deltaStats.reusedBytes),
+               deltaStats.totalFiles, deltaStats.skippedFiles,
+               deltaStats.patchedFiles, deltaStats.fullFiles,
+               deltaStats.aborts80,
+               static_cast<unsigned long long>(deltaStats.blockStreamBytes),
+               static_cast<unsigned long long>(deltaStats.elapsedMs),
+               deltaStats.reason.empty() ? "delta" : deltaStats.reason.c_str());
+}
+
+static bool HostRecvDeltaManifest(SOCKET sock, SaveDeltaManifest* outManifest, bool setSessionErr = true)
+{
+    if (!outManifest) return false;
+    const ULONGLONG startTick = GetTickCount64();
+    outManifest->blockSize = SAVE_DELTA_BLOCK_SIZE;
+    outManifest->files.clear();
+
+    auto logRecv = [&](uint32_t bytes, size_t files, uint64_t blocks, uint32_t blkSize,
+                       bool parseOk, const char* err) {
+        const ULONGLONG ms = GetTickCount64() - startTick;
+        Logf("republicmp  [SAVE_DELTA] manifest_recv role=HOST bytes=%u files=%zu blocks=%llu blockSize=%u parseOk=%d err=%s ms=%llu",
+             static_cast<unsigned>(bytes), files,
+             static_cast<unsigned long long>(blocks), blkSize,
+             parseOk ? 1 : 0, err ? err : "none",
+             static_cast<unsigned long long>(ms));
+    };
+
+    uint32_t manifestLen = 0;
+    if (!NetworkRecvExact(sock, &manifestLen, sizeof(manifestLen), &g_disconnectRequested)) {
+        logRecv(0u, 0u, 0ULL, 0u, false, "io_err");
+        if (setSessionErr) {
+            SetSessionError(Tr("Игрок отключился при обмене метаданными сохранения",
+                               "the player dropped during save delta manifest exchange"));
+        }
+        return false;
+    }
+    if (manifestLen > SAVE_DELTA_MAX_MANIFEST) {
+        logRecv(manifestLen, 0u, 0ULL, 0u, false, "oversize");
+        if (setSessionErr) {
+            SetSessionError(Tr("Некорректный размер дельта-манифеста (%u байт)",
+                               "invalid save delta manifest size (%u bytes)"), manifestLen);
+        }
+        return false;
+    }
+    bool parseOk = true;
+    const char* parseErr = "none";
+    uint64_t totalBlocks = 0;
+    if (manifestLen > 0) {
+        std::vector<uint8_t> buf(manifestLen);
+        if (!NetworkRecvExact(sock, buf.data(), buf.size(), &g_disconnectRequested)) {
+            logRecv(manifestLen, 0u, 0ULL, 0u, false, "io_err");
+            if (setSessionErr) {
+                SetSessionError(Tr("Игрок отключился при передаче дельта-манифеста",
+                                   "the player dropped while sending save delta manifest"));
+            }
+            return false;
+        }
+        if (!SaveDelta_ParseManifest(buf.data(), buf.size(), outManifest, &parseErr)) {
+            parseOk = false;
+            Logf("republicmp  [SAVE_DELTA] host: manifest parse failed (%u bytes, err=%s) - falling back to full ZIP",
+                 static_cast<unsigned>(manifestLen), parseErr ? parseErr : "bounds");
+            outManifest->files.clear();
+        } else {
+            for (const SaveDeltaFileEntry& fe : outManifest->files) {
+                totalBlocks += static_cast<uint64_t>(fe.blockHashes.size());
+            }
+        }
+    }
+    logRecv(manifestLen, outManifest->files.size(), totalBlocks, outManifest->blockSize, parseOk, parseErr);
+    return true;
+}
+
+static bool HostPerformHandshake(SOCKET sock, const char* activeName, SessionHello* outMine,
+                                 SaveDeltaManifest* outClientManifest)
 {
     HostStep(sock, 1, Tr("Подключение игрока — проверка версий", "A player is connecting - checking versions"));
     SessionHello mine = {}, theirs = {};
@@ -1432,14 +1534,20 @@ static bool HostPerformHandshake(SOCKET sock, const char* activeName, SessionHel
         SaveStatus("[HOST] mod sync failed: %s", modWhy);
         return false;
     }
+    if (outClientManifest && !HostRecvDeltaManifest(sock, outClientManifest)) {
+        return false;
+    }
     *outMine = mine;
     return true;
 }
 
 static bool HostSaveAndPackWorld(SOCKET sock, const char* liveSaveName,
+                                 const SaveDeltaManifest* clientManifest,
                                  char* outSaveDir, size_t saveDirCap,
-                                 char* outZipPath, size_t zipPathCap)
+                                 char* outZipPath, size_t zipPathCap,
+                                 bool* outUsedDelta)
 {
+    if (outUsedDelta != nullptr) *outUsedDelta = false;
     char saveDir[MAX_PATH] = {};
     if (!GetGameSaveDir(saveDir, sizeof(saveDir), liveSaveName)) {
         SetSessionError(Tr("Не удалось сформировать путь сохранения", "couldn't build the save path"));
@@ -1476,11 +1584,17 @@ static bool HostSaveAndPackWorld(SOCKET sock, const char* liveSaveName,
     SendMsg(sock, MSG_STEP, 3, 0, Tr("упаковка сохранения", "packing the save"));
     ProgressCtx packCtx = { sock, 3, Tr("упаковка сохранения", "packing the save"), -100 };
     strncpy_s(outZipPath, zipPathCap, zipPath, _TRUNCATE);
-    if (!ZipSaveDirectory(saveDir, zipPath, ZipProgressCb, &packCtx)) {
-        SetSessionError(Tr("Ошибка упаковки сохранения", "packing the save failed"));
-        SendMsg(sock, MSG_ABORT, 0, -1, "host couldn't pack the save");
+    SaveDeltaStats deltaStats = {};
+    if (!SaveDelta_PackZip(saveDir, clientManifest, zipPath, &deltaStats,
+                           ZipProgressCb, &packCtx, &g_disconnectRequested)) {
+        if (!g_disconnectRequested) {
+            SetSessionError(Tr("Ошибка упаковки сохранения", "packing the save failed"));
+        }
+        SendMsg(sock, MSG_ABORT, 0, -1, g_disconnectRequested ? "host stopped hosting" : "host couldn't pack the save");
         return false;
     }
+    if (outUsedDelta != nullptr) *outUsedDelta = deltaStats.usedDelta;
+    HostLogDeltaPackStats(deltaStats);
     if (g_disconnectRequested) {
         SendMsg(sock, MSG_ABORT, 0, -1, "host stopped hosting");
         return false;
@@ -1488,13 +1602,19 @@ static bool HostSaveAndPackWorld(SOCKET sock, const char* liveSaveName,
     return true;
 }
 
-static bool HostSendWorldZip(SOCKET sock, const char* zipPath)
+static bool HostSendWorldZip(SOCKET sock, const char* zipPath, bool rejoin, bool usedDelta)
 {
     HostStep(sock, 4, Tr("Передача мира второму игроку", "Sending the world to the player"), 0);
     SendMsg(sock, MSG_FILE_FOLLOWS, 4, -1, "");
     ProgressCtx sendCtx = { INVALID_SOCKET, 4, nullptr, 0 };
     const uint64_t totalSize = GetFileSize64(zipPath);
     g_transferTotalBytes = totalSize;
+    const bool isSteam = SteamP2P_IsSteamSocket(sock);
+    LARGE_INTEGER qpcFreq = {};
+    LARGE_INTEGER qpcStart = {};
+    LARGE_INTEGER qpcEnd = {};
+    QueryPerformanceFrequency(&qpcFreq);
+    QueryPerformanceCounter(&qpcStart);
     const ULONGLONG startTick = GetTickCount64();
     SaveSync_SpeedMeterReset(&g_transferMeter, startTick);
     bool sendOk = false;
@@ -1503,13 +1623,9 @@ static bool HostSendWorldZip(SOCKET sock, const char* zipPath)
         AckPacedTransferGuard ackGuard;
         sendOk = NetworkSendFileAckPaced(sock, zipPath, NetworkProgressCb, &sendCtx, &g_disconnectRequested);
     }
-    const ULONGLONG elapsedMs = GetTickCount64() - startTick;
-    if (sendOk && totalSize > 0 && elapsedMs > 0) {
-        const double avgMbSec = (static_cast<double>(totalSize) / (1024.0 * 1024.0)) /
-                                (static_cast<double>(elapsedMs) / 1000.0);
-        SaveStatus("[HOST] save transfer complete (%llu bytes in %llu ms, avg %.2f MB/s)",
-                   static_cast<unsigned long long>(totalSize), elapsedMs, avgMbSec);
-    }
+    QueryPerformanceCounter(&qpcEnd);
+    LogSaveSyncTransferDone("HOST", rejoin, usedDelta, isSteam, sendOk ? totalSize : 0ULL,
+                            qpcStart, qpcEnd, qpcFreq, sendOk);
     if (!sendOk) {
         SetSessionError(Tr("Ошибка передачи сохранения — соединение потеряно", "sending the save failed - connection lost"));
     }
@@ -1580,13 +1696,16 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
 
     do {
         SessionHello mine = {};
-        if (!HostPerformHandshake(sock, activeSaveName, &mine)) break;
+        SaveDeltaManifest clientManifest = {};
+        if (!HostPerformHandshake(sock, activeSaveName, &mine, &clientManifest)) break;
         modHandshakeOk = true;
 
         char liveSaveName[64];
         GenerateRandomSaveName(liveSaveName, sizeof(liveSaveName));
-        if (!HostSaveAndPackWorld(sock, liveSaveName, madeSaveDir, sizeof(madeSaveDir), madeZip, sizeof(madeZip))) break;
-        if (!HostSendWorldZip(sock, madeZip)) break;
+        bool usedDelta = false;
+        if (!HostSaveAndPackWorld(sock, liveSaveName, &clientManifest,
+                                  madeSaveDir, sizeof(madeSaveDir), madeZip, sizeof(madeZip), &usedDelta)) break;
+        if (!HostSendWorldZip(sock, madeZip, rejoin, usedDelta)) break;
         if (!HostLoadSharedWorld(mine, liveSaveName, rejoin)) {
             fatalHostError = true;
             break;
@@ -1769,6 +1888,45 @@ static bool JoinHostGone(void* sockPtr)
     return NetworkPeerGone(*(SOCKET*)sockPtr);
 }
 
+static bool ClientSendDeltaManifestFromDir(SOCKET sock, const char* backupDir, bool setSessionErr)
+{
+    std::vector<uint8_t> manifestBytes;
+    if (g_skipDeltaManifestOnce.load(std::memory_order_acquire)) {
+        std::error_code ec;
+        const bool dirExists = (backupDir != nullptr && backupDir[0] != '\0' &&
+                                std::filesystem::exists(std::filesystem::path(backupDir), ec) && !ec);
+        Logf("republicmp  [SAVE_DELTA] client: skipping delta manifest after prior unpack failure (forcing full ZIP)");
+        Logf("republicmp  [SAVE_DELTA] manifest_build role=CLIENT reason=prior_fail dirExists=%d files=0 skippedUnreadable=0 blocks=0 bytes=0 ms=0",
+             dirExists ? 1 : 0);
+    } else {
+        if (!SaveDelta_BuildManifest(backupDir ? backupDir : "", manifestBytes, &g_disconnectRequested)) {
+            return false;
+        }
+        if (manifestBytes.size() > SAVE_DELTA_MAX_MANIFEST) {
+            manifestBytes.clear();
+        }
+    }
+    if (g_disconnectRequested) return false;
+    const uint32_t manifestLen = static_cast<uint32_t>(manifestBytes.size());
+    if (!NetworkSendExact(sock, &manifestLen, sizeof(manifestLen)) ||
+        (manifestLen > 0 && !NetworkSendExact(sock, manifestBytes.data(), manifestLen))) {
+        if (setSessionErr) {
+            SetSessionError(Tr("Соединение с хостом прервалось при передаче метаданных сохранения",
+                               "the host dropped during save delta manifest exchange"));
+        }
+        return false;
+    }
+    Logf("republicmp  [SAVE_DELTA] client: sent manifest bytes=%u", static_cast<unsigned>(manifestLen));
+    return true;
+}
+
+static bool ClientSendDeltaManifest(SOCKET sock)
+{
+    char backupDir[MAX_PATH] = {};
+    const bool haveDir = GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup");
+    return ClientSendDeltaManifestFromDir(sock, haveDir ? backupDir : "", true);
+}
+
 static bool ClientPerformHandshake(SOCKET sock, SessionHello* outHostHello)
 {
     if (!outHostHello) return false;
@@ -1825,7 +1983,9 @@ static bool ClientPerformHandshake(SOCKET sock, SessionHello* outHostHello)
         SaveStatus("[CLIENT] mod sync failed: %s", modWhy);
         return false;
     }
-    return true;
+    ClientStep(1, Tr("Анализ локального сохранения для дельта-передачи...",
+                     "Scanning local save for delta transfer..."), -1);
+    return ClientSendDeltaManifest(sock);
 }
 
 static void WaitForWorldLoadToClear(DWORD timeoutMs = 30000)
@@ -1884,26 +2044,77 @@ static void SaveSync_IsolateClientSettings(const char* destDir, bool rejoin)
 // Feature 32: Retain client backup
 static bool SaveSync_PreserveClientBackup(const char* destDir)
 {
-    if (!destDir || !destDir[0]) return false;
+    const ULONGLONG startTick = GetTickCount64();
+    auto countBackupFiles = [](const std::filesystem::path& root, size_t* outFiles, uint64_t* outBytes) {
+        size_t files = 0;
+        uint64_t bytes = 0;
+        std::error_code itEc;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, itEc);
+             !itEc && it != std::filesystem::recursive_directory_iterator(); it.increment(itEc)) {
+            std::error_code fEc;
+            if (it->is_regular_file(fEc) && !fEc) {
+                ++files;
+                const uintmax_t sz = it->file_size(fEc);
+                if (!fEc) bytes += static_cast<uint64_t>(sz);
+            }
+        }
+        *outFiles = files;
+        *outBytes = bytes;
+    };
+
+    auto logPreserved = [&](size_t files, uint64_t bytes, bool ok) {
+        if (H && H->log) {
+            Logf("republicmp  [SAVE_SYNC] backup_preserved files=%zu bytes=%llu ms=%llu ok=%d",
+                 files, static_cast<unsigned long long>(bytes),
+                 static_cast<unsigned long long>(GetTickCount64() - startTick),
+                 ok ? 1 : 0);
+        }
+    };
+
+    if (!destDir || !destDir[0]) {
+        logPreserved(0u, 0ULL, false);
+        return false;
+    }
     char backupDir[MAX_PATH] = {};
-    if (!GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup")) return false;
+    if (!GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup")) {
+        logPreserved(0u, 0ULL, false);
+        return false;
+    }
 
     std::error_code ec;
     std::filesystem::path src(destDir);
     std::filesystem::path dst(backupDir);
+    std::error_code eqEc;
+    if (std::filesystem::exists(dst, eqEc) && std::filesystem::equivalent(src, dst, eqEc)) {
+        size_t files = 0;
+        uint64_t bytes = 0;
+        countBackupFiles(dst, &files, &bytes);
+        g_skipDeltaManifestOnce.store(false, std::memory_order_release);
+        logPreserved(files, bytes, true);
+        return true;
+    }
+    std::filesystem::remove_all(dst, ec);
+    ec.clear();
     std::filesystem::create_directories(dst, ec);
     std::filesystem::copy(src, dst,
                           std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing,
                           ec);
     if (!ec) {
+        size_t files = 0;
+        uint64_t bytes = 0;
+        countBackupFiles(dst, &files, &bytes);
+        g_skipDeltaManifestOnce.store(false, std::memory_order_release);
         if (H && H->log) {
             Logf("republicmp  SAVE_SYNC: client backup copy preserved at [%s]", backupDir);
         }
+        logPreserved(files, bytes, true);
         return true;
     }
     if (H && H->log) {
         Logf("republicmp  SAVE_SYNC: warning: failed to preserve client backup copy: %s", ec.message().c_str());
     }
+    logPreserved(0u, 0ULL, false);
     return false;
 }
 
@@ -1977,8 +2188,62 @@ static SOCKET ClientConnectJoinSocket(bool rejoin)
     return sock;
 }
 
-static bool ClientReceiveAndUnpackWorld(SOCKET sock, const char* zipPath, const char* destDir)
+static bool ClientApplyDeltaZipWithLogging(const char* zipPath, const char* backupDir,
+                                           const char* destDir, SaveDeltaStats* outStats,
+                                           ZipProgressFn onProgress, void* userData,
+                                           volatile bool* cancelFlag)
 {
+    SaveDeltaStats deltaStats = {};
+    const bool unzippedOk = SaveDelta_ApplyZip(zipPath, backupDir, destDir,
+                                               &deltaStats, onProgress, userData, cancelFlag);
+    if (outStats != nullptr) *outStats = deltaStats;
+    const bool cancelled = (cancelFlag != nullptr && *cancelFlag);
+    if (!unzippedOk) {
+        const bool armSkip = !cancelled;
+        if (armSkip) {
+            g_skipDeltaManifestOnce.store(true, std::memory_order_release);
+        }
+        const char* errTok = !deltaStats.errorCode.empty()
+            ? deltaStats.errorCode.c_str()
+            : (cancelled ? "cancelled" : "reconstruct");
+        SaveStatus("[SAVE_DELTA] client: used=%d verified=0 raw=%llu archive=%llu reused=%llu files=%u (skipped=%u patched=%u full=%u) applyMs=%llu err=%s failFile=[%s]",
+                   deltaStats.usedDelta ? 1 : 0,
+                   static_cast<unsigned long long>(deltaStats.rawBytes),
+                   static_cast<unsigned long long>(deltaStats.archiveBytes),
+                   static_cast<unsigned long long>(deltaStats.reusedBytes),
+                   deltaStats.totalFiles, deltaStats.skippedFiles,
+                   deltaStats.patchedFiles, deltaStats.fullFiles,
+                   static_cast<unsigned long long>(deltaStats.elapsedMs),
+                   errTok, deltaStats.failFile.c_str());
+        if (armSkip) {
+            Logf("republicmp  [SAVE_DELTA] client unpack failed (err=%s failFile=[%s]) -> skipManifestArmed=1",
+                 errTok, deltaStats.failFile.c_str());
+        }
+        if (deltaStats.errorCode != "same_dir") {
+            std::error_code rmEc;
+            std::filesystem::remove_all(destDir, rmEc);
+        }
+        return false;
+    }
+    SaveStatus("[SAVE_DELTA] client: used=%d verified=1 raw=%llu archive=%llu reused=%llu files=%u (skipped=%u patched=%u full=%u) applyMs=%llu err=none failFile=[]",
+               deltaStats.usedDelta ? 1 : 0,
+               static_cast<unsigned long long>(deltaStats.rawBytes),
+               static_cast<unsigned long long>(deltaStats.archiveBytes),
+               static_cast<unsigned long long>(deltaStats.reusedBytes),
+               deltaStats.totalFiles, deltaStats.skippedFiles,
+               deltaStats.patchedFiles, deltaStats.fullFiles,
+               static_cast<unsigned long long>(deltaStats.elapsedMs));
+    return true;
+}
+
+static bool ClientReceiveAndUnpackWorld(SOCKET sock, const char* zipPath, const char* destDir, bool rejoin)
+{
+    const bool isSteam = SteamP2P_IsSteamSocket(sock);
+    LARGE_INTEGER qpcFreq = {};
+    LARGE_INTEGER qpcStart = {};
+    LARGE_INTEGER qpcEnd = {};
+    QueryPerformanceFrequency(&qpcFreq);
+    bool recvOk = false;
     {
         SaveTransferGuard transferGuard;
         AckPacedTransferGuard ackGuard;
@@ -1987,11 +2252,16 @@ static bool ClientReceiveAndUnpackWorld(SOCKET sock, const char* zipPath, const 
         ProgressCtx recvCtx = { INVALID_SOCKET, 4, Tr("приём мира", "receiving the world"), 0 };
         g_transferTotalBytes = 0;
         SaveSync_SpeedMeterReset(&g_transferMeter, GetTickCount64());
-        if (!NetworkReceiveFileAckPaced(sock, zipPath, NetworkProgressCb, &recvCtx, &g_disconnectRequested)) {
-            SetSessionError(Tr("Ошибка приёма мира — соединение потеряно", "receiving the world failed - connection lost"));
-            return false;
-        }
+        QueryPerformanceCounter(&qpcStart);
+        recvOk = NetworkReceiveFileAckPaced(sock, zipPath, NetworkProgressCb, &recvCtx, &g_disconnectRequested);
+        QueryPerformanceCounter(&qpcEnd);
     }
+    if (!recvOk) {
+        LogSaveSyncTransferDone("CLIENT", rejoin, false, isSteam, 0ULL, qpcStart, qpcEnd, qpcFreq, false);
+        SetSessionError(Tr("Ошибка приёма мира — соединение потеряно", "receiving the world failed - connection lost"));
+        return false;
+    }
+    const uint64_t recvBytes = GetFileSize64(zipPath);
 
     ClientStep(5, Tr("Распаковка мира", "Unpacking"), 0);
     SendMsg(sock, MSG_STEP, 5, 0, Tr("распаковка мира", "unpacking"));
@@ -2000,14 +2270,24 @@ static bool ClientReceiveAndUnpackWorld(SOCKET sock, const char* zipPath, const 
         std::filesystem::remove_all(destDir, rmEc);
     }
     ProgressCtx unpackCtx = { sock, 5, Tr("распаковка мира", "unpacking"), -100 };
-    bool unzippedOk = UnzipToDirectory(zipPath, destDir, ZipProgressCb, &unpackCtx);
+    char backupDir[MAX_PATH] = {};
+    (void)GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup");
+    SaveDeltaStats deltaStats = {};
+    const bool unzippedOk = ClientApplyDeltaZipWithLogging(zipPath, backupDir, destDir, &deltaStats,
+                                                           ZipProgressCb, &unpackCtx, &g_disconnectRequested);
     DeleteFileA(zipPath);
+    LogSaveSyncTransferDone("CLIENT", rejoin, deltaStats.usedDelta, isSteam, recvBytes,
+                            qpcStart, qpcEnd, qpcFreq, true);
     if (!unzippedOk) {
-        SetSessionError(Tr("Ошибка распаковки мира", "unpacking the world failed"));
-        SendMsg(sock, MSG_ABORT, 0, -1, "unpacking failed");
+        if (!g_disconnectRequested) {
+            SetSessionError(Tr("Ошибка распаковки мира", "unpacking the world failed"));
+        }
+        SendMsg(sock, MSG_ABORT, 0, -1, g_disconnectRequested ? "the player cancelled" : "unpacking failed");
         return false;
     }
     if (g_disconnectRequested) {
+        std::error_code rmEc;
+        std::filesystem::remove_all(destDir, rmEc);
         SendMsg(sock, MSG_ABORT, 0, -1, "the player cancelled");
         return false;
     }
@@ -2157,7 +2437,7 @@ static bool RunClientJoin(bool rejoin, bool holdPauseOnFailure = false)
             break;
         }
 
-        if (!ClientReceiveAndUnpackWorld(sock, zipPath, destDir)) break;
+        if (!ClientReceiveAndUnpackWorld(sock, zipPath, destDir, rejoin)) break;
         if (!ClientPrepareAndLoadWorld(sock, theirs, destDir, rejoin)) break;
         if (!ClientConnectLockstep(sock)) break;
         joined = true;
@@ -2971,17 +3251,72 @@ bool SaveSync_ExchangeHandshakeOverSocketForTest(uintptr_t sockHandle, bool isHo
     }
     char modWhy[256] = {};
     if (isHost) {
+        if (!SendMsg(sock, MSG_MOD_SYNC, 1, 0, "checking mods")) {
+            if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, "mod sync header send failed", _TRUNCATE);
+            return false;
+        }
         ModSyncHostResult hr = ModSync_HostHandshake(sock, activeSaveDir ? activeSaveDir : "", modWhy, sizeof(modWhy));
         if (hr != MOD_SYNC_HOST_OK) {
             if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, modWhy[0] ? modWhy : "mod host failed", _TRUNCATE);
             return false;
         }
+        SaveDeltaManifest hostManifest = {};
+        if (!HostRecvDeltaManifest(sock, &hostManifest, false)) {
+            if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, "delta manifest recv failed", _TRUNCATE);
+            return false;
+        }
     } else {
+        SessionMsg modMsg = {};
+        if (!RecvMsg(sock, &modMsg) || modMsg.code != MSG_MOD_SYNC) {
+            if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, "mod sync header recv failed", _TRUNCATE);
+            return false;
+        }
         ModSyncClientResult cr = ModSync_ClientHandshake(sock, modWhy, sizeof(modWhy));
         if (cr != MOD_SYNC_CLIENT_OK) {
             if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, modWhy[0] ? modWhy : "mod client failed", _TRUNCATE);
             return false;
         }
+        if (!ClientSendDeltaManifestFromDir(sock, "", false)) {
+            if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, "delta manifest send failed", _TRUNCATE);
+            return false;
+        }
     }
     return true;
+}
+
+bool SaveSync_ExchangeDeltaManifestForTest(uintptr_t sockHandle, bool isHost,
+                                           const char* clientBackupDir,
+                                           SaveDeltaManifest* outHostManifest)
+{
+    const SOCKET sock = static_cast<SOCKET>(sockHandle);
+    if (isHost) {
+        return HostRecvDeltaManifest(sock, outHostManifest, false);
+    }
+    return ClientSendDeltaManifestFromDir(sock, clientBackupDir ? clientBackupDir : "", false);
+}
+
+void SaveSync_ResetDisconnectForTest()
+{
+    g_disconnectRequested = false;
+}
+
+void SaveSync_SetSkipDeltaManifestOnceForTest(bool skip)
+{
+    g_skipDeltaManifestOnce.store(skip, std::memory_order_release);
+}
+
+bool SaveSync_GetSkipDeltaManifestOnceForTest()
+{
+    return g_skipDeltaManifestOnce.load(std::memory_order_acquire);
+}
+
+bool SaveSync_ClientApplyZipForTest(const char* zipPath, const char* backupDir,
+                                    const char* destDir, SaveDeltaStats* outStats)
+{
+    return ClientApplyDeltaZipWithLogging(zipPath, backupDir, destDir, outStats, nullptr, nullptr, nullptr);
+}
+
+void SaveSync_LogHostDeltaStatsForTest(const SaveDeltaStats& stats)
+{
+    HostLogDeltaPackStats(stats);
 }

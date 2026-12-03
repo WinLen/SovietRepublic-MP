@@ -79,15 +79,19 @@ struct SmokeSchedule {
     unsigned long long capVehSw;
     unsigned long long capSetting;
     unsigned long long capRules;
+    unsigned long long cargoLinkHost;
+    unsigned long long cargoStopClient;
     unsigned long long netPower;
     unsigned long long netPipe;
     unsigned long long netRail;
     unsigned long long roadJoinSignHost;
     unsigned long long roadJoinSignClient;
+    unsigned long long roadJoinConstrHost;
     unsigned long long buyHost;
     unsigned long long buyClient;
     unsigned long long vehActions;
     unsigned long long autoReplace;
+    unsigned long long borderStop;
     unsigned long long lineOp;
     unsigned long long vehSell;
     unsigned long long afterBlock3;
@@ -125,6 +129,7 @@ struct SmokeDriverState {
     bool lifecycleReconnTickEmitted;
     bool lifecyclePostChecked;
     int lastBoughtHostVeh;
+    int lastBoughtClientVeh;
     SmokeParityMark parity;
     SmokeWorldScenarios world;
     SmokeCaptureState capture;
@@ -133,6 +138,7 @@ struct SmokeDriverState {
     SmokeBasicStep clientVeh;
     SmokeBasicStep vehActions;
     SmokeBasicStep autoReplace;
+    SmokeBasicStep borderStop;
     SmokeBasicStep lineOp;
     SmokeBasicStep vehSell;
     SmokeBasicStep bldSetting;
@@ -151,6 +157,8 @@ struct SmokeDriverState {
 };
 
 static INIT_ONCE s_envOnce = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE s_smokeCsOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION s_smokeCs;
 static bool s_smokeEnabled = false;
 static bool s_smokeResyncEnabled = false;
 static int s_smokeResyncCount = 1;
@@ -209,16 +217,20 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.capBldSw = 435ULL;
         sc.netPower = 440ULL;
         sc.roadJoinSignHost = 445ULL;
+        sc.cargoLinkHost = 490ULL;
         sc.netPipe = 510ULL;
         sc.capVehSw = 515ULL;
+        sc.cargoStopClient = 520ULL;
         sc.netRail = 580ULL;
         sc.capSetting = 610ULL;
         sc.capRules = 625ULL;
         sc.roadJoinSignClient = 650ULL;
+        sc.roadJoinConstrHost = twoStates ? 745ULL : 0ULL;
         sc.buyHost = 430ULL;
         sc.buyClient = 470ULL;
         sc.vehActions = 510ULL;
         sc.autoReplace = 540ULL;
+        sc.borderStop = 550ULL;
         sc.lineOp = 570ULL;
         sc.vehSell = 605ULL;
         sc.afterBlock3 = 640ULL;
@@ -244,7 +256,8 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBlock2 = 305ULL;
         sc.capBldSw = 320ULL;
         sc.roadJoinSignHost = 325ULL;
-        sc.capVehSw = 375ULL;
+        sc.capVehSw = 330ULL;
+        sc.cargoLinkHost = 345ULL;
         sc.capSetting = 495ULL;
         sc.buyHost = 315ULL;
         sc.buyClient = 355ULL;
@@ -289,6 +302,7 @@ static void ResetPerGenSteps(bool isHost, bool twoStates)
     s_state.preResyncTimerDiverged = false;
     s_state.resyncTimerChecked = false;
     s_state.lastBoughtHostVeh = -1;
+    s_state.lastBoughtClientVeh = -1;
     memset(&s_state.parity, 0, sizeof(s_state.parity));
     SmokeWorld_Reset(&s_state.world);
     SmokeCapture_Reset(&s_state.capture);
@@ -300,6 +314,7 @@ static void ResetPerGenSteps(bool isHost, bool twoStates)
     memset(&s_state.clientVeh, 0, sizeof(s_state.clientVeh));
     memset(&s_state.vehActions, 0, sizeof(s_state.vehActions));
     memset(&s_state.autoReplace, 0, sizeof(s_state.autoReplace));
+    memset(&s_state.borderStop, 0, sizeof(s_state.borderStop));
     memset(&s_state.lineOp, 0, sizeof(s_state.lineOp));
     memset(&s_state.vehSell, 0, sizeof(s_state.vehSell));
     memset(&s_state.bldSetting, 0, sizeof(s_state.bldSetting));
@@ -317,10 +332,23 @@ static void ResetPerGenSteps(bool isHost, bool twoStates)
     memset(&s_state.hostSpeed, 0, sizeof(s_state.hostSpeed));
 }
 
-static void LogSmokeAct(const char* step, const char* role, const char* status, const char* detail)
+static void LogSmokeAct(unsigned long long tick, const char* step, const char* role,
+                        const char* status, const char* detail)
 {
-    DiagLog_Printf("SMOKE", "[SMOKE_ACT] step=%s role=%s status=%s detail=%s",
-                   step, role, status, detail ? detail : "");
+    SmokeProbe_LogAct(step, role, status, s_state.generation, tick, detail);
+}
+
+static bool SubmitCapturedGameCall(unsigned siteRva, const unsigned long long args[7])
+{
+    if (!Commands_Capturing()) return false;
+    unsigned char msgBuf[256] = {};
+    size_t msgSize = 0;
+    if (!GameCalls_CaptureMsgForTest(siteRva, args, msgBuf, sizeof(msgBuf), &msgSize) ||
+        msgSize == 0 || msgSize > sizeof(msgBuf)) {
+        return false;
+    }
+    Commands_Submit(LS_CMD_GAME_CALL, msgBuf, msgSize);
+    return true;
 }
 
 static void EmitClientSmokeLatency(const char* step, const char* role, ULONGLONG submitMs)
@@ -376,10 +404,10 @@ static void StepBuyVehicle(const char* role, const char* stepName, int stateOwne
             st->phase = SMOKE_SUBMITTED;
             char detail[160] = {};
             _snprintf_s(detail, sizeof(detail), _TRUNCATE, "type=%u,script=%s,rub=%.0f", typeIdx, script, priceRub);
-            LogSmokeAct(stepName, role, "SUBMITTED", detail);
+            LogSmokeAct(tick, stepName, role, "SUBMITTED", detail);
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct(stepName, role, "FAILED", diag[0] ? diag : "no_eligible_depot_or_type");
+            LogSmokeAct(tick, stepName, role, "FAILED", diag[0] ? diag : "no_eligible_depot_or_type");
         }
         return;
     }
@@ -405,7 +433,7 @@ static void StepBuyVehicle(const char* role, const char* stepName, int stateOwne
         char detail[96] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "veh=%d->%d,rubW=%.0f,rubE=%.0f",
                     st->beforeA, sum.vehicles, nowA, nowB);
-        LogSmokeAct(stepName, role, ok ? "VERIFIED" : "FAILED", detail);
+        LogSmokeAct(tick, stepName, role, ok ? "VERIFIED" : "FAILED", detail);
     }
 }
 
@@ -418,20 +446,44 @@ static void StepVehActionsHost(unsigned long long submitTick, unsigned long long
         if (GameCalls_SubmitSmokeVehicleAction(1, preferVehIdx, SMOKE_VEH_NEXT_SKIN, &chosen) &&
             GameCalls_SubmitSmokeVehicleAction(1, chosen, SMOKE_VEH_TOGGLE_STATE, &chosen) &&
             GameCalls_SubmitSmokeVehicleAction(1, chosen, SMOKE_VEH_SEND_DEPOT, &chosen)) {
+            unsigned long long vehPtr = 0ULL;
+            int vehId = 0;
+            int preSkin = -1;
+            if (SmokeProbe_ReadVehiclePtrByIndex(chosen, &vehPtr, &vehId)) {
+                (void)SafeReadPod(reinterpret_cast<const int*>(vehPtr + 0x1738u), &preSkin);
+            }
             st->beforeA = chosen;
+            st->savedWord = vehPtr;
+            st->expectedId = vehId;
+            st->beforeB = preSkin;
             st->phase = SMOKE_SUBMITTED;
-            LogSmokeAct("VEH_ACTIONS_HOST", "HOST", "SUBMITTED", "skin+toggle+depot");
+            LogSmokeAct(tick, "VEH_ACTIONS_HOST", "HOST", "SUBMITTED", "skin+toggle+depot");
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("VEH_ACTIONS_HOST", "HOST", "FAILED", "submit_veh_action_failed");
+            LogSmokeAct(tick, "VEH_ACTIONS_HOST", "HOST", "FAILED", "submit_veh_action_failed");
         }
         return;
     }
     if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 25ULL) {
         st->phase = SMOKE_DONE;
-        char det[48] = {};
-        _snprintf_s(det, sizeof(det), _TRUNCATE, "vehIdx=%d", st->beforeA);
-        LogSmokeAct("VEH_ACTIONS_HOST", "HOST", "VERIFIED", det);
+        const bool live = (st->savedWord != 0ULL) &&
+                          SmokeProbe_IsObjectPtrLiveWithId(s_exeBase, VEC_VEHICLES_BEGIN_RVA,
+                                                           VEH_ID_OFFSET, st->savedWord, st->expectedId);
+        int postSkin = -1;
+        uintptr_t curBld = 0;
+        uintptr_t homeBld = 0;
+        if (live) {
+            (void)SafeReadPod(reinterpret_cast<const int*>(st->savedWord + 0x1738u), &postSkin);
+            (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(st->savedWord + VEH_CUR_BLD_OFFSET), &curBld);
+            (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(st->savedWord + VEH_HOME_OFFSET), &homeBld);
+        }
+        const bool inDepot = IsPointerLikeX64(curBld) || IsPointerLikeX64(homeBld);
+        const bool skinChanged = (postSkin >= 0 && st->beforeB >= 0 && postSkin != st->beforeB);
+        const bool ok = live && (skinChanged || inDepot);
+        char det[80] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "vehIdx=%d,skin=%d->%d,inDepot=%d",
+                    st->beforeA, st->beforeB, postSkin, inDepot ? 1 : 0);
+        LogSmokeAct(tick, "VEH_ACTIONS_HOST", "HOST", ok ? "VERIFIED" : "FAILED", det);
     }
 }
 
@@ -443,10 +495,10 @@ static void StepAutoReplaceHost(unsigned long long submitTick, unsigned long lon
         char script[64] = {};
         if (Purchase_SubmitSmokeAutoReplace(1, false, &idx, script, sizeof(script))) {
             st->phase = SMOKE_SUBMITTED;
-            LogSmokeAct("AUTO_REPLACE_SET_CLEAR", "HOST", "SUBMITTED", script);
+            LogSmokeAct(tick, "AUTO_REPLACE_SET_CLEAR", "HOST", "SUBMITTED", script);
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("AUTO_REPLACE_SET_CLEAR", "HOST", "FAILED", "set_failed");
+            LogSmokeAct(tick, "AUTO_REPLACE_SET_CLEAR", "HOST", "FAILED", "set_failed");
         }
         return;
     }
@@ -456,13 +508,132 @@ static void StepAutoReplaceHost(unsigned long long submitTick, unsigned long lon
             st->phase = SMOKE_STAGE2;
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("AUTO_REPLACE_SET_CLEAR", "HOST", "FAILED", "clear_failed");
+            LogSmokeAct(tick, "AUTO_REPLACE_SET_CLEAR", "HOST", "FAILED", "clear_failed");
         }
         return;
     }
     if (st->phase == SMOKE_STAGE2 && tick >= submitTick + 25ULL) {
         st->phase = SMOKE_DONE;
-        LogSmokeAct("AUTO_REPLACE_SET_CLEAR", "HOST", "VERIFIED", "set_then_clear");
+        LogSmokeAct(tick, "AUTO_REPLACE_SET_CLEAR", "HOST", "VERIFIED", "set_then_clear");
+    }
+}
+
+static bool ResolveBorderStopTarget(int preferVehIdx, unsigned long long* outVeh, int* outVehId,
+                                    unsigned long long* outBorderBld, unsigned* outSiteRva)
+{
+    if (!s_exeBase || !outVeh || !outVehId || !outBorderBld || !outSiteRva) return false;
+    *outVeh = 0ULL;
+    *outVehId = 0;
+    *outBorderBld = 0ULL;
+    *outSiteRva = 0u;
+    if (!SmokeProbe_ReadVehiclePtrByIndex(preferVehIdx, outVeh, outVehId)) {
+        const unsigned long long fallback = SmokeProbe_FindOwnedVehiclePtr(1);
+        int fid = 0;
+        if (fallback && SafeReadPod(reinterpret_cast<const int*>(fallback + VEH_ID_OFFSET), &fid)) {
+            *outVeh = fallback;
+            *outVehId = fid;
+        }
+    }
+    if (!*outVeh) return false;
+
+    uintptr_t borderPtr = 0;
+    if (SafeReadPod(s_exeBase + WORLD_RVA + WORLD_SOVIET_BORDER_BLD_OFF, &borderPtr) &&
+        IsPointerLikeX64(borderPtr)) {
+        *outBorderBld = static_cast<unsigned long long>(borderPtr);
+        *outSiteRva = 0x81873Au;
+        return true;
+    }
+    if (SafeReadPod(s_exeBase + WORLD_RVA + WORLD_WESTERN_BORDER_BLD_OFF, &borderPtr) &&
+        IsPointerLikeX64(borderPtr)) {
+        *outBorderBld = static_cast<unsigned long long>(borderPtr);
+        *outSiteRva = 0x818A2Cu;
+        return true;
+    }
+    return false;
+}
+
+static void StepBorderStopHost(unsigned long long submitTick, unsigned long long tick,
+                               int preferVehIdx, SmokeBasicStep* st)
+{
+    if (submitTick == 0 || !s_exeBase || st->phase == SMOKE_DONE) return;
+    if (st->phase == SMOKE_PENDING) {
+        if (tick < submitTick) return;
+        unsigned long long vehPtr = 0ULL;
+        unsigned long long borderBld = 0ULL;
+        int vehId = 0;
+        unsigned siteRva = 0u;
+        if (!ResolveBorderStopTarget(preferVehIdx, &vehPtr, &vehId, &borderBld, &siteRva)) {
+            st->phase = SMOKE_DONE;
+            LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", "FAILED",
+                        vehPtr ? "no_border_building" : "no_owned_vehicle");
+            return;
+        }
+        unsigned beforeStops = 0u;
+        if (!SmokeProbe_ReadVehicleStopCount(vehPtr, &beforeStops)) {
+            st->phase = SMOKE_DONE;
+            LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", "FAILED", "read_stops_failed");
+            return;
+        }
+        const unsigned long long addArgs[7] = {
+            vehPtr, borderBld, static_cast<unsigned long long>(static_cast<unsigned>(-1)),
+            0ULL, 0ULL, 0ULL, 0ULL
+        };
+        if (!SubmitCapturedGameCall(siteRva, addArgs)) {
+            st->phase = SMOKE_DONE;
+            LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", "FAILED", "submit_add_border_failed");
+            return;
+        }
+        st->savedWord = vehPtr;
+        st->expectedId = vehId;
+        st->beforeA = static_cast<int>(beforeStops);
+        st->stage2SubmitTick = tick;
+        st->phase = SMOKE_SUBMITTED;
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "site=0x%X,before=%u", siteRva, beforeStops);
+        LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", "SUBMITTED", det);
+        return;
+    }
+    if (!SmokeProbe_IsObjectPtrLiveWithId(s_exeBase, VEC_VEHICLES_BEGIN_RVA,
+                                          VEH_ID_OFFSET, st->savedWord, st->expectedId)) {
+        st->phase = SMOKE_DONE;
+        LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", "FAILED", "veh_no_longer_live");
+        return;
+    }
+    if (st->phase == SMOKE_SUBMITTED) {
+        unsigned curStops = 0u;
+        const bool added = SmokeProbe_ReadVehicleStopCount(st->savedWord, &curStops) &&
+                           curStops > static_cast<unsigned>(st->beforeA);
+        if (!added) {
+            if (tick >= st->stage2SubmitTick + 20ULL) {
+                st->phase = SMOKE_DONE;
+                char det[48] = {};
+                _snprintf_s(det, sizeof(det), _TRUNCATE, "add_timeout_stops=%d->%u", st->beforeA, curStops);
+                LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", "FAILED", det);
+            }
+            return;
+        }
+        const unsigned long long delArgs[7] = {
+            st->savedWord, static_cast<unsigned long long>(curStops - 1u), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL
+        };
+        if (!SubmitCapturedGameCall(0x818D5Du, delArgs)) {
+            st->phase = SMOKE_DONE;
+            LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", "FAILED", "submit_del_stop_failed");
+            return;
+        }
+        st->beforeB = static_cast<int>(curStops);
+        st->stage2SubmitTick = tick;
+        st->phase = SMOKE_STAGE2;
+        return;
+    }
+    if (st->phase == SMOKE_STAGE2) {
+        unsigned curStops = 0u;
+        const bool okRead = SmokeProbe_ReadVehicleStopCount(st->savedWord, &curStops);
+        const bool restored = okRead && (curStops == static_cast<unsigned>(st->beforeA));
+        if (!restored && tick < st->stage2SubmitTick + 20ULL) return;
+        st->phase = SMOKE_DONE;
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "stops=%d->%d->%u", st->beforeA, st->beforeB, curStops);
+        LogSmokeAct(tick, "BORDER_STOP_ADD_DELETE_HOST", "HOST", restored ? "VERIFIED" : "FAILED", det);
     }
 }
 
@@ -474,10 +645,10 @@ static void StepLineCreateDelete(unsigned long long submitTick, unsigned long lo
         if (GameCalls_SubmitSmokeLineOp(false, &before)) {
             st->beforeA = before;
             st->phase = SMOKE_SUBMITTED;
-            LogSmokeAct("LINE_CREATE_DELETE", "HOST", "SUBMITTED", "create_line");
+            LogSmokeAct(tick, "LINE_CREATE_DELETE", "HOST", "SUBMITTED", "create_line");
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("LINE_CREATE_DELETE", "HOST", "FAILED", "create_submit_failed");
+            LogSmokeAct(tick, "LINE_CREATE_DELETE", "HOST", "FAILED", "create_submit_failed");
         }
         return;
     }
@@ -486,7 +657,7 @@ static void StepLineCreateDelete(unsigned long long submitTick, unsigned long lo
         (void)SmokeProbe_ReadSummary(&sum);
         if (sum.lines <= st->beforeA) {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("LINE_CREATE_DELETE", "HOST", "FAILED", "line_count_did_not_grow");
+            LogSmokeAct(tick, "LINE_CREATE_DELETE", "HOST", "FAILED", "line_count_did_not_grow");
             return;
         }
         int midCount = 0;
@@ -495,7 +666,7 @@ static void StepLineCreateDelete(unsigned long long submitTick, unsigned long lo
             st->phase = SMOKE_STAGE2;
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("LINE_CREATE_DELETE", "HOST", "FAILED", "delete_submit_failed");
+            LogSmokeAct(tick, "LINE_CREATE_DELETE", "HOST", "FAILED", "delete_submit_failed");
         }
         return;
     }
@@ -505,7 +676,7 @@ static void StepLineCreateDelete(unsigned long long submitTick, unsigned long lo
         st->phase = SMOKE_DONE;
         char det[64] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "lines=%d->%d->%d", st->beforeA, st->beforeB, sum.lines);
-        LogSmokeAct("LINE_CREATE_DELETE", "HOST", (sum.lines == st->beforeA) ? "VERIFIED" : "FAILED", det);
+        LogSmokeAct(tick, "LINE_CREATE_DELETE", "HOST", (sum.lines == st->beforeA) ? "VERIFIED" : "FAILED", det);
     }
 }
 
@@ -520,10 +691,10 @@ static void StepSellVehicleHost(unsigned long long submitTick, unsigned long lon
         int chosen = -1;
         if (GameCalls_SubmitSmokeVehicleAction(1, preferVehIdx, SMOKE_VEH_SELL, &chosen)) {
             st->phase = SMOKE_SUBMITTED;
-            LogSmokeAct("VEH_SELL_HOST", "HOST", "SUBMITTED", "sell_road_vehicle");
+            LogSmokeAct(tick, "VEH_SELL_HOST", "HOST", "SUBMITTED", "sell_road_vehicle");
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("VEH_SELL_HOST", "HOST", "FAILED", "no_owned_vehicle");
+            LogSmokeAct(tick, "VEH_SELL_HOST", "HOST", "FAILED", "no_owned_vehicle");
         }
         return;
     }
@@ -533,7 +704,7 @@ static void StepSellVehicleHost(unsigned long long submitTick, unsigned long lon
         st->phase = SMOKE_DONE;
         char det[48] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "veh=%d->%d", st->beforeA, sum.vehicles);
-        LogSmokeAct("VEH_SELL_HOST", "HOST", (sum.vehicles < st->beforeA) ? "VERIFIED" : "FAILED", det);
+        LogSmokeAct(tick, "VEH_SELL_HOST", "HOST", (sum.vehicles < st->beforeA) ? "VERIFIED" : "FAILED", det);
     }
 }
 
@@ -543,7 +714,7 @@ static void StepBuildingWorkerSetting(unsigned long long submitTick, unsigned lo
     if (st->phase == SMOKE_PENDING && tick >= submitTick) {
         if (!SmokeProbe_FindOwnedBuildingForSetting(1, st->pos, &st->category, &st->savedWord)) {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("BLD_SETTING_WORKERS", "HOST", "FAILED", "no_owned_building");
+            LogSmokeAct(tick, "BLD_SETTING_WORKERS", "HOST", "FAILED", "no_owned_building");
             return;
         }
         unsigned curLow = static_cast<unsigned>(st->savedWord & 0xFFFFFFFFull);
@@ -552,7 +723,7 @@ static void StepBuildingWorkerSetting(unsigned long long submitTick, unsigned lo
         st->expectedId = static_cast<int>(newLow);
         SmokeWorld_SubmitSetting(st->pos, st->category, 4 /* workers / visitors */, newWord);
         st->phase = SMOKE_SUBMITTED;
-        LogSmokeAct("BLD_SETTING_WORKERS", "HOST", "SUBMITTED", "field4_workers");
+        LogSmokeAct(tick, "BLD_SETTING_WORKERS", "HOST", "SUBMITTED", "field4_workers");
         return;
     }
     if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 20ULL) {
@@ -560,7 +731,7 @@ static void StepBuildingWorkerSetting(unsigned long long submitTick, unsigned lo
         if (!SmokeProbe_ReadBuildingFieldAtPos(st->pos, st->category, 0xDECu, 8u, &readWord) ||
             static_cast<unsigned>(readWord & 0xFFFFFFFFull) != static_cast<unsigned>(st->expectedId)) {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("BLD_SETTING_WORKERS", "HOST", "FAILED", "mutated_value_mismatch");
+            LogSmokeAct(tick, "BLD_SETTING_WORKERS", "HOST", "FAILED", "mutated_value_mismatch");
             return;
         }
         SmokeWorld_SubmitSetting(st->pos, st->category, 4, st->savedWord);
@@ -572,7 +743,7 @@ static void StepBuildingWorkerSetting(unsigned long long submitTick, unsigned lo
         const bool ok = SmokeProbe_ReadBuildingFieldAtPos(st->pos, st->category, 0xDECu, 8u, &readWord) &&
                         (readWord == st->savedWord);
         st->phase = SMOKE_DONE;
-        LogSmokeAct("BLD_SETTING_WORKERS", "HOST", ok ? "VERIFIED" : "FAILED", "mutated_and_restored");
+        LogSmokeAct(tick, "BLD_SETTING_WORKERS", "HOST", ok ? "VERIFIED" : "FAILED", "mutated_and_restored");
     }
 }
 
@@ -590,10 +761,10 @@ static void StepInviteCitizens(const char* role, const char* stepName, int state
             st->phase = SMOKE_SUBMITTED;
             char detail[64] = {};
             _snprintf_s(detail, sizeof(detail), _TRUNCATE, "mode=2,freeFlats=%d", freeFlats);
-            LogSmokeAct(stepName, role, "SUBMITTED", detail);
+            LogSmokeAct(tick, stepName, role, "SUBMITTED", detail);
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct(stepName, role, "FAILED", "no_eligible_residential");
+            LogSmokeAct(tick, stepName, role, "FAILED", "no_eligible_residential");
         }
         return;
     }
@@ -607,7 +778,7 @@ static void StepInviteCitizens(const char* role, const char* stepName, int state
         if (citGrew) EmitClientSmokeLatency(stepName, role, st->submitMs);
         char detail[64] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "cit=%d->%d", st->beforeA, sum.citizens);
-        LogSmokeAct(stepName, role, citGrew ? "VERIFIED" : "FAILED", detail);
+        LogSmokeAct(tick, stepName, role, citGrew ? "VERIFIED" : "FAILED", detail);
     }
 }
 
@@ -618,7 +789,7 @@ static void StepStateTransferBoth(unsigned long long submitTick, unsigned long l
     if (!TwoStates_IsActive() || !IsFiniteMoneyMode()) {
         if (tick >= submitTick) {
             st->phase = SMOKE_DONE;
-            LogSmokeAct("STATE_TRANSFER_W2E", "HOST", "FAILED", "requires_two_states_finite_money");
+            LogSmokeAct(tick, "STATE_TRANSFER_W2E", "HOST", "FAILED", "requires_two_states_finite_money");
         }
         return;
     }
@@ -629,13 +800,13 @@ static void StepStateTransferBoth(unsigned long long submitTick, unsigned long l
         st->beforeRubB = eastBefore;
         TwoStates_RequestTransfer(amt, 0.0);
         st->phase = SMOKE_SUBMITTED;
-        LogSmokeAct("STATE_TRANSFER_W2E", "HOST", "SUBMITTED", "W->E");
+        LogSmokeAct(tick, "STATE_TRANSFER_W2E", "HOST", "SUBMITTED", "W->E");
         return;
     }
     if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 20ULL) {
         const double eastNow = TwoStates_GetRubles(2);
         const bool ok = (eastNow > st->beforeRubB);
-        LogSmokeAct("STATE_TRANSFER_W2E", "HOST", ok ? "VERIFIED" : "FAILED", "W->E_applied");
+        LogSmokeAct(tick, "STATE_TRANSFER_W2E", "HOST", ok ? "VERIFIED" : "FAILED", "W->E_applied");
         if (!bidirectional) {
             st->phase = SMOKE_DONE;
             return;
@@ -651,7 +822,7 @@ static void StepStateTransferBoth(unsigned long long submitTick, unsigned long l
         st->phase = SMOKE_DONE;
         const bool ok = (TwoStates_GetRubles(2) > st->beforeRubB) &&
                         (TwoStates_GetDollars(2) > st->beforeUsdB);
-        LogSmokeAct("STATE_TRANSFER_BOTH", "HOST",
+        LogSmokeAct(tick, "STATE_TRANSFER_BOTH", "HOST",
                     ok ? "VERIFIED" : "FAILED", "two_transfers_verified");
     }
 }
@@ -668,10 +839,10 @@ static void StepBankLoan(const char* role, const char* stepName, int stateOwner,
         if (TwoStates_SubmitSmokeLoan(stateOwner, true, isUsd, amount)) {
             st->submitMs = GetTickCount64();
             st->phase = SMOKE_SUBMITTED;
-            LogSmokeAct(stepName, role, "SUBMITTED", isUsd ? "borrow_usd" : "borrow_rub");
+            LogSmokeAct(tick, stepName, role, "SUBMITTED", isUsd ? "borrow_usd" : "borrow_rub");
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct(stepName, role, "FAILED", "borrow_submit_failed");
+            LogSmokeAct(tick, stepName, role, "FAILED", "borrow_submit_failed");
         }
         return;
     }
@@ -683,7 +854,7 @@ static void StepBankLoan(const char* role, const char* stepName, int stateOwner,
         if (!borrowed) {
             if (tick >= submitTick + 25ULL) {
                 st->phase = SMOKE_DONE;
-                LogSmokeAct(stepName, role, "FAILED", "borrow_not_reflected");
+                LogSmokeAct(tick, stepName, role, "FAILED", "borrow_not_reflected");
             }
             return;
         }
@@ -693,7 +864,7 @@ static void StepBankLoan(const char* role, const char* stepName, int stateOwner,
             st->phase = SMOKE_STAGE2;
         } else {
             st->phase = SMOKE_DONE;
-            LogSmokeAct(stepName, role, "FAILED", "repay_submit_failed");
+            LogSmokeAct(tick, stepName, role, "FAILED", "repay_submit_failed");
         }
         return;
     }
@@ -707,7 +878,7 @@ static void StepBankLoan(const char* role, const char* stepName, int stateOwner,
         if (repaid) EmitClientSmokeLatency(stepName, role, st->submitMs);
         char det[64] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "loans=%d->%d", st->beforeA, ownLoans);
-        LogSmokeAct(stepName, role, repaid ? "VERIFIED" : "FAILED", det);
+        LogSmokeAct(tick, stepName, role, repaid ? "VERIFIED" : "FAILED", det);
     }
 }
 
@@ -720,7 +891,7 @@ static void StepConcurrentResearch(const char* role, const char* stepName, int s
         const int techId = FindNextUnunlockedTech(stateOwner, existingActive);
         if (techId <= 0 || !Commands_Capturing()) {
             st->phase = SMOKE_DONE;
-            LogSmokeAct(stepName, role, "FAILED", "no_available_tech");
+            LogSmokeAct(tick, stepName, role, "FAILED", "no_available_tech");
             return;
         }
         LsResearchCommand rc = { stateOwner, techId, 0.0f };
@@ -730,7 +901,7 @@ static void StepConcurrentResearch(const char* role, const char* stepName, int s
         st->phase = SMOKE_SUBMITTED;
         char detail[64] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "owner=%d,tech=%d", stateOwner, techId);
-        LogSmokeAct(stepName, role, "SUBMITTED", detail);
+        LogSmokeAct(tick, stepName, role, "SUBMITTED", detail);
         return;
     }
     if (st->phase == SMOKE_SUBMITTED) {
@@ -744,7 +915,7 @@ static void StepConcurrentResearch(const char* role, const char* stepName, int s
         char detail[64] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "owner=%d,active=%d,expected=%d",
                     stateOwner, activeTech, st->expectedId);
-        LogSmokeAct(stepName, role, applied ? "VERIFIED" : "FAILED", detail);
+        LogSmokeAct(tick, stepName, role, applied ? "VERIFIED" : "FAILED", detail);
     }
 }
 
@@ -759,16 +930,16 @@ static void StepHostCityRename(unsigned long long submitTick, unsigned long long
         if (cityCount <= 0) {
             renameSt->phase = SMOKE_DONE;
             restoreSt->phase = SMOKE_DONE;
-            LogSmokeAct("CITY_RENAME", "HOST", "FAILED", "no_cities");
+            LogSmokeAct(tick, "CITY_RENAME", "HOST", "FAILED", "no_cities");
             return;
         }
         if (Rename_SubmitSmokeCityRename(0, L"SmokeTestCity", renameSt->prevName, _countof(renameSt->prevName))) {
             renameSt->phase = SMOKE_SUBMITTED;
-            LogSmokeAct("CITY_RENAME", "HOST", "SUBMITTED", "idx=0,new=SmokeTestCity");
+            LogSmokeAct(tick, "CITY_RENAME", "HOST", "SUBMITTED", "idx=0,new=SmokeTestCity");
         } else {
             renameSt->phase = SMOKE_DONE;
             restoreSt->phase = SMOKE_DONE;
-            LogSmokeAct("CITY_RENAME", "HOST", "FAILED", "submit_failed");
+            LogSmokeAct(tick, "CITY_RENAME", "HOST", "FAILED", "submit_failed");
         }
         return;
     }
@@ -778,14 +949,14 @@ static void StepHostCityRename(unsigned long long submitTick, unsigned long long
         const bool readOk = Rename_ReadSmokeCityName(0, curName, _countof(curName), &cityCount);
         const bool matched = readOk && (wcscmp(curName, L"SmokeTestCity") == 0);
         renameSt->phase = SMOKE_DONE;
-        LogSmokeAct("CITY_RENAME", "HOST", matched ? "VERIFIED" : "FAILED", "idx=0,target=SmokeTestCity");
+        LogSmokeAct(tick, "CITY_RENAME", "HOST", matched ? "VERIFIED" : "FAILED", "idx=0,target=SmokeTestCity");
         if (renameSt->prevName[0] != L'\0' &&
             Rename_SubmitSmokeCityRename(0, renameSt->prevName, nullptr, 0)) {
             restoreSt->phase = SMOKE_SUBMITTED;
-            LogSmokeAct("CITY_RENAME_RESTORE", "HOST", "SUBMITTED", "idx=0");
+            LogSmokeAct(tick, "CITY_RENAME_RESTORE", "HOST", "SUBMITTED", "idx=0");
         } else {
             restoreSt->phase = SMOKE_DONE;
-            LogSmokeAct("CITY_RENAME_RESTORE", "HOST", "FAILED", "restore_submit_failed");
+            LogSmokeAct(tick, "CITY_RENAME_RESTORE", "HOST", "FAILED", "restore_submit_failed");
         }
         return;
     }
@@ -795,7 +966,7 @@ static void StepHostCityRename(unsigned long long submitTick, unsigned long long
         const bool readOk = Rename_ReadSmokeCityName(0, curName, _countof(curName), &cityCount);
         const bool restored = readOk && (wcscmp(curName, renameSt->prevName) == 0);
         restoreSt->phase = SMOKE_DONE;
-        LogSmokeAct("CITY_RENAME_RESTORE", "HOST", restored ? "VERIFIED" : "FAILED", "idx=0");
+        LogSmokeAct(tick, "CITY_RENAME_RESTORE", "HOST", restored ? "VERIFIED" : "FAILED", "idx=0");
     }
 }
 
@@ -811,81 +982,92 @@ static void StepCollisionBurst(bool isHost, bool twoStates, unsigned long long s
             int freeFlats = 0;
             if (GameCalls_SubmitSmokeInviteCitizens(1, 2u, &freeFlats)) {
                 hostSt->phase = SMOKE_SUBMITTED;
-                LogSmokeAct("SAME_TICK_COLLISION_BURST", "HOST", "SUBMITTED", "tick_collision_host");
+                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "HOST", "SUBMITTED", "tick_collision_host");
             } else {
                 hostSt->phase = SMOKE_DONE;
-                LogSmokeAct("SAME_TICK_COLLISION_BURST", "HOST", "FAILED", "host_burst_submit_failed");
+                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "HOST", "FAILED", "host_burst_submit_failed");
             }
         } else if (hostSt->phase == SMOKE_SUBMITTED && tick >= submitTick + 30ULL) {
             StateSummary sum = {};
             (void)SmokeProbe_ReadSummary(&sum);
             hostSt->phase = SMOKE_DONE;
-            LogSmokeAct("SAME_TICK_COLLISION_BURST", "HOST",
-                        (sum.citizens > hostSt->beforeA) ? "VERIFIED" : "FAILED", "host_burst_ok");
+            char det[64] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "cit=%d->%d", hostSt->beforeA, sum.citizens);
+            LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "HOST",
+                        (sum.citizens > hostSt->beforeA) ? "VERIFIED" : "FAILED", det);
         }
     } else if (!isHost && clientSt->phase != SMOKE_DONE) {
         if (clientSt->phase == SMOKE_PENDING && tick >= submitTick) {
             StateSummary sum = {};
             (void)SmokeProbe_ReadSummary(&sum);
             clientSt->beforeA = sum.vehicles;
+            clientSt->beforeB = sum.citizens;
             int freeFlats = 0;
             const bool ok1 = Purchase_SubmitSmokeVehicleForOwner(twoStates ? 2 : 1, nullptr, nullptr, 0, nullptr);
             const bool ok2 = GameCalls_SubmitSmokeInviteCitizens(twoStates ? 2 : 1, 2u, &freeFlats);
-            if (ok1 || ok2) {
+            const int mask = (ok1 ? 1 : 0) | (ok2 ? 2 : 0);
+            clientSt->expectedId = mask;
+            if (mask != 0) {
                 clientSt->phase = SMOKE_SUBMITTED;
-                LogSmokeAct("SAME_TICK_COLLISION_BURST", "CLIENT", "SUBMITTED", "tick_collision_client");
+                char det[48] = {};
+                _snprintf_s(det, sizeof(det), _TRUNCATE, "mask=%d", mask);
+                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "CLIENT", "SUBMITTED", det);
             } else {
                 clientSt->phase = SMOKE_DONE;
-                LogSmokeAct("SAME_TICK_COLLISION_BURST", "CLIENT", "FAILED", "client_burst_submit_failed");
+                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "CLIENT", "FAILED", "client_burst_submit_failed");
             }
         } else if (clientSt->phase == SMOKE_SUBMITTED && tick >= submitTick + 30ULL) {
             StateSummary sum = {};
             (void)SmokeProbe_ReadSummary(&sum);
             clientSt->phase = SMOKE_DONE;
-            LogSmokeAct("SAME_TICK_COLLISION_BURST", "CLIENT",
-                        (sum.vehicles > clientSt->beforeA) ? "VERIFIED" : "FAILED", "client_burst_ok");
+            const bool vehOk = ((clientSt->expectedId & 1) == 0) || (sum.vehicles > clientSt->beforeA);
+            const bool citOk = ((clientSt->expectedId & 2) == 0) || (sum.citizens > clientSt->beforeB);
+            const bool ok = (clientSt->expectedId != 0) && vehOk && citOk;
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "veh=%d->%d,cit=%d->%d,mask=%d",
+                        clientSt->beforeA, sum.vehicles, clientSt->beforeB, sum.citizens, clientSt->expectedId);
+            LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
         }
     }
 }
 
-static void StepHostSpeedAndPause(unsigned long long submitTick, unsigned long long tick, SmokeSpeedStep* st)
+static void StepHostSpeedAndPauseLocked(unsigned long long submitTick, unsigned long long tick,
+                                        bool paused, int speed, SmokeSpeedStep* st, int* outSpeedReq)
 {
+    if (outSpeedReq) *outSpeedReq = -1;
     if (submitTick == 0 || st->stage == 5) return;
     if (st->stage == 0 && tick >= submitTick) {
-        Determinism_RequestSpeed(0);
+        if (outSpeedReq) *outSpeedReq = 0;
         st->stage = 1;
         st->observedPaused = false;
         st->stageStartMs = GetTickCount64();
-        LogSmokeAct("SPEED_AND_PAUSE", "HOST", "SUBMITTED", "pause_1_2_3_2");
+        LogSmokeAct(tick, "SPEED_AND_PAUSE", "HOST", "SUBMITTED", "pause_1_2_3_2");
         return;
     }
-    bool paused = false;
-    int speed = 1;
-    Determinism_SessionSpeed(&paused, &speed);
     const ULONGLONG elapsed = GetTickCount64() - st->stageStartMs;
     if (st->stage == 1) {
         if (paused) st->observedPaused = true;
         if ((st->observedPaused && elapsed >= 800ULL) || elapsed >= 2500ULL) {
-            Determinism_RequestSpeed(1);
+            if (outSpeedReq) *outSpeedReq = 1;
             st->stage = 2;
             st->stageStartMs = GetTickCount64();
         }
     } else if (st->stage == 2 && (elapsed >= 600ULL)) {
-        Determinism_RequestSpeed(3);
+        if (outSpeedReq) *outSpeedReq = 3;
         st->stage = 3;
         st->stageStartMs = GetTickCount64();
     } else if (st->stage == 3 && (elapsed >= 600ULL)) {
-        Determinism_RequestSpeed(2);
+        if (outSpeedReq) *outSpeedReq = 2;
         st->stage = 4;
         st->stageStartMs = GetTickCount64();
         st->resumeBaseTick = tick;
     } else if (st->stage == 4) {
         if (st->observedPaused && !paused && speed == 2 && tick > st->resumeBaseTick) {
             st->stage = 5;
-            LogSmokeAct("SPEED_AND_PAUSE", "HOST", "VERIFIED", "paused_1x_3x_2x");
+            LogSmokeAct(tick, "SPEED_AND_PAUSE", "HOST", "VERIFIED", "paused_1x_3x_2x");
         } else if (elapsed >= 5000ULL) {
             st->stage = 5;
-            LogSmokeAct("SPEED_AND_PAUSE", "HOST", "FAILED", "speed_cycle_timeout");
+            LogSmokeAct(tick, "SPEED_AND_PAUSE", "HOST", "FAILED", "speed_cycle_timeout");
         }
     }
 }
@@ -907,11 +1089,13 @@ static void CheckMidDayTimerResetAfterResync(bool isHost, unsigned long long tic
     char detail[64] = {};
     _snprintf_s(detail, sizeof(detail), _TRUNCATE, "gen%d_tick%llu_timer=%.4f",
                 s_state.generation, tick, curTimer);
-    LogSmokeAct("RESYNC_TIMER_RESET", isHost ? "HOST" : "CLIENT", ok ? "VERIFIED" : "FAILED", detail);
+    LogSmokeAct(tick, "RESYNC_TIMER_RESET", isHost ? "HOST" : "CLIENT", ok ? "VERIFIED" : "FAILED", detail);
 }
 
-static void StepHostLiveResync(unsigned long long triggerTick, unsigned long long tick)
+static void StepHostLiveResyncLocked(unsigned long long triggerTick, unsigned long long tick,
+                                     bool* outRequestResync)
 {
+    if (outRequestResync) *outRequestResync = false;
     if (!s_smokeResyncEnabled) return;
     if (s_state.resyncPendingVerify && s_state.resyncSubmittedFromGen >= 0 &&
         s_state.generation > s_state.resyncSubmittedFromGen && tick >= 90ULL) {
@@ -919,14 +1103,14 @@ static void StepHostLiveResync(unsigned long long triggerTick, unsigned long lon
         s_state.resyncVerified = true;
         char detail[32] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "gen%d", s_state.generation);
-        LogSmokeAct("LIVE_RESYNC", "HOST", "VERIFIED", detail);
+        LogSmokeAct(tick, "LIVE_RESYNC", "HOST", "VERIFIED", detail);
     }
     if (s_state.generation >= s_smokeResyncCount) return;
     const unsigned long long effTrigger = (s_state.generation == 0) ? triggerTick : 145ULL;
     if (effTrigger == 0) return;
 
     if (s_state.generation >= 1 && !s_state.world.postResyncPaidSubmitted && tick >= 100ULL) {
-        SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 980ULL);
+        SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 100ULL, tick);
     }
     if (s_state.generation >= 1 && !s_state.preResyncTimerDiverged && tick >= effTrigger - 5ULL) {
         DivergeMidDayTimerBeforeResync(true);
@@ -939,8 +1123,8 @@ static void StepHostLiveResync(unsigned long long triggerTick, unsigned long lon
         DivergeMidDayTimerBeforeResync(true);
         char detail[48] = {};
         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "gen%d_tick%llu", s_state.generation, tick);
-        LogSmokeAct("LIVE_RESYNC", "HOST", "SUBMITTED", detail);
-        SaveSync_RequestResync();
+        LogSmokeAct(tick, "LIVE_RESYNC", "HOST", "SUBMITTED", detail);
+        if (outRequestResync) *outRequestResync = true;
     }
 }
 
@@ -1009,7 +1193,7 @@ static void TickLifecycleScenario(bool isHost, unsigned long long tick)
     if (s_state.generation == 0 && !s_reconnectPhaseClient) {
         if (isHost && !s_state.lifecycleSitePlaced && tick >= 50ULL) {
             s_state.lifecycleSitePlaced = true;
-            SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 980ULL);
+            SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 50ULL, tick);
         }
         if (!s_state.lifecyclePrePoisoned && tick >= 215ULL && tick < 235ULL) {
             s_state.lifecyclePrePoisoned = true;
@@ -1027,31 +1211,72 @@ static void TickLifecycleScenario(bool isHost, unsigned long long tick)
                         curTimer >= 0.0f && curTimer <= 0.25f;
         char det[64] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "reconn_tick%llu_timer=%.4f", tick, curTimer);
-        LogSmokeAct("RESYNC_TIMER_RESET", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+        LogSmokeAct(tick, "RESYNC_TIMER_RESET", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
     }
 }
 
-static void TickCommonScenarios(const SmokeSchedule& sc, bool isHost, bool twoStates, unsigned long long tick)
+static void TickHostGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates, unsigned long long tick)
 {
-    if (SmokePoison_IsEnabled()) {
-        SmokePoison_ApplyFrameDivergence(s_exeBase, isHost, tick, SmokePoison_GetSeed());
+    const float* hostDep = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
+    StepBuyVehicle("HOST", "BUY_VEHICLE_HOST", 1, hostDep, sc.buyHost, tick,
+                   &s_state.hostVeh, &s_state.lastBoughtHostVeh);
+    StepVehActionsHost(sc.vehActions, tick, s_state.lastBoughtHostVeh, &s_state.vehActions);
+    StepAutoReplaceHost(sc.autoReplace, tick, &s_state.autoReplace);
+    StepBorderStopHost(sc.borderStop, tick, s_state.lastBoughtHostVeh, &s_state.borderStop);
+    StepLineCreateDelete(sc.lineOp, tick, &s_state.lineOp);
+    StepSellVehicleHost(sc.vehSell, tick, s_state.lastBoughtHostVeh, &s_state.vehSell);
+    StepBuildingWorkerSetting(sc.bldSetting, tick, &s_state.bldSetting);
+    StepInviteCitizens("HOST", "INVITE_CITIZENS_HOST", 1, sc.inviteHost, tick, &s_state.hostCit);
+    if (twoStates) {
+        StepStateTransferBoth(sc.stateTransfer, tick, sc.isFull, &s_state.hostTransfer);
+        StepBankLoan("HOST", "BANK_LOAN_HOST_RUB", 1, false, 100000.0,
+                     sc.bankLoanHost, tick, &s_state.hostLoan);
+        StepConcurrentResearch("HOST", "CONCURRENT_RESEARCH_HOST", 1,
+                               sc.researchBoth, tick, &s_state.hostResearch);
     }
-    if (sc.isChaos) {
-        if (!s_state.discoveryLogged && tick >= 35ULL) {
-            s_state.discoveryLogged = true;
-            LogSmokeDiscovery(isHost ? "HOST" : "CLIENT");
-        }
-        SmokeChaos_Tick(&s_state.chaos, s_exeBase, isHost, twoStates, s_state.generation,
-                        s_smokeResyncCount, sc.wantResync, s_reconnectPhaseClient, tick);
-        return;
+    StepHostCityRename(sc.cityRename, tick, &s_state.hostRename, &s_state.hostRenameRestore);
+    if (sc.terrainBrush > 0ULL) {
+        SmokeWorld_TickTerrainBrush(&s_state.world, true, sc.terrainBrush, tick);
     }
+    if (sc.demolishClean > 0ULL) {
+        SmokeWorld_TickDemolishCleanup(&s_state.world, true, sc.demolishClean, tick);
+    }
+    if (sc.wantResync && sc.liveResync > 30ULL) {
+        SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, sc.liveResync - 30ULL, tick);
+    }
+}
+
+static void TickClientGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates, unsigned long long tick)
+{
+    const float* cliDep = s_state.world.hasClientDepot ? s_state.world.clientDepotPos : nullptr;
+    StepBuyVehicle("CLIENT", "BUY_VEHICLE_CLIENT", twoStates ? 2 : 1, cliDep, sc.buyClient, tick,
+                   &s_state.clientVeh, &s_state.lastBoughtClientVeh);
+    StepInviteCitizens("CLIENT", "INVITE_CITIZENS_CLIENT", twoStates ? 2 : 1,
+                       sc.inviteClient, tick, &s_state.clientCit);
+    if (twoStates) {
+        StepBankLoan("CLIENT", "BANK_LOAN_CLIENT_USD", 2, true, 50000.0,
+                     sc.bankLoanClient, tick, &s_state.clientLoan);
+        StepConcurrentResearch("CLIENT", "CONCURRENT_RESEARCH_CLIENT", 2,
+                               sc.researchBoth, tick, &s_state.clientResearch);
+    }
+    if (sc.wantResync && sc.preResync > 0 && tick >= sc.preResync) {
+        DivergeMidDayTimerBeforeResync(false);
+    }
+}
+
+static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool twoStates,
+                                      unsigned long long tick, bool* outRequestResync)
+{
+    if (outRequestResync) *outRequestResync = false;
+    s_state.world.generation = s_state.generation;
+    s_state.capture.generation = s_state.generation;
     if (sc.isLifecycle) {
         TickLifecycleScenario(isHost, tick);
         return;
     }
     if (s_state.generation == 0) {
         if (tick >= 45ULL) {
-            SmokeWorld_ApplyDivergentCamerasOnce(&s_state.world, isHost);
+            SmokeWorld_ApplyDivergentCamerasOnce(&s_state.world, isHost, tick);
         }
         if (!s_state.discoveryLogged && tick >= sc.baseline) {
             s_state.discoveryLogged = true;
@@ -1059,63 +1284,33 @@ static void TickCommonScenarios(const SmokeSchedule& sc, bool isHost, bool twoSt
         }
         SmokeWorld_TickBlock1(&s_state.world, isHost, twoStates, sc.isFull, tick);
         if (sc.wantRoads) {
-            SmokeWorld_TickBlock2Roads(&s_state.world, isHost, twoStates, tick + sc.block2Offset);
+            SmokeWorld_TickBlock2Roads(&s_state.world, isHost, twoStates, sc.block2Offset, tick);
             SmokeWorld_TickRoadJoinAndSigns(&s_state.world, isHost, twoStates,
                                             sc.roadJoinSignHost, sc.roadJoinSignClient, tick);
+            if (sc.roadJoinConstrHost > 0ULL) {
+                SmokeWorld_TickRoadJoinConstrBmod(&s_state.world, isHost, sc.roadJoinConstrHost, tick);
+            }
         }
         if (sc.isFull) {
             SmokeWorld_TickMultiNetworks(&s_state.world, isHost, sc.netPower, sc.netPipe, sc.netRail, tick);
         }
-        SmokeCapture_TickAll(&s_state.capture, s_exeBase, isHost, tick,
-                             sc.capBldSw, sc.capVehSw, sc.capSetting, sc.capRules);
+        const float* hostLinkSrc = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
+        const float* hostLinkDst = s_state.world.hasHostRes ? s_state.world.hostResPos : nullptr;
+        SmokeCapture_TickAll(&s_state.capture, s_exeBase, isHost, twoStates, tick,
+                             sc.capBldSw, sc.capVehSw, sc.capSetting, sc.capRules,
+                             sc.cargoLinkHost, sc.cargoStopClient,
+                             s_state.lastBoughtClientVeh, hostLinkSrc, hostLinkDst);
         if (isHost) {
-            const float* hostDep = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
-            StepBuyVehicle("HOST", "BUY_VEHICLE_HOST", 1, hostDep, sc.buyHost, tick,
-                           &s_state.hostVeh, &s_state.lastBoughtHostVeh);
-            StepVehActionsHost(sc.vehActions, tick, s_state.lastBoughtHostVeh, &s_state.vehActions);
-            StepAutoReplaceHost(sc.autoReplace, tick, &s_state.autoReplace);
-            StepLineCreateDelete(sc.lineOp, tick, &s_state.lineOp);
-            StepSellVehicleHost(sc.vehSell, tick, s_state.lastBoughtHostVeh, &s_state.vehSell);
-            StepBuildingWorkerSetting(sc.bldSetting, tick, &s_state.bldSetting);
-            StepInviteCitizens("HOST", "INVITE_CITIZENS_HOST", 1, sc.inviteHost, tick, &s_state.hostCit);
-            if (twoStates) {
-                StepStateTransferBoth(sc.stateTransfer, tick, sc.isFull, &s_state.hostTransfer);
-                StepBankLoan("HOST", "BANK_LOAN_HOST_RUB", 1, false, 100000.0,
-                             sc.bankLoanHost, tick, &s_state.hostLoan);
-                StepConcurrentResearch("HOST", "CONCURRENT_RESEARCH_HOST", 1,
-                                       sc.researchBoth, tick, &s_state.hostResearch);
-            }
-            StepHostCityRename(sc.cityRename, tick, &s_state.hostRename, &s_state.hostRenameRestore);
-            if (sc.terrainBrush > 0) SmokeWorld_TickTerrainBrush(&s_state.world, true, tick);
-            StepHostSpeedAndPause(sc.speedPause, tick, &s_state.hostSpeed);
-            if (tick >= sc.demolishClean) {
-                SmokeWorld_TickDemolishCleanup(&s_state.world, true, tick + (940ULL - sc.demolishClean));
-            }
-            if (sc.wantResync) {
-                SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, tick);
-            }
+            TickHostGen0ScenariosLocked(sc, twoStates, tick);
         } else {
-            const float* cliDep = s_state.world.hasClientDepot ? s_state.world.clientDepotPos : nullptr;
-            StepBuyVehicle("CLIENT", "BUY_VEHICLE_CLIENT", twoStates ? 2 : 1, cliDep, sc.buyClient, tick,
-                           &s_state.clientVeh, nullptr);
-            StepInviteCitizens("CLIENT", "INVITE_CITIZENS_CLIENT", twoStates ? 2 : 1,
-                               sc.inviteClient, tick, &s_state.clientCit);
-            if (twoStates) {
-                StepBankLoan("CLIENT", "BANK_LOAN_CLIENT_USD", 2, true, 50000.0,
-                             sc.bankLoanClient, tick, &s_state.clientLoan);
-                StepConcurrentResearch("CLIENT", "CONCURRENT_RESEARCH_CLIENT", 2,
-                                       sc.researchBoth, tick, &s_state.clientResearch);
-            }
-            if (sc.wantResync && sc.preResync > 0 && tick >= sc.preResync) {
-                DivergeMidDayTimerBeforeResync(false);
-            }
+            TickClientGen0ScenariosLocked(sc, twoStates, tick);
         }
     } else if (!isHost && sc.wantResync && s_state.generation < s_smokeResyncCount && tick >= 120ULL) {
         DivergeMidDayTimerBeforeResync(false);
     }
     CheckMidDayTimerResetAfterResync(isHost, tick);
     if (isHost) {
-        StepHostLiveResync(sc.liveResync, tick);
+        StepHostLiveResyncLocked(sc.liveResync, tick, outRequestResync);
     } else if (sc.wantResync && s_state.resyncTriggered == false && s_state.generation >= 1 &&
                !s_state.resyncVerified && tick >= 90ULL) {
         s_state.resyncVerified = true;
@@ -1143,12 +1338,15 @@ const char* SmokeDriver_GetProfile()
 
 void SmokeDriver_ResetForTest()
 {
+    TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
     memset(&s_state, 0, sizeof(s_state));
+    s_state.lastBoughtHostVeh = -1;
+    s_state.lastBoughtClientVeh = -1;
     SmokeWorld_Reset(&s_state.world);
     SmokeCapture_Reset(&s_state.capture);
 }
 
-static void SyncSmokeSessionGeneration(bool inGame, bool isHost, bool twoStates)
+static void SyncSmokeSessionGenerationLocked(bool inGame, bool isHost, bool twoStates)
 {
     if (!inGame) {
         s_state.wasInGame = false;
@@ -1166,6 +1364,31 @@ static void SyncSmokeSessionGeneration(bool inGame, bool isHost, bool twoStates)
     }
 }
 
+int SmokeDriver_SyncGenerationForTest(bool inGame, bool isHost, bool twoStates)
+{
+    TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+    SyncSmokeSessionGenerationLocked(inGame, isHost, twoStates);
+    return s_state.generation;
+}
+
+void SmokeDriver_RunGen0TickForTest(const char* profile, bool isHost, bool twoStates, unsigned long long tick)
+{
+    TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+    char savedProfile[32] = {};
+    strncpy_s(savedProfile, s_profile, _TRUNCATE);
+    if (profile && profile[0]) strncpy_s(s_profile, profile, _TRUNCATE);
+    SyncSmokeSessionGenerationLocked(true, isHost, twoStates);
+    const SmokeSchedule sc = BuildSchedule(twoStates);
+    bool reqResync = false;
+    TickCommonScenariosLocked(sc, isHost, twoStates, tick, &reqResync);
+    if (s_state.generation == 0 && !sc.isLifecycle) {
+        StepCollisionBurst(isHost, twoStates, sc.collisionBurst, tick,
+                           &s_state.hostBurst, &s_state.clientBurst);
+    }
+    EmitParityCheckpoints(sc, isHost, tick);
+    strncpy_s(s_profile, savedProfile, _TRUNCATE);
+}
+
 void SmokeDriver_Tick(bool worldLoaded)
 {
     if (!SmokeDriver_IsEnabled()) return;
@@ -1175,14 +1398,38 @@ void SmokeDriver_Tick(bool worldLoaded)
     const bool isClient = (st == SESSION_CLIENT_IN_GAME);
     const bool inGame = worldLoaded && (isHost || isClient) && SaveSync_IsLockstepSession();
     const bool twoStates = TwoStates_IsActive();
-    SyncSmokeSessionGeneration(inGame, isHost, twoStates);
-    if (!inGame) {
-        return;
+    const unsigned long long tick = inGame ? Determinism_StepCount() : 0ULL;
+    bool paused = false;
+    int speed = 1;
+    if (inGame && isHost) {
+        Determinism_SessionSpeed(&paused, &speed);
     }
 
-    const SmokeSchedule sc = BuildSchedule(twoStates);
-    const unsigned long long tick = Determinism_StepCount();
-    TickCommonScenarios(sc, isHost, twoStates, tick);
+    int speedReq = -1;
+    bool applyPoison = false;
+    uint64_t poisonSeed = 0ULL;
+    const BYTE* exeBase = nullptr;
+    {
+        TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+        SyncSmokeSessionGenerationLocked(inGame, isHost, twoStates);
+        if (!inGame) return;
+        const SmokeSchedule sc = BuildSchedule(twoStates);
+        // Pause/speed transitions MUST stay on the DX11 Render thread so pause never deadlocks OnSimStep.
+        if (isHost && !sc.isChaos && !sc.isLifecycle && s_state.generation == 0) {
+            StepHostSpeedAndPauseLocked(sc.speedPause, tick, paused, speed, &s_state.hostSpeed, &speedReq);
+        }
+        if (SmokePoison_IsEnabled()) {
+            applyPoison = true;
+            poisonSeed = SmokePoison_GetSeed();
+            exeBase = s_exeBase;
+        }
+    }
+    if (speedReq >= 0) {
+        Determinism_RequestSpeed(speedReq);
+    }
+    if (applyPoison) {
+        SmokePoison_ApplyFrameDivergence(exeBase, isHost, tick, poisonSeed);
+    }
 }
 
 void SmokeDriver_OnSimStep(unsigned long long completedTick, bool isHost)
@@ -1190,16 +1437,49 @@ void SmokeDriver_OnSimStep(unsigned long long completedTick, bool isHost)
     if (!SmokeDriver_IsEnabled()) return;
     if (!SaveSync_IsWorldLoaded() || !SaveSync_IsLockstepSession()) return;
     const bool twoStates = TwoStates_IsActive();
-    SyncSmokeSessionGeneration(true, isHost, twoStates);
-    const SmokeSchedule sc = BuildSchedule(twoStates);
-    if (sc.isChaos) {
-        SmokeChaos_OnSimStep(&s_state.chaos, isHost, s_state.generation, s_smokeResyncCount,
-                             sc.wantResync, s_reconnectPhaseClient, completedTick);
+    bool requestResync = false;
+    bool runChaos = false;
+    SmokeChaosState chaosSnap = {};
+    int chaosGen = 0;
+    bool chaosWantResync = false;
+    const BYTE* chaosExeBase = nullptr;
+    {
+        TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+        SyncSmokeSessionGenerationLocked(true, isHost, twoStates);
+        const SmokeSchedule sc = BuildSchedule(twoStates);
+        if (sc.isChaos) {
+            if (!s_state.discoveryLogged && completedTick >= 35ULL) {
+                s_state.discoveryLogged = true;
+                LogSmokeDiscovery(isHost ? "HOST" : "CLIENT");
+            }
+            // Run SmokeChaos_Tick outside s_smokeCs so Determinism_RequestSpeed / SaveSync_RequestResync
+            // never execute while holding s_smokeCs (matching standard-profile lock discipline).
+            runChaos = true;
+            chaosSnap = s_state.chaos;
+            chaosGen = s_state.generation;
+            chaosWantResync = sc.wantResync;
+            chaosExeBase = s_exeBase;
+        } else {
+            TickCommonScenariosLocked(sc, isHost, twoStates, completedTick, &requestResync);
+            if (s_state.generation == 0 && !sc.isLifecycle) {
+                StepCollisionBurst(isHost, twoStates, sc.collisionBurst, completedTick,
+                                   &s_state.hostBurst, &s_state.clientBurst);
+            }
+            EmitParityCheckpoints(sc, isHost, completedTick);
+        }
+    }
+    if (runChaos) {
+        SmokeChaos_Tick(&chaosSnap, chaosExeBase, isHost, twoStates, chaosGen,
+                        s_smokeResyncCount, chaosWantResync, s_reconnectPhaseClient, completedTick);
+        SmokeChaos_OnSimStep(&chaosSnap, isHost, chaosGen, s_smokeResyncCount,
+                             chaosWantResync, s_reconnectPhaseClient, completedTick);
+        TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+        if (s_state.generation == chaosGen) {
+            s_state.chaos = chaosSnap;
+        }
         return;
     }
-    if (s_state.generation == 0 && !sc.isChaos && !sc.isLifecycle) {
-        StepCollisionBurst(isHost, twoStates, sc.collisionBurst, completedTick,
-                           &s_state.hostBurst, &s_state.clientBurst);
+    if (requestResync) {
+        SaveSync_RequestResync();
     }
-    EmitParityCheckpoints(sc, isHost, completedTick);
 }

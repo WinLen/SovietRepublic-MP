@@ -232,6 +232,7 @@
     <ClCompile Include="world_sync\networks\road_sync.cpp" />
     <ClCompile Include="world_sync\terrain\terrain_sync.cpp" />
     <ClCompile Include="save\save_zip.cpp" />
+    <ClCompile Include="save\save_delta.cpp" />
     <ClCompile Include="transport\network.cpp" />
     <ClCompile Include="transport\lan_discovery.cpp" />
     <ClCompile Include="transport\steam_p2p.cpp" />
@@ -320,6 +321,7 @@
     <ClInclude Include="world_sync\buildings\build_mode.h" />
     <ClInclude Include="core\host_config.h" />
     <ClInclude Include="save\save_zip.h" />
+    <ClInclude Include="save\save_delta.h" />
     <ClInclude Include="transport\network.h" />
     <ClInclude Include="transport\lan_discovery.h" />
     <ClInclude Include="transport\steam_p2p.h" />

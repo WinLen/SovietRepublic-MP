@@ -58,6 +58,7 @@ bool GameCalls_CaptureMsgForTest(unsigned atSiteRva, const unsigned long long* i
 bool GameCalls_RunSiteForTest(unsigned atSiteRva, const unsigned long long* args, unsigned long long* outRet);
 bool GameCalls_RunSiteWithRetAddrForTest(unsigned atSiteRva, const unsigned long long* args,
                                          unsigned long long* outRet, unsigned long long* inOutRetAddr);
+bool GameCalls_BuildRelayStubForTest(unsigned atSiteRva, void* targetFn, BYTE outStub[32]);
 bool GameCalls_CaptureSpaceActionForTest(unsigned long long veh, int siteKind, unsigned char abortVariant);
 void GameCalls_SetSpaceActionFnsForTest(unsigned char (*hasReentry)(unsigned long long),
                                         void (*setupReentry)(unsigned long long),

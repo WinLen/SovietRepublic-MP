@@ -19,6 +19,7 @@
 #include "../determinism/probe_trace.h"
 #include "../determinism/probe_watch.h"
 #include "../save/save_zip.h"
+#include "../save/save_delta.h"
 #include "../transport/network.h"
 #include "../transport/lan_discovery.h"
 #include "../transport/steam_p2p.h"
@@ -102,6 +103,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* origHost, TsmP
     ModSync_Bind(host);
     SaveLoad_Bind(host);
     SaveZip_Bind(host);
+    SaveDelta_Bind(host);
     Network_Bind(host);
     SteamP2P_Bind(host);
     SaveSync_Bind(host);

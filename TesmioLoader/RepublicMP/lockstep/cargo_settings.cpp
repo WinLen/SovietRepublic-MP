@@ -4,7 +4,9 @@
 #include "cargo_settings.h"
 #include "commands.h"
 #include "purchase.h"
+#include "switch_common.h"
 #include "world_refs.h"
+#include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include "../session/save_sync.h"
@@ -49,7 +51,7 @@
 #define MAX_LIST 1000000
 #define MAX_RECORDS 256
 #define MAX_ELEMENTS 4096
-#define DESTROY_RVA 0x0F6520
+#define DESTROY_RVA CARGO_HALF_DTOR_RVA
 #define COPY_RVA 0x21FBF0
 #define REFRESH_RVA 0x4BFC10
 #define ADD_STATION_RVA 0x2D36D0
@@ -74,19 +76,38 @@ static const Span kScalars[] = { { 0x00, 1 }, { 0x04, 4 }, { 0x20, 9 }, { 0x2C, 
 
 static const TsmRoutineSig kRoutines[] = {
     { DESTROY_RVA, { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff, 0x48 }, 16 },
+    // Verify body past the shared 16-byte MSVC prologue: mov rcx, [rcx+0xB0]; test rcx, rcx; je +0x2C
+    { DESTROY_RVA + 0x0Fu, { 0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c }, 12 },
     { COPY_RVA, { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe }, 16 },
     { REFRESH_RVA, { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 }, 16 },
 };
 static int g_ready = -1;
+static volatile LONG g_cargoBackRefSehLogs = 0;
+static volatile LONG g_cargoGuardedAtSehLogs = 0;
 
 void CargoSettings_Bind(const TsmHost* host)
 {
     TsmBind(host);
+    InterlockedExchange(&g_cargoBackRefSehLogs, 0);
+    InterlockedExchange(&g_cargoGuardedAtSehLogs, 0);
 }
 
 static bool Ready()
 {
     return Ref_CheckRoutineTable(&g_ready, kRoutines, sizeof(kRoutines) / sizeof(kRoutines[0]), "CARGO");
+}
+
+void CargoSettings_ResetReadyForTest(void)
+{
+    g_ready = -1;
+    InterlockedExchange(&g_cargoBackRefSehLogs, 0);
+    InterlockedExchange(&g_cargoGuardedAtSehLogs, 0);
+}
+
+bool CargoSettings_CheckReadyForTest(void)
+{
+    g_ready = -1;
+    return Ready();
 }
 
 static BYTE* World() { return g_exeBase + WORLD_RVA; }
@@ -189,20 +210,29 @@ static void WriteRecordMeta(int kind, U64 object, unsigned record, BYTE active, 
 }
 
 
-static bool Natives(U64 at, const BYTE* standIn)
+static bool Natives(U64 at, const BYTE* standIn, int kind, unsigned rec, unsigned half)
 {
+    bool ok = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         ((void (*)(U64, U64))(g_exeBase + DESTROY_RVA))(at, 0);
         ((U64(*)(U64, U64))(g_exeBase + COPY_RVA))(at, (U64)standIn);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = true;
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
     }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[CARGO] seh_fault op=replace kind=%d rec=%u half=%u SEH fault 0x%08lX",
+                       kind, rec, half, (unsigned long)faultCode);
+    }
+    return ok;
 }
 
 // The live half takes these scalars and lists: the game's destroy, then its copy from a
 // stand-in (the live half's bytes with the scalars and the lists in mod memory).
-static bool Replace(U64 at, const Half& h)
+static bool Replace(U64 at, const Half& h, int kind, unsigned rec, unsigned half)
 {
     BYTE standIn[HALF_BYTES];
     if (!SafeMemcpyPod(standIn, (const void*)at, HALF_BYTES)) return false;
@@ -213,25 +243,30 @@ static bool Replace(U64 at, const Half& h)
     }
     for (int i = 0; i < VECTORS; i++)
         Ref_SetStandInVector(standIn + kVecAt[i], h.vec[i].empty() ? nullptr : h.vec[i].data(), h.vec[i].size());
-    return Natives(at, standIn);
+    return Natives(at, standIn, kind, rec, half);
 }
 
 static bool GuardedRef(int kind, U64 object, RouteRef& r)
 {
-    __try {
-        return kind == KIND_STOP ? Ref_Vehicle(object, r) : Ref_Building(object, r);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return SwitchCommon_GuardedRef(kind == KIND_STOP, object, r);
 }
 
 static U64 GuardedAt(int kind, const RouteRef& r)
 {
+    U64 ptr = 0;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
-        return kind == KIND_STOP ? Ref_VehicleAt(r) : Ref_BuildingAt(r);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
+        ptr = kind == KIND_STOP ? Ref_VehicleAt(r) : Ref_BuildingAt(r);
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        ptr = 0;
     }
+    DiagLog_EndSafeSeh();
+    if (faultCode && InterlockedIncrement(&g_cargoGuardedAtSehLogs) <= 16) {
+        DiagLog_Printf("WARN", "[CARGO] seh_fault op=guarded_at kind=%d rec=0 half=0 SEH fault 0x%08lX",
+                       kind, (unsigned long)faultCode);
+    }
+    return ptr;
 }
 
 struct Writer {
@@ -413,7 +448,7 @@ static void Take(const Watched& s, unsigned record, unsigned half, U64 at, const
                                                          : Encode(s.kind, ref, targetRef, nowActive, nowTail190, s.records, record, half, now, w);
     // Put back at once: the command makes the change on every PC.
     WriteRecordMeta(s.kind, s.object, record, s.linkActive[record], s.recTail190[record]);
-    bool back = Replace(at, s.halves[(size_t)record * HALVES + half]);
+    bool back = Replace(at, s.halves[(size_t)record * HALVES + half], s.kind, record, half);
     bool allowed = s.kind == KIND_STOP ? TwoStates_CheckVehicleControlAllowed((const BYTE*)s.object, Tr("настройка груза чужого транспорта", "configuring foreign vehicle cargo"))
                                        : TwoStates_CheckBuildingControlAllowed((const BYTE*)s.object, Tr("настройка груза чужого здания", "configuring foreign building cargo"));
     if (!allowed) return;
@@ -483,69 +518,131 @@ static const char* Decode(Reader& in, Half& h)
     return in.ok && in.at == in.n ? nullptr : "unknown layout";
 }
 
-static bool Refresh(U64 vehicle)
+static bool Refresh(U64 vehicle, unsigned rec, unsigned half)
 {
+    bool ok = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 line = *(U64*)(vehicle + VEHICLE_LINE), lines = *(U64*)(World() + LINES_OFFSET);
         if (line && lines) ((void (*)(U64, U64))(g_exeBase + REFRESH_RVA))(lines, vehicle);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = true;
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
     }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[CARGO] seh_fault op=refresh kind=%d rec=%u half=%u SEH fault 0x%08lX",
+                       KIND_STOP, rec, half, (unsigned long)faultCode);
+    }
+    return ok;
 }
 
 static void EnsurePartnerBackRef(U64 object, U64 targetBld)
 {
     if (!object || !targetBld || g_exeBase[RVA_VEC_PTR_PUSH_BACK] == 0) return;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 bldType = *(U64*)(object + 0x318);
         int subType = bldType ? *(int*)(bldType + 0x368) : 0;
         U64 vecAddr = targetBld + (subType == 0x2D ? 0xD78u : 0xD90u);
         U64 b = *(U64*)vecAddr, e = *(U64*)(vecAddr + 8);
+        bool found = false;
         for (U64 p = b; p && p + 8 <= e; p += 8) {
-            if (*(U64*)p == object) return;
+            if (*(U64*)p == object) {
+                found = true;
+                break;
+            }
         }
-        ((void (*)(U64, const U64*))(g_exeBase + RVA_VEC_PTR_PUSH_BACK))(vecAddr, &object);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (!found) {
+            ((void (*)(U64, const U64*))(g_exeBase + RVA_VEC_PTR_PUSH_BACK))(vecAddr, &object);
+        }
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode && InterlockedIncrement(&g_cargoBackRefSehLogs) <= 16) {
+        DiagLog_Printf("WARN", "[CARGO] seh_fault op=back_ref kind=%d rec=0 half=0 SEH fault 0x%08lX",
+                       KIND_LINK, (unsigned long)faultCode);
     }
 }
 
-static bool CreateBuildingLinkNative(U64 object, U64 targetBld, BYTE linkActive, U64 recTail190, unsigned& outRecord)
+static bool CreateBuildingLinkInner(U64 object, U64 targetBld, BYTE linkActive, U64 recTail190,
+                                    unsigned& outRecord, bool& outOom, bool& outFreedLink)
+{
+    typedef U64 (*OpNewFn)(U64);
+    typedef U64 (*RecCtorFn)(U64);
+    typedef void (*VecLinkPushFn)(U64, const U64*);
+    typedef void (*DeallocFn)(U64, U64, U64);
+    OpNewFn opNew = (OpNewFn)(g_exeBase + RVA_OPERATOR_NEW);
+    RecCtorFn recCtor = (RecCtorFn)(g_exeBase + RVA_CARGO_RECORD_CTOR);
+    VecLinkPushFn vecPush = (VecLinkPushFn)(g_exeBase + RVA_VEC_LINK_PUSH_BACK);
+    U64 link = opNew(0x18);
+    if (!link) {
+        outOom = true;
+        outFreedLink = false;
+        return false;
+    }
+    U64 rec = opNew(RECORD_BYTES);
+    if (!rec) {
+        outOom = true;
+        outFreedLink = false;
+        if (g_exeBase[RVA_STD_DEALLOCATE] != 0) {
+            ((DeallocFn)(g_exeBase + RVA_STD_DEALLOCATE))(link, 1, 0x18);
+            outFreedLink = true;
+        }
+        return false;
+    }
+    // Match native AddStation (0x2D3E0E): zero full structs before CargoRecCtor (0x169D80)
+    // so scalars and padding outside the vector headers are never left uninitialized.
+    memset((void*)link, 0, 0x18);
+    memset((void*)rec, 0, RECORD_BYTES);
+    recCtor(rec);
+    *(BYTE*)(link + 0x00) = linkActive;
+    *(U64*)(link + LINK_TARGET_BLD) = targetBld;
+    *(U64*)(link + LINK_RECORD) = rec;
+    *(U64*)(rec + RECORD_TAIL_190) = recTail190;
+    vecPush(object + LINKS_LIST, &link);
+    EnsurePartnerBackRef(object, targetBld);
+    *(BYTE*)(object + 0xD50) = 1;
+    *(float*)(object + 0xFC0) = 3.0f;
+    unsigned n = RecordCount(KIND_LINK, object);
+    if (!n) return false;
+    outRecord = n - 1;
+    return true;
+}
+
+static bool CreateBuildingLinkNative(U64 object, U64 targetBld, BYTE linkActive, U64 recTail190,
+                                     unsigned requestedRecord, unsigned half, unsigned& outRecord)
 {
     if (!object || !targetBld) return false;
     if (g_exeBase[RVA_OPERATOR_NEW] == 0 || g_exeBase[RVA_CARGO_RECORD_CTOR] == 0 || g_exeBase[RVA_VEC_LINK_PUSH_BACK] == 0)
         return false;
+    bool ok = false;
+    bool oom = false;
+    bool freedLink = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
-        typedef U64 (*OpNewFn)(U64);
-        typedef U64 (*RecCtorFn)(U64);
-        typedef void (*VecLinkPushFn)(U64, const U64*);
-        OpNewFn opNew = (OpNewFn)(g_exeBase + RVA_OPERATOR_NEW);
-        RecCtorFn recCtor = (RecCtorFn)(g_exeBase + RVA_CARGO_RECORD_CTOR);
-        VecLinkPushFn vecPush = (VecLinkPushFn)(g_exeBase + RVA_VEC_LINK_PUSH_BACK);
-        U64 link = opNew(0x18);
-        U64 rec = opNew(RECORD_BYTES);
-        if (!link || !rec) return false;
-        recCtor(rec);
-        *(BYTE*)(link + 0x00) = linkActive;
-        *(U64*)(link + LINK_TARGET_BLD) = targetBld;
-        *(U64*)(link + LINK_RECORD) = rec;
-        *(U64*)(rec + RECORD_TAIL_190) = recTail190;
-        vecPush(object + LINKS_LIST, &link);
-        EnsurePartnerBackRef(object, targetBld);
-        *(BYTE*)(object + 0xD50) = 1;
-        *(float*)(object + 0xFC0) = 3.0f;
-        unsigned n = RecordCount(KIND_LINK, object);
-        if (!n) return false;
-        outRecord = n - 1;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = CreateBuildingLinkInner(object, targetBld, linkActive, recTail190, outRecord, oom, freedLink);
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
     }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[CARGO] seh_fault op=create_link kind=%d rec=%u half=%u SEH fault 0x%08lX",
+                       KIND_LINK, requestedRecord, half, (unsigned long)faultCode);
+    } else if (oom) {
+        DiagLog_Printf("WARN", "[CARGO] link_oom src=%llX dst=%llX freedLink=%d",
+                       (unsigned long long)object, (unsigned long long)targetBld, freedLink ? 1 : 0);
+    }
+    return ok;
 }
 
 static bool ResolveOrCreateBuildingLink(U64 object, U64 targetBld, BYTE linkActive, U64 recTail190,
-                                        unsigned requestedRecord, unsigned& outRecord)
+                                        unsigned requestedRecord, unsigned half, unsigned& outRecord, bool& outCreated)
 {
+    outCreated = false;
     unsigned n = RecordCount(KIND_LINK, object);
     if (targetBld != 0) {
         U64 begin = 0;
@@ -558,7 +655,10 @@ static bool ResolveOrCreateBuildingLink(U64 object, U64 targetBld, BYTE linkActi
                 }
             }
         }
-        if (CreateBuildingLinkNative(object, targetBld, linkActive, recTail190, outRecord)) return true;
+        if (CreateBuildingLinkNative(object, targetBld, linkActive, recTail190, requestedRecord, half, outRecord)) {
+            outCreated = true;
+            return true;
+        }
     }
     if (requestedRecord < n) {
         outRecord = requestedRecord;
@@ -584,19 +684,25 @@ bool CargoSettings_ApplyCommand(const void* data, size_t size)
     U64 object = GuardedAt(kind, ref), at = 0;
     U64 targetBld = (kind == KIND_LINK && targetRef.place >= 0) ? GuardedAt(KIND_LINK, targetRef) : 0;
     unsigned resolvedRecord = record;
+    bool createdLink = false;
     if (!Ready()) why = "a game routine differs";
     else if (!object) why = kind == KIND_STOP ? "the vehicle is gone" : "the building is gone";
     else if (kind == KIND_STOP && RecordCount(kind, object) != records) why = "its records differ here";
     else if ((why = Decode(in, h)) != nullptr) {
         // Decode failed: never create a building link, write metadata, or refresh the line.
     }
-    else if (kind == KIND_LINK && !ResolveOrCreateBuildingLink(object, targetBld, linkActive, recTail190, record, resolvedRecord))
+    else if (kind == KIND_LINK && !ResolveOrCreateBuildingLink(object, targetBld, linkActive, recTail190,
+                                                               record, half, resolvedRecord, createdLink))
         why = "its records differ here";
     else if (!(at = HalfAt(kind, object, resolvedRecord, half))) why = "the record cannot be read";
-    else if (!Replace(at, h)) why = "the game's half copy faulted";
+    else if (!Replace(at, h, kind, resolvedRecord, half)) why = "the game's half copy faulted";
     else {
         WriteRecordMeta(kind, object, resolvedRecord, linkActive, recTail190);
-        if (kind == KIND_STOP && !Refresh(object)) why = "the line refresh faulted";
+        if (createdLink) {
+            DiagLog_Printf("INFO", "[CARGO] link_created src=#%d dst=#%d rec=%u active=%u",
+                           ref.place, targetRef.place, resolvedRecord, (unsigned)linkActive);
+        }
+        if (kind == KIND_STOP && !Refresh(object, resolvedRecord, half)) why = "the line refresh faulted";
     }
     const int kindIdx = (kind == KIND_LINK) ? 1 : 0;
     Logf("republicmp  CARGO: %s %u (%s) of %s #%d: %s", kRecordText[kindIdx], resolvedRecord, half ? "unloading" : "loading",
@@ -607,12 +713,19 @@ bool CargoSettings_ApplyCommand(const void* data, size_t size)
 static void RevertLocalAddedLink(U64 world, U64 bld, U64 targetBld, unsigned linkIdx)
 {
     if (!bld || g_exeBase[RVA_REMOVE_LINK_BY_INDEX] == 0) return;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         if (targetBld && g_exeBase[RVA_REMOVE_PARTNER_LINK] != 0) {
             ((void (*)(U64, U64, U64))(g_exeBase + RVA_REMOVE_PARTNER_LINK))(world, bld, targetBld);
         }
         ((void (*)(U64, U64, int))(g_exeBase + RVA_REMOVE_LINK_BY_INDEX))(world, bld, (int)linkIdx);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[CARGO] seh_fault op=revert_link kind=%d rec=%u half=0 SEH fault 0x%08lX",
+                       KIND_LINK, linkIdx, (unsigned long)faultCode);
     }
 }
 
@@ -665,4 +778,90 @@ const char* CargoSettings_EncodeSingleDefForTest(unsigned __int64 defPtr)
     memcpy(h.vec[0].data(), &defPtr, sizeof(defPtr));
     Writer w;
     return Encode(KIND_LINK, kNoRef, kNoRef, 1, 0, 1, 0, 0, h, w);
+}
+
+static void PopulateSmokeCargoHalf(Half& h, bool enableLoad, bool withResource)
+{
+    memset(h.scalars, 0, sizeof(h.scalars));
+    h.scalars[0] = enableLoad ? 1u : 0u;
+    const float pct = enableLoad ? 0.45f : 0.0f;
+    memcpy(h.scalars + 1, &pct, 4);
+    // Reproduce InitStopDefaults (+0x20..+0x28 = 0x01) and non-zero +0x30 scalar (offset 18 in kScalars).
+    memset(h.scalars + 5, 1, 9);
+    const unsigned scalar30 = enableLoad ? 0x0000002Au : 0u;
+    memcpy(h.scalars + 18, &scalar30, 4);
+    if (!withResource || !g_exeBase) return;
+    U64 resBeg = 0, resEnd = 0;
+    if (ReadQ((U64)(World() + RESOURCES), resBeg) && ReadQ((U64)(World() + RESOURCES + 8), resEnd) &&
+        resBeg && resEnd >= resBeg + RESOURCE_STRIDE) {
+        h.vec[0].resize(16, 0);
+        memcpy(h.vec[0].data(), &resBeg, 8);
+        const float amt = 50.0f;
+        memcpy(h.vec[0].data() + 8, &amt, 4);
+    }
+}
+
+bool CargoSettings_SubmitSmokeBuildingLink(unsigned long long srcBld, unsigned long long targetBld,
+                                           bool enableLoad, bool withResource, bool linkActive)
+{
+    if (!g_exeBase || !srcBld || !targetBld || !Commands_Capturing() || !Ready()) return false;
+    RouteRef ref = kNoRef, targetRef = kNoRef;
+    if (!GuardedRef(KIND_LINK, srcBld, ref) || !GuardedRef(KIND_LINK, targetBld, targetRef)) return false;
+    Half h = {};
+    PopulateSmokeCargoHalf(h, enableLoad, withResource);
+    const unsigned curCount = RecordCount(KIND_LINK, srcBld);
+    const U64 tail190 = enableLoad ? 0x3F0000003E800000ULL : 0ULL;
+    Writer w;
+    if (Encode(KIND_LINK, ref, targetRef, linkActive ? 1u : 0u, tail190,
+               curCount + 1u, curCount, 0u, h, w) != nullptr) {
+        return false;
+    }
+    Commands_Submit(LS_CMD_CARGO_SETTINGS, w.b.data(), w.b.size());
+    return true;
+}
+
+bool CargoSettings_SubmitSmokeVehicleStop(unsigned long long veh, unsigned recordIdx,
+                                          bool enableLoad, bool withResource)
+{
+    if (!g_exeBase || !veh || !Commands_Capturing() || !Ready()) return false;
+    const unsigned recCount = RecordCount(KIND_STOP, veh);
+    if (recordIdx >= recCount) return false;
+    RouteRef ref = kNoRef;
+    if (!GuardedRef(KIND_STOP, veh, ref)) return false;
+    Half h = {};
+    PopulateSmokeCargoHalf(h, enableLoad, withResource);
+    Writer w;
+    if (Encode(KIND_STOP, ref, kNoRef, 1u, 0ULL, recCount, recordIdx, 0u, h, w) != nullptr) {
+        return false;
+    }
+    Commands_Submit(LS_CMD_CARGO_SETTINGS, w.b.data(), w.b.size());
+    return true;
+}
+
+bool CargoSettings_ReadSmokeHalfState(int kind, unsigned long long obj, unsigned long long targetBld,
+                                      unsigned recordIdx, unsigned char* outFlag, unsigned* outVec0Count)
+{
+    if (!obj) return false;
+    unsigned idx = recordIdx;
+    if (kind == KIND_LINK && targetBld != 0) {
+        const unsigned n = RecordCount(KIND_LINK, obj);
+        U64 begin = 0;
+        if (!ReadQ(obj + LINKS_LIST, begin) || !begin) return false;
+        bool found = false;
+        for (unsigned i = 0; i < n; ++i) {
+            U64 link = 0, t = 0;
+            if (ReadQ(begin + (U64)i * 8u, link) && link && ReadQ(link + LINK_TARGET_BLD, t) && t == targetBld) {
+                idx = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    const U64 at = HalfAt(kind, obj, idx, 0u);
+    Half h = {};
+    if (!at || !ReadHalf(at, h)) return false;
+    if (outFlag) *outFlag = h.scalars[0];
+    if (outVec0Count) *outVec0Count = static_cast<unsigned>(h.vec[0].size() / 16u);
+    return true;
 }

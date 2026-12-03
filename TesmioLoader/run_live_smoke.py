@@ -14,11 +14,13 @@ and closes both windows cleanly via WM_CLOSE on WinSta0\\Default.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 import hashlib
+import io
 import os
 import random
 import re
@@ -409,7 +411,7 @@ def _dir_size_bytes(d: Path) -> int:
     return sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
 
 
-def normalize_coop_save_bank(inst_dir: Path) -> None:
+def normalize_coop_save_bank(inst_dir: Path, clear_client_backup: bool = False) -> None:
     ms = inst_dir / "media_soviet"
     save_dir = ms / "save"
     save_sp = ms / "save_sp"
@@ -418,13 +420,17 @@ def normalize_coop_save_bank(inst_dir: Path) -> None:
         if save_dir.is_dir():
             save_dir.rename(save_coop)
         save_sp.rename(save_dir)
-    if save_coop.is_dir():
-        for d in save_coop.iterdir():
-            if d.is_dir() and (d.name == "_e2e_run_tmp" or d.name.startswith("mp_syncsave_")):
-                shutil.rmtree(d, ignore_errors=True)
-    if save_dir.is_dir():
-        for d in save_dir.iterdir():
-            if d.is_dir() and (d.name == "_e2e_run_tmp" or d.name.startswith("mp_syncsave_")):
+    for bank in (save_coop, save_dir):
+        if not bank.is_dir():
+            continue
+        for d in bank.iterdir():
+            if not d.is_dir():
+                continue
+            if (
+                d.name == "_e2e_run_tmp"
+                or d.name.startswith("mp_syncsave_")
+                or (clear_client_backup and d.name == "coop_client_backup")
+            ):
                 shutil.rmtree(d, ignore_errors=True)
 
 
@@ -517,15 +523,7 @@ def read_appended_text(path: Path, offset: int) -> Tuple[str, int]:
 
 def print_diag_tail(path: Path, label: str, max_lines: int = 40) -> None:
     print(f"--- Last {max_lines} lines of {label} ({path}) ---", flush=True)
-    if not path.is_file():
-        print("  <missing>", flush=True)
-        return
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError as exc:
-        print(f"  <read error: {exc}>", flush=True)
-        return
-    for line in lines[-max_lines:]:
+    for line in _read_log_tail_lines(path, max_lines):
         print(f"  {line}", flush=True)
 
 
@@ -539,21 +537,54 @@ HELDFRAME_RE = re.compile(
 )
 STATE_RE = re.compile(r"\bState=([A-Z0-9_]+)")
 SMOKE_DISC_RE = re.compile(r"\[SMOKE_DISCOVERY\]\s*(.*)")
+SMOKE_DISC_MODE_RE = re.compile(r"\bmode=(\d+)\b")
 SMOKE_TICK_RE = re.compile(r"\[SMOKE_TICK\]\s*tick=(\d+)")
 SMOKE_ACT_RE = re.compile(
-    r"\[SMOKE_ACT\]\s*step=(\S+)\s+role=(\S+)\s+status=(SUBMITTED|VERIFIED|SKIPPED|FAILED)(?:\s+detail=(.*))?"
+    r"\[SMOKE_ACT\]\s*step=(\S+)\s+role=(\S+)\s+status=(SUBMITTED|VERIFIED|SKIPPED|FAILED)"
+    r"(?:\s+gen=(\d+)\s+tick=(\d+))?(?:\s+detail=(.*))?"
 )
 SMOKE_LATENCY_RE = re.compile(
     r"\[SMOKE_LATENCY\]\s*step=(\S+)\s+role=(\S+)\s+submit_ms=(\d+)\s+apply_ms=(\d+)\s+latency_ms=(\d+)"
 )
+PARITY_BASE_KEYS = ("tick", "all", "bld", "con", "veh", "cit", "lines", "loans", "net", "rub", "usd")
+PARITY_SUBSYS_KEYS = ("clk", "bldh", "conh", "vehh", "pos", "cith", "linh", "loanh", "rsch", "spc")
 SMOKE_PARITY_RE = re.compile(
     r"\[SMOKE_PARITY\]\s*tag=(\S+)\s+role=(\S+)\s+tick=(\d+)\s+all=([0-9A-Fa-f]+)\s+"
     r"bld=(-?\d+)\s+con=(-?\d+)\s+veh=(-?\d+)\s+cit=(-?\d+)\s+lines=(-?\d+)\s+loans=(-?\d+)\s+"
     r"net=([0-9A-Fa-f]+)\s+rub=(\S+)\s+usd=(\S+)"
+    r"(?:\s+clk=([0-9A-Fa-f]+)\s+bldh=([0-9A-Fa-f]+)\s+conh=([0-9A-Fa-f]+)\s+"
+    r"vehh=([0-9A-Fa-f]+)\s+pos=([0-9A-Fa-f]+)\s+cith=([0-9A-Fa-f]+)\s+"
+    r"linh=([0-9A-Fa-f]+)\s+loanh=([0-9A-Fa-f]+)\s+rsch=([0-9A-Fa-f]+)\s+spc=([0-9A-Fa-f]+))?"
+)
+SAVE_DELTA_HOST_RE = re.compile(
+    r"\[SAVE_DELTA\]\s*host:\s*used=(\d+)\s+raw=(\d+)\s+archive=(\d+)\s+reused=(\d+)\s+"
+    r"files=(\d+)\s+\(skipped=(\d+)\s+patched=(\d+)\s+full=(\d+)\)"
+    r"(?:\s+aborts80=(\d+)\s+blkStream=(\d+)\s+packMs=(\d+)\s+reason=(\S+))?"
+)
+SAVE_DELTA_CLI_RE = re.compile(
+    r"\[SAVE_DELTA\]\s*client:\s*used=(\d+)\s+verified=(\d+)\s+raw=(\d+)\s+archive=(\d+)\s+reused=(\d+)\s+"
+    r"files=(\d+)\s+\(skipped=(\d+)\s+patched=(\d+)\s+full=(\d+)\)"
+    r"(?:\s+applyMs=(\d+)\s+err=(\S+)(?:\s+failFile=\[([^\]]*)\])?)?"
+)
+SAVE_DELTA_MANIFEST_RE = re.compile(
+    r"\[SAVE_DELTA\]\s*(manifest_build|manifest_recv|client:\s*sent manifest|host:\s*received manifest)\b(.*)"
+)
+NET_BULK_RE = re.compile(r"\[NET_BULK\]\s*(.*)")
+NET_ACK_PACED_RE = re.compile(r"NETWORK:\s*finished ACK-paced\s+(.*)")
+UI_MIRROR_LINE_RE = re.compile(
+    r"^(?:\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\]\s+\[TID:\d+\]\s+)?\[UI\s*\]\s"
 )
 FORBIDDEN_PATTERNS = [
-    ("VEH_EX", re.compile(r"\bVEH_EX\b")),
-    ("ACCESS_VIOLATION", re.compile(r"EXCEPTION_ACCESS_VIOLATION")),
+    ("CRASH_CATEGORY", re.compile(r"\[CRASH\s*\]")),
+    ("VEH_UEF_EXCEPTION", re.compile(r"\[(VEH|UEF)\]\s+EXCEPTION\s+0x[0-9A-Fa-f]+")),
+    ("TERMINATE", re.compile(r"\[TERMINATE\]\s+std::terminate")),
+    ("ACCESS_VIOLATION", re.compile(r"EXCEPTION_ACCESS_VIOLATION|Access Violation:")),
+    ("SEH_FAULT", re.compile(r"SEH fault 0x[0-9A-Fa-f]+")),
+    ("CARGO_OOM", re.compile(r"\[CARGO\]\s+link_oom\b")),
+    ("DELTA_VERIFY_FAIL", re.compile(r"\[SAVE_DELTA\]\s+(verification FAILED|verify_fail\b)")),
+    ("DELTA_MANIFEST_FAIL", re.compile(r"\[SAVE_DELTA\]\s+(host:\s*manifest parse failed|manifest_recv\b.*\bparseOk=0\b)")),
+    ("DELTA_SKIP_MANIFEST", re.compile(r"\[SAVE_DELTA\]\s+client:\s*skipping delta manifest")),
+    ("NET_BULK_FAIL", re.compile(r"\[NET_BULK\].*\bok=0\b")),
     ("INVALID_ACK", re.compile(r"NETWORK:\s*invalid ACK")),
     ("PURCHASE_REFUSED", re.compile(r"PURCHASE:\s*refused")),
 ]
@@ -626,7 +657,10 @@ class SmokeState:
     max_behind: int = 0
     first_stalls_s: Optional[int] = None
     max_stalls_s: int = 0
-    client_action_latencies_ms: List[int] = field(default_factory=list)
+    runtime_mode: Optional[int] = None
+    client_action_latencies: List[Tuple[str, int]] = field(default_factory=list)
+    host_delta_events: List[Dict[str, Any]] = field(default_factory=list)
+    client_delta_events: List[Dict[str, Any]] = field(default_factory=list)
 
     def current_phase_ticks(self) -> int:
         if self.start_tick is None or self.max_host_tick < self.start_tick:
@@ -645,7 +679,7 @@ class SmokeState:
 def _handle_smoke_parity_event(state: SmokeState, m: re.Match[str]) -> Optional[str]:
     tag = m.group(1)
     role = m.group(2)
-    sample = {
+    sample: Dict[str, str] = {
         "tick": m.group(3),
         "all": m.group(4).upper(),
         "bld": m.group(5),
@@ -658,13 +692,26 @@ def _handle_smoke_parity_event(state: SmokeState, m: re.Match[str]) -> Optional[
         "rub": m.group(12),
         "usd": m.group(13),
     }
+    if m.group(14) is not None:
+        for idx, sub_key in enumerate(PARITY_SUBSYS_KEYS, 14):
+            val = m.group(idx)
+            if val is not None:
+                sample[sub_key] = val.upper()
     state.parity_samples[(tag, role)] = sample
     other_role = "CLIENT" if role == "HOST" else "HOST"
     other = state.parity_samples.get((tag, other_role))
     if other is not None:
-        diffs = [f"{k}(HOST={state.parity_samples[(tag, 'HOST')][k]} vs CLI={state.parity_samples[(tag, 'CLIENT')][k]})"
-                 for k in ("tick", "all", "bld", "con", "veh", "cit", "lines", "loans", "net", "rub", "usd")
-                 if state.parity_samples[(tag, "HOST")][k] != state.parity_samples[(tag, "CLIENT")][k]]
+        host_sample = state.parity_samples[(tag, "HOST")]
+        cli_sample = state.parity_samples[(tag, "CLIENT")]
+        check_keys: List[str] = list(PARITY_BASE_KEYS)
+        for sub_key in PARITY_SUBSYS_KEYS:
+            if sub_key in host_sample and sub_key in cli_sample:
+                check_keys.append(sub_key)
+        diffs = [
+            f"{k}(HOST={host_sample[k]} vs CLI={cli_sample[k]})"
+            for k in check_keys
+            if host_sample[k] != cli_sample[k]
+        ]
         if diffs:
             return f"[PARITY] HOST != CLIENT mismatch at tag={tag}: " + ", ".join(diffs)
         if tag not in state.parity_verified_tags:
@@ -686,15 +733,18 @@ def _handle_smoke_act_event(
     status: str,
     detail: str,
     strict_actions: bool,
+    gen: Optional[str] = None,
+    tick: Optional[str] = None,
 ) -> Optional[str]:
     state.act_states[(step, act_role)] = status
+    meta_suffix = f" gen={gen} tick={tick}" if (gen is not None and tick is not None) else ""
     detail_suffix = f" detail={detail}" if detail else ""
-    print(f"[ACT] [{role}] step={step} role={act_role} status={status}{detail_suffix}", flush=True)
+    print(f"[ACT] [{role}] step={step} role={act_role} status={status}{meta_suffix}{detail_suffix}", flush=True)
 
     if status == "FAILED":
-        return f"[{role}] Smoke action FAILED: step={step} role={act_role}{detail_suffix}"
+        return f"[{role}] Smoke action FAILED: step={step} role={act_role}{meta_suffix}{detail_suffix}"
     if strict_actions and status == "SKIPPED":
-        return f"[{role}] Smoke action SKIPPED (--strict-actions): step={step} role={act_role}{detail_suffix}"
+        return f"[{role}] Smoke action SKIPPED (--strict-actions): step={step} role={act_role}{meta_suffix}{detail_suffix}"
 
     if step == "LIVE_RESYNC" and status == "SUBMITTED" and not state.resync_in_progress:
         state.ticks_before_resync += state.current_phase_ticks()
@@ -809,10 +859,16 @@ def process_log_chunk(
 
         if key not in ("HOST_DIAG", "CLI_DIAG"):
             continue
+        if UI_MIRROR_LINE_RE.search(line):
+            continue
 
         m_disc = SMOKE_DISC_RE.search(line)
         if m_disc:
-            print(f"[DISC] [{role}] {m_disc.group(1).strip()}", flush=True)
+            disc_body = m_disc.group(1).strip()
+            m_mode = SMOKE_DISC_MODE_RE.search(disc_body)
+            if m_mode and (key == "HOST_DIAG" or state.runtime_mode is None):
+                state.runtime_mode = int(m_mode.group(1))
+            print(f"[DISC] [{role}] {disc_body}", flush=True)
 
         m_act = SMOKE_ACT_RE.search(line)
         if m_act:
@@ -822,8 +878,10 @@ def process_log_chunk(
                 m_act.group(1),
                 m_act.group(2),
                 m_act.group(3),
-                (m_act.group(4) or "").strip(),
+                (m_act.group(6) or "").strip(),
                 strict_actions,
+                gen=m_act.group(4),
+                tick=m_act.group(5),
             )
             if err:
                 return err
@@ -854,8 +912,74 @@ def process_log_chunk(
             lat_role = m_lat.group(2)
             lat_ms = int(m_lat.group(5))
             if lat_role == "CLIENT":
-                state.client_action_latencies_ms.append(lat_ms)
+                state.client_action_latencies.append((lat_step, lat_ms))
             print(f"[LATENCY] [{role}] step={lat_step} role={lat_role} latency={lat_ms}ms", flush=True)
+
+        m_dh = SAVE_DELTA_HOST_RE.search(line)
+        if m_dh and key == "HOST_DIAG":
+            rec: Dict[str, Any] = {
+                "used": int(m_dh.group(1)),
+                "raw": int(m_dh.group(2)),
+                "archive": int(m_dh.group(3)),
+                "reused": int(m_dh.group(4)),
+                "files": int(m_dh.group(5)),
+                "skipped": int(m_dh.group(6)),
+                "patched": int(m_dh.group(7)),
+                "full": int(m_dh.group(8)),
+            }
+            if m_dh.group(9) is not None:
+                rec["aborts80"] = int(m_dh.group(9))
+                rec["blkStream"] = int(m_dh.group(10))
+                rec["packMs"] = int(m_dh.group(11))
+                rec["reason"] = m_dh.group(12)
+            state.host_delta_events.append(rec)
+            pct = (100.0 * rec["archive"] / rec["raw"]) if rec["raw"] > 0 else 0.0
+            reason_s = f" reason={rec['reason']}" if "reason" in rec else ""
+            print(
+                f"[SAVE_DELTA] [HOST] #{len(state.host_delta_events)} used={rec['used']} "
+                f"archive={rec['archive']}/{rec['raw']} ({pct:.1f}%) "
+                f"reused={rec['reused']} skipped={rec['skipped']} patched={rec['patched']} "
+                f"full={rec['full']}{reason_s}",
+                flush=True,
+            )
+
+        m_dc = SAVE_DELTA_CLI_RE.search(line)
+        if m_dc and key == "CLI_DIAG":
+            rec = {
+                "used": int(m_dc.group(1)),
+                "verified": int(m_dc.group(2)),
+                "raw": int(m_dc.group(3)),
+                "archive": int(m_dc.group(4)),
+                "reused": int(m_dc.group(5)),
+                "files": int(m_dc.group(6)),
+                "skipped": int(m_dc.group(7)),
+                "patched": int(m_dc.group(8)),
+                "full": int(m_dc.group(9)),
+            }
+            if m_dc.group(10) is not None:
+                rec["applyMs"] = int(m_dc.group(10))
+                rec["err"] = m_dc.group(11)
+                rec["failFile"] = m_dc.group(12) or ""
+            state.client_delta_events.append(rec)
+            err_s = f" err={rec['err']}" if "err" in rec else ""
+            print(
+                f"[SAVE_DELTA] [CLIENT] #{len(state.client_delta_events)} used={rec['used']} "
+                f"verified={rec['verified']} archive={rec['archive']} reused={rec['reused']}/{rec['raw']} "
+                f"skipped={rec['skipped']} patched={rec['patched']}{err_s}",
+                flush=True,
+            )
+
+        m_man = SAVE_DELTA_MANIFEST_RE.search(line)
+        if m_man:
+            print(f"[SAVE_DELTA] [{role}] {m_man.group(1)}{m_man.group(2)}", flush=True)
+
+        m_bulk = NET_BULK_RE.search(line)
+        if m_bulk:
+            print(f"[NET_BULK] [{role}] {m_bulk.group(1).strip()}", flush=True)
+        else:
+            m_ack = NET_ACK_PACED_RE.search(line)
+            if m_ack:
+                print(f"[NET_ACK] [{role}] {m_ack.group(1).strip()}", flush=True)
 
         if key == "HOST_DIAG":
             m_stk = SMOKE_TICK_RE.search(line)
@@ -925,11 +1049,13 @@ def _record_steady_perf_line(state: SmokeState, key: str, line: str) -> None:
         restore_refusals = int(m_hf.group(6))
         if rp.first_beats is None:
             rp.first_beats = beats
-            rp.first_drawn = drawn
         elif rp.last_beats is not None and beats < rp.last_beats:
             rp.accum_beats += max(0, rp.last_beats - rp.first_beats)
-            rp.accum_drawn += max(0, (rp.last_drawn or 0) - (rp.first_drawn or 0))
             rp.first_beats = beats
+        if rp.first_drawn is None:
+            rp.first_drawn = drawn
+        elif rp.last_drawn is not None and drawn < rp.last_drawn:
+            rp.accum_drawn += max(0, rp.last_drawn - rp.first_drawn)
             rp.first_drawn = drawn
         rp.last_beats = beats
         rp.last_drawn = drawn
@@ -957,11 +1083,17 @@ def _role_held_deltas(rp: RolePerfStats) -> Tuple[float, int]:
     return avg_fps, d_drawn
 
 
-def evaluate_perf_gates(state: SmokeState) -> Tuple[List[str], str]:
+def evaluate_perf_gates(state: SmokeState, in_game_s: float = 0.0) -> Tuple[List[str], str]:
     failures: List[str] = []
     role_summaries: List[str] = []
 
     for rname, rp in (("HOST", state.host_perf), ("CLIENT", state.client_perf)):
+        if in_game_s >= 15.0 and rp.vq_samples < 1:
+            failures.append(f"{rname} missing steady-state PerfRnd VQ telemetry (vq_samples=0, inGame={in_game_s:.1f}s)")
+        if in_game_s >= 30.0 and rp.held_samples < 4:
+            failures.append(
+                f"{rname} insufficient steady-state HeldFrame telemetry (held_samples={rp.held_samples} < 4, inGame={in_game_s:.1f}s)"
+            )
         if rp.max_vq_ms > 150.0:
             failures.append(f"{rname} steady-state max_vq_ms={rp.max_vq_ms:.2f}ms > 150.0ms")
         if rp.max_vq_count > 50000:
@@ -993,26 +1125,153 @@ def evaluate_perf_gates(state: SmokeState) -> Tuple[List[str], str]:
     if state.max_behind > 16:
         failures.append(f"HOST steady-state max_behind={state.max_behind} > 16")
 
-    if state.client_action_latencies_ms:
-        lats = sorted(state.client_action_latencies_ms)
-        lat_min = lats[0]
-        lat_med = float(statistics.median(lats))
-        lat_max = lats[-1]
+    if state.client_action_latencies:
+        vals = sorted(ms for _st, ms in state.client_action_latencies)
+        lat_min = vals[0]
+        lat_med = float(statistics.median(vals))
+        max_step, lat_max = max(state.client_action_latencies, key=lambda kv: kv[1])
         if lat_med > 600.0:
             failures.append(
-                f"CLIENT action latency median={lat_med:.0f}ms > 600ms (min={lat_min}, max={lat_max}, n={len(lats)})"
+                f"CLIENT action latency median={lat_med:.0f}ms > 600ms (min={lat_min}, max={lat_max}@{max_step}, n={len(vals)})"
             )
         if lat_max > 1200:
             failures.append(
-                f"CLIENT action latency max={lat_max}ms > 1200ms (min={lat_min}, med={lat_med:.0f}, n={len(lats)})"
+                f"CLIENT action latency max={lat_max}ms@{max_step} > 1200ms (min={lat_min}, med={lat_med:.0f}, n={len(vals)})"
             )
-        lat_summary = f"Lat(n={len(lats)},min={lat_min}ms,med={lat_med:.0f}ms,max={lat_max}ms)"
+        lat_summary = f"Lat(n={len(vals)},min={lat_min}ms,med={lat_med:.0f}ms,max={lat_max}ms@{max_step})"
     else:
         lat_summary = "Lat(n=0)"
 
     status = "PASS" if not failures else f"FAIL({len(failures)}: {'; '.join(failures)})"
     summary = " | ".join(role_summaries + [lat_summary, f"Status={status}"])
     return failures, summary
+
+
+def evaluate_delta_gate(
+    state: SmokeState,
+    expected_warm_count: int,
+    cold_first_join: bool = True,
+) -> Tuple[List[str], str]:
+    failures: List[str] = []
+    host_events = state.host_delta_events
+    client_events = state.client_delta_events
+    expected_total = 1 + max(0, expected_warm_count)
+    if len(host_events) < expected_total:
+        failures.append(f"HOST missing [SAVE_DELTA] events ({len(host_events)}/{expected_total})")
+    if len(client_events) < expected_total:
+        failures.append(f"CLIENT missing [SAVE_DELTA] events ({len(client_events)}/{expected_total})")
+
+    h0 = host_events[0] if host_events else None
+    c0 = client_events[0] if client_events else None
+    cold_archive = int(h0["archive"]) if h0 else (int(c0["archive"]) if c0 else 0)
+    cold_used = int(h0["used"]) if h0 else (int(c0["used"]) if c0 else 0)
+    cold_verified = int(c0["verified"]) if c0 else 0
+
+    if h0 is not None and c0 is not None:
+        if c0["verified"] != 1:
+            failures.append(f"initial join CLIENT verified={c0['verified']} != 1")
+        if h0["archive"] <= 0:
+            failures.append(f"initial join HOST archive={h0['archive']} <= 0")
+        if h0["archive"] != c0["archive"]:
+            failures.append(f"initial join archive mismatch HOST={h0['archive']} vs CLI={c0['archive']}")
+        if h0["used"] != c0["used"]:
+            failures.append(f"initial join used mismatch HOST={h0['used']} vs CLI={c0['used']}")
+        if cold_first_join:
+            if h0["used"] != 0 or c0["used"] != 0:
+                failures.append(
+                    f"initial join expected cold used=0 (HOST={h0['used']}, CLI={c0['used']})"
+                )
+            if h0["reused"] != 0 or c0["reused"] != 0:
+                failures.append(
+                    f"initial cold join expected reused=0 (HOST={h0['reused']}, CLI={c0['reused']})"
+                )
+            if h0["raw"] > 0 and c0["raw"] > 0 and h0["raw"] != c0["raw"]:
+                failures.append(f"initial join raw mismatch HOST={h0['raw']} vs CLI={c0['raw']}")
+            if h0["files"] > 0 and c0["files"] > 0 and h0["files"] != c0["files"]:
+                failures.append(f"initial join files mismatch HOST={h0['files']} vs CLI={c0['files']}")
+
+    host_warm = host_events[1:]
+    client_warm = client_events[1:]
+    ratios: List[str] = []
+    for idx, hrec in enumerate(host_warm, 1):
+        raw = int(hrec["raw"])
+        arch = int(hrec["archive"])
+        reused = int(hrec["reused"])
+        wire_pct = (100.0 * arch / raw) if raw > 0 else 0.0
+        reuse_pct = (100.0 * reused / raw) if raw > 0 else 0.0
+        if cold_archive > 0 and cold_used == 0:
+            vs_cold_pct = 100.0 * arch / cold_archive
+            vs_cold_s = f"{vs_cold_pct:.1f}%"
+        else:
+            vs_cold_pct = 0.0
+            vs_cold_s = "n/a"
+        ratios.append(
+            f"#{idx}:{wire_pct:.1f}%(reuse={reuse_pct:.1f}%,vsCold={vs_cold_s},"
+            f"skip={hrec['skipped']},patch={hrec['patched']})"
+        )
+        if hrec["used"] != 1:
+            failures.append(f"HOST warm #{idx} fell back to non-delta ZIP (used={hrec['used']})")
+        if raw <= 0 or reuse_pct < 35.0:
+            failures.append(f"HOST warm #{idx} reuse={reuse_pct:.1f}% < 35.0% (reused={reused}, raw={raw})")
+        if raw > 0 and wire_pct >= 35.0:
+            failures.append(f"HOST warm #{idx} archive/raw={wire_pct:.1f}% >= 35.0%")
+        if cold_archive > 0 and cold_used == 0 and arch >= cold_archive * 0.65:
+            failures.append(f"HOST warm #{idx} vsCold={vs_cold_pct:.1f}% >= 65.0% ({arch}/{cold_archive})")
+        if hrec["files"] >= 30 and hrec["skipped"] < 20:
+            failures.append(f"HOST warm #{idx} skipped={hrec['skipped']} < 20 (files={hrec['files']})")
+
+    for idx, crec in enumerate(client_warm, 1):
+        c_raw = int(crec["raw"])
+        c_reuse_pct = (100.0 * crec["reused"] / c_raw) if c_raw > 0 else 0.0
+        if crec["used"] != 1 or crec["verified"] != 1:
+            failures.append(f"CLIENT warm #{idx} delta verify failed (used={crec['used']}, verified={crec['verified']})")
+        if c_raw <= 0 or c_reuse_pct < 35.0:
+            failures.append(f"CLIENT warm #{idx} reuse={c_reuse_pct:.1f}% < 35.0%")
+        if idx <= len(host_warm):
+            hrec = host_warm[idx - 1]
+            diffs = [
+                f"{k}(HOST={hrec[k]} vs CLI={crec[k]})"
+                for k in ("raw", "archive", "reused", "files", "skipped", "patched", "full")
+                if hrec[k] != crec[k]
+            ]
+            if diffs:
+                failures.append(f"warm #{idx} HOST != CLIENT mismatch: " + ", ".join(diffs))
+
+    status = "PASS" if not failures else f"FAIL({len(failures)}: {'; '.join(failures)})"
+    summary = (
+        f"cold={cold_archive}B(used={cold_used},v={cold_verified}) "
+        f"warm={len(host_warm)}/{len(client_warm)}[{', '.join(ratios)}] Status={status}"
+    )
+    return failures, summary
+
+
+def evaluate_shutdown_result(
+    role_results: Dict[str, Tuple[Optional[int], bool]],
+    crash_log_roles: Sequence[str],
+    drained_texts: Dict[str, str],
+    timeout_s: float = 20.0,
+) -> Optional[str]:
+    issues: List[str] = []
+    for role in ("CLIENT", "HOST"):
+        if role not in role_results:
+            continue
+        rc, timed_out = role_results[role]
+        if timed_out:
+            issues.append(f"[{role}] hung > {timeout_s:g}s after WM_CLOSE and required TerminateProcess")
+        elif rc is None:
+            issues.append(f"[{role}] exit code unavailable after WM_CLOSE")
+        elif rc != 0:
+            issues.append(f"[{role}] non-zero exit code on WM_CLOSE: rc={rc} (0x{rc & 0xFFFFFFFF:08X})")
+    for role in crash_log_roles:
+        issues.append(f"[{role}] RepublicMP_LastCrash.log appeared during shutdown")
+    for key, text in drained_texts.items():
+        if not text:
+            continue
+        role = "HOST" if key.startswith("HOST") else "CLIENT"
+        bad = scan_forbidden_lines(text, role)
+        if bad:
+            issues.append(f"post-WM_CLOSE drain ({key}): {bad}")
+    return "; ".join(issues) if issues else None
 
 
 def _fmt_int(v: Optional[int]) -> str:
@@ -1104,6 +1363,7 @@ def required_steps_for_profile(
     resync: bool,
     lan_discovery: bool = False,
     reconnect_enabled: bool = False,
+    mode: Optional[int] = None,
 ) -> Tuple[Tuple[str, str], ...]:
     if profile == "soak":
         return ()
@@ -1131,6 +1391,7 @@ def required_steps_for_profile(
         ("DIVERGENT_CAMERAS", "HOST"),
         ("DIVERGENT_CAMERAS", "CLIENT"),
         ("PLACE_DEPOT_HOST", "HOST"),
+        ("PLACE_RESIDENTIAL_HOST", "HOST"),
         ("PLACE_DEPOT_CLIENT", "CLIENT"),
         ("BUY_VEHICLE_HOST", "HOST"),
         ("BUY_VEHICLE_CLIENT", "CLIENT"),
@@ -1151,11 +1412,12 @@ def required_steps_for_profile(
             ("ROAD_DEMOLISH_CLEANUP", "HOST"),
             ("ROAD_JOIN_HUB_HOST", "HOST"),
             ("ROAD_SIGN_PLACE_TOGGLE_HOST", "HOST"),
+            ("CARGO_SETTINGS_LINK_HOST", "HOST"),
             ("CAPTURE_BLD_SWITCH", "HOST"),
             ("CAPTURE_VEH_SWITCH", "HOST"),
             ("CAPTURE_SETTING_DIFF", "HOST"),
         ])
-    else:
+    elif mode != 0:
         common.extend([
             ("PLACE_FOREIGN_REFUSED", "CLIENT"),
             ("STATE_TRANSFER_W2E", "HOST"),
@@ -1164,7 +1426,6 @@ def required_steps_for_profile(
         ])
     if profile == "full":
         common.extend([
-            ("PLACE_BORDER_ZONE", "HOST"),
             ("PLACE_CONSTR_STOP_PAY", "HOST"),
             ("ROAD_BUILD_HOST", "HOST"),
             ("FOOTPATH_JOIN_ROAD", "HOST"),
@@ -1174,6 +1435,8 @@ def required_steps_for_profile(
             ("ROAD_SIGN_PLACE_TOGGLE_HOST", "HOST"),
             ("ROAD_JOIN_HUB_CLIENT", "CLIENT"),
             ("ROAD_SIGN_PLACE_TOGGLE_CLIENT", "CLIENT"),
+            ("CARGO_SETTINGS_LINK_HOST", "HOST"),
+            ("CARGO_SETTINGS_STOP_CLIENT", "CLIENT"),
             ("NET_POWER_BUILD_DEMOLISH", "HOST"),
             ("NET_PIPE_BUILD_DEMOLISH", "HOST"),
             ("NET_RAIL_BUILD_DEMOLISH", "HOST"),
@@ -1183,14 +1446,21 @@ def required_steps_for_profile(
             ("CAPTURE_GAME_RULES_GUARD", "HOST"),
             ("VEH_ACTIONS_HOST", "HOST"),
             ("AUTO_REPLACE_SET_CLEAR", "HOST"),
+            ("BORDER_STOP_ADD_DELETE_HOST", "HOST"),
             ("LINE_CREATE_DELETE", "HOST"),
-            ("STATE_TRANSFER_BOTH", "HOST"),
-            ("BANK_LOAN_HOST_RUB", "HOST"),
-            ("BANK_LOAN_CLIENT_USD", "CLIENT"),
             ("TERRAIN_BRUSH_HOST", "HOST"),
             ("SAME_TICK_COLLISION_BURST", "HOST"),
             ("SAME_TICK_COLLISION_BURST", "CLIENT"),
         ])
+        if mode != 0:
+            common.extend([
+                ("PLACE_BORDER_ZONE", "HOST"),
+                ("ROAD_JOIN_HUB_CONSTR_BMOD_HOST", "HOST"),
+                ("ROAD_JOIN_HUB_CONSTR_BMOD_CLIENT", "CLIENT"),
+                ("STATE_TRANSFER_BOTH", "HOST"),
+                ("BANK_LOAN_HOST_RUB", "HOST"),
+                ("BANK_LOAN_CLIENT_USD", "CLIENT"),
+            ])
     if resync:
         common.append(("LIVE_RESYNC", "HOST"))
         common.append(("RESYNC_TIMER_RESET", "HOST"))
@@ -1241,13 +1511,14 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
     reconnect_enabled = bool(args.reconnect_at > 0)
     if reconnect_enabled and not state.reconnect_done:
         return False
+    effective_mode = state.runtime_mode if state.runtime_mode is not None else args.mode
     if actions_enabled:
         if any(st == "SUBMITTED" for st in state.act_states.values()):
             return False
         if not any(st == "VERIFIED" for st in state.act_states.values()):
             return False
         if args.strict_actions:
-            for key in required_steps_for_profile(args.profile, args.resync, args.lan_discovery, reconnect_enabled):
+            for key in required_steps_for_profile(args.profile, args.resync, args.lan_discovery, reconnect_enabled, effective_mode):
                 if state.act_states.get(key) != "VERIFIED":
                     return False
             for tag in required_parity_tags_for_profile(args.profile, args.resync, args.resync_count, reconnect_enabled):
@@ -1268,11 +1539,15 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Automated Dual-Window RepublicMP Live Smoke & Soak Runner")
+    parser.add_argument("--self-test", action="store_true",
+                        help="Run offline unit self-tests for regexes, delta/perf/shutdown gates, and exit")
     parser.add_argument("--ticks", type=int, default=360, help="Minimum simulated Lockstep ticks to verify (default: 360)")
     parser.add_argument("--save", default=None, help="Explicit save folder/path or 'auto-heavy' for largest compatible save")
     parser.add_argument("--timeout", type=int, default=240, help="Overall timeout in seconds (default: 240)")
     parser.add_argument("--speed", type=int, default=2, choices=(1, 2), help="Target Lockstep speed for Host auto-resume (default: 2)")
     parser.add_argument("--no-sync", action="store_true", help="Skip syncing DLLs from TesmioLoader/build before launch")
+    parser.add_argument("--keep-client-backup", action="store_true",
+                        help="Preserve existing CLIENT coop_client_backup instead of clearing it for a deterministic cold first join")
     parser.add_argument("--actions", action="store_true", help="Enable active smoke scenario (REPUBLICMP_SMOKE_ACTIONS=1)")
     parser.add_argument("--profile", default="quick", choices=("quick", "full", "one_state", "soak", "chaos", "lifecycle"),
                         help="Active smoke scenario profile (default: quick)")
@@ -1319,6 +1594,16 @@ def print_act_summary(act_states: Dict[Tuple[str, str], str]) -> None:
     print(f"[STAT] SMOKE_ACT ({len(parts)}): " + ", ".join(parts), flush=True)
 
 
+def _read_log_tail_lines(path: Path, max_lines: int = 40) -> List[str]:
+    if not path.is_file():
+        return ["<missing>"]
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return [f"<read error: {exc}>"]
+    return lines[-max_lines:]
+
+
 def archive_failure_bundle(
     repo_root: Path,
     host_dir: Path,
@@ -1327,15 +1612,24 @@ def archive_failure_bundle(
     argv_list: Sequence[str],
     seed: int,
     failure_reason: str,
+    state: Optional[SmokeState] = None,
+    perf_summary: str = "",
+    delta_summary: str = "",
 ) -> Path:
     bundle_dir = repo_root / "local" / "smoke_reports" / f"fail_{time.strftime('%Y%m%d_%H%M%S')}_seed{seed}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
     copy_pairs = [
         (host_dir / "RepublicMP_Diagnostics.log", "host_diag.log"),
+        (host_dir / "RepublicMP_Diagnostics.prev.log", "host_diag.prev.log"),
         (host_dir / "tesmioloader.log", "host_loader.log"),
+        (host_dir / "tesmioloader.prev.log", "host_loader.prev.log"),
         (host_dir / "RepublicMP_LastCrash.log", "host_crash.log"),
         (client_dir / "RepublicMP_Diagnostics.log", "client_diag.log"),
+        (client_dir / "RepublicMP_Diagnostics.prev.log", "client_diag.prev.log"),
+        (client_dir / "RepublicMP_Diagnostics.log.pre_reconnect", "client_diag.pre_reconnect"),
         (client_dir / "tesmioloader.log", "client_loader.log"),
+        (client_dir / "tesmioloader.prev.log", "client_loader.prev.log"),
+        (client_dir / "tesmioloader.log.pre_reconnect", "client_loader.pre_reconnect"),
         (client_dir / "RepublicMP_LastCrash.log", "client_crash.log"),
     ]
     for src, dst_name in copy_pairs:
@@ -1352,10 +1646,32 @@ def archive_failure_bundle(
     repro_cmd = f"python {Path(__file__).name} " + " ".join(argv_list)
     if "--seed" not in argv_list:
         repro_cmd += f" --seed {seed}"
-    (bundle_dir / "repro.txt").write_text(
-        f"Reason: {failure_reason}\nSeed: {seed}\nRepro: {repro_cmd}\n",
-        encoding="utf-8",
-    )
+
+    lines_out = [
+        f"Reason: {failure_reason}",
+        f"Seed: {seed}",
+        f"Repro: {repro_cmd}",
+    ]
+    if state is not None:
+        act_parts = [f"{step}({role})={st}" for (step, role), st in sorted(state.act_states.items())]
+        lines_out.append(f"RuntimeMode: {state.runtime_mode}")
+        lines_out.append(f"SMOKE_ACT ({len(act_parts)}): " + (", ".join(act_parts) if act_parts else "none"))
+        lines_out.append(
+            f"PARITY_VERIFIED ({len(state.parity_verified_tags)}): "
+            + (", ".join(state.parity_verified_tags) if state.parity_verified_tags else "none")
+        )
+    if perf_summary:
+        lines_out.append(f"PERF_GATES: {perf_summary}")
+    if delta_summary:
+        lines_out.append(f"SAVE_DELTA_GATE: {delta_summary}")
+    lines_out.append("")
+    lines_out.append("=== Last 40 lines of HOST_DIAG ===")
+    lines_out.extend(_read_log_tail_lines(host_dir / "RepublicMP_Diagnostics.log", 40))
+    lines_out.append("")
+    lines_out.append("=== Last 40 lines of CLI_DIAG ===")
+    lines_out.extend(_read_log_tail_lines(client_dir / "RepublicMP_Diagnostics.log", 40))
+
+    (bundle_dir / "repro.txt").write_text("\n".join(lines_out) + "\n", encoding="utf-8")
     print(f"[BUNDLE] Failure diagnostics archived to: {bundle_dir}", flush=True)
     print(f"[REPRO]  {repro_cmd}", flush=True)
     return bundle_dir
@@ -1372,17 +1688,31 @@ def perform_client_reconnect(
     print("[RECONNECT] Closing CLIENT cleanly via WM_CLOSE ...", flush=True)
     post_wm_close_to_pid(client_pi.dwProcessId)
     close_deadline = time.monotonic() + 15.0
+    cli_rc: Optional[int] = None
+    cli_timed_out = False
     while time.monotonic() < close_deadline:
-        if get_process_exit_code(client_pi.hProcess) is not None:
+        rc = get_process_exit_code(client_pi.hProcess)
+        if rc is not None:
             kernel32.WaitForSingleObject(client_pi.hProcess, 5000)
+            cli_rc = rc
             break
         time.sleep(0.25)
     else:
+        cli_timed_out = True
         kernel32.TerminateProcess(client_pi.hProcess, 1)
     kernel32.CloseHandle(client_pi.hProcess)
 
-    if (client_dir / "RepublicMP_LastCrash.log").is_file():
-        return None, "[CLIENT] RepublicMP_LastCrash.log created on clean disconnect before reconnect!"
+    drained: Dict[str, str] = {}
+    for key in ("CLI_DIAG", "CLI_LOAD"):
+        chunk, offsets[key] = read_appended_text(logs[key], offsets[key])
+        drained[key] = partials[key] + chunk
+        partials[key] = ""
+    crash_roles = ["CLIENT"] if (client_dir / "RepublicMP_LastCrash.log").is_file() else []
+    shutdown_err = evaluate_shutdown_result(
+        {"CLIENT": (cli_rc, cli_timed_out)}, crash_roles, drained, timeout_s=15.0
+    )
+    if shutdown_err:
+        return None, f"[RECONNECT] {shutdown_err}"
 
     for key in ("CLI_DIAG", "CLI_LOAD"):
         p = logs[key]
@@ -1402,6 +1732,269 @@ def perform_client_reconnect(
     return new_pi, None
 
 
+def _self_test_forbidden_and_act() -> None:
+    positive_samples = [
+        ("CRASH_CATEGORY", "[2026-12-03] [CRASH  ] fatal exception"),
+        ("VEH_UEF_EXCEPTION", "[VEH] EXCEPTION 0xC0000005 at 0x7FF7"),
+        ("VEH_UEF_EXCEPTION", "[UEF] EXCEPTION 0xC00000FD stack overflow"),
+        ("TERMINATE", "[TERMINATE] std::terminate called"),
+        ("ACCESS_VIOLATION", "EXCEPTION_ACCESS_VIOLATION at 0x1234"),
+        ("ACCESS_VIOLATION", "Access Violation: read 0x0"),
+        ("SEH_FAULT", "WARN: [CARGO] seh_fault op=read kind=0 rec=0 half=0 SEH fault 0xC0000005"),
+        ("CARGO_OOM", "WARN: [CARGO] link_oom src=1234 dst=5678 freedLink=1"),
+        ("DELTA_VERIFY_FAIL", "[SAVE_DELTA] verification FAILED on buildings.bin"),
+        ("DELTA_VERIFY_FAIL", "[SAVE_DELTA] verify_fail file=[buildings.bin] op=1 ioErr=0 size=1/2 crc=0/0 fnv=0/0"),
+        ("DELTA_MANIFEST_FAIL", "[SAVE_DELTA] host: manifest parse failed (12 bytes, err=bad_magic)"),
+        ("DELTA_MANIFEST_FAIL", "[SAVE_DELTA] manifest_recv role=HOST bytes=12 files=0 blocks=0 blockSize=0 parseOk=0 err=bad_magic ms=1"),
+        ("DELTA_SKIP_MANIFEST", "[SAVE_DELTA] client: skipping delta manifest after prior unpack failure"),
+        ("NET_BULK_FAIL", "[NET_BULK] dir=SEND transport=TCP bytes=100 ms=5 mbps=0.10 window=4194304 peakInFlight=100 winWaits=0(0ms) acks=0 chunks=1 ok=0 err=invalid_ack"),
+        ("INVALID_ACK", "NETWORK: invalid ACK 99999 > sentTotal 1000"),
+        ("PURCHASE_REFUSED", "PURCHASE: refused foreign depot"),
+    ]
+    for expected_label, sample in positive_samples:
+        hit = scan_forbidden_lines(sample, "HOST")
+        assert hit is not None and expected_label in hit, f"Expected {expected_label} match for: {sample!r}, got {hit!r}"
+
+    clean_lines = "\n".join([
+        "INIT:  Crash hooks installed: veh=1 uef=1 terminate=1 prevUef=00007FF0 tid=1234",
+        "Lockstep: Tick=100 | MatchedTick=100 | Paused=0 | Speed=2 | Desync=''",
+        "[NET_BULK] dir=SEND transport=TCP bytes=5000 ms=2 mbps=2.50 window=4194304 peakInFlight=5000 winWaits=0(0ms) acks=1 chunks=1 ok=1 err=none",
+        "[SAVE_DELTA] manifest_recv role=HOST bytes=128 files=60 blocks=1000 blockSize=65536 parseOk=1 err=none ms=1",
+    ])
+    assert scan_forbidden_lines(clean_lines, "HOST") is None, "Clean boot/telemetry lines must not false-positive"
+    desync_hit = scan_forbidden_lines("Lockstep: Tick=42 | MatchedTick=40 | Paused=0 | Speed=2 | Desync='tick 42 mismatch'", "HOST")
+    assert desync_hit is not None and "desync" in desync_hit.lower()
+
+    st = SmokeState()
+    err = process_log_chunk(
+        st, "HOST_DIAG", "HOST",
+        "[SMOKE_ACT] step=BORDER_STOP_ADD_DELETE_HOST role=HOST status=VERIFIED gen=0 tick=558 detail=stops=0->1->0\n"
+        "[SMOKE_ACT] step=LEGACY_STEP role=HOST status=VERIFIED detail=legacy_ok\n",
+        strict_actions=True,
+    )
+    assert err is None
+    assert st.act_states[("BORDER_STOP_ADD_DELETE_HOST", "HOST")] == "VERIFIED"
+    assert st.act_states[("LEGACY_STEP", "HOST")] == "VERIFIED"
+    skip_err = process_log_chunk(
+        st, "HOST_DIAG", "HOST",
+        "[SMOKE_ACT] step=OPT_STEP role=HOST status=SKIPPED gen=0 tick=600 detail=skip\n",
+        strict_actions=True,
+    )
+    assert skip_err is not None and "SKIPPED" in skip_err
+
+
+def _self_test_parity_and_profiles() -> None:
+    st = SmokeState()
+    line_h = (
+        "[SMOKE_PARITY] tag=AFTER_BLOCK4 role=HOST tick=852 all=1111222233334444 "
+        "bld=90 con=1 veh=46 cit=5020 lines=3 loans=1 net=AAAA0000BBBB1111 rub=100/200 usd=300/400 "
+        "clk=0000000000000001 bldh=0000000000000002 conh=0000000000000003 vehh=0000000000000004 "
+        "pos=0000000000000005 cith=0000000000000006 linh=0000000000000007 loanh=0000000000000008 "
+        "rsch=0000000000000009 spc=000000000000000A\n"
+    )
+    line_c = line_h.replace("role=HOST", "role=CLIENT")
+    assert process_log_chunk(st, "HOST_DIAG", "HOST", line_h, True) is None
+    assert process_log_chunk(st, "CLI_DIAG", "CLIENT", line_c, True) is None
+    assert "AFTER_BLOCK4" in st.parity_verified_tags
+
+    st_diff = SmokeState()
+    assert process_log_chunk(st_diff, "HOST_DIAG", "HOST", line_h, True) is None
+    line_bad = line_c.replace("rsch=0000000000000009", "rsch=DEADBEEFDEADBEEF")
+    diff_err = process_log_chunk(st_diff, "CLI_DIAG", "CLIENT", line_bad, True)
+    assert diff_err is not None and "rsch(HOST=0000000000000009 vs CLI=DEADBEEFDEADBEEF)" in diff_err
+
+    st_mode = SmokeState()
+    assert process_log_chunk(
+        st_mode, "HOST_DIAG", "HOST",
+        "[SMOKE_DISCOVERY] role=HOST profile=full mode=0 vehCount=45 citCount=5000 bldCount=84 rubWest=100 rubEast=100\n",
+        True,
+    ) is None
+    assert st_mode.runtime_mode == 0
+    full_m0 = required_steps_for_profile("full", resync=False, mode=0)
+    full_m1 = required_steps_for_profile("full", resync=False, mode=1)
+    one_st = required_steps_for_profile("one_state", resync=False, mode=0)
+    assert ("PLACE_RESIDENTIAL_HOST", "HOST") in full_m0
+    assert ("BORDER_STOP_ADD_DELETE_HOST", "HOST") in full_m1
+    assert ("ROAD_JOIN_HUB_CONSTR_BMOD_CLIENT", "CLIENT") in full_m1
+    assert ("ROAD_JOIN_HUB_CONSTR_BMOD_CLIENT", "CLIENT") not in full_m0
+    assert ("STATE_TRANSFER_W2E", "HOST") not in full_m0
+    assert ("CARGO_SETTINGS_LINK_HOST", "HOST") in one_st
+
+
+def _self_test_delta_perf_and_shutdown() -> None:
+    st = SmokeState()
+    host_cold = (
+        "[SAVE_DELTA] host: used=0 raw=197000000 archive=52000000 reused=0 files=60 "
+        "(skipped=0 patched=0 full=60) aborts80=0 blkStream=0 packMs=3200 reason=cold_join\n"
+    )
+    cli_cold = (
+        "[SAVE_DELTA] client: used=0 verified=1 raw=197000000 archive=52000000 reused=0 files=60 "
+        "(skipped=0 patched=0 full=60) applyMs=900 err=none failFile=[]\n"
+    )
+    host_warm = (
+        "[SAVE_DELTA] host: used=1 raw=197000000 archive=4500000 reused=190000000 files=60 "
+        "(skipped=55 patched=3 full=2) aborts80=0 blkStream=7000000 packMs=410 reason=delta\n"
+    )
+    cli_warm = (
+        "[SAVE_DELTA] client: used=1 verified=1 raw=197000000 archive=4500000 reused=190000000 files=60 "
+        "(skipped=55 patched=3 full=2) applyMs=320 err=none failFile=[]\n"
+    )
+    assert process_log_chunk(st, "HOST_DIAG", "HOST", host_cold + host_warm + host_warm, True) is None
+    assert process_log_chunk(st, "CLI_DIAG", "CLIENT", cli_cold + cli_warm + cli_warm, True) is None
+    fails, summary = evaluate_delta_gate(st, expected_warm_count=2, cold_first_join=True)
+    assert not fails, f"Expected cold+2x warm PASS, got {fails}"
+    assert summary.startswith("cold=52000000B(used=0,v=1) warm=2/2[#1:") and "Status=PASS" in summary
+
+    # Paired [PLUGIN ] STATUS: + [UI     ] mirror lines (SaveStatus double-log) must count as ONE event
+    st_ui = SmokeState()
+    ui_pair_host = (
+        "[2026-12-03 18:35:27.269] [TID:23276] [PLUGIN ] republicmp  [SAVE_DELTA] manifest_recv role=HOST bytes=0 files=0 blocks=0 blockSize=65536 parseOk=1 err=none ms=16\n"
+        "[2026-12-03 18:35:27.269] [TID:23276] [UI     ] [SAVE_DELTA] manifest_recv role=HOST bytes=0 files=0 blocks=0 blockSize=65536 parseOk=1 err=none ms=16\n"
+        "[2026-12-03 18:35:31.507] [TID:23276] [PLUGIN ] republicmp  STATUS: [SAVE_DELTA] host: used=0 raw=197055121 archive=52869903 reused=0 files=60 (skipped=0 patched=0 full=60) aborts80=0 blkStream=0 packMs=3890 reason=cold_join\n"
+        "[2026-12-03 18:35:31.507] [TID:23276] [UI     ] [SAVE_DELTA] host: used=0 raw=197055121 archive=52869903 reused=0 files=60 (skipped=0 patched=0 full=60) aborts80=0 blkStream=0 packMs=3890 reason=cold_join\n"
+        "[UI     ] [SAVE_DELTA] host: used=0 raw=197055121 archive=52869903 reused=0 files=60 (skipped=0 patched=0 full=60) aborts80=0 blkStream=0 packMs=3890 reason=cold_join\n"
+        "[2026-12-03 18:35:32.087] [TID:23276] [PLUGIN ] republicmp  [NET_BULK] dir=SEND transport=TCP bytes=52869903 ms=574 mbps=87.80 window=4194304 peakInFlight=1441792 winWaits=0(0ms) acks=202 chunks=807 ok=1 err=none\n"
+        "[2026-12-03 18:35:32.087] [TID:23276] [UI     ] [NET_BULK] dir=SEND transport=TCP bytes=52869903 ms=574 mbps=87.80 window=4194304 peakInFlight=1441792 winWaits=0(0ms) acks=202 chunks=807 ok=1 err=none\n"
+        "[2026-12-03 18:35:32.087] [TID:23276] [PLUGIN ] republicmp  STATUS: [SAVE_SYNC] transfer_done role=HOST rejoin=0 delta=0 transport=TCP bytes=52869903 ms=577 mbps=87.28 ok=1\n"
+        "[2026-12-03 18:35:32.097] [TID:23276] [UI     ] [SAVE_SYNC] transfer_done role=HOST rejoin=0 delta=0 transport=TCP bytes=52869903 ms=577 mbps=87.28 ok=1\n"
+        "[2026-12-03 18:35:55.000] [TID:13952] [SMOKE  ] [SMOKE_ACT] step=UI_DETAIL_TEST role=HOST status=VERIFIED gen=0 tick=55 detail=label_[UI]_ok\n"
+    )
+    ui_pair_cli = (
+        "[2026-12-03 18:35:32.787] [TID:13940] [PLUGIN ] republicmp  STATUS: [SAVE_DELTA] client: used=0 verified=1 raw=197055121 archive=52869903 reused=0 files=60 (skipped=0 patched=0 full=60) applyMs=688 err=none failFile=[]\n"
+        "[2026-12-03 18:35:32.787] [TID:13940] [UI     ] [SAVE_DELTA] client: used=0 verified=1 raw=197055121 archive=52869903 reused=0 files=60 (skipped=0 patched=0 full=60) applyMs=688 err=none failFile=[]\n"
+        "[UI     ] [SAVE_DELTA] client: used=0 verified=1 raw=197055121 archive=52869903 reused=0 files=60 (skipped=0 patched=0 full=60) applyMs=688 err=none failFile=[]\n"
+    )
+    ui_buf = io.StringIO()
+    with contextlib.redirect_stdout(ui_buf):
+        assert process_log_chunk(st_ui, "HOST_DIAG", "HOST", ui_pair_host, True) is None
+        assert process_log_chunk(st_ui, "CLI_DIAG", "CLIENT", ui_pair_cli, True) is None
+    assert len(st_ui.host_delta_events) == 1, f"Expected 1 host delta event, got {len(st_ui.host_delta_events)}"
+    assert len(st_ui.client_delta_events) == 1, f"Expected 1 client delta event, got {len(st_ui.client_delta_events)}"
+    assert st_ui.act_states.get(("UI_DETAIL_TEST", "HOST")) == "VERIFIED"
+    ui_out = ui_buf.getvalue()
+    assert ui_out.count("[NET_BULK] [HOST]") == 1
+    assert ui_out.count("manifest_recv") == 1
+    fails_ui, sum_ui = evaluate_delta_gate(st_ui, expected_warm_count=0, cold_first_join=True)
+    assert not fails_ui, f"Expected paired STATUS+UI cold join PASS, got {fails_ui}"
+    assert "warm=0/0[]" in sum_ui and "Status=PASS" in sum_ui
+
+    # Cold + 1x warm reconnect (lifecycle)
+    st_reconn = SmokeState()
+    assert process_log_chunk(st_reconn, "HOST_DIAG", "HOST", host_cold + host_warm, True) is None
+    assert process_log_chunk(st_reconn, "CLI_DIAG", "CLIENT", cli_cold + cli_warm, True) is None
+    fails_r, _ = evaluate_delta_gate(st_reconn, expected_warm_count=1, cold_first_join=True)
+    assert not fails_r
+
+    # False-positive DEFLATE rejection (archive/raw=25% < 35%, but reused/raw=10% < 35% and vsCold >= 65%)
+    st_deflate = SmokeState()
+    bad_h_warm = "[SAVE_DELTA] host: used=1 raw=200000000 archive=49000000 reused=20000000 files=60 (skipped=25 patched=5 full=30)\n"
+    bad_c_warm = "[SAVE_DELTA] client: used=1 verified=1 raw=200000000 archive=49000000 reused=20000000 files=60 (skipped=25 patched=5 full=30)\n"
+    assert process_log_chunk(st_deflate, "HOST_DIAG", "HOST", host_cold + bad_h_warm, True) is None
+    assert process_log_chunk(st_deflate, "CLI_DIAG", "CLIENT", cli_cold + bad_c_warm, True) is None
+    fails_d, _ = evaluate_delta_gate(st_deflate, expected_warm_count=1, cold_first_join=True)
+    assert any("reuse=" in f for f in fails_d) and any("vsCold=" in f for f in fails_d)
+
+    # Reuse floor boundary: 30.0% (< 35.0%) must FAIL, 41.9% (>= 35.0%) must PASS
+    st_r30 = SmokeState()
+    r30_h = "[SAVE_DELTA] host: used=1 raw=200000000 archive=25000000 reused=60000000 files=60 (skipped=25 patched=8 full=27)\n"
+    r30_c = "[SAVE_DELTA] client: used=1 verified=1 raw=200000000 archive=25000000 reused=60000000 files=60 (skipped=25 patched=8 full=27)\n"
+    assert process_log_chunk(st_r30, "HOST_DIAG", "HOST", host_cold + r30_h, True) is None
+    assert process_log_chunk(st_r30, "CLI_DIAG", "CLIENT", cli_cold + r30_c, True) is None
+    fails_r30, _ = evaluate_delta_gate(st_r30, expected_warm_count=1, cold_first_join=True)
+    assert any("reuse=30.0% < 35.0%" in f for f in fails_r30), f"Expected 30% reuse FAIL, got {fails_r30}"
+
+    st_r419 = SmokeState()
+    r419_h = "[SAVE_DELTA] host: used=1 raw=197396657 archive=29370000 reused=82791215 files=60 (skipped=30 patched=8 full=22)\n"
+    r419_c = "[SAVE_DELTA] client: used=1 verified=1 raw=197396657 archive=29370000 reused=82791215 files=60 (skipped=30 patched=8 full=22)\n"
+    assert process_log_chunk(st_r419, "HOST_DIAG", "HOST", host_cold + r419_h, True) is None
+    assert process_log_chunk(st_r419, "CLI_DIAG", "CLIENT", cli_cold + r419_c, True) is None
+    fails_r419, _ = evaluate_delta_gate(st_r419, expected_warm_count=1, cold_first_join=True)
+    assert not fails_r419, f"Expected 41.9% reuse PASS, got {fails_r419}"
+
+    # Host != Client warm field mismatch
+    st_mm = SmokeState()
+    mm_cli_warm = cli_warm.replace("patched=3", "patched=2")
+    assert process_log_chunk(st_mm, "HOST_DIAG", "HOST", host_cold + host_warm, True) is None
+    assert process_log_chunk(st_mm, "CLI_DIAG", "CLIENT", cli_cold + mm_cli_warm, True) is None
+    fails_mm, _ = evaluate_delta_gate(st_mm, expected_warm_count=1, cold_first_join=True)
+    assert any("patched(HOST=3 vs CLI=2)" in f for f in fails_mm)
+
+    # Unexpected warm hit when cold_first_join=True
+    st_unexp_warm = SmokeState()
+    assert process_log_chunk(st_unexp_warm, "HOST_DIAG", "HOST", host_warm, True) is None
+    assert process_log_chunk(st_unexp_warm, "CLI_DIAG", "CLIENT", cli_warm, True) is None
+    fails_uw, _ = evaluate_delta_gate(st_unexp_warm, expected_warm_count=0, cold_first_join=True)
+    assert any("expected cold used=0" in f for f in fails_uw)
+
+    # Perf gates: min sample rejection + latency step attribution
+    st_perf = SmokeState()
+    pf_empty, _ = evaluate_perf_gates(st_perf, in_game_s=35.0)
+    assert any("vq_samples=0" in f for f in pf_empty) and any("held_samples=0 < 4" in f for f in pf_empty)
+    st_perf.host_perf.vq_samples = 5
+    st_perf.client_perf.vq_samples = 5
+    for rp in (st_perf.host_perf, st_perf.client_perf):
+        rp.held_samples = 5
+        rp.first_beats = 100
+        rp.last_beats = 1100
+        rp.first_drawn = 100
+        rp.last_drawn = 1050
+    st_perf.client_action_latencies = [("BUY_VEHICLE_CLIENT", 120), ("CARGO_SETTINGS_STOP_CLIENT", 1450)]
+    pf_lat, pf_sum = evaluate_perf_gates(st_perf, in_game_s=35.0)
+    assert any("1450ms@CARGO_SETTINGS_STOP_CLIENT" in f for f in pf_lat)
+    assert "max=1450ms@CARGO_SETTINGS_STOP_CLIENT" in pf_sum
+
+    # HeldFrame resync reset: monotonic Beats with resetting Drawn (2303->4340->0->511->0->1481 => d_drawn=4029)
+    st_hf = SmokeState()
+    st_hf.host_in_game = True
+    st_hf.client_in_game = True
+    hf_samples = [
+        (2449, 2303),
+        (5357, 4340),
+        (5372, 0),
+        (6039, 511),
+        (6060, 0),
+        (8066, 1481),
+    ]
+    hf_chunk = "".join(
+        f"HeldFrame: Beats={b} | TickDebt=0.00 | SubTickAlpha=0.500 | Drawn={d} | Fallbacks=0 | RestoreRefusals=0\n"
+        for b, d in hf_samples
+    )
+    assert process_log_chunk(st_hf, "HOST_DIAG", "HOST", hf_chunk, True) is None
+    assert process_log_chunk(st_hf, "CLI_DIAG", "CLIENT", hf_chunk, True) is None
+    hf_fps, hf_drawn = _role_held_deltas(st_hf.host_perf)
+    assert hf_drawn == 4029, f"Expected d_drawn=4029 across resync resets, got {hf_drawn}"
+    assert hf_fps > 35.0
+    st_hf.host_perf.vq_samples = 5
+    st_hf.client_perf.vq_samples = 5
+    pf_hf, _ = evaluate_perf_gates(st_hf, in_game_s=35.0)
+    assert not pf_hf, f"Expected HeldFrame reset perf PASS, got {pf_hf}"
+
+    # Shutdown evaluation
+    assert evaluate_shutdown_result({"CLIENT": (0, False), "HOST": (0, False)}, [], {"HOST_DIAG": "clean\n"}) is None
+    err_rc = evaluate_shutdown_result({"CLIENT": (0xC0000005, False), "HOST": (0, False)}, [], {})
+    assert err_rc is not None and "0xC0000005" in err_rc
+    err_hang = evaluate_shutdown_result({"CLIENT": (0, False), "HOST": (None, True)}, [], {}, timeout_s=15.0)
+    assert err_hang is not None and "hung > 15s" in err_hang and "TerminateProcess" in err_hang
+    err_crash = evaluate_shutdown_result({"CLIENT": (0, False), "HOST": (0, False)}, ["HOST"], {})
+    assert err_crash is not None and "RepublicMP_LastCrash.log" in err_crash
+    err_drain = evaluate_shutdown_result(
+        {"CLIENT": (0, False), "HOST": (0, False)},
+        [],
+        {"CLI_DIAG": "[2026] [CRASH  ] shutdown fault\n"},
+    )
+    assert err_drain is not None and "CRASH_CATEGORY" in err_drain
+
+
+def run_self_test() -> int:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _self_test_forbidden_and_act()
+        _self_test_parity_and_profiles()
+        _self_test_delta_perf_and_shutdown()
+    print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity & shutdown gate checks PASSED.", flush=True)
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1410,11 +2003,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     argv_list = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv_list)
+    if args.self_test:
+        return run_self_test()
+
     actions_enabled = bool(args.actions or args.resync or args.profile != "quick")
     effective_seed = args.seed if args.seed > 0 else (int(time.time()) & 0x7FFFFFFF)
     if args.resync_count > 1 and not args.resync:
         args.resync = True
         actions_enabled = True
+    expected_warm_count = (args.resync_count if args.resync else 0) + (1 if args.reconnect_at > 0 else 0)
+    cold_first_join = not args.keep_client_backup
 
     repo_root = Path(__file__).resolve().parent.parent
     host_dir = repo_root / "local" / "test-host"
@@ -1425,8 +2023,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[FAIL] SOVIET64.exe is already running: {existing}", flush=True)
         return 1
 
-    normalize_coop_save_bank(host_dir)
-    normalize_coop_save_bank(client_dir)
+    normalize_coop_save_bank(host_dir, clear_client_backup=False)
+    normalize_coop_save_bank(client_dir, clear_client_backup=cold_first_join)
 
     if not args.no_sync:
         sync_testbed_binaries(repo_root, host_dir, client_dir)
@@ -1682,9 +2280,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if leak:
                     failure_reason = leak
                     break
-                perf_failures, _perf_summary = evaluate_perf_gates(state)
+                in_game_s = (now_mono - state.in_game_t0) if state.in_game_t0 is not None else 0.0
+                perf_failures, _perf_summary = evaluate_perf_gates(state, in_game_s=in_game_s)
                 if args.strict_perf and perf_failures:
                     failure_reason = "[PERF_GATES] " + "; ".join(perf_failures)
+                    dump_diag_tails = True
+                    break
+                delta_failures, _delta_summary = evaluate_delta_gate(
+                    state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
+                )
+                if delta_failures:
+                    failure_reason = "[SAVE_DELTA_GATE] " + "; ".join(delta_failures)
                     dump_diag_tails = True
                     break
                 print(
@@ -1702,14 +2308,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             missing_acts = []
             missing_parity = []
             if actions_enabled and args.strict_actions:
-                req_steps = required_steps_for_profile(args.profile, args.resync, args.lan_discovery, args.reconnect_at > 0)
+                eff_mode = state.runtime_mode if state.runtime_mode is not None else args.mode
+                req_steps = required_steps_for_profile(args.profile, args.resync, args.lan_discovery, args.reconnect_at > 0, eff_mode)
                 req_tags = required_parity_tags_for_profile(args.profile, args.resync, args.resync_count, args.reconnect_at > 0)
                 missing_acts = [f"{s}({r})" for s, r in req_steps if state.act_states.get((s, r)) != "VERIFIED"]
                 missing_parity = [t for t in req_tags if t not in state.parity_verified_tags]
             failure_reason = (
                 f"Timed out after {args.timeout}s "
                 f"(hostInGame={state.host_in_game}, clientInGame={state.client_in_game}, "
-                f"cumTicks={state.cumulative_ticks()}, startTick={state.start_tick}, "
+                f"mode={state.runtime_mode}, cumTicks={state.cumulative_ticks()}, startTick={state.start_tick}, "
                 f"maxHostTick={state.max_host_tick}, matchedTick={state.max_matched_tick}, "
                 f"resyncs={state.resync_completed_count}/{args.resync_count if args.resync else 0}, "
                 f"reconnDone={state.reconnect_done}, pendingActs={pending_acts}, "
@@ -1721,27 +2328,72 @@ def main(argv: Optional[List[str]] = None) -> int:
             input_driver.stop()
         if csv_file is not None:
             csv_file.close()
-        if failure_reason:
-            archive_failure_bundle(repo_root, host_dir, client_dir, csv_path, argv_list, effective_seed, failure_reason)
         if client_pi is not None:
             post_wm_close_to_pid(client_pi.dwProcessId)
         if host_pi is not None:
             post_wm_close_to_pid(host_pi.dwProcessId)
         close_deadline = time.monotonic() + 20.0
+        shutdown_results: Dict[str, Tuple[Optional[int], bool]] = {}
         for label, pi in (("CLIENT", client_pi), ("HOST", host_pi)):
             if pi is None:
                 continue
+            rc_found: Optional[int] = None
+            timed_out = False
             while time.monotonic() < close_deadline:
                 rc = get_process_exit_code(pi.hProcess)
                 if rc is not None:
                     kernel32.WaitForSingleObject(pi.hProcess, 5000)
-                    print(f"[EXIT] {label} pid={pi.dwProcessId} closed cleanly (rc={rc})", flush=True)
+                    rc_found = rc
+                    if rc == 0:
+                        print(f"[EXIT] {label} pid={pi.dwProcessId} closed cleanly (rc=0)", flush=True)
+                    else:
+                        print(f"[EXIT] {label} pid={pi.dwProcessId} exited with error (rc={rc}, 0x{rc & 0xFFFFFFFF:08X})", flush=True)
                     break
                 time.sleep(0.25)
             else:
+                timed_out = True
                 kernel32.TerminateProcess(pi.hProcess, 1)
                 print(f"[WARN] {label} pid={pi.dwProcessId} did not exit cleanly within 20s after WM_CLOSE; terminated", flush=True)
+            shutdown_results[label] = (rc_found, timed_out)
             kernel32.CloseHandle(pi.hProcess)
+
+        drained_texts: Dict[str, str] = {}
+        for key, path in logs.items():
+            chunk, offsets[key] = read_appended_text(path, offsets[key])
+            drained_texts[key] = partials[key] + chunk
+            partials[key] = ""
+        post_exit_crash_roles = [
+            role for d, role in ((host_dir, "HOST"), (client_dir, "CLIENT"))
+            if (d / "RepublicMP_LastCrash.log").is_file()
+        ]
+        shutdown_err = evaluate_shutdown_result(
+            shutdown_results, post_exit_crash_roles, drained_texts, timeout_s=20.0
+        )
+        if shutdown_err:
+            if failure_reason:
+                failure_reason = f"{failure_reason} | Shutdown: {shutdown_err}"
+            else:
+                failure_reason = f"[SHUTDOWN] {shutdown_err}"
+
+        final_in_game_s = (time.monotonic() - state.in_game_t0) if state.in_game_t0 is not None else 0.0
+        _, perf_summary = evaluate_perf_gates(state, in_game_s=final_in_game_s)
+        _, delta_summary = evaluate_delta_gate(
+            state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
+        )
+        if failure_reason:
+            dump_diag_tails = True
+            archive_failure_bundle(
+                repo_root,
+                host_dir,
+                client_dir,
+                csv_path,
+                argv_list,
+                effective_seed,
+                failure_reason,
+                state=state,
+                perf_summary=perf_summary,
+                delta_summary=delta_summary,
+            )
         if ephemeral_dir is not None and ephemeral_dir.exists():
             shutil.rmtree(ephemeral_dir, ignore_errors=True)
 
@@ -1749,12 +2401,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print_diag_tail(logs["HOST_DIAG"], "HOST_DIAG", 40)
         print_diag_tail(logs["CLI_DIAG"], "CLI_DIAG", 40)
 
-    _, perf_summary = evaluate_perf_gates(state)
-
     if failure_reason:
         print(f"[FAIL] Live smoke test failed: {failure_reason}", flush=True)
         print_act_summary(state.act_states)
         print(f"[PERF_GATES] {perf_summary}", flush=True)
+        print(f"[SAVE_DELTA_GATE] {delta_summary}", flush=True)
         return 1
 
     print(
@@ -1773,6 +2424,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[STAT] CSV={csv_path}", flush=True)
     print_act_summary(state.act_states)
     print(f"[PERF_GATES] {perf_summary}", flush=True)
+    print(f"[SAVE_DELTA_GATE] {delta_summary}", flush=True)
     return 0
 
 

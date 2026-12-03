@@ -139,6 +139,7 @@ int main()
         { "V189DesyncAndCrashFixes (BuildCurvePickModes, MidDayTimerReset, HoverNodeDemolish, C3dMeshRender)", &Test_V189DesyncAndCrashFixes },
         { "ChaosPropertyFuzz_DirtyGlobalsCaptureAndInterleaving (500x Poison/Timer, C3dMeshFuzz, SwitchCapture, TwoStates)", &Test_ChaosPropertyFuzz },
         { "PacingAndHeldFrameSmoothness (AdaptiveWindow, ProportionalPacing, ClientFlush, HeldFrameDecay)", &Test_PacingAndHeldFrameSmoothness },
+        { "V1817_ForkliftJoinHubAndSaveDelta (CargoDtor0x124C10, ZeroInit, VehicleCopy, JoinHubBMod, SaveDelta, P2PBulk)", &Test_V1817_ForkliftJoinHubAndSaveDelta },
     };
 
     for (const auto& tc : kTests) {

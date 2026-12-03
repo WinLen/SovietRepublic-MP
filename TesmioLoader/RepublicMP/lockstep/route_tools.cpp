@@ -10,6 +10,9 @@
 #include "../core/engine_rva.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
+#include "../world_sync/buildings/build_mode.h"
+#include "../world_sync/networks/road_sync.h"
+#include <math.h>
 #include <string.h>
 
 #define WORLD_RVA 0xA1EF20
@@ -169,6 +172,80 @@ static const char* KindText(unsigned kind)
     return kind < n ? kRouteKindNames[kind] : "?";
 }
 
+static constexpr unsigned kRouteBuildModeMagic = 0x424D4F44u;   // 'BMOD'
+static constexpr unsigned kRouteAutoSearchMagic = 0x41535243u;  // 'ASRC'
+
+static void PackRouteBuildMode(RouteMsg& m, U64 world, bool includeAutoSearch)
+{
+    if (!world) return;
+    int rub = 0, usd = 0, b00 = 0, b04 = 0;
+    if (SafeReadPod((const int*)(world + BUILD_MODE_RUB_OFFSET), &rub) &&
+        SafeReadPod((const int*)(world + BUILD_MODE_USD_OFFSET), &usd) &&
+        SafeReadPod((const int*)(world + BUILD_MODE_B00_OFFSET), &b00) &&
+        SafeReadPod((const int*)(world + BUILD_MODE_B04_OFFSET), &b04)) {
+        m.building.list  = (unsigned)rub;
+        m.building.place = usd;
+        m.building.check = kRouteBuildModeMagic;
+        m.node.list      = (unsigned)b00;
+        m.node.place     = b04;
+    }
+    if (includeAutoSearch) {
+        BYTE autoVal = 0;
+        if (SafeReadPod((const BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET), &autoVal)) {
+            m.vehicle.check = kRouteAutoSearchMagic;
+            m.vehicle.list  = (unsigned)autoVal;
+            m.vehicle.place = TwoStates_IsActive() ? TwoStates_LocalState() : 0;
+        }
+    }
+}
+
+struct ScopedRouteBuildMode {
+    U64 world = 0;
+    bool swappedMode = false;
+    bool swappedAuto = false;
+    int keptMode[4] = {};
+    BYTE keptAuto = 0;
+
+    ScopedRouteBuildMode(U64 w, const RouteMsg& m) : world(w)
+    {
+        if (!world) return;
+        if (m.building.check == kRouteBuildModeMagic &&
+            SafeReadPod((const int*)(world + BUILD_MODE_RUB_OFFSET), &keptMode[0]) &&
+            SafeReadPod((const int*)(world + BUILD_MODE_USD_OFFSET), &keptMode[1]) &&
+            SafeReadPod((const int*)(world + BUILD_MODE_B00_OFFSET), &keptMode[2]) &&
+            SafeReadPod((const int*)(world + BUILD_MODE_B04_OFFSET), &keptMode[3])) {
+            (void)SafeWritePod((int*)(world + BUILD_MODE_RUB_OFFSET), (int)m.building.list);
+            (void)SafeWritePod((int*)(world + BUILD_MODE_USD_OFFSET), m.building.place);
+            (void)SafeWritePod((int*)(world + BUILD_MODE_B00_OFFSET), (int)m.node.list);
+            (void)SafeWritePod((int*)(world + BUILD_MODE_B04_OFFSET), m.node.place);
+            swappedMode = true;
+        }
+        if (m.vehicle.check == kRouteAutoSearchMagic &&
+            SafeReadPod((const BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET), &keptAuto)) {
+            const BYTE targetAuto = (BYTE)(m.vehicle.list & 0xFFu);
+            (void)SafeWritePod((BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET), targetAuto);
+            swappedAuto = true;
+        }
+    }
+
+    ~ScopedRouteBuildMode()
+    {
+        if (!world) return;
+        if (swappedMode) {
+            (void)SafeWritePod((int*)(world + BUILD_MODE_RUB_OFFSET), keptMode[0]);
+            (void)SafeWritePod((int*)(world + BUILD_MODE_USD_OFFSET), keptMode[1]);
+            (void)SafeWritePod((int*)(world + BUILD_MODE_B00_OFFSET), keptMode[2]);
+            (void)SafeWritePod((int*)(world + BUILD_MODE_B04_OFFSET), keptMode[3]);
+        }
+        if (swappedAuto) {
+            (void)SafeWritePod((BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET), keptAuto);
+        }
+    }
+
+    ScopedRouteBuildMode(const ScopedRouteBuildMode&) = delete;
+    ScopedRouteBuildMode& operator=(const ScopedRouteBuildMode&) = delete;
+};
+
 static void InitRouteMsg(RouteMsg& m, unsigned kind, int index = 0, unsigned char ctrl = 0)
 {
     memset(&m, 0, sizeof(m));
@@ -233,14 +310,18 @@ U64 RouteTools_StopPick(int kind, U64 world, U64 a2, U64 a3, U64 a4, U64 a5, U64
     }
     U64 r = ((PickFn)(g_exeBase + 0x2D0C00))(world, a2, a3, a4, a5, a6, building, node);
     if (!(r & 0xff) || !Commands_TakeLocal()) return r;
+    bool keepLocal = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         // The line window's "New stop" edits its working copy: local until the window's Accept.
-        if (kind == 1 && LineWindowCopy(Q((U64)World() + TARGET_OFFSET))) return r;
+        if (kind == 1 && LineWindowCopy(Q((U64)World() + TARGET_OFFSET))) {
+            keepLocal = true;
+            __leave;
+        }
         if (kind == 0 && !TwoStates_CheckVehicleControlAllowed((const BYTE*)Q((U64)World() + TARGET_OFFSET),
                                                                Tr("изменение маршрута чужого транспорта", "changing foreign vehicle route"))) {
-            if (building) *building = 0;
-            if (node) *node = 0;
-            return r & ~(U64)0xff;
+            __leave;
         }
         RouteMsg m;
         const char* why = RouteTools_Ready() ? CaptureStop(kind, building ? *building : 0, node ? *node : 0, m)
@@ -249,9 +330,14 @@ U64 RouteTools_StopPick(int kind, U64 world, U64 a2, U64 a3, U64 a4, U64 a5, U64
             Refused(KindText(kind), why);
         else
             Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(kind), "a fault while reading it");
     }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] stop_pick SEH fault 0x%08lX", (unsigned long)faultCode);
+    }
+    if (keepLocal) return r;
     if (building) *building = 0;
     if (node) *node = 0;
     return r & ~(U64)0xff; // the tool adds nothing now
@@ -302,13 +388,19 @@ U64 RouteTools_LineCopyTool(U64 world)
     m.index = 0;
     m.building = m.node = m.subject = kNoRef;
     m.ctrl = ctrl ? 1 : 0;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         if (!Ref_Line(Q(world + TARGET_OFFSET), m.object)) Refused(what, "the line");
         else if (!Ref_Vehicle(g_markVehicle, m.vehicle)) Refused(what, "the vehicle");
         else if (subject && !Ref_Vehicle(subject, m.subject)) Refused(what, "the window's vehicle");
         else Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(what, "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] line_copy_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -327,6 +419,8 @@ U64 RouteTools_DepotMark(U64 world, U64 depot, U64 a3, U64 a4, U64 a5, U64 calle
         g_depot = depot;
         g_depotAllowed = (a4 & 0xff) == 0;
         g_depotReturnTo = returnTo;
+        DWORD faultCode = 0;
+        DiagLog_BeginSafeSeh();
         __try {
             if (returnTo == (U64)(g_exeBase + DEPOT_MARK_RETURN)) {
                 U64 begin = Q(callerRsp + DEPOT_LIST_BEGIN), end = Q(callerRsp + DEPOT_LIST_END);
@@ -339,8 +433,12 @@ U64 RouteTools_DepotMark(U64 world, U64 depot, U64 a3, U64 a4, U64 a5, U64 calle
                     }
                 }
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
             g_depotCount = 0;
+        }
+        DiagLog_EndSafeSeh();
+        if (faultCode) {
+            DiagLog_Printf("WARN", "[ROUTE] depot_mark SEH fault 0x%08lX", (unsigned long)faultCode);
         }
     }
     typedef U64 (*DepotMarkFn)(U64, U64, U64, U64, U64);
@@ -377,13 +475,15 @@ U64 RouteTools_DepotTool(U64 world, U64 batch)
     m.kind = ROUTE_DEPOT;
     m.count = g_depotCount;
     for (unsigned i = 0; i < DEPOT_MAX; i++) m.vehicles[i] = kNoRef;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         if (!TwoStates_CheckBuildingControlAllowed(*(int*)g_depot, *(float*)(g_depot + 0x350), *(float*)(g_depot + 0x358),
                                                    Tr("отправка в чужое депо", "sending to a foreign depot")))
-            return r;
+            __leave;
         for (unsigned i = 0; i < g_depotCount; i++) {
             if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)g_depotList[i], Tr("отправка чужого транспорта в депо", "sending foreign vehicle to depot")))
-                return r;
+                __leave;
         }
         const char* why = nullptr;
         if (!Ref_Building(g_depot, m.depot)) why = "the depot";
@@ -391,8 +491,12 @@ U64 RouteTools_DepotTool(U64 world, U64 batch)
             if (!Ref_Vehicle(g_depotList[i], m.vehicles[i])) why = "a vehicle";
         if (why) Refused(what, why);
         else Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(what, "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] depot_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -409,6 +513,8 @@ U64 RouteTools_SecondRoadTool(U64 world, U64 type, U64 square)
     *down = 1;
     U64 r = tool(world, type, square);
     *down = 0;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         bool valid = *(int*)(world + 0x11AB0) == -1 && Q(world + 0xF6B0) != Q(world + 0xF6A8);
         float start[3], end[3];
@@ -427,11 +533,11 @@ U64 RouteTools_SecondRoadTool(U64 world, U64 type, U64 square)
         }
         *(U64*)(world + 0xF6B0) = *(U64*)(world + 0xF6A8);
         *(BYTE*)(world + 0xD34C) = 0;
-        if (!valid) return r;
+        if (!valid) __leave;
         const char* sqDesc = Tr("строительство площади/водоёма", "square/water area construction");
         if (!TwoStates_CheckBuildAllowed(start[0], start[2], sqDesc) ||
             !TwoStates_CheckBuildAllowed(end[0], end[2], sqDesc))
-            return r;
+            __leave;
         RouteMsg m;
         memset(&m, 0, sizeof(m));
         m.kind = ROUTE_SQUARE_ROAD;
@@ -440,17 +546,17 @@ U64 RouteTools_SecondRoadTool(U64 world, U64 type, U64 square)
         m.object = m.building = m.node = m.vehicle = m.subject = kNoRef;
         m.object.list = 1;
         memcpy(&m.object.check, &squareYaw, sizeof(float));
-        m.building.list = (unsigned)*(int*)(world + 0xB20);
-        m.building.place = *(int*)(world + 0xB24);
-        m.building.check = 0x424D4F44u;
-        m.node.list = (unsigned)*(int*)(world + 0xB28);
-        m.node.place = *(int*)(world + 0xB2C);
+        PackRouteBuildMode(m, world, true);
         m.ctrl = *(BYTE*)(world + 0xF6DC);
         memcpy(m.posA, start, 12);
         memcpy(m.posB, end, 12);
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_SQUARE_ROAD), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] square_road_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -464,10 +570,12 @@ U64 RouteTools_GoThereTool(U64 world)
     *press = 0;
     U64 r = tool(world);
     *press = kept;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 v = Q(world + TARGET_OFFSET);
-        if (!v || !Q(world + SELECTED_OFFSET)) return r;
-        if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)v, Tr("отправка чужого транспорта в точку", "sending foreign vehicle to a point"))) return r;
+        if (!v || !Q(world + SELECTED_OFFSET)) __leave;
+        if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)v, Tr("отправка чужого транспорта в точку", "sending foreign vehicle to a point"))) __leave;
         RouteMsg m;
         memset(&m, 0, sizeof(m));
         m.kind = ROUTE_GO_THERE;
@@ -476,12 +584,16 @@ U64 RouteTools_GoThereTool(U64 world)
         memcpy(m.posA, (const void*)(world + 0xF9C), 12);
         if (!Ref_Vehicle(v, m.vehicle)) {
             Refused(KindText(ROUTE_GO_THERE), "the vehicle");
-            return r;
+            __leave;
         }
         *(U64*)(world + SELECTED_OFFSET) = 0;
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_GO_THERE), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] go_there_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -535,6 +647,9 @@ static bool SubmitPointRouteTool(unsigned kind, int index, const float pos[3], c
     RouteMsg m;
     InitRouteMsg(m, kind, index);
     memcpy(m.posA, pos, 12);
+    if (kind == ROUTE_JOIN_HUB && g_exeBase) {
+        PackRouteBuildMode(m, (U64)World(), true);
+    }
     Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
     return true;
 }
@@ -543,12 +658,18 @@ U64 RouteTools_BojkaTool(U64 world, U64 mode)
 {
     U64 r = 0;
     if (!InvokeTwoArgPressTool(world, mode, 0x3E7610, &r)) return r;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         float pos[3];
         memcpy(pos, (const void*)(world + 0xF9C), 12);
         SubmitPointRouteTool(ROUTE_BOJKA, (int)(mode & 0xff), pos, Tr("установка/снос буйка", "placing/removing buoy"));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_BOJKA), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] bojka_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -578,33 +699,39 @@ U64 RouteTools_JoinHubStopTool(U64 world)
     *press = 0;
     U64 r = tool(world);
     *press = kept;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 hub = Q(world + TARGET_OFFSET);
         U64 win = Q(world + WINDOW_OFFSET);
         U64 stopNode = Q(world + 0xF6F0);
-        if (!hub || !stopNode) return r;
+        if (!hub || !stopNode) __leave;
         U64 hubBeg = Q(hub + 0x88), hubEnd = Q(hub + 0x90);
-        if (!hubBeg || hubEnd <= hubBeg) return r;
+        if (!hubBeg || hubEnd <= hubBeg) __leave;
         U64 firstNode = Q(hubBeg);
-        if (!firstNode) return r;
+        if (!firstNode) __leave;
         bool inHub = NodeInHubVector(stopNode, hubBeg, hubEnd);
         if (inHub) {
-            if (((hubEnd - hubBeg) >> 3) < 2) return r;
+            if (((hubEnd - hubBeg) >> 3) < 2) __leave;
         } else {
             U64 liveHub = (win && Q(win + 0x240)) ? Q(win + 0x240) : Q(firstNode + 0xC0);
-            if (IsOtherMultiNodeHub(stopNode, liveHub)) return r;
+            if (IsOtherMultiNodeHub(stopNode, liveHub)) __leave;
         }
         const char* joinHubDesc = Tr("объединение перекрёстков", "joining intersections");
         if (!TwoStates_CheckBuildAllowed(*(float*)(firstNode + 4), *(float*)(firstNode + 0xC), joinHubDesc) ||
             !TwoStates_CheckBuildAllowed(*(float*)(stopNode + 4), *(float*)(stopNode + 0xC), joinHubDesc))
-            return r;
+            __leave;
         RouteMsg m;
         InitRouteMsg(m, ROUTE_JOIN_HUB_STOP);
         memcpy(m.posA, (const void*)(firstNode + 4), 12);
         memcpy(m.posB, (const void*)(stopNode + 4), 12);
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_JOIN_HUB_STOP), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] join_hub_stop_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -637,16 +764,25 @@ U64 RouteTools_JoinHubTool(U64 world, U64 a2)
 {
     U64 r = 0;
     if (!InvokeTwoArgPressTool(world, a2, 0x3E8A60, &r)) return r;
+    DWORD faultCode = 0;
+    bool canJoin = false;
+    float pos[3] = {};
+    DiagLog_BeginSafeSeh();
     __try {
         U64 node = Q(world + 0xF6F0);
         if (node && JoinNodeCanBeJoined(node)) {
-            float pos[3];
             memcpy(pos, (const void*)(node + 4), 12);
-            SubmitPointRouteTool(ROUTE_JOIN_HUB, (int)(a2 & 0xff), pos,
-                                 Tr("объединение узлов сети", "joining network nodes"));
+            canJoin = true;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] join_hub_capture SEH fault 0x%08lX", (unsigned long)faultCode);
         Refused(KindText(ROUTE_JOIN_HUB), "a fault while reading it");
+    } else if (canJoin) {
+        SubmitPointRouteTool(ROUTE_JOIN_HUB, (int)(a2 & 0xff), pos,
+                             Tr("объединение узлов сети", "joining network nodes"));
     }
     return r;
 }
@@ -654,6 +790,8 @@ U64 RouteTools_JoinHubTool(U64 world, U64 a2)
 U64 RouteTools_WorkerRelocateTool(U64 world)
 {
     int mode = 0;
+    DWORD modeFault = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 sel = Q(world + SELECTED_OFFSET);
         const char* name = sel ? (const char*)sel : nullptr;
@@ -661,51 +799,71 @@ U64 RouteTools_WorkerRelocateTool(U64 world)
             if (strcmp(name, "worker_relocate_educated") == 0) mode = 1;
             else if (strcmp(name, "worker_relocate_inmate") == 0) mode = 2;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (modeFault = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (modeFault) {
+        DiagLog_Printf("WARN", "[ROUTE] worker_reloc_mode SEH fault 0x%08lX", (unsigned long)modeFault);
     }
     unsigned char ctrl = *(g_exeBase + CTRL_RVA);
     U64 r = 0;
     if (!InvokeArmedCaptureTool(world, 0x2D55C0, false, &r)) return r;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 srcBld = Q(world + TARGET_OFFSET);
-        if (!srcBld) return r;
+        if (!srcBld) __leave;
         if (!TwoStates_CheckBuildingControlAllowed(*(int*)srcBld, *(float*)(srcBld + 0x350), *(float*)(srcBld + 0x358),
                                                    Tr("переселение граждан из чужого здания", "relocating citizens from a foreign building")) ||
             !TwoStates_CheckBuildingControlAllowed(*(int*)g_depot, *(float*)(g_depot + 0x350), *(float*)(g_depot + 0x358),
                                                    Tr("переселение граждан в чужое здание", "relocating citizens into a foreign building")))
-            return r;
+            __leave;
         RouteMsg m;
         InitRouteMsg(m, ROUTE_WORKER_RELOCATE, mode, ctrl);
         if (!Ref_Building(srcBld, m.object) || !Ref_Building(g_depot, m.building)) {
             Refused(KindText(ROUTE_WORKER_RELOCATE), "a building");
-            return r;
+            __leave;
         }
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_WORKER_RELOCATE), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] worker_reloc_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
 
 U64 RouteTools_VehicleCopyTool(U64 world)
 {
-    unsigned char ctrl = *(g_exeBase + CTRL_RVA);
     U64 r = 0;
     if (!InvokeArmedCaptureTool(world, 0x2CD2E0, false, &r)) return r;
+    RouteMsg m;
+    const char* err = nullptr;
+    bool submit = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 srcVeh = Q(world + TARGET_OFFSET);
-        if (!srcVeh || !TwoStates_CheckVehicleControlAllowed((const BYTE*)g_depot, Tr("копирование расписания чужому транспорту", "copying schedule to a foreign vehicle")))
-            return r;
-        RouteMsg m;
-        InitRouteMsg(m, ROUTE_VEHICLE_COPY, 0, ctrl);
-        if (!Ref_Vehicle(srcVeh, m.object) || !Ref_Vehicle(g_depot, m.vehicle)) {
-            Refused(KindText(ROUTE_VEHICLE_COPY), "a vehicle");
-            return r;
+        if (srcVeh && srcVeh != g_depot &&
+            TwoStates_CheckVehicleControlAllowed((const BYTE*)g_depot, Tr("копирование расписания чужому транспорту", "copying schedule to a foreign vehicle"))) {
+            InitRouteMsg(m, ROUTE_VEHICLE_COPY);
+            if (!Ref_Vehicle(srcVeh, m.object) || !Ref_Vehicle(g_depot, m.vehicle)) {
+                err = "a vehicle";
+            } else {
+                submit = true;
+            }
         }
-        Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Refused(KindText(ROUTE_VEHICLE_COPY), "a fault while reading it");
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        err = "a fault while reading it";
     }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_copy_capture SEH fault 0x%08lX", (unsigned long)faultCode);
+    }
+    if (err) Refused(KindText(ROUTE_VEHICLE_COPY), err);
+    else if (submit) Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
     return r;
 }
 
@@ -713,34 +871,40 @@ U64 RouteTools_VehicleReplaceTool(U64 world)
 {
     U64 r = 0;
     if (!InvokeArmedCaptureTool(world, 0x2CF760, false, &r)) return r;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 srcVeh = Q(world + TARGET_OFFSET);
         const char* replDesc = Tr("замена чужого транспорта", "replacing foreign vehicle");
-        if (!srcVeh || !TwoStates_CheckVehicleControlAllowed((const BYTE*)srcVeh, replDesc)) return r;
+        if (!srcVeh || !TwoStates_CheckVehicleControlAllowed((const BYTE*)srcVeh, replDesc)) __leave;
         RouteMsg m;
         InitRouteMsg(m, ROUTE_VEHICLE_REPLACE);
         if (!Ref_Vehicle(srcVeh, m.object)) {
             Refused(KindText(ROUTE_VEHICLE_REPLACE), "the source vehicle");
-            return r;
+            __leave;
         }
         if (g_depotReturnTo == (U64)(g_exeBase + 0x2CFF44)) {
-            if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)g_depot, replDesc)) return r;
+            if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)g_depot, replDesc)) __leave;
             m.index = 0;
             if (!Ref_Vehicle(g_depot, m.vehicle)) {
                 Refused(KindText(ROUTE_VEHICLE_REPLACE), "the target vehicle");
-                return r;
+                __leave;
             }
         } else {
             m.index = 1;
             if (!Ref_Building(g_depot, m.building)) {
                 Refused(KindText(ROUTE_VEHICLE_REPLACE), "the target building");
-                return r;
+                __leave;
             }
         }
         *(U64*)(world + SELECTED_OFFSET) = 0;
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_VEHICLE_REPLACE), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_replace_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -749,17 +913,23 @@ U64 RouteTools_VehicleReplaceAutoTool(U64 world)
 {
     U64 r = 0;
     if (!InvokeArmedCaptureTool(world, 0x2D0160, false, &r)) return r;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
-        if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)g_depot, Tr("автозамена чужого транспорта", "auto-replacing foreign vehicle"))) return r;
+        if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)g_depot, Tr("автозамена чужого транспорта", "auto-replacing foreign vehicle"))) __leave;
         RouteMsg m;
         InitRouteMsg(m, ROUTE_VEHICLE_REPLACE_AUTO);
         if (!Ref_Vehicle(g_depot, m.vehicle)) {
             Refused(KindText(ROUTE_VEHICLE_REPLACE_AUTO), "the vehicle");
-            return r;
+            __leave;
         }
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_VEHICLE_REPLACE_AUTO), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_replace_auto_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -768,21 +938,27 @@ U64 RouteTools_VehicleToVehicleTool(U64 world)
 {
     U64 r = 0;
     if (!InvokeArmedCaptureTool(world, 0x2D3250, true, &r)) return r;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 srcVeh = Q(world + TARGET_OFFSET);
         if (!srcVeh ||
             !TwoStates_CheckVehicleControlAllowed((const BYTE*)srcVeh, Tr("погрузка чужого транспорта", "loading foreign vehicle")) ||
             !TwoStates_CheckVehicleControlAllowed((const BYTE*)g_markVehicle, Tr("погрузка на чужой транспорт", "loading onto a foreign vehicle")))
-            return r;
+            __leave;
         RouteMsg m;
         InitRouteMsg(m, ROUTE_VEHICLE_TO_VEHICLE);
         if (!Ref_Vehicle(srcVeh, m.object) || !Ref_Vehicle(g_markVehicle, m.vehicle)) {
             Refused(KindText(ROUTE_VEHICLE_TO_VEHICLE), "a vehicle");
-            return r;
+            __leave;
         }
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_VEHICLE_TO_VEHICLE), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_to_vehicle_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -791,19 +967,25 @@ U64 RouteTools_VehicleSendConstrTool(U64 world)
 {
     U64 r = 0;
     if (!InvokeArmedCaptureTool(world, 0x1F31D0, false, &r)) return r;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 srcVeh = Q(world + TARGET_OFFSET);
         if (!srcVeh || !TwoStates_CheckVehicleControlAllowed((const BYTE*)srcVeh, Tr("отправка чужой строительной техники", "dispatching foreign construction vehicle")))
-            return r;
+            __leave;
         RouteMsg m;
         InitRouteMsg(m, ROUTE_VEHICLE_SEND_CONSTR, *(int*)(world + 0xD348));
         if (!Ref_Vehicle(srcVeh, m.object) || !Ref_Building(g_depot, m.building)) {
             Refused(KindText(ROUTE_VEHICLE_SEND_CONSTR), "the vehicle or building");
-            return r;
+            __leave;
         }
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_VEHICLE_SEND_CONSTR), "a fault while reading it");
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_send_constr_capture SEH fault 0x%08lX", (unsigned long)faultCode);
     }
     return r;
 }
@@ -844,19 +1026,24 @@ static const char* ApplyStop(const RouteMsg& m, int* used)
     t_forcedBuilding = building;
     t_forcedNode = node;
     t_forcedUsed = 0;
-    bool faulted = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         ((ToolFn)(g_exeBase + kStopTools[m.kind]))(world);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        faulted = true;
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
     }
+    DiagLog_EndSafeSeh();
     t_forced = false;
     *used = t_forcedUsed;
     *(U64*)(world + TARGET_OFFSET) = own298;
     *(U64*)(world + WINDOW_OFFSET) = own2a0;
     *(U64*)(world + SELECTED_OFFSET) = own428;
     for (int i = 0; i < 3; i++) *(BYTE*)(world + kMenus[i]) = menus[i];
-    return faulted ? "the tool faulted" : nullptr;
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] stop_replay SEH fault 0x%08lX", (unsigned long)faultCode);
+        return "the tool faulted";
+    }
+    return nullptr;
 }
 
 // The copy line tool's click steps (2b4f69..2b4fd6).
@@ -873,13 +1060,19 @@ static const char* ApplyLineCopy(const RouteMsg& m, int* result)
     U64 lines = Q(world + LINES_OFFSET);
     if (!lines) return "no lines manager";
     *result = -1;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         ((LineTestFn)(g_exeBase + LINE_TEST))(world, vehicle, line, result, 0);
-        if (*result != -1) return nullptr;
+        if (*result != -1) __leave;
         bool home = Q(vehicle + 0x4F8) != 0 && ((HomeTestFn)(g_exeBase + LINE_HOME_TEST))(world, vehicle) != 0;
         ((LinePutFn)(g_exeBase + LINE_PUT))(lines, line, vehicle, 1, subject);
         if (home && m.ctrl) ((StartFn)(g_exeBase + LINE_START))(world, vehicle);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] line_copy_replay SEH fault 0x%08lX", (unsigned long)faultCode);
         return "the steps faulted";
     }
     return nullptr;
@@ -906,6 +1099,8 @@ static const char* ApplyDepot(const DepotMsg& m, unsigned* sent)
     for (unsigned i = 0; i < m.count; i++)
         if (!(list[i] = Ref_VehicleAt(m.vehicles[i]))) return "a vehicle is gone";
     *sent = 0;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         for (unsigned k = m.count; k-- > 0;) {
             U64 v = list[k];
@@ -942,10 +1137,30 @@ static const char* ApplyDepot(const DepotMsg& m, unsigned* sent)
             }
             ++*sent;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] depot_replay SEH fault 0x%08lX", (unsigned long)faultCode);
         return "the steps faulted";
     }
     return nullptr;
+}
+
+static DWORD ApplySquareRoadGuarded(U64 world, int index)
+{
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        typedef U64 (*SecondRoadFn)(U64, U64, U64);
+        ((SecondRoadFn)(g_exeBase + 0x3EE750))(world, (U64)(unsigned)index, 1);
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] square_road_replay SEH fault 0x%08lX", (unsigned long)faultCode);
+    }
+    return faultCode;
 }
 
 static const char* ApplySquareRoad(const RouteMsg& m)
@@ -961,13 +1176,7 @@ static const char* ApplySquareRoad(const RouteMsg& m)
     memcpy(keptCur, (const void*)(world + 0xF9C), 12);
     float* groupYaw = (float*)(g_exeBase + 0xA33DE0);
     float keptYaw = *groupYaw;
-    int keptBuildMode[4] = {
-        *(int*)(world + 0xB20),
-        *(int*)(world + 0xB24),
-        *(int*)(world + 0xB28),
-        *(int*)(world + 0xB2C),
-    };
-    BYTE keptDrag = *(BYTE*)(world + 0xD34C), keptPlan = *(BYTE*)(world + 0xF6DC);
+    BYTE keptPlan = *(BYTE*)(world + 0xF6DC);
     BYTE keptDown = *down, keptPress = *press, keptRPress = *rpress;
     U64 own428 = Q(world + SELECTED_OFFSET);
     BYTE menus[3];
@@ -988,12 +1197,6 @@ static const char* ApplySquareRoad(const RouteMsg& m)
     memcpy((void*)(world + 0xF9CC), m.posB, 12);
     memcpy((void*)(world + 0xF9C), m.posB, 12);
     if (m.object.list == 1) memcpy(groupYaw, &m.object.check, sizeof(float));
-    if (m.building.check == 0x424D4F44u) {
-        *(int*)(world + 0xB20) = (int)m.building.list;
-        *(int*)(world + 0xB24) = m.building.place;
-        *(int*)(world + 0xB28) = (int)m.node.list;
-        *(int*)(world + 0xB2C) = m.node.place;
-    }
     *(BYTE*)(world + 0xD34C) = 1;
     *(BYTE*)(world + 0xF6DC) = m.ctrl;
     *down = 0;
@@ -1001,18 +1204,12 @@ static const char* ApplySquareRoad(const RouteMsg& m)
     *rpress = 0;
     *(U64*)(world + SELECTED_OFFSET) = own428 ? own428 : (U64)g_standInTool;
     for (int i = 0; i < 3; i++) *(BYTE*)(world + kMenus[i]) = 0;
-    bool faulted = false;
-    __try {
-        typedef U64 (*SecondRoadFn)(U64, U64, U64);
-        ((SecondRoadFn)(g_exeBase + 0x3EE750))(world, (U64)(unsigned)m.index, 1);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        faulted = true;
+    DWORD faultCode = 0;
+    {
+        ScopedRouteBuildMode modeGuard(world, m);
+        faultCode = ApplySquareRoadGuarded(world, m.index);
     }
     *groupYaw = keptYaw;
-    *(int*)(world + 0xB20) = keptBuildMode[0];
-    *(int*)(world + 0xB24) = keptBuildMode[1];
-    *(int*)(world + 0xB28) = keptBuildMode[2];
-    *(int*)(world + 0xB2C) = keptBuildMode[3];
     memcpy((void*)(world + 0xF6C0), keptStart, 12);
     memcpy((void*)(world + 0xF9CC), keptEnd, 12);
     memcpy((void*)(world + 0xF9C), keptCur, 12);
@@ -1023,13 +1220,15 @@ static const char* ApplySquareRoad(const RouteMsg& m)
     *rpress = keptRPress;
     *(U64*)(world + SELECTED_OFFSET) = own428;
     for (int i = 0; i < 3; i++) *(BYTE*)(world + kMenus[i]) = menus[i];
-    return faulted ? "the tool faulted" : nullptr;
+    return faultCode ? "the tool faulted" : nullptr;
 }
 
 static const char* ApplyGoThere(const RouteMsg& m)
 {
     U64 v = Ref_VehicleAt(m.vehicle);
     if (!v) return "the vehicle is gone";
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         alignas(16) BYTE stopObj[0x200] = {};
         typedef void (*InitStopFn)(void*);
@@ -1047,9 +1246,13 @@ static const char* ApplyGoThere(const RouteMsg& m)
         ((AddStopFn)(g_exeBase + 0x21A5F0))(v + 0x638, stopObj);
         *(int*)(v + 0x698) = 0;
         *(BYTE*)(v + 0xD78) = 1;
-        ((DtorSubFn)(g_exeBase + 0x0F6520))(stopObj + 0xC8);
-        ((DtorSubFn)(g_exeBase + 0x0F6520))(stopObj);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ((DtorSubFn)(g_exeBase + CARGO_HALF_DTOR_RVA))(stopObj + 0xC8);
+        ((DtorSubFn)(g_exeBase + CARGO_HALF_DTOR_RVA))(stopObj);
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] go_there replay SEH fault 0x%08lX", (unsigned long)faultCode);
         return "the steps faulted";
     }
     return nullptr;
@@ -1068,17 +1271,22 @@ static const char* ApplyBojka(const RouteMsg& m)
     memcpy((void*)(world + 0xF9C), m.posA, 12);
     *press = 1;
     for (int i = 0; i < 3; i++) *(BYTE*)(world + kMenus[i]) = 0;
-    bool faulted = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         typedef U64 (*BojkaFn)(U64, U64);
         ((BojkaFn)(g_exeBase + 0x3E7610))(world, (U64)(unsigned)m.index);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        faulted = true;
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
     }
+    DiagLog_EndSafeSeh();
     memcpy((void*)(world + 0xF9C), keptCur, 12);
     *press = keptPress;
     for (int i = 0; i < 3; i++) *(BYTE*)(world + kMenus[i]) = menus[i];
-    return faulted ? "the tool faulted" : nullptr;
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] bojka_replay SEH fault 0x%08lX", (unsigned long)faultCode);
+        return "the tool faulted";
+    }
+    return nullptr;
 }
 
 static U64 FindNetworkNodeByPos(U64 world, const float pos[3], U64* outNet = nullptr)
@@ -1197,6 +1405,25 @@ bool RouteTools_SubmitSmokeJoinHub(const float nodePos[3])
                                 Tr("объединение узлов сети", "joining network nodes"));
 }
 
+bool RouteTools_SubmitSmokeGoThere(unsigned long long veh, const float targetPos[3])
+{
+    if (!veh || !targetPos || !g_exeBase || !Commands_Capturing() || !RouteTools_Ready()) return false;
+    RouteMsg m = {};
+    InitRouteMsg(m, ROUTE_GO_THERE, 0);
+    memcpy(m.posA, targetPos, 12);
+    bool okRef = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        okRef = Ref_Vehicle(veh, m.vehicle);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        okRef = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (!okRef) return false;
+    Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
+    return true;
+}
+
 static void SyncJunctionCopyIfOpen(U64 world, U64 liveHub, U64 stopNode, bool remove)
 {
     U64 copy = Q(world + TARGET_OFFSET);
@@ -1233,11 +1460,17 @@ static void UpdateMatchingHubWindowStatus(U64 world, U64 liveHub, U64 stopNode, 
 static const char* ApplyJoinHubStop(const RouteMsg& m)
 {
     U64 world = (U64)World();
+    const char* err = nullptr;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 firstNode = FindNetworkNodeByPos(world, m.posA);
         U64 stopNode = FindNetworkNodeByPos(world, m.posB);
         U64 hub = firstNode ? Q(firstNode + 0xC0) : 0;
-        if (!hub || !stopNode) return "the hub or stop is gone";
+        if (!hub || !stopNode) {
+            err = "the hub or stop is gone";
+            __leave;
+        }
         U64 beg = Q(hub + 0x88), end = Q(hub + 0x90);
         bool inHub = NodeInHubVector(stopNode, beg, end);
         typedef void (*RemoveFromHubFn)(U64 node, U64 hubVec);
@@ -1253,7 +1486,10 @@ static const char* ApplyJoinHubStop(const RouteMsg& m)
                 if (m.origin == g_origin) UpdateMatchingHubWindowStatus(world, hub, stopNode, true, ok);
             }
         } else {
-            if (IsOtherMultiNodeHub(stopNode, hub)) return "the stop belongs to another junction";
+            if (IsOtherMultiNodeHub(stopNode, hub)) {
+                err = "the stop belongs to another junction";
+                __leave;
+            }
             if (((CanJoinHubFn)(g_exeBase + 0x240230))(hub, stopNode) &&
                 ((HubDistFn)(g_exeBase + 0x240590))(hub, stopNode) <= *(float*)(g_exeBase + 0x951FDC)) {
                 U64 oldHub = Q(stopNode + 0xC0);
@@ -1267,10 +1503,14 @@ static const char* ApplyJoinHubStop(const RouteMsg& m)
                 *(U64*)(stopNode + 0xC0) = hub;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "the steps faulted";
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        err = "the steps faulted";
     }
-    return nullptr;
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] join_hub_stop_replay SEH fault 0x%08lX", (unsigned long)faultCode);
+    }
+    return err;
 }
 
 static bool IsLoopExtraNode(U64 seg, U64 node)
@@ -1304,13 +1544,107 @@ static void ApplyRoadOrPedJoinNodeUpdates(U64 world, U64 primaryNode, U64 second
     }
 }
 
-static const char* ApplyJoinHubSinglePass(U64 world, const float pos[3], bool* outDidLoopRemove)
+static int ResolvePreJoinSiteOwner(U64 e0, U64 e1, const float pos[3], int senderOwner, const char** outSrc)
+{
+    if (outSrc) *outSrc = "none";
+    if (!TwoStates_IsActive()) return 0;
+    const U64 edges[2] = { e0, e1 };
+    for (U64 edge : edges) {
+        U64 sitePtr = 0;
+        float bx = 0.0f, bz = 0.0f;
+        if (edge && SafeReadPod((const U64*)(edge + 0x138), &sitePtr) && IsPointerLikeX64(sitePtr) &&
+            SafeReadPod((const float*)(sitePtr + OBJ_POS_OFFSET), &bx) &&
+            SafeReadPod((const float*)(sitePtr + OBJ_POS_OFFSET + 8), &bz) &&
+            isfinite(bx) && isfinite(bz)) {
+            const int slot = TwoStates_GetBuildingOwnerSlot((const BYTE*)sitePtr);
+            if (slot == 1 || slot == 2) {
+                if (outSrc) *outSrc = "site";
+                return slot;
+            }
+        }
+    }
+    for (U64 edge : edges) {
+        U64 sitePtr = 0;
+        BYTE isPlanned = 0;
+        if (edge && SafeReadPod((const U64*)(edge + 0x138), &sitePtr) && sitePtr == 0 &&
+            SafeReadPod((const BYTE*)(edge + 0x140), &isPlanned) && isPlanned != 0) {
+            const int plannedOwner = RoadSync_GetPlannedSegmentOwner((__int64)edge);
+            if (plannedOwner == 1 || plannedOwner == 2) {
+                if (outSrc) *outSrc = "planned";
+                return plannedOwner;
+            }
+        }
+    }
+    if (senderOwner == 1 || senderOwner == 2) {
+        if (outSrc) *outSrc = "sender";
+        return senderOwner;
+    }
+    const int zone = TwoStates_GetZoneAt(pos[0], pos[2]);
+    if (zone == 1 || zone == 2) {
+        if (outSrc) *outSrc = "zone";
+        return zone;
+    }
+    return 0;
+}
+
+static void PreserveMergedSiteOwner(U64 net, int preservedOwner, U64* outSitePtr)
+{
+    if (outSitePtr) *outSitePtr = 0;
+    if (!net) return;
+    U64 segBeg = 0, segEnd = 0;
+    if (!SafeReadPod((const U64*)(net + 0x2B0), &segBeg) ||
+        !SafeReadPod((const U64*)(net + 0x2B8), &segEnd) ||
+        !segBeg || segEnd <= segBeg) {
+        return;
+    }
+    U64 lastSeg = 0;
+    if (!SafeReadPod((const U64*)(segEnd - 8), &lastSeg) || !lastSeg) return;
+    U64 sitePtr = 0;
+    if (!SafeReadPod((const U64*)(lastSeg + 0x138), &sitePtr)) return;
+    if (outSitePtr) *outSitePtr = sitePtr;
+    if (!TwoStates_IsActive() || (preservedOwner != 1 && preservedOwner != 2)) return;
+    if (sitePtr == 0) {
+        BYTE isPlanned = 0;
+        if (SafeReadPod((const BYTE*)(lastSeg + 0x140), &isPlanned) && isPlanned != 0) {
+            RoadSync_RegisterPlannedSegmentOwner((__int64)lastSeg, preservedOwner);
+        }
+        return;
+    }
+    float bx = 0.0f, bz = 0.0f;
+    if (IsPointerLikeX64(sitePtr) &&
+        SafeReadPod((const float*)(sitePtr + OBJ_POS_OFFSET), &bx) &&
+        SafeReadPod((const float*)(sitePtr + OBJ_POS_OFFSET + 8), &bz) &&
+        isfinite(bx) && isfinite(bz)) {
+        TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(bx, bz), preservedOwner);
+    }
+}
+
+struct JoinHubOutcome {
+    const char* netKind;
+    bool joined;
+    bool didLoop;
+    int owner;
+    const char* ownerSrc;
+    U64 sitePtr;
+};
+
+static const char* ClassifyJoinNetKind(U64 world, U64 net)
+{
+    if (net == Q(world + 0xF840)) return "road";
+    if (net == Q(world + 0xFA08)) return "ped";
+    if (net == Q(world + 0xF9A8)) return "rail";
+    return "other";
+}
+
+static const char* ApplyJoinHubSinglePass(U64 world, const float pos[3], int senderOwner,
+                                          bool* outDidLoopRemove, JoinHubOutcome* outOutcome)
 {
     if (outDidLoopRemove) *outDidLoopRemove = false;
     U64 net = 0;
     U64 node = FindNetworkNodeByPos(world, pos, &net);
     if (!node || !net) return "the node is gone";
     if (!JoinNodeCanBeJoined(node)) return "node cannot be joined";
+    if (outOutcome) outOutcome->netKind = ClassifyJoinNetKind(world, net);
     U64 eBeg = Q(node + 0x28);
     U64 e0 = Q(eBeg), e1 = Q(eBeg + 8);
     int idx0 = -1, idx1 = -1;
@@ -1328,11 +1662,18 @@ static const char* ApplyJoinHubSinglePass(U64 world, const float pos[3], bool* o
         typedef void (*RemoveLoopSegFn)(U64 netPtr, U64 seg);
         if (g_exeBase[0x567A10] != 0) ((RemoveLoopSegFn)(g_exeBase + 0x567A10))(net, e0);
         if (outDidLoopRemove) *outDidLoopRemove = true;
+        if (outOutcome) outOutcome->didLoop = true;
         return nullptr;
     }
 
     int lo = idx0 < idx1 ? idx0 : idx1;
     int hi = idx0 < idx1 ? idx1 : idx0;
+    const char* ownerSrc = "none";
+    const int preservedOwner = ResolvePreJoinSiteOwner(e0, e1, pos, senderOwner, &ownerSrc);
+    if (outOutcome) {
+        outOutcome->owner = preservedOwner;
+        outOutcome->ownerSrc = ownerSrc;
+    }
     typedef unsigned char (*JoinEdgesFn)(U64 netPtr, int firstIdx, int secondIdx, unsigned char zero);
 
     // Exact match to SOVIET64.exe v1.2.0.9 0x3E93E6..0x3E9593:
@@ -1342,6 +1683,12 @@ static const char* ApplyJoinHubSinglePass(U64 world, const float pos[3], bool* o
         unsigned char joined = (g_exeBase[0x564AF0] != 0)
             ? ((JoinEdgesFn)(g_exeBase + 0x564AF0))(net, lo, hi, 0) : 0;
         if (joined) {
+            U64 mergedSite = 0;
+            PreserveMergedSiteOwner(net, preservedOwner, &mergedSite);
+            if (outOutcome) {
+                outOutcome->joined = true;
+                outOutcome->sitePtr = mergedSite;
+            }
             U64 segBeg = Q(net + 0x2B0), segEnd = Q(net + 0x2B8);
             if (segBeg && segEnd > segBeg) {
                 U64 lastSeg = Q(segEnd - 8);
@@ -1358,30 +1705,75 @@ static const char* ApplyJoinHubSinglePass(U64 world, const float pos[3], bool* o
         return nullptr;
     }
 
-    if (g_exeBase[0x564AF0] != 0) ((JoinEdgesFn)(g_exeBase + 0x564AF0))(net, lo, hi, 0);
+    unsigned char joined = (g_exeBase[0x564AF0] != 0)
+        ? ((JoinEdgesFn)(g_exeBase + 0x564AF0))(net, lo, hi, 0) : 0;
+    if (joined) {
+        U64 mergedSite = 0;
+        PreserveMergedSiteOwner(net, preservedOwner, &mergedSite);
+        if (outOutcome) {
+            outOutcome->joined = true;
+            outOutcome->sitePtr = mergedSite;
+        }
+    }
     if (net == Q(world + 0xF9A8) && g_exeBase[0x577A10] != 0) {
         ((void (*)(U64))(g_exeBase + 0x577A10))(Q(world + 0xF9A8));
     }
     return nullptr;
 }
 
+static const char* ApplyJoinHubGuarded(U64 world, const RouteMsg& m, int senderOwner)
+{
+    const char* err = nullptr;
+    DWORD faultCode = 0;
+    JoinHubOutcome outcome = { "other", false, false, 0, "none", 0 };
+    DiagLog_BeginSafeSeh();
+    __try {
+        bool didLoopRemove = false;
+        err = ApplyJoinHubSinglePass(world, m.posA, senderOwner, &didLoopRemove, &outcome);
+        // 0x3E93CC..0x3E93DC: when invoked with a2 != 0 and a loop segment was removed,
+        // the game runs one recursive pass (a2 = 0) to join any remaining seam at the same point.
+        if (!err && didLoopRemove && m.index != 0) {
+            bool secondLoop = false;
+            JoinHubOutcome secondOutcome = outcome;
+            if (ApplyJoinHubSinglePass(world, m.posA, senderOwner, &secondLoop, &secondOutcome) == nullptr) {
+                secondOutcome.didLoop = true;
+                outcome = secondOutcome;
+            }
+        }
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        err = "the steps faulted";
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] join_hub replay SEH fault 0x%08lX at (%.1f,%.1f,%.1f)",
+                       (unsigned long)faultCode, m.posA[0], m.posA[1], m.posA[2]);
+    } else if (!err) {
+        int bmod[4] = {};
+        BYTE autoVal = 0;
+        (void)SafeReadPod((const int*)(world + BUILD_MODE_RUB_OFFSET), &bmod[0]);
+        (void)SafeReadPod((const int*)(world + BUILD_MODE_USD_OFFSET), &bmod[1]);
+        (void)SafeReadPod((const int*)(world + BUILD_MODE_B00_OFFSET), &bmod[2]);
+        (void)SafeReadPod((const int*)(world + BUILD_MODE_B04_OFFSET), &bmod[3]);
+        (void)SafeReadPod((const BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET), &autoVal);
+        DiagLog_Printf("INFO",
+                       "[ROUTE] join_hub net=%s joined=%d loop=%d bmod=%d/%d/%d/%d auto=%u owner=%d(src=%s) site=%llX pos=(%.1f,%.1f)",
+                       outcome.netKind, outcome.joined ? 1 : 0, outcome.didLoop ? 1 : 0,
+                       bmod[0], bmod[1], bmod[2], bmod[3], autoVal ? 1u : 0u,
+                       outcome.owner, outcome.ownerSrc, (unsigned long long)outcome.sitePtr,
+                       m.posA[0], m.posA[2]);
+    }
+    return err;
+}
+
 static const char* ApplyJoinHub(const RouteMsg& m)
 {
     U64 world = (U64)World();
-    __try {
-        bool didLoopRemove = false;
-        const char* err = ApplyJoinHubSinglePass(world, m.posA, &didLoopRemove);
-        if (err) return err;
-        // 0x3E93CC..0x3E93DC: when invoked with a2 != 0 and a loop segment was removed,
-        // the game runs one recursive pass (a2 = 0) to join any remaining seam at the same point.
-        if (didLoopRemove && m.index != 0) {
-            bool secondLoop = false;
-            (void)ApplyJoinHubSinglePass(world, m.posA, &secondLoop);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "the steps faulted";
-    }
-    return nullptr;
+    const int senderOwner = (m.vehicle.check == kRouteAutoSearchMagic) ? m.vehicle.place : 0;
+    // Temporarily mirror sender's BuildMode (world+0xB20..0xB2C) and autoSearchOffices (world+0xC838)
+    // because JoinEdges (0x564AF0 -> 0x2F68C0 -> 0x2F6960) initializes a merged construction site's
+    // paidRub/paidUsd (+0x608/+0x609) and auto-start (+0x879) from those world globals.
+    ScopedRouteBuildMode modeGuard(world, m);
+    return ApplyJoinHubGuarded(world, m, senderOwner);
 }
 
 static const char* ApplyWorkerRelocate(const RouteMsg& m)
@@ -1389,6 +1781,8 @@ static const char* ApplyWorkerRelocate(const RouteMsg& m)
     U64 world = (U64)World();
     U64 srcBld = Ref_BuildingAt(m.object), dstBld = Ref_BuildingAt(m.building);
     if (!srcBld || !dstBld) return "a building is gone";
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 cBeg = Q(dstBld + 0xBC0), cEnd = Q(dstBld + 0xBC8);
         int currentIndependent = 0;
@@ -1428,7 +1822,11 @@ static const char* ApplyWorkerRelocate(const RouteMsg& m)
             for (int i = 0; i < limit; i++)
                 ((RelocWorkerFn)(g_exeBase + 0x87DDD0))(world, srcBld, dstBld, 0, edu);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] worker_relocate_replay SEH fault 0x%08lX", (unsigned long)faultCode);
         return "the steps faulted";
     }
     return nullptr;
@@ -1439,68 +1837,86 @@ static const char* ApplyVehicleCopy(const RouteMsg& m)
     U64 world = (U64)World();
     U64 srcVeh = Ref_VehicleAt(m.object), dstVeh = Ref_VehicleAt(m.vehicle);
     if (!srcVeh || !dstVeh) return "a vehicle is gone";
+    if (srcVeh == dstVeh) {
+        DiagLog_Printf("INFO", "[ROUTE] veh_copy src=#%d dst=#%d n=0 depotStop=0 self=1",
+                       m.object.place, m.vehicle.place);
+        return nullptr;
+    }
+    DWORD faultCode = 0;
+    U64 copiedN = 0;
+    U64 savedDepotStop = 0;
+    DiagLog_BeginSafeSeh();
     __try {
-        if (Q(srcVeh + 0x1C28)) {
-            U64 lines = Q(world + LINES_OFFSET);
-            if (lines) ((LinePutFn)(g_exeBase + LINE_PUT))(lines, Q(srcVeh + 0x1C28), dstVeh, 1, srcVeh);
-        } else {
-            typedef void (*CopySchedFn)(U64 dst638, U64 src638);
-            typedef void (*PushPtrFn)(U64 vec, const U64* ptr);
-            typedef void (*UpdateVehFn)(U64 world, U64 veh);
-            typedef void (*ClearStopsFn)(U64 veh638);
-            typedef void (*CopyFieldFn)(U64 dst, U64 src);
-            ((CopySchedFn)(g_exeBase + 0x219C00))(dstVeh + 0x638, srcVeh + 0x638);
-            *(U64*)(dstVeh + 0x688) = *(U64*)(dstVeh + 0x680);
-            U64 n = (Q(srcVeh + 0x688) - Q(srcVeh + 0x680)) >> 3;
-            if (*(BYTE*)(srcVeh + 0x5FD) && n > 0) n--;
-            for (U64 i = 0; i < n; i++) {
-                U64 stopPtr = Q(Q(srcVeh + 0x680) + i * 8);
-                ((PushPtrFn)(g_exeBase + 0x054960))(dstVeh + 0x680, &stopPtr);
-            }
-            if (*(BYTE*)(dstVeh + 0x5FD) && Q(dstVeh + 0x600)) {
-                U64 depPtr = Q(dstVeh + 0x600);
-                ((PushPtrFn)(g_exeBase + 0x054960))(dstVeh + 0x680, &depPtr);
-            }
-            ((UpdateVehFn)(g_exeBase + 0x46ED00))(world, dstVeh);
-            *(int*)(dstVeh + 0x698) = *(int*)(srcVeh + 0x698);
-            *(BYTE*)(dstVeh + 0xD78) = 1;
-            *(U64*)(dstVeh + 0x728) = *(U64*)(srcVeh + 0x728);
-            *(unsigned*)(dstVeh + 0x730) = *(unsigned*)(srcVeh + 0x730);
-            U64 bld = Q(srcVeh + 0x4F0);
-            U64 btype = bld ? Q(bld + 0x318) : 0;
-            int bkind = btype ? *(int*)(btype + 0x368) : -1;
-            if (bkind == 0x26 || bkind == 0x2B || bkind == 0x16) {
-                ((ClearStopsFn)(g_exeBase + 0x21A4A0))(dstVeh + 0x638);
-                *(U64*)(dstVeh + 0x688) = *(U64*)(dstVeh + 0x680);
-                *(int*)(dstVeh + 0x698) = 0;
-            }
-            if (Q(dstVeh + 0x4F0) && Q(srcVeh + 0x4F0)) {
-                U64 dType = Q(Q(dstVeh + 0x4F0) + 0x318), sType = Q(Q(srcVeh + 0x4F0) + 0x318);
-                if (dType && sType && *(int*)(dType + 0x368) == 2 && *(int*)(sType + 0x368) == 2) {
-                    for (U64 p = Q(srcVeh + 0x488); p < Q(srcVeh + 0x490); p += 8) {
-                        U64 item = Q(p);
-                        if (item) *(U64*)(item + 0x48) = dstVeh;
-                    }
-                    ((CopyFieldFn)(g_exeBase + 0x1FBA40))(dstVeh + 0x488, srcVeh + 0x488);
-                    *(U64*)(srcVeh + 0x490) = *(U64*)(srcVeh + 0x488);
-                    if (Q(dstVeh + 0x490) != Q(dstVeh + 0x488)) {
-                        U64 first = Q(Q(dstVeh + 0x488));
-                        ((void (*)(U64, U64, int, U64))(g_exeBase + 0x6AFAC0))(dstVeh, first, -1, 0);
-                    }
-                    *(int*)(srcVeh + 0x50C) = 3;
-                }
-            }
-            *(BYTE*)(dstVeh + 0x1BC3) = *(BYTE*)(srcVeh + 0x1BC3);
-            *(BYTE*)(dstVeh + 0x1BC1) = *(BYTE*)(srcVeh + 0x1BC1);
-            *(BYTE*)(dstVeh + 0x1BC2) = *(BYTE*)(srcVeh + 0x1BC2);
-            *(unsigned*)(dstVeh + 0x1740) = *(unsigned*)(srcVeh + 0x1740);
-            ((void (*)(U64, U64))(g_exeBase + 0x6AF210))(dstVeh, srcVeh);
+        // Exact match to SOVIET64.exe v1.2.0.9 VehicleCopyTool (0x2CD416..0x2CDA56):
+        // 0x219C00 = vector<void*>::resize(dst+0x680, n)
+        // 0x46ED00 = vector<CargoRec>::resize(dst+0x638, n)
+        // 0x6AF210 = InitStopDefaults(dstVeh, &dstStops[i])
+        // 0x1FBA40 = CargoHalf::operator=(dstHalf, srcHalf)
+        typedef void (*ResizePtrVecFn)(U64 vec680, U64 count);
+        typedef void (*ResizeStopVecFn)(U64 vec638, U64 count);
+        typedef void (*InitStopDefFn)(U64 veh, U64 stopRec);
+        typedef void (*CopyHalfFn)(U64 dstHalf, U64 srcHalf);
+        typedef void (*PushPtrFn)(U64 vec, const U64* ptr);
+        typedef void (*InitStopObjFn)(void*);
+        typedef void (*AddStopObjFn)(U64 vec638, void* stopObj);
+        typedef void (*DtorHalfFn)(void*);
+
+        if (*(BYTE*)(dstVeh + 0x5FD)) {
+            U64 dBeg = Q(dstVeh + 0x680), dEnd = Q(dstVeh + 0x688);
+            if (dBeg && dEnd > dBeg) savedDepotStop = Q(dEnd - 8);
         }
-        if (m.ctrl && Q(dstVeh + 0x4F8) != 0 && ((HomeTestFn)(g_exeBase + LINE_HOME_TEST))(world, dstVeh) != 0)
-            ((StartFn)(g_exeBase + LINE_START))(world, dstVeh);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+
+        U64 sBeg = Q(srcVeh + 0x680), sEnd = Q(srcVeh + 0x688);
+        U64 n = (sBeg && sEnd >= sBeg) ? ((sEnd - sBeg) >> 3) : 0;
+        U64 sRecBeg = Q(srcVeh + 0x638), sRecEnd = Q(srcVeh + 0x640);
+        U64 nRec = (sRecBeg && sRecEnd >= sRecBeg) ? ((sRecEnd - sRecBeg) / 0x198ULL) : 0;
+        if (nRec < n) n = nRec;
+        if (*(BYTE*)(srcVeh + 0x5FD) && n > 0) n--;
+        copiedN = n;
+
+        ((ResizePtrVecFn)(g_exeBase + 0x219C00))(dstVeh + 0x680, n);
+        ((ResizeStopVecFn)(g_exeBase + 0x46ED00))(dstVeh + 0x638, n);
+        for (U64 i = 0; i < n; i++) {
+            *(U64*)(Q(dstVeh + 0x680) + i * 8) = Q(Q(srcVeh + 0x680) + i * 8);
+            U64 dstRec = Q(dstVeh + 0x638) + i * 0x198;
+            U64 srcRec = Q(srcVeh + 0x638) + i * 0x198;
+            ((InitStopDefFn)(g_exeBase + 0x6AF210))(dstVeh, dstRec);
+            ((CopyHalfFn)(g_exeBase + 0x1FBA40))(dstRec, srcRec);
+            ((CopyHalfFn)(g_exeBase + 0x1FBA40))(dstRec + 0xC8, srcRec + 0xC8);
+            *(U64*)(dstRec + 0x190) = Q(srcRec + 0x190);
+        }
+        if (*(int*)(dstVeh + 0x698) >= (int)n) {
+            *(int*)(dstVeh + 0x698) = (int)n - 1;
+        }
+        if (savedDepotStop != 0) {
+            *(BYTE*)(dstVeh + 0x5FD) = 1;
+            *(U64*)(dstVeh + 0x5E8) = 0;
+            ((PushPtrFn)(g_exeBase + 0x054960))(dstVeh + 0x680, &savedDepotStop);
+            alignas(16) BYTE stopObj[0x200] = {};
+            ((InitStopObjFn)(g_exeBase + 0x169D80))(stopObj);
+            *(U64*)(stopObj + 0x190) = 0;
+            ((AddStopObjFn)(g_exeBase + 0x21A5F0))(dstVeh + 0x638, stopObj);
+            U64 dBeg = Q(dstVeh + 0x680), dEnd = Q(dstVeh + 0x688);
+            U64 dCount = (dBeg && dEnd >= dBeg) ? ((dEnd - dBeg) >> 3) : 0;
+            *(int*)(dstVeh + 0x698) = (int)dCount - 1;
+            *(BYTE*)(dstVeh + 0xD78) = 1;
+            *(BYTE*)(dstVeh + 0xD79) = 1;
+            ((DtorHalfFn)(g_exeBase + CARGO_HALF_DTOR_RVA))(stopObj + 0xC8);
+            ((DtorHalfFn)(g_exeBase + CARGO_HALF_DTOR_RVA))(stopObj);
+        } else {
+            *(BYTE*)(dstVeh + 0x5FD) = 0;
+        }
+        U64 lines = Q(world + LINES_OFFSET);
+        if (lines) ((LinePutFn)(g_exeBase + LINE_PUT))(lines, Q(srcVeh + 0x650), dstVeh, 0, 0);
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_copy replay SEH fault 0x%08lX", (unsigned long)faultCode);
         return "the steps faulted";
     }
+    DiagLog_Printf("INFO", "[ROUTE] veh_copy src=#%d dst=#%d n=%llu depotStop=%d self=0",
+                   m.object.place, m.vehicle.place, (unsigned long long)copiedN, savedDepotStop != 0 ? 1 : 0);
     return nullptr;
 }
 
@@ -1510,10 +1926,16 @@ static const char* ApplyVehicleReplace(const RouteMsg& m)
     U64 srcVeh = Ref_VehicleAt(m.object);
     if (!srcVeh) return "the source vehicle is gone";
     int oldOwner = TwoStates_GetVehicleOwner(*(const int*)(srcVeh + VEH_ID_OFFSET), (const BYTE*)srcVeh);
+    const char* err = nullptr;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         if (m.index == 0) {
             U64 dstVeh = Ref_VehicleAt(m.vehicle);
-            if (!dstVeh) return "the target vehicle is gone";
+            if (!dstVeh) {
+                err = "the target vehicle is gone";
+                __leave;
+            }
             typedef unsigned char (*CanReplaceVehFn)(U64 world, U64 src, U64 dst, U64 zero);
             typedef unsigned char (*DoReplaceVehFn)(U64 world, U64 src, U64 dst, unsigned char one);
             if (((CanReplaceVehFn)(g_exeBase + 0x1C33C0))(world, srcVeh, dstVeh, 0)) {
@@ -1524,7 +1946,10 @@ static const char* ApplyVehicleReplace(const RouteMsg& m)
             }
         } else {
             U64 dstBld = Ref_BuildingAt(m.building);
-            if (!dstBld) return "the target building is gone";
+            if (!dstBld) {
+                err = "the target building is gone";
+                __leave;
+            }
             typedef unsigned char (*DoReplaceBldFn)(U64 world, U64 src, U64 dst);
             int vehBefore = g_exeBase ? (int)SafeCountStdVector(g_exeBase + VEC_VEHICLES_BEGIN_RVA, sizeof(void*)) : 0;
             ((DoReplaceBldFn)(g_exeBase + 0x1C3A50))(world, srcVeh, dstBld);
@@ -1536,10 +1961,14 @@ static const char* ApplyVehicleReplace(const RouteMsg& m)
                 }
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "the steps faulted";
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        err = "the steps faulted";
     }
-    return nullptr;
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_replace_replay SEH fault 0x%08lX", (unsigned long)faultCode);
+    }
+    return err;
 }
 
 static const char* ApplyVehicleReplaceAuto(const RouteMsg& m)
@@ -1547,9 +1976,15 @@ static const char* ApplyVehicleReplaceAuto(const RouteMsg& m)
     U64 world = (U64)World();
     U64 dstVeh = Ref_VehicleAt(m.vehicle);
     if (!dstVeh) return "the vehicle is gone";
+    const char* err = nullptr;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 mgr = Q(world + 0xD4E0);
-        if (!mgr) return "no auto-replace manager";
+        if (!mgr) {
+            err = "no auto-replace manager";
+            __leave;
+        }
         typedef unsigned char (*AutoRepFn)(U64 mgr, U64 veh);
         if (((AutoRepFn)(g_exeBase + 0x63BEE0))(mgr, dstVeh)) {
             U64 beg = Q(mgr + 0x40), end = Q(mgr + 0x48);
@@ -1565,10 +2000,14 @@ static const char* ApplyVehicleReplaceAuto(const RouteMsg& m)
             }
             *(BYTE*)(dstVeh + 0x1BC4) = 1;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "the steps faulted";
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        err = "the steps faulted";
     }
-    return nullptr;
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_replace_auto_replay SEH fault 0x%08lX", (unsigned long)faultCode);
+    }
+    return err;
 }
 
 static const char* ApplyVehicleToVehicle(const RouteMsg& m)
@@ -1576,13 +2015,19 @@ static const char* ApplyVehicleToVehicle(const RouteMsg& m)
     U64 world = (U64)World();
     U64 srcVeh = Ref_VehicleAt(m.object), dstVeh = Ref_VehicleAt(m.vehicle);
     if (!srcVeh || !dstVeh) return "a vehicle is gone";
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         typedef unsigned char (*LoadVehOntoVehFn)(U64 dst, U64 src, unsigned char one);
         if (((LoadVehOntoVehFn)(g_exeBase + 0x6BCDE0))(dstVeh, srcVeh, 1) && m.origin == g_origin) {
             *(U64*)(world + SELECTED_OFFSET) = 0;
             *(BYTE*)(world + 0xFEC) = 1;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_to_vehicle_replay SEH fault 0x%08lX", (unsigned long)faultCode);
         return "the steps faulted";
     }
     return nullptr;
@@ -1594,9 +2039,15 @@ static const char* ApplyVehicleSendConstr(const RouteMsg& m)
     U64 r15 = Ref_VehicleAt(m.object);
     U64 r13 = Ref_BuildingAt(m.building);
     if (!r15 || !r13) return "the vehicle or building is gone";
+    const char* err = nullptr;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 r12 = Q(r15 + 0x4F0);
-        if (!r12) return "no construction office";
+        if (!r12) {
+            err = "no construction office";
+            __leave;
+        }
         U64 vtype = Q(r15 + 0x1748);
         bool isMechanism = vtype && *(int*)(vtype + 0x8650) == 0x12;
         bool zeroSpeed = vtype && *(float*)(vtype + 0x8674) <= 0.0f;
@@ -1608,7 +2059,7 @@ static const char* ApplyVehicleSendConstr(const RouteMsg& m)
             typedef void (*FreeVecFn)(U64 ptr, U64 count, U64 elemSize);
             void* vptr = ((CollectCarriersFn)(g_exeBase + 0x16DD70))(world, vec, r12 + 0xC70, 1);
             carrier = ((PickCarrierFn)(g_exeBase + 0x16E630))(world, r15, vptr, 1);
-            if (vec[0]) ((FreeVecFn)(g_exeBase + 0x001A90))(vec[0], (vec[2] - vec[0]) >> 3, 8);
+            if (vec[0]) ((FreeVecFn)(g_exeBase + RVA_STD_DEALLOCATE))(vec[0], (vec[2] - vec[0]) >> 3, 8);
         }
         if (r13 == r12) {
             bool done = false;
@@ -1660,10 +2111,14 @@ static const char* ApplyVehicleSendConstr(const RouteMsg& m)
             }
             if (ok && m.origin == g_origin) *(U64*)(world + TARGET_OFFSET) = 0;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "the steps faulted";
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        err = "the steps faulted";
     }
-    return nullptr;
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[ROUTE] vehicle_send_constr_replay SEH fault 0x%08lX", (unsigned long)faultCode);
+    }
+    return err;
 }
 
 bool RouteTools_ApplyCommand(const void* data, size_t size)

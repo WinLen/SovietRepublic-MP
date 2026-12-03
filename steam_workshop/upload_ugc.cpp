@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed Join Two Segments crash (0x5AA0BF/0x59F082 exact ABI, 0x50 net table stride & vehicle/blocker guard), fixed road sign placement/toggle DESYNC: networks (cursor2 world+0xFA8 sync), and expanded live E2E road/sign tests.",
+                "v%s (Protocol %d) - Fixed CargoSettings/ApplyGoThere/ApplyVehicleCopy silent crashes (0x124C10 + memset), fixed CALL_ADD_BORDER_STOP r14 crash (AV 0x265) & SafeSEH guards, fixed ROUTE_JOIN_HUB money/bld-storage desyncs & BuildMode/TwoStates owner sync, added 64KB block-level Delta Save Sync + 4MB ACK window + Steam P2P 64KB bulk mode (up to 5x faster resync/rejoin), and hardened diag_log UEF/VEH/terminate crash capture.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

@@ -649,16 +649,23 @@ static const char* Rebuild(const GameCallMsg& m, U64* a)
 }
 
 static bool g_skipDepotRowCouple = false;
+static volatile LONG g_borderStopBadWinLogs = 0;
 
 bool GameCalls_IsDepotRowSelfDrop(unsigned long long dragged, unsigned long long hoveredResolved,
                                   unsigned long long hoveredRaw, unsigned long long rowHead)
 {
     if (!dragged) return false;
     if (dragged == hoveredResolved || dragged == hoveredRaw || dragged == rowHead) return true;
-    __try {
-        if (hoveredResolved && *(U64*)(hoveredResolved + VEH_PARENT_PTR_OFFSET) == dragged) return true;
-        if (hoveredRaw && *(U64*)(hoveredRaw + VEH_PARENT_PTR_OFFSET) == dragged) return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    U64 parent = 0;
+    if (IsPointerLikeX64(hoveredResolved) &&
+        SafeReadPod((const U64*)(hoveredResolved + VEH_PARENT_PTR_OFFSET), &parent) &&
+        parent == dragged) {
+        return true;
+    }
+    if (IsPointerLikeX64(hoveredRaw) &&
+        SafeReadPod((const U64*)(hoveredRaw + VEH_PARENT_PTR_OFFSET), &parent) &&
+        parent == dragged) {
+        return true;
     }
     return false;
 }
@@ -765,6 +772,8 @@ static void DetachSingleMechFromCarrier(U64 carrier, U64 mech)
 static void RecoverOrphanedCarrierMechanisms(U64 veh)
 {
     if (!IsPointerLikeX64(veh)) return;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         U64 carrier = *(U64*)(veh + VEH_LINK_PTR_OFFSET);
         if (carrier) {
@@ -793,7 +802,12 @@ static void RecoverOrphanedCarrierMechanisms(U64 veh)
                 }
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[GAME_CALL] carrier_recover_seh veh=%llX SEH fault 0x%08lX",
+                       (unsigned long long)veh, (unsigned long)faultCode);
     }
 }
 
@@ -836,6 +850,7 @@ void GameCalls_ResetSessionState()
     g_hasDenominationStep = false;
     g_lastDenominationStep = 0;
     g_skipDepotRowCouple = false;
+    InterlockedExchange(&g_borderStopBadWinLogs, 0);
     g_testSpaceHasReentryFn = nullptr;
     g_testSpaceSetupReentryFn = nullptr;
     g_testSpaceSetupDeorbitFn = nullptr;
@@ -1794,18 +1809,30 @@ static bool CheckTwoStatesArgsAllowed(const GameCallMsg& m, const U64* args)
 
 static void PrepareUiSpecialCapture(const GameCallSite& s, const U64* a)
 {
-    __try {
-        if (s.special == CALL_DELETE_LINE && a[1]) {
-            *(BYTE*)(a[1] + 1) = 1;
-        } else if (s.special == CALL_ADD_BORDER_STOP && a[0] && a[3]) {
-            if (*(const BYTE*)(a[0] + VEH_CUSTOM_LINE_FLAG_OFF) == 0)
-                *(int*)(a[3] + 0x264) = -1;
-        } else if (s.special == CALL_RELEASE_VEHICLE && a[0]) {
-            U64 vType = Q(a[0] + VEH_TYPE_PTR_OFFSET);
-            if (vType && *(const int*)(vType + VEH_TYPE_CATEGORY_OFFSET) == 6)
-                *(BYTE*)(a[0] + VEH_CABLEWAY_START_FLAG_OFF) = 0;
+    if (s.special == CALL_DELETE_LINE && IsPointerLikeX64(a[1])) {
+        const BYTE one = 1;
+        SafeWritePod((BYTE*)(a[1] + 1), one);
+    } else if (s.special == CALL_ADD_BORDER_STOP && IsPointerLikeX64(a[0])) {
+        if (IsPointerLikeX64(a[3])) {
+            BYTE customLine = 1;
+            if (SafeReadPod((const BYTE*)(a[0] + VEH_CUSTOM_LINE_FLAG_OFF), &customLine) && customLine == 0) {
+                const int negOne = -1;
+                SafeWritePod((int*)(a[3] + 0x264), negOne);
+            }
+        } else if (a[3] != 0) {
+            if (InterlockedIncrement(&g_borderStopBadWinLogs) <= 8) {
+                DiagLog_Printf("WARN", "[GAME_CALL] border_stop_bad_win site=0x%X veh=%llX a3=%llX",
+                               s.site, (unsigned long long)a[0], (unsigned long long)a[3]);
+            }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } else if (s.special == CALL_RELEASE_VEHICLE && IsPointerLikeX64(a[0])) {
+        U64 vType = 0;
+        int cat = 0;
+        if (SafeReadPod((const U64*)(a[0] + VEH_TYPE_PTR_OFFSET), &vType) && IsPointerLikeX64(vType) &&
+            SafeReadPod((const int*)(vType + VEH_TYPE_CATEGORY_OFFSET), &cat) && cat == 6) {
+            const BYTE zero = 0;
+            SafeWritePod((BYTE*)(a[0] + VEH_CABLEWAY_START_FLAG_OFF), zero);
+        }
     }
 }
 
@@ -1868,8 +1895,9 @@ static bool HandleWaitingLobbyBlock(const GameCallSite& s, const U64* a, uintptr
                        (NativeMenu_IsHostOnNextLoad() && SaveSync_GetState() != SESSION_IDLE && SaveSync_IsWorldLoaded());
     if (!lobbyActive) return false;
     g_skipDepotRowCouple = false;
-    if (s.special == CALL_DELETE_LINE && a[1]) {
-        __try { *(BYTE*)(a[1] + 1) = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (s.special == CALL_DELETE_LINE && IsPointerLikeX64(a[1])) {
+        const BYTE one = 1;
+        SafeWritePod((BYTE*)(a[1] + 1), one);
     }
     SkipCallSitePostMutation(s.special, retAddr);
     SaveSync_NotifyWaitingLobbyActionBlocked();
@@ -1882,6 +1910,8 @@ static bool HandleDepotRowDrop(const GameCallSite& s, const U64* a, U64* outRet)
     if (s.special == CALL_DEPOT_ROW_UNCOUPLE && Commands_TakeUi()) {
         g_skipDepotRowCouple = GameCalls_IsDepotRowSelfDrop(a[1], a[2], a[3], 0);
         if (g_skipDepotRowCouple) {
+            DiagLog_Printf("INFO", "[GAME_CALL] depot_self_drop_skip special=%d dragged=%llX hovRes=%llX hovRaw=%llX head=0",
+                           s.special, (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
             *outRet = s.result;
             return true;
         }
@@ -1889,6 +1919,8 @@ static bool HandleDepotRowDrop(const GameCallSite& s, const U64* a, U64* outRet)
         bool skip = g_skipDepotRowCouple || GameCalls_IsDepotRowSelfDrop(a[2], 0, 0, a[1]);
         g_skipDepotRowCouple = false;
         if (skip) {
+            DiagLog_Printf("INFO", "[GAME_CALL] depot_self_drop_skip special=%d dragged=%llX hovRes=0 hovRaw=0 head=%llX",
+                           s.special, (unsigned long long)a[2], (unsigned long long)a[1]);
             *outRet = s.result;
             return true;
         }
@@ -1896,14 +1928,19 @@ static bool HandleDepotRowDrop(const GameCallSite& s, const U64* a, U64* outRet)
     return false;
 }
 
-static void SafeInviteCitizensNow(U64 world, U64 building, unsigned mode)
+static void SafeInviteCitizensNow(const GameCallSite& s, U64 world, U64 building, unsigned mode)
 {
+    DWORD faultCode = 0;
     DiagLog_BeginSafeSeh();
     __try {
         InviteCitizensNow(world, building, mode);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[GAME_CALL] noncap_seh_fault site=0x%X name=%s SEH fault 0x%08lX",
+                       s.site, s.name, (unsigned long)faultCode);
+    }
 }
 
 static U64 SafeExecuteSpecialSiteNow(const GameCallSite& s, const U64* a)
@@ -1911,13 +1948,18 @@ static U64 SafeExecuteSpecialSiteNow(const GameCallSite& s, const U64* a)
     U64 r = 0;
     U64* drag = nullptr;
     U64 dragged = 0;
+    DWORD faultCode = 0;
     DiagLog_BeginSafeSeh();
     __try {
         ExecuteSpecialSiteNow(s, a, r, drag, dragged);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         if (drag) *drag = dragged;
     }
     DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[GAME_CALL] noncap_seh_fault site=0x%X name=%s SEH fault 0x%08lX",
+                       s.site, s.name, (unsigned long)faultCode);
+    }
     return r;
 }
 
@@ -1939,7 +1981,7 @@ static bool HandleInviteCitizensUi(const GameCallSite& s, const U64* a, U64* out
     }
     CallSite(s, a); // play click sound locally
     if (!Commands_TakeUi()) {
-        SafeInviteCitizensNow(a[0], a[3], s.worldPointer);
+        SafeInviteCitizensNow(s, a[0], a[3], s.worldPointer);
         *outRet = 0;
         return true;
     }
@@ -2089,11 +2131,17 @@ static U64 CaptureAndSubmitPlainCall(unsigned index, const GameCallSite& s, cons
     GameCallMsg m;
     const char* why = nullptr;
     bool refusedByTwoStates = false;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         why = CaptureSiteArgs(index, a, args, m);
         if (!why && !CheckTwoStatesArgsAllowed(m, args)) refusedByTwoStates = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         why = "a fault while reading the arguments";
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[GAME_CALL] %s capture SEH fault 0x%08lX", s.name, (unsigned long)faultCode);
     }
     SkipCallSitePostMutation(s.special, retAddr);
     if (refusedByTwoStates) return s.result;
@@ -2211,6 +2259,8 @@ bool GameCalls_ApplyCommand(const void* data, size_t size)
     U64 r = 0;
     U64* drag = nullptr;
     U64 dragged = 0;
+    DWORD faultCode = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         why = Rebuild(m, a);
         if (!why && !IsCommandSpecialSite(s.special))
@@ -2220,9 +2270,14 @@ bool GameCalls_ApplyCommand(const void* data, size_t size)
         if (!why) {
             ExecuteSpecialSiteNow(s, a, r, drag, dragged);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         why = "the call faulted";
         if (drag) *drag = dragged;
+    }
+    DiagLog_EndSafeSeh();
+    if (faultCode) {
+        DiagLog_Printf("WARN", "[GAME_CALL] %s replay SEH fault 0x%08lX (target=0x%X)",
+                       s.name, (unsigned long)faultCode, s.target);
     }
     Logf("republicmp  GAME CALL: %s: %s", s.name, why ? why : "made");
     return why == nullptr;
@@ -2755,14 +2810,42 @@ bool GameCalls_InstallSpaceActionPatchesForTest(BYTE* testSpaceRelay)
     return InstallSpaceActionPatches(testSpaceRelay) == 2;
 }
 
+static void EmitSiteRelay(BYTE* r, const GameCallSite& site, void* to)
+{
+    static const BYTE kDepotUncouplePrefix[6] = { 0x4D, 0x89, 0xF8, 0x4D, 0x89, 0xF1 };
+    static const BYTE kCancelCrimePrefix[6]   = { 0x4D, 0x89, 0xE0, 0x4D, 0x89, 0xF1 };
+    static const BYTE kDoFindConnPrefix[6]    = { 0x4C, 0x89, 0xF2, 0x4D, 0x89, 0xE8 };
+    if (IsReturnSkipSite(site.special)) {
+        // CALL_ADD_BORDER_STOP (0x81873A / 0x818A2C) holds the vehicle window pointer in r14
+        // (0x818729/0x818A1B: mov r8d, [r14+0x264]); CALL_INVITE_CITIZENS (0x734FDE..0x735C0E)
+        // holds the residential building pointer in r12.
+        // mov r9, r14 (4D 89 F1) for border-stop sites; mov r9, r12 (4D 89 E1) otherwise.
+        // add qword ptr [rsp], skipImm32 (48 81 04 24 <imm32>)
+        // jmp qword ptr [rip+0] (FF 25 00 00 00 00 <abs64>)
+        r[0] = 0x4D;
+        r[1] = 0x89;
+        r[2] = (site.special == CALL_ADD_BORDER_STOP) ? 0xF1 : 0xE1;
+        r[3] = 0x48; r[4] = 0x81; r[5] = 0x04; r[6] = 0x24;
+        const unsigned skip = site.result;
+        memcpy(r + 7, &skip, 4);
+        r[11] = 0xFF; r[12] = 0x25; r[13] = r[14] = r[15] = r[16] = 0;
+        memcpy(r + 17, &to, 8);
+    } else if (site.special == CALL_DEPOT_ROW_UNCOUPLE) {
+        EmitRelay20(r, kDepotUncouplePrefix, to);
+    } else if (site.special == CALL_CANCEL_CRIME_ASSIGN) {
+        EmitRelay20(r, kCancelCrimePrefix, to);
+    } else if (site.special == CALL_DO_FIND_CONNECTIONS) {
+        EmitRelay20(r, kDoFindConnPrefix, to);
+    } else {
+        EmitAbsJump14(r, to);
+    }
+}
+
 bool GameCalls_Install()
 {
     static const auto thunks = MakeThunks(std::make_index_sequence<SITE_COUNT>());
     static const auto thunksF4 = MakeThunksF4(std::make_index_sequence<SITE_COUNT>());
     static const auto thunksFloatRet = MakeThunksFloatRet(std::make_index_sequence<SITE_COUNT>());
-    static const BYTE kDepotUncouplePrefix[6] = { 0x4D, 0x89, 0xF8, 0x4D, 0x89, 0xF1 };
-    static const BYTE kCancelCrimePrefix[6]   = { 0x4D, 0x89, 0xE0, 0x4D, 0x89, 0xF1 };
-    static const BYTE kDoFindConnPrefix[6]    = { 0x4C, 0x89, 0xF2, 0x4D, 0x89, 0xE8 };
     static_assert((SITE_COUNT + 1) * 32 <= 16384, "kSites relay allocation overflow");
     BYTE* relay = AllocNear(g_exeBase, 16384);
     if (!relay) {
@@ -2776,25 +2859,7 @@ bool GameCalls_Install()
         void* to = (kSites[i].special == CALL_SET_FOR_BIO)
             ? thunksFloatRet[i]
             : (Float4(kSites[i]) ? thunksF4[i] : thunks[i]);
-        if (IsReturnSkipSite(kSites[i].special)) {
-            // mov r9, r12 (4D 89 E1)
-            // add qword ptr [rsp], skipImm32 (48 81 04 24 <imm32>)
-            // jmp qword ptr [rip+0] (FF 25 00 00 00 00 <abs64>)
-            r[0] = 0x4D; r[1] = 0x89; r[2] = 0xE1;
-            r[3] = 0x48; r[4] = 0x81; r[5] = 0x04; r[6] = 0x24;
-            unsigned skip = kSites[i].result;
-            memcpy(r + 7, &skip, 4);
-            r[11] = 0xFF; r[12] = 0x25; r[13] = r[14] = r[15] = r[16] = 0;
-            memcpy(r + 17, &to, 8);
-        } else if (kSites[i].special == CALL_DEPOT_ROW_UNCOUPLE) {
-            EmitRelay20(r, kDepotUncouplePrefix, to);
-        } else if (kSites[i].special == CALL_CANCEL_CRIME_ASSIGN) {
-            EmitRelay20(r, kCancelCrimePrefix, to);
-        } else if (kSites[i].special == CALL_DO_FIND_CONNECTIONS) {
-            EmitRelay20(r, kDoFindConnPrefix, to);
-        } else {
-            EmitAbsJump14(r, to);
-        }
+        EmitSiteRelay(r, kSites[i], to);
     }
     BYTE* spaceRelay = relay + SITE_COUNT * 32;
     EmitAbsJump14(spaceRelay, (void*)&H_SpaceAction);
@@ -2901,6 +2966,15 @@ bool GameCalls_RunSiteWithRetAddrForTest(unsigned atSiteRva, const unsigned long
 bool GameCalls_RunSiteForTest(unsigned atSiteRva, const unsigned long long* args, unsigned long long* outRet)
 {
     return GameCalls_RunSiteWithRetAddrForTest(atSiteRva, args, outRet, nullptr);
+}
+
+bool GameCalls_BuildRelayStubForTest(unsigned atSiteRva, void* targetFn, BYTE outStub[32])
+{
+    const int idx = FindSiteIndexByRva(atSiteRva);
+    if (idx < 0 || !outStub) return false;
+    memset(outStub, 0, 32);
+    EmitSiteRelay(outStub, kSites[idx], targetFn);
+    return true;
 }
 
 static int FindSmokeInviteSiteIndex(unsigned mode)

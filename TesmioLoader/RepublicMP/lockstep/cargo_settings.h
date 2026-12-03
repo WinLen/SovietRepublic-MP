@@ -32,3 +32,11 @@ void CargoSettings_After(bool simBusy);
 bool CargoSettings_ApplyCommand(const void* data, size_t size);
 unsigned __int64 CargoSettings_AddStationTool(unsigned __int64 world);
 unsigned __int64 CargoSettings_AddStationDistTool(unsigned __int64 world);
+
+// Live E2E smoke helpers exercising real 0x124C10 + 0x21FBF0 + CreateBuildingLinkNative.
+bool CargoSettings_SubmitSmokeBuildingLink(unsigned long long srcBld, unsigned long long targetBld,
+                                           bool enableLoad, bool withResource, bool linkActive);
+bool CargoSettings_SubmitSmokeVehicleStop(unsigned long long veh, unsigned recordIdx,
+                                          bool enableLoad, bool withResource);
+bool CargoSettings_ReadSmokeHalfState(int kind, unsigned long long obj, unsigned long long targetBld,
+                                      unsigned recordIdx, unsigned char* outFlag, unsigned* outVec0Count);

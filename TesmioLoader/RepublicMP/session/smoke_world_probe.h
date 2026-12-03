@@ -5,12 +5,27 @@
 #include "../determinism/state_hash.h"
 #include <stddef.h>
 
+struct SmokeRoadConstrSiteInfo {
+    unsigned long long sitePtr;
+    unsigned char payRub;
+    unsigned char payUsd;
+    unsigned char autoStop;
+    int ownerSlot;
+};
+
 void SmokeProbe_SetExeBase(const unsigned char* exeBase);
 bool SmokeProbe_ReadSummary(StateSummary* out);
+void SmokeProbe_LogAct(const char* step, const char* role, const char* status,
+                       int gen, unsigned long long tick, const char* detail);
+void SmokeProbe_FormatParityLine(const char* tag, const char* role, unsigned long long tick,
+                                 const StateSummary* summary, char* outBuf, size_t outCap);
 void SmokeProbe_LogParity(const char* tag, const char* role, unsigned long long tick);
 void SmokeProbe_EmitClientLatency(const char* step, const char* role, unsigned long long submitMs);
 void SmokeProbe_ReadNetCounts(int* outRoads, int* outPaths);
 int  SmokeProbe_ReadNetCategoryCount(int category);
+int  SmokeProbe_CountRoadSegsNearPos(const float nearPos[3], float maxDistXZ);
+bool SmokeProbe_ReadRoadConstrSiteAtPos(const float nearPos[3], float maxDistXZ,
+                                        SmokeRoadConstrSiteInfo* outInfo);
 
 bool SmokeProbe_FindBuildingTypeInMenu(const char* const* preferredNames, int nameCount,
                                        unsigned fallbackCategory, char* outName, size_t outCap);
@@ -26,7 +41,12 @@ bool SmokeProbe_FindOwnedBuildingForSetting(int stateOwner, float outPos[3], int
                                             unsigned long long* outWorkersWord);
 
 unsigned long long SmokeProbe_FindOwnedBuildingPtr(int stateOwner);
+unsigned long long SmokeProbe_FindOwnedBuildingPtrEx(int stateOwner, unsigned long long excludePtr);
 unsigned long long SmokeProbe_FindOwnedVehiclePtr(int stateOwner);
+bool SmokeProbe_IsObjectPtrLiveWithId(const unsigned char* exeBase, unsigned beginRva,
+                                      unsigned idOffset, unsigned long long ptr, int expectedId);
+bool SmokeProbe_ReadVehiclePtrByIndex(int idx, unsigned long long* outPtr, int* outId);
+bool SmokeProbe_ReadVehicleStopCount(unsigned long long vehPtr, unsigned* outCount);
 
 bool SmokeProbe_ReadBuildingFieldAtPos(const float pos[3], int category, unsigned offset,
                                        unsigned size, unsigned long long* outVal);

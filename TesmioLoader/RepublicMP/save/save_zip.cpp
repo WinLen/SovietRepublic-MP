@@ -114,7 +114,7 @@ bool ZipSaveDirectory(const char* srcDir, const char* outZipPath, ZipProgressFn 
 static bool IsSafeEntryName(const char* name)
 {
     if (!name || !*name) return false;
-    fs::path p(name);
+    fs::path p(reinterpret_cast<const char8_t*>(name));
     if (p.has_root_name() || p.has_root_directory()) return false;
     for (const fs::path& part : p) {
         if (part == "..") return false;

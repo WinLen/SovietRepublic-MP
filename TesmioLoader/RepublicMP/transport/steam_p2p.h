@@ -82,8 +82,9 @@ SOCKET SteamP2P_Connect(uint64_t remoteSteamId, unsigned short port,
                         volatile bool* cancelFlag);
 
 bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size);
+void SteamP2P_SetBulkMode(SOCKET s, bool enabled);
 bool SteamP2P_FlushSend(SOCKET s, DWORD timeoutMs);
-bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size);
+bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size, volatile bool* cancelFlag = nullptr);
 int SteamP2P_PollReadable(SOCKET s, DWORD timeoutMs, size_t minBytes = 1);
 bool SteamP2P_PeerGone(SOCKET s);
 void SteamP2P_ShutdownSocket(SOCKET s);
@@ -111,3 +112,8 @@ bool SteamP2P_TestScratchAndDispatchForTest(SOCKET s, const void* payload, uint3
                                             uint32_t oversizedMsgSize,
                                             const void** outSendPtr, size_t* outSendCap,
                                             const void** outRecvPtr, size_t* outRecvCap);
+bool SteamP2P_GetEffectiveSendPolicyForTest(SOCKET s, uint32_t* outChunk,
+                                            int32_t* outQueueCap, int* outSendType,
+                                            uint32_t payloadBytes = 65536u,
+                                            int* outPumpMaxFrames = nullptr);
+void SteamP2P_SimulateShutdownBulkClearForTest();

@@ -39,6 +39,7 @@
 #include "../session/save_sync.h"
 #include "../session/mod_sync.h"
 #include "../save/save_zip.h"
+#include "../save/save_delta.h"
 #include "../lockstep/purchase.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
 #include "../ui/sync_block.h"
@@ -299,3 +300,5 @@ bool Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry();
 bool Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap();
 bool Test_V189DesyncAndCrashFixes();
 bool Test_ChaosPropertyFuzz();
+bool SubTest_V1817_SaveDeltaAndSteamP2PBulk();
+bool Test_V1817_ForkliftJoinHubAndSaveDelta();

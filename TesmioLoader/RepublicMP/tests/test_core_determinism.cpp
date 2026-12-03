@@ -4,6 +4,7 @@
 #include "test_harness.h"
 #include <atomic>
 #include <limits>
+#include <new>
 #include <stdarg.h>
 #include <string>
 #include <thread>
@@ -448,6 +449,467 @@ static bool SubTest_LowPtrValidCacheAndRoadSyncOpNew()
     return true;
 }
 
+extern void DiagLog_ResetCrashHandlersForTest(void);
+extern void DiagLog_SetCrashTestSinkForTest(void (*sink)(const char*, unsigned long, uintptr_t, void*), void* ctx);
+extern void DiagLog_SetVehLogCountForTest(long count);
+extern long DiagLog_InvokeVehForTest(EXCEPTION_POINTERS* ep);
+extern long DiagLog_InvokeUefForTest(EXCEPTION_POINTERS* ep, LPTOP_LEVEL_EXCEPTION_FILTER prevUef);
+extern void DiagLog_InvokeTerminateBodyForTest(void);
+extern long DiagLog_GetFatalCrashLoggedForTest(void);
+
+struct DiagCrashTestState {
+    int vehLogs;
+    int uefLogs;
+    int termLogs;
+    int prevUefCalls;
+    unsigned long lastUefCode;
+    uintptr_t lastUefAddr;
+    bool nestedVehOnUef;
+    bool nestedVehOnTerm;
+    bool throwBadAllocOnTerm;
+    EXCEPTION_POINTERS* nestedAvEp;
+};
+static DiagCrashTestState* g_diagCrashTestState = nullptr;
+
+static LONG WINAPI DiagTest_MockPrevUef(EXCEPTION_POINTERS*)
+{
+    if (g_diagCrashTestState) ++g_diagCrashTestState->prevUefCalls;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void DiagTest_CrashSink(const char* sourceTag, unsigned long code, uintptr_t addr, void* ctx)
+{
+    auto* st = static_cast<DiagCrashTestState*>(ctx);
+    if (!st || !sourceTag) return;
+    if (strcmp(sourceTag, "VEH") == 0) {
+        ++st->vehLogs;
+    } else if (strcmp(sourceTag, "UEF") == 0) {
+        ++st->uefLogs;
+        st->lastUefCode = code;
+        st->lastUefAddr = addr;
+        if (st->nestedVehOnUef && st->nestedAvEp) {
+            (void)DiagLog_InvokeVehForTest(st->nestedAvEp);
+        }
+    } else if (strcmp(sourceTag, "TERMINATE") == 0) {
+        ++st->termLogs;
+        if (st->nestedVehOnTerm && st->nestedAvEp) {
+            (void)DiagLog_InvokeVehForTest(st->nestedAvEp);
+        }
+        if (st->throwBadAllocOnTerm) {
+            throw std::bad_alloc();
+        }
+    }
+}
+
+static EXCEPTION_POINTERS MakeSyntheticEp(EXCEPTION_RECORD& rec, CONTEXT& ctx, DWORD code, uintptr_t addr)
+{
+    memset(&rec, 0, sizeof(rec));
+    memset(&ctx, 0, sizeof(ctx));
+    rec.ExceptionCode = code;
+    rec.ExceptionAddress = reinterpret_cast<PVOID>(addr);
+    EXCEPTION_POINTERS ep = {};
+    ep.ExceptionRecord = &rec;
+    ep.ContextRecord = &ctx;
+    return ep;
+}
+
+static bool SubTest_DiagLogCrashHandlerDeduplication()
+{
+    struct ScopedCrashReset {
+        ~ScopedCrashReset()
+        {
+            g_diagCrashTestState = nullptr;
+            DiagLog_ResetCrashHandlersForTest();
+        }
+    };
+    ScopedCrashReset resetGuard;
+
+    DiagCrashTestState st = {};
+    g_diagCrashTestState = &st;
+    CONTEXT ctx = {};
+    EXCEPTION_RECORD recA = {}, recB = {}, recNested = {};
+    EXCEPTION_POINTERS nestedEp = MakeSyntheticEp(recNested, ctx, EXCEPTION_ACCESS_VIOLATION, 0x99990000ULL);
+    st.nestedAvEp = &nestedEp;
+
+    auto resetCase = [&]() {
+        DiagLog_ResetCrashHandlersForTest();
+        st.vehLogs = st.uefLogs = st.termLogs = st.prevUefCalls = 0;
+        st.lastUefCode = 0;
+        st.lastUefAddr = 0;
+        st.nestedVehOnUef = st.nestedVehOnTerm = st.throwBadAllocOnTerm = false;
+        DiagLog_SetCrashTestSinkForTest(&DiagTest_CrashSink, &st);
+    };
+
+    // 1. VEH logs AV -> UEF receiving exact same (code, addr) via copied EXCEPTION_RECORD skips duplicate dump
+    resetCase();
+    EXCEPTION_POINTERS epVeh = MakeSyntheticEp(recA, ctx, EXCEPTION_ACCESS_VIOLATION, 0x11223344ULL);
+    EXCEPTION_POINTERS epUef = MakeSyntheticEp(recB, ctx, EXCEPTION_ACCESS_VIOLATION, 0x11223344ULL);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epVeh) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.vehLogs == 1 && st.uefLogs == 0 && DiagLog_GetFatalCrashLoggedForTest() == 0);
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epUef, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.uefLogs == 0 && st.prevUefCalls == 1 && DiagLog_GetFatalCrashLoggedForTest() == 1);
+
+    // 2. [P1-6] VEH skips 21st AV (cap > 20) even at same address as 20th -> UEF MUST log it (no blind spot)
+    resetCase();
+    DiagLog_SetVehLogCountForTest(19);
+    EXCEPTION_POINTERS epCap = MakeSyntheticEp(recA, ctx, EXCEPTION_ACCESS_VIOLATION, 0x44556677ULL);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epCap) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.vehLogs == 1);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epCap) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.vehLogs == 1); // 21st skipped by VEH, stale marker cleared
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epCap, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.uefLogs == 1 && st.lastUefCode == EXCEPTION_ACCESS_VIOLATION &&
+               st.lastUefAddr == 0x44556677ULL && st.prevUefCalls == 1);
+
+    // 3. [P1-6] VEH skips AV while t_safeSehDepth > 0 -> unhandled AV reaching UEF MUST still be logged
+    resetCase();
+    DiagLog_BeginSafeSeh();
+    EXCEPTION_POINTERS epSafe = MakeSyntheticEp(recA, ctx, EXCEPTION_ACCESS_VIOLATION, 0x55667788ULL);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epSafe) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.vehLogs == 0);
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epSafe, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    DiagLog_EndSafeSeh();
+    TEST_CHECK(st.uefLogs == 1 && st.lastUefAddr == 0x55667788ULL && st.prevUefCalls == 1);
+
+    // 4. [P1-7] Cross-handler re-entrancy: nested AV inside UEF dump must NOT re-enter VEH
+    resetCase();
+    st.nestedVehOnUef = true;
+    EXCEPTION_POINTERS epCpp = MakeSyntheticEp(recA, ctx, 0xE06D7363UL, 0x66778899ULL);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epCpp) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.vehLogs == 0); // non-fatal VEH code ignored by VEH
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epCpp, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.uefLogs == 1 && st.vehLogs == 0 && st.prevUefCalls == 1);
+
+    // 5. [P1-7] DiagTerminateHandler OOM throw safety, nested AV guard, and abort() -> UEF/VEH deduplication
+    resetCase();
+    st.nestedVehOnTerm = true;
+    st.throwBadAllocOnTerm = true;
+    DiagLog_InvokeTerminateBodyForTest(); // must swallow std::bad_alloc cleanly!
+    TEST_CHECK(st.termLogs == 1 && st.vehLogs == 0 && DiagLog_GetFatalCrashLoggedForTest() == 1);
+    EXCEPTION_POINTERS epAbort = MakeSyntheticEp(recA, ctx, 0x40000015UL, 0x778899AAULL);
+    EXCEPTION_POINTERS epFastFail = MakeSyntheticEp(recB, ctx, 0xC0000409UL, 0x778899BBULL);
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epAbort, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epFastFail) == EXCEPTION_CONTINUE_SEARCH);
+    DiagLog_InvokeTerminateBodyForTest();
+    TEST_CHECK(st.termLogs == 1 && st.uefLogs == 0 && st.vehLogs == 0 && st.prevUefCalls == 1);
+    return true;
+}
+
+struct DiagLogCaptureEntry_Core {
+    std::string cat;
+    std::string body;
+};
+
+struct DiagLogCaptureGuard_Core {
+    std::vector<DiagLogCaptureEntry_Core> entries;
+    static void Callback(const char* cat, const char* body, void* ctx)
+    {
+        auto* self = static_cast<DiagLogCaptureGuard_Core*>(ctx);
+        if (self) {
+            self->entries.push_back({ cat ? cat : "", body ? body : "" });
+        }
+    }
+    DiagLogCaptureGuard_Core() { DiagLog_SetPrintfTestSinkForTest(&Callback, this); }
+    ~DiagLogCaptureGuard_Core() { DiagLog_SetPrintfTestSinkForTest(nullptr, nullptr); }
+    DiagLogCaptureGuard_Core(const DiagLogCaptureGuard_Core&) = delete;
+    DiagLogCaptureGuard_Core& operator=(const DiagLogCaptureGuard_Core&) = delete;
+
+    bool HasMatch(const char* cat, const char* substr) const
+    {
+        for (const auto& e : entries) {
+            if ((!cat || e.cat == cat) && e.body.find(substr) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    int CountMatch(const char* cat, const char* substr) const
+    {
+        int n = 0;
+        for (const auto& e : entries) {
+            if ((!cat || e.cat == cat) && e.body.find(substr) != std::string::npos) ++n;
+        }
+        return n;
+    }
+};
+
+static bool SubTest_DiagLogCrashHandlerEdgeCases()
+{
+    struct ScopedCrashReset {
+        char cleanupCrashLogPath[MAX_PATH] = {};
+        ScopedCrashReset()
+        {
+            const char* gd = DiagLog_GetGameDir();
+            if (gd && gd[0]) {
+                char p[MAX_PATH] = {};
+                _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\RepublicMP_LastCrash.log", gd);
+                if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) {
+                    strncpy_s(cleanupCrashLogPath, p, _TRUNCATE);
+                }
+            }
+        }
+        ~ScopedCrashReset()
+        {
+            g_diagCrashTestState = nullptr;
+            DiagLog_ResetCrashHandlersForTest();
+            if (cleanupCrashLogPath[0]) {
+                DeleteFileA(cleanupCrashLogPath);
+            }
+        }
+    };
+    ScopedCrashReset resetGuard;
+    const char* diagDir = DiagLog_GetGameDir();
+    const int expectedCopyOk = (diagDir && diagDir[0]) ? 1 : 0;
+
+    DiagCrashTestState st = {};
+    g_diagCrashTestState = &st;
+    CONTEXT ctx = {};
+    EXCEPTION_RECORD recA = {}, recB = {};
+
+    auto resetWithSink = [&]() {
+        DiagLog_ResetCrashHandlersForTest();
+        st = {};
+        DiagLog_SetCrashTestSinkForTest(&DiagTest_CrashSink, &st);
+    };
+
+    // 1. VEH logs AV at addrA, then UEF receives a DIFFERENT addrB -> UEF MUST log it
+    resetWithSink();
+    EXCEPTION_POINTERS epA = MakeSyntheticEp(recA, ctx, EXCEPTION_ACCESS_VIOLATION, 0x11223344ULL);
+    EXCEPTION_POINTERS epB = MakeSyntheticEp(recB, ctx, EXCEPTION_ACCESS_VIOLATION, 0x11223355ULL);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epA) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.vehLogs == 1 && DiagLog_GetVehLogCountForTest() == 1);
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epB, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.uefLogs == 1 && st.lastUefAddr == 0x11223355ULL && st.prevUefCalls == 1);
+
+    // 2. Nested SafeSEH depth (0 -> 1 -> 2 -> 1 -> 0) and underflow guard
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    DiagLog_BeginSafeSeh();
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 1 && DiagLog_IsInSafeSeh() == 1);
+    DiagLog_BeginSafeSeh();
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 2);
+    DiagLog_EndSafeSeh();
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 1);
+    DiagLog_EndSafeSeh();
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0 && DiagLog_IsInSafeSeh() == 0);
+    DiagLog_EndSafeSeh();
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+
+    // 3. Non-fatal VEH codes (DBG_PRINTEXCEPTION_C / SetThreadName) preserve t_vehLogged & g_vehLogCount
+    resetWithSink();
+    EXCEPTION_POINTERS epAv = MakeSyntheticEp(recA, ctx, EXCEPTION_ACCESS_VIOLATION, 0x22334455ULL);
+    EXCEPTION_POINTERS epDbg = MakeSyntheticEp(recB, ctx, 0x40010006UL, 0x77770000ULL);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epAv) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_GetVehLogCountForTest() == 1);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epDbg) == EXCEPTION_CONTINUE_SEARCH);
+    recB.ExceptionCode = 0x406D1388UL;
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epDbg) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_GetVehLogCountForTest() == 1);
+    EXCEPTION_POINTERS epSame = MakeSyntheticEp(recB, ctx, EXCEPTION_ACCESS_VIOLATION, 0x22334455ULL);
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epSame, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(st.uefLogs == 0 && st.prevUefCalls == 1);
+
+    // 4. Null pointer guards on DiagLog_InvokeVehForTest
+    resetWithSink();
+    EXCEPTION_POINTERS epNullRec = { nullptr, &ctx };
+    EXCEPTION_POINTERS epNullCtx = { &recA, nullptr };
+    TEST_CHECK(DiagLog_InvokeVehForTest(nullptr) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epNullRec) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epNullCtx) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_GetVehLogCountForTest() == 0);
+
+    // 5. g_vehLogCount boundary (19 -> 20 logged, 20 -> 21 emits one-shot cap line)
+    {
+        DiagLogCaptureGuard_Core logs;
+        resetWithSink();
+        DiagLog_SetVehLogCountForTest(19);
+        EXCEPTION_POINTERS ep20 = MakeSyntheticEp(recA, ctx, EXCEPTION_ACCESS_VIOLATION, 0x33445566ULL);
+        TEST_CHECK(DiagLog_InvokeVehForTest(&ep20) == EXCEPTION_CONTINUE_SEARCH);
+        TEST_CHECK(st.vehLogs == 1 && DiagLog_GetVehLogCountForTest() == 20);
+        TEST_CHECK(!logs.HasMatch("CRASH", "[VEH] cap_reached=20 further_veh_suppressed=1"));
+        TEST_CHECK(DiagLog_InvokeVehForTest(&ep20) == EXCEPTION_CONTINUE_SEARCH);
+        TEST_CHECK(st.vehLogs == 1);
+        TEST_CHECK(logs.CountMatch("CRASH", "[VEH] cap_reached=20 further_veh_suppressed=1") == 1);
+        TEST_CHECK(DiagLog_InvokeVehForTest(&ep20) == EXCEPTION_CONTINUE_SEARCH);
+        TEST_CHECK(logs.CountMatch("CRASH", "[VEH] cap_reached=20 further_veh_suppressed=1") == 1);
+    }
+
+    // 6. Real non-sink path: VEH must NOT run FlushAndCopyLastCrashLog; UEF MUST run it even when alreadyLoggedByVeh==true
+    {
+        DiagLogCaptureGuard_Core logs;
+        DiagLog_ResetCrashHandlersForTest();
+        DiagLog_SetFrameThreadIdForTest(GetCurrentThreadId());
+        EXCEPTION_POINTERS epRealAv = MakeSyntheticEp(recA, ctx, EXCEPTION_ACCESS_VIOLATION, 0x00401000ULL);
+        recA.NumberParameters = 2;
+        recA.ExceptionInformation[0] = 0; // READ
+        recA.ExceptionInformation[1] = 0x00001234ULL;
+        ctx.Rsp = 0; // skip readable stack pages deterministically
+        TEST_CHECK(DiagLog_InvokeVehForTest(&epRealAv) == EXCEPTION_CONTINUE_SEARCH);
+        TEST_CHECK(logs.HasMatch("CRASH", "[VEH] EXCEPTION 0xC0000005"));
+        TEST_CHECK(logs.HasMatch("CRASH", "Access Violation: READ at address"));
+        TEST_CHECK(!logs.HasMatch("CRASH", "[CRASH_FLUSH]"));
+
+        EXCEPTION_POINTERS epRealUef = MakeSyntheticEp(recB, ctx, EXCEPTION_ACCESS_VIOLATION, 0x00401000ULL);
+        TEST_CHECK(DiagLog_InvokeUefForTest(&epRealUef, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+        TEST_CHECK(!logs.HasMatch("CRASH", "[UEF] EXCEPTION"));
+        char expFlushAv[128] = {};
+        _snprintf_s(expFlushAv, sizeof(expFlushAv), _TRUNCATE,
+                    "[CRASH_FLUSH] copyOk=%d netSent=0 unsafeCode=0 isFrameThread=1 code=0xC0000005", expectedCopyOk);
+        TEST_CHECK(logs.HasMatch("CRASH", expFlushAv));
+    }
+
+    // 7. Real non-sink EXCEPTION_STACK_OVERFLOW on non-frame thread: skips stack walk & marks unsafeCode=1 isFrameThread=0
+    {
+        DiagLogCaptureGuard_Core logs;
+        DiagLog_ResetCrashHandlersForTest();
+        EXCEPTION_POINTERS epOverflow = MakeSyntheticEp(recA, ctx, EXCEPTION_STACK_OVERFLOW, 0x00402000ULL);
+        TEST_CHECK(DiagLog_InvokeUefForTest(&epOverflow, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+        TEST_CHECK(logs.HasMatch("CRASH", "[UEF] EXCEPTION 0xC00000FD"));
+        TEST_CHECK(!logs.HasMatch("CRASH", "Stack[00]"));
+        char expFlushOvf[128] = {};
+        _snprintf_s(expFlushOvf, sizeof(expFlushOvf), _TRUNCATE,
+                    "[CRASH_FLUSH] copyOk=%d netSent=0 unsafeCode=1 isFrameThread=0 code=0xC00000FD", expectedCopyOk);
+        TEST_CHECK(logs.HasMatch("CRASH", expFlushOvf));
+    }
+    return true;
+}
+
+static int g_corePlanStartCalls = 0;
+static BYTE g_corePlanStartSeenAuto = 0xFF;
+static __int64 __fastcall CoreTest_MockPlanStart(__int64, unsigned char, unsigned char, __int64, __int64)
+{
+    ++g_corePlanStartCalls;
+    if (g_mockExeBuffer) {
+        g_corePlanStartSeenAuto = *(const BYTE*)(g_mockExeBuffer + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET);
+    }
+    return 0;
+}
+
+static bool SubTest_ReadSegOwnerCoordsAndBuildModeAutoSearch()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    if (!H) TsmBind(&g_mockHost);
+    TEST_CHECK(RVA_STD_DEALLOCATE == 0x001A90u);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *(int*)(world + BUILD_MODE_RUB_OFFSET) = 1;
+    *(int*)(world + BUILD_MODE_USD_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_B00_OFFSET) = 70;
+    *(int*)(world + BUILD_MODE_B04_OFFSET) = 20;
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 1;
+
+    // 1. BuildMode_Read populates autoSearch + hasAutoSearch=1; BuildMode_Describe prints autoSearch
+    BuildMode bm1 = BuildMode_Read();
+    TEST_CHECK(bm1.rub == 1 && bm1.usd == 0 && bm1.b00 == 70 && bm1.b04 == 20);
+    TEST_CHECK(bm1.hasAutoSearch == 1u && bm1.autoSearch == 1u);
+    char desc[96] = {};
+    BuildMode_Describe(bm1, desc, sizeof(desc));
+    TEST_CHECK(strstr(desc, "autoSearch=1") != nullptr);
+
+    // 2. Legacy 4-field aggregate init {0,0,0,0} has hasAutoSearch==0 -> MUST NOT clobber WORLD+0xC838
+    BuildMode legacyDef = { 0, 0, 0, 0 };
+    TEST_CHECK(legacyDef.hasAutoSearch == 0u);
+    BuildMode_Write(legacyDef);
+    TEST_CHECK(*(int*)(world + BUILD_MODE_RUB_OFFSET) == 0);
+    TEST_CHECK(*(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 1u);
+    TEST_CHECK(BuildMode_Equal(BuildMode_Read(), legacyDef));
+
+    // 3. When both modes have hasAutoSearch==1, BuildMode_Equal distinguishes autoSearch 0 vs 1
+    BuildMode bmAuto0 = bm1;
+    bmAuto0.autoSearch = 0u;
+    TEST_CHECK(!BuildMode_Equal(bm1, bmAuto0));
+    BuildMode_Write(bmAuto0);
+    TEST_CHECK(*(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0u);
+    TEST_CHECK(BuildMode_Equal(BuildMode_Read(), bmAuto0));
+
+    // 4. RoadSync_ApplyCommandPlanStart mirrors WORLD+0xC838 during replay and restores local value after
+    const RoadSyncCategoryInfo* roadInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_ROAD);
+    TEST_CHECK(roadInfo != nullptr);
+    std::vector<BYTE> mockRoadNet(0xB00, 0);
+    *(BYTE**)(world + roadInfo->managerOffset) = mockRoadNet.data();
+    WriteAbsJmp12(g_mockExeBuffer + 0x54BF10u, (void*)&CoreTest_MockPlanStart);
+
+    g_corePlanStartCalls = 0;
+    g_corePlanStartSeenAuto = 0xFF;
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 0u;
+    RoadSyncPlanStartMsg planMsg = {};
+    planMsg.category = ROAD_SYNC_CATEGORY_ROAD;
+    planMsg.mode = bm1; // hasAutoSearch=1, autoSearch=1
+    TEST_CHECK(RoadSync_ApplyCommandPlanStart(planMsg));
+    TEST_CHECK(g_corePlanStartCalls == 1 && g_corePlanStartSeenAuto == 1u);
+    TEST_CHECK(*(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0u);
+
+    // 5. ReadSegOwnerCoords edge cases & rate-limited [ROAD_SYNC] read_seg_owner_reject logs
+    RoadSync_ClearPlannedSegments();
+    DiagLogCaptureGuard_Core logs;
+    float ox = 0.0f, oz = 0.0f;
+    TEST_CHECK(!RoadSync_ReadSegOwnerCoordsForTest(0x3E9LL, &ox, &oz));
+    TEST_CHECK(!RoadSync_ReadSegOwnerCoordsForTest(0x100001LL, &ox, &oz));
+    TEST_CHECK(logs.HasMatch("WARN", "[ROAD_SYNC] read_seg_owner_reject") && logs.HasMatch("WARN", "reason=bad_seg"));
+
+    std::vector<BYTE> seg(0x200, 0), ownerBld(BUILDING_STRUCT_BYTES, 0), n0(0x60, 0), n1(0x60, 0);
+    *(float*)(ownerBld.data() + OBJ_POS_OFFSET) = 111.0f;
+    *(float*)(ownerBld.data() + OBJ_POS_OFFSET + 8) = 222.0f;
+    *(float*)(n0.data() + 4) = 10.0f; *(float*)(n0.data() + 12) = 20.0f;
+    *(float*)(n1.data() + 4) = 30.0f; *(float*)(n1.data() + 12) = 40.0f;
+    *(BYTE**)(seg.data() + 0x138) = ownerBld.data();
+    *(BYTE**)(seg.data() + 0x20) = n0.data();
+    *(BYTE**)(seg.data() + 0x28) = n1.data();
+
+    // Valid ownerBld takes priority over n0/n1
+    TEST_CHECK(RoadSync_ReadSegOwnerCoordsForTest((__int64)seg.data(), &ox, &oz));
+    TEST_CHECK_NEAR(ox, 111.0f, 1e-4f);
+    TEST_CHECK_NEAR(oz, 222.0f, 1e-4f);
+
+    // Low/unmapped ownerBld falls through to valid n0/n1 midpoint
+    *(__int64*)(seg.data() + 0x138) = 0x3E9LL;
+    TEST_CHECK(RoadSync_ReadSegOwnerCoordsForTest((__int64)seg.data(), &ox, &oz));
+    TEST_CHECK_NEAR(ox, 20.0f, 1e-4f);
+    TEST_CHECK_NEAR(oz, 30.0f, 1e-4f);
+
+    // NaN/+Inf/-Inf ownerBld falls through to valid n0/n1 midpoint
+    *(BYTE**)(seg.data() + 0x138) = ownerBld.data();
+    *(float*)(ownerBld.data() + OBJ_POS_OFFSET) = std::numeric_limits<float>::quiet_NaN();
+    TEST_CHECK(RoadSync_ReadSegOwnerCoordsForTest((__int64)seg.data(), &ox, &oz));
+    TEST_CHECK_NEAR(ox, 20.0f, 1e-4f);
+    *(float*)(ownerBld.data() + OBJ_POS_OFFSET) = std::numeric_limits<float>::infinity();
+    *(float*)(ownerBld.data() + OBJ_POS_OFFSET + 8) = -std::numeric_limits<float>::infinity();
+    TEST_CHECK(RoadSync_ReadSegOwnerCoordsForTest((__int64)seg.data(), &ox, &oz));
+    TEST_CHECK_NEAR(ox, 20.0f, 1e-4f);
+
+    // Bad ownerBld + null nodes -> false + reason=bad_owner
+    *(__int64*)(seg.data() + 0x138) = 0x3E9LL;
+    *(__int64*)(seg.data() + 0x20) = 0;
+    *(__int64*)(seg.data() + 0x28) = 0;
+    TEST_CHECK(!RoadSync_ReadSegOwnerCoordsForTest((__int64)seg.data(), &ox, &oz));
+    TEST_CHECK(logs.HasMatch("WARN", "reason=bad_owner"));
+
+    // Valid n0 + bad n1 -> false + reason=bad_nodes
+    *(__int64*)(seg.data() + 0x138) = 0;
+    *(BYTE**)(seg.data() + 0x20) = n0.data();
+    *(__int64*)(seg.data() + 0x28) = 0x3E9LL;
+    TEST_CHECK(!RoadSync_ReadSegOwnerCoordsForTest((__int64)seg.data(), &ox, &oz));
+    TEST_CHECK(logs.HasMatch("WARN", "reason=bad_nodes"));
+
+    // n0/n1 with NaN -> false + reason=nonfinite
+    *(BYTE**)(seg.data() + 0x28) = n1.data();
+    *(float*)(n1.data() + 4) = std::numeric_limits<float>::quiet_NaN();
+    TEST_CHECK(!RoadSync_ReadSegOwnerCoordsForTest((__int64)seg.data(), &ox, &oz));
+    TEST_CHECK(logs.HasMatch("WARN", "reason=nonfinite"));
+
+    // Rate-limit <= 16/session and reset in RoadSync_ClearPlannedSegments()
+    RoadSync_ClearPlannedSegments();
+    logs.entries.clear();
+    for (int i = 0; i < 24; ++i) {
+        TEST_CHECK(!RoadSync_ReadSegOwnerCoordsForTest(0x3E9LL, &ox, &oz));
+    }
+    TEST_CHECK(logs.CountMatch("WARN", "[ROAD_SYNC] read_seg_owner_reject") == 16);
+    RoadSync_ClearPlannedSegments();
+    TEST_CHECK(!RoadSync_ReadSegOwnerCoordsForTest(0x3E9LL, &ox, &oz));
+    TEST_CHECK(logs.CountMatch("WARN", "[ROAD_SYNC] read_seg_owner_reject") == 17);
+    RoadSync_ClearPlannedSegments();
+    return true;
+}
+
 bool Test_RvaAndSafeMem()
 {
     ResetMockWorldMemory();
@@ -774,6 +1236,9 @@ bool Test_RvaAndSafeMem()
     if (!SubTest_PurchaseV1209CaptureRegressions()) return false;
     if (!SubTest_PurchaseCapturePricesEdgeCases()) return false;
     if (!SubTest_LowPtrValidCacheAndRoadSyncOpNew()) return false;
+    if (!SubTest_DiagLogCrashHandlerDeduplication()) return false;
+    if (!SubTest_DiagLogCrashHandlerEdgeCases()) return false;
+    if (!SubTest_ReadSegOwnerCoordsAndBuildModeAutoSearch()) return false;
 
     return true;
 }
@@ -3550,10 +4015,13 @@ static bool SubTest_Phase2_MixedDlcWorldRefsShift119()
     TEST_CHECK(!Ref_DecodeDefPtrBytes(encDlc5, lenDlc5, at, decoded));
 
     // End-to-end CargoSettings_ApplyCommand decode using tag==5 Workshop VehicleType inside vector index 3 (+0x68)
-    const unsigned char sigDestroy[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff, 0x48 };
+    const unsigned char sigDestroy[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
     const unsigned char sigCopy[16]    = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe };
     const unsigned char sigRefresh[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
-    memcpy(g_mockExeBuffer + 0x0F6520, sigDestroy, 16);
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroy, sizeof(sigDestroy));
     memcpy(g_mockExeBuffer + 0x21FBF0, sigCopy, 16);
     memcpy(g_mockExeBuffer + 0x4BFC10, sigRefresh, 16);
 
@@ -3571,7 +4039,7 @@ static bool SubTest_Phase2_MixedDlcWorldRefsShift119()
     BYTE primeBuf[64] = {};
     *(unsigned*)primeBuf = 0x32534743u;
     CargoSettings_ApplyCommand(primeBuf, sizeof(primeBuf));
-    WriteAbsJmp12(g_mockExeBuffer + 0x0F6520, (void*)&Phase2_MockCargoDestroy);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&Phase2_MockCargoDestroy);
     WriteAbsJmp12(g_mockExeBuffer + 0x21FBF0, (void*)&Phase2_MockCargoCopy);
 
     std::vector<BYTE> pkt;
@@ -4510,10 +4978,13 @@ static bool SubTest_Phase3_HardeningRegressions()
     TEST_CHECK(!Purchase_SubmitAutoReplaceClear(clientTypes.data() + 2u * WORLD_VEHICLE_TYPE_STRIDE));
 
     // 3. Item #6: CargoSettings decode failure MUST NOT call WriteRecordMeta or Replace
-    const unsigned char sigDestroy[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff, 0x48 };
+    const unsigned char sigDestroy[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
     const unsigned char sigCopy[16]    = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe };
     const unsigned char sigRefresh[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
-    memcpy(g_mockExeBuffer + 0x0F6520, sigDestroy, 16);
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroy, sizeof(sigDestroy));
     memcpy(g_mockExeBuffer + 0x21FBF0, sigCopy, 16);
     memcpy(g_mockExeBuffer + 0x4BFC10, sigRefresh, 16);
     std::vector<BYTE> stopVeh(VEHICLE_STRUCT_BYTES, 0);
@@ -4526,7 +4997,7 @@ static bool SubTest_Phase3_HardeningRegressions()
     WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
     RouteRef stopRef = kNoRef, noTarget = kNoRef;
     TEST_CHECK(Ref_Vehicle((U64)(uintptr_t)stopVeh.data(), stopRef));
-    WriteAbsJmp12(g_mockExeBuffer + 0x0F6520, (void*)&Phase2_MockCargoDestroy);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&Phase2_MockCargoDestroy);
     WriteAbsJmp12(g_mockExeBuffer + 0x21FBF0, (void*)&Phase2_MockCargoCopy);
     // Build truncated/bad-decode packet with mutated recTail190 = 0x99999999: must return false & NOT overwrite +0x190
     std::vector<BYTE> badPkt;
@@ -4590,10 +5061,13 @@ static bool SubTest_Phase3_CargoAndLineAcceptDlcFilter()
     BYTE* dlc5Vt = vtypes.data() + 1u * WORLD_VEHICLE_TYPE_STRIDE;
 
     // 1. CargoSettings::Encode blocks unshared dlc5 VehicleType on vehicle stop half
-    const unsigned char sigDestroy[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff, 0x48 };
+    const unsigned char sigDestroy[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
     const unsigned char sigCopy[16]    = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe };
     const unsigned char sigRefresh[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
-    memcpy(g_mockExeBuffer + 0x0F6520, sigDestroy, 16);
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroy, sizeof(sigDestroy));
     memcpy(g_mockExeBuffer + 0x21FBF0, sigCopy, 16);
     memcpy(g_mockExeBuffer + 0x4BFC10, sigRefresh, 16);
 
@@ -4615,7 +5089,7 @@ static bool SubTest_Phase3_CargoAndLineAcceptDlcFilter()
     g_mockExeBuffer[SWITCH_PRESS_RVA] = 1;
     CargoSettings_Before(false);
     CargoSettings_After(false);
-    WriteAbsJmp12(g_mockExeBuffer + 0x0F6520, (void*)&Phase2_MockCargoDestroy);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&Phase2_MockCargoDestroy);
     WriteAbsJmp12(g_mockExeBuffer + 0x21FBF0, (void*)&Phase2_MockCargoCopy);
 
     SaveSync_SetTestDlcLists("dlc1,dlc5", "dlc1"); // dlc5 unshared

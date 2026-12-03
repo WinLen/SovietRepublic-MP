@@ -2,6 +2,7 @@
 // See steam_p2p.h.
 #include "steam_p2p.h"
 #include "../session/save_sync.h"
+#include "../lockstep/lockstep_net.h"
 #include <mmsystem.h>
 #include <deque>
 #include <vector>
@@ -198,6 +199,7 @@ static char s_pendingJoinTarget[64] = "";
 static int s_highResTimerActive = 0;
 
 static bool HasActiveSteamSocketLocked();
+static void ClearAllSlotBulkModesLocked();
 
 static void ReleaseHighResTimerLocked()
 {
@@ -364,6 +366,7 @@ static void SteamP2P_Shutdown()
     s_available = false;
     EnsureLock();
     EnterCriticalSection(&s_lock);
+    ClearAllSlotBulkModesLocked();
     ReleaseHighResTimerLocked();
     WakeAllConditionVariable(&s_dataCv);
     LeaveCriticalSection(&s_lock);
@@ -979,9 +982,11 @@ uint64_t SteamP2P_ParseTargetSteamId(const char* target)
 #define STEAM_SOCKET_TAG    0x53544D0000000000ULL
 #define STEAM_SOCKET_MASK   0xFFFFFF0000000000ULL
 #define MAX_STEAM_SOCKETS   32
-#define P2P_FRAME_MAGIC     0x504D5052U // 'RPMP'
-#define P2P_MAX_CHUNK       16384U      // 16 KB reliable chunks
-#define P2P_SEND_QUEUE_CAP  (256 * 1024) // Keep at most 256 KB in flight in Steam's reliable buffer
+#define P2P_FRAME_MAGIC          0x504D5052U // 'RPMP'
+#define P2P_MAX_CHUNK            16384U      // 16 KB low-latency reliable chunks (lockstep & control)
+#define P2P_BULK_CHUNK           65536U      // 64 KB high-throughput chunks (save transfer)
+#define P2P_SEND_QUEUE_CAP       (256 * 1024)       // 256 KB cap for low-latency channels
+#define P2P_BULK_SEND_QUEUE_CAP  (2 * 1024 * 1024)  // 2 MB in-flight cap for bulk save transfer
 
 enum P2PFrameType : uint8_t {
     P2P_FRAME_SYN       = 1,
@@ -1013,6 +1018,8 @@ static constexpr size_t kMaxPendingSyns = 32;
 static constexpr size_t kMaxSlotRecvBufBytes = 16u * 1024u * 1024u;
 static constexpr size_t kRingInitialCap = 4096u;
 static constexpr int kMaxPumpFramesPerCall = 64;
+static constexpr int kMaxPumpFramesBulk = 256;
+static constexpr uint32_t kP2PBulkBufferingMinBytes = 1024u;
 static constexpr uint32_t kMaxDiscardScratchBytes = 65536u;
 
 struct ByteRingBuffer {
@@ -1121,17 +1128,40 @@ struct ByteRingBuffer {
     }
 };
 
+struct SteamBulkStats {
+    bool active;
+    bool usingRelay;
+    uint32_t bufFrames;
+    uint32_t nonBufFrames;
+    uint32_t smallAckFrames;
+    uint32_t bpWaits;
+    ULONGLONG bpWaitMs;
+    int32_t peakSendQ;
+    uint32_t pumpCalls;
+    uint32_t pumpFrames;
+    uint32_t pumpCapHits;
+    uint32_t oversizedDrops;
+};
+
+struct SteamBulkSummaryEmit {
+    bool emit;
+    unsigned short port;
+    SteamBulkStats stats;
+};
+
 struct SteamSocketSlot {
     bool inUse;
     bool connected;
     bool remoteFin;
     bool localClosed;
+    bool bulkMode;
     uint32_t gen;
     uint64_t remoteSteamId;
     unsigned short port;
     uint32_t connId;
     DWORD ioTimeoutMs;
     ULONGLONG lastActivityTick;
+    SteamBulkStats bulkStats;
     ByteRingBuffer recvBuf;
 };
 
@@ -1139,7 +1169,7 @@ static SteamSocketSlot s_slots[MAX_STEAM_SOCKETS] = {};
 static std::deque<PendingSyn> s_pendingSyns;
 static std::vector<uint8_t> s_sendScratch;
 static std::vector<uint8_t> s_recvScratch;
-static const int s_activeChannels[] = { 5555, 5556, 5560 };
+static const int s_activeChannels[] = { 5555, SAVE_SYNC_PORT, LOCKSTEP_PORT };
 
 bool SteamP2P_IsSteamSocket(SOCKET s)
 {
@@ -1191,6 +1221,8 @@ static int AllocateSteamSlotLocked(uint64_t remoteSteamId, unsigned short port,
             slot.connected = connected;
             slot.remoteFin = false;
             slot.localClosed = false;
+            slot.bulkMode = false;
+            slot.bulkStats = {};
             slot.remoteSteamId = remoteSteamId;
             slot.port = port;
             slot.connId = connId;
@@ -1390,17 +1422,64 @@ static bool DispatchDecodedFrameLocked(uint64_t sender, const uint8_t* buf, uint
     return true;
 }
 
+static bool ChannelHasBulkSlotLocked(int channel)
+{
+    if (channel == LOCKSTEP_PORT) return false;
+    for (int i = 0; i < MAX_STEAM_SOCKETS; ++i) {
+        if (s_slots[i].inUse && !s_slots[i].localClosed && s_slots[i].bulkMode &&
+            static_cast<int>(s_slots[i].port) == channel) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void TakeBulkSummaryLocked(SteamSocketSlot& slot, SteamBulkSummaryEmit* out)
+{
+    if (!slot.bulkMode) return;
+    slot.bulkMode = false;
+    if (out != nullptr && slot.bulkStats.active) {
+        out->emit = true;
+        out->port = slot.port;
+        out->stats = slot.bulkStats;
+    }
+    slot.bulkStats = {};
+}
+
+static void LogBulkSummary(const SteamBulkSummaryEmit& s)
+{
+    if (!s.emit) return;
+    Logf("republicmp  [NET_BULK] steam_p2p_summary ch=%u relay=%d bufFrames=%u nonBufFrames=%u smallAckFrames=%u bpWaits=%u(%llums) peakSendQ=%d pumpCalls=%u pumpFrames=%u pumpCapHits=%u oversizedDrops=%u",
+         static_cast<unsigned>(s.port),
+         s.stats.usingRelay ? 1 : 0,
+         s.stats.bufFrames,
+         s.stats.nonBufFrames,
+         s.stats.smallAckFrames,
+         s.stats.bpWaits,
+         static_cast<unsigned long long>(s.stats.bpWaitMs),
+         static_cast<int>(s.stats.peakSendQ),
+         s.stats.pumpCalls,
+         s.stats.pumpFrames,
+         s.stats.pumpCapHits,
+         s.stats.oversizedDrops);
+}
+
 static void PumpChannelLocked(int channel)
 {
     if (s_shuttingDown || !s_available || !s_pSteamNetworking) return;
     if (!VerifyActiveSteamModuleLocked() || !pISteamNetworking_IsP2PPacketAvailable || !pISteamNetworking_ReadP2PPacket) {
         return;
     }
+    const bool isBulkCh = ChannelHasBulkSlotLocked(channel);
+    const int maxFrames = isBulkCh ? kMaxPumpFramesBulk : kMaxPumpFramesPerCall;
     uint32_t msgSize = 0;
-    for (int pumped = 0;
-         pumped < kMaxPumpFramesPerCall && pISteamNetworking_IsP2PPacketAvailable(s_pSteamNetworking, &msgSize, channel);
+    int pumped = 0;
+    bool sawOversized = false;
+    for (;
+         pumped < maxFrames && pISteamNetworking_IsP2PPacketAvailable(s_pSteamNetworking, &msgSize, channel);
          ++pumped) {
         if (msgSize == 0 || msgSize > (1024u * 1024u)) {
+            sawOversized = true;
             uint32_t discardCap = (msgSize == 0) ? 1u : std::min<uint32_t>(msgSize, kMaxDiscardScratchBytes);
             uint8_t* discard = AcquireRecvScratchLocked(discardCap);
             uint32_t readBytes = 0;
@@ -1422,6 +1501,17 @@ static void PumpChannelLocked(int channel)
             break;
         }
     }
+    if (isBulkCh) {
+        for (int i = 0; i < MAX_STEAM_SOCKETS; ++i) {
+            SteamSocketSlot& sl = s_slots[i];
+            if (sl.inUse && !sl.localClosed && sl.bulkMode && static_cast<int>(sl.port) == channel) {
+                ++sl.bulkStats.pumpCalls;
+                sl.bulkStats.pumpFrames += static_cast<uint32_t>(pumped);
+                if (pumped >= maxFrames) ++sl.bulkStats.pumpCapHits;
+                if (sawOversized) ++sl.bulkStats.oversizedDrops;
+            }
+        }
+    }
     PruneStalePendingSynsLocked(GetTickCount64(), 0);
 }
 
@@ -1433,6 +1523,14 @@ static bool HasActiveSteamSocketLocked()
         }
     }
     return false;
+}
+
+static void ClearAllSlotBulkModesLocked()
+{
+    for (int i = 0; i < MAX_STEAM_SOCKETS; ++i) {
+        s_slots[i].bulkMode = false;
+        s_slots[i].bulkStats = {};
+    }
 }
 
 static void PumpAllLocked()
@@ -1621,6 +1719,38 @@ SOCKET SteamP2P_Connect(uint64_t remoteSteamId, unsigned short port,
     }
 }
 
+static void ResolveSendPolicyForSlot(const SteamSocketSlot& slot, uint32_t payloadBytes,
+                                     uint32_t* outChunk, int32_t* outQueueCap, int* outSendType)
+{
+    const bool useBulk = slot.bulkMode && (slot.port != static_cast<unsigned short>(LOCKSTEP_PORT));
+    const bool useBuffering = useBulk && (payloadBytes >= kP2PBulkBufferingMinBytes);
+    if (outChunk)    *outChunk    = useBulk ? P2P_BULK_CHUNK : P2P_MAX_CHUNK;
+    if (outQueueCap) *outQueueCap = useBulk ? P2P_BULK_SEND_QUEUE_CAP : P2P_SEND_QUEUE_CAP;
+    if (outSendType) *outSendType = useBuffering ? k_EP2PSendReliableWithBuffering : k_EP2PSendReliable;
+}
+
+void SteamP2P_SetBulkMode(SOCKET s, bool enabled)
+{
+    if (!DecodeSteamSocket(s, nullptr, nullptr)) return;
+    SteamBulkSummaryEmit summary = {};
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    SteamSocketSlot* slot = ResolveSlotLocked(s);
+    if (slot && !slot->localClosed && slot->port != static_cast<unsigned short>(LOCKSTEP_PORT)) {
+        if (enabled) {
+            if (!slot->bulkMode) {
+                slot->bulkMode = true;
+                slot->bulkStats = {};
+                slot->bulkStats.active = true;
+            }
+        } else {
+            TakeBulkSummaryLocked(*slot, &summary);
+        }
+    }
+    LeaveCriticalSection(&s_lock);
+    LogBulkSummary(summary);
+}
+
 bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size)
 {
     if (!data && size > 0) return false;
@@ -1630,9 +1760,10 @@ bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size)
     size_t sent = 0;
     EnsureLock();
     while (sent < size) {
-        uint32_t chunk = (uint32_t)std::min(size - sent, (size_t)P2P_MAX_CHUNK);
         ULONGLONG stallStart = GetTickCount64();
         int32_t minQueuedSeen = INT32_MAX;
+        uint32_t sentChunk = 0;
+        ULONGLONG pendingBpMs = 0;
 
         for (;;) {
             EnterCriticalSection(&s_lock);
@@ -1640,6 +1771,10 @@ bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size)
             if (!slot || slot->localClosed || slot->remoteFin) {
                 LeaveCriticalSection(&s_lock);
                 return false;
+            }
+            if (pendingBpMs > 0 && slot->bulkMode) {
+                slot->bulkStats.bpWaitMs += pendingBpMs;
+                pendingBpMs = 0;
             }
             unsigned short port = slot->port;
             PumpChannelLocked((int)port);
@@ -1649,14 +1784,28 @@ bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size)
                 return false;
             }
 
+            uint32_t maxChunk = P2P_MAX_CHUNK;
+            int32_t queueCap = P2P_SEND_QUEUE_CAP;
+            int sendType = k_EP2PSendReliable;
+            const uint32_t pendingChunk = static_cast<uint32_t>(std::min<size_t>(size - sent, static_cast<size_t>(P2P_BULK_CHUNK)));
+            ResolveSendPolicyForSlot(*slot, pendingChunk, &maxChunk, &queueCap, &sendType);
+            const uint32_t chunk = (uint32_t)std::min(size - sent, (size_t)maxChunk);
+            const bool wasBulk = slot->bulkMode;
+
             int32_t queuedBytes = 0;
             uint8_t sessionErr = 0;
+            bool usingRelay = false;
             if (VerifyActiveSteamModuleLocked() && IsSteamP2PReadyLocked()) {
                 P2PSessionState_t state = {};
                 if (pISteamNetworking_GetP2PSessionState(s_pSteamNetworking, slot->remoteSteamId, &state)) {
                     queuedBytes = state.m_nBytesQueuedForSend;
                     sessionErr = state.m_eP2PSessionError;
+                    usingRelay = (state.m_bUsingRelay != 0);
                 }
+            }
+            if (wasBulk) {
+                if (usingRelay) slot->bulkStats.usingRelay = true;
+                if (queuedBytes > slot->bulkStats.peakSendQ) slot->bulkStats.peakSendQ = queuedBytes;
             }
             if (sessionErr != 0) {
                 LeaveCriticalSection(&s_lock);
@@ -1664,15 +1813,31 @@ bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size)
                      (unsigned)sessionErr, (unsigned)port);
                 return false;
             }
-            if (queuedBytes <= P2P_SEND_QUEUE_CAP) {
-                bool ok = SendFrameLocked(slot->remoteSteamId, port, P2P_FRAME_DATA, slot->connId, bytes + sent, chunk);
+            if (queuedBytes <= queueCap) {
+                bool ok = SendFrameWithKindLocked(slot->remoteSteamId, port, P2P_FRAME_DATA,
+                                                  slot->connId, bytes + sent, chunk, sendType);
+                if (ok && wasBulk) {
+                    if (sendType == k_EP2PSendReliableWithBuffering) {
+                        ++slot->bulkStats.bufFrames;
+                    } else {
+                        ++slot->bulkStats.nonBufFrames;
+                    }
+                    if (chunk < kP2PBulkBufferingMinBytes) {
+                        ++slot->bulkStats.smallAckFrames;
+                    }
+                }
                 LeaveCriticalSection(&s_lock);
                 if (!ok) {
-                    Logf("republicmp  STEAM_P2P: SendP2PPacket failed on channel %u (queued=%d, sent=%zu/%zu)",
-                         (unsigned)port, (int)queuedBytes, sent, size);
+                    Logf("republicmp  STEAM_P2P: SendP2PPacket failed on channel %u (queued=%d, sent=%zu/%zu, chunk=%u, sendType=%d, bulk=%d, relay=%d)",
+                         (unsigned)port, (int)queuedBytes, sent, size,
+                         (unsigned)chunk, sendType, wasBulk ? 1 : 0, usingRelay ? 1 : 0);
                     return false;
                 }
+                sentChunk = chunk;
                 break;
+            }
+            if (wasBulk) {
+                ++slot->bulkStats.bpWaits;
             }
             LeaveCriticalSection(&s_lock);
 
@@ -1684,9 +1849,11 @@ bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size)
                      (unsigned)port, (int)queuedBytes, sent, size);
                 return false;
             }
+            const ULONGLONG bpStart = GetTickCount64();
             Sleep(2);
+            pendingBpMs += (GetTickCount64() - bpStart);
         }
-        sent += chunk;
+        sent += sentChunk;
     }
     return true;
 }
@@ -1764,7 +1931,7 @@ static bool IsSlotEofLocked(const SteamSocketSlot& slot, ULONGLONG waitStart, bo
     return false;
 }
 
-bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size)
+bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size, volatile bool* cancelFlag)
 {
     if (!data && size > 0) return false;
     if (!DecodeSteamSocket(s, nullptr, nullptr)) return false;
@@ -1775,6 +1942,7 @@ bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size)
     EnsureLock();
 
     while (received < size) {
+        if (cancelFlag != nullptr && *cancelFlag) return false;
         EnterCriticalSection(&s_lock);
         SteamSocketSlot* slot = ResolveSlotLocked(s);
         if (!slot || slot->localClosed) {
@@ -1806,6 +1974,10 @@ bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size)
         if (timeoutMs != 0 && (GetTickCount64() - waitStart) >= timeoutMs) {
             LeaveCriticalSection(&s_lock);
             Logf("republicmp  STEAM_P2P: RecvExact timeout after %u ms", timeoutMs);
+            return false;
+        }
+        if (cancelFlag != nullptr && *cancelFlag) {
+            LeaveCriticalSection(&s_lock);
             return false;
         }
         SleepConditionVariableCS(&s_dataCv, &s_lock, 1);
@@ -1891,22 +2063,26 @@ void SteamP2P_ShutdownSocket(SOCKET s)
 {
     if (!DecodeSteamSocket(s, nullptr, nullptr)) return;
 
+    SteamBulkSummaryEmit summary = {};
     EnsureLock();
     EnterCriticalSection(&s_lock);
     SteamSocketSlot* slot = ResolveSlotLocked(s);
     if (slot && !slot->localClosed) {
         SendFrameLocked(slot->remoteSteamId, slot->port, P2P_FRAME_FIN, slot->connId, nullptr, 0);
         slot->localClosed = true;
+        TakeBulkSummaryLocked(*slot, &summary);
         SyncHighResTimerLocked();
         WakeAllConditionVariable(&s_dataCv);
     }
     LeaveCriticalSection(&s_lock);
+    LogBulkSummary(summary);
 }
 
 void SteamP2P_CloseSocket(SOCKET s)
 {
     if (!DecodeSteamSocket(s, nullptr, nullptr)) return;
 
+    SteamBulkSummaryEmit summary = {};
     EnsureLock();
     EnterCriticalSection(&s_lock);
     SteamSocketSlot* slot = ResolveSlotLocked(s);
@@ -1918,11 +2094,13 @@ void SteamP2P_CloseSocket(SOCKET s)
         slot->connected = false;
         slot->localClosed = true;
         slot->remoteFin = true;
+        TakeBulkSummaryLocked(*slot, &summary);
         slot->recvBuf.Release();
         SyncHighResTimerLocked();
         WakeAllConditionVariable(&s_dataCv);
     }
     LeaveCriticalSection(&s_lock);
+    LogBulkSummary(summary);
 }
 
 void SteamP2P_GetPeerName(SOCKET s, char* out, size_t outSize)
@@ -1965,7 +2143,7 @@ void SteamP2P_GetPerfStats(bool* outConnected, bool* outUsingRelay, int32_t* out
             const SteamSocketSlot& slot = s_slots[i];
             if (!slot.inUse || slot.localClosed || slot.remoteFin || slot.remoteSteamId == 0) continue;
             chosenRemoteId = slot.remoteSteamId;
-            if (slot.port == 5560) break;
+            if (slot.port == static_cast<unsigned short>(LOCKSTEP_PORT)) break;
         }
         if (chosenRemoteId != 0) {
             P2PSessionState_t state = {};
@@ -2078,4 +2256,37 @@ bool SteamP2P_TestScratchAndDispatchForTest(SOCKET s, const void* payload, uint3
     if (outRecvCap) *outRecvCap = s_recvScratch.capacity();
     LeaveCriticalSection(&s_lock);
     return true;
+}
+
+bool SteamP2P_GetEffectiveSendPolicyForTest(SOCKET s, uint32_t* outChunk,
+                                            int32_t* outQueueCap, int* outSendType,
+                                            uint32_t payloadBytes, int* outPumpMaxFrames)
+{
+    if (!DecodeSteamSocket(s, nullptr, nullptr)) return false;
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    const SteamSocketSlot* slot = ResolveSlotLocked(s);
+    if (!slot || slot->localClosed) {
+        LeaveCriticalSection(&s_lock);
+        return false;
+    }
+    ResolveSendPolicyForSlot(*slot, payloadBytes, outChunk, outQueueCap, outSendType);
+    if (outPumpMaxFrames) {
+        *outPumpMaxFrames = ChannelHasBulkSlotLocked(static_cast<int>(slot->port))
+            ? kMaxPumpFramesBulk
+            : kMaxPumpFramesPerCall;
+    }
+    LeaveCriticalSection(&s_lock);
+    return true;
+}
+
+void SteamP2P_SimulateShutdownBulkClearForTest()
+{
+    const bool prevShuttingDown = s_shuttingDown;
+    SteamP2P_Shutdown();
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    s_shuttingDown = prevShuttingDown;
+    SyncHighResTimerLocked();
+    LeaveCriticalSection(&s_lock);
 }

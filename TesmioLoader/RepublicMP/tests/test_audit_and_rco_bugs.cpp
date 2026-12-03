@@ -12,6 +12,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include <cmath>
+#include <limits>
 #include <mutex>
 
 // ---------------------------------------------------------------------------
@@ -3959,4 +3960,1642 @@ bool Test_HotfixV171_All()
 bool Test_RcoRailConstructionFixes_All()
 {
     return Test_RcoRailConstructionFixes_All_Impl();
+}
+
+// ---------------------------------------------------------------------------
+// Test 82: v1.8.17 Forklift/CargoDtor (0x124C10), Link ZeroInit, ApplyGoThere,
+//          ApplyVehicleCopy, ROUTE_JOIN_HUB BuildMode/Owner Sync, SaveDelta & P2P Bulk
+// ---------------------------------------------------------------------------
+
+#pragma pack(push, 1)
+struct V1817RouteMsg {
+    unsigned kind;
+    unsigned origin;
+    int index;
+    RouteRef object;
+    RouteRef building;
+    RouteRef node;
+    RouteRef vehicle;
+    RouteRef subject;
+    unsigned char ctrl;
+    float posA[3];
+    float posB[3];
+};
+#pragma pack(pop)
+
+extern void CargoSettings_ResetReadyForTest(void);
+extern bool CargoSettings_CheckReadyForTest(void);
+
+struct V1817CargoMockState {
+    int realDtorCalls;
+    int wrongDtorCalls;
+    int copyCalls;
+    int opNewCalls;
+    int recCtorCalls;
+    int deallocCalls;
+    bool failRecAlloc;
+    bool sawPoisonedHalfInRealDtor;
+    bool linkZeroBeforeCtor;
+    bool recZeroBeforeCtor;
+    U64 lastDeallocPtr;
+    U64 lastDeallocCount;
+    U64 lastDeallocElemSize;
+    BYTE* lastAllocLink;
+    BYTE* lastAllocRec;
+    BYTE linkPool[0x18];
+    BYTE recPool[0x198];
+    std::vector<BYTE*>* linkVecBacking;
+};
+static V1817CargoMockState g_v1817Cargo = {};
+
+static void __fastcall V1817_MockWrongCargoDtor(U64, U64)
+{
+    ++g_v1817Cargo.wrongDtorCalls;
+}
+
+static void __fastcall V1817_MockRealCargoDtor(U64 at, U64)
+{
+    ++g_v1817Cargo.realDtorCalls;
+    if (at && *(const uint64_t*)(at + 0x20) == 0x0101010101010101ULL &&
+        *(const U64*)(at + 0x08) != 0 && *(const uint64_t*)(at + 0x30) == 0x3F8000000000002AULL) {
+        g_v1817Cargo.sawPoisonedHalfInRealDtor = true;
+    }
+}
+
+static U64 __fastcall V1817_MockCargoCopy(U64 dst, U64 src)
+{
+    ++g_v1817Cargo.copyCalls;
+    if (dst && src) memcpy((void*)dst, (const void*)src, 0xC8);
+    return dst;
+}
+
+static U64 __fastcall V1817_MockOpNew(U64 sz)
+{
+    ++g_v1817Cargo.opNewCalls;
+    if (sz == 0x18) {
+        memset(g_v1817Cargo.linkPool, 0xAA, sizeof(g_v1817Cargo.linkPool));
+        g_v1817Cargo.lastAllocLink = g_v1817Cargo.linkPool;
+        return (U64)g_v1817Cargo.linkPool;
+    }
+    if (sz == 0x198) {
+        if (g_v1817Cargo.failRecAlloc) return 0;
+        memset(g_v1817Cargo.recPool, 0xAA, sizeof(g_v1817Cargo.recPool));
+        g_v1817Cargo.lastAllocRec = g_v1817Cargo.recPool;
+        return (U64)g_v1817Cargo.recPool;
+    }
+    return 0;
+}
+
+static void __fastcall V1817_MockDealloc001A90(U64 ptr, U64 count, U64 elemSize)
+{
+    ++g_v1817Cargo.deallocCalls;
+    g_v1817Cargo.lastDeallocPtr = ptr;
+    g_v1817Cargo.lastDeallocCount = count;
+    g_v1817Cargo.lastDeallocElemSize = elemSize;
+}
+
+static bool AllBytesZero(const BYTE* p, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] != 0) return false;
+    }
+    return true;
+}
+
+static U64 __fastcall V1817_MockRecCtor(U64 rec)
+{
+    ++g_v1817Cargo.recCtorCalls;
+    if (g_v1817Cargo.lastAllocLink) {
+        g_v1817Cargo.linkZeroBeforeCtor = AllBytesZero(g_v1817Cargo.lastAllocLink, 0x18);
+    }
+    if (rec && (BYTE*)rec == g_v1817Cargo.lastAllocRec) {
+        g_v1817Cargo.recZeroBeforeCtor = AllBytesZero((const BYTE*)rec, 0x198);
+    }
+    return rec;
+}
+
+static void __fastcall V1817_MockVecLinkPush(U64 vecAddr, const U64* val)
+{
+    if (!g_v1817Cargo.linkVecBacking || !val) return;
+    g_v1817Cargo.linkVecBacking->push_back((BYTE*)(*val));
+    WriteMockVectorHeader((BYTE*)vecAddr, *g_v1817Cargo.linkVecBacking);
+}
+
+static void __fastcall V1817_MockVecPtrPushNoop(U64, const U64*)
+{
+}
+
+static std::vector<BYTE> BuildV1817CargoLinkPacket(const RouteRef& objRef, const RouteRef& targetRef,
+                                                   unsigned recTotal, unsigned short recIdx,
+                                                   U64 resDefPtr, BYTE kind = 1, BYTE half = 0,
+                                                   int extraIntVec1 = 0)
+{
+    std::vector<BYTE> pkt;
+    auto pushRaw = [&](const void* p, size_t n) {
+        pkt.insert(pkt.end(), (const BYTE*)p, (const BYTE*)p + n);
+    };
+    const unsigned magic = 0x32534743u;
+    const BYTE active = 1;
+    const U64 tail190 = 0x3F0000003E800000ULL;
+    BYTE scalars[22] = {};
+    scalars[0] = 1;
+    pushRaw(&magic, 4);
+    pushRaw(&kind, 1);
+    pushRaw(&half, 1);
+    pushRaw(&recIdx, 2);
+    pushRaw(&recTotal, 4);
+    pushRaw(&objRef, sizeof(objRef));
+    pushRaw(&targetRef, sizeof(targetRef));
+    pushRaw(&active, 1);
+    pushRaw(&tail190, 8);
+    pushRaw(scalars, sizeof(scalars));
+
+    BYTE defEnc[136] = {};
+    size_t defLen = 0;
+    const bool hasDef = (resDefPtr != 0) && Ref_EncodeDefPtrBytes(resDefPtr, defEnc, sizeof(defEnc), defLen);
+    const unsigned v0Count = hasDef ? 1u : 0u;
+    pushRaw(&v0Count, 4);
+    if (hasDef) {
+        pushRaw(defEnc, defLen);
+        const U64 val = 0x42480000ULL;
+        pushRaw(&val, 8);
+    }
+    const unsigned v1Count = (extraIntVec1 != 0) ? 1u : 0u;
+    pushRaw(&v1Count, 4);
+    if (extraIntVec1 != 0) pushRaw(&extraIntVec1, 4);
+    const unsigned zero = 0;
+    for (int v = 2; v < 7; ++v) pushRaw(&zero, 4);
+    return pkt;
+}
+
+static bool SubTest_V1817_CargoDtorAndLinkZeroInit()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    memset(&g_v1817Cargo, 0, sizeof(g_v1817Cargo));
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    const unsigned char sigDestroyWrongBody[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0x60, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
+    const unsigned char sigDestroy[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
+    const unsigned char sigCopy[16]    = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe };
+    const unsigned char sigRefresh[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
+    memcpy(g_mockExeBuffer + 0x21FBF0, sigCopy, 16);
+    memcpy(g_mockExeBuffer + 0x4BFC10, sigRefresh, 16);
+
+    // Negative check: 0x0F6520 body ([rcx+0x60]) with identical 16-byte MSVC prologue MUST be rejected
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroyWrongBody, sizeof(sigDestroyWrongBody));
+    TEST_CHECK(!CargoSettings_CheckReadyForTest());
+
+    // Positive check: real 0x124C10 body ([rcx+0xB0]) MUST pass Ready()
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroy, sizeof(sigDestroy));
+    TEST_CHECK(CargoSettings_CheckReadyForTest());
+
+    // Trap old wrong destructor RVA (0x0F6520) and wire real 0x124C10 + CreateBuildingLinkNative hooks
+    WriteAbsJmp12(g_mockExeBuffer + 0x0F6520u, (void*)&V1817_MockWrongCargoDtor);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&V1817_MockRealCargoDtor);
+    WriteAbsJmp12(g_mockExeBuffer + 0x21FBF0u, (void*)&V1817_MockCargoCopy);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_OPERATOR_NEW, (void*)&V1817_MockOpNew);
+    WriteAbsJmp12(g_mockExeBuffer + 0x001A90u, (void*)&V1817_MockDealloc001A90);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_CARGO_RECORD_CTOR, (void*)&V1817_MockRecCtor);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_VEC_LINK_PUSH_BACK, (void*)&V1817_MockVecLinkPush);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_VEC_PTR_PUSH_BACK, (void*)&V1817_MockVecPtrPushNoop);
+
+    // Mock resource table (1 resource def at world + WORLD_RESOURCES_OFFSET)
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0);
+    strcpy_s((char*)resTable.data(), 32, "boards");
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET)     = resTable.data();
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
+
+    std::vector<BYTE> forkliftGar(BUILDING_STRUCT_BYTES, 0), whA(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> whB(BUILDING_STRUCT_BYTES, 0), whC(BUILDING_STRUCT_BYTES, 0);
+    *(int*)forkliftGar.data() = 8101;
+    *(int*)whA.data() = 8102;
+    *(int*)whB.data() = 8103;
+    *(int*)whC.data() = 8104;
+    std::vector<BYTE*> worldBlds = { forkliftGar.data(), whA.data(), whB.data(), whC.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, worldBlds);
+
+    // Pre-existing link to whA with non-empty vec[0], 0x0101010101010101 at +0x20, non-zero scalar at +0x30
+    std::vector<BYTE> recA(0x198, 0), linkA(0x18, 0);
+    std::vector<BYTE> pairBuf(16, 0);
+    *(U64*)(pairBuf.data() + 0) = (U64)resTable.data();
+    *(U64*)(recA.data() + 0x08) = (U64)pairBuf.data();
+    *(U64*)(recA.data() + 0x10) = (U64)(pairBuf.data() + 16);
+    *(U64*)(recA.data() + 0x18) = (U64)(pairBuf.data() + 16); // vec[0].cap (old 0x0F6520 treated +0x18 as a vector!)
+    *(uint64_t*)(recA.data() + 0x20) = 0x0101010101010101ULL;  // InitStopDefaults pattern
+    *(uint64_t*)(recA.data() + 0x30) = 0x3F8000000000002AULL;  // scalar inside kScalars {0x2C, 8}
+    linkA[0] = 1;
+    *(U64*)(linkA.data() + 0x08) = (U64)whA.data();
+    *(U64*)(linkA.data() + 0x10) = (U64)recA.data();
+
+    std::vector<BYTE*> linkVec = { linkA.data() };
+    linkVec.reserve(4);
+    g_v1817Cargo.linkVecBacking = &linkVec;
+    WriteMockVectorHeader(forkliftGar.data() + 0xD38, linkVec);
+
+    RouteRef garRef = kNoRef, whARef = kNoRef, whBRef = kNoRef, whCRef = kNoRef;
+    TEST_CHECK(Ref_Building((U64)forkliftGar.data(), garRef));
+    TEST_CHECK(Ref_Building((U64)whA.data(), whARef));
+    TEST_CHECK(Ref_Building((U64)whB.data(), whBRef));
+    TEST_CHECK(Ref_Building((U64)whC.data(), whCRef));
+
+    // A. Existing forklift link: invokes 0x124C10 (NOT 0x0F6520) on poisoned half
+    auto pktA = BuildV1817CargoLinkPacket(garRef, whARef, 1, 0, (U64)resTable.data());
+    TEST_CHECK(CargoSettings_ApplyCommand(pktA.data(), pktA.size()));
+    TEST_CHECK(g_v1817Cargo.realDtorCalls == 1 && g_v1817Cargo.wrongDtorCalls == 0);
+    TEST_CHECK(g_v1817Cargo.sawPoisonedHalfInRealDtor);
+
+    // B. New link to whB: CreateBuildingLinkNative MUST zero 0x18 & 0x198 before recCtor (even with 0xAA allocator)
+    auto pktB = BuildV1817CargoLinkPacket(garRef, whBRef, 2, 1, (U64)resTable.data());
+    TEST_CHECK(CargoSettings_ApplyCommand(pktB.data(), pktB.size()));
+    TEST_CHECK(g_v1817Cargo.opNewCalls == 2 && g_v1817Cargo.recCtorCalls == 1);
+    TEST_CHECK(g_v1817Cargo.linkZeroBeforeCtor && g_v1817Cargo.recZeroBeforeCtor);
+    TEST_CHECK(g_v1817Cargo.realDtorCalls == 2 && g_v1817Cargo.wrongDtorCalls == 0);
+
+    // C. Partial-OOM: opNew(0x18) succeeds, opNew(0x198) returns 0 -> MUST free link via 0x001A90 (zero leak)
+    g_v1817Cargo.failRecAlloc = true;
+    auto pktC = BuildV1817CargoLinkPacket(garRef, whCRef, 3, 2, (U64)resTable.data());
+    TEST_CHECK(!CargoSettings_ApplyCommand(pktC.data(), pktC.size()));
+    TEST_CHECK(g_v1817Cargo.deallocCalls == 1 &&
+               g_v1817Cargo.lastDeallocPtr == (U64)g_v1817Cargo.linkPool &&
+               g_v1817Cargo.lastDeallocCount == 1u && g_v1817Cargo.lastDeallocElemSize == 0x18u);
+    TEST_CHECK(linkVec.size() == 2u);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    g_v1817Cargo.failRecAlloc = false;
+    g_v1817Cargo.linkVecBacking = nullptr;
+    CargoSettings_ResetReadyForTest();
+    return true;
+}
+
+struct V1817VehCopyMockState {
+    int initStopCalls;
+    int clearStopsCalls;
+    int pushPtrCalls;
+    int addStopCalls;
+    int resize680Calls;
+    int resize638Calls;
+    int initDefaultsCalls;
+    int copyHalfCalls;
+    int linePutCalls;
+    int lineStartCalls;
+    U64 resize680Vec, resize680N;
+    U64 resize638Vec, resize638N;
+    U64 lastPushedPtr;
+    U64 linePutLine;
+    U64 linePutDstVeh;
+    std::vector<U64>* dst680Buf;
+    std::vector<BYTE>* dst638Buf;
+};
+static V1817VehCopyMockState g_v1817Copy = {};
+
+static void __fastcall V1817_MockInitStop169D80(void* p) { ++g_v1817Copy.initStopCalls; if (p) memset(p, 0, 0x198); }
+static void __fastcall V1817_MockClearStops21A4A0(U64) { ++g_v1817Copy.clearStopsCalls; }
+
+static void __fastcall V1817_MockPushPtr054960(U64 vec, const U64* ptr)
+{
+    ++g_v1817Copy.pushPtrCalls;
+    if (ptr) g_v1817Copy.lastPushedPtr = *ptr;
+    if (g_v1817Copy.dst680Buf && ptr) {
+        g_v1817Copy.dst680Buf->push_back(*ptr);
+        *(U64*)(vec + 0) = (U64)g_v1817Copy.dst680Buf->data();
+        *(U64*)(vec + 8) = (U64)(g_v1817Copy.dst680Buf->data() + g_v1817Copy.dst680Buf->size());
+    }
+}
+
+static void __fastcall V1817_MockAddStop21A5F0(U64, void*) { ++g_v1817Copy.addStopCalls; }
+
+static void __fastcall V1817_MockResize680(U64 vec, U64 n)
+{
+    ++g_v1817Copy.resize680Calls;
+    g_v1817Copy.resize680Vec = vec;
+    g_v1817Copy.resize680N = n;
+    if (g_v1817Copy.dst680Buf) {
+        g_v1817Copy.dst680Buf->assign(static_cast<size_t>(n), 0);
+        *(U64*)(vec + 0) = (U64)g_v1817Copy.dst680Buf->data();
+        *(U64*)(vec + 8) = (U64)(g_v1817Copy.dst680Buf->data() + g_v1817Copy.dst680Buf->size());
+    }
+}
+
+static void __fastcall V1817_MockResize638(U64 vec, U64 n)
+{
+    ++g_v1817Copy.resize638Calls;
+    g_v1817Copy.resize638Vec = vec;
+    g_v1817Copy.resize638N = n;
+    if (g_v1817Copy.dst638Buf) {
+        g_v1817Copy.dst638Buf->assign(static_cast<size_t>(n) * 0x198u, 0);
+        *(U64*)(vec + 0) = (U64)g_v1817Copy.dst638Buf->data();
+        *(U64*)(vec + 8) = (U64)(g_v1817Copy.dst638Buf->data() + g_v1817Copy.dst638Buf->size());
+    }
+}
+
+static void __fastcall V1817_MockInitDefaults6AF210(U64, U64 stopRec)
+{
+    ++g_v1817Copy.initDefaultsCalls;
+    if (stopRec) memset((void*)(stopRec + 0x20), 1, 9);
+}
+
+static void __fastcall V1817_MockCopyHalf1FBA40(U64 dst, U64 src)
+{
+    ++g_v1817Copy.copyHalfCalls;
+    if (dst && src) memcpy((void*)dst, (const void*)src, 0xC8);
+}
+
+static void __fastcall V1817_MockLinePut4BDF90(U64, U64 line, U64 dstVeh, U64, U64)
+{
+    ++g_v1817Copy.linePutCalls;
+    g_v1817Copy.linePutLine = line;
+    g_v1817Copy.linePutDstVeh = dstVeh;
+}
+
+static unsigned char __fastcall V1817_MockHomeTest1C3220(U64, U64)
+{
+    return 1;
+}
+
+static void __fastcall V1817_MockLineStart3DA390(U64, U64)
+{
+    ++g_v1817Copy.lineStartCalls;
+}
+
+static bool SubTest_V1817_GoThereAndVehicleCopy()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    memset(&g_v1817Cargo, 0, sizeof(g_v1817Cargo));
+    memset(&g_v1817Copy, 0, sizeof(g_v1817Copy));
+    SeedRouteToolsRoutinesForTest();
+    TEST_CHECK(RouteTools_Ready());
+
+    WriteAbsJmp12(g_mockExeBuffer + 0x0F6520u, (void*)&V1817_MockWrongCargoDtor);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&V1817_MockRealCargoDtor);
+    WriteAbsJmp12(g_mockExeBuffer + 0x169D80u, (void*)&V1817_MockInitStop169D80);
+    WriteAbsJmp12(g_mockExeBuffer + 0x21A4A0u, (void*)&V1817_MockClearStops21A4A0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x054960u, (void*)&V1817_MockPushPtr054960);
+    WriteAbsJmp12(g_mockExeBuffer + 0x21A5F0u, (void*)&V1817_MockAddStop21A5F0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x219C00u, (void*)&V1817_MockResize680);
+    WriteAbsJmp12(g_mockExeBuffer + 0x46ED00u, (void*)&V1817_MockResize638);
+    WriteAbsJmp12(g_mockExeBuffer + 0x6AF210u, (void*)&V1817_MockInitDefaults6AF210);
+    WriteAbsJmp12(g_mockExeBuffer + 0x1FBA40u, (void*)&V1817_MockCopyHalf1FBA40);
+    WriteAbsJmp12(g_mockExeBuffer + 0x4BDF90u, (void*)&V1817_MockLinePut4BDF90);
+    WriteAbsJmp12(g_mockExeBuffer + 0x1C3220u, (void*)&V1817_MockHomeTest1C3220);
+    WriteAbsJmp12(g_mockExeBuffer + 0x3DA390u, (void*)&V1817_MockLineStart3DA390);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    BYTE fakeLinesMgr[64] = {};
+    *(U64*)(world + WORLD_LINES_OFFSET) = (U64)fakeLinesMgr;
+
+    std::vector<BYTE> srcVeh(VEHICLE_STRUCT_BYTES, 0), dstVeh(VEHICLE_STRUCT_BYTES, 0);
+    *(unsigned*)(srcVeh.data() + VEH_ID_OFFSET) = 9101u;
+    *(unsigned*)(dstVeh.data() + VEH_ID_OFFSET) = 9102u;
+    std::vector<BYTE*> vehList = { srcVeh.data(), dstVeh.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+
+    RouteRef srcRef = kNoRef, dstRef = kNoRef;
+    TEST_CHECK(Ref_Vehicle((U64)srcVeh.data(), srcRef));
+    TEST_CHECK(Ref_Vehicle((U64)dstVeh.data(), dstRef));
+
+    // A. ApplyGoThere (kind=5): calls 0x124C10 twice, 0x0F6520 zero times
+    V1817RouteMsg goMsg = {};
+    goMsg.kind = 5u; // ROUTE_GO_THERE
+    goMsg.object = goMsg.building = goMsg.node = goMsg.subject = kNoRef;
+    goMsg.vehicle = dstRef;
+    goMsg.posA[0] = 512.0f; goMsg.posA[1] = 12.0f; goMsg.posA[2] = 768.0f;
+    TEST_CHECK(RouteTools_ApplyCommand(&goMsg, sizeof(goMsg)));
+    TEST_CHECK(g_v1817Cargo.realDtorCalls == 2 && g_v1817Cargo.wrongDtorCalls == 0);
+    TEST_CHECK_NEAR(*(float*)(dstVeh.data() + 0x728), 512.0f, 1e-4f);
+
+    // B. ApplyVehicleCopy (kind=10): 2 real stops + 1 trailing depot stop on srcVeh; trailing depot stop on dstVeh
+    std::vector<U64> src680 = { 0xAAA1ULL, 0xAAA2ULL, 0xDEAD0001ULL };
+    std::vector<BYTE> src638(3u * 0x198u, 0);
+    src638[0x00] = 0x11; src638[0xC8] = 0x22; *(U64*)(src638.data() + 0x190) = 0x11112222ULL;
+    src638[0x198 + 0x00] = 0x33; src638[0x198 + 0xC8] = 0x44; *(U64*)(src638.data() + 0x198 + 0x190) = 0x33334444ULL;
+    *(U64*)(srcVeh.data() + 0x680) = (U64)src680.data();
+    *(U64*)(srcVeh.data() + 0x688) = (U64)(src680.data() + src680.size());
+    *(U64*)(srcVeh.data() + 0x638) = (U64)src638.data();
+    *(U64*)(srcVeh.data() + 0x640) = (U64)(src638.data() + src638.size());
+    srcVeh[0x5FD] = 1; // trailing depot stop excluded -> n = 2
+    const U64 expectedLinePtr = 0x1122334455667788ULL;
+    *(U64*)(srcVeh.data() + 0x650) = expectedLinePtr;
+
+    std::vector<U64> dst680 = { 0xBEEF9999ULL };
+    std::vector<BYTE> dst638(0x198u, 0);
+    dst680.reserve(8);
+    dst638.reserve(8u * 0x198u);
+    g_v1817Copy.dst680Buf = &dst680;
+    g_v1817Copy.dst638Buf = &dst638;
+    *(U64*)(dstVeh.data() + 0x680) = (U64)dst680.data();
+    *(U64*)(dstVeh.data() + 0x688) = (U64)(dst680.data() + dst680.size());
+    *(U64*)(dstVeh.data() + 0x4F8) = 0xCAFE0001ULL;
+    dstVeh[0x5FD] = 1;
+
+    V1817RouteMsg cpMsg = {};
+    cpMsg.kind = 10u; // ROUTE_VEHICLE_COPY
+    cpMsg.object = srcRef;
+    cpMsg.vehicle = dstRef;
+    cpMsg.building = cpMsg.node = cpMsg.subject = kNoRef;
+    cpMsg.ctrl = 1; // native VehicleCopyTool (0x2CD416..0x2CDA56) must NOT call LINE_START on ctrl
+    TEST_CHECK(RouteTools_ApplyCommand(&cpMsg, sizeof(cpMsg)));
+
+    TEST_CHECK(g_v1817Copy.resize680Calls == 1 && g_v1817Copy.resize680Vec == (U64)(dstVeh.data() + 0x680) && g_v1817Copy.resize680N == 2u);
+    TEST_CHECK(g_v1817Copy.resize638Calls == 1 && g_v1817Copy.resize638Vec == (U64)(dstVeh.data() + 0x638) && g_v1817Copy.resize638N == 2u);
+    TEST_CHECK(g_v1817Copy.initDefaultsCalls == 2);
+    TEST_CHECK(g_v1817Copy.copyHalfCalls == 4);
+    TEST_CHECK(dst680.size() == 3u && dst680[0] == 0xAAA1ULL && dst680[1] == 0xAAA2ULL && dst680[2] == 0xBEEF9999ULL);
+    TEST_CHECK(dst638[0x00] == 0x11 && dst638[0xC8] == 0x22 && *(U64*)(dst638.data() + 0x190) == 0x11112222ULL);
+    TEST_CHECK(dst638[0x198 + 0x00] == 0x33 && dst638[0x198 + 0xC8] == 0x44);
+    TEST_CHECK(*(U64*)(srcVeh.data() + 0x650) == expectedLinePtr);
+    TEST_CHECK(g_v1817Copy.linePutCalls == 1 && g_v1817Copy.linePutLine == expectedLinePtr &&
+               g_v1817Copy.linePutDstVeh == (U64)dstVeh.data());
+    TEST_CHECK(g_v1817Copy.lineStartCalls == 0);
+    TEST_CHECK(g_v1817Cargo.realDtorCalls == 4 && g_v1817Cargo.wrongDtorCalls == 0);
+
+    // C. ApplyVehicleCopy self-copy guard (srcVeh == dstVeh): clean no-op without wiping stops
+    V1817RouteMsg selfMsg = cpMsg;
+    selfMsg.vehicle = srcRef;
+    TEST_CHECK(RouteTools_ApplyCommand(&selfMsg, sizeof(selfMsg)));
+    TEST_CHECK(g_v1817Copy.resize680Calls == 1 && g_v1817Copy.resize638Calls == 1 &&
+               g_v1817Copy.initDefaultsCalls == 2 && g_v1817Copy.copyHalfCalls == 4 &&
+               g_v1817Copy.linePutCalls == 1 && g_v1817Copy.lineStartCalls == 0);
+    TEST_CHECK(src638[0x00] == 0x11 && src680[0] == 0xAAA1ULL);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    g_v1817Copy.dst680Buf = nullptr;
+    g_v1817Copy.dst638Buf = nullptr;
+    RouteTools_ResetReadyForTest();
+    return true;
+}
+
+struct V1817JoinModeMockState {
+    int calls;
+    int seenMode[4];
+    BYTE seenAutoSearch;
+    bool faultOnCall;
+    BYTE* mergedSeg;
+};
+static V1817JoinModeMockState g_v1817Join = {};
+
+static unsigned char __fastcall V1817_MockJoinEdges564AF0(unsigned long long net, int, int, unsigned char)
+{
+    ++g_v1817Join.calls;
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    g_v1817Join.seenMode[0] = *(const int*)(world + BUILD_MODE_RUB_OFFSET);
+    g_v1817Join.seenMode[1] = *(const int*)(world + BUILD_MODE_USD_OFFSET);
+    g_v1817Join.seenMode[2] = *(const int*)(world + BUILD_MODE_B00_OFFSET);
+    g_v1817Join.seenMode[3] = *(const int*)(world + BUILD_MODE_B04_OFFSET);
+    g_v1817Join.seenAutoSearch = *(const BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET);
+    if (g_v1817Join.faultOnCall) {
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    }
+    if (g_v1817Join.mergedSeg && net) {
+        BYTE** segEnd = *(BYTE***)(net + 0x2B8);
+        if (segEnd) {
+            *segEnd = g_v1817Join.mergedSeg;
+            *(BYTE***)(net + 0x2B8) = segEnd + 1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static V1817RouteMsg MakeV1817JoinHubMsg(const float pos[3], int rub, int usd, int b00, int b04,
+                                         BYTE autoSearch, int senderOwner)
+{
+    V1817RouteMsg m = {};
+    m.kind = 8u; // ROUTE_JOIN_HUB
+    m.object = m.building = m.node = m.vehicle = m.subject = kNoRef;
+    m.building.list  = static_cast<unsigned>(rub);
+    m.building.place = usd;
+    m.building.check = 0x424D4F44u; // 'BMOD'
+    m.node.list      = static_cast<unsigned>(b00);
+    m.node.place     = b04;
+    m.vehicle.check  = 0x41535243u; // 'ASRC'
+    m.vehicle.list   = static_cast<unsigned>(autoSearch);
+    m.vehicle.place  = senderOwner;
+    memcpy(m.posA, pos, 12);
+    return m;
+}
+
+static void SetMockBldPosXZ(std::vector<BYTE>& bld, float x, float z)
+{
+    *(float*)(bld.data() + OBJ_POS_OFFSET) = x;
+    *(float*)(bld.data() + OBJ_POS_OFFSET + 8) = z;
+}
+
+static bool SubTest_V1817_JoinHubCaptureRoundTrip(BYTE* world, BYTE* roadNet, BYTE* nRoadWest,
+                                                  BYTE* e0, BYTE* eMergedCap, BYTE* newSiteCap,
+                                                  BYTE** roadSegBuf)
+{
+    const double rub[2] = { 100000.0, 100000.0 }, usd[2] = { 50000.0, 50000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 0.0f, false, rub, usd);
+    Commands_SetSession(COMMANDS_HOST);
+
+    *(BYTE**)(e0 + 0x138) = nullptr;
+    *(BYTE***)(roadNet + 0x2B8) = roadSegBuf + 2;
+    *(BYTE**)(world + 0xF6F0) = nRoadWest;
+    g_mockExeBuffer[0xA9EF51u] = 1; // PRESS_RVA
+
+    // Sender (Host, State 1) BuildMode & autoSearchOffices at capture time
+    *(int*)(world + BUILD_MODE_RUB_OFFSET) = 1;
+    *(int*)(world + BUILD_MODE_USD_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_B00_OFFSET) = 1;
+    *(int*)(world + BUILD_MODE_B04_OFFSET) = 1;
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 1;
+
+    RouteTools_JoinHubTool((U64)(uintptr_t)world, 1);
+    g_mockExeBuffer[0xA9EF51u] = 0;
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+
+    // Flip local BuildMode & autoSearch to opposite values before boundary replay
+    *(int*)(world + BUILD_MODE_RUB_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_USD_OFFSET) = 1;
+    *(int*)(world + BUILD_MODE_B00_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_B04_OFFSET) = 0;
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 0;
+
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMergedCap;
+    Commands_Boundary(Commands_ApplyEpoch());
+
+    TEST_CHECK(g_v1817Join.calls == 1);
+    TEST_CHECK(g_v1817Join.seenMode[0] == 1 && g_v1817Join.seenMode[1] == 0 &&
+               g_v1817Join.seenMode[2] == 1 && g_v1817Join.seenMode[3] == 1 &&
+               g_v1817Join.seenAutoSearch == 1);
+    TEST_CHECK(*(int*)(world + BUILD_MODE_RUB_OFFSET) == 0 && *(int*)(world + BUILD_MODE_USD_OFFSET) == 1 &&
+               *(int*)(world + BUILD_MODE_B00_OFFSET) == 0 && *(int*)(world + BUILD_MODE_B04_OFFSET) == 0 &&
+               *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0);
+    // PackRouteBuildMode captured TwoStates_LocalState()==1 -> preserved onto newSiteCap even at East X=+250
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(newSiteCap) == 1);
+    Commands_SetSession(COMMANDS_OFF);
+    return true;
+}
+
+static bool SubTest_V1817_RouteJoinHubBuildModeAndOwnerSync()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    SeedRouteToolsRoutinesForTest();
+    InstallJoinHubMockHooks();
+    WriteAbsJmp12(g_mockExeBuffer + 0x564AF0u, (void*)&V1817_MockJoinEdges564AF0);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> ctx68(0x100, 0), roadNet(0xB00, 0);
+    *(BYTE**)(world + 0x68) = ctx68.data();
+    *(BYTE**)(world + 0xF840) = roadNet.data();
+    *(int*)(world + 0x140EC) = 1;
+    *(BYTE**)(world + 0x140F0) = roadNet.data();
+
+    // Match live 0x2F68C0 (CreateMergedSite): [sitePtr+0x00] is 0/uninitialized while OBJ_POS_OFFSET (+0x350/+0x358) holds (x, z)
+    std::vector<BYTE> oldSiteWest(BUILDING_STRUCT_BYTES, 0), oldSiteEast(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> newSiteA(BUILDING_STRUCT_BYTES, 0), newSiteB(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> newSiteC(BUILDING_STRUCT_BYTES, 0), newSiteCap(BUILDING_STRUCT_BYTES, 0);
+    SetMockBldPosXZ(oldSiteWest, +300.0f, 400.0f); // West=1 site in East territory
+    SetMockBldPosXZ(newSiteA,    +320.0f, 420.0f); // Merged site also in East territory (id==0!)
+    SetMockBldPosXZ(oldSiteEast, -300.0f, 400.0f); // East=2 site in West territory
+    SetMockBldPosXZ(newSiteB,    -320.0f, 420.0f); // Merged site also in West territory (id==0!)
+    SetMockBldPosXZ(newSiteC,    -450.0f, 450.0f); // Fallback senderOwner=2 in West territory
+    SetMockBldPosXZ(newSiteCap,  +250.0f, 250.0f); // Capture round-trip Host=1 in East territory
+    std::vector<BYTE*> consVec = {
+        oldSiteWest.data(), oldSiteEast.data(), newSiteA.data(),
+        newSiteB.data(), newSiteC.data(), newSiteCap.data()
+    };
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, consVec);
+
+    std::vector<BYTE> nRoad(0x100, 0), nRoadWest(0x100, 0), nA(0x100, 0), nB(0x100, 0);
+    std::vector<BYTE> e0(0x200, 0), e1(0x200, 0);
+    std::vector<BYTE> eMergedA(0x200, 0), eMergedB(0x200, 0), eMergedC(0x200, 0), eMergedCap(0x200, 0);
+    *(BYTE**)(e0.data() + 0x138) = oldSiteWest.data();
+    auto wireMerged = [&](std::vector<BYTE>& seg, std::vector<BYTE>& site) {
+        *(BYTE**)(seg.data() + 0x20) = nA.data();
+        *(BYTE**)(seg.data() + 0x28) = nB.data();
+        *(BYTE**)(seg.data() + 0x138) = site.data();
+    };
+    wireMerged(eMergedA, newSiteA);
+    wireMerged(eMergedB, newSiteB);
+    wireMerged(eMergedC, newSiteC);
+    wireMerged(eMergedCap, newSiteCap);
+
+    const float posEast[3] = { +300.0f, 10.0f, 400.0f };
+    const float posWest[3] = { -200.0f, 10.0f, 200.0f };
+    std::vector<BYTE*> nodeEdgesEast, nodeEdgesWest;
+    InitJoinNodePair(nRoad, posEast, nodeEdgesEast, e0.data(), e1.data());
+    InitJoinNodePair(nRoadWest, posWest, nodeEdgesWest, e0.data(), e1.data());
+    std::vector<BYTE*> roadNodes = { nRoad.data(), nRoadWest.data() };
+    WriteMockVectorHeader(roadNet.data() + 0x298, roadNodes);
+    BYTE* roadSegBuf[6] = { e0.data(), e1.data(), nullptr, nullptr, nullptr, nullptr };
+    *(BYTE***)(roadNet.data() + 0x2B0) = roadSegBuf;
+    *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+    *(BYTE***)(roadNet.data() + 0x2C0) = roadSegBuf + 6;
+
+    const double rub[2] = { 100000.0, 100000.0 }, usd[2] = { 50000.0, 50000.0 };
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 0.0f, false, rub, usd);
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(+300.0f, 400.0f), 1);
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(-300.0f, 400.0f), 2);
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(oldSiteWest.data()) == 1);
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(oldSiteEast.data()) == 2);
+
+    // 1. [P0-2/P0-3] West=1 site in East zone joined with OPPOSITE senderOwner=2 MUST preserve owner=1 via PosKey
+    *(int*)(world + BUILD_MODE_RUB_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_USD_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_B00_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_B04_OFFSET) = 0;
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 0;
+
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMergedA.data();
+    auto msg1 = MakeV1817JoinHubMsg(posEast, 1, 0, 1, 0, 1, 2);
+    TEST_CHECK(RouteTools_ApplyCommand(&msg1, sizeof(msg1)));
+    TEST_CHECK(g_v1817Join.calls == 1);
+    TEST_CHECK(g_v1817Join.seenMode[0] == 1 && g_v1817Join.seenMode[1] == 0 &&
+               g_v1817Join.seenMode[2] == 1 && g_v1817Join.seenMode[3] == 0 &&
+               g_v1817Join.seenAutoSearch == 1);
+    TEST_CHECK(*(int*)(world + BUILD_MODE_RUB_OFFSET) == 0 && *(int*)(world + BUILD_MODE_USD_OFFSET) == 0 &&
+               *(int*)(world + BUILD_MODE_B00_OFFSET) == 0 && *(int*)(world + BUILD_MODE_B04_OFFSET) == 0 &&
+               *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0);
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(newSiteA.data()) == 1);
+
+    // 2. [P0-2/P0-3] East=2 site in West zone joined with OPPOSITE senderOwner=1 MUST preserve owner=2 via PosKey
+    *(BYTE**)(e0.data() + 0x138) = oldSiteEast.data();
+    *(int*)(world + BUILD_MODE_RUB_OFFSET) = 1;
+    *(int*)(world + BUILD_MODE_USD_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_B00_OFFSET) = 1;
+    *(int*)(world + BUILD_MODE_B04_OFFSET) = 0;
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 1;
+    *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMergedB.data();
+    auto msg2 = MakeV1817JoinHubMsg(posEast, 0, 1, 0, 1, 0, 1);
+    TEST_CHECK(RouteTools_ApplyCommand(&msg2, sizeof(msg2)));
+    TEST_CHECK(g_v1817Join.seenMode[0] == 0 && g_v1817Join.seenMode[1] == 1 &&
+               g_v1817Join.seenMode[2] == 0 && g_v1817Join.seenMode[3] == 1 &&
+               g_v1817Join.seenAutoSearch == 0);
+    TEST_CHECK(*(int*)(world + BUILD_MODE_RUB_OFFSET) == 1 && *(int*)(world + BUILD_MODE_USD_OFFSET) == 0 &&
+               *(int*)(world + BUILD_MODE_B00_OFFSET) == 1 && *(int*)(world + BUILD_MODE_B04_OFFSET) == 0 &&
+               *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 1);
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(newSiteB.data()) == 2);
+
+    // 3. No prior site -> falls back to senderOwner=2 even when merged site lies in West zone
+    *(BYTE**)(e0.data() + 0x138) = nullptr;
+    *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMergedC.data();
+    auto msg3 = MakeV1817JoinHubMsg(posEast, 0, 1, 0, 1, 0, 2);
+    TEST_CHECK(RouteTools_ApplyCommand(&msg3, sizeof(msg3)));
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(newSiteC.data()) == 2);
+
+    // 4. SEH fault inside JoinEdges MUST restore local BuildMode, autoSearch, and SafeSEH depth
+    *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.faultOnCall = true;
+    TEST_CHECK(!RouteTools_ApplyCommand(&msg3, sizeof(msg3)));
+    TEST_CHECK(*(int*)(world + BUILD_MODE_RUB_OFFSET) == 1 && *(int*)(world + BUILD_MODE_USD_OFFSET) == 0 &&
+               *(int*)(world + BUILD_MODE_B00_OFFSET) == 1 && *(int*)(world + BUILD_MODE_B04_OFFSET) == 0 &&
+               *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 1);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+
+    // 5. Full PackRouteBuildMode capture -> Commands_Boundary replay round-trip
+    TEST_CHECK(SubTest_V1817_JoinHubCaptureRoundTrip(
+        world, roadNet.data(), nRoadWest.data(), e0.data(), eMergedCap.data(), newSiteCap.data(), roadSegBuf));
+
+    TwoStates_OnSessionEnded();
+    RouteTools_ResetReadyForTest();
+    return true;
+}
+
+static bool SubTest_V1817_AddBorderStopRelayAndSafeSeh()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+
+    // 1. Relay stub contract: CALL_ADD_BORDER_STOP (0x81873A / 0x818A2C) MUST copy r14 (4D 89 F1),
+    //    while CALL_INVITE_CITIZENS (0x734FDE..0x735C0E) MUST keep r12 (4D 89 E1).
+    struct RelayExpect { unsigned siteRva; BYTE regModRm; unsigned skipImm; };
+    const RelayExpect kRelays[] = {
+        { 0x81873Au, 0xF1u, 0x1EFu }, // add Soviet border stop -> mov r9, r14
+        { 0x818A2Cu, 0xF1u, 0x1EDu }, // add Western border stop -> mov r9, r14
+        { 0x818D5Du, 0xE1u, 0x50u  }, // delete stop -> skip 0x50
+        { 0x734FDEu, 0xE1u, 0x1CEu }, // invite USD -> mov r9, r12
+        { 0x7354DAu, 0xE1u, 0x187u }, // invite tut -> mov r9, r12
+        { 0x7356EDu, 0xE1u, 0x1A2u }, // invite RUB -> mov r9, r12
+        { 0x735C0Eu, 0xE1u, 0x1FAu }, // invite exp -> mov r9, r12
+    };
+    void* const fakeTarget = reinterpret_cast<void*>(static_cast<uintptr_t>(0x00007FF712345678ULL));
+    for (const auto& exp : kRelays) {
+        BYTE stub[32] = {};
+        TEST_CHECK(GameCalls_BuildRelayStubForTest(exp.siteRva, fakeTarget, stub));
+        TEST_CHECK(stub[0] == 0x4Du && stub[1] == 0x89u && stub[2] == exp.regModRm);
+        TEST_CHECK(stub[3] == 0x48u && stub[4] == 0x81u && stub[5] == 0x04u && stub[6] == 0x24u);
+        unsigned actualSkip = 0;
+        memcpy(&actualSkip, stub + 7, 4);
+        TEST_CHECK(actualSkip == exp.skipImm);
+        TEST_CHECK(stub[11] == 0xFFu && stub[12] == 0x25u);
+        void* actualTarget = nullptr;
+        memcpy(&actualTarget, stub + 17, 8);
+        TEST_CHECK(actualTarget == fakeTarget);
+    }
+
+    // 2. Capture of CALL_ADD_BORDER_STOP with valid r14 vehicle window resets [win+0x264] = -1
+    //    when customLine == 0, preserves [win+0x264] when customLine == 1, and safely ignores non-pointer
+    //    a[3] = 1/2 (exact CRASH_20261203_124754 regression: WRITE at 0x265 with zero fault/VEH).
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> veh(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> sovBorder(BUILDING_STRUCT_BYTES, 0), westBorder(BUILDING_STRUCT_BYTES, 0);
+    *(unsigned*)(veh.data() + VEH_ID_OFFSET) = 9601u;
+    *(int*)sovBorder.data() = 9602;
+    *(int*)westBorder.data() = 9603;
+    std::vector<BYTE*> vehList = { veh.data() };
+    std::vector<BYTE*> bldList = { sovBorder.data(), westBorder.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldList);
+    *(BYTE**)(world + WORLD_SOVIET_BORDER_BLD_OFF) = sovBorder.data();
+    *(BYTE**)(world + WORLD_WESTERN_BORDER_BLD_OFF) = westBorder.data();
+
+    Commands_SetSession(COMMANDS_HOST);
+    std::vector<BYTE> vehWin(0x300, 0);
+    *(int*)(vehWin.data() + 0x264) = 3;
+    veh[VEH_CUSTOM_LINE_FLAG_OFF] = 0;
+
+    unsigned long long argsValid[7] = {
+        reinterpret_cast<U64>(veh.data()),
+        reinterpret_cast<U64>(sovBorder.data()),
+        static_cast<U64>(static_cast<unsigned>(-1)),
+        reinterpret_cast<U64>(vehWin.data()),
+        0, 0, 0
+    };
+    unsigned long long outRet = 0;
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsValid, &outRet));
+    TEST_CHECK(outRet == 0x1EFu);
+    TEST_CHECK(*(int*)(vehWin.data() + 0x264) == -1);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+
+    // customLine == 1: must NOT clobber [win+0x264]
+    *(int*)(vehWin.data() + 0x264) = 4;
+    veh[VEH_CUSTOM_LINE_FLAG_OFF] = 1;
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsValid, &outRet));
+    TEST_CHECK(*(int*)(vehWin.data() + 0x264) == 4);
+
+    // Regression guard: non-pointer a[3] = 1 (Soviet) and a[3] = 2 (Western) must NEVER fault
+    veh[VEH_CUSTOM_LINE_FLAG_OFF] = 0;
+    unsigned long long argsBadSov[7] = {
+        reinterpret_cast<U64>(veh.data()), reinterpret_cast<U64>(sovBorder.data()), 0, 1ULL, 0, 0, 0
+    };
+    unsigned long long argsBadWest[7] = {
+        reinterpret_cast<U64>(veh.data()), reinterpret_cast<U64>(westBorder.data()), 0, 2ULL, 0, 0, 0
+    };
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsBadSov, &outRet));
+    TEST_CHECK(outRet == 0x1EFu);
+    TEST_CHECK(GameCalls_RunSiteForTest(0x818A2Cu, argsBadWest, &outRet));
+    TEST_CHECK(outRet == 0x1EDu);
+
+    Commands_SetSession(COMMANDS_OFF);
+    return true;
+}
+
+struct DiagLogCaptureEntry_Audit {
+    std::string cat;
+    std::string body;
+};
+
+struct DiagLogCaptureGuard_Audit {
+    std::vector<DiagLogCaptureEntry_Audit> entries;
+    static void Callback(const char* cat, const char* body, void* ctx)
+    {
+        auto* self = static_cast<DiagLogCaptureGuard_Audit*>(ctx);
+        if (self) {
+            self->entries.push_back({ cat ? cat : "", body ? body : "" });
+        }
+    }
+    DiagLogCaptureGuard_Audit() { DiagLog_SetPrintfTestSinkForTest(&Callback, this); }
+    ~DiagLogCaptureGuard_Audit() { DiagLog_SetPrintfTestSinkForTest(nullptr, nullptr); }
+    DiagLogCaptureGuard_Audit(const DiagLogCaptureGuard_Audit&) = delete;
+    DiagLogCaptureGuard_Audit& operator=(const DiagLogCaptureGuard_Audit&) = delete;
+
+    bool HasMatch(const char* cat, const char* substr) const
+    {
+        for (const auto& e : entries) {
+            if ((!cat || e.cat == cat) && e.body.find(substr) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    int CountMatch(const char* cat, const char* substr) const
+    {
+        int n = 0;
+        for (const auto& e : entries) {
+            if ((!cat || e.cat == cat) && e.body.find(substr) != std::string::npos) ++n;
+        }
+        return n;
+    }
+};
+
+struct V1817ExtCargoState {
+    bool faultDtor;
+    bool faultRefresh;
+    bool faultOpNew;
+    bool failLinkAlloc;
+    bool faultBackRef;
+    bool faultRevert;
+    int revertPartnerCalls;
+    int revertIdxCalls;
+    int backRefCalls;
+    int lastCopiedVec1Int;
+    U64 lastBackRefVecAddr;
+    std::vector<U64>* backRefBacking;
+    std::vector<BYTE>* copiedVec0Backing;
+    BYTE* addStationSrcBld;
+    BYTE* addStationLinkPtr;
+};
+static V1817ExtCargoState g_v1817ExtCargo = {};
+
+static void __fastcall V1817_ExtCargoDtor(U64 at, U64 arg2)
+{
+    if (g_v1817ExtCargo.faultDtor) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    V1817_MockRealCargoDtor(at, arg2);
+}
+
+static U64 __fastcall V1817_ExtCargoCopy(U64 dst, U64 src)
+{
+    if (dst && src) {
+        memcpy((void*)dst, (const void*)src, 0xC8);
+        // Inspect live stand-in vec[1] (+0x38) and deep-copy vec[0] (+0x08) into persistent backing
+        // so ReadHalf() after CargoSettings_ApplyCommand returns never touches freed stand-in storage.
+        const U64 v1Beg = *(const U64*)(src + 0x38);
+        const U64 v1End = *(const U64*)(src + 0x40);
+        if (v1Beg && v1End >= v1Beg + 4) {
+            g_v1817ExtCargo.lastCopiedVec1Int = *(const int*)v1Beg;
+        }
+        const U64 v0Beg = *(const U64*)(src + 0x08);
+        const U64 v0End = *(const U64*)(src + 0x10);
+        static const unsigned kAllVecOffs[7] = { 0x08, 0x38, 0x50, 0x68, 0x80, 0x98, 0xB0 };
+        for (unsigned off : kAllVecOffs) {
+            memset((BYTE*)dst + off, 0, 24);
+        }
+        if (g_v1817ExtCargo.copiedVec0Backing && v0Beg && v0End > v0Beg && (v0End - v0Beg) <= 256) {
+            const size_t nBytes = static_cast<size_t>(v0End - v0Beg);
+            g_v1817ExtCargo.copiedVec0Backing->assign((const BYTE*)v0Beg, (const BYTE*)v0Beg + nBytes);
+            WriteMockVectorHeader((BYTE*)dst + 0x08, *g_v1817ExtCargo.copiedVec0Backing);
+        }
+    }
+    ++g_v1817Cargo.copyCalls;
+    return dst;
+}
+
+static void __fastcall V1817_ExtCargoRefresh(U64, U64)
+{
+    if (g_v1817ExtCargo.faultRefresh) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+}
+
+static U64 __fastcall V1817_ExtCargoOpNew(U64 sz)
+{
+    if (g_v1817ExtCargo.faultOpNew) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    if (sz == 0x18 && g_v1817ExtCargo.failLinkAlloc) return 0;
+    return V1817_MockOpNew(sz);
+}
+
+static void __fastcall V1817_ExtVecPtrPush(U64 vecAddr, const U64* val)
+{
+    if (g_v1817ExtCargo.faultBackRef) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    ++g_v1817ExtCargo.backRefCalls;
+    g_v1817ExtCargo.lastBackRefVecAddr = vecAddr;
+    if (g_v1817ExtCargo.backRefBacking && val) {
+        g_v1817ExtCargo.backRefBacking->push_back(*val);
+        WriteMockVectorHeader((BYTE*)vecAddr, *g_v1817ExtCargo.backRefBacking);
+    }
+}
+
+static U64 __fastcall V1817_ExtAddStationNative(U64)
+{
+    if (g_v1817ExtCargo.addStationSrcBld && g_v1817ExtCargo.addStationLinkPtr && g_v1817Cargo.linkVecBacking) {
+        g_v1817Cargo.linkVecBacking->push_back(g_v1817ExtCargo.addStationLinkPtr);
+        WriteMockVectorHeader(g_v1817ExtCargo.addStationSrcBld + 0xD38, *g_v1817Cargo.linkVecBacking);
+    }
+    return 1;
+}
+
+static void __fastcall V1817_ExtRemovePartner(U64, U64, U64)
+{
+    if (g_v1817ExtCargo.faultRevert) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    ++g_v1817ExtCargo.revertPartnerCalls;
+}
+
+static void __fastcall V1817_ExtRemoveLinkIdx(U64, U64, int)
+{
+    if (g_v1817ExtCargo.faultRevert) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    ++g_v1817ExtCargo.revertIdxCalls;
+    if (g_v1817Cargo.linkVecBacking && !g_v1817Cargo.linkVecBacking->empty()) {
+        g_v1817Cargo.linkVecBacking->pop_back();
+        if (g_v1817ExtCargo.addStationSrcBld) {
+            WriteMockVectorHeader(g_v1817ExtCargo.addStationSrcBld + 0xD38, *g_v1817Cargo.linkVecBacking);
+        }
+    }
+}
+
+static bool SubTest_V1817_CargoEdgeCasesAndLogs()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    memset(&g_v1817Cargo, 0, sizeof(g_v1817Cargo));
+    memset(&g_v1817ExtCargo, 0, sizeof(g_v1817ExtCargo));
+    DiagLogCaptureGuard_Audit logs;
+
+    const unsigned char sigDestroy[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
+    const unsigned char sigCopy[16]    = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe };
+    const unsigned char sigRefresh[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroy, sizeof(sigDestroy));
+    memcpy(g_mockExeBuffer + 0x21FBF0u, sigCopy, 16);
+    memcpy(g_mockExeBuffer + 0x4BFC10u, sigRefresh, 16);
+    TEST_CHECK(CargoSettings_CheckReadyForTest());
+
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&V1817_ExtCargoDtor);
+    WriteAbsJmp12(g_mockExeBuffer + 0x21FBF0u, (void*)&V1817_ExtCargoCopy);
+    WriteAbsJmp12(g_mockExeBuffer + 0x4BFC10u, (void*)&V1817_ExtCargoRefresh);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_OPERATOR_NEW, (void*)&V1817_ExtCargoOpNew);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_STD_DEALLOCATE, (void*)&V1817_MockDealloc001A90);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_CARGO_RECORD_CTOR, (void*)&V1817_MockRecCtor);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_VEC_LINK_PUSH_BACK, (void*)&V1817_MockVecLinkPush);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_VEC_PTR_PUSH_BACK, (void*)&V1817_ExtVecPtrPush);
+    WriteAbsJmp12(g_mockExeBuffer + 0x2D36D0u, (void*)&V1817_ExtAddStationNative);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_REMOVE_PARTNER_LINK, (void*)&V1817_ExtRemovePartner);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_REMOVE_LINK_BY_INDEX, (void*)&V1817_ExtRemoveLinkIdx);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0);
+    strcpy_s((char*)resTable.data(), 32, "steel");
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET)     = resTable.data();
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
+
+    std::vector<BYTE> bldTypeFork(0x400, 0), bldTypeDist(0x400, 0);
+    *(int*)(bldTypeFork.data() + 0x368) = 0x2D;
+    *(int*)(bldTypeDist.data() + 0x368) = 0x11;
+    std::vector<BYTE> srcFork(BUILDING_STRUCT_BYTES, 0), srcDist(BUILDING_STRUCT_BYTES, 0), dstWh(BUILDING_STRUCT_BYTES, 0);
+    *(int*)srcFork.data() = 8501; *(BYTE**)(srcFork.data() + 0x318) = bldTypeFork.data();
+    *(int*)srcDist.data() = 8502; *(BYTE**)(srcDist.data() + 0x318) = bldTypeDist.data();
+    *(int*)dstWh.data()   = 8503;
+    *(float*)(srcFork.data() + OBJ_POS_OFFSET) = -200.0f;
+    *(float*)(srcDist.data() + OBJ_POS_OFFSET) = +200.0f;
+    std::vector<BYTE*> blds = { srcFork.data(), srcDist.data(), dstWh.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, blds);
+
+    std::vector<BYTE> veh(VEHICLE_STRUCT_BYTES, 0);
+    *(unsigned*)(veh.data() + VEH_ID_OFFSET) = 8510u;
+    std::vector<BYTE> stopRecs(0x198u, 0);
+    *(BYTE**)(veh.data() + 0x638) = stopRecs.data();
+    *(BYTE**)(veh.data() + 0x640) = stopRecs.data() + stopRecs.size();
+    BYTE fakeLine[32] = {}, fakeLinesMgr[32] = {};
+    *(BYTE**)(veh.data() + 0x650) = fakeLine;
+    *(BYTE**)(world + WORLD_LINES_OFFSET) = fakeLinesMgr;
+    std::vector<BYTE*> vehs = { veh.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehs);
+
+    RouteRef forkRef = kNoRef, distRef = kNoRef, dstRef = kNoRef, vehRef = kNoRef;
+    TEST_CHECK(Ref_Building((U64)srcFork.data(), forkRef));
+    TEST_CHECK(Ref_Building((U64)srcDist.data(), distRef));
+    TEST_CHECK(Ref_Building((U64)dstWh.data(), dstRef));
+    TEST_CHECK(Ref_Vehicle((U64)veh.data(), vehRef));
+
+    std::vector<BYTE*> forkLinks, distLinks;
+    std::vector<U64> backRefD78, backRefD90;
+    std::vector<BYTE> copiedVec0;
+    forkLinks.reserve(8); distLinks.reserve(8);
+    backRefD78.reserve(8); backRefD90.reserve(8);
+    copiedVec0.reserve(64);
+    g_v1817ExtCargo.copiedVec0Backing = &copiedVec0;
+
+    // 1. EnsurePartnerBackRef subType==0x2D (+0xD78) + link_created INFO + half==1 & vec[1] roundtrip
+    g_v1817Cargo.linkVecBacking = &forkLinks;
+    g_v1817ExtCargo.backRefBacking = &backRefD78;
+    auto pktFork = BuildV1817CargoLinkPacket(forkRef, dstRef, 1, 0, (U64)resTable.data(), 1, 1, 77);
+    TEST_CHECK(CargoSettings_ApplyCommand(pktFork.data(), pktFork.size()));
+    TEST_CHECK(g_v1817ExtCargo.lastCopiedVec1Int == 77);
+    TEST_CHECK(g_v1817ExtCargo.backRefCalls == 1 &&
+               g_v1817ExtCargo.lastBackRefVecAddr == (U64)(dstWh.data() + 0xD78u));
+    TEST_CHECK(logs.HasMatch("INFO", "[CARGO] link_created src=#0 dst=#2 rec=0 active=1"));
+
+    // 2. EnsurePartnerBackRef subType!=0x2D (+0xD90) + deduplication when already present
+    g_v1817Cargo.linkVecBacking = &distLinks;
+    g_v1817ExtCargo.backRefBacking = &backRefD90;
+    auto pktDist = BuildV1817CargoLinkPacket(distRef, dstRef, 1, 0, (U64)resTable.data(), 1, 0, 0);
+    TEST_CHECK(CargoSettings_ApplyCommand(pktDist.data(), pktDist.size()));
+    TEST_CHECK(g_v1817ExtCargo.backRefCalls == 2 &&
+               g_v1817ExtCargo.lastBackRefVecAddr == (U64)(dstWh.data() + 0xD90u));
+    // Re-applying with existing link does not push duplicate back-ref
+    TEST_CHECK(CargoSettings_ApplyCommand(pktDist.data(), pktDist.size()));
+    TEST_CHECK(g_v1817ExtCargo.backRefCalls == 2);
+
+    // 3. EnsurePartnerBackRef SEH fault emits op=back_ref and keeps SafeSEH depth==0
+    std::vector<BYTE*> forkLinks2;
+    forkLinks2.reserve(4);
+    WriteMockVectorHeader(srcFork.data() + 0xD38, forkLinks2);
+    g_v1817Cargo.linkVecBacking = &forkLinks2;
+    backRefD78.clear();
+    WriteMockVectorHeader(dstWh.data() + 0xD78, backRefD78);
+    g_v1817ExtCargo.faultBackRef = true;
+    TEST_CHECK(CargoSettings_ApplyCommand(pktFork.data(), pktFork.size()));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[CARGO] seh_fault op=back_ref kind=1 rec=0 half=0 SEH fault 0xC0000005"));
+    g_v1817ExtCargo.faultBackRef = false;
+
+    // 4. Natives SEH fault (op=replace) & Refresh SEH fault (op=refresh)
+    g_v1817ExtCargo.faultDtor = true;
+    TEST_CHECK(!CargoSettings_ApplyCommand(pktFork.data(), pktFork.size()));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[CARGO] seh_fault op=replace kind=1 rec=0 half=1 SEH fault 0xC0000005"));
+    g_v1817ExtCargo.faultDtor = false;
+
+    g_v1817ExtCargo.faultRefresh = true;
+    auto pktVehStop = BuildV1817CargoLinkPacket(vehRef, kNoRef, 1, 0, (U64)resTable.data(), 0, 0, 0);
+    TEST_CHECK(!CargoSettings_ApplyCommand(pktVehStop.data(), pktVehStop.size()));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[CARGO] seh_fault op=refresh kind=0 rec=0 half=0 SEH fault 0xC0000005"));
+    g_v1817ExtCargo.faultRefresh = false;
+
+    // 5. CreateBuildingLinkNative OOM (opNew(0x18)==0 -> freedLink=0), SEH fault (op=create_link), & missing RVA
+    forkLinks2.clear();
+    WriteMockVectorHeader(srcFork.data() + 0xD38, forkLinks2);
+    g_v1817ExtCargo.failLinkAlloc = true;
+    TEST_CHECK(!CargoSettings_ApplyCommand(pktFork.data(), pktFork.size()));
+    TEST_CHECK(logs.HasMatch("WARN", "[CARGO] link_oom") && logs.HasMatch("WARN", "freedLink=0"));
+    g_v1817ExtCargo.failLinkAlloc = false;
+
+    g_v1817ExtCargo.faultOpNew = true;
+    TEST_CHECK(!CargoSettings_ApplyCommand(pktFork.data(), pktFork.size()));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[CARGO] seh_fault op=create_link kind=1 rec=0 half=1 SEH fault 0xC0000005"));
+    g_v1817ExtCargo.faultOpNew = false;
+
+    const BYTE savedOpNewByte = g_mockExeBuffer[RVA_OPERATOR_NEW];
+    g_mockExeBuffer[RVA_OPERATOR_NEW] = 0;
+    TEST_CHECK(!CargoSettings_ApplyCommand(pktFork.data(), pktFork.size()));
+    g_mockExeBuffer[RVA_OPERATOR_NEW] = savedOpNewByte;
+
+    // 6. Smoke submit + read-back roundtrip (BuildingLink & VehicleStop, deep-copied vec[0] safe under ASan)
+    Commands_SetSession(COMMANDS_HOST);
+    TEST_CHECK(CargoSettings_SubmitSmokeBuildingLink((U64)srcFork.data(), (U64)dstWh.data(), true, true, true));
+    TEST_CHECK(CargoSettings_SubmitSmokeVehicleStop((U64)veh.data(), 0u, true, true));
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    unsigned char flag = 0;
+    unsigned v0cnt = 0;
+    TEST_CHECK(CargoSettings_ReadSmokeHalfState(1, (U64)srcFork.data(), (U64)dstWh.data(), 0u, &flag, &v0cnt));
+    TEST_CHECK(flag == 1u && v0cnt == 1u);
+    TEST_CHECK(CargoSettings_ReadSmokeHalfState(0, (U64)veh.data(), 0ULL, 0u, &flag, &v0cnt));
+    TEST_CHECK(flag == 1u && v0cnt == 1u);
+
+    // 7. RunAddStationTool capture + RevertLocalAddedLink (normal & TwoStates block & SEH fault op=revert_link)
+    std::vector<BYTE> addedRec(0x198u, 0), addedLink(0x18u, 0);
+    addedLink[0] = 1;
+    *(BYTE**)(addedLink.data() + 0x08) = dstWh.data();
+    *(BYTE**)(addedLink.data() + 0x10) = addedRec.data();
+    forkLinks2.clear();
+    WriteMockVectorHeader(srcFork.data() + 0xD38, forkLinks2);
+    g_v1817ExtCargo.addStationSrcBld = srcFork.data();
+    g_v1817ExtCargo.addStationLinkPtr = addedLink.data();
+    *(BYTE**)(world + 0xD338) = srcFork.data();
+    (void)CargoSettings_AddStationTool((U64)world);
+    TEST_CHECK(g_v1817ExtCargo.revertPartnerCalls == 1 && g_v1817ExtCargo.revertIdxCalls == 1);
+    TEST_CHECK(forkLinks2.empty());
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+
+    // Foreign building in TwoStates is reverted and NOT submitted; SEH fault in revert logs op=revert_link
+    const double rub[2] = { 100000.0, 100000.0 }, usd[2] = { 50000.0, 50000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 0.0f, false, rub, usd); // local=1 (West)
+    distLinks.clear();
+    WriteMockVectorHeader(srcDist.data() + 0xD38, distLinks);
+    g_v1817Cargo.linkVecBacking = &distLinks;
+    g_v1817ExtCargo.addStationSrcBld = srcDist.data();
+    *(BYTE**)(world + 0xD338) = srcDist.data(); // East (+200) -> foreign to West!
+    g_v1817ExtCargo.faultRevert = true;
+    (void)CargoSettings_AddStationTool((U64)world);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[CARGO] seh_fault op=revert_link kind=1 rec=0 half=0 SEH fault 0xC0000005"));
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+
+    g_v1817ExtCargo.faultRevert = false;
+    g_v1817Cargo.linkVecBacking = nullptr;
+    g_v1817ExtCargo.backRefBacking = nullptr;
+    g_v1817ExtCargo.copiedVec0Backing = nullptr;
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    CargoSettings_ResetReadyForTest();
+    return true;
+}
+
+struct V1817ExtRouteState {
+    bool faultGoInit;
+    bool faultCopyHalf;
+    bool faultSquare;
+    int squareCalls;
+    int squareSeenMode[4];
+    BYTE squareSeenAuto;
+    U64 copyToolTargetVeh;
+};
+static V1817ExtRouteState g_v1817ExtRoute = {};
+
+static void __fastcall V1817_ExtInitStop169D80(void* p)
+{
+    if (g_v1817ExtRoute.faultGoInit) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    V1817_MockInitStop169D80(p);
+}
+
+static void __fastcall V1817_ExtCopyHalf1FBA40(U64 dst, U64 src)
+{
+    if (g_v1817ExtRoute.faultCopyHalf) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    V1817_MockCopyHalf1FBA40(dst, src);
+}
+
+static U64 __fastcall V1817_ExtSecondRoadTool(U64 world, U64, U64)
+{
+    ++g_v1817ExtRoute.squareCalls;
+    g_v1817ExtRoute.squareSeenMode[0] = *(const int*)(world + BUILD_MODE_RUB_OFFSET);
+    g_v1817ExtRoute.squareSeenMode[1] = *(const int*)(world + BUILD_MODE_USD_OFFSET);
+    g_v1817ExtRoute.squareSeenMode[2] = *(const int*)(world + BUILD_MODE_B00_OFFSET);
+    g_v1817ExtRoute.squareSeenMode[3] = *(const int*)(world + BUILD_MODE_B04_OFFSET);
+    g_v1817ExtRoute.squareSeenAuto = *(const BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET);
+    if (g_v1817ExtRoute.faultSquare) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    return 0;
+}
+
+static U64 __fastcall V1817_ExtVehCopyToolCapture(U64 world)
+{
+    if (g_v1817ExtRoute.copyToolTargetVeh) {
+        (void)RouteTools_DepotMark(world, g_v1817ExtRoute.copyToolTargetVeh, 0, 0, 0, 0, 0);
+    }
+    return 0;
+}
+
+static bool SubTest_V1817_RouteToolsEdgeCasesAndLogs()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    memset(&g_v1817Cargo, 0, sizeof(g_v1817Cargo));
+    memset(&g_v1817Copy, 0, sizeof(g_v1817Copy));
+    memset(&g_v1817ExtRoute, 0, sizeof(g_v1817ExtRoute));
+    DiagLogCaptureGuard_Audit logs;
+
+    SeedRouteToolsRoutinesForTest();
+    TEST_CHECK(RouteTools_Ready());
+    InstallJoinHubMockHooks();
+    WriteAbsJmp12(g_mockExeBuffer + 0x564AF0u, (void*)&V1817_MockJoinEdges564AF0);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&V1817_MockRealCargoDtor);
+    WriteAbsJmp12(g_mockExeBuffer + 0x169D80u, (void*)&V1817_ExtInitStop169D80);
+    WriteAbsJmp12(g_mockExeBuffer + 0x21A4A0u, (void*)&V1817_MockClearStops21A4A0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x054960u, (void*)&V1817_MockPushPtr054960);
+    WriteAbsJmp12(g_mockExeBuffer + 0x21A5F0u, (void*)&V1817_MockAddStop21A5F0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x219C00u, (void*)&V1817_MockResize680);
+    WriteAbsJmp12(g_mockExeBuffer + 0x46ED00u, (void*)&V1817_MockResize638);
+    WriteAbsJmp12(g_mockExeBuffer + 0x6AF210u, (void*)&V1817_MockInitDefaults6AF210);
+    WriteAbsJmp12(g_mockExeBuffer + 0x1FBA40u, (void*)&V1817_ExtCopyHalf1FBA40);
+    WriteAbsJmp12(g_mockExeBuffer + 0x4BDF90u, (void*)&V1817_MockLinePut4BDF90);
+    WriteAbsJmp12(g_mockExeBuffer + 0x3EE750u, (void*)&V1817_ExtSecondRoadTool);
+    WriteAbsJmp12(g_mockExeBuffer + 0x2CD2E0u, (void*)&V1817_ExtVehCopyToolCapture);
+    g_mockExeBuffer[0x42FC30u] = 0xC3; // ret for DEPOT_MARK after RouteTools_Ready() cached
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    BYTE fakeLinesMgr[64] = {};
+    *(U64*)(world + WORLD_LINES_OFFSET) = (U64)fakeLinesMgr;
+
+    std::vector<BYTE> srcVeh(VEHICLE_STRUCT_BYTES, 0), dstVeh(VEHICLE_STRUCT_BYTES, 0);
+    *(unsigned*)(srcVeh.data() + VEH_ID_OFFSET) = 9301u;
+    *(unsigned*)(dstVeh.data() + VEH_ID_OFFSET) = 9302u;
+    std::vector<BYTE*> vehList = { srcVeh.data(), dstVeh.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+    RouteRef srcRef = kNoRef, dstRef = kNoRef;
+    TEST_CHECK(Ref_Vehicle((U64)srcVeh.data(), srcRef));
+    TEST_CHECK(Ref_Vehicle((U64)dstVeh.data(), dstRef));
+
+    // 1. ApplyGoThere: missing vehicle + SEH fault + RouteTools_SubmitSmokeGoThere
+    V1817RouteMsg goMsg = {};
+    goMsg.kind = 5u;
+    goMsg.object = goMsg.building = goMsg.node = goMsg.vehicle = goMsg.subject = kNoRef;
+    TEST_CHECK(!RouteTools_ApplyCommand(&goMsg, sizeof(goMsg)));
+
+    goMsg.vehicle = dstRef;
+    g_v1817ExtRoute.faultGoInit = true;
+    TEST_CHECK(!RouteTools_ApplyCommand(&goMsg, sizeof(goMsg)));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[ROUTE] go_there replay SEH fault 0xC0000005"));
+    g_v1817ExtRoute.faultGoInit = false;
+
+    Commands_SetSession(COMMANDS_HOST);
+    const float goPos[3] = { 120.0f, 5.0f, -80.0f };
+    TEST_CHECK(RouteTools_SubmitSmokeGoThere((U64)dstVeh.data(), goPos));
+    TEST_CHECK(!RouteTools_SubmitSmokeGoThere(0x1234ULL, goPos));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK_NEAR(*(float*)(dstVeh.data() + 0x728), 120.0f, 1e-4f);
+
+    // 2. ApplyVehicleCopy edge cases: n==0, src680 > src638 clamp, dst 0x5FD==1 empty 0x680 clears 0x5FD, 0x698 clamp, SEH fault, logs
+    std::vector<U64> dst680;
+    std::vector<BYTE> dst638;
+    dst680.reserve(8);
+    dst638.reserve(8u * 0x198u);
+    g_v1817Copy.dst680Buf = &dst680;
+    g_v1817Copy.dst638Buf = &dst638;
+    dstVeh[0x5FD] = 1; // empty dst680 -> savedDepotStop==0 MUST clear +0x5FD to 0!
+    *(int*)(dstVeh.data() + 0x698) = 9;
+
+    V1817RouteMsg cpMsg = {};
+    cpMsg.kind = 10u;
+    cpMsg.object = srcRef;
+    cpMsg.vehicle = dstRef;
+    cpMsg.building = cpMsg.node = cpMsg.subject = kNoRef;
+    TEST_CHECK(RouteTools_ApplyCommand(&cpMsg, sizeof(cpMsg)));
+    TEST_CHECK(g_v1817Copy.resize680N == 0u && dstVeh[0x5FD] == 0 && *(int*)(dstVeh.data() + 0x698) == -1);
+    TEST_CHECK(logs.HasMatch("INFO", "[ROUTE] veh_copy src=#0 dst=#1 n=0 depotStop=0 self=0"));
+
+    // src680 has 4 ptrs while src638 only has 2 records -> clamped to n=2 (no OOB read!)
+    std::vector<U64> src680 = { 0x1111ULL, 0x2222ULL, 0x3333ULL, 0x4444ULL };
+    std::vector<BYTE> src638(2u * 0x198u, 0);
+    *(U64*)(srcVeh.data() + 0x680) = (U64)src680.data();
+    *(U64*)(srcVeh.data() + 0x688) = (U64)(src680.data() + src680.size());
+    *(U64*)(srcVeh.data() + 0x638) = (U64)src638.data();
+    *(U64*)(srcVeh.data() + 0x640) = (U64)(src638.data() + src638.size());
+    *(int*)(dstVeh.data() + 0x698) = 7;
+    TEST_CHECK(RouteTools_ApplyCommand(&cpMsg, sizeof(cpMsg)));
+    TEST_CHECK(g_v1817Copy.resize680N == 2u && *(int*)(dstVeh.data() + 0x698) == 1);
+    TEST_CHECK(logs.HasMatch("INFO", "[ROUTE] veh_copy src=#0 dst=#1 n=2 depotStop=0 self=0"));
+
+    // Self-copy emits self=1
+    V1817RouteMsg selfCp = cpMsg;
+    selfCp.vehicle = srcRef;
+    TEST_CHECK(RouteTools_ApplyCommand(&selfCp, sizeof(selfCp)));
+    TEST_CHECK(logs.HasMatch("INFO", "[ROUTE] veh_copy src=#0 dst=#0 n=0 depotStop=0 self=1"));
+
+    // SEH fault inside 0x1FBA40 -> SafeSEH depth==0 + WARN log
+    g_v1817ExtRoute.faultCopyHalf = true;
+    TEST_CHECK(!RouteTools_ApplyCommand(&cpMsg, sizeof(cpMsg)));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[ROUTE] vehicle_copy replay SEH fault 0xC0000005"));
+    g_v1817ExtRoute.faultCopyHalf = false;
+
+    // 3. RouteTools_VehicleCopyTool capture: self-copy ignored, foreign blocked in TwoStates, valid submitted
+    const double rub[2] = { 100000.0, 100000.0 }, usd[2] = { 50000.0, 50000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 0.0f, false, rub, usd);
+    TwoStates_RegisterVehicleOwner(9301, 1);
+    TwoStates_RegisterVehicleOwner(9302, 2); // foreign to Host(1)
+    *(BYTE**)(world + 0xD338) = srcVeh.data();
+    g_mockExeBuffer[0xA9EF51u] = 1; // PRESS_RVA
+    g_v1817ExtRoute.copyToolTargetVeh = (U64)srcVeh.data(); // self-copy
+    (void)RouteTools_VehicleCopyTool((U64)world);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+    g_v1817ExtRoute.copyToolTargetVeh = (U64)dstVeh.data(); // foreign
+    (void)RouteTools_VehicleCopyTool((U64)world);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+    TwoStates_RegisterVehicleOwner(9302, 1); // now owned by Host(1)
+    (void)RouteTools_VehicleCopyTool((U64)world);
+    g_mockExeBuffer[0xA9EF51u] = 0;
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+
+    // 4. ApplyJoinHub P1 #3 regressions: stale high sitePtr on e0 -> e1 site, planned seg owner preservation, NaN site, logs
+    RoadSync_ClearPlannedSegments();
+    std::vector<BYTE> ctx68(0x100, 0), roadNet(0xB00, 0), railNet(0xB00, 0);
+    *(BYTE**)(world + 0x68) = ctx68.data();
+    *(BYTE**)(world + 0xF840) = roadNet.data();
+    *(BYTE**)(world + 0xF9A8) = railNet.data();
+    *(int*)(world + 0x140EC) = 2;
+    *(BYTE**)(world + 0x140F0) = roadNet.data();
+    *(BYTE**)(world + 0x140F0 + 0x50) = railNet.data();
+
+    std::vector<BYTE> e1SiteEast(BUILDING_STRUCT_BYTES, 0), mergedSiteE1(BUILDING_STRUCT_BYTES, 0), nanSite(BUILDING_STRUCT_BYTES, 0);
+    SetMockBldPosXZ(e1SiteEast, -350.0f, 350.0f);
+    SetMockBldPosXZ(mergedSiteE1, -360.0f, 360.0f);
+    *(float*)(nanSite.data() + OBJ_POS_OFFSET) = std::numeric_limits<float>::quiet_NaN();
+    *(float*)(nanSite.data() + OBJ_POS_OFFSET + 8) = 100.0f;
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(-350.0f, 350.0f), 2); // East=2 site in West zone
+
+    std::vector<BYTE> nRoad(0x100, 0), nRail(0x100, 0), nP0(0x60, 0), nP1(0x60, 0);
+    *(float*)(nP0.data() + 4) = -420.0f; *(float*)(nP0.data() + 12) = 420.0f;
+    *(float*)(nP1.data() + 4) = -400.0f; *(float*)(nP1.data() + 12) = 420.0f;
+    std::vector<BYTE> e0(0x200, 0), e1(0x200, 0), eMerged1(0x200, 0), eMergedPlanned(0x200, 0), eMergedNan(0x200, 0);
+    *(BYTE**)(eMerged1.data() + 0x138) = mergedSiteE1.data();
+    *(BYTE**)(eMergedPlanned.data() + 0x20) = nP0.data();
+    *(BYTE**)(eMergedPlanned.data() + 0x28) = nP1.data();
+    eMergedPlanned[0x140] = 1; // planned merged segment with sitePtr == 0
+    *(BYTE**)(eMergedNan.data() + 0x138) = nanSite.data();
+
+    const float posRoad[3] = { -350.0f, 10.0f, 350.0f };
+    const float posRail[3] = { +350.0f, 10.0f, 350.0f };
+    std::vector<BYTE*> roadNodeEdges, railNodeEdges;
+    InitJoinNodePair(nRoad, posRoad, roadNodeEdges, e0.data(), e1.data());
+    InitJoinNodePair(nRail, posRail, railNodeEdges, e0.data(), e1.data());
+    std::vector<BYTE*> roadNodes = { nRoad.data() }, railNodes = { nRail.data() };
+    WriteMockVectorHeader(roadNet.data() + 0x298, roadNodes);
+    WriteMockVectorHeader(railNet.data() + 0x298, railNodes);
+    BYTE* roadSegBuf[6] = { e0.data(), e1.data(), nullptr, nullptr, nullptr, nullptr };
+    BYTE* railSegBuf[6] = { e0.data(), e1.data(), nullptr, nullptr, nullptr, nullptr };
+    *(BYTE***)(roadNet.data() + 0x2B0) = roadSegBuf; *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+    *(BYTE***)(railNet.data() + 0x2B0) = railSegBuf; *(BYTE***)(railNet.data() + 0x2B8) = railSegBuf + 2;
+
+    // 4a. Stale/unreadable sitePtr on e0+0x138 (readable at +0, PAGE_NOACCESS at +OBJ_POS_OFFSET)
+    //     passes IsPointerLikeX64 regardless of ASLR, MUST fail SafeReadPod without falsely returning 1,
+    //     and fall through to valid e1+0x138 (East=2).
+    BYTE* staleRegion = static_cast<BYTE*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    TEST_CHECK(staleRegion != nullptr);
+    DWORD oldStaleProt = 0;
+    TEST_CHECK(VirtualProtect(staleRegion + 4096, 4096, PAGE_NOACCESS, &oldStaleProt) != FALSE);
+    BYTE* staleSitePtr = staleRegion + 4096 - 0x40; // +0 readable, +0x350 in PAGE_NOACCESS
+    *(BYTE**)(e0.data() + 0x138) = staleSitePtr;
+    *(BYTE**)(e1.data() + 0x138) = e1SiteEast.data();
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMerged1.data();
+    auto msgStale = MakeV1817JoinHubMsg(posRoad, 0, 0, 0, 0, 1, 1);
+    TEST_CHECK(RouteTools_ApplyCommand(&msgStale, sizeof(msgStale)));
+    VirtualFree(staleRegion, 0, MEM_RELEASE);
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(mergedSiteE1.data()) == 2);
+    TEST_CHECK(logs.HasMatch("INFO", "[ROUTE] join_hub net=road joined=1 loop=0") &&
+               logs.HasMatch("INFO", "owner=2(src=site)"));
+
+    // 4b. Planned segments (sitePtr==0, +0x140==1): ResolvePreJoinSiteOwner uses planned owner & PreserveMergedSiteOwner tags lastSeg + PosKey
+    *(BYTE**)(e0.data() + 0x138) = nullptr;
+    *(BYTE**)(e1.data() + 0x138) = nullptr;
+    e0[0x140] = 1;
+    e1[0x140] = 1;
+    RoadSync_RegisterPlannedSegmentOwner((__int64)e0.data(), 2); // East=2 planned road in West territory!
+    *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMergedPlanned.data();
+    auto msgPlanned = MakeV1817JoinHubMsg(posRoad, 0, 0, 0, 0, 0, 1); // opposite senderOwner=1
+    TEST_CHECK(RouteTools_ApplyCommand(&msgPlanned, sizeof(msgPlanned)));
+    TEST_CHECK(RoadSync_GetPlannedSegmentOwner((__int64)eMergedPlanned.data()) == 2);
+    TEST_CHECK(TwoStates_GetBuildingOwner(0, -410.0f, 420.0f) == 2);
+    TEST_CHECK(logs.HasMatch("INFO", "owner=2(src=planned)"));
+
+    // 4b-neg. Completed non-planned segment (sitePtr==0, +0x140==0) MUST NOT be inserted into g_plannedSegOwner
+    std::vector<BYTE> nC0(0x60, 0), nC1(0x60, 0), eMergedCompleted(0x200, 0);
+    *(float*)(nC0.data() + 4) = -460.0f; *(float*)(nC0.data() + 12) = 450.0f;
+    *(float*)(nC1.data() + 4) = -440.0f; *(float*)(nC1.data() + 12) = 450.0f;
+    *(BYTE**)(eMergedCompleted.data() + 0x20) = nC0.data();
+    *(BYTE**)(eMergedCompleted.data() + 0x28) = nC1.data();
+    eMergedCompleted[0x140] = 0; // completed road (not planned)
+    e0[0x140] = 0;
+    e1[0x140] = 0;
+    *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMergedCompleted.data();
+    auto msgCompleted = MakeV1817JoinHubMsg(posRoad, 0, 0, 0, 0, 0, 2); // East=2 sender in West territory
+    TEST_CHECK(RouteTools_ApplyCommand(&msgCompleted, sizeof(msgCompleted)));
+    TEST_CHECK(RoadSync_GetPlannedSegmentOwner((__int64)eMergedCompleted.data()) == 1); // geographic West fallback, NOT inserted as 2
+    TEST_CHECK(TwoStates_GetBuildingOwner(0, -450.0f, 450.0f) == 1);
+
+    // 4c. Rail join with senderOwner==0 -> zone fallback (East=+350 -> owner=2(src=zone)) & NaN merged site not registered
+    e0[0x140] = 0;
+    e1[0x140] = 0;
+    memset(&g_v1817Join, 0, sizeof(g_v1817Join));
+    g_v1817Join.mergedSeg = eMergedNan.data();
+    auto msgRail = MakeV1817JoinHubMsg(posRail, 1, 0, 0, 0, 1, 0);
+    TEST_CHECK(RouteTools_ApplyCommand(&msgRail, sizeof(msgRail)));
+    TEST_CHECK(logs.HasMatch("INFO", "[ROUTE] join_hub net=rail joined=1 loop=0") &&
+               logs.HasMatch("INFO", "owner=2(src=zone)"));
+
+    // 5. ApplySquareRoad (ROUTE_SQUARE_ROAD, kind=4): mirrors & restores BuildMode + 0xC838, incl. capture & SEH fault
+    *(int*)(world + BUILD_MODE_RUB_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_USD_OFFSET) = 1;
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 0;
+    V1817RouteMsg sqMsg = MakeV1817JoinHubMsg(posRoad, 1, 0, 70, 20, 1, 1);
+    sqMsg.kind = 4u; // ROUTE_SQUARE_ROAD
+    TEST_CHECK(RouteTools_ApplyCommand(&sqMsg, sizeof(sqMsg)));
+    TEST_CHECK(g_v1817ExtRoute.squareCalls == 1 && g_v1817ExtRoute.squareSeenMode[0] == 1 &&
+               g_v1817ExtRoute.squareSeenMode[1] == 0 && g_v1817ExtRoute.squareSeenAuto == 1);
+    TEST_CHECK(*(int*)(world + BUILD_MODE_RUB_OFFSET) == 0 && *(int*)(world + BUILD_MODE_USD_OFFSET) == 1 &&
+               *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0);
+
+    // RouteTools_SecondRoadTool capture packs WORLD+0xC838 (includeAutoSearch=true) -> boundary replay mirrors it
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 1;
+    *(BYTE*)(world + 0xD34C) = 1;
+    *(int*)(world + 0x11AB0) = -1;
+    *(U64*)(world + 0xF6A8) = 0x1000ULL;
+    *(U64*)(world + 0xF6B0) = 0x1008ULL;
+    *(U64*)(world + 0xF848) = 0ULL;
+    *(float*)(world + 0xF6C0) = -150.0f; *(float*)(world + 0xF6C8) = 150.0f;
+    *(float*)(world + 0xF9CC) = -120.0f; *(float*)(world + 0xF9D4) = 180.0f;
+    g_mockExeBuffer[0xA9EF50u] = 0;
+    (void)RouteTools_SecondRoadTool((U64)world, 2, 1);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    *(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 0;
+    g_v1817ExtRoute.squareSeenAuto = 0;
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_v1817ExtRoute.squareSeenAuto == 1);
+    TEST_CHECK(*(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0);
+
+    g_v1817ExtRoute.faultSquare = true;
+    TEST_CHECK(!RouteTools_ApplyCommand(&sqMsg, sizeof(sqMsg)));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(*(BYTE*)(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[ROUTE] square_road_replay SEH fault 0xC0000005"));
+    g_v1817ExtRoute.faultSquare = false;
+
+    g_v1817Copy.dst680Buf = nullptr;
+    g_v1817Copy.dst638Buf = nullptr;
+    RoadSync_ClearPlannedSegments();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    RouteTools_ResetReadyForTest();
+    return true;
+}
+
+struct V1817BorderMockState {
+    bool faultAddStop;
+    int addStopCalls;
+    U64 lastBorderBld;
+    unsigned lastInsertIdx;
+    int notifyCalls;
+    std::vector<BYTE>* stopsBuf;
+};
+static V1817BorderMockState g_v1817Border = {};
+
+static unsigned char __fastcall V1817_MockVehAddStop(U64 veh, U64 bld, unsigned idx, unsigned char)
+{
+    if (g_v1817Border.faultAddStop) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+    ++g_v1817Border.addStopCalls;
+    g_v1817Border.lastBorderBld = bld;
+    g_v1817Border.lastInsertIdx = idx;
+    if (g_v1817Border.stopsBuf) {
+        g_v1817Border.stopsBuf->resize(g_v1817Border.stopsBuf->size() + VEH_STOP_RECORD_STRIDE, 0);
+        *(BYTE**)(veh + VEH_STOPS_LIST_OFFSET) = g_v1817Border.stopsBuf->data();
+        *(BYTE**)(veh + VEH_STOPS_LIST_OFFSET + 8) = g_v1817Border.stopsBuf->data() + g_v1817Border.stopsBuf->size();
+    }
+    return 1;
+}
+
+static void __fastcall V1817_MockLinesNotify(U64, U64)
+{
+    ++g_v1817Border.notifyCalls;
+}
+
+static bool SubTest_V1817_GameCallsBorderStopAndDepotLogs()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    GameCalls_ResetSessionState();
+    memset(&g_v1817Border, 0, sizeof(g_v1817Border));
+    DiagLogCaptureGuard_Audit logs;
+
+    WriteAbsJmp12(g_mockExeBuffer + RVA_VEH_ADD_STOP, (void*)&V1817_MockVehAddStop);
+    g_mockExeBuffer[RVA_VEH_REBUILD_CARGO_SUM] = 0xC3; // ret
+    WriteAbsJmp12(g_mockExeBuffer + RVA_LINES_NOTIFY_VEH, (void*)&V1817_MockLinesNotify);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    BYTE fakeLinesMgr[32] = {};
+    *(BYTE**)(world + WORLD_LINES_OFFSET) = fakeLinesMgr;
+
+    std::vector<BYTE> vType(0x300, 0), veh(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> sovBorder(BUILDING_STRUCT_BYTES, 0), westBorder(BUILDING_STRUCT_BYTES, 0);
+    *(int*)(vType.data() + VEH_TYPE_CATEGORY_OFFSET) = 6; // cableway/cat 6
+    *(unsigned*)(veh.data() + VEH_ID_OFFSET) = 9701u;
+    *(BYTE**)(veh.data() + VEH_TYPE_PTR_OFFSET) = vType.data();
+    *(int*)(veh.data() + 0x182C) = 1;
+    *(int*)sovBorder.data() = 9702;
+    *(int*)westBorder.data() = 9703;
+    std::vector<BYTE*> vehList = { veh.data() };
+    std::vector<BYTE*> bldList = { sovBorder.data(), westBorder.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldList);
+    *(BYTE**)(world + WORLD_SOVIET_BORDER_BLD_OFF) = sovBorder.data();
+    *(BYTE**)(world + WORLD_WESTERN_BORDER_BLD_OFF) = westBorder.data();
+
+    // 1. CALL_ADD_BORDER_STOP replay: Soviet (cat==6 && +0x182C==1 clears halves) + Western (insertIdx>=0 sets unload=1)
+    std::vector<BYTE> stopsBuf;
+    stopsBuf.reserve(4u * VEH_STOP_RECORD_STRIDE);
+    g_v1817Border.stopsBuf = &stopsBuf;
+
+    Commands_SetSession(COMMANDS_HOST);
+    std::vector<BYTE> vehWin(0x300, 0);
+    unsigned long long argsSov[7] = {
+        (U64)veh.data(), (U64)sovBorder.data(), static_cast<U64>(static_cast<unsigned>(-1)), (U64)vehWin.data(), 0, 0, 0
+    };
+    unsigned long long outRet = 0;
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsSov, &outRet));
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_v1817Border.addStopCalls == 1 && g_v1817Border.lastBorderBld == (U64)sovBorder.data() &&
+               g_v1817Border.notifyCalls == 1);
+    TEST_CHECK(stopsBuf.size() == VEH_STOP_RECORD_STRIDE && stopsBuf[0] == 0 && stopsBuf[VEH_STOP_HALF_STRIDE] == 0);
+
+    unsigned long long argsWest[7] = {
+        (U64)veh.data(), (U64)westBorder.data(), 0ULL, (U64)vehWin.data(), 0, 0, 0
+    };
+    TEST_CHECK(GameCalls_RunSiteForTest(0x818A2Cu, argsWest, &outRet));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_v1817Border.addStopCalls == 2 && g_v1817Border.lastBorderBld == (U64)westBorder.data());
+    TEST_CHECK(stopsBuf.size() == 2u * VEH_STOP_RECORD_STRIDE &&
+               stopsBuf[VEH_STOP_RECORD_STRIDE + VEH_STOP_HALF_STRIDE] == 1);
+
+    // 2. border_stop_bad_win WARN log + rate-limit <= 8/session + GameCalls_ResetSessionState() reset
+    logs.entries.clear();
+    unsigned long long argsBad[7] = { (U64)veh.data(), (U64)sovBorder.data(), 0ULL, 1ULL, 0, 0, 0 };
+    for (int i = 0; i < 12; ++i) {
+        TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsBad, &outRet));
+    }
+    TEST_CHECK(logs.CountMatch("WARN", "[GAME_CALL] border_stop_bad_win site=0x81873A") == 8);
+    GameCalls_ResetSessionState();
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsBad, &outRet));
+    TEST_CHECK(logs.CountMatch("WARN", "[GAME_CALL] border_stop_bad_win site=0x81873A") == 9);
+    Commands_Boundary(Commands_ApplyEpoch()); // drain queued commands
+
+    // 3. Replay SEH fault logs replay SEH fault & keeps SafeSEH depth==0
+    g_v1817Border.faultAddStop = true;
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsSov, &outRet));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "replay SEH fault 0xC0000005"));
+
+    // 4. ExecuteNonCaptureCall SEH fault emits noncap_seh_fault & keeps SafeSEH depth==0
+    Commands_SetSession(COMMANDS_OFF);
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsSov, &outRet));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[GAME_CALL] noncap_seh_fault site=0x81873A") &&
+               logs.HasMatch("WARN", "SEH fault 0xC0000005"));
+    g_v1817Border.faultAddStop = false;
+
+    // 5. HandleWaitingLobbyBlock on CALL_ADD_BORDER_STOP & CALL_DELETE_STOP
+    Commands_SetSession(COMMANDS_HOST);
+    *(__int64*)(g_mockExeBuffer + 0xA2E760) = 1;
+    *(unsigned char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    SaveSync_SetTestSessionState(SESSION_HOST_LISTENING, false, "");
+    TEST_CHECK(SaveSync_IsWaitingLobbyActive());
+    TEST_CHECK(GameCalls_RunSiteForTest(0x81873Au, argsSov, &outRet) && outRet == 0x1EFu);
+    unsigned long long argsDel[7] = { (U64)veh.data(), 0ULL, 0, 0, 0, 0, 0 };
+    TEST_CHECK(GameCalls_RunSiteForTest(0x818D5Du, argsDel, &outRet) && outRet == 0x50u);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+
+    // 6. Depot self-drop guard edge cases & INFO [GAME_CALL] depot_self_drop_skip log
+    TEST_CHECK(!GameCalls_IsDepotRowSelfDrop(0ULL, 0ULL, 0ULL, 0ULL));
+    TEST_CHECK(!GameCalls_IsDepotRowSelfDrop((U64)veh.data(), 0x3E9ULL, 0x100001ULL, 0ULL));
+    std::vector<BYTE> childVeh(VEHICLE_STRUCT_BYTES, 0);
+    *(BYTE**)(childVeh.data() + VEH_PARENT_PTR_OFFSET) = veh.data();
+    TEST_CHECK(GameCalls_IsDepotRowSelfDrop((U64)veh.data(), 0ULL, (U64)childVeh.data(), 0ULL));
+
+    unsigned long long uncoupleSelfArgs[7] = { (U64)world, (U64)veh.data(), (U64)veh.data(), 0ULL, 0, 0, 0 };
+    unsigned long long coupleSelfArgs[7]   = { (U64)world, (U64)childVeh.data(), (U64)veh.data(), 0, 0, 0, 0 };
+    TEST_CHECK(GameCalls_RunSiteForTest(0x8064D7u, uncoupleSelfArgs, &outRet));
+    TEST_CHECK(GameCalls_RunSiteForTest(0x806528u, coupleSelfArgs, &outRet));
+    TEST_CHECK(logs.CountMatch("INFO", "[GAME_CALL] depot_self_drop_skip") >= 2);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+
+    // 7. RecoverOrphanedCarrierMechanisms SEH fault emits carrier_recover_seh & keeps SafeSEH depth==0
+    //    Use a 2-page split (page0 RW at +0, page1 NOACCESS at +VEH_LINK_PTR_OFFSET) so IsPointerLikeX64
+    //    always accepts the vehicle pointer regardless of ASLR and the read inside __try deterministically faults.
+    BYTE* guardRegion = static_cast<BYTE*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    TEST_CHECK(guardRegion != nullptr);
+    DWORD oldGuardProt = 0;
+    TEST_CHECK(VirtualProtect(guardRegion + 4096, 4096, PAGE_NOACCESS, &oldGuardProt) != FALSE);
+    BYTE* splitVeh = guardRegion + 4096 - 0x40;
+    GameCalls_RecoverOrphanedCarrierMechanismsForTest(reinterpret_cast<unsigned long long>(splitVeh));
+    VirtualFree(guardRegion, 0, MEM_RELEASE);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(logs.HasMatch("WARN", "[GAME_CALL] carrier_recover_seh") &&
+               logs.HasMatch("WARN", "SEH fault 0xC0000005"));
+
+    g_v1817Border.stopsBuf = nullptr;
+    Commands_SetSession(COMMANDS_OFF);
+    GameCalls_ResetSessionState();
+    return true;
+}
+
+bool Test_V1817_ForkliftJoinHubAndSaveDelta()
+{
+    printf("    [V1817-1: CargoHalf Dtor (0x124C10 vs 0x0F6520) & CreateBuildingLinkNative ZeroInit] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_CargoDtorAndLinkZeroInit()) return false;
+
+    printf("    [V1817-1B: Cargo Edge Cases, Partner Back-Refs, AddStation & Canonical Logs] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_CargoEdgeCasesAndLogs()) return false;
+
+    printf("    [V1817-2: ApplyGoThere & ApplyVehicleCopy Exact Sequence (0x219C00..0x124C10)] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_GoThereAndVehicleCopy()) return false;
+
+    printf("    [V1817-2B: ROUTE_JOIN_HUB BuildMode, AutoSearch (0xC838), Owner Sync & RAII Fault Restore] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_RouteJoinHubBuildModeAndOwnerSync()) return false;
+
+    printf("    [V1817-2C: RouteTools Edge Cases, Planned-Seg Owner, SquareRoad 0xC838 & Canonical Logs] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_RouteToolsEdgeCasesAndLogs()) return false;
+
+    printf("    [V1817-2D: CALL_ADD_BORDER_STOP Relay (r14 vs r12) & SafeSEH Window Guard] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_AddBorderStopRelayAndSafeSeh()) return false;
+
+    printf("    [V1817-2E: BorderStop Replay, WaitingLobby, Depot Self-Drop & Carrier Recovery Logs] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_GameCallsBorderStopAndDepotLogs()) return false;
+
+    return SubTest_V1817_SaveDeltaAndSteamP2PBulk();
 }

@@ -1297,7 +1297,37 @@ def _verify_rip_target(pe: PeFile, insn_rva: int, insn_len: int, prefix: bytes,
         errs.append(f"{desc} @0x{insn_rva:X}: RIP target 0x{target:X} != 0x{expected_rva:X}")
 
 
-def check_5_register_contracts(pe: PeFile) -> Tuple[bool, str]:
+def _has_forbidden_wrong_cargo_dtor(src_text: str) -> bool:
+    return re.search(r"\b0x0*[fF]6520[uU]?\b", strip_cpp_comments(src_text)) is not None
+
+
+def _has_border_stop_r14_dispatch(gc_src_text: str) -> bool:
+    return re.search(
+        r"CALL_ADD_BORDER_STOP\s*\)\s*\?\s*0x[fF]1[uU]?\s*:\s*0x[eE]1[uU]?",
+        strip_cpp_comments(gc_src_text),
+    ) is not None
+
+
+def _has_depot_uncouple_r15_r14_prefix(gc_src_text: str) -> bool:
+    return re.search(
+        r"kDepotUncouplePrefix\s*\[\s*6\s*\]\s*=\s*\{\s*0x4[dD]\s*,\s*0x89\s*,\s*0x[fF]8\s*,\s*0x4[dD]\s*,\s*0x89\s*,\s*0x[fF]1\s*\}",
+        strip_cpp_comments(gc_src_text),
+    ) is not None
+
+
+def verify_check5_negative_self_test() -> Tuple[bool, str]:
+    if not _has_forbidden_wrong_cargo_dtor("const unsigned bad = 0x0F6520u;"):
+        return False, "Check 5 negative self-test FAILED to catch forbidden 0x0F6520 reference"
+    if _has_forbidden_wrong_cargo_dtor("// old wrong dtor was 0x0F6520\nconst unsigned ok = 0x124C10u;"):
+        return False, "Check 5 negative self-test falsely flagged 0x0F6520 inside a comment"
+    if _has_border_stop_r14_dispatch("r[2] = 0xE1;"):
+        return False, "Check 5 negative self-test FAILED to catch missing CALL_ADD_BORDER_STOP -> 0xF1 dispatch"
+    if _has_depot_uncouple_r15_r14_prefix("static const BYTE kDepotUncouplePrefix[6] = { 0x4D, 0x89, 0xE0, 0x4D, 0x89, 0xF1 };"):
+        return False, "Check 5 negative self-test FAILED to catch wrong kDepotUncouplePrefix registers"
+    return True, "Check 5 negative self-test caught simulated 0x0F6520, missing 0xF1 dispatch, and wrong depot prefix cleanly"
+
+
+def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]:
     errs: List[str] = []
 
     # 1. BUY_PRESS_SITE (0x852B02)..0x85302E + 0x422E60
@@ -1381,9 +1411,93 @@ def check_5_register_contracts(pe: PeFile) -> Tuple[bool, str]:
     if pe.read_rva(0x274450, 4) != bytes.fromhex("48894360"):
         errs.append("FillingrStart @0x274450 is not mov [rbx+0x60],rax")
 
+    # 5. CargoHalf dtor (0x124C10), RVA_STD_DEALLOCATE (0x001A90), AddStation zero-init (0x2D3DF1..0x2D3E16),
+    #    HOOK_UNIVERSAL_RVA 0xC838 check (0x2F4E71), VehicleCopyTool (0x2CD486..0x2CDA56),
+    #    GoThereTool (0x3E976D..0x3E9777), and JoinEdges (0x5672BF / 0x2F70EA)
+    cargo_dtor_body = bytes.fromhex("488B89B00000004885C9742C")
+    if pe.read_rva(0x124C1F, len(cargo_dtor_body)) != cargo_dtor_body:
+        errs.append("CargoHalf dtor @0x124C1F (+0x0F) body signature mismatch")
+    if pe.read_rva(0x001A90, 21) != bytes.fromhex("4883EC284C8BCA4883C8FF33D249F7F04C3BC87607"):
+        errs.append("RVA_STD_DEALLOCATE @0x001A90 prologue/overflow-check mismatch")
+    if pe.read_rva(0x001AAC, 4) != bytes.fromhex("4D0FAFC8"):
+        errs.append("RVA_STD_DEALLOCATE @0x001AAC is not imul r9,r8")
+    if pe.read_rva(0x2D3DF1, 5) != bytes.fromhex("B998010000"):
+        errs.append("AddStation @0x2D3DF1 is not mov ecx,0x198")
+    if pe.read_rva(0x2D3E03, 11) != bytes.fromhex("33D241B898010000488BC8"):
+        errs.append("AddStation @0x2D3E03 zero-init setup (xor edx,edx; mov r8d,0x198; mov rcx,rax) mismatch")
+    if pe.read_rva(0x2F4E71, 10) != bytes.fromhex("4180BD38C8000000753D"):
+        errs.append("HOOK_UNIVERSAL_RVA @0x2F4E71 is not cmp byte ptr [r13+0xC838],0; jne +0x3D")
+    if pe.read_rva(0x2CD486, 7) != bytes.fromhex("493BB638D30000"):
+        errs.append("VehicleCopyTool @0x2CD486 is not cmp rsi,[r14+0xD338] (self-copy skip)")
+    if pe.read_rva(0x5672D2, 7) != bytes.fromhex("488B9738010000"):
+        errs.append("JoinEdges @0x5672D2 is not mov rdx,[rdi+0x138]")
+    _verify_rip_target(pe, 0x2F70EA, 7, bytes.fromhex("44383D"), 0xA1EF20 + 0xC838,
+                       "JoinEdges callee WORLD+0xC838 autoSearchOffices", errs)
+    direct_calls = [
+        (0x2D3DF6, 0x890C14, "AddStation -> RVA_OPERATOR_NEW"),
+        (0x2D3E0E, 0x8920D0, "AddStation -> memset(rec, 0, 0x198)"),
+        (0x2D3E16, 0x169D80, "AddStation -> RVA_CARGO_RECORD_CTOR"),
+        (0x5672BF, 0x2F68C0, "JoinEdges -> CreateMergedSite"),
+        (0x2CD854, 0x219C00, "VehicleCopyTool -> vector<void*>::resize"),
+        (0x2CD863, 0x46ED00, "VehicleCopyTool -> vector<CargoRec>::resize"),
+        (0x2CD8AA, 0x6AF210, "VehicleCopyTool -> InitStopDefaults"),
+        (0x2CD8C3, 0x1FBA40, "VehicleCopyTool -> CargoHalf::operator= (lower)"),
+        (0x2CD8EA, 0x1FBA40, "VehicleCopyTool -> CargoHalf::operator= (upper)"),
+        (0x2CDA2F, 0x124C10, "VehicleCopyTool -> CargoHalf::~CargoHalf (upper)"),
+        (0x2CDA38, 0x124C10, "VehicleCopyTool -> CargoHalf::~CargoHalf (lower)"),
+        (0x2CDA56, 0x4BDF90, "VehicleCopyTool -> LINE_PUT"),
+        (0x3E976D, 0x124C10, "GoThereTool -> CargoHalf::~CargoHalf (upper)"),
+        (0x3E9777, 0x124C10, "GoThereTool -> CargoHalf::~CargoHalf (lower)"),
+        (0x8064D7, 0x421280, "CALL_DEPOT_ROW_UNCOUPLE -> 0x421280"),
+        (0x806528, 0x420960, "CALL_DEPOT_ROW_COUPLE -> 0x420960"),
+    ]
+    for site_rva, expected_target, desc in direct_calls:
+        insn = pe.read_rva(site_rva, 5)
+        if not insn or insn[0] != 0xE8:
+            errs.append(f"{desc} @0x{site_rva:X}: not E8 call")
+        else:
+            actual_target = site_rva + 5 + struct.unpack_from("<i", insn, 1)[0]
+            if actual_target != expected_target:
+                errs.append(f"{desc} @0x{site_rva:X}: targets 0x{actual_target:X} != 0x{expected_target:X}")
+    rep_dir = tesmio_dir / "RepublicMP"
+    for ext in ("*.cpp", "*.h"):
+        for src_path in sorted(rep_dir.rglob(ext)):
+            if any(part in src_path.parts for part in ("tests", "third_party")):
+                continue
+            if _has_forbidden_wrong_cargo_dtor(src_path.read_text(encoding="utf-8", errors="replace")):
+                rel_src = src_path.relative_to(rep_dir).as_posix()
+                errs.append(f"Forbidden wrong destructor RVA 0x0F6520 referenced in {rel_src}")
+
+    # 6. Return-skip & depot-row relay register contracts: CALL_ADD_BORDER_STOP (0x81873A / 0x818A2C -> r14),
+    #    CALL_DELETE_STOP (0x818D5D -> skip 0x50 to [r14+0x264]=-1), CALL_INVITE_CITIZENS (0x734FDE..0x735C0E -> r12),
+    #    and CALL_DEPOT_ROW_UNCOUPLE (0x8064D7 -> r15/r14 hoveredResolved/hoveredRaw)
+    border_checks = [
+        (0x806318, bytes.fromhex("4D8BFE4C8975B0"),         "DepotRowUncouple mov r15,r14 + spill [rbp-0x50]"),
+        (0x80632B, bytes.fromhex("4D8B8698030000"),         "DepotRowUncouple mov r8,[r14+0x398] (parent)"),
+        (0x818726, bytes.fromhex("4533C9458B8664020000"), "AddSovietBorderStop xor r9d + mov r8d,[r14+0x264]"),
+        (0x81892E, bytes.fromhex("4983BF4817000000"),     "AddSovietBorderStop skip+0x1EF target"),
+        (0x818A18, bytes.fromhex("4533C9458B8664020000"), "AddWesternBorderStop xor r9d + mov r8d,[r14+0x264]"),
+        (0x818C1E, bytes.fromhex("4983BF4817000000"),     "AddWesternBorderStop skip+0x1ED target"),
+        (0x818DB2, bytes.fromhex("41C78664020000FFFFFFFF"), "DeleteStop skip+0x50 target mov [r14+0x264],-1"),
+        (0x7350DF, bytes.fromhex("498BD4"),               "InviteCitizens(USD) mov rdx,r12"),
+        (0x73553B, bytes.fromhex("498BD4"),               "InviteCitizens(tut) mov rdx,r12"),
+        (0x735757, bytes.fromhex("498BD4"),               "InviteCitizens(RUB) mov rdx,r12"),
+        (0x735C85, bytes.fromhex("498BD4"),               "InviteCitizens(exp) mov rdx,r12"),
+    ]
+    for rva, exp, desc in border_checks:
+        if pe.read_rva(rva, len(exp)) != exp:
+            errs.append(f"{desc} @0x{rva:X} mismatch")
+    gc_path = rep_dir / "lockstep" / "game_calls.cpp"
+    if gc_path.is_file():
+        gc_raw = gc_path.read_text(encoding="utf-8", errors="replace")
+        if not _has_border_stop_r14_dispatch(gc_raw):
+            errs.append("game_calls.cpp return-skip relay missing CALL_ADD_BORDER_STOP -> r14 (0xF1) dispatch")
+        if not _has_depot_uncouple_r15_r14_prefix(gc_raw):
+            errs.append("game_calls.cpp CALL_DEPOT_ROW_UNCOUPLE missing mov r8,r15; mov r9,r14 prefix")
+
     if errs:
         return False, "; ".join(errs[:5]) + (f" (+{len(errs) - 5} more)" if len(errs) > 5 else "")
-    return True, "All 4 register/stack contracts (BUY_PRESS, DEPOT_MARK, CountPopulation, FillingrStart) verified"
+    return True, "All 6 register/stack contracts (BUY_PRESS, DEPOT_MARK, CountPopulation, FillingrStart, CargoHalf/StdDealloc/AddStation/VehicleCopy/JoinEdges/0xC838, AddBorderStop/DepotRow/InviteCitizens) verified"
 
 
 def check_6_citizen_init_coverage(pe: PeFile, contracts: ExtractedContracts) -> Tuple[bool, str]:
@@ -1820,6 +1934,7 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("CURSOR_X_OFFSET",                   0x3E38F9, "f3410f1087", 4),
         ("WORLD_PICK_MODE_A_OFFSET",          0x3E390B, "4180bf",     4),
         ("WORLD_PICK_MODE_B_OFFSET",          0x3E3B36, "4138bf",     4),
+        ("WORLD_AUTO_SEARCH_OFFICES_OFFSET",  0x097D41, "41388f",     4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:
@@ -1885,6 +2000,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     all_ok = True
     if args.self_test:
+        ok_st5, msg_st5 = verify_check5_negative_self_test()
+        print(f"[{'PASS' if ok_st5 else 'FAIL'}] Check 5 Negative Self-Test: {msg_st5}")
+        if not ok_st5:
+            all_ok = False
         ok_st, msg_st = verify_check7_negative_self_test()
         print(f"[{'PASS' if ok_st else 'FAIL'}] Check 7 Negative Self-Test: {msg_st}")
         if not ok_st:
@@ -1914,7 +2033,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("Check 1 (PE Version)", lambda: check_1_pe_version(pe, contracts)),
         ("Check 3 (.text Byte Contracts)", lambda: check_3_text_bytes(pe, contracts)),
         ("Check 4 (IAT 0x8Bxxxx Resolution)", lambda: check_4_iat_resolution(pe, contracts)),
-        ("Check 5 (Register & Stack Contracts)", lambda: check_5_register_contracts(pe)),
+        ("Check 5 (Register & Stack Contracts)", lambda: check_5_register_contracts(pe, tesmio_dir)),
         ("Check 6 (0x865C00 Call Coverage)", lambda: check_6_citizen_init_coverage(pe, contracts)),
         ("Check 7 (MSVC Decorated IAT ABI)", lambda: check_7_iat_abi(pe, tesmio_dir)),
         ("Check 8 (Struct-Offset Anchors)", lambda: check_8_struct_offset_anchors(pe, contracts)),

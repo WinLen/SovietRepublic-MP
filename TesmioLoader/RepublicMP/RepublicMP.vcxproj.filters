@@ -117,6 +117,9 @@
     <ClCompile Include="save\save_zip.cpp">
       <Filter>save</Filter>
     </ClCompile>
+    <ClCompile Include="save\save_delta.cpp">
+      <Filter>save</Filter>
+    </ClCompile>
     <ClCompile Include="transport\network.cpp">
       <Filter>transport</Filter>
     </ClCompile>
@@ -348,6 +351,9 @@
       <Filter>game</Filter>
     </ClInclude>
     <ClInclude Include="save\save_zip.h">
+      <Filter>save</Filter>
+    </ClInclude>
+    <ClInclude Include="save\save_delta.h">
       <Filter>save</Filter>
     </ClInclude>
     <ClInclude Include="transport\network.h">

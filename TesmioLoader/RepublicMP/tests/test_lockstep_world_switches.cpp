@@ -1460,10 +1460,13 @@ bool Test_JoinHubDistOfficeCarrierAndStorageVisuals()
     TEST_CHECK(RouteTools_FindNetworkNodeByPosForTest((U64)world, qMiss, nullptr) == 0ULL);
 
     // 3. Distribution Office CargoSettings_ApplyCommand with mismatched record count & targetRef resolution
-    const unsigned char sigDestroy[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff, 0x48 };
+    const unsigned char sigDestroy[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
     const unsigned char sigCopy[16]    = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe };
     const unsigned char sigRefresh[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
-    memcpy(g_mockExeBuffer + 0x0F6520, sigDestroy, 16);
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroy, sizeof(sigDestroy));
     memcpy(g_mockExeBuffer + 0x21FBF0, sigCopy, 16);
     memcpy(g_mockExeBuffer + 0x4BFC10, sigRefresh, 16);
 
@@ -1486,11 +1489,11 @@ bool Test_JoinHubDistOfficeCarrierAndStorageVisuals()
     TEST_CHECK(Ref_Building((U64)distBld.data(), distRef));
     TEST_CHECK(Ref_Building((U64)storageBldB.data(), targetRefB));
 
-    // Prime CargoSettings Ready() routine signature check, then install mock JMPs at 0x124D80 / 0x204EF0
+    // Prime CargoSettings Ready() routine signature check, then install mock JMPs at 0x124C10 / 0x21FBF0
     BYTE primeBuf[64] = {};
     *(unsigned*)primeBuf = 0x32534743u;
     CargoSettings_ApplyCommand(primeBuf, sizeof(primeBuf));
-    WriteAbsJmp12(g_mockExeBuffer + 0x0F6520, (void*)&MockCargoDestroyFn);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&MockCargoDestroyFn);
     WriteAbsJmp12(g_mockExeBuffer + 0x21FBF0, (void*)&MockCargoCopyFn);
 
     std::vector<BYTE> pkt;

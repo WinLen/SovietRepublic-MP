@@ -40,6 +40,7 @@ struct SmokeRoadJoinSignStep {
 };
 
 struct SmokeWorldScenarios {
+    int generation;
     bool camerasDiverged;
 
     // Placed depot/building handles for downstream vehicle buy + final demolish cleanup
@@ -72,6 +73,7 @@ struct SmokeWorldScenarios {
     float clientDepotPos[3];
     int clientDepotCat;
     char clientDepotType[64];
+    unsigned long long placeClientSubmitMs;
 
     int foreignRefusePhase;
     int foreignRefuseBefore;
@@ -88,6 +90,7 @@ struct SmokeWorldScenarios {
     int constrStage; // 0=place, 1=wait_con, 2=stop, 3=verify_stop_then_pay, 4=verify_paid, 5=done
     int constrBeforeCon;
     int constrBeforeBld;
+    bool hasConstrBld;
     float constrCand[3];
     float constrBldPos[3];
     int constrBldCat;
@@ -110,37 +113,61 @@ struct SmokeWorldScenarios {
     unsigned long long roadNetHashBefore;
 
     int roadDemolishPhase;
+    int roadBurstStage;
     int roadDemoBeforeRoads;
     int roadDemoBeforePaths;
 
     int terrainBrushPhase;
+    float terrainBrushPos[3];
+    unsigned long long terrainBrushStartTick;
     int demolishAllPhase;
     int demolishBeforeBld;
+    unsigned long long demolishStartTick;
     bool postResyncPaidSubmitted;
     SmokeMultiNetStep powerStep;
     SmokeMultiNetStep pipeStep;
     SmokeMultiNetStep railStep;
     SmokeRoadJoinSignStep hostJoinSign;
     SmokeRoadJoinSignStep clientJoinSign;
+    SmokeRoadJoinSignStep constrJoinBmod;
+    bool hasConstrJoinRoad;
+    bool constrModeSaved;
+    int constrSavedMode[4];
+    unsigned char constrSavedAuto;
+    unsigned long long constrHostJoinReadyTick;
+    int constrClientStage;
+    float constrCliTargetPos[3];
+    int constrCliBaseSegs;
+    bool constrCliSawSplit;
+    int constrCliPreMergeSegs;
+    unsigned long long constrCliMergeTick;
+    unsigned long long constrCliWaitEndTick;
 };
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase);
 void SmokeWorld_Reset(SmokeWorldScenarios* s);
-void SmokeWorld_ApplyDivergentCamerasOnce(SmokeWorldScenarios* s, bool isHost);
+void SmokeWorld_ApplyDivergentCamerasOnce(SmokeWorldScenarios* s, bool isHost,
+                                          unsigned long long tick = 0ULL);
 void SmokeWorld_TickBlock1(SmokeWorldScenarios* s, bool isHost, bool twoStates, bool fullProfile,
                            unsigned long long tick);
 void SmokeWorld_TickBlock2Roads(SmokeWorldScenarios* s, bool isHost, bool twoStates,
-                                unsigned long long tick);
+                                unsigned long long block2Offset, unsigned long long tick);
 void SmokeWorld_TickRoadJoinAndSigns(SmokeWorldScenarios* s, bool isHost, bool twoStates,
                                      unsigned long long hostStartTick,
                                      unsigned long long clientStartTick,
                                      unsigned long long tick);
+void SmokeWorld_TickRoadJoinConstrBmod(SmokeWorldScenarios* s, bool isHost,
+                                       unsigned long long startTick,
+                                       unsigned long long tick);
 void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
                                   unsigned long long powerTick, unsigned long long pipeTick,
                                   unsigned long long railTick, unsigned long long tick);
-void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
-void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
-void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
+void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost,
+                                 unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost,
+                                    unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost,
+                                         unsigned long long submitTick, unsigned long long tick);
 void SmokeWorld_ResetPostResyncPaidSite(SmokeWorldScenarios* s);
 
 bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng);

@@ -24,7 +24,9 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,9 @@ static char g_gameDir[MAX_PATH] = "";
 static const TsmHost* g_origHost = nullptr;
 static TsmHost g_wrappedHost = {};
 static PVOID g_vehHandle = nullptr;
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
+static std::terminate_handler g_prevTerminate = nullptr;
+static bool g_fatalHooksInstalled = false;
 static thread_local int t_safeSehDepth = 0;
 
 void DiagLog_BeginSafeSeh(void)
@@ -241,24 +246,59 @@ static void FormatDiagLinePrefixBody(char* out, size_t outSize, const char* cate
                 (unsigned long)tid, category ? category : "INFO", body ? body : "");
 }
 
+static DiagLogPrintfTestSinkFn g_printfTestSink = nullptr;
+static void* g_printfTestSinkCtx = nullptr;
+
+void DiagLog_SetPrintfTestSinkForTest(DiagLogPrintfTestSinkFn sink, void* ctx)
+{
+    g_printfTestSink = sink;
+    g_printfTestSinkCtx = ctx;
+}
+
+static void NotifyPrintfTestSink(const char* category, const char* body)
+{
+    DiagLogPrintfTestSinkFn sink = g_printfTestSink;
+    void* ctx = g_printfTestSinkCtx;
+    if (sink) {
+        sink(category ? category : "INFO", body ? body : "", ctx);
+    }
+}
+
 static void WriteRawLine(const char* category, const char* body)
 {
     char line[4600];
     FormatDiagLinePrefixBody(line, sizeof(line), category, body);
     WriteRawBlock(line, strlen(line), true);
+    NotifyPrintfTestSink(category, body);
+}
+
+static void FormatDiagLineVa(char* body, size_t bodySize, char* line, size_t lineSize,
+                             const char* category, const char* fmt, va_list ap)
+{
+    _vsnprintf_s(body, bodySize, _TRUNCATE, fmt ? fmt : "", ap);
+    FormatDiagLinePrefixBody(line, lineSize, category, body);
 }
 
 static void AppendDiagLine(std::string& batch, const char* category, const char* fmt, ...)
 {
-    char body[4096];
+    char body[4096], line[4600];
     va_list ap;
     va_start(ap, fmt);
-    _vsnprintf_s(body, sizeof(body), _TRUNCATE, fmt ? fmt : "", ap);
+    FormatDiagLineVa(body, sizeof(body), line, sizeof(line), category, fmt, ap);
     va_end(ap);
-
-    char line[4600];
-    FormatDiagLinePrefixBody(line, sizeof(line), category, body);
     batch.append(line);
+}
+
+static void DiagLog_CrashPrintf(const char* fmt, ...)
+{
+    // Small stack footprint (~1.2 KB) so crash lines stay safe on EXCEPTION_STACK_OVERFLOW.
+    char body[512], line[640];
+    va_list ap;
+    va_start(ap, fmt);
+    FormatDiagLineVa(body, sizeof(body), line, sizeof(line), "CRASH", fmt, ap);
+    va_end(ap);
+    WriteRawBlock(line, strlen(line), true);
+    NotifyPrintfTestSink("CRASH", body);
 }
 
 void DiagLog_Printf(const char* category, const char* fmt, ...)
@@ -319,125 +359,352 @@ static const char* FramePhaseName(int phase)
     }
 }
 
-static LONG WINAPI DiagVectoredExceptionHandler(PEXCEPTION_POINTERS ep)
+static volatile LONG g_frameThreadId = 0;
+static volatile LONG g_crashNetSent = 0;
+static volatile LONG g_vehCapLogged = 0;
+
+static __declspec(noinline) void FlushAndCopyLastCrashLog(DWORD code, bool isFatalPath)
 {
-    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord || t_safeSehDepth > 0)
-        return EXCEPTION_CONTINUE_SEARCH;
-
-    static thread_local bool t_inVeh = false;
-    if (t_inVeh)
-        return EXCEPTION_CONTINUE_SEARCH;
-
-    DWORD code = ep->ExceptionRecord->ExceptionCode;
-    // Ignore benign / C++ / debugger / thread-naming exceptions unless fatal
-    if (code != EXCEPTION_ACCESS_VIOLATION &&
-        code != EXCEPTION_ILLEGAL_INSTRUCTION &&
-        code != EXCEPTION_STACK_OVERFLOW &&
-        code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
-        code != EXCEPTION_PRIV_INSTRUCTION &&
-        code != EXCEPTION_IN_PAGE_ERROR &&
-        code != EXCEPTION_ARRAY_BOUNDS_EXCEEDED &&
-        code != 0xC0000374UL /* STATUS_HEAP_CORRUPTION */ &&
-        code != 0xC0000409UL /* STATUS_STACK_BUFFER_OVERRUN */) {
-        return EXCEPTION_CONTINUE_SEARCH;
+    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(g_hDiagFile);
+    }
+    if (!isFatalPath) {
+        return;
     }
 
-    struct VehGuard {
-        bool& flag;
-        ~VehGuard() { flag = false; }
-    };
-    t_inVeh = true;
-    VehGuard vehGuard{ t_inVeh };
+    const bool unsafeForHeapOrNet = (code == 0xC0000374UL ||
+                                     code == EXCEPTION_STACK_OVERFLOW ||
+                                     code == 0xC0000409UL);
+    const DWORD frameTid = (DWORD)InterlockedCompareExchange(&g_frameThreadId, 0, 0);
+    const bool isFrameThread = (frameTid != 0 && GetCurrentThreadId() == frameTid);
 
-    static DWORD s_vehLogCount = 0;
-    if (InterlockedIncrement(&s_vehLogCount) > 20) {
-        return EXCEPTION_CONTINUE_SEARCH;
+    bool copyOk = false;
+    if (g_gameDir[0] && g_diagFilePath[0]) {
+        char crashLogPath[MAX_PATH] = {};
+        _snprintf_s(crashLogPath, sizeof(crashLogPath), _TRUNCATE, "%s\\RepublicMP_LastCrash.log", g_gameDir);
+        copyOk = (CopyFileA(g_diagFilePath, crashLogPath, FALSE) != FALSE);
     }
 
-    char faultSym[256] = {};
-    FormatAddressModule((uintptr_t)ep->ExceptionRecord->ExceptionAddress, faultSym, sizeof(faultSym));
-
-    CONTEXT* c = ep->ContextRecord;
-    DiagLog_Printf("CRASH", "=================================================================");
-    DiagLog_Printf("CRASH", "EXCEPTION 0x%08lX at %s", (unsigned long)code, faultSym);
-    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
-        const char* op = (ep->ExceptionRecord->ExceptionInformation[0] == 0) ? "READ" :
-                         (ep->ExceptionRecord->ExceptionInformation[0] == 1) ? "WRITE" : "EXEC";
-        DiagLog_Printf("CRASH", "Access Violation: %s at address 0x%p",
-                       op, (void*)ep->ExceptionRecord->ExceptionInformation[1]);
+    bool netSent = false;
+    if (!unsafeForHeapOrNet && !SaveSync_IsHostRole() && LockstepNet_IsConnected() &&
+        TwoStates_GetSendClientLogs() &&
+        InterlockedCompareExchange(&g_crashNetSent, 1, 0) == 0) {
+        try {
+            LockstepNet_SendClientLogs("CRASH");
+            netSent = true;
+            if (isFrameThread) {
+                for (int i = 0; i < 16; ++i) {
+                    SteamP2P_FrameTick();
+                    Sleep(25);
+                }
+            }
+        } catch (...) {
+        }
     }
+
+    DiagLog_CrashPrintf("[CRASH_FLUSH] copyOk=%d netSent=%d unsafeCode=%d isFrameThread=%d code=0x%08lX",
+                        copyOk ? 1 : 0, netSent ? 1 : 0, unsafeForHeapOrNet ? 1 : 0,
+                        isFrameThread ? 1 : 0, (unsigned long)code);
+    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(g_hDiagFile);
+    }
+}
+
+static void LogCrashFrameContext()
+{
     DeterminismDiagInfo dinfo = {};
     Determinism_GetDiagInfo(&dinfo);
     HeldFrameDiagStats hf = {};
     HeldFrame_GetDiagStats(&hf);
     VehicleSoftSyncDiagStats vss = {};
     VehicleSoftSync_GetDiagStats(&vss);
-    DiagLog_Printf("CRASH", "FrameContext: SimTick=%llu | Beats=%llu | Phase=%d(%s) | StepFrame=%d | TickDebt=%.3f | SubTickAlpha=%.3f",
-                   Determinism_StepCount(), dinfo.frameBeats, dinfo.framePhase, FramePhaseName(dinfo.framePhase),
-                   (int)dinfo.isStepFrame, dinfo.tickDebt, dinfo.subTickAlpha);
-    DiagLog_Printf("CRASH", "HeldFrameCtx: InHeldDraw=%d | Drawn=%llu | TrackedVeh=%u | LastTargets=%u | LastInterp=%u | LastAlpha=%.3f | Fallbacks=%llu | RestoreRefusals=%llu",
-                   (int)hf.inHeldDraw, hf.heldFramesDrawn, hf.trackedVehicles, hf.lastTargetsCount,
-                   hf.lastInterpolatedCount, hf.lastAlpha, hf.guardFallbacks, hf.restoreRefusals);
-    DiagLog_Printf("CRASH", "SoftSyncCtx : Sent=%llu | Applied=%llu | ImmSweeps=%llu | VehSynced=%llu | Blended=%llu | Snapped=%llu | CargoFixed=%llu | BldStorageFixed=%llu | MaxDrift=%.2fm/%.2fm",
-                   vss.batchesSent, vss.batchesApplied, vss.immediateSweeps, vss.vehiclesSynced,
-                   vss.posBlended, vss.posSnapped, vss.cargoUpdated, vss.bldStorageUpdated, vss.lastMaxDriftM, vss.allTimeMaxDriftM);
-    DiagLog_Printf("CRASH", "RAX=%016llX RBX=%016llX RCX=%016llX RDX=%016llX",
-                   c->Rax, c->Rbx, c->Rcx, c->Rdx);
-    DiagLog_Printf("CRASH", "RSI=%016llX RDI=%016llX RBP=%016llX RSP=%016llX",
-                   c->Rsi, c->Rdi, c->Rbp, c->Rsp);
-    DiagLog_Printf("CRASH", "R8 =%016llX R9 =%016llX R10=%016llX R11=%016llX",
-                   c->R8, c->R9, c->R10, c->R11);
-    DiagLog_Printf("CRASH", "R12=%016llX R13=%016llX R14=%016llX R15=%016llX",
-                   c->R12, c->R13, c->R14, c->R15);
+    DiagLog_CrashPrintf("FrameContext: SimTick=%llu | Beats=%llu | Phase=%d(%s) | StepFrame=%d | TickDebt=%.3f | SubTickAlpha=%.3f",
+                        Determinism_StepCount(), dinfo.frameBeats, dinfo.framePhase, FramePhaseName(dinfo.framePhase),
+                        (int)dinfo.isStepFrame, dinfo.tickDebt, dinfo.subTickAlpha);
+    DiagLog_CrashPrintf("HeldFrameCtx: InHeldDraw=%d | Drawn=%llu | TrackedVeh=%u | LastTargets=%u | LastInterp=%u | LastAlpha=%.3f | Fallbacks=%llu | RestoreRefusals=%llu",
+                        (int)hf.inHeldDraw, hf.heldFramesDrawn, hf.trackedVehicles, hf.lastTargetsCount,
+                        hf.lastInterpolatedCount, hf.lastAlpha, hf.guardFallbacks, hf.restoreRefusals);
+    DiagLog_CrashPrintf("SoftSyncCtx : Sent=%llu | Applied=%llu | ImmSweeps=%llu | VehSynced=%llu | Blended=%llu | Snapped=%llu | CargoFixed=%llu | BldStorageFixed=%llu | MaxDrift=%.2fm/%.2fm",
+                        vss.batchesSent, vss.batchesApplied, vss.immediateSweeps, vss.vehiclesSynced,
+                        vss.posBlended, vss.posSnapped, vss.cargoUpdated, vss.bldStorageUpdated, vss.lastMaxDriftM, vss.allTimeMaxDriftM);
+}
 
-    // Walk stack pointers cleanly to find code return addresses
-    static constexpr DWORD kReadableProtMask =
-        PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    uintptr_t* sp = (uintptr_t*)c->Rsp;
-    int printed = 0;
-    for (int i = 0; i < 64 && printed < 16; ++i) {
-        const uintptr_t addr = (uintptr_t)(sp + i);
-        MEMORY_BASIC_INFORMATION mbi = {};
-        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) break;
-        if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
-            (mbi.Protect & kReadableProtMask) == 0) {
-            break;
+typedef void (*DiagCrashTestSinkFn)(const char* sourceTag, unsigned long code, uintptr_t addr, void* ctx);
+static DiagCrashTestSinkFn g_crashTestSink = nullptr;
+static void* g_crashTestSinkCtx = nullptr;
+
+// Isolated noinline helper keeps stack-walk locals (mbi + sym[256]) out of the prologue on EXCEPTION_STACK_OVERFLOW.
+static __declspec(noinline) void LogCrashStackWalkGuarded(uintptr_t rsp)
+{
+    __try {
+        static constexpr DWORD kReadableProtMask =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        const uintptr_t* sp = (const uintptr_t*)rsp;
+        int printed = 0;
+        for (int i = 0; i < 64 && printed < 16; ++i) {
+            const uintptr_t addr = (uintptr_t)(sp + i);
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) break;
+            if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+                (mbi.Protect & kReadableProtMask) == 0) {
+                break;
+            }
+            const uintptr_t regionStart = (uintptr_t)mbi.BaseAddress;
+            const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+            if (addr < regionStart || addr + sizeof(uintptr_t) > regionEnd) break;
+            uintptr_t val = 0;
+            if (!SafeMemcpyPod(&val, (const void*)addr, sizeof(val))) break;
+            HMODULE hMod = nullptr;
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)val, &hMod) && hMod) {
+                char sym[256] = {};
+                FormatAddressModule(val, sym, sizeof(sym));
+                DiagLog_CrashPrintf("  Stack[%02d] RSP+0x%03X -> %s", printed, i * 8, sym);
+                printed++;
+            }
         }
-        const uintptr_t regionStart = (uintptr_t)mbi.BaseAddress;
-        const uintptr_t regionEnd = regionStart + mbi.RegionSize;
-        if (addr < regionStart || addr + sizeof(uintptr_t) > regionEnd) break;
-        uintptr_t val = 0;
-        if (!SafeMemcpyPod(&val, (const void*)addr, sizeof(val))) break;
-        HMODULE hMod = nullptr;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               (LPCSTR)val, &hMod) && hMod) {
-            char sym[256] = {};
-            FormatAddressModule(val, sym, sizeof(sym));
-            DiagLog_Printf("CRASH", "  Stack[%02d] RSP+0x%03X -> %s", printed, i * 8, sym);
-            printed++;
-        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    DiagLog_Printf("CRASH", "=================================================================");
-    if (g_gameDir[0] && g_diagFilePath[0]) {
-        if (g_hDiagFile != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(g_hDiagFile);
+}
+
+static __declspec(noinline) void LogExceptionBodyGuarded(PEXCEPTION_POINTERS ep, const char* sourceTag)
+{
+    __try {
+        const DWORD code = ep->ExceptionRecord->ExceptionCode;
+        char faultSym[256] = {};
+        FormatAddressModule((uintptr_t)ep->ExceptionRecord->ExceptionAddress, faultSym, sizeof(faultSym));
+
+        const CONTEXT* c = ep->ContextRecord;
+        DiagLog_CrashPrintf("=================================================================");
+        DiagLog_CrashPrintf("[%s] EXCEPTION 0x%08lX at %s", sourceTag ? sourceTag : "VEH", (unsigned long)code, faultSym);
+        if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+            const char* op = (ep->ExceptionRecord->ExceptionInformation[0] == 0) ? "READ" :
+                             (ep->ExceptionRecord->ExceptionInformation[0] == 1) ? "WRITE" : "EXEC";
+            DiagLog_CrashPrintf("Access Violation: %s at address 0x%p",
+                                op, (void*)ep->ExceptionRecord->ExceptionInformation[1]);
         }
-        char crashLogPath[MAX_PATH] = {};
-        _snprintf_s(crashLogPath, sizeof(crashLogPath), _TRUNCATE, "%s\\RepublicMP_LastCrash.log", g_gameDir);
-        CopyFileA(g_diagFilePath, crashLogPath, FALSE);
+        LogCrashFrameContext();
+        DiagLog_CrashPrintf("RAX=%016llX RBX=%016llX RCX=%016llX RDX=%016llX",
+                            c->Rax, c->Rbx, c->Rcx, c->Rdx);
+        DiagLog_CrashPrintf("RSI=%016llX RDI=%016llX RBP=%016llX RSP=%016llX",
+                            c->Rsi, c->Rdi, c->Rbp, c->Rsp);
+        DiagLog_CrashPrintf("R8 =%016llX R9 =%016llX R10=%016llX R11=%016llX",
+                            c->R8, c->R9, c->R10, c->R11);
+        DiagLog_CrashPrintf("R12=%016llX R13=%016llX R14=%016llX R15=%016llX",
+                            c->R12, c->R13, c->R14, c->R15);
+        if (code != EXCEPTION_STACK_OVERFLOW) {
+            LogCrashStackWalkGuarded((uintptr_t)c->Rsp);
+        }
+        DiagLog_CrashPrintf("=================================================================");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    const bool unsafeForHeapOrNet = (code == 0xC0000374UL ||
-                                     code == EXCEPTION_STACK_OVERFLOW ||
-                                     code == 0xC0000409UL);
-    if (!unsafeForHeapOrNet && !SaveSync_IsHostRole() && LockstepNet_IsConnected() && TwoStates_GetSendClientLogs()) {
-        LockstepNet_SendClientLogs("CRASH");
-        for (int i = 0; i < 16; ++i) {
-            SteamP2P_FrameTick();
-            Sleep(25);
+}
+
+static void LogExceptionRecordAndStack(PEXCEPTION_POINTERS ep, const char* sourceTag, bool isFatalPath)
+{
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (g_crashTestSink) {
+        g_crashTestSink(sourceTag ? sourceTag : "VEH", (unsigned long)code,
+                        (uintptr_t)ep->ExceptionRecord->ExceptionAddress, g_crashTestSinkCtx);
+        return;
+    }
+
+    LogExceptionBodyGuarded(ep, sourceTag);
+    FlushAndCopyLastCrashLog(code, isFatalPath);
+}
+
+static bool IsFatalVehCode(DWORD code)
+{
+    return code == EXCEPTION_ACCESS_VIOLATION ||
+           code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+           code == EXCEPTION_STACK_OVERFLOW ||
+           code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
+           code == EXCEPTION_PRIV_INSTRUCTION ||
+           code == EXCEPTION_IN_PAGE_ERROR ||
+           code == EXCEPTION_ARRAY_BOUNDS_EXCEEDED ||
+           code == 0xC0000374UL /* STATUS_HEAP_CORRUPTION */ ||
+           code == 0xC0000409UL /* STATUS_STACK_BUFFER_OVERRUN */;
+}
+
+struct CrashDumpGuard {
+    bool& flag;
+    explicit CrashDumpGuard(bool& f) : flag(f) { flag = true; }
+    ~CrashDumpGuard() { flag = false; }
+    CrashDumpGuard(const CrashDumpGuard&) = delete;
+    CrashDumpGuard& operator=(const CrashDumpGuard&) = delete;
+};
+
+static thread_local bool t_inCrashDump = false;
+static thread_local bool t_vehLoggedValid = false;
+static thread_local DWORD t_vehLoggedCode = 0;
+static thread_local uintptr_t t_vehLoggedAddr = 0;
+static volatile LONG g_vehLogCount = 0;
+static volatile LONG g_fatalCrashLogged = 0;
+
+static void ClearVehLoggedMarker()
+{
+    t_vehLoggedValid = false;
+    t_vehLoggedCode = 0;
+    t_vehLoggedAddr = 0;
+}
+
+static bool WasExactExceptionLoggedByVeh(const EXCEPTION_RECORD* rec)
+{
+    if (!rec || !t_vehLoggedValid) return false;
+    return t_vehLoggedCode == rec->ExceptionCode &&
+           t_vehLoggedAddr == (uintptr_t)rec->ExceptionAddress;
+}
+
+static LONG WINAPI DiagVectoredExceptionHandler(PEXCEPTION_POINTERS ep)
+{
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord || t_inCrashDump)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (!IsFatalVehCode(code))
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    // Clear any prior VEH marker BEFORE skip checks so UEF never misidentifies a skipped fault as logged.
+    ClearVehLoggedMarker();
+
+    if (t_safeSehDepth > 0)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedCompareExchange(&g_fatalCrashLogged, 0, 0) != 0)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedCompareExchange(&g_vehLogCount, 0, 0) >= 20 || InterlockedIncrement(&g_vehLogCount) > 20) {
+        if (InterlockedCompareExchange(&g_vehCapLogged, 1, 0) == 0) {
+            DiagLog_CrashPrintf("[VEH] cap_reached=20 further_veh_suppressed=1");
         }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    CrashDumpGuard dumpGuard(t_inCrashDump);
+    try {
+        LogExceptionRecordAndStack(ep, "VEH", false);
+        t_vehLoggedCode = code;
+        t_vehLoggedAddr = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+        t_vehLoggedValid = true;
+    } catch (...) {
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LONG WINAPI DiagUnhandledExceptionFilter(PEXCEPTION_POINTERS ep)
+{
+    if (ep && ep->ExceptionRecord && ep->ContextRecord && !t_inCrashDump &&
+        InterlockedCompareExchange(&g_fatalCrashLogged, 1, 0) == 0) {
+        const bool alreadyLoggedByVeh = WasExactExceptionLoggedByVeh(ep->ExceptionRecord);
+        ClearVehLoggedMarker();
+        CrashDumpGuard dumpGuard(t_inCrashDump);
+        try {
+            if (!alreadyLoggedByVeh) {
+                LogExceptionRecordAndStack(ep, "UEF", true);
+            } else if (!g_crashTestSink) {
+                FlushAndCopyLastCrashLog(ep->ExceptionRecord->ExceptionCode, true);
+            }
+        } catch (...) {
+        }
+    }
+    return (g_prevUef && ep) ? g_prevUef(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void RunTerminateDumpBody() noexcept
+{
+    if (t_inCrashDump || InterlockedCompareExchange(&g_fatalCrashLogged, 1, 0) != 0)
+        return;
+    ClearVehLoggedMarker();
+    CrashDumpGuard dumpGuard(t_inCrashDump);
+    try {
+        if (g_crashTestSink) {
+            g_crashTestSink("TERMINATE", 0xE06D7363UL, 0, g_crashTestSinkCtx);
+            return;
+        }
+        DiagLog_CrashPrintf("=================================================================");
+        DiagLog_CrashPrintf("[TERMINATE] std::terminate invoked (uncaught C++ exception or noexcept violation)");
+        LogCrashFrameContext();
+        void* frames[20] = {};
+        const USHORT nFrames = RtlCaptureStackBackTrace(0, 20, frames, nullptr);
+        for (USHORT i = 0; i < nFrames; ++i) {
+            char sym[256] = {};
+            FormatAddressModule((uintptr_t)frames[i], sym, sizeof(sym));
+            DiagLog_CrashPrintf("  Backtrace[%02u] -> %s", (unsigned)i, sym);
+        }
+        DiagLog_CrashPrintf("=================================================================");
+        FlushAndCopyLastCrashLog(0xE06D7363UL, true);
+    } catch (...) {
+        // Never allow an exception (e.g. std::bad_alloc during OOM) to escape std::terminate.
+    }
+}
+
+static void DiagTerminateHandler()
+{
+    RunTerminateDumpBody();
+    if (g_prevTerminate) {
+        g_prevTerminate();
+    }
+    std::abort();
+}
+
+void DiagLog_ResetCrashHandlersForTest(void)
+{
+    g_crashTestSink = nullptr;
+    g_crashTestSinkCtx = nullptr;
+    t_inCrashDump = false;
+    ClearVehLoggedMarker();
+    InterlockedExchange(&g_vehLogCount, 0);
+    InterlockedExchange(&g_vehCapLogged, 0);
+    InterlockedExchange(&g_fatalCrashLogged, 0);
+    InterlockedExchange(&g_crashNetSent, 0);
+    InterlockedExchange(&g_frameThreadId, 0);
+}
+
+void DiagLog_SetCrashTestSinkForTest(DiagCrashTestSinkFn sink, void* ctx)
+{
+    g_crashTestSink = sink;
+    g_crashTestSinkCtx = ctx;
+}
+
+void DiagLog_SetVehLogCountForTest(long count)
+{
+    InterlockedExchange(&g_vehLogCount, count);
+    if (count < 20) {
+        InterlockedExchange(&g_vehCapLogged, 0);
+    }
+}
+
+long DiagLog_GetVehLogCountForTest(void)
+{
+    return InterlockedCompareExchange(&g_vehLogCount, 0, 0);
+}
+
+void DiagLog_SetFrameThreadIdForTest(unsigned long tid)
+{
+    InterlockedExchange(&g_frameThreadId, (LONG)tid);
+}
+
+long DiagLog_InvokeVehForTest(EXCEPTION_POINTERS* ep)
+{
+    return DiagVectoredExceptionHandler(ep);
+}
+
+long DiagLog_InvokeUefForTest(EXCEPTION_POINTERS* ep, LPTOP_LEVEL_EXCEPTION_FILTER prevUef)
+{
+    LPTOP_LEVEL_EXCEPTION_FILTER savedPrev = g_prevUef;
+    g_prevUef = prevUef;
+    const LONG ret = DiagUnhandledExceptionFilter(ep);
+    g_prevUef = savedPrev;
+    return ret;
+}
+
+void DiagLog_InvokeTerminateBodyForTest(void)
+{
+    RunTerminateDumpBody();
+}
+
+long DiagLog_GetFatalCrashLoggedForTest(void)
+{
+    return InterlockedCompareExchange(&g_fatalCrashLogged, 0, 0);
 }
 
 const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
@@ -486,6 +753,13 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
     if (!g_vehHandle) {
         g_vehHandle = AddVectoredExceptionHandler(1, DiagVectoredExceptionHandler);
     }
+    if (!g_fatalHooksInstalled) {
+        g_fatalHooksInstalled = true;
+        g_prevUef = SetUnhandledExceptionFilter(DiagUnhandledExceptionFilter);
+        // Note: MSVC static CRT (/MT) stores std::set_terminate per-thread; uncaught C++
+        // exceptions on worker threads still reach process-wide DiagUnhandledExceptionFilter (0xE06D7363).
+        g_prevTerminate = std::set_terminate(DiagTerminateHandler);
+    }
 
     DiagLog_Printf("INIT", "=================================================================");
     DiagLog_Printf("INIT", "RepublicMP Diagnostic Log Initialized");
@@ -494,6 +768,12 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
     DiagLog_Printf("INIT", "Process PID: %lu | Game EXE: %s",
                    (unsigned long)GetCurrentProcessId(), exePath);
     DiagLog_Printf("INIT", "Loader baseDir: %s", origHost && origHost->baseDir ? origHost->baseDir : "(null)");
+    DiagLog_Printf("INIT", "Crash hooks installed: veh=%d uef=%d terminate=%d prevUef=0x%p tid=%lu",
+                   g_vehHandle != nullptr ? 1 : 0,
+                   g_fatalHooksInstalled ? 1 : 0,
+                   g_fatalHooksInstalled ? 1 : 0,
+                   (void*)g_prevUef,
+                   (unsigned long)GetCurrentThreadId());
     return &g_wrappedHost;
 }
 
@@ -745,6 +1025,7 @@ static void DumpLiveSnapshot(const char* tag)
 
 void DiagLog_FrameTick(void)
 {
+    InterlockedExchange(&g_frameThreadId, (LONG)GetCurrentThreadId());
     static SessionState s_lastState = SESSION_IDLE;
     static bool s_lastWorld = false;
     static std::string s_lastErr;

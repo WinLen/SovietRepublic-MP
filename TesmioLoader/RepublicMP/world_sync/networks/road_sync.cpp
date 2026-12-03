@@ -14,6 +14,7 @@
 #include "../../session/save_sync.h"
 #include "../../ui/native_menu.h"
 #include "../../ui/lang.h"
+#include "../../core/diag_log.h"
 #include "../../core/engine_rva.h"
 #include "../../core/safe_mem.h"
 #include <intrin.h>
@@ -953,29 +954,79 @@ static void ResetManagerDragState(__int64 manager)
 }
 
 static std::unordered_map<__int64, uint8_t> g_plannedSegOwner;
+static volatile LONG g_readSegOwnerRejectLogs = 0;
+
+static void LogReadSegOwnerReject(__int64 seg, const char* reason, __int64 ownerBld, __int64 n0, __int64 n1)
+{
+    if (InterlockedIncrement(&g_readSegOwnerRejectLogs) <= 16) {
+        DiagLog_Printf("WARN", "[ROAD_SYNC] read_seg_owner_reject seg=%llX reason=%s ownerBld=%llX n0=%llX n1=%llX",
+                       (unsigned long long)seg, reason,
+                       (unsigned long long)ownerBld, (unsigned long long)n0, (unsigned long long)n1);
+    }
+}
 
 static bool ReadSegOwnerCoords(__int64 seg, float* outX, float* outZ)
 {
-    if (!seg) return false;
-    __try {
-        __int64 ownerBld = *(__int64*)(seg + SEG_OWNER_OFFSET);
-        if (IsPointerLikeX64((uintptr_t)ownerBld)) {
-            *outX = *(const float*)(ownerBld + BUILDING_POS_OFFSET);
-            *outZ = *(const float*)(ownerBld + BUILDING_POS_OFFSET + 8);
-            return true;
-        }
-        __int64 n0 = *(__int64*)(seg + SEG_NODE0_OFFSET);
-        __int64 n1 = *(__int64*)(seg + SEG_NODE1_OFFSET);
-        if (n0 && n1) {
-            const float* p0 = (const float*)(n0 + NODE_POS_OFFSET);
-            const float* p1 = (const float*)(n1 + NODE_POS_OFFSET);
-            *outX = 0.5f * (p0[0] + p1[0]);
-            *outZ = 0.5f * (p0[2] + p1[2]);
-            return true;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (!outX || !outZ) return false;
+    if (!IsPointerLikeX64((uintptr_t)seg)) {
+        LogReadSegOwnerReject(seg, "bad_seg", 0, 0, 0);
+        return false;
     }
+    __int64 ownerBld = 0;
+    bool sawBadOwner = false;
+    bool sawNonFinite = false;
+    if (SafeReadPod((const void*)(seg + SEG_OWNER_OFFSET), &ownerBld) && ownerBld != 0) {
+        if (IsPointerLikeX64((uintptr_t)ownerBld)) {
+            float bx = 0.0f, bz = 0.0f;
+            if (SafeReadPod((const void*)(ownerBld + BUILDING_POS_OFFSET), &bx) &&
+                SafeReadPod((const void*)(ownerBld + BUILDING_POS_OFFSET + 8), &bz)) {
+                if (isfinite(bx) && isfinite(bz)) {
+                    *outX = bx;
+                    *outZ = bz;
+                    return true;
+                }
+                sawNonFinite = true;
+            } else {
+                sawBadOwner = true;
+            }
+        } else {
+            sawBadOwner = true;
+        }
+    }
+    __int64 n0 = 0, n1 = 0;
+    if (SafeReadPod((const void*)(seg + SEG_NODE0_OFFSET), &n0) &&
+        SafeReadPod((const void*)(seg + SEG_NODE1_OFFSET), &n1) &&
+        IsPointerLikeX64((uintptr_t)n0) && IsPointerLikeX64((uintptr_t)n1)) {
+        float p0[3] = {}, p1[3] = {};
+        if (SafeMemcpyPod(p0, (const void*)(n0 + NODE_POS_OFFSET), sizeof(p0)) &&
+            SafeMemcpyPod(p1, (const void*)(n1 + NODE_POS_OFFSET), sizeof(p1))) {
+            if (isfinite(p0[0]) && isfinite(p0[2]) && isfinite(p1[0]) && isfinite(p1[2])) {
+                *outX = 0.5f * (p0[0] + p1[0]);
+                *outZ = 0.5f * (p0[2] + p1[2]);
+                return true;
+            }
+            LogReadSegOwnerReject(seg, "nonfinite", ownerBld, n0, n1);
+            return false;
+        }
+    }
+    const char* reason = sawNonFinite ? "nonfinite" : (sawBadOwner ? "bad_owner" : "bad_nodes");
+    LogReadSegOwnerReject(seg, reason, ownerBld, n0, n1);
     return false;
+}
+
+bool RoadSync_ReadSegOwnerCoordsForTest(__int64 seg, float* outX, float* outZ)
+{
+    return ReadSegOwnerCoords(seg, outX, outZ);
+}
+
+void RoadSync_RegisterPlannedSegmentOwner(__int64 seg, int owner)
+{
+    if (!seg || (owner != 1 && owner != 2)) return;
+    g_plannedSegOwner[seg] = (uint8_t)owner;
+    float mx = 0.0f, mz = 0.0f;
+    if (ReadSegOwnerCoords(seg, &mx, &mz)) {
+        TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(mx, mz), owner);
+    }
 }
 
 void RoadSync_SetPlannedSegmentOwnerForTest(__int64 seg, int owner)
@@ -1002,6 +1053,7 @@ int RoadSync_GetPlannedSegmentOwner(__int64 seg)
 void RoadSync_ClearPlannedSegments()
 {
     g_plannedSegOwner.clear();
+    InterlockedExchange(&g_readSegOwnerRejectLogs, 0);
 }
 
 static void SnapshotManagerSegments(__int64 manager, std::vector<__int64>& out)
@@ -1032,10 +1084,7 @@ static void TagNewManagerSegments(__int64 manager, const std::vector<__int64>& b
             if (oldSeg == seg) { existed = true; break; }
         }
         if (!existed) {
-            g_plannedSegOwner[seg] = (uint8_t)owner;
-            float mx = 0.0f, mz = 0.0f;
-            if (ReadSegOwnerCoords(seg, &mx, &mz))
-                TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(mx, mz), owner);
+            RoadSync_RegisterPlannedSegmentOwner(seg, owner);
         }
     }
 }

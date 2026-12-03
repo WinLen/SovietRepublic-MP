@@ -1888,6 +1888,9 @@ static_assert(WORLD_BLD_COUNT_LIMIT_VEC_PTR_OFFSET == 0x0080u &&
 #ifndef RVA_OPERATOR_NEW
 #define RVA_OPERATOR_NEW                     0x890C14u // void* __fastcall(size_t bytes)
 #endif
+#ifndef RVA_STD_DEALLOCATE
+#define RVA_STD_DEALLOCATE                   0x001A90u // void __fastcall(void* ptr, size_t count, size_t elemSize) std::_Deallocate
+#endif
 #ifndef RVA_CARGO_RECORD_CTOR
 #define RVA_CARGO_RECORD_CTOR                0x169D80u // void* __fastcall(void* rec0x198)
 #endif
@@ -3024,8 +3027,17 @@ static_assert(WORLD_ORBIT_CLOCK_OFFSET == 0x18u &&
 #ifndef C3D_MESH_SUBMESH_ARRAY_OFFSET
 #define C3D_MESH_SUBMESH_ARRAY_OFFSET       0x58u
 #endif
+#ifndef CARGO_HALF_DTOR_RVA
+#define CARGO_HALF_DTOR_RVA                 0x124C10u // CargoHalf::~CargoHalf (frees +0xB0/+0x98/+0x80/+0x68/+0x50/+0x38/+0x08)
+#endif
+#ifndef WORLD_AUTO_SEARCH_OFFICES_OFFSET
+#define WORLD_AUTO_SEARCH_OFFICES_OFFSET    0xC838u   // BYTE autoSearchOffices read by 0x2F6960 (InitRoadConstructionSite)
+#endif
 
 static_assert(FN_UI_PLAY_SOUND_RVA == 0x422E60u &&
+              CARGO_HALF_DTOR_RVA == 0x124C10u &&
+              RVA_STD_DEALLOCATE == 0x001A90u &&
+              WORLD_AUTO_SEARCH_OFFICES_OFFSET == 0xC838u &&
               RVA_HAS_PLANE_PROPS == 0x0319A0u &&
               RVA_FIND_TAG_ID == 0x277950u &&
               VEH_TYPE_ELECTRIC_OFFSET == 0x86D0u &&

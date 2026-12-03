@@ -11,6 +11,7 @@
 
 #include "test_harness.h"
 #include "../session/smoke_world_probe.h"
+#include "../session/smoke_scenarios_world.h"
 #include "../session/smoke_driver.h"
 #include "../third_party/miniz/miniz.h"
 #include "../third_party/miniz/miniz_zip.h"
@@ -3544,6 +3545,234 @@ bool Test_SessionTransitionFixes_BudgetCameraPlanLogAndTelemetry()
 // Suite #77: Live E2E Gameplay Probe, Parity, Loan & Border Placement Refusal
 // ---------------------------------------------------------------------------
 
+extern int SmokeDriver_SyncGenerationForTest(bool inGame, bool isHost, bool twoStates);
+extern void SmokeDriver_RunGen0TickForTest(const char* profile, bool isHost, bool twoStates, unsigned long long tick);
+
+static void EarlySmokeActSink(const char* category, const char* body, void* ctx)
+{
+    if (!ctx || !category || !body) return;
+    if (strcmp(category, "SMOKE") == 0 && strstr(body, "[SMOKE_ACT]") != nullptr) {
+        static_cast<std::vector<std::string>*>(ctx)->emplace_back(body);
+    }
+}
+
+static bool SubTest_LiveE2e_EarlyGen0TicksNeverFailPending()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    SmokeDriver_SetExeBase(g_mockExeBuffer);
+
+    std::vector<std::string> smokeActs;
+    DiagLog_SetPrintfTestSinkForTest(&EarlySmokeActSink, &smokeActs);
+
+    static const char* const kProfiles[4] = { "full", "one_state", "quick", "lifecycle" };
+    static const unsigned long long kEarlyTicks[4] = { 1ULL, 2ULL, 10ULL, 34ULL };
+    for (int p = 0; p < 4; ++p) {
+        const bool twoStates = (strcmp(kProfiles[p], "one_state") != 0);
+        for (int roleIdx = 0; roleIdx < 2; ++roleIdx) {
+            const bool isHost = (roleIdx == 0);
+            SmokeDriver_ResetForTest();
+            for (int ti = 0; ti < 4; ++ti) {
+                SmokeDriver_RunGen0TickForTest(kProfiles[p], isHost, twoStates, kEarlyTicks[ti]);
+            }
+            if (strcmp(kProfiles[p], "lifecycle") != 0) {
+                SmokeDriver_RunGen0TickForTest(kProfiles[p], isHost, twoStates, 44ULL);
+            }
+        }
+    }
+
+    DiagLog_SetPrintfTestSinkForTest(nullptr, nullptr);
+    SmokeDriver_ResetForTest();
+    SmokeDriver_SetExeBase(nullptr);
+    TEST_CHECK(smokeActs.empty());
+    return true;
+}
+
+static bool SubTest_LiveE2e_SmokeDriverGenSyncIdempotency()
+{
+    SmokeDriver_ResetForTest();
+    // Repeated inGame=true calls (simulating Render + Sim thread racing) stay at generation 0
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(true, true, true) == 0);
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(true, true, true) == 0);
+
+    // Transition out of game and back in increments generation exactly once (0 -> 1)
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(false, true, true) == 0);
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(false, true, true) == 0);
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(true, true, true) == 1);
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(true, true, true) == 1);
+
+    // Second resync increments 1 -> 2 idempotently
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(false, true, true) == 1);
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(true, true, true) == 2);
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(true, true, true) == 2);
+
+    SmokeDriver_ResetForTest();
+    TEST_CHECK(SmokeDriver_SyncGenerationForTest(true, false, false) == 0);
+    SmokeDriver_ResetForTest();
+    return true;
+}
+
+static bool SubTest_LiveE2e_ParityLineAndRoadConstrSiteProbe()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    SmokeProbe_SetExeBase(g_mockExeBuffer);
+
+    // 1. SmokeProbe_FormatParityLine emits all 10 compact subsystem hashes
+    StateSummary sum = {};
+    sum.hashClock = 0x0000000000000001ULL;
+    sum.hashBuildings = 0x0000000000000002ULL;
+    sum.hashConstructions = 0x0000000000000003ULL;
+    sum.hashVehicles = 0x0000000000000004ULL;
+    sum.hashVehiclesPos = 0x0000000000000005ULL;
+    sum.hashCitizens = 0x0000000000000006ULL;
+    sum.hashLines = 0x0000000000000007ULL;
+    sum.hashLoans = 0x0000000000000008ULL;
+    sum.hashResearch = 0x0000000000000009ULL;
+    sum.hashSpace = 0x000000000000000AULL;
+    sum.hashNetworks = 0xAABBCCDDEEFF0011ULL;
+    sum.buildings = 90;
+    sum.constructions = 2;
+    sum.vehicles = 46;
+    sum.citizens = 5020;
+    sum.lines = 3;
+    sum.loans = 1;
+    sum.rub = 123456.0;
+    sum.usd = 65432.0;
+
+    const unsigned long long expectedAll = StateHash_All(sum);
+    char expectedPrefix[128] = {};
+    _snprintf_s(expectedPrefix, sizeof(expectedPrefix), _TRUNCATE,
+                "[SMOKE_PARITY] tag=AFTER_BLOCK4 role=HOST tick=852 all=%016llX", expectedAll);
+
+    char parityLine[512] = {};
+    SmokeProbe_FormatParityLine("AFTER_BLOCK4", "HOST", 852ULL, &sum, parityLine, sizeof(parityLine));
+    TEST_CHECK(strstr(parityLine, expectedPrefix) != nullptr);
+    TEST_CHECK(strstr(parityLine, "net=AABBCCDDEEFF0011") != nullptr);
+    TEST_CHECK(strstr(parityLine, "clk=0000000000000001 bldh=0000000000000002 conh=0000000000000003") != nullptr);
+    TEST_CHECK(strstr(parityLine, "vehh=0000000000000004 pos=0000000000000005 cith=0000000000000006") != nullptr);
+    TEST_CHECK(strstr(parityLine, "linh=0000000000000007 loanh=0000000000000008 rsch=0000000000000009") != nullptr);
+    TEST_CHECK(strstr(parityLine, "spc=000000000000000A") != nullptr);
+
+    // 2. SmokeProbe_CountRoadSegsNearPos + SmokeProbe_ReadRoadConstrSiteAtPos in border zone
+    std::vector<BYTE> roadMgr(0x300, 0);
+    std::vector<BYTE> node0(0x20, 0);
+    std::vector<BYTE> node1(0x20, 0);
+    std::vector<BYTE> site(0x900, 0);
+    std::vector<BYTE> seg(0x160, 0);
+
+    const float p0[3] = { 10.0f, 20.0f, 30.0f };
+    const float p1[3] = { 30.0f, 20.0f, 30.0f };
+    const float mid[3] = { 20.0f, 20.0f, 30.0f };
+    const float farPos[3] = { 500.0f, 20.0f, 500.0f };
+    memcpy(node0.data() + 4u, p0, sizeof(p0));
+    memcpy(node1.data() + 4u, p1, sizeof(p1));
+    memcpy(site.data() + OBJ_POS_OFFSET, mid, sizeof(mid));
+    site[0x608u] = 1u; // payRub
+    site[0x609u] = 0u; // payUsd
+    site[0x879u] = 1u; // autoStop (WORLD+0xC838)
+    *(BYTE**)(seg.data() + 0x20u) = node0.data();
+    *(BYTE**)(seg.data() + 0x28u) = node1.data();
+    *(BYTE**)(seg.data() + 0x138u) = site.data();
+
+    BYTE* segVec[1] = { seg.data() };
+    *(BYTE***)(roadMgr.data() + 0x2B0u) = segVec;
+    *(BYTE***)(roadMgr.data() + 0x2B8u) = segVec + 1;
+    *(BYTE**)(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+
+    double sRub[2] = { 500000.0, 400000.0 };
+    double sUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, sRub, sUsd);
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(mid[0], mid[2]), 1);
+
+    TEST_CHECK(SmokeProbe_CountRoadSegsNearPos(mid, 10.0f) == 1);
+    TEST_CHECK(SmokeProbe_CountRoadSegsNearPos(farPos, 10.0f) == 0);
+
+    SmokeRoadConstrSiteInfo siteInfo = {};
+    TEST_CHECK(SmokeProbe_ReadRoadConstrSiteAtPos(mid, 10.0f, &siteInfo));
+    TEST_CHECK(siteInfo.sitePtr == reinterpret_cast<unsigned long long>(site.data()));
+    TEST_CHECK(siteInfo.payRub == 1u && siteInfo.payUsd == 0u && siteInfo.autoStop == 1u);
+    TEST_CHECK(siteInfo.ownerSlot == 1);
+
+    // 3. Shared live-pointer, vehicle-index, and stop-count probes
+    std::vector<BYTE> mockVeh(0x1800, 0);
+    std::vector<BYTE> stopRecs(2u * VEH_STOP_RECORD_STRIDE, 0);
+    *(int*)(mockVeh.data() + VEH_ID_OFFSET) = 4242;
+    *(BYTE**)(mockVeh.data() + VEH_STOPS_LIST_OFFSET) = stopRecs.data();
+    *(BYTE**)(mockVeh.data() + VEH_STOPS_LIST_OFFSET + 8u) = stopRecs.data() + stopRecs.size();
+    BYTE* vehVec[1] = { mockVeh.data() };
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA) = vehVec;
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA + 8u) = vehVec + 1;
+
+    unsigned long long gotPtr = 0ULL;
+    int gotId = 0;
+    unsigned gotStops = 0u;
+    TEST_CHECK(SmokeProbe_ReadVehiclePtrByIndex(0, &gotPtr, &gotId));
+    TEST_CHECK(gotPtr == reinterpret_cast<unsigned long long>(mockVeh.data()) && gotId == 4242);
+    TEST_CHECK(SmokeProbe_IsObjectPtrLiveWithId(g_mockExeBuffer, VEC_VEHICLES_BEGIN_RVA, VEH_ID_OFFSET, gotPtr, 4242));
+    TEST_CHECK(!SmokeProbe_IsObjectPtrLiveWithId(g_mockExeBuffer, VEC_VEHICLES_BEGIN_RVA, VEH_ID_OFFSET, gotPtr, 9999));
+    TEST_CHECK(SmokeProbe_ReadVehicleStopCount(gotPtr, &gotStops) && gotStops == 2u);
+
+    *(BYTE**)(world + WORLD_ROAD_MANAGER_OFFSET) = nullptr;
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA) = nullptr;
+    *(BYTE***)(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA + 8u) = nullptr;
+    SmokeProbe_SetExeBase(nullptr);
+    TwoStates_OnSessionEnded();
+    return true;
+}
+
+static bool SubTest_LiveE2e_WorldHelpersRespectScheduleAndFlags()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    SmokeProbe_SetExeBase(g_mockExeBuffer);
+    SmokeWorld_SetExeBase(g_mockExeBuffer);
+
+    SmokeWorldScenarios ws = {};
+    SmokeWorld_Reset(&ws);
+
+    // 1. SmokeWorld_TickTerrainBrush respects startTick parameter (no hardcoded 820/845)
+    SmokeWorld_TickTerrainBrush(&ws, true, 0ULL, 900ULL);
+    TEST_CHECK(ws.terrainBrushPhase == SW_PENDING);
+    SmokeWorld_TickTerrainBrush(&ws, true, 500ULL, 499ULL);
+    TEST_CHECK(ws.terrainBrushPhase == SW_PENDING);
+
+    // 2. SmokeWorld_SubmitPostResyncPaidSite respects submitTick (fixes quick/one_state < 980 bug)
+    SmokeWorld_SubmitPostResyncPaidSite(&ws, true, 0ULL, 999ULL);
+    TEST_CHECK(!ws.postResyncPaidSubmitted);
+    SmokeWorld_SubmitPostResyncPaidSite(&ws, true, 550ULL, 549ULL);
+    TEST_CHECK(!ws.postResyncPaidSubmitted);
+    SmokeWorld_SubmitPostResyncPaidSite(&ws, false, 550ULL, 560ULL);
+    TEST_CHECK(!ws.postResyncPaidSubmitted);
+    SmokeWorld_SubmitPostResyncPaidSite(&ws, true, 550ULL, 550ULL);
+    TEST_CHECK(ws.postResyncPaidSubmitted);
+    SmokeWorld_ResetPostResyncPaidSite(&ws);
+    TEST_CHECK(!ws.postResyncPaidSubmitted);
+
+    // 3. SmokeWorld_TickDemolishCleanup respects startTick & bool hasConstrBld (even at X=0)
+    Commands_SetSession(COMMANDS_HOST);
+    ws.constrStage = 5;
+    ws.hasConstrBld = true;
+    ws.constrBldPos[0] = 0.0f;
+    ws.constrBldPos[1] = 10.0f;
+    ws.constrBldPos[2] = 0.0f;
+    ws.constrBldCat = 2;
+    SmokeWorld_TickDemolishCleanup(&ws, true, 590ULL, 589ULL);
+    TEST_CHECK(ws.demolishAllPhase == SW_PENDING);
+    SmokeWorld_TickDemolishCleanup(&ws, true, 590ULL, 590ULL);
+    TEST_CHECK(ws.demolishAllPhase == SW_SUBMITTED && ws.demolishStartTick == 590ULL);
+    SmokeWorld_TickDemolishCleanup(&ws, true, 590ULL, 624ULL);
+    TEST_CHECK(ws.demolishAllPhase == SW_SUBMITTED);
+    SmokeWorld_TickDemolishCleanup(&ws, true, 590ULL, 625ULL);
+    TEST_CHECK(ws.demolishAllPhase == SW_DONE);
+
+    Commands_SetSession(COMMANDS_OFF);
+    SmokeWorld_SetExeBase(nullptr);
+    SmokeProbe_SetExeBase(nullptr);
+    return true;
+}
+
 bool Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap()
 {
     ResetMockWorldMemory();
@@ -3647,5 +3876,9 @@ bool Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap()
     SmokeProbe_LogParity("UNIT_TEST", "HOST", 1ULL);
     SmokeProbe_SetExeBase(nullptr);
     TwoStates_OnSessionEnded();
-    return true;
+
+    return SubTest_LiveE2e_SmokeDriverGenSyncIdempotency() &&
+           SubTest_LiveE2e_EarlyGen0TicksNeverFailPending() &&
+           SubTest_LiveE2e_ParityLineAndRoadConstrSiteProbe() &&
+           SubTest_LiveE2e_WorldHelpersRespectScheduleAndFlags();
 }

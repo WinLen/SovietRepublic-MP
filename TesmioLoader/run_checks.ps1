@@ -168,6 +168,7 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    world_sync\vehicles\vehicle_soft_sync.cpp ^
    world_sync\networks\road_sync.cpp ^
    save\save_zip.cpp ^
+   save\save_delta.cpp ^
    transport\network.cpp ^
    transport\lan_discovery.cpp ^
    transport\steam_p2p.cpp ^
@@ -206,7 +207,7 @@ if ($analyzeExit -ne 0 -or $warns.Count -gt 0) {
     Write-Error "MSVC /analyze failed with exit code $analyzeExit and $($warns.Count) warning(s)"
     exit 1
 }
-Write-Host "[PASS] MSVC /analyze completed cleanly across all 78 compilation units (0 warnings)." -ForegroundColor Green
+Write-Host "[PASS] MSVC /analyze completed cleanly across all 81 compilation units (0 warnings)." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host " [4/7] Running LLVM clang-tidy Static Analyzer" -ForegroundColor Cyan
@@ -261,6 +262,7 @@ cd /d "$repDir"
    session\smoke_scenarios_world.cpp ^
    session\smoke_world_probe.cpp ^
    save\save_zip.cpp ^
+   save\save_delta.cpp ^
    transport\network.cpp ^
    transport\lan_discovery.cpp ^
    transport\steam_p2p.cpp ^
@@ -314,15 +316,32 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "[PASS] ub-mode Clean Code Gate completed cleanly." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host " [6/7] Verifying Binary, IAT, Hook & Register Contracts (verify_binary_contracts.py)" -ForegroundColor Cyan
+Write-Host " [6/7] Verifying Binary, IAT, Hook & Register Contracts + Live Smoke Self-Test" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 
-& python "$tesmioDir\verify_binary_contracts.py" --self-test
+$contractArgs = @("$tesmioDir\verify_binary_contracts.py", "--self-test")
+$repoRoot = Split-Path -Parent $tesmioDir
+$exeCandidates = @(
+    $env:SOVIET64_EXE,
+    "C:\Program Files (x86)\Steam\steamapps\common\SovietRepublic\SOVIET64.exe",
+    (Join-Path $repoRoot "local\test-host\SOVIET64.exe"),
+    (Join-Path $repoRoot "local\test-client\SOVIET64.exe")
+) | Where-Object { $_ -and (Test-Path $_) }
+if ($exeCandidates.Count -gt 0) {
+    $contractArgs += @("--exe", $exeCandidates[0], "--require-exe")
+    Write-Host "[INFO] Found SOVIET64.exe ($($exeCandidates[0])) -> enabling --require-exe." -ForegroundColor Gray
+}
+& python @contractArgs
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Binary contract verification failed with exit code $LASTEXITCODE"
     exit 1
 }
-Write-Host "[PASS] Binary contract verification completed cleanly." -ForegroundColor Green
+& python "$tesmioDir\run_live_smoke.py" --self-test
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "run_live_smoke.py --self-test failed with exit code $LASTEXITCODE"
+    exit 1
+}
+Write-Host "[PASS] Binary contracts & live smoke harness self-test completed cleanly." -ForegroundColor Green
 
 if (-not $SkipAsan) {
     Write-Host "================================================================" -ForegroundColor Cyan
@@ -416,6 +435,7 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    world_sync\vehicles\vehicle_soft_sync.cpp ^
    world_sync\networks\road_sync.cpp ^
    save\save_zip.cpp ^
+   save\save_delta.cpp ^
    transport\network.cpp ^
    transport\lan_discovery.cpp ^
    transport\steam_p2p.cpp ^

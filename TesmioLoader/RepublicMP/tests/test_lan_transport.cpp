@@ -10,6 +10,9 @@
 #include "test_harness.h"
 #include "../transport/network.h"
 #include "../lockstep/lockstep_net.h"
+#include "../third_party/miniz/miniz.h"
+#include <mutex>
+#include <regex>
 
 #include "lan_m1_tests.cpp"
 #include "lan_m2_tests.cpp"
@@ -863,10 +866,2132 @@ bool SubTest_NetStress_LockstepNetConcurrency()
 
 } // namespace
 
+namespace {
+bool SubTest_NetAudit_SaveDeltaBoundariesAndFaults();
+bool SubTest_NetAudit_SaveDeltaEdgeCasesAndSecurity();
+bool SubTest_NetAudit_Protocol69SaveSyncLoopback();
+bool SubTest_NetAudit_AckPacingAndSteamP2P();
+} // namespace
+
 bool Test_NetworkFramingAndConcurrencyStress()
 {
     if (!SubTest_NetStress_AckPacedAndCoalescedSentinel()) return false;
     if (!SubTest_NetStress_FragmentedTcpFraming()) return false;
     if (!SubTest_NetStress_LockstepNetConcurrency()) return false;
+    if (!SubTest_NetAudit_SaveDeltaBoundariesAndFaults()) return false;
+    if (!SubTest_NetAudit_SaveDeltaEdgeCasesAndSecurity()) return false;
+    if (!SubTest_NetAudit_Protocol69SaveSyncLoopback()) return false;
+    if (!SubTest_NetAudit_AckPacingAndSteamP2P()) return false;
+    return true;
+}
+
+namespace {
+
+bool WriteBytesFile(const std::filesystem::path& p, const std::vector<uint8_t>& data)
+{
+    std::error_code ec;
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, p.c_str(), L"wb") != 0 || !f) return false;
+    const bool ok = data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    return ok;
+}
+
+bool ReadBytesFile(const std::filesystem::path& p, std::vector<uint8_t>& out)
+{
+    out.clear();
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, p.c_str(), L"rb") != 0 || !f) return false;
+    _fseeki64(f, 0, SEEK_END);
+    const long long sz = _ftelli64(f);
+    if (sz < 0) { fclose(f); return false; }
+    _fseeki64(f, 0, SEEK_SET);
+    out.resize(static_cast<size_t>(sz));
+    const bool ok = (sz == 0) || fread(out.data(), 1, out.size(), f) == out.size();
+    fclose(f);
+    return ok;
+}
+
+std::string TestPathToUtf8(const std::filesystem::path& p)
+{
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+bool CanEncodeWideInAnsi(const wchar_t* ws)
+{
+    BOOL usedDefault = FALSE;
+    const int needed = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, ws, -1, nullptr, 0, nullptr, &usedDefault);
+    return needed > 0 && !usedDefault;
+}
+
+std::wstring ChooseAnsiNonAsciiDirName()
+{
+    if (CanEncodeWideInAnsi(L"v1817_\u043a\u0438\u0440\u0438\u043b\u043b\u0438\u0446\u0430_\u0442\u0435\u0441\u0442")) {
+        return L"v1817_\u043a\u0438\u0440\u0438\u043b\u043b\u0438\u0446\u0430_\u0442\u0435\u0441\u0442";
+    }
+    if (CanEncodeWideInAnsi(L"v1817_\u00e4\u00f6\u00fc_test")) {
+        return L"v1817_\u00e4\u00f6\u00fc_test";
+    }
+    return L"v1817_unicode_test";
+}
+
+bool WriteSingleEntryZip(const std::filesystem::path& zipPath, const char* entryName,
+                         const void* data, size_t size)
+{
+    std::error_code ec;
+    if (zipPath.has_parent_path()) std::filesystem::create_directories(zipPath.parent_path(), ec);
+    std::filesystem::remove(zipPath, ec);
+    mz_zip_archive zip = {};
+    const std::string zipUtf8 = TestPathToUtf8(zipPath);
+    if (!mz_zip_writer_init_file_v2(&zip, zipUtf8.c_str(), 0, MZ_ZIP_FLAG_WRITE_ZIP64)) return false;
+    const bool ok = (mz_zip_writer_add_mem(&zip, entryName, data, size, MZ_DEFAULT_COMPRESSION) != 0) &&
+                    (mz_zip_writer_finalize_archive(&zip) != 0);
+    mz_zip_writer_end(&zip);
+    return ok;
+}
+
+struct RawTestRun {
+    uint8_t src = 0;
+    uint64_t off = 0;
+    uint32_t len = 0;
+};
+
+struct RawBytesBuilder {
+    std::vector<uint8_t> out;
+    void Append(const void* p, size_t n)
+    {
+        if (n > 0) out.insert(out.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+    }
+    void PutU8(uint8_t v)   { Append(&v, 1); }
+    void PutU16(uint16_t v) { Append(&v, 2); }
+    void PutU32(uint32_t v) { Append(&v, 4); }
+    void PutU64(uint64_t v) { Append(&v, 8); }
+};
+
+std::vector<uint8_t> BuildRawManifestSingleFile(uint32_t blkSize, uint32_t fileCount,
+                                                const std::string& relPath, uint64_t fileSize,
+                                                uint32_t nBlk, size_t actualHashCount)
+{
+    RawBytesBuilder b;
+    b.Append("RPMPDLT1", 8);
+    b.PutU32(blkSize);
+    b.PutU32(fileCount);
+    b.PutU16(static_cast<uint16_t>(relPath.size()));
+    b.Append(relPath.data(), relPath.size());
+    b.PutU64(fileSize);
+    b.PutU32(0u);
+    b.PutU64(0ULL);
+    b.PutU32(nBlk);
+    for (size_t i = 0; i < actualHashCount; ++i) b.PutU64(0x123456789ABCDEF0ULL + i);
+    return b.out;
+}
+
+std::vector<uint8_t> BuildRawPatchRecipeSingleFile(const std::string& relPath, uint64_t expectedSize,
+                                                   uint32_t claimedRuns,
+                                                   const std::vector<RawTestRun>& runs)
+{
+    RawBytesBuilder b;
+    b.Append("RPMPDZIP", 8);
+    b.PutU32(SAVE_DELTA_BLOCK_SIZE);
+    b.PutU32(1u);
+    b.PutU8(2u); // DELTA_OP_PATCH_BLOCKS
+    b.PutU16(static_cast<uint16_t>(relPath.size()));
+    b.Append(relPath.data(), relPath.size());
+    b.PutU64(expectedSize);
+    b.PutU32(0u);
+    b.PutU64(0ULL);
+    b.PutU32(claimedRuns);
+    for (const RawTestRun& run : runs) {
+        b.PutU8(run.src);
+        b.PutU64(run.off);
+        b.PutU32(run.len);
+    }
+    return b.out;
+}
+
+std::vector<uint8_t> MakeDeterministicPattern(size_t bytes, uint32_t seed)
+{
+    std::vector<uint8_t> buf(bytes, 0u);
+    uint32_t x = seed;
+    for (size_t i = 0; i < bytes; ++i) {
+        x = x * 1664525u + 1013904223u;
+        buf[i] = static_cast<uint8_t>((x >> 16) & 0xFFu);
+    }
+    return buf;
+}
+
+bool SubTest_V1817_SaveDeltaManifestPackApplyAndFallback()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / "v1817_save_delta";
+    fs::remove_all(root, ec);
+    const fs::path baseDir = root / "base";
+    const fs::path newDir  = root / "new";
+    const fs::path outDir  = root / "out";
+    const fs::path badDir  = root / "out_bad";
+    const fs::path coldDir = root / "out_cold";
+    const fs::path deltaZip = root / "delta.zip";
+    const fs::path coldZip  = root / "cold.zip";
+
+    struct TempCleanup {
+        fs::path p;
+        ~TempCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    const auto staticTerrain = MakeDeterministicPattern(128u * 1024u, 0x101u);
+    const auto baseBuildings = MakeDeterministicPattern(512u * 1024u, 0x202u);
+    auto newBuildings = baseBuildings;
+    for (size_t i = 0; i < 128u; ++i) {
+        newBuildings[3u * SAVE_DELTA_BLOCK_SIZE + 512u + i] ^= 0x5Au;
+    }
+    const auto oldSmall = MakeDeterministicPattern(4096u, 0x303u);
+    const auto newSmall = MakeDeterministicPattern(4096u, 0x404u);
+    const auto obsolete = MakeDeterministicPattern(2048u, 0x505u);
+    const auto newScript = MakeDeterministicPattern(1024u, 0x606u);
+
+    TEST_CHECK(WriteBytesFile(baseDir / "static_terrain.bin", staticTerrain));
+    TEST_CHECK(WriteBytesFile(baseDir / "buildings.bin", baseBuildings));
+    TEST_CHECK(WriteBytesFile(baseDir / "small_state.bin", oldSmall));
+    TEST_CHECK(WriteBytesFile(baseDir / "obsolete_file.bin", obsolete));
+
+    TEST_CHECK(WriteBytesFile(newDir / "static_terrain.bin", staticTerrain));
+    TEST_CHECK(WriteBytesFile(newDir / "buildings.bin", newBuildings));
+    TEST_CHECK(WriteBytesFile(newDir / "small_state.bin", newSmall));
+    TEST_CHECK(WriteBytesFile(newDir / "extra_sub" / "new_script.ini", newScript));
+
+    std::vector<uint8_t> manifestBytes;
+    TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manifestBytes));
+    TEST_CHECK(!manifestBytes.empty() && manifestBytes.size() < SAVE_DELTA_MAX_MANIFEST);
+
+    SaveDeltaManifest manifest = {};
+    TEST_CHECK(SaveDelta_ParseManifest(manifestBytes.data(), manifestBytes.size(), &manifest));
+    TEST_CHECK(manifest.blockSize == SAVE_DELTA_BLOCK_SIZE);
+    TEST_CHECK(manifest.files.size() == 4u);
+
+    SaveDeltaStats packStats = {};
+    TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &manifest, deltaZip.string().c_str(), &packStats));
+    TEST_CHECK(packStats.usedDelta);
+    TEST_CHECK(packStats.totalFiles == 4u);
+    TEST_CHECK(packStats.skippedFiles == 1u);
+    TEST_CHECK(packStats.patchedFiles == 1u);
+    TEST_CHECK(packStats.fullFiles == 2u);
+    TEST_CHECK(packStats.reusedBytes >= 128u * 1024u + 7u * SAVE_DELTA_BLOCK_SIZE);
+    TEST_CHECK(packStats.archiveBytes > 0u && packStats.archiveBytes * 4u < packStats.rawBytes);
+
+    SaveDeltaStats applyStats = {};
+    TEST_CHECK(SaveDelta_ApplyZip(deltaZip.string().c_str(), baseDir.string().c_str(),
+                                  outDir.string().c_str(), &applyStats));
+    TEST_CHECK(applyStats.usedDelta);
+    TEST_CHECK(applyStats.archiveBytes == packStats.archiveBytes && applyStats.archiveBytes > 0u);
+    TEST_CHECK(!fs::exists(outDir / "obsolete_file.bin", ec));
+
+    const char* kRelFiles[4] = {
+        "static_terrain.bin", "buildings.bin", "small_state.bin", "extra_sub/new_script.ini"
+    };
+    for (const char* rel : kRelFiles) {
+        std::vector<uint8_t> expBuf, gotBuf;
+        TEST_CHECK(ReadBytesFile(newDir / rel, expBuf));
+        TEST_CHECK(ReadBytesFile(outDir / rel, gotBuf));
+        TEST_CHECK(expBuf == gotBuf);
+    }
+
+    // Corrupt 1 byte in baseDir's reused block #0 -> CRC32 + FNV1a-64 MUST reject and clean out badDir!
+    auto corruptedBase = baseBuildings;
+    corruptedBase[17] ^= 0xFFu;
+    TEST_CHECK(WriteBytesFile(baseDir / "buildings.bin", corruptedBase));
+    SaveDeltaStats badStats = {};
+    TEST_CHECK(!SaveDelta_ApplyZip(deltaZip.string().c_str(), baseDir.string().c_str(),
+                                   badDir.string().c_str(), &badStats));
+    TEST_CHECK(!fs::exists(badDir / "buildings.bin", ec));
+
+    // Cold join fallback (empty/null manifest -> standard full ZIP)
+    SaveDeltaStats coldPack = {}, coldApply = {};
+    TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), nullptr, coldZip.string().c_str(), &coldPack));
+    TEST_CHECK(!coldPack.usedDelta);
+    TEST_CHECK(coldPack.archiveBytes > 0u);
+    TEST_CHECK(SaveDelta_ApplyZip(coldZip.string().c_str(), "", coldDir.string().c_str(), &coldApply));
+    TEST_CHECK(!coldApply.usedDelta);
+    TEST_CHECK(coldApply.archiveBytes == coldPack.archiveBytes);
+    std::vector<uint8_t> coldExp, coldGot;
+    TEST_CHECK(ReadBytesFile(newDir / "buildings.bin", coldExp));
+    TEST_CHECK(ReadBytesFile(coldDir / "buildings.bin", coldGot));
+    TEST_CHECK(coldExp == coldGot);
+    return true;
+}
+
+bool SubTest_V1817_SaveDeltaCyrillicAndUnicodePaths()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / ChooseAnsiNonAsciiDirName();
+    fs::remove_all(root, ec);
+    struct TempCleanup {
+        fs::path p;
+        ~TempCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    const bool ansiCyrillic = CanEncodeWideInAnsi(L"\u0431\u0430\u0437\u0430");
+    const fs::path baseDir  = root / (ansiCyrillic ? L"\u0431\u0430\u0437\u0430" : L"base");
+    const fs::path newDir   = root / (ansiCyrillic ? L"\u043d\u043e\u0432\u044b\u0439" : L"new");
+    const fs::path outDir   = root / (ansiCyrillic ? L"\u0432\u044b\u0445\u043e\u0434_\u0434\u0435\u043b\u044c\u0442\u0430" : L"out_delta");
+    const fs::path coldDir  = root / (ansiCyrillic ? L"\u0432\u044b\u0445\u043e\u0434_\u043f\u043e\u043b\u043d\u044b\u0439" : L"out_cold");
+    const fs::path deltaZip = root / (ansiCyrillic ? L"\u0434\u0435\u043b\u044c\u0442\u0430.zip" : L"delta.zip");
+    const fs::path coldZip  = root / (ansiCyrillic ? L"\u043f\u043e\u043b\u043d\u044b\u0439.zip" : L"cold.zip");
+
+    const fs::path relStatic = fs::path(L"\u041a\u043e\u043e\u043f\u0435\u0440\u0430\u0442\u0438\u0432") / L"\u043a\u0430\u0440\u0442\u0430.bin";
+    const fs::path relPatch  = fs::path(L"\u041a\u043e\u043e\u043f\u0435\u0440\u0430\u0442\u0438\u0432") / L"\u0437\u0434\u0430\u043d\u0438\u044f_\u21161.bin";
+    const fs::path relSym    = fs::path(L"\u041f\u0430\u043f\u043a\u0430_\u2605") / L"\u0437\u043d\u0430\u043a\u0438_\u262d.txt";
+
+    const auto staticData = MakeDeterministicPattern(32768u, 0xA11u);
+    const auto basePatchData = MakeDeterministicPattern(6u * SAVE_DELTA_BLOCK_SIZE + 91u, 0xB22u);
+    auto newPatchData = basePatchData;
+    for (size_t i = 0; i < 64u; ++i) newPatchData[2u * SAVE_DELTA_BLOCK_SIZE + 100u + i] ^= 0x3Cu;
+    const auto symData = MakeDeterministicPattern(2048u, 0xC33u);
+
+    TEST_CHECK(WriteBytesFile(baseDir / relStatic, staticData));
+    TEST_CHECK(WriteBytesFile(baseDir / relPatch, basePatchData));
+    TEST_CHECK(WriteBytesFile(newDir / relStatic, staticData));
+    TEST_CHECK(WriteBytesFile(newDir / relPatch, newPatchData));
+    TEST_CHECK(WriteBytesFile(newDir / relSym, symData));
+
+    std::vector<uint8_t> manifestBytes;
+    TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manifestBytes));
+    TEST_CHECK(!manifestBytes.empty());
+    SaveDeltaManifest manifest = {};
+    TEST_CHECK(SaveDelta_ParseManifest(manifestBytes.data(), manifestBytes.size(), &manifest));
+    TEST_CHECK(manifest.files.size() == 2u);
+
+    SaveDeltaStats packStats = {}, applyStats = {};
+    TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &manifest, deltaZip.string().c_str(), &packStats));
+    TEST_CHECK(packStats.usedDelta && packStats.skippedFiles == 1u && packStats.patchedFiles == 1u && packStats.fullFiles == 1u);
+    TEST_CHECK(packStats.archiveBytes > 0u);
+
+    TEST_CHECK(SaveDelta_ApplyZip(deltaZip.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &applyStats));
+    TEST_CHECK(applyStats.usedDelta && applyStats.archiveBytes == packStats.archiveBytes);
+
+    std::vector<uint8_t> gotStatic, gotPatch, gotSym;
+    TEST_CHECK(ReadBytesFile(outDir / relStatic, gotStatic) && gotStatic == staticData);
+    TEST_CHECK(ReadBytesFile(outDir / relPatch, gotPatch) && gotPatch == newPatchData);
+    TEST_CHECK(ReadBytesFile(outDir / relSym, gotSym) && gotSym == symData);
+
+    // Cold fallback on Cyrillic root path (verifies P0-1 cold-join path safety)
+    SaveDeltaStats coldPack = {}, coldApply = {};
+    TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), nullptr, coldZip.string().c_str(), &coldPack));
+    TEST_CHECK(!coldPack.usedDelta && coldPack.archiveBytes > 0u);
+    TEST_CHECK(SaveDelta_ApplyZip(coldZip.string().c_str(), "", coldDir.string().c_str(), &coldApply));
+    TEST_CHECK(!coldApply.usedDelta && coldApply.archiveBytes == coldPack.archiveBytes);
+    std::vector<uint8_t> coldGot;
+    TEST_CHECK(ReadBytesFile(coldDir / relPatch, coldGot) && coldGot == newPatchData);
+    TEST_CHECK(ReadBytesFile(coldDir / relSym, coldGot) && coldGot == symData);
+    return true;
+}
+
+bool SubTest_V1817_SaveDeltaPartialGrowShrinkAbortAndStrictFallback()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / "v1817_delta_edge_cases";
+    fs::remove_all(root, ec);
+    struct TempCleanup {
+        fs::path p;
+        ~TempCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    const fs::path baseDir = root / "base";
+    const fs::path newDir  = root / "new";
+    const fs::path outDir  = root / "out";
+    const fs::path zipPath = root / "edges.zip";
+
+    // 1. Partial final block unchanged (middle block changed)
+    const auto basePartialKeep = MakeDeterministicPattern(6u * SAVE_DELTA_BLOCK_SIZE + 137u, 0x1111u);
+    auto newPartialKeep = basePartialKeep;
+    newPartialKeep[2u * SAVE_DELTA_BLOCK_SIZE + 5u] ^= 0xAAu;
+
+    // 2. Partial final block modified
+    const auto basePartialMod = MakeDeterministicPattern(6u * SAVE_DELTA_BLOCK_SIZE + 211u, 0x2222u);
+    auto newPartialMod = basePartialMod;
+    newPartialMod.back() ^= 0x55u;
+
+    // 3. File grow across block boundary (5*64K + 100 -> 7*64K + 250)
+    const auto baseGrow = MakeDeterministicPattern(5u * SAVE_DELTA_BLOCK_SIZE + 100u, 0x3333u);
+    auto newGrow = baseGrow;
+    const auto growTail = MakeDeterministicPattern(2u * SAVE_DELTA_BLOCK_SIZE + 150u, 0x3334u);
+    newGrow.insert(newGrow.end(), growTail.begin(), growTail.end());
+
+    // 4. File shrink to partial block (8*64K + 500 -> 5*64K + 300)
+    const auto baseShrinkPart = MakeDeterministicPattern(8u * SAVE_DELTA_BLOCK_SIZE + 500u, 0x4444u);
+    std::vector<uint8_t> newShrinkPart(baseShrinkPart.begin(), baseShrinkPart.begin() + 5u * SAVE_DELTA_BLOCK_SIZE + 300u);
+
+    // 5. File shrink to exact block prefix (8*64K + 500 -> 5*64K, 0 changed blocks)
+    const auto baseShrinkExact = MakeDeterministicPattern(8u * SAVE_DELTA_BLOCK_SIZE + 500u, 0x5555u);
+    std::vector<uint8_t> newShrinkExact(baseShrinkExact.begin(), baseShrinkExact.begin() + 5u * SAVE_DELTA_BLOCK_SIZE);
+
+    // 6. >80% early abort sandwiched between two patched files (13/16 blocks changed -> must rollback stream)
+    const auto baseAbort = MakeDeterministicPattern(16u * SAVE_DELTA_BLOCK_SIZE, 0x6666u);
+    auto newAbort = baseAbort;
+    for (size_t blk = 0; blk < 13u; ++blk) {
+        newAbort[blk * SAVE_DELTA_BLOCK_SIZE + 7u] ^= 0xFFu;
+    }
+
+    // 7. Pre-open >80% growth abort (4 blocks -> 21 blocks, guaranteed >80% diff)
+    const auto baseHugeGrow = MakeDeterministicPattern(4u * SAVE_DELTA_BLOCK_SIZE, 0x7777u);
+    auto newHugeGrow = baseHugeGrow;
+    const auto hugeTail = MakeDeterministicPattern(17u * SAVE_DELTA_BLOCK_SIZE, 0x7778u);
+    newHugeGrow.insert(newHugeGrow.end(), hugeTail.begin(), hugeTail.end());
+
+    // 8. Final patched file AFTER aborted files to verify rolled-back block stream alignment
+    const auto basePostAbort = MakeDeterministicPattern(6u * SAVE_DELTA_BLOCK_SIZE, 0x8888u);
+    auto newPostAbort = basePostAbort;
+    newPostAbort[4u * SAVE_DELTA_BLOCK_SIZE + 19u] ^= 0x7Eu;
+
+    const std::pair<const char*, const std::vector<uint8_t>*> baseFiles[] = {
+        { "a_partial_keep.bin", &basePartialKeep },
+        { "b_partial_mod.bin",  &basePartialMod },
+        { "c_grow.bin",         &baseGrow },
+        { "d_shrink_part.bin",  &baseShrinkPart },
+        { "e_shrink_exact.bin", &baseShrinkExact },
+        { "f_abort_81pct.bin",  &baseAbort },
+        { "g_abort_grow.bin",   &baseHugeGrow },
+        { "h_post_abort.bin",   &basePostAbort },
+    };
+    const std::pair<const char*, const std::vector<uint8_t>*> newFiles[] = {
+        { "a_partial_keep.bin", &newPartialKeep },
+        { "b_partial_mod.bin",  &newPartialMod },
+        { "c_grow.bin",         &newGrow },
+        { "d_shrink_part.bin",  &newShrinkPart },
+        { "e_shrink_exact.bin", &newShrinkExact },
+        { "f_abort_81pct.bin",  &newAbort },
+        { "g_abort_grow.bin",   &newHugeGrow },
+        { "h_post_abort.bin",   &newPostAbort },
+    };
+    for (const auto& kv : baseFiles) TEST_CHECK(WriteBytesFile(baseDir / kv.first, *kv.second));
+    for (const auto& kv : newFiles)  TEST_CHECK(WriteBytesFile(newDir / kv.first, *kv.second));
+
+    std::vector<uint8_t> manifestBytes;
+    TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manifestBytes));
+    SaveDeltaManifest manifest = {};
+    TEST_CHECK(SaveDelta_ParseManifest(manifestBytes.data(), manifestBytes.size(), &manifest));
+    TEST_CHECK(manifest.files.size() == 8u);
+
+    SaveDeltaStats packStats = {}, applyStats = {};
+    TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &manifest, zipPath.string().c_str(), &packStats));
+    TEST_CHECK(packStats.usedDelta);
+    TEST_CHECK(packStats.totalFiles == 8u);
+    TEST_CHECK(packStats.patchedFiles == 6u);
+    TEST_CHECK(packStats.fullFiles == 2u); // f_abort_81pct.bin & g_abort_grow.bin fell back to full!
+
+    TEST_CHECK(SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &applyStats));
+    TEST_CHECK(applyStats.usedDelta && applyStats.patchedFiles == 6u && applyStats.fullFiles == 2u);
+    TEST_CHECK(applyStats.archiveBytes == packStats.archiveBytes);
+    for (const auto& kv : newFiles) {
+        std::vector<uint8_t> got;
+        TEST_CHECK(ReadBytesFile(outDir / kv.first, got) && got == *kv.second);
+    }
+
+    // 9. Exact-prefix shrink alone (0 changed bytes -> no __republicmp_blocks.bin entry in ZIP)
+    const fs::path shrinkOnlyBase = root / "shrink_only_base";
+    const fs::path shrinkOnlyNew  = root / "shrink_only_new";
+    const fs::path shrinkOnlyOut  = root / "shrink_only_out";
+    const fs::path shrinkOnlyZip  = root / "shrink_only.zip";
+    TEST_CHECK(WriteBytesFile(shrinkOnlyBase / "only.bin", baseShrinkExact));
+    TEST_CHECK(WriteBytesFile(shrinkOnlyNew / "only.bin", newShrinkExact));
+    std::vector<uint8_t> soManBytes;
+    SaveDeltaManifest soMan = {};
+    TEST_CHECK(SaveDelta_BuildManifest(shrinkOnlyBase.string().c_str(), soManBytes));
+    TEST_CHECK(SaveDelta_ParseManifest(soManBytes.data(), soManBytes.size(), &soMan));
+    SaveDeltaStats soPack = {}, soApply = {};
+    TEST_CHECK(SaveDelta_PackZip(shrinkOnlyNew.string().c_str(), &soMan, shrinkOnlyZip.string().c_str(), &soPack));
+    TEST_CHECK(soPack.usedDelta && soPack.patchedFiles == 1u);
+    TEST_CHECK(SaveDelta_ApplyZip(shrinkOnlyZip.string().c_str(), shrinkOnlyBase.string().c_str(),
+                                  shrinkOnlyOut.string().c_str(), &soApply));
+    std::vector<uint8_t> soGot;
+    TEST_CHECK(ReadBytesFile(shrinkOnlyOut / "only.bin", soGot) && soGot == newShrinkExact);
+
+    // 10. strictAllFiles fallback: reserved filename skipped in BuildManifest, triggers cold fallback in PackZip
+    const fs::path strictBase = root / "strict_base";
+    const fs::path strictNew  = root / "strict_new";
+    const fs::path strictOut  = root / "strict_out";
+    const fs::path strictZip  = root / "strict.zip";
+    const auto normalPayload = MakeDeterministicPattern(4096u, 0x9991u);
+    const auto reservedPayload = MakeDeterministicPattern(1024u, 0x9992u);
+    TEST_CHECK(WriteBytesFile(strictBase / "normal.bin", normalPayload));
+    TEST_CHECK(WriteBytesFile(strictBase / "__republicmp_blocks.bin", reservedPayload));
+    TEST_CHECK(WriteBytesFile(strictNew / "normal.bin", normalPayload));
+    TEST_CHECK(WriteBytesFile(strictNew / "__republicmp_blocks.bin", reservedPayload));
+
+    std::vector<uint8_t> strictManBytes;
+    SaveDeltaManifest strictMan = {};
+    TEST_CHECK(SaveDelta_BuildManifest(strictBase.string().c_str(), strictManBytes));
+    TEST_CHECK(SaveDelta_ParseManifest(strictManBytes.data(), strictManBytes.size(), &strictMan));
+    TEST_CHECK(strictMan.files.size() == 1u); // BuildManifest (strictAllFiles=false) skipped reserved file cleanly
+
+    SaveDeltaStats strictPack = {}, strictApply = {};
+    TEST_CHECK(SaveDelta_PackZip(strictNew.string().c_str(), &strictMan, strictZip.string().c_str(), &strictPack));
+    TEST_CHECK(!strictPack.usedDelta && strictPack.archiveBytes > 0u); // PackZip (strictAllFiles=true) fell back to full ZIP!
+    TEST_CHECK(SaveDelta_ApplyZip(strictZip.string().c_str(), strictBase.string().c_str(),
+                                  strictOut.string().c_str(), &strictApply));
+    TEST_CHECK(!strictApply.usedDelta && strictApply.archiveBytes == strictPack.archiveBytes);
+    std::vector<uint8_t> gotNorm, gotRes;
+    TEST_CHECK(ReadBytesFile(strictOut / "normal.bin", gotNorm) && gotNorm == normalPayload);
+    TEST_CHECK(ReadBytesFile(strictOut / "__republicmp_blocks.bin", gotRes) && gotRes == reservedPayload);
+    return true;
+}
+
+bool SubTest_V1817_SaveDeltaMalformedManifestAndRecipeRejection()
+{
+    namespace fs = std::filesystem;
+    SaveDeltaManifest parsed = {};
+
+    // 1. Malformed manifests: nBlk underflow, count mismatch, truncated before resize, embedded NUL, "." segments
+    const auto manZeroSizeNonZeroBlk = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, "a.bin", 0ULL, 1u, 1u);
+    TEST_CHECK(!SaveDelta_ParseManifest(manZeroSizeNonZeroBlk.data(), manZeroSizeNonZeroBlk.size(), &parsed));
+
+    const auto manUnderflowBlk = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, "a.bin", 65536ULL, 5u, 5u);
+    TEST_CHECK(!SaveDelta_ParseManifest(manUnderflowBlk.data(), manUnderflowBlk.size(), &parsed));
+
+    const auto manMismatchBlk = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, "a.bin", 3ULL * SAVE_DELTA_BLOCK_SIZE, 2u, 2u);
+    TEST_CHECK(!SaveDelta_ParseManifest(manMismatchBlk.data(), manMismatchBlk.size(), &parsed));
+
+    const auto manTruncatedHashes = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, "a.bin", 65536ULL * SAVE_DELTA_BLOCK_SIZE, 65536u, 2u);
+    TEST_CHECK(!SaveDelta_ParseManifest(manTruncatedHashes.data(), manTruncatedHashes.size(), &parsed));
+
+    RawBytesBuilder manTruncatedFiles;
+    manTruncatedFiles.Append("RPMPDLT1", 8);
+    manTruncatedFiles.PutU32(SAVE_DELTA_BLOCK_SIZE);
+    manTruncatedFiles.PutU32(4096u); // Claims 4096 files in a 16-byte buffer
+    TEST_CHECK(!SaveDelta_ParseManifest(manTruncatedFiles.out.data(), manTruncatedFiles.out.size(), &parsed));
+
+    const std::string nulTraversal = std::string("..") + '\0';
+    const auto manNulPath = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, nulTraversal, 16ULL, 0u, 0u);
+    TEST_CHECK(!SaveDelta_ParseManifest(manNulPath.data(), manNulPath.size(), &parsed));
+
+    const std::string dotSegPaths[] = { ".", "./a.bin", "sub/./a.bin", "sub/." };
+    for (const std::string& badPath : dotSegPaths) {
+        const auto manDot = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, badPath, 16ULL, 0u, 0u);
+        TEST_CHECK(!SaveDelta_ParseManifest(manDot.data(), manDot.size(), &parsed));
+    }
+
+    // 2. Malformed recipes inside valid ZIPs: run-sum mismatch, INT64_MAX overflow, truncated nRuns, bad paths, >16MB zip-bomb
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / "v1817_malformed_recipes";
+    fs::remove_all(root, ec);
+    struct TempCleanup {
+        fs::path p;
+        ~TempCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+    const fs::path baseDir = root / "base";
+    const fs::path outDir  = root / "out";
+    TEST_CHECK(WriteBytesFile(baseDir / "a.bin", MakeDeterministicPattern(4096u, 0x10u)));
+
+    const std::vector<std::vector<uint8_t>> badRecipes = {
+        // sum(run.length) > expectedSize (amplification)
+        BuildRawPatchRecipeSingleFile("a.bin", 100ULL, 2u, { { 0u, 0ULL, 80u }, { 0u, 80ULL, 80u } }),
+        // sum(run.length) < expectedSize
+        BuildRawPatchRecipeSingleFile("a.bin", 200ULL, 1u, { { 0u, 0ULL, 100u } }),
+        // offset + length > INT64_MAX
+        BuildRawPatchRecipeSingleFile("a.bin", 100ULL, 1u, { { 0u, static_cast<uint64_t>(INT64_MAX) - 10ULL, 100u } }),
+        // truncated nRuns claiming 65536 runs
+        BuildRawPatchRecipeSingleFile("a.bin", 100ULL, 65536u, { { 0u, 0ULL, 100u } }),
+        // embedded NUL path in recipe
+        BuildRawPatchRecipeSingleFile(nulTraversal, 100ULL, 1u, { { 0u, 0ULL, 100u } }),
+        // "." path segment in recipe
+        BuildRawPatchRecipeSingleFile("./a.bin", 100ULL, 1u, { { 0u, 0ULL, 100u } }),
+    };
+    for (size_t i = 0; i < badRecipes.size(); ++i) {
+        const fs::path badZip = root / ("bad_recipe_" + std::to_string(i) + ".zip");
+        TEST_CHECK(WriteSingleEntryZip(badZip, "__republicmp_delta_v1.bin",
+                                       badRecipes[i].data(), badRecipes[i].size()));
+        SaveDeltaStats st = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(badZip.string().c_str(), baseDir.string().c_str(),
+                                       outDir.string().c_str(), &st));
+    }
+
+    // Oversized (> SAVE_DELTA_MAX_RECIPE = 16 MB) highly-compressible recipe zip-bomb -> rejected via stat before heap extract!
+    const fs::path bombZip = root / "recipe_bomb.zip";
+    std::vector<uint8_t> bombPayload(static_cast<size_t>(SAVE_DELTA_MAX_RECIPE) + 4096u, 0u);
+    TEST_CHECK(WriteSingleEntryZip(bombZip, "__republicmp_delta_v1.bin", bombPayload.data(), bombPayload.size()));
+    bombPayload.clear();
+    bombPayload.shrink_to_fit();
+    SaveDeltaStats bombStats = {};
+    TEST_CHECK(!SaveDelta_ApplyZip(bombZip.string().c_str(), baseDir.string().c_str(),
+                                   outDir.string().c_str(), &bombStats));
+
+    // 3. Defense-in-depth: hand-crafted manifest with mismatched nBlk vs size must safely fall back to full entry (no underflow)
+    const fs::path srcHand = root / "hand_src";
+    const fs::path zipHand = root / "hand.zip";
+    TEST_CHECK(WriteBytesFile(srcHand / "big.bin", MakeDeterministicPattern(5u * SAVE_DELTA_BLOCK_SIZE, 0x3131u)));
+    SaveDeltaManifest badHand = {};
+    badHand.blockSize = SAVE_DELTA_BLOCK_SIZE;
+    SaveDeltaFileEntry badFe = {};
+    badFe.relPath = "big.bin";
+    badFe.size = SAVE_DELTA_BLOCK_SIZE; // Claims 1 block of size, but 5 hashes!
+    badFe.blockHashes = { 1ULL, 2ULL, 3ULL, 4ULL, 5ULL };
+    badHand.files.push_back(std::move(badFe));
+    SaveDeltaStats handStats = {};
+    TEST_CHECK(SaveDelta_PackZip(srcHand.string().c_str(), &badHand, zipHand.string().c_str(), &handStats));
+    TEST_CHECK(!handStats.usedDelta && handStats.reason == "zero_reuse" &&
+               handStats.patchedFiles == 0u && handStats.fullFiles == 1u);
+    return true;
+}
+
+bool SubTest_V1817_SteamP2PBulkModeAndAckPacing()
+{
+    TEST_CHECK(NetworkInit());
+    TEST_CHECK(NETWORK_ACK_DEFAULT_WINDOW_BYTES == (4u * 1024u * 1024u));
+
+    // 1. Steam P2P bulk policy applies to save-transfer socket (5556) and NEVER to Lockstep (5560),
+    //    while small payloads (< 1024 B, e.g. 8-byte ACKs & tail chunks) stay non-buffered (sendType == 2)!
+    const SOCKET sTransfer = SteamP2P_CreateTestSocketForTest(76561198000018171ULL, SAVE_SYNC_PORT, 501u, 500u, true);
+    const SOCKET sLockstep = SteamP2P_CreateTestSocketForTest(76561198000018171ULL, LOCKSTEP_PORT, 502u, 500u, true);
+    const SOCKET sShutdown = SteamP2P_CreateTestSocketForTest(76561198000018172ULL, SAVE_SYNC_PORT, 503u, 500u, true);
+    TEST_CHECK(sTransfer != INVALID_SOCKET && sLockstep != INVALID_SOCKET && sShutdown != INVALID_SOCKET);
+    struct SockCleanup {
+        SOCKET a, b, c;
+        ~SockCleanup() {
+            if (a != INVALID_SOCKET) SteamP2P_CloseSocket(a);
+            if (b != INVALID_SOCKET) SteamP2P_CloseSocket(b);
+            if (c != INVALID_SOCKET) SteamP2P_CloseSocket(c);
+        }
+    } sockGuard{ sTransfer, sLockstep, sShutdown };
+
+    uint32_t chunk = 0;
+    int32_t qCap = 0;
+    int sendType = 0;
+    int pumpMax = 0;
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
+
+    SteamP2P_SetBulkMode(sTransfer, true);
+    SteamP2P_SetBulkMode(sLockstep, true);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(chunk == 65536u && qCap == 2097152 && sendType == 3 && pumpMax == 256);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 1024u, &pumpMax));
+    TEST_CHECK(sendType == 3 && pumpMax == 256);
+    // Small chunks (< 1024 bytes) & 8-byte ACKs MUST NOT incur k_EP2PSendReliableWithBuffering (Nagle)!
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 1023u, &pumpMax));
+    TEST_CHECK(chunk == 65536u && qCap == 2097152 && sendType == 2 && pumpMax == 256);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 8u, &pumpMax));
+    TEST_CHECK(sendType == 2 && pumpMax == 256);
+    // Port 5560 Lockstep remains completely immune!
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sLockstep, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
+
+    SteamP2P_SetBulkMode(sTransfer, false);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
+
+    // ShutdownSocket clears bulkMode and channel bulk state
+    SteamP2P_SetBulkMode(sShutdown, true);
+    SteamP2P_ShutdownSocket(sShutdown);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(pumpMax == 64);
+
+    // 2. Receiver bulk pumping ACTIVE during NetworkReceiveFileAckPaced + ScopedSteamBulkMode error teardown
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(g_mockBaseDir) / "v1817_ack5mb";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } dirGuard{ root };
+
+    const fs::path steamRecvPath = root / "steam_recv.bin";
+    const uint64_t steamPayloadLen = 4096ULL;
+    const auto steamPayload = MakeDeterministicPattern(static_cast<size_t>(steamPayloadLen), 0x5151u);
+    SteamP2P_InjectTestFrameForTest(76561198000018171ULL, 3u, SAVE_SYNC_PORT, 501u,
+                                    &steamPayloadLen, static_cast<uint32_t>(sizeof(steamPayloadLen)));
+    SteamP2P_InjectTestFrameForTest(76561198000018171ULL, 3u, SAVE_SYNC_PORT, 501u,
+                                    steamPayload.data(), static_cast<uint32_t>(steamPayload.size()));
+    struct BulkProbeCtx {
+        SOCKET sock = INVALID_SOCKET;
+        bool sawProgress = false;
+        bool policyOk = false;
+    } probeCtx{ sTransfer, false, false };
+    auto probeCb = [](unsigned long long, unsigned long long, void* ud) {
+        auto* ctx = static_cast<BulkProbeCtx*>(ud);
+        ctx->sawProgress = true;
+        uint32_t c = 0;
+        int32_t q = 0;
+        int stAck = 0, stBulk = 0, pm = 0;
+        const bool ok1 = SteamP2P_GetEffectiveSendPolicyForTest(ctx->sock, &c, &q, &stAck, 8u, &pm);
+        const bool ok2 = SteamP2P_GetEffectiveSendPolicyForTest(ctx->sock, nullptr, nullptr, &stBulk, 65536u, nullptr);
+        ctx->policyOk = ok1 && ok2 && (c == 65536u) && (q == 2097152) && (stAck == 2) && (stBulk == 3) && (pm == 256);
+    };
+    // Sending final ACK fails (no steam_api64.dll in test runner), exercising ScopedSteamBulkMode error teardown!
+    TEST_CHECK(!NetworkReceiveFileAckPaced(sTransfer, steamRecvPath.string().c_str(), probeCb, &probeCtx, nullptr));
+    TEST_CHECK(probeCtx.sawProgress && probeCtx.policyOk);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
+
+    // Sender ScopedSteamBulkMode error teardown on Steam socket failure
+    const fs::path srcPath = root / "src5mb.bin";
+    const fs::path dstPath = root / "dst5mb.bin";
+    const auto payload = MakeDeterministicPattern(5u * 1024u * 1024u + 137u, 0x777u);
+    TEST_CHECK(WriteBytesFile(srcPath, payload));
+    TEST_CHECK(!NetworkSendFileAckPaced(sTransfer, srcPath.string().c_str(), nullptr, nullptr, nullptr));
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
+
+    // 3. 5 MB (> 4 MB ACK window) loopback TCP ACK-paced file transfer parity
+    SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+    TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+    bool sendOk = false, recvOk = false;
+    std::thread recvTh([&]() {
+        recvOk = NetworkReceiveFileAckPaced(cli, dstPath.string().c_str(), nullptr, nullptr, nullptr);
+    });
+    sendOk = NetworkSendFileAckPaced(srv, srcPath.string().c_str(), nullptr, nullptr, nullptr);
+    recvTh.join();
+    closesocket(srv);
+    closesocket(cli);
+    TEST_CHECK(sendOk && recvOk);
+
+    std::vector<uint8_t> got;
+    TEST_CHECK(ReadBytesFile(dstPath, got));
+    TEST_CHECK(got == payload);
+
+    // 4. Behavioral proof that default NetworkSendFileAckPaced window exceeds 1 MB (uses 4 MB):
+    //    receiver drains 3 MB BEFORE sending any ACK; a 1 MB default window would stall/timeout!
+    SOCKET srvWin = INVALID_SOCKET, cliWin = INVALID_SOCKET;
+    TEST_CHECK(OpenLoopbackTcpPair(&srvWin, &cliWin));
+    const DWORD winRecvTimeoutMs = 5000u;
+    setsockopt(cliWin, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&winRecvTimeoutMs), sizeof(winRecvTimeoutMs));
+    bool winSendOk = false, winRecvOk = false;
+    std::vector<uint8_t> winGot;
+    std::thread winRecvTh([&]() {
+        uint64_t fsz = 0;
+        do {
+            if (!NetworkRecvExact(cliWin, &fsz, sizeof(fsz)) || fsz != payload.size()) break;
+            winGot.resize(static_cast<size_t>(fsz));
+            const size_t preAckBytes = 3u * 1024u * 1024u;
+            if (!NetworkRecvExact(cliWin, winGot.data(), preAckBytes)) break;
+            const uint64_t midAck = static_cast<uint64_t>(preAckBytes);
+            if (!NetworkSendExact(cliWin, &midAck, sizeof(midAck))) break;
+            if (!NetworkRecvExact(cliWin, winGot.data() + preAckBytes, winGot.size() - preAckBytes)) break;
+            const uint64_t finAck = fsz;
+            if (!NetworkSendExact(cliWin, &finAck, sizeof(finAck))) break;
+            winRecvOk = true;
+        } while (false);
+        if (!winRecvOk) shutdown(cliWin, SD_BOTH);
+    });
+    winSendOk = NetworkSendFileAckPaced(srvWin, srcPath.string().c_str());
+    winRecvTh.join();
+    closesocket(srvWin);
+    closesocket(cliWin);
+    TEST_CHECK(winSendOk && winRecvOk && winGot == payload);
+    return true;
+}
+
+class LogCaptureGuard {
+public:
+    LogCaptureGuard()
+    {
+        DiagLog_SetPrintfTestSinkForTest(&LogCaptureGuard::SinkFn, this);
+    }
+    ~LogCaptureGuard()
+    {
+        DiagLog_SetPrintfTestSinkForTest(nullptr, nullptr);
+    }
+    LogCaptureGuard(const LogCaptureGuard&) = delete;
+    LogCaptureGuard& operator=(const LogCaptureGuard&) = delete;
+
+    void Clear()
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        lines_.clear();
+    }
+
+    bool HasRegex(const char* pattern) const
+    {
+        if (!pattern) return false;
+        const std::regex re(pattern);
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const std::string& line : lines_) {
+            if (std::regex_search(line, re)) return true;
+        }
+        return false;
+    }
+
+private:
+    static void SinkFn(const char* /*category*/, const char* body, void* ctx)
+    {
+        auto* self = static_cast<LogCaptureGuard*>(ctx);
+        if (!self || !body) return;
+        std::lock_guard<std::mutex> lk(self->mu_);
+        self->lines_.emplace_back(body);
+    }
+
+    mutable std::mutex mu_;
+    std::vector<std::string> lines_;
+};
+
+struct DeltaTestSeamsGuard {
+    ~DeltaTestSeamsGuard()
+    {
+        SaveDelta_SetBlockWriteFailOnceForTest(false);
+        SaveDelta_SetInitialBlockStreamOffsetForTest(0ULL);
+        SaveDelta_SetMaxRecipeBytesForTest(0ULL);
+        SaveDelta_SetMaxBlocksStreamBytesForTest(0ULL);
+    }
+};
+
+struct ScopedThreadJoin {
+    std::thread th;
+    SOCKET wakeSock = INVALID_SOCKET;
+    void Join()
+    {
+        if (th.joinable()) th.join();
+    }
+    ~ScopedThreadJoin()
+    {
+        if (th.joinable()) {
+            if (wakeSock != INVALID_SOCKET) {
+                NetworkShutdownSocket(wakeSock);
+            }
+            th.join();
+        }
+    }
+};
+
+bool WriteMultiEntryZip(const std::filesystem::path& zipPath,
+                        const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries)
+{
+    std::error_code ec;
+    if (zipPath.has_parent_path()) std::filesystem::create_directories(zipPath.parent_path(), ec);
+    std::filesystem::remove(zipPath, ec);
+    mz_zip_archive zip = {};
+    const std::string zipUtf8 = TestPathToUtf8(zipPath);
+    if (!mz_zip_writer_init_file_v2(&zip, zipUtf8.c_str(), 0, MZ_ZIP_FLAG_WRITE_ZIP64)) return false;
+    bool ok = true;
+    for (const auto& kv : entries) {
+        const void* ptr = kv.second.empty() ? static_cast<const void*>("") : kv.second.data();
+        if (mz_zip_writer_add_mem(&zip, kv.first.c_str(), ptr, kv.second.size(), MZ_DEFAULT_COMPRESSION) == 0) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok) ok = (mz_zip_writer_finalize_archive(&zip) != 0);
+    mz_zip_writer_end(&zip);
+    return ok;
+}
+
+uint64_t TestFnv64(const uint8_t* data, size_t len)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t TestBlockCompositeHash(const uint8_t* data, size_t len)
+{
+    const uint32_t crc = static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, data, len));
+    uint32_t fnv = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        fnv ^= static_cast<uint32_t>(data[i]);
+        fnv *= 16777619u;
+    }
+    return (static_cast<uint64_t>(fnv) << 32) | static_cast<uint64_t>(crc);
+}
+
+std::vector<uint8_t> BuildCustomBlockSizeManifest(const std::string& relPath,
+                                                  const std::vector<uint8_t>& content,
+                                                  uint32_t blockSize)
+{
+    RawBytesBuilder b;
+    b.Append("RPMPDLT1", 8);
+    b.PutU32(blockSize);
+    b.PutU32(1u);
+    b.PutU16(static_cast<uint16_t>(relPath.size()));
+    b.Append(relPath.data(), relPath.size());
+    b.PutU64(static_cast<uint64_t>(content.size()));
+    const uint32_t crc = static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, content.data(), content.size()));
+    const uint64_t fnv = TestFnv64(content.data(), content.size());
+    b.PutU32(crc);
+    b.PutU64(fnv);
+    std::vector<uint64_t> hashes;
+    if (content.size() >= SAVE_DELTA_BLOCK_THRESHOLD && blockSize > 0u) {
+        for (size_t off = 0; off < content.size(); off += blockSize) {
+            const size_t n = std::min<size_t>(blockSize, content.size() - off);
+            hashes.push_back(TestBlockCompositeHash(content.data() + off, n));
+        }
+    }
+    b.PutU32(static_cast<uint32_t>(hashes.size()));
+    for (uint64_t bh : hashes) b.PutU64(bh);
+    return b.out;
+}
+
+bool ZipContainsEntry(const std::filesystem::path& zipPath, const char* entryName)
+{
+    mz_zip_archive zip = {};
+    const std::string zipUtf8 = TestPathToUtf8(zipPath);
+    if (!mz_zip_reader_init_file(&zip, zipUtf8.c_str(), 0)) return false;
+    const bool found = (mz_zip_reader_locate_file(&zip, entryName, nullptr, 0) >= 0);
+    mz_zip_reader_end(&zip);
+    return found;
+}
+
+bool SubTest_NetAudit_SaveDeltaBoundariesAndFaults()
+{
+    namespace fs = std::filesystem;
+    DeltaTestSeamsGuard seamsGuard;
+    LogCaptureGuard logs;
+
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / "net_audit_delta_bounds";
+    fs::remove_all(root, ec);
+    struct TempCleanup {
+        fs::path p;
+        ~TempCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    // 1. #28 1st-block partial fwrite failure -> rollback + fatalIoError + clean cleanup
+    {
+        const fs::path baseDir = root / "wfail_base";
+        const fs::path newDir  = root / "wfail_new";
+        const fs::path zipPath = root / "wfail.zip";
+        const auto baseData = MakeDeterministicPattern(5u * SAVE_DELTA_BLOCK_SIZE, 0x1010u);
+        auto newData = baseData;
+        newData[11] ^= 0xFFu; // Modify block #0 so 1st changed block triggers injected partial write
+        TEST_CHECK(WriteBytesFile(baseDir / "patch.bin", baseData));
+        TEST_CHECK(WriteBytesFile(newDir / "patch.bin", newData));
+
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+
+        logs.Clear();
+        SaveDelta_SetBlockWriteFailOnceForTest(true);
+        SaveDeltaStats st = {};
+        TEST_CHECK(!SaveDelta_PackZip(newDir.string().c_str(), &man, zipPath.string().c_str(), &st));
+        TEST_CHECK(!fs::exists(zipPath, ec));
+        fs::path tmpBlocks = zipPath;
+        tmpBlocks += L".blocks.tmp";
+        TEST_CHECK(!fs::exists(tmpBlocks, ec));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+abort_file\s+file=\[patch\.bin\]\s+reason=write_err\s+changed=1/5\s+maxChanged=4\s+fatal=1)"));
+    }
+
+    // 2. INT64_MAX block stream overflow -> non-fatal early abort + fallback to FULL_FROM_ZIP
+    {
+        const fs::path baseDir = root / "i64_base";
+        const fs::path newDir  = root / "i64_new";
+        const fs::path outDir  = root / "i64_out";
+        const fs::path zipPath = root / "i64.zip";
+        const auto keepData = MakeDeterministicPattern(4096u, 0x2010u);
+        const auto baseBig  = MakeDeterministicPattern(5u * SAVE_DELTA_BLOCK_SIZE, 0x2020u);
+        auto newBig = baseBig;
+        newBig[SAVE_DELTA_BLOCK_SIZE + 5u] ^= 0xAAu;
+        TEST_CHECK(WriteBytesFile(baseDir / "keep.bin", keepData));
+        TEST_CHECK(WriteBytesFile(baseDir / "big.bin", baseBig));
+        TEST_CHECK(WriteBytesFile(newDir / "keep.bin", keepData));
+        TEST_CHECK(WriteBytesFile(newDir / "big.bin", newBig));
+
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+
+        logs.Clear();
+        SaveDelta_SetInitialBlockStreamOffsetForTest(static_cast<uint64_t>(INT64_MAX) - 1024ULL);
+        SaveDeltaStats packSt = {}, applySt = {};
+        TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, zipPath.string().c_str(), &packSt));
+        TEST_CHECK(packSt.usedDelta && packSt.skippedFiles == 1u && packSt.patchedFiles == 0u && packSt.fullFiles == 1u);
+        TEST_CHECK(packSt.blockStreamBytes == 0ULL);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+abort_file\s+file=\[big\.bin\]\s+reason=int64_cap\s+changed=1/5\s+maxChanged=4\s+fatal=0)"));
+        TEST_CHECK(SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &applySt));
+        std::vector<uint8_t> gotKeep, gotBig;
+        TEST_CHECK(ReadBytesFile(outDir / "keep.bin", gotKeep) && gotKeep == keepData);
+        TEST_CHECK(ReadBytesFile(outDir / "big.bin", gotBig) && gotBig == newBig);
+    }
+
+    // 3. Exact 80% threshold boundaries, 256 KB threshold, and alternating multi-run merge
+    {
+        struct ThresholdCase {
+            const char* name;
+            size_t totalBlocks;
+            size_t changedBlocks;
+            bool expectPatched;
+        };
+        const ThresholdCase kCases[] = {
+            { "c_4_of_5.bin",   5u,  4u, true  }, // 80% -> patch
+            { "c_5_of_5.bin",   5u,  5u, false }, // 100% -> abort
+            { "c_8_of_10.bin",  10u, 8u, true  }, // 80% -> patch
+            { "c_9_of_10.bin",  10u, 9u, false }, // 90% -> abort
+            { "c_12_of_16.bin", 16u, 12u, true }, // 75% -> patch
+            { "c_3_of_4.bin",   4u,  3u, true  }, // 75% -> patch
+            { "c_4_of_4.bin",   4u,  4u, false }, // 100% -> abort
+        };
+        const fs::path baseDir = root / "thr_base";
+        const fs::path newDir  = root / "thr_new";
+        const fs::path outDir  = root / "thr_out";
+        const fs::path zipPath = root / "thr.zip";
+
+        uint32_t seed = 0x3000u;
+        uint32_t expectPatchedCases = 0u;
+        uint32_t expectAbortCases = 0u;
+        for (const ThresholdCase& tc : kCases) {
+            if (tc.expectPatched) ++expectPatchedCases;
+            else ++expectAbortCases;
+            const auto b = MakeDeterministicPattern(tc.totalBlocks * SAVE_DELTA_BLOCK_SIZE, ++seed);
+            auto n = b;
+            for (size_t k = 0; k < tc.changedBlocks; ++k) {
+                n[k * SAVE_DELTA_BLOCK_SIZE + 13u] ^= 0x5Au;
+            }
+            TEST_CHECK(WriteBytesFile(baseDir / tc.name, b));
+            TEST_CHECK(WriteBytesFile(newDir / tc.name, n));
+        }
+
+        // Alternating multi-run merge: 8 blocks, mutate {1, 2, 5, 6} -> base runs {0}, {3,4}, {7}
+        const auto altBase = MakeDeterministicPattern(8u * SAVE_DELTA_BLOCK_SIZE, 0x3500u);
+        auto altNew = altBase;
+        static const size_t kAltMutateBlocks[] = { 1u, 2u, 5u, 6u };
+        for (size_t idx : kAltMutateBlocks) altNew[idx * SAVE_DELTA_BLOCK_SIZE + 3u] ^= 0xC3u;
+        TEST_CHECK(WriteBytesFile(baseDir / "alt_runs.bin", altBase));
+        TEST_CHECK(WriteBytesFile(newDir / "alt_runs.bin", altNew));
+
+        // 262143 B (no block hashes) vs 262144 B (SAVE_DELTA_BLOCK_THRESHOLD -> 4 block hashes)
+        const auto below256 = MakeDeterministicPattern(static_cast<size_t>(SAVE_DELTA_BLOCK_THRESHOLD) - 1u, 0x3600u);
+        const auto exact256 = MakeDeterministicPattern(static_cast<size_t>(SAVE_DELTA_BLOCK_THRESHOLD), 0x3601u);
+        TEST_CHECK(WriteBytesFile(baseDir / "below_256k.bin", below256));
+        TEST_CHECK(WriteBytesFile(baseDir / "exact_256k.bin", exact256));
+        TEST_CHECK(WriteBytesFile(newDir / "below_256k.bin", below256));
+        TEST_CHECK(WriteBytesFile(newDir / "exact_256k.bin", exact256));
+
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+        bool checkedBelow = false, checkedExact = false;
+        for (const SaveDeltaFileEntry& fe : man.files) {
+            if (fe.relPath == "below_256k.bin") {
+                TEST_CHECK(fe.blockHashes.empty());
+                checkedBelow = true;
+            } else if (fe.relPath == "exact_256k.bin") {
+                TEST_CHECK(fe.blockHashes.size() == 4u);
+                checkedExact = true;
+            }
+        }
+        TEST_CHECK(checkedBelow && checkedExact);
+
+        logs.Clear();
+        SaveDeltaStats packSt = {}, applySt = {};
+        TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, zipPath.string().c_str(), &packSt));
+        // Patched: 4/5, 8/10, 12/16, 3/4 + alt_runs = 5; Full (aborted): 5/5, 9/10, 4/4 = 3; Skipped: below+exact = 2
+        TEST_CHECK(packSt.usedDelta && packSt.skippedFiles == 2u &&
+                   packSt.patchedFiles == (expectPatchedCases + 1u) && packSt.fullFiles == expectAbortCases);
+        TEST_CHECK(packSt.aborts80 == expectAbortCases);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+abort_file\s+file=\[c_5_of_5\.bin\]\s+reason=exceeded_80pct\b)"));
+        TEST_CHECK(SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &applySt));
+        TEST_CHECK(applySt.usedDelta && applySt.patchedFiles == (expectPatchedCases + 1u) &&
+                   applySt.fullFiles == expectAbortCases && applySt.skippedFiles == 2u);
+        std::vector<uint8_t> gotAlt;
+        TEST_CHECK(ReadBytesFile(outDir / "alt_runs.bin", gotAlt) && gotAlt == altNew);
+    }
+
+    // 4. Non-default manifest blockSize (4096, 131072, and 1048576 parse check)
+    static const uint32_t kCustomBlkSizes[] = { 4096u, 131072u };
+    for (uint32_t blkSz : kCustomBlkSizes) {
+        const fs::path baseDir = root / ("bs_base_" + std::to_string(blkSz));
+        const fs::path newDir  = root / ("bs_new_" + std::to_string(blkSz));
+        const fs::path outDir  = root / ("bs_out_" + std::to_string(blkSz));
+        const fs::path zipPath = root / ("bs_" + std::to_string(blkSz) + ".zip");
+        const auto baseData = MakeDeterministicPattern(512u * 1024u, 0x4100u + blkSz);
+        auto newData = baseData;
+        newData[blkSz + 17u] ^= 0x77u;
+        TEST_CHECK(WriteBytesFile(baseDir / "custom.bin", baseData));
+        TEST_CHECK(WriteBytesFile(newDir / "custom.bin", newData));
+
+        const auto rawMan = BuildCustomBlockSizeManifest("custom.bin", baseData, blkSz);
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_ParseManifest(rawMan.data(), rawMan.size(), &man));
+        TEST_CHECK(man.blockSize == blkSz && man.files.size() == 1u && !man.files[0].blockHashes.empty());
+
+        SaveDeltaStats pSt = {}, aSt = {};
+        TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, zipPath.string().c_str(), &pSt));
+        TEST_CHECK(pSt.usedDelta && pSt.patchedFiles == 1u && pSt.reusedBytes == baseData.size() - blkSz);
+        TEST_CHECK(SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &aSt));
+        std::vector<uint8_t> got;
+        TEST_CHECK(ReadBytesFile(outDir / "custom.bin", got) && got == newData);
+    }
+    {
+        const auto bigBlkData = MakeDeterministicPattern(1024u * 1024u, 0x4999u);
+        const auto rawMan1M = BuildCustomBlockSizeManifest("m1.bin", bigBlkData, 1048576u);
+        SaveDeltaManifest man1M = {};
+        TEST_CHECK(SaveDelta_ParseManifest(rawMan1M.data(), rawMan1M.size(), &man1M));
+        TEST_CHECK(man1M.blockSize == 1048576u && man1M.files.size() == 1u && man1M.files[0].blockHashes.size() == 1u);
+    }
+
+    // 5. 0-byte files (unchanged, new, 0 -> 512 KB grow, 512 KB -> 0 shrink)
+    {
+        const fs::path baseDir = root / "zero_base";
+        const fs::path newDir  = root / "zero_new";
+        const fs::path outDir  = root / "zero_out";
+        const fs::path zipPath = root / "zero.zip";
+        const std::vector<uint8_t> emptyBuf;
+        const auto bigBuf = MakeDeterministicPattern(512u * 1024u, 0x5100u);
+        TEST_CHECK(WriteBytesFile(baseDir / "same0.bin", emptyBuf));
+        TEST_CHECK(WriteBytesFile(baseDir / "grow0.bin", emptyBuf));
+        TEST_CHECK(WriteBytesFile(baseDir / "shrink0.bin", bigBuf));
+
+        TEST_CHECK(WriteBytesFile(newDir / "same0.bin", emptyBuf));
+        TEST_CHECK(WriteBytesFile(newDir / "new0.bin", emptyBuf));
+        TEST_CHECK(WriteBytesFile(newDir / "grow0.bin", bigBuf));
+        TEST_CHECK(WriteBytesFile(newDir / "shrink0.bin", emptyBuf));
+
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+        SaveDeltaStats pSt = {}, aSt = {};
+        TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, zipPath.string().c_str(), &pSt));
+        TEST_CHECK(pSt.usedDelta && pSt.skippedFiles == 1u && pSt.fullFiles == 3u && pSt.patchedFiles == 0u);
+        TEST_CHECK(SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &aSt));
+        std::vector<uint8_t> g1, g2, g3, g4;
+        TEST_CHECK(ReadBytesFile(outDir / "same0.bin", g1) && g1.empty());
+        TEST_CHECK(ReadBytesFile(outDir / "new0.bin", g2) && g2.empty());
+        TEST_CHECK(ReadBytesFile(outDir / "grow0.bin", g3) && g3 == bigBuf);
+        TEST_CHECK(ReadBytesFile(outDir / "shrink0.bin", g4) && g4.empty());
+    }
+
+    // 6. Zero-reuse unrelated map (P1 #3) -> standard full ZIP, usedDelta=false, reason=zero_reuse
+    {
+        const fs::path baseDir = root / "zr_base";
+        const fs::path newDir  = root / "zr_new";
+        const fs::path outDir  = root / "zr_out";
+        const fs::path zipPath = root / "zr.zip";
+        const auto mapA1 = MakeDeterministicPattern(320u * 1024u, 0x6001u);
+        const auto mapA2 = MakeDeterministicPattern(16u * 1024u, 0x6002u);
+        const auto mapB1 = MakeDeterministicPattern(320u * 1024u, 0x7001u);
+        const auto mapB2 = MakeDeterministicPattern(16u * 1024u, 0x7002u);
+        TEST_CHECK(WriteBytesFile(baseDir / "buildings.bin", mapA1));
+        TEST_CHECK(WriteBytesFile(baseDir / "header.bin", mapA2));
+        TEST_CHECK(WriteBytesFile(newDir / "buildings.bin", mapB1));
+        TEST_CHECK(WriteBytesFile(newDir / "header.bin", mapB2));
+
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+
+        SaveDeltaStats pSt = {}, aSt = {};
+        TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, zipPath.string().c_str(), &pSt));
+        TEST_CHECK(!pSt.usedDelta && pSt.reason == "zero_reuse");
+        TEST_CHECK(pSt.reusedBytes == 0ULL && pSt.skippedFiles == 0u && pSt.patchedFiles == 0u && pSt.fullFiles == 2u);
+        TEST_CHECK(pSt.rawBytes == mapB1.size() + mapB2.size());
+        TEST_CHECK(!ZipContainsEntry(zipPath, "__republicmp_delta_v1.bin"));
+        TEST_CHECK(!ZipContainsEntry(zipPath, "__republicmp_blocks.bin"));
+
+        TEST_CHECK(SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &aSt));
+        TEST_CHECK(!aSt.usedDelta && aSt.rawBytes == pSt.rawBytes && aSt.totalFiles == 2u && aSt.fullFiles == 2u);
+        std::vector<uint8_t> got1, got2;
+        TEST_CHECK(ReadBytesFile(outDir / "buildings.bin", got1) && got1 == mapB1);
+        TEST_CHECK(ReadBytesFile(outDir / "header.bin", got2) && got2 == mapB2);
+    }
+
+    // 7. recipe_cap fallback (P2 #1) + cancelFlag responsiveness (P2 #4)
+    {
+        const fs::path baseDir = root / "rcap_base";
+        const fs::path newDir  = root / "rcap_new";
+        const fs::path outDir  = root / "rcap_out";
+        const fs::path zipPath = root / "rcap.zip";
+        const auto d1 = MakeDeterministicPattern(8192u, 0x8001u);
+        const auto d2 = MakeDeterministicPattern(8192u, 0x8002u);
+        TEST_CHECK(WriteBytesFile(baseDir / "file_one.bin", d1));
+        TEST_CHECK(WriteBytesFile(baseDir / "file_two.bin", d2));
+        TEST_CHECK(WriteBytesFile(newDir / "file_one.bin", d1));
+        TEST_CHECK(WriteBytesFile(newDir / "file_two.bin", d2));
+
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+
+        SaveDelta_SetMaxRecipeBytesForTest(32ULL);
+        SaveDeltaStats pSt = {};
+        TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, zipPath.string().c_str(), &pSt));
+        SaveDelta_SetMaxRecipeBytesForTest(0ULL);
+        TEST_CHECK(!pSt.usedDelta && pSt.reason == "recipe_cap" && pSt.rawBytes == 16384ULL && pSt.fullFiles == 2u);
+        TEST_CHECK(SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(), outDir.string().c_str()));
+
+        volatile bool cancel = true;
+        logs.Clear();
+        std::vector<uint8_t> cancelMan;
+        TEST_CHECK(!SaveDelta_BuildManifest(baseDir.string().c_str(), cancelMan, &cancel));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_build\s+role=CLIENT\s+reason=cancelled\b)"));
+        TEST_CHECK(!SaveDelta_PackZip(newDir.string().c_str(), &man, (root / "cancel.zip").string().c_str(), nullptr, nullptr, nullptr, &cancel));
+        SaveDeltaStats cancelApply = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(zipPath.string().c_str(), baseDir.string().c_str(),
+                                       (root / "cancel_out").string().c_str(), &cancelApply, nullptr, nullptr, &cancel));
+        TEST_CHECK(cancelApply.errorCode == "cancelled");
+    }
+    return true;
+}
+
+bool SubTest_NetAudit_SaveDeltaEdgeCasesAndSecurity()
+{
+    namespace fs = std::filesystem;
+    DeltaTestSeamsGuard seamsGuard;
+    LogCaptureGuard logs;
+
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / "net_audit_delta_sec";
+    fs::remove_all(root, ec);
+    struct TempCleanup {
+        fs::path p;
+        ~TempCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    // 1. Exclusively locked file -> BuildManifest skips (skippedUnreadable=1), PackZip fails cleanly
+    {
+        const fs::path lockDir = root / "locked_dir";
+        const fs::path lockZip = root / "locked.zip";
+        const auto okBytes = MakeDeterministicPattern(2048u, 0x9100u);
+        TEST_CHECK(WriteBytesFile(lockDir / "good.bin", okBytes));
+        const fs::path lockedPath = lockDir / "locked.bin";
+        HANDLE hLock = CreateFileW(lockedPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0u,
+                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        TEST_CHECK(hLock != INVALID_HANDLE_VALUE);
+        struct HandleCloser {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            ~HandleCloser() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        } lockCloser{ hLock };
+        DWORD written = 0;
+        const char stub[4] = { 'L', 'O', 'C', 'K' };
+        TEST_CHECK(WriteFile(hLock, stub, sizeof(stub), &written, nullptr) != FALSE);
+
+        logs.Clear();
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(lockDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+        TEST_CHECK(man.files.size() == 1u && man.files[0].relPath == "good.bin");
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_build\s+role=CLIENT\s+reason=ok\s+dirExists=1\s+files=1\s+skippedUnreadable=1\b)"));
+
+        TEST_CHECK(!SaveDelta_PackZip(lockDir.string().c_str(), &man, lockZip.string().c_str()));
+        TEST_CHECK(!fs::exists(lockZip, ec));
+        fs::path tmpBlocks = lockZip;
+        tmpBlocks += L".blocks.tmp";
+        TEST_CHECK(!fs::exists(tmpBlocks, ec));
+
+        CloseHandle(lockCloser.h);
+        lockCloser.h = INVALID_HANDLE_VALUE;
+        SaveDeltaStats unlockedSt = {};
+        TEST_CHECK(SaveDelta_PackZip(lockDir.string().c_str(), &man, lockZip.string().c_str(), &unlockedSt));
+        TEST_CHECK(unlockedSt.usedDelta && unlockedSt.skippedFiles == 1u && unlockedSt.fullFiles == 1u);
+    }
+
+    // 2. >240-byte UTF-8 relative path (82x U+2605 = 246 UTF-8 bytes, 82 wchars < MAX_PATH)
+    {
+        const fs::path longDir = root / "long_utf8";
+        const fs::path longZip = root / "long_utf8.zip";
+        const auto normalData = MakeDeterministicPattern(1024u, 0x9200u);
+        TEST_CHECK(WriteBytesFile(longDir / "ok.bin", normalData));
+        std::wstring starName(82u, L'\u2605');
+        starName += L".bin";
+        TEST_CHECK(WriteBytesFile(longDir / starName, normalData));
+
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(longDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+        TEST_CHECK(man.files.size() == 1u && man.files[0].relPath == "ok.bin");
+
+        SaveDeltaStats st = {};
+        TEST_CHECK(SaveDelta_PackZip(longDir.string().c_str(), &man, longZip.string().c_str(), &st));
+        TEST_CHECK(!st.usedDelta && st.reason == "collect_fallback" && st.fullFiles == 2u);
+    }
+
+    // 3. >4096 files (4097 files) -> BuildManifest caps at 4096, PackZip collect_fallback packs all 4097
+    {
+        const fs::path manyDir = root / "many_4097";
+        const fs::path manyZip = root / "many_4097.zip";
+        const fs::path manyOut = root / "many_4097_out";
+        fs::create_directories(manyDir, ec);
+        for (int i = 0; i < 4097; ++i) {
+            char name[32] = {};
+            _snprintf_s(name, sizeof(name), _TRUNCATE, "f_%04d.bin", i);
+            FILE* f = nullptr;
+            const fs::path p = manyDir / name;
+            TEST_CHECK(_wfopen_s(&f, p.c_str(), L"wb") == 0 && f != nullptr);
+            fclose(f);
+        }
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(manyDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+        TEST_CHECK(man.files.size() == 4096u);
+
+        SaveDeltaStats packSt = {}, applySt = {};
+        TEST_CHECK(SaveDelta_PackZip(manyDir.string().c_str(), &man, manyZip.string().c_str(), &packSt));
+        TEST_CHECK(!packSt.usedDelta && packSt.reason == "collect_fallback" && packSt.fullFiles == 4097u);
+        TEST_CHECK(SaveDelta_ApplyZip(manyZip.string().c_str(), "", manyOut.string().c_str(), &applySt));
+        TEST_CHECK(!applySt.usedDelta && applySt.totalFiles == 4097u);
+    }
+
+    // 4. > SAVE_DELTA_MAX_MANIFEST (1 MB) -> BuildManifest returns true with empty manifest + budget_exceeded
+    {
+        const fs::path budDir = root / "budget_1mb";
+        fs::create_directories(budDir, ec);
+        const std::wstring prefix(76u, L'\u2605'); // 228 UTF-8 bytes + "_0000.bin" (9 B) = 237 B <= 240
+        for (int i = 0; i < 4000; ++i) {
+            wchar_t suf[16] = {};
+            _snwprintf_s(suf, sizeof(suf) / sizeof(suf[0]), _TRUNCATE, L"_%04d.bin", i);
+            FILE* f = nullptr;
+            const fs::path p = budDir / (prefix + suf);
+            TEST_CHECK(_wfopen_s(&f, p.c_str(), L"wb") == 0 && f != nullptr);
+            fclose(f);
+        }
+        logs.Clear();
+        std::vector<uint8_t> manBytes;
+        TEST_CHECK(SaveDelta_BuildManifest(budDir.string().c_str(), manBytes));
+        TEST_CHECK(manBytes.empty());
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_build\s+role=CLIENT\s+reason=budget_exceeded\s+dirExists=1\s+files=0\b.*\bbytes=0\b)"));
+    }
+
+    // 5. ParseManifest malformed & boundary errors (incl. nullptr+100 P2 #2)
+    {
+        SaveDeltaManifest m = {};
+        const char* err = "";
+        TEST_CHECK(!SaveDelta_ParseManifest(nullptr, 100u, &m, &err) && err != nullptr && strcmp(err, "bounds") == 0);
+        TEST_CHECK(SaveDelta_ParseManifest(nullptr, 0u, &m, &err) && err != nullptr && strcmp(err, "none") == 0 && m.files.empty());
+
+        const std::vector<uint8_t> badMagic = { 'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C', 0, 0, 0, 0, 0, 0, 0, 0 };
+        TEST_CHECK(!SaveDelta_ParseManifest(badMagic.data(), badMagic.size(), &m, &err) && err != nullptr && strcmp(err, "bad_magic") == 0);
+
+        const auto badBlkLo = BuildRawManifestSingleFile(4095u, 1u, "a.bin", 16ULL, 0u, 0u);
+        TEST_CHECK(!SaveDelta_ParseManifest(badBlkLo.data(), badBlkLo.size(), &m, &err) && err != nullptr && strcmp(err, "bad_blksize") == 0);
+        const auto badBlkHi = BuildRawManifestSingleFile(1048577u, 1u, "a.bin", 16ULL, 0u, 0u);
+        TEST_CHECK(!SaveDelta_ParseManifest(badBlkHi.data(), badBlkHi.size(), &m, &err) && err != nullptr && strcmp(err, "bad_blksize") == 0);
+
+        auto trailing = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, "a.bin", 16ULL, 0u, 0u);
+        trailing.push_back(0x99u);
+        TEST_CHECK(!SaveDelta_ParseManifest(trailing.data(), trailing.size(), &m, &err) && err != nullptr && strcmp(err, "bounds") == 0);
+
+        std::vector<uint8_t> oversize(SAVE_DELTA_MAX_MANIFEST + 1u, 0u);
+        TEST_CHECK(!SaveDelta_ParseManifest(oversize.data(), oversize.size(), &m, &err) && err != nullptr && strcmp(err, "oversize") == 0);
+
+        const char* kBadPaths[] = { "a\\b.bin", "C:a.bin", "a//b.bin", "a/", "__republicmp_delta_v1.bin" };
+        for (const char* bp : kBadPaths) {
+            const auto bm = BuildRawManifestSingleFile(SAVE_DELTA_BLOCK_SIZE, 1u, bp, 16ULL, 0u, 0u);
+            TEST_CHECK(!SaveDelta_ParseManifest(bm.data(), bm.size(), &m, &err) && err != nullptr && strcmp(err, "path") == 0);
+        }
+    }
+
+    // 6. Malformed recipes (count=0, op=3, source=2, run.length=0, duplicate case-colliding relPath)
+    {
+        const fs::path baseDir = root / "rec_base";
+        const fs::path outDir  = root / "rec_out";
+        TEST_CHECK(WriteBytesFile(baseDir / "a.bin", MakeDeterministicPattern(1024u, 0xA001u)));
+
+        RawBytesBuilder emptyRec;
+        emptyRec.Append("RPMPDZIP", 8);
+        emptyRec.PutU32(SAVE_DELTA_BLOCK_SIZE);
+        emptyRec.PutU32(0u); // count == 0
+
+        RawBytesBuilder badOp;
+        badOp.Append("RPMPDZIP", 8);
+        badOp.PutU32(SAVE_DELTA_BLOCK_SIZE);
+        badOp.PutU32(1u);
+        badOp.PutU8(3u); // invalid op
+        badOp.PutU16(5u);
+        badOp.Append("a.bin", 5u);
+        badOp.PutU64(16ULL);
+        badOp.PutU32(0u);
+        badOp.PutU64(0ULL);
+
+        RawBytesBuilder dupRec;
+        dupRec.Append("RPMPDZIP", 8);
+        dupRec.PutU32(SAVE_DELTA_BLOCK_SIZE);
+        dupRec.PutU32(2u);
+        for (const char* nm : { "Data.bin", "data.bin" }) {
+            dupRec.PutU8(0u);
+            dupRec.PutU16(8u);
+            dupRec.Append(nm, 8u);
+            dupRec.PutU64(16ULL);
+            dupRec.PutU32(0u);
+            dupRec.PutU64(0ULL);
+        }
+
+        const std::vector<std::vector<uint8_t>> badRecs = {
+            emptyRec.out,
+            badOp.out,
+            BuildRawPatchRecipeSingleFile("a.bin", 100ULL, 1u, { { 2u, 0ULL, 100u } }), // source == 2
+            BuildRawPatchRecipeSingleFile("a.bin", 100ULL, 2u, { { 0u, 0ULL, 0u }, { 0u, 0ULL, 100u } }), // run.length == 0
+            dupRec.out,
+        };
+        for (size_t i = 0; i < badRecs.size(); ++i) {
+            const fs::path zp = root / ("badrec_" + std::to_string(i) + ".zip");
+            TEST_CHECK(WriteSingleEntryZip(zp, "__republicmp_delta_v1.bin", badRecs[i].data(), badRecs[i].size()));
+            SaveDeltaStats st = {};
+            TEST_CHECK(!SaveDelta_ApplyZip(zp.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &st));
+            TEST_CHECK(st.errorCode == "recipe_parse");
+        }
+    }
+
+    // 7. ApplyZip P1 #2 blocks stream checks: missing, < maxBlockEnd, > cap (zip-bomb), unused blocks skipped
+    {
+        const fs::path baseDir = root / "blk_base";
+        const fs::path outDir  = root / "blk_out";
+        const auto baseA = MakeDeterministicPattern(4096u, 0xB001u);
+        TEST_CHECK(WriteBytesFile(baseDir / "a.bin", baseA));
+
+        const auto needBlocksRecipe = BuildRawPatchRecipeSingleFile(
+            "a.bin", 2048ULL, 1u, { { 1u, 0ULL, 2048u } }); // DELTA_SRC_BLOCK_STREAM [0..2048)
+
+        // (a) Missing __republicmp_blocks.bin
+        const fs::path missZip = root / "miss_blk.zip";
+        TEST_CHECK(WriteSingleEntryZip(missZip, "__republicmp_delta_v1.bin",
+                                       needBlocksRecipe.data(), needBlocksRecipe.size()));
+        SaveDeltaStats missSt = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(missZip.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &missSt));
+        TEST_CHECK(missSt.errorCode == "missing_blocks");
+
+        // (b) Undersized __republicmp_blocks.bin (< maxBlockEnd)
+        const fs::path shortZip = root / "short_blk.zip";
+        TEST_CHECK(WriteMultiEntryZip(shortZip, {
+            { "__republicmp_delta_v1.bin", needBlocksRecipe },
+            { "__republicmp_blocks.bin", std::vector<uint8_t>(512u, 0x11u) },
+        }));
+        SaveDeltaStats shortSt = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(shortZip.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &shortSt));
+        TEST_CHECK(shortSt.errorCode == "blocks_size_cap");
+
+        // (c) Oversized __republicmp_blocks.bin (> cap) rejected BEFORE extracting to disk!
+        const fs::path bombBlkZip = root / "bomb_blk.zip";
+        TEST_CHECK(WriteMultiEntryZip(bombBlkZip, {
+            { "__republicmp_delta_v1.bin", needBlocksRecipe },
+            { "__republicmp_blocks.bin", std::vector<uint8_t>(8192u, 0x22u) },
+        }));
+        SaveDelta_SetMaxBlocksStreamBytesForTest(4096ULL);
+        SaveDeltaStats bombSt = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(bombBlkZip.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &bombSt));
+        TEST_CHECK(bombSt.errorCode == "blocks_size_cap");
+        fs::path tmpApply = bombBlkZip;
+        tmpApply += L".apply_blocks.tmp";
+        TEST_CHECK(!fs::exists(tmpApply, ec));
+
+        // (d) Unused __republicmp_blocks.bin skipped when recipe needs NO blocks (succeeds even under 4096 B cap!)
+        RawBytesBuilder copyOnlyRec;
+        copyOnlyRec.Append("RPMPDZIP", 8);
+        copyOnlyRec.PutU32(SAVE_DELTA_BLOCK_SIZE);
+        copyOnlyRec.PutU32(1u);
+        copyOnlyRec.PutU8(0u); // DELTA_OP_COPY_FULL
+        copyOnlyRec.PutU16(5u);
+        copyOnlyRec.Append("a.bin", 5u);
+        copyOnlyRec.PutU64(static_cast<uint64_t>(baseA.size()));
+        copyOnlyRec.PutU32(static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, baseA.data(), baseA.size())));
+        copyOnlyRec.PutU64(TestFnv64(baseA.data(), baseA.size()));
+        const fs::path unusedBlkZip = root / "unused_blk.zip";
+        TEST_CHECK(WriteMultiEntryZip(unusedBlkZip, {
+            { "__republicmp_delta_v1.bin", copyOnlyRec.out },
+            { "__republicmp_blocks.bin", std::vector<uint8_t>(8192u, 0x33u) },
+        }));
+        SaveDeltaStats unusedSt = {};
+        TEST_CHECK(SaveDelta_ApplyZip(unusedBlkZip.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &unusedSt));
+        SaveDelta_SetMaxBlocksStreamBytesForTest(0ULL);
+        TEST_CHECK(unusedSt.usedDelta && unusedSt.skippedFiles == 1u);
+    }
+
+    // 8. ApplyZip verify_fail on ALL 3 ops (FULL_FROM_ZIP, COPY_FULL, PATCH_BLOCKS), missing baseDir, same_dir guard
+    {
+        const fs::path baseDir = root / "vf_base";
+        const fs::path outDir  = root / "vf_out";
+        const auto fullData = MakeDeterministicPattern(2048u, 0xC001u);
+        auto tamperedFull = fullData;
+        tamperedFull[42] ^= 0xFFu;
+        const auto copyData = MakeDeterministicPattern(4096u, 0xC002u);
+        const auto patchBase = MakeDeterministicPattern(5u * SAVE_DELTA_BLOCK_SIZE, 0xC003u);
+        auto patchNew = patchBase;
+        patchNew[2u * SAVE_DELTA_BLOCK_SIZE + 9u] ^= 0xAAu;
+
+        // Op 1: Tampered FULL_FROM_ZIP (same length, wrong CRC/FNV) -> verify_fail op=1 ioErr=0 + destDir wiped
+        RawBytesBuilder recFull;
+        recFull.Append("RPMPDZIP", 8);
+        recFull.PutU32(SAVE_DELTA_BLOCK_SIZE);
+        recFull.PutU32(1u);
+        recFull.PutU8(1u); // DELTA_OP_FULL_FROM_ZIP
+        recFull.PutU16(8u);
+        recFull.Append("full.bin", 8u);
+        recFull.PutU64(static_cast<uint64_t>(fullData.size()));
+        recFull.PutU32(static_cast<uint32_t>(mz_crc32(MZ_CRC32_INIT, fullData.data(), fullData.size())));
+        recFull.PutU64(TestFnv64(fullData.data(), fullData.size()));
+        const fs::path fullBadZip = root / "full_bad.zip";
+        TEST_CHECK(WriteMultiEntryZip(fullBadZip, {
+            { "__republicmp_delta_v1.bin", recFull.out },
+            { "full.bin", tamperedFull },
+        }));
+        logs.Clear();
+        SaveDeltaStats vf1 = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(fullBadZip.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &vf1));
+        TEST_CHECK(!fs::exists(outDir / "full.bin", ec));
+        TEST_CHECK(vf1.errorCode == "reconstruct" && vf1.failFile == "full.bin");
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+verify_fail\s+file=\[full\.bin\]\s+op=1\s+ioErr=0\s+size=2048/2048\s+crc=[0-9A-F]{8}/[0-9A-F]{8}\s+fnv=[0-9A-F]{16}/[0-9A-F]{16})"));
+
+        // Pack a valid delta ZIP with COPY_FULL + PATCH_BLOCKS for op=0, op=2, missing baseDir, and same_dir tests
+        const fs::path newDir = root / "vf_new";
+        const fs::path validZip = root / "vf_valid.zip";
+        TEST_CHECK(WriteBytesFile(baseDir / "copy.bin", copyData));
+        TEST_CHECK(WriteBytesFile(baseDir / "patch.bin", patchBase));
+        TEST_CHECK(WriteBytesFile(newDir / "copy.bin", copyData));
+        TEST_CHECK(WriteBytesFile(newDir / "patch.bin", patchNew));
+        std::vector<uint8_t> manBytes;
+        SaveDeltaManifest man = {};
+        TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+        TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+        TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, validZip.string().c_str()));
+
+        // same_dir guard: baseDir == destDir MUST fail with err=same_dir and keep baseDir intact!
+        SaveDeltaStats sameSt = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(validZip.string().c_str(), baseDir.string().c_str(), baseDir.string().c_str(), &sameSt));
+        TEST_CHECK(sameSt.errorCode == "same_dir");
+        std::vector<uint8_t> intact;
+        TEST_CHECK(ReadBytesFile(baseDir / "copy.bin", intact) && intact == copyData);
+
+        // Missing baseDir -> fails cleanly with verify_fail
+        logs.Clear();
+        SaveDeltaStats noBaseSt = {};
+        TEST_CHECK(!SaveDelta_ApplyZip(validZip.string().c_str(), (root / "does_not_exist").string().c_str(),
+                                       outDir.string().c_str(), &noBaseSt));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+verify_fail\s+file=\[copy\.bin\]\s+op=0\s+ioErr=1\b)"));
+
+        // Truncated base file for COPY_FULL (op=0) -> verify_fail op=0
+        const fs::path truncCopyDir = root / "vf_trunc_copy";
+        TEST_CHECK(WriteBytesFile(truncCopyDir / "copy.bin", std::vector<uint8_t>(100u, 0x01u)));
+        TEST_CHECK(WriteBytesFile(truncCopyDir / "patch.bin", patchBase));
+        logs.Clear();
+        TEST_CHECK(!SaveDelta_ApplyZip(validZip.string().c_str(), truncCopyDir.string().c_str(), outDir.string().c_str()));
+        TEST_CHECK(!fs::exists(outDir / "copy.bin", ec));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+verify_fail\s+file=\[copy\.bin\]\s+op=0\s+ioErr=1\b)"));
+
+        // Truncated base file for PATCH_BLOCKS (op=2) -> verify_fail op=2
+        const fs::path truncPatchDir = root / "vf_trunc_patch";
+        TEST_CHECK(WriteBytesFile(truncPatchDir / "copy.bin", copyData));
+        TEST_CHECK(WriteBytesFile(truncPatchDir / "patch.bin", std::vector<uint8_t>(1024u, 0x02u)));
+        logs.Clear();
+        TEST_CHECK(!SaveDelta_ApplyZip(validZip.string().c_str(), truncPatchDir.string().c_str(), outDir.string().c_str()));
+        TEST_CHECK(!fs::exists(outDir / "patch.bin", ec));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+verify_fail\s+file=\[patch\.bin\]\s+op=2\s+ioErr=1\b)"));
+    }
+
+    // 9. save_zip.cpp UTF-8 IsSafeEntryName verification
+    {
+        const fs::path utf8Zip = root / "savezip_utf8.zip";
+        const fs::path utf8Out = root / "savezip_utf8_out";
+        const auto payload = MakeDeterministicPattern(512u, 0xD001u);
+        const std::string u8Entry = "\xD0\x9A\xD0\xBE\xD0\xBE\xD0\xBF/\xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB_\xE2\x98\x85.bin";
+        TEST_CHECK(WriteSingleEntryZip(utf8Zip, u8Entry.c_str(), payload.data(), payload.size()));
+        TEST_CHECK(UnzipToDirectory(utf8Zip.string().c_str(), utf8Out.string().c_str()));
+        std::vector<uint8_t> got;
+        const fs::path expectedPath = utf8Out / fs::path(L"\u041a\u043e\u043e\u043f") / fs::path(L"\u0444\u0430\u0439\u043b_\u2605.bin");
+        TEST_CHECK(ReadBytesFile(expectedPath, got) && got == payload);
+
+        const char* kUnsafeNames[] = { "../escape.bin", "/abs.bin", "C:/drive.bin", "sub/../../escape.bin" };
+        for (size_t i = 0; i < sizeof(kUnsafeNames) / sizeof(kUnsafeNames[0]); ++i) {
+            const fs::path badZip = root / ("unsafe_" + std::to_string(i) + ".zip");
+            const std::string unsafeName(kUnsafeNames[i]);
+            std::string placeholder(unsafeName.size(), 'Q');
+            TEST_CHECK(!placeholder.empty());
+            placeholder[0] = 'Z';
+            TEST_CHECK(WriteSingleEntryZip(badZip, placeholder.c_str(), payload.data(), payload.size()));
+            std::vector<uint8_t> zipBytes;
+            TEST_CHECK(ReadBytesFile(badZip, zipBytes));
+            size_t patched = 0;
+            for (size_t pos = 0; pos + placeholder.size() <= zipBytes.size(); ++pos) {
+                if (memcmp(zipBytes.data() + pos, placeholder.data(), placeholder.size()) == 0) {
+                    memcpy(zipBytes.data() + pos, unsafeName.data(), unsafeName.size());
+                    ++patched;
+                    pos += placeholder.size() - 1u;
+                }
+            }
+            TEST_CHECK(patched == 2u);
+            TEST_CHECK(WriteBytesFile(badZip, zipBytes));
+            TEST_CHECK(!UnzipToDirectory(badZip.string().c_str(), (root / "unsafe_out").string().c_str()));
+        }
+    }
+    return true;
+}
+
+bool SubTest_NetAudit_Protocol69SaveSyncLoopback()
+{
+    namespace fs = std::filesystem;
+    TEST_CHECK(NetworkInit());
+    SaveSync_ResetDisconnectForTest();
+    SaveSync_SetSkipDeltaManifestOnceForTest(false);
+    LogCaptureGuard logs;
+
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / "net_audit_proto69";
+    fs::remove_all(root, ec);
+
+    char backupDirBuf[MAX_PATH] = {};
+    TEST_CHECK(SaveSync_GetGameSaveDirForTest(backupDirBuf, sizeof(backupDirBuf), "coop_client_backup"));
+    const fs::path backupDir(backupDirBuf);
+    fs::remove_all(backupDir, ec);
+
+    struct Proto69Cleanup {
+        fs::path r;
+        fs::path b;
+        ModPackMode prevPack;
+        ~Proto69Cleanup()
+        {
+            SaveSync_SetSkipDeltaManifestOnceForTest(false);
+            ModSync_SetPackMode(prevPack);
+            ModSync_EndSession();
+            std::error_code e;
+            fs::remove_all(r, e);
+            fs::remove_all(b, e);
+        }
+    } cleanup{ root, backupDir, ModSync_GetPackMode() };
+
+    const fs::path hostSave1 = root / "host_save1";
+    const fs::path hostSave2 = root / "host_save2";
+    const fs::path hostZip1  = root / "host1.zip";
+    const fs::path cliZip1   = root / "cli1.zip";
+    const fs::path cliDest1  = root / "cli_dest1";
+    const fs::path hostZip2  = root / "host2.zip";
+    const fs::path cliZip2   = root / "cli2.zip";
+    const fs::path cliDest2  = root / "cli_dest2";
+
+    const auto terrain = MakeDeterministicPattern(128u * 1024u, 0xE101u);
+    const auto bld1    = MakeDeterministicPattern(512u * 1024u, 0xE102u);
+    auto bld2 = bld1;
+    for (size_t i = 0; i < 64u; ++i) bld2[2u * SAVE_DELTA_BLOCK_SIZE + i] ^= 0x5Au;
+    const auto extra   = MakeDeterministicPattern(4096u, 0xE103u);
+
+    TEST_CHECK(WriteBytesFile(hostSave1 / "terrain.bin", terrain));
+    TEST_CHECK(WriteBytesFile(hostSave1 / "buildings.bin", bld1));
+    TEST_CHECK(WriteBytesFile(hostSave2 / "terrain.bin", terrain));
+    TEST_CHECK(WriteBytesFile(hostSave2 / "buildings.bin", bld2));
+    TEST_CHECK(WriteBytesFile(hostSave2 / "extra.bin", extra));
+
+    // (a) Cold join loopback roundtrip -> PreserveClientBackup
+    {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+
+        SaveDeltaManifest hostMan = {};
+        bool hostManOk = false;
+        std::thread hostTh([&]() {
+            hostManOk = SaveSync_ExchangeDeltaManifestForTest(
+                static_cast<uintptr_t>(srv), true, nullptr, &hostMan);
+        });
+        const bool cliManOk = SaveSync_ExchangeDeltaManifestForTest(
+            static_cast<uintptr_t>(cli), false, backupDir.string().c_str(), nullptr);
+        hostTh.join();
+        TEST_CHECK(hostManOk && cliManOk && hostMan.files.empty());
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_build\s+role=CLIENT\s+reason=no_backup\s+dirExists=0\s+files=0\s+skippedUnreadable=0\s+blocks=0\s+bytes=0\s+ms=\d+)"));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_recv\s+role=HOST\s+bytes=0\s+files=0\s+blocks=0\s+blockSize=65536\s+parseOk=1\s+err=none\s+ms=\d+)"));
+
+        SaveDeltaStats packSt = {};
+        TEST_CHECK(SaveDelta_PackZip(hostSave1.string().c_str(), &hostMan, hostZip1.string().c_str(), &packSt));
+        TEST_CHECK(!packSt.usedDelta && packSt.reason == "cold_join" && packSt.fullFiles == 2u);
+        SaveSync_LogHostDeltaStatsForTest(packSt);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s*host:\s*used=0\s+raw=\d+\s+archive=\d+\s+reused=0\s+files=2\s+\(skipped=0\s+patched=0\s+full=2\)\s+aborts80=0\s+blkStream=0\s+packMs=\d+\s+reason=cold_join)"));
+
+        bool sendOk = false;
+        std::thread tx([&]() { sendOk = NetworkSendFileAckPaced(srv, hostZip1.string().c_str()); });
+        const bool recvOk = NetworkReceiveFileAckPaced(cli, cliZip1.string().c_str());
+        tx.join();
+        TEST_CHECK(sendOk && recvOk);
+
+        SaveDeltaStats applySt = {};
+        TEST_CHECK(SaveSync_ClientApplyZipForTest(cliZip1.string().c_str(), backupDir.string().c_str(),
+                                                  cliDest1.string().c_str(), &applySt));
+        TEST_CHECK(!applySt.usedDelta && applySt.archiveBytes == packSt.archiveBytes &&
+                   applySt.rawBytes == packSt.rawBytes && applySt.totalFiles == 2u);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s*client:\s*used=0\s+verified=1\s+raw=\d+\s+archive=\d+\s+reused=0\s+files=2\s+\(skipped=0\s+patched=0\s+full=2\)\s+applyMs=\d+\s+err=none\s+failFile=\[\])"));
+        TEST_CHECK(SaveSync_PreserveClientBackupForTest(cliDest1.string().c_str()));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_SYNC\]\s+backup_preserved\s+files=2\s+bytes=\d+\s+ms=\d+\s+ok=1)"));
+    }
+
+    // (b) Warm resync loopback roundtrip (manifest > 0 -> PackZip used=1 -> ACK-paced -> ApplyZip used=1)
+    {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+
+        SaveDeltaManifest hostMan = {};
+        bool hostManOk = false;
+        std::thread hostTh([&]() {
+            hostManOk = SaveSync_ExchangeDeltaManifestForTest(
+                static_cast<uintptr_t>(srv), true, nullptr, &hostMan);
+        });
+        const bool cliManOk = SaveSync_ExchangeDeltaManifestForTest(
+            static_cast<uintptr_t>(cli), false, backupDir.string().c_str(), nullptr);
+        hostTh.join();
+        TEST_CHECK(hostManOk && cliManOk && hostMan.files.size() == 2u);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_build\s+role=CLIENT\s+reason=ok\s+dirExists=1\s+files=2\b)"));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_recv\s+role=HOST\s+bytes=\d+\s+files=2\s+blocks=8\s+blockSize=65536\s+parseOk=1\s+err=none\s+ms=\d+)"));
+
+        SaveDeltaStats packSt = {};
+        TEST_CHECK(SaveDelta_PackZip(hostSave2.string().c_str(), &hostMan, hostZip2.string().c_str(), &packSt));
+        TEST_CHECK(packSt.usedDelta && packSt.skippedFiles == 1u && packSt.patchedFiles == 1u && packSt.fullFiles == 1u);
+        SaveSync_LogHostDeltaStatsForTest(packSt);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s*host:\s*used=1\s+raw=\d+\s+archive=\d+\s+reused=\d+\s+files=3\s+\(skipped=1\s+patched=1\s+full=1\)\s+aborts80=0\s+blkStream=\d+\s+packMs=\d+\s+reason=delta)"));
+
+        bool sendOk = false;
+        std::thread tx([&]() { sendOk = NetworkSendFileAckPaced(srv, hostZip2.string().c_str()); });
+        const bool recvOk = NetworkReceiveFileAckPaced(cli, cliZip2.string().c_str());
+        tx.join();
+        TEST_CHECK(sendOk && recvOk);
+
+        SaveDeltaStats applySt = {};
+        TEST_CHECK(SaveSync_ClientApplyZipForTest(cliZip2.string().c_str(), backupDir.string().c_str(),
+                                                  cliDest2.string().c_str(), &applySt));
+        TEST_CHECK(applySt.usedDelta && applySt.rawBytes == packSt.rawBytes &&
+                   applySt.archiveBytes == packSt.archiveBytes && applySt.reusedBytes == packSt.reusedBytes &&
+                   applySt.skippedFiles == 1u && applySt.patchedFiles == 1u && applySt.fullFiles == 1u);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s*client:\s*used=1\s+verified=1\s+raw=\d+\s+archive=\d+\s+reused=\d+\s+files=3\s+\(skipped=1\s+patched=1\s+full=1\)\s+applyMs=\d+\s+err=none\s+failFile=\[\])"));
+        std::vector<uint8_t> gotBld, gotExt;
+        TEST_CHECK(ReadBytesFile(cliDest2 / "buildings.bin", gotBld) && gotBld == bld2);
+        TEST_CHECK(ReadBytesFile(cliDest2 / "extra.bin", gotExt) && gotExt == extra);
+    }
+
+    // (c) Corrupt manifest bytes -> Host falls back cleanly to empty manifest + logs parseOk=0
+    {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+
+        SaveDeltaManifest hostMan = {};
+        bool hostOk = false;
+        ScopedThreadJoin hostTh{
+            std::thread([&]() {
+                hostOk = SaveSync_ExchangeDeltaManifestForTest(
+                    static_cast<uintptr_t>(srv), true, nullptr, &hostMan);
+            }),
+            srv
+        };
+        const uint32_t badLen = 24u;
+        const std::vector<uint8_t> garbage(badLen, 0xCCu);
+        TEST_CHECK(NetworkSendExact(cli, &badLen, sizeof(badLen)));
+        TEST_CHECK(NetworkSendExact(cli, garbage.data(), garbage.size()));
+        hostTh.Join();
+        TEST_CHECK(hostOk && hostMan.files.empty());
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+(host:\s*manifest parse failed|manifest_recv\b.*\bparseOk=0\b))"));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_recv\s+role=HOST\s+bytes=24\s+files=0\s+blocks=0\s+blockSize=65536\s+parseOk=0\s+err=bad_magic\s+ms=\d+)"));
+    }
+
+    // (d) Oversize manifestLen == SAVE_DELTA_MAX_MANIFEST + 1 -> rejected without >1 MB alloc
+    {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+
+        SaveDeltaManifest hostMan = {};
+        bool hostOk = true;
+        ScopedThreadJoin hostTh{
+            std::thread([&]() {
+                hostOk = SaveSync_ExchangeDeltaManifestForTest(
+                    static_cast<uintptr_t>(srv), true, nullptr, &hostMan);
+            }),
+            srv
+        };
+        const uint32_t tooBig = static_cast<uint32_t>(SAVE_DELTA_MAX_MANIFEST + 1u);
+        TEST_CHECK(NetworkSendExact(cli, &tooBig, sizeof(tooBig)));
+        hostTh.Join();
+        TEST_CHECK(!hostOk);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_recv\s+role=HOST\s+bytes=1048577\s+files=0\s+blocks=0\s+blockSize=0\s+parseOk=0\s+err=oversize\s+ms=\d+)"));
+    }
+
+    // (e) g_skipDeltaManifestOnce retry lifecycle + same_dir non-destructive guard in SaveSync_ClientApplyZipForTest
+    {
+        // Verify ClientApplyZipForTest does not delete backupDir on same_dir refusal (P2 #1)
+        SaveDeltaStats sameDirSt = {};
+        TEST_CHECK(!SaveSync_ClientApplyZipForTest(cliZip2.string().c_str(), backupDir.string().c_str(),
+                                                   backupDir.string().c_str(), &sameDirSt));
+        TEST_CHECK(sameDirSt.errorCode == "same_dir");
+        TEST_CHECK(fs::exists(backupDir / "buildings.bin", ec));
+        SaveSync_SetSkipDeltaManifestOnceForTest(false);
+
+        auto corrupted = bld1;
+        corrupted[10] ^= 0xFFu;
+        TEST_CHECK(WriteBytesFile(backupDir / "buildings.bin", corrupted));
+
+        logs.Clear();
+        SaveDeltaStats failSt = {};
+        TEST_CHECK(!SaveSync_ClientApplyZipForTest(cliZip2.string().c_str(), backupDir.string().c_str(),
+                                                   (root / "retry_fail_dest").string().c_str(), &failSt));
+        TEST_CHECK(SaveSync_GetSkipDeltaManifestOnceForTest());
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s*client:\s*used=1\s+verified=0\b.*\berr=reconstruct\s+failFile=\[buildings\.bin\])"));
+
+        // Retry manifest exchange sends 0 bytes and logs skipping + reason=prior_fail
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+        SaveDeltaManifest retryMan = {};
+        bool hostOk = false;
+        ScopedThreadJoin hostTh{
+            std::thread([&]() {
+                hostOk = SaveSync_ExchangeDeltaManifestForTest(
+                    static_cast<uintptr_t>(srv), true, nullptr, &retryMan);
+            }),
+            srv
+        };
+        const bool cliOk = SaveSync_ExchangeDeltaManifestForTest(
+            static_cast<uintptr_t>(cli), false, backupDir.string().c_str(), nullptr);
+        hostTh.Join();
+        TEST_CHECK(hostOk && cliOk && retryMan.files.empty());
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+client:\s*skipping delta manifest)"));
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_build\s+role=CLIENT\s+reason=prior_fail\s+dirExists=1\s+files=0\b)"));
+
+        // Cold unpack succeeds, but flag MUST stay armed until PreserveClientBackup succeeds (P2 #4)
+        const fs::path retryDest = root / "retry_ok_dest";
+        TEST_CHECK(SaveSync_ClientApplyZipForTest(cliZip1.string().c_str(), backupDir.string().c_str(),
+                                                  retryDest.string().c_str()));
+        TEST_CHECK(SaveSync_GetSkipDeltaManifestOnceForTest());
+        TEST_CHECK(SaveSync_PreserveClientBackupForTest(retryDest.string().c_str()));
+        TEST_CHECK(!SaveSync_GetSkipDeltaManifestOnceForTest());
+    }
+
+    // (f) Mid-manifest disconnect -> Host returns false + logs err=io_err
+    {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+        SaveDeltaManifest hostMan = {};
+        bool hostOk = true;
+        ScopedThreadJoin hostTh{
+            std::thread([&]() {
+                hostOk = SaveSync_ExchangeDeltaManifestForTest(
+                    static_cast<uintptr_t>(srv), true, nullptr, &hostMan);
+            }),
+            srv
+        };
+        const uint32_t partialLen = 256u;
+        const uint8_t part[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+        TEST_CHECK(NetworkSendExact(cli, &partialLen, sizeof(partialLen)));
+        TEST_CHECK(NetworkSendExact(cli, part, sizeof(part)));
+        closesocket(cliG.s);
+        cliG.s = INVALID_SOCKET;
+        hostTh.Join();
+        TEST_CHECK(!hostOk);
+        TEST_CHECK(logs.HasRegex(R"(\[SAVE_DELTA\]\s+manifest_recv\s+role=HOST\s+bytes=256\s+files=0\s+blocks=0\s+blockSize=0\s+parseOk=0\s+err=io_err\s+ms=\d+)"));
+    }
+
+    // (g) Full Protocol 69 SaveSync_ExchangeHandshakeOverSocketForTest (Hello + DLC + MSG_MOD_SYNC + Step 4 Manifest)
+    {
+        ModSync_SetPackMode(MOD_PACK_SAVE_ONLY);
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+        bool hostOk = false;
+        char hostWhy[256] = {};
+        char cliWhy[256] = {};
+        ScopedThreadJoin hostTh{
+            std::thread([&]() {
+                hostOk = SaveSync_ExchangeHandshakeOverSocketForTest(
+                    static_cast<uintptr_t>(srv), true, "", true, hostSave1.string().c_str(), hostWhy, sizeof(hostWhy));
+            }),
+            srv
+        };
+        const bool cliOk = SaveSync_ExchangeHandshakeOverSocketForTest(
+            static_cast<uintptr_t>(cli), false, "", true, "", cliWhy, sizeof(cliWhy));
+        hostTh.Join();
+        TEST_CHECK(hostOk && cliOk);
+    }
+    return true;
+}
+
+bool SubTest_NetAudit_AckPacingAndSteamP2P()
+{
+    namespace fs = std::filesystem;
+    TEST_CHECK(NetworkInit());
+    LogCaptureGuard logs;
+
+    std::error_code ec;
+    const fs::path root = fs::path(g_mockBaseDir) / "net_audit_ack_p2p";
+    fs::remove_all(root, ec);
+    struct TempCleanup {
+        fs::path p;
+        ~TempCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    const fs::path file512k = root / "payload_512k.bin";
+    const auto data512k = MakeDeterministicPattern(512u * 1024u, 0xF101u);
+    TEST_CHECK(WriteBytesFile(file512k, data512k));
+
+    // 1. Invalid ACK rejection tests (P1 #1): > fileSize, premature mid (sent < ack < file),
+    //    premature final (ack == file while sent < file), and regressive (ack < acked)
+    struct BadAckCase {
+        uint64_t badAck;
+        bool sendTwoValidFirst;
+    };
+    const BadAckCase kBadAcks[] = {
+        { static_cast<uint64_t>(data512k.size()) + 1ULL, false }, // ackBytes > fileSize
+        { 131072ULL, false },                                     // sentTotal (64K) < ackBytes (128K) < fileSize
+        { static_cast<uint64_t>(data512k.size()), false },        // P1 #1 spin-loop regression: ackBytes == fileSize while sentTotal == 64K
+        { 65536ULL, true },                                       // regressive: ack 64K after 128K
+    };
+    for (const BadAckCase& tc : kBadAcks) {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+
+        std::thread badPeer([&]() {
+            uint64_t fsz = 0;
+            std::vector<uint8_t> chunk(65536u);
+            if (!NetworkRecvExact(cli, &fsz, sizeof(fsz))) return;
+            if (!NetworkRecvExact(cli, chunk.data(), chunk.size())) return;
+            if (tc.sendTwoValidFirst) {
+                const uint64_t a1 = 65536ULL;
+                if (!NetworkSendExact(cli, &a1, sizeof(a1))) return;
+                if (!NetworkRecvExact(cli, chunk.data(), chunk.size())) return;
+                const uint64_t a2 = 131072ULL;
+                if (!NetworkSendExact(cli, &a2, sizeof(a2))) return;
+                if (!NetworkRecvExact(cli, chunk.data(), chunk.size())) return;
+            }
+            (void)NetworkSendExact(cli, &tc.badAck, sizeof(tc.badAck));
+        });
+
+        const ULONGLONG t0 = GetTickCount64();
+        const bool ok = NetworkSendFileAckPaced(srv, file512k.string().c_str(), nullptr, nullptr, nullptr, 65536u, 3000u);
+        const ULONGLONG dt = GetTickCount64() - t0;
+        shutdown(srv, SD_BOTH);
+        badPeer.join();
+        TEST_CHECK(!ok);
+        TEST_CHECK(dt < 2000ULL);
+        TEST_CHECK(logs.HasRegex(R"(NETWORK:\s*invalid ACK)"));
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=TCP\b.*\bok=0\s+err=invalid_ack)"));
+    }
+
+    // 2. ACK stall timeout (ackTimeoutMs = 500 ms with non-ACKing receiver)
+    {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+
+        std::atomic<bool> releasePeer{ false };
+        std::thread silentPeer([&]() {
+            uint64_t fsz = 0;
+            std::vector<uint8_t> chunk(65536u);
+            if (NetworkRecvExact(cli, &fsz, sizeof(fsz))) {
+                (void)NetworkRecvExact(cli, chunk.data(), chunk.size());
+            }
+            while (!releasePeer.load()) Sleep(10);
+        });
+        const ULONGLONG t0 = GetTickCount64();
+        const bool ok = NetworkSendFileAckPaced(srv, file512k.string().c_str(), nullptr, nullptr, nullptr, 65536u, 500u);
+        const ULONGLONG dt = GetTickCount64() - t0;
+        releasePeer.store(true);
+        shutdown(srv, SD_BOTH);
+        silentPeer.join();
+        TEST_CHECK(!ok && dt >= 400ULL && dt < 3000ULL);
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=TCP\b.*\bok=0\s+err=ack_timeout)"));
+    }
+
+    // 3. kAckStepMs (200 ms) timer-driven ACK on slow sender
+    {
+        const fs::path outTimer = root / "timer_ack_out.bin";
+        const auto data192k = MakeDeterministicPattern(196608u, 0xF202u);
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+
+        const DWORD rcvToMs = 5000u;
+        setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvToMs), sizeof(rcvToMs));
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvToMs), sizeof(rcvToMs));
+
+        bool recvOk = false;
+        ScopedThreadJoin rx{
+            std::thread([&]() {
+                recvOk = NetworkReceiveFileAckPaced(cli, outTimer.string().c_str(), nullptr, nullptr, nullptr);
+            }),
+            srv
+        };
+        const uint64_t totalLen = static_cast<uint64_t>(data192k.size());
+        TEST_CHECK(NetworkSendExact(srv, &totalLen, sizeof(totalLen)));
+        // Send full 64 KB chunk #1 so NetworkReceiveFileAckPaced completes its first 64 KB read and ACKs via bufferDrained.
+        TEST_CHECK(NetworkSendExact(srv, data192k.data(), 65536u));
+        uint64_t ack1 = 0;
+        TEST_CHECK(NetworkRecvExact(srv, &ack1, sizeof(ack1)) && ack1 == 65536ULL);
+        // Sleep > kAckStepMs (200 ms), then send remaining 128 KB (chunks #2+#3) together so bufferDrained==false
+        // after chunk #2, delta (64 KB) < kAckStepBytes (256 KB), and ONLY kAckStepMs triggers the mid-ACK at 131072.
+        Sleep(240);
+        TEST_CHECK(NetworkSendExact(srv, data192k.data() + 65536u, data192k.size() - 65536u));
+        bool sawTimerMidAck = false;
+        uint64_t prevAck = ack1;
+        while (prevAck < totalLen) {
+            uint64_t a = 0;
+            TEST_CHECK(NetworkRecvExact(srv, &a, sizeof(a)));
+            TEST_CHECK(a > prevAck && a <= totalLen);
+            if (a > 65536ULL && a < totalLen) sawTimerMidAck = true;
+            prevAck = a;
+        }
+        rx.Join();
+        TEST_CHECK(recvOk && sawTimerMidAck);
+        std::vector<uint8_t> got;
+        TEST_CHECK(ReadBytesFile(outTimer, got) && got == data192k);
+    }
+
+    // 4. Oversized > 2 GiB receive header rejection
+    {
+        logs.Clear();
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+        const uint64_t bogusSize = (2ULL * 1024ULL * 1024ULL * 1024ULL) + 1ULL;
+        TEST_CHECK(NetworkSendExact(srv, &bogusSize, sizeof(bogusSize)));
+        const fs::path oversizeOut = root / "oversize_out.bin";
+        TEST_CHECK(!NetworkReceiveFileAckPaced(cli, oversizeOut.string().c_str()));
+        TEST_CHECK(!fs::exists(oversizeOut, ec));
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=RECV\s+transport=TCP\b.*\bok=0\s+err=header_err)"));
+    }
+
+    // 5. Cyrillic file paths through NetworkSendFileAckPaced / NetworkReceiveFileAckPaced + [NET_BULK] ok=1 regex
+    {
+        logs.Clear();
+        const fs::path cyrDir = root / ChooseAnsiNonAsciiDirName();
+        const fs::path cyrIn  = cyrDir / L"in.bin";
+        const fs::path cyrOut = cyrDir / L"out.bin";
+        const auto cyrData = MakeDeterministicPattern(128u * 1024u + 19u, 0xF303u);
+        TEST_CHECK(WriteBytesFile(cyrIn, cyrData));
+
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli));
+        ScopedWinSocket srvG{ srv }, cliG{ cli };
+        bool sendOk = false;
+        std::thread tx([&]() { sendOk = NetworkSendFileAckPaced(srv, cyrIn.string().c_str()); });
+        const bool recvOk = NetworkReceiveFileAckPaced(cli, cyrOut.string().c_str());
+        tx.join();
+        TEST_CHECK(sendOk && recvOk);
+        std::vector<uint8_t> got;
+        TEST_CHECK(ReadBytesFile(cyrOut, got) && got == cyrData);
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=TCP\s+bytes=\d+\s+ms=\d+\s+mbps=\d+\.\d{2}\s+window=4194304\s+peakInFlight=\d+\s+winWaits=\d+\(\d+ms\)\s+acks=\d+\s+chunks=\d+\s+ok=1\s+err=none)"));
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=RECV\s+transport=TCP\s+bytes=\d+\s+ms=\d+\s+mbps=\d+\.\d{2}\s+window=0\s+peakInFlight=0\s+winWaits=0\(0ms\)\s+acks=\d+\s+chunks=\d+\s+ok=1\s+err=none)"));
+    }
+
+    // 6. Final-ACK send failure removes partial output file on Steam socket (P2 #3)
+    {
+        logs.Clear();
+        ScopedSteamTestSocket sFinal;
+        sFinal.s = SteamP2P_CreateTestSocketForTest(76561198000029001ULL, SAVE_SYNC_PORT, 901u, 500u, true);
+        TEST_CHECK(sFinal.s != INVALID_SOCKET);
+        const fs::path finalOut = root / "final_ack_fail.bin";
+        const uint64_t len = 1024ULL;
+        const auto payload = MakeDeterministicPattern(static_cast<size_t>(len), 0xF404u);
+        SteamP2P_InjectTestFrameForTest(76561198000029001ULL, 3u, SAVE_SYNC_PORT, 901u, &len, sizeof(len));
+        SteamP2P_InjectTestFrameForTest(76561198000029001ULL, 3u, SAVE_SYNC_PORT, 901u, payload.data(), static_cast<uint32_t>(len));
+        TEST_CHECK(!NetworkReceiveFileAckPaced(sFinal.s, finalOut.string().c_str()));
+        TEST_CHECK(!fs::exists(finalOut, ec));
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=RECV\s+transport=SteamP2P\b.*\bok=0\b)"));
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\s+relay=[01]\s+bufFrames=\d+\s+nonBufFrames=\d+\s+smallAckFrames=\d+\s+bpWaits=\d+\(\d+ms\)\s+peakSendQ=\d+\s+pumpCalls=\d+\s+pumpFrames=\d+\s+pumpCapHits=\d+\s+oversizedDrops=\d+)"));
+    }
+
+    // 7. Steam P2P: ABA stale SetBulkMode, multi-slot channel 5556 ref-counting, 65536+500 split + final-chunk flush,
+    //    cancelFlag waking NetworkRecvExact, and SteamP2P_Shutdown clearing bulk flags
+    {
+        // (a) ABA stale socket passed to SteamP2P_SetBulkMode is strict no-op
+        const SOCKET stale = SteamP2P_CreateTestSocketForTest(76561198000029010ULL, SAVE_SYNC_PORT, 910u, 500u, true);
+        TEST_CHECK(stale != INVALID_SOCKET);
+        SteamP2P_CloseSocket(stale);
+
+        ScopedSteamTestSocket sA, sB, sLock;
+        sA.s = SteamP2P_CreateTestSocketForTest(76561198000029011ULL, SAVE_SYNC_PORT, 911u, 500u, true);
+        sB.s = SteamP2P_CreateTestSocketForTest(76561198000029012ULL, SAVE_SYNC_PORT, 912u, 500u, true);
+        sLock.s = SteamP2P_CreateTestSocketForTest(76561198000029013ULL, LOCKSTEP_PORT, 913u, 500u, true);
+        TEST_CHECK(sA.s != INVALID_SOCKET && sB.s != INVALID_SOCKET && sLock.s != INVALID_SOCKET);
+        TEST_CHECK(sA.s != stale);
+
+        uint32_t chunk = 0;
+        int32_t qCap = 0;
+        int sendType = 0, pumpMax = 0;
+
+        SteamP2P_SetBulkMode(sA.s, true);
+        SteamP2P_SetBulkMode(stale, false); // Stale ABA handle MUST NOT turn off sA!
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+        TEST_CHECK(chunk == 65536u && qCap == 2097152 && sendType == 3 && pumpMax == 256);
+
+        // (b) 65536 + 500 multi-chunk split: 65536 B buffered (3), 500 B tail non-buffered (2)
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 500u, &pumpMax));
+        TEST_CHECK(sendType == 2 && pumpMax == 256);
+
+        // (c) Multi-slot channel 5556 ref-counting (256 -> stays 256 while sB active -> 64 when all clear; LOCKSTEP_PORT stays 64)
+        SteamP2P_SetBulkMode(sB.s, true);
+        SteamP2P_SetBulkMode(sLock.s, true);
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sLock.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+        TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
+
+        logs.Clear();
+        SteamP2P_SetBulkMode(sA.s, false); // Final-chunk flush policy switches sA to sendType=2 & emits summary
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\b)"));
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+        TEST_CHECK(sendType == 2 && pumpMax == 256); // sB still holds channel 5556 at 256!
+
+        SteamP2P_SetBulkMode(stale, true); // Stale ABA handle MUST NOT re-enable sA!
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+        TEST_CHECK(sendType == 2);
+
+        SteamP2P_CloseSocket(sB.s);
+        sB.s = INVALID_SOCKET;
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+        TEST_CHECK(pumpMax == 64);
+
+        // (d) cancelFlag waking Steam P2P NetworkRecvExact promptly
+        ScopedSteamTestSocket sCancel;
+        sCancel.s = SteamP2P_CreateTestSocketForTest(76561198000029014ULL, SAVE_SYNC_PORT, 914u, 5000u, true);
+        TEST_CHECK(sCancel.s != INVALID_SOCKET);
+        volatile bool cancelRecv = false;
+        std::thread cancelTh([&]() {
+            Sleep(25);
+            cancelRecv = true;
+        });
+        uint8_t dummyBuf[16] = {};
+        const ULONGLONG c0 = GetTickCount64();
+        const bool recvRes = NetworkRecvExact(sCancel.s, dummyBuf, sizeof(dummyBuf), &cancelRecv);
+        const ULONGLONG cDt = GetTickCount64() - c0;
+        cancelTh.join();
+        TEST_CHECK(!recvRes && cDt < 1000ULL);
+
+        // (e) SteamP2P_Shutdown clearing bulk flags
+        SteamP2P_SetBulkMode(sA.s, true);
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+        TEST_CHECK(sendType == 3 && pumpMax == 256);
+        SteamP2P_SimulateShutdownBulkClearForTest();
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+        TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
+    }
+    return true;
+}
+
+} // namespace
+
+bool SubTest_V1817_SaveDeltaAndSteamP2PBulk()
+{
+    printf("    [V1817-3: SaveDelta Manifest, 64KB Block Patch, CRC/FNV Verification & Cold Fallback] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_SaveDeltaManifestPackApplyAndFallback()) return false;
+
+    printf("    [V1817-3b: SaveDelta Cyrillic/Unicode Paths (Delta & Cold Fallback)] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_SaveDeltaCyrillicAndUnicodePaths()) return false;
+
+    printf("    [V1817-3c: SaveDelta Partial Blocks, Grow/Shrink, >80%% Abort Rollback & Strict Fallback] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_SaveDeltaPartialGrowShrinkAbortAndStrictFallback()) return false;
+
+    printf("    [V1817-3d: SaveDelta Malformed Manifest & Recipe Bounds/Overflow/OOM Rejection] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_SaveDeltaMalformedManifestAndRecipeRejection()) return false;
+
+    printf("    [V1817-4: SteamP2P Bulk Policy (5556 vs 5560, Small-Chunk ACKs, Receiver Pump) & 4MB Default Window] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1817_SteamP2PBulkModeAndAckPacing()) return false;
     return true;
 }

@@ -8,6 +8,7 @@
 
 struct SmokeCaptureStep {
     int phase;
+    int targetId;
     unsigned long long waitUntilTick;
     unsigned long long targetPtr;
     uint32_t origWord;
@@ -16,16 +17,36 @@ struct SmokeCaptureStep {
     uint8_t targetByte;
 };
 
+struct SmokeCargoStep {
+    int stage;
+    int objId;
+    int targetId;
+    unsigned stopIdx;
+    unsigned seededStopCount;
+    unsigned long long waitUntilTick;
+    unsigned long long objPtr;
+    unsigned long long targetPtr;
+    unsigned long long submitMs;
+};
+
 struct SmokeCaptureState {
+    int generation;
     SmokeCaptureStep bldSwitch;
     SmokeCaptureStep vehSwitch;
     SmokeCaptureStep settingDiff;
     SmokeCaptureStep gameRules;
+    SmokeCargoStep cargoLinkHost;
+    SmokeCargoStep cargoStopClient;
 };
 
 void SmokeCapture_Reset(SmokeCaptureState* s);
 void SmokeCapture_TickAll(SmokeCaptureState* s, const unsigned char* exeBase, bool isHost,
-                          unsigned long long tick, unsigned long long bldSwTick,
-                          unsigned long long vehSwTick, unsigned long long settingTick,
-                          unsigned long long rulesTick);
+                          bool twoStates, unsigned long long tick,
+                          unsigned long long bldSwTick, unsigned long long vehSwTick,
+                          unsigned long long settingTick, unsigned long long rulesTick,
+                          unsigned long long cargoLinkTick = 0ULL,
+                          unsigned long long cargoStopTick = 0ULL,
+                          int preferClientVehIdx = -1,
+                          const float* hostLinkSrcPos = nullptr,
+                          const float* hostLinkDstPos = nullptr);
 bool SmokeCapture_RunOneChaosMutation(const unsigned char* exeBase, int stateOwner, uint64_t* rng);
