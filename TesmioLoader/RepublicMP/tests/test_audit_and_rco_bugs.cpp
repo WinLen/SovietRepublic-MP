@@ -6,6 +6,8 @@
 //   - Hotfix v1.7.1 (#60) and RCO Rail Construction fixes (#61)
 
 #include "test_harness.h"
+#include "../lockstep/hover_tools.h"
+#include "../session/smoke_chaos_poison.h"
 #include "../world_sync/view_list_scope.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -3345,6 +3347,553 @@ static bool SubTest_V1814_GroupToolMode12ViewListAndModalBlock()
     return true;
 }
 
+struct JoinHubMockRecorder {
+    int toolCalls;
+    int joinEdgesCalls;
+    unsigned char joinEdgesReturn;
+    unsigned long long joinEdgesNet;
+    int joinEdgesLo;
+    int joinEdgesHi;
+    unsigned char joinEdgesZero;
+    int removeLoopCalls;
+    unsigned long long removeLoopNet;
+    unsigned long long removeLoopSeg;
+    int refreshRoadCalls;
+    unsigned long long refreshRoadNet;
+    int refreshRailCalls;
+    unsigned long long refreshRailNet;
+    int fn146570Calls;
+    unsigned long long fn146570World;
+    unsigned long long fn146570Arg1;
+    unsigned long long fn146570Arg2;
+    int fn147BC0Calls;
+    unsigned long long fn147BC0World;
+    unsigned long long fn147BC0Arg1;
+    unsigned long long fn147BC0Arg2;
+    int fn59EFA0Calls;
+    unsigned long long fn59EFA0Ctx;
+    unsigned long long fn59EFA0Node;
+    unsigned long long fn59EFA0A3;
+    unsigned long long fn59EFA0A4;
+    int fn054960Calls;
+    unsigned long long fn054960Vec;
+    unsigned long long fn054960Val;
+    int fn148590Calls;
+    unsigned long long fn148590World;
+    unsigned long long fn148590Node;
+    unsigned long long fn148590A3;
+    unsigned char fn148590A4;
+    BYTE* mergedSegToPush;
+};
+
+static JoinHubMockRecorder g_jhMock = {};
+
+static void ResetJoinHubMock(unsigned char joinRet, BYTE* mergedSeg)
+{
+    memset(&g_jhMock, 0, sizeof(g_jhMock));
+    g_jhMock.joinEdgesReturn = joinRet;
+    g_jhMock.mergedSegToPush = mergedSeg;
+}
+
+static unsigned long long __fastcall MockJoinHubTool3E8A60(unsigned long long, unsigned long long)
+{
+    ++g_jhMock.toolCalls;
+    return 0;
+}
+
+static unsigned char __fastcall MockJoinEdges564AF0(unsigned long long net, int lo, int hi, unsigned char zero)
+{
+    ++g_jhMock.joinEdgesCalls;
+    g_jhMock.joinEdgesNet = net;
+    g_jhMock.joinEdgesLo = lo;
+    g_jhMock.joinEdgesHi = hi;
+    g_jhMock.joinEdgesZero = zero;
+    if (g_jhMock.joinEdgesReturn && g_jhMock.mergedSegToPush && net) {
+        BYTE** segEnd = *(BYTE***)(net + 0x2B8);
+        if (segEnd) {
+            *segEnd = g_jhMock.mergedSegToPush;
+            *(BYTE***)(net + 0x2B8) = segEnd + 1;
+        }
+    }
+    return g_jhMock.joinEdgesReturn;
+}
+
+static void __fastcall MockRemoveLoopSeg567A10(unsigned long long net, unsigned long long seg)
+{
+    ++g_jhMock.removeLoopCalls;
+    g_jhMock.removeLoopNet = net;
+    g_jhMock.removeLoopSeg = seg;
+}
+
+static void __fastcall MockRefreshRoad577D90(unsigned long long net)
+{
+    ++g_jhMock.refreshRoadCalls;
+    g_jhMock.refreshRoadNet = net;
+}
+
+static void __fastcall MockRefreshRail577A10(unsigned long long net)
+{
+    ++g_jhMock.refreshRailCalls;
+    g_jhMock.refreshRailNet = net;
+}
+
+static void __fastcall MockJoinUpdate146570(unsigned long long world, unsigned long long n1, unsigned long long n2)
+{
+    ++g_jhMock.fn146570Calls;
+    g_jhMock.fn146570World = world;
+    g_jhMock.fn146570Arg1 = n1;
+    g_jhMock.fn146570Arg2 = n2;
+}
+
+static void __fastcall MockJoinUpdate147BC0(unsigned long long world, unsigned long long n1, unsigned long long n2)
+{
+    ++g_jhMock.fn147BC0Calls;
+    g_jhMock.fn147BC0World = world;
+    g_jhMock.fn147BC0Arg1 = n1;
+    g_jhMock.fn147BC0Arg2 = n2;
+}
+
+static void __fastcall MockJoinUpdate59EFA0(unsigned long long ctx, unsigned long long node, unsigned long long a3, unsigned long long a4)
+{
+    ++g_jhMock.fn59EFA0Calls;
+    g_jhMock.fn59EFA0Ctx = ctx;
+    g_jhMock.fn59EFA0Node = node;
+    g_jhMock.fn59EFA0A3 = a3;
+    g_jhMock.fn59EFA0A4 = a4;
+}
+
+static void __fastcall MockPushPtr054960(unsigned long long vec, const unsigned long long* val)
+{
+    ++g_jhMock.fn054960Calls;
+    g_jhMock.fn054960Vec = vec;
+    g_jhMock.fn054960Val = val ? *val : 0;
+}
+
+static void __fastcall MockJoinUpdate148590(unsigned long long world, unsigned long long node, unsigned long long a3, unsigned char a4)
+{
+    ++g_jhMock.fn148590Calls;
+    g_jhMock.fn148590World = world;
+    g_jhMock.fn148590Node = node;
+    g_jhMock.fn148590A3 = a3;
+    g_jhMock.fn148590A4 = a4;
+}
+
+static void InstallJoinHubMockHooks()
+{
+    WriteAbsJmp12(g_mockExeBuffer + 0x3E8A60u, (void*)&MockJoinHubTool3E8A60);
+    WriteAbsJmp12(g_mockExeBuffer + 0x564AF0u, (void*)&MockJoinEdges564AF0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x567A10u, (void*)&MockRemoveLoopSeg567A10);
+    WriteAbsJmp12(g_mockExeBuffer + 0x577D90u, (void*)&MockRefreshRoad577D90);
+    WriteAbsJmp12(g_mockExeBuffer + 0x577A10u, (void*)&MockRefreshRail577A10);
+    WriteAbsJmp12(g_mockExeBuffer + 0x146570u, (void*)&MockJoinUpdate146570);
+    WriteAbsJmp12(g_mockExeBuffer + 0x147BC0u, (void*)&MockJoinUpdate147BC0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x59EFA0u, (void*)&MockJoinUpdate59EFA0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x054960u, (void*)&MockPushPtr054960);
+    WriteAbsJmp12(g_mockExeBuffer + 0x148590u, (void*)&MockJoinUpdate148590);
+}
+
+static void InitJoinNodePair(std::vector<BYTE>& node, const float pos[3],
+                             std::vector<BYTE*>& edgeVec, BYTE* e0, BYTE* e1)
+{
+    std::fill(node.begin(), node.end(), static_cast<BYTE>(0));
+    memcpy(node.data() + 4, pos, 12);
+    edgeVec = { e0, e1 };
+    WriteMockVectorHeader(node.data() + 0x28, edgeVec);
+}
+
+static bool VerifyRoadJoinHubResult(BYTE* world, BYTE* roadNet, BYTE* nMergedA, BYTE* nMergedB, BYTE* ctx68)
+{
+    TEST_CHECK(g_jhMock.joinEdgesCalls == 1 && g_jhMock.joinEdgesNet == (unsigned long long)(uintptr_t)roadNet);
+    TEST_CHECK(g_jhMock.joinEdgesLo == 0 && g_jhMock.joinEdgesHi == 1 && g_jhMock.joinEdgesZero == 0);
+    TEST_CHECK(g_jhMock.refreshRoadCalls == 2 && g_jhMock.refreshRailCalls == 0);
+    TEST_CHECK(g_jhMock.fn146570Calls == 1 && g_jhMock.fn146570World == (unsigned long long)(uintptr_t)world &&
+               g_jhMock.fn146570Arg1 == (unsigned long long)(uintptr_t)nMergedA &&
+               g_jhMock.fn146570Arg2 == (unsigned long long)(uintptr_t)nMergedB);
+    TEST_CHECK(g_jhMock.fn147BC0Calls == 1 && g_jhMock.fn147BC0Arg1 == (unsigned long long)(uintptr_t)nMergedA &&
+               g_jhMock.fn147BC0Arg2 == (unsigned long long)(uintptr_t)nMergedB);
+    TEST_CHECK(g_jhMock.fn59EFA0Calls == 1 && g_jhMock.fn59EFA0Ctx == (unsigned long long)(uintptr_t)ctx68 &&
+               g_jhMock.fn59EFA0Node == (unsigned long long)(uintptr_t)nMergedA &&
+               g_jhMock.fn59EFA0A3 == 0 && g_jhMock.fn59EFA0A4 == 0);
+    TEST_CHECK(g_jhMock.fn054960Calls == 1 && g_jhMock.fn054960Vec == (unsigned long long)(uintptr_t)(world + 0x12070) &&
+               g_jhMock.fn054960Val == (unsigned long long)(uintptr_t)nMergedA);
+    TEST_CHECK(g_jhMock.fn148590Calls == 1 && g_jhMock.fn148590World == (unsigned long long)(uintptr_t)world &&
+               g_jhMock.fn148590Node == (unsigned long long)(uintptr_t)nMergedB &&
+               g_jhMock.fn148590A3 == 0 && g_jhMock.fn148590A4 == 1);
+    return true;
+}
+
+static bool VerifyPedJoinHubResult(BYTE* pedNet, BYTE* nPed, BYTE* ctx68)
+{
+    TEST_CHECK(g_jhMock.joinEdgesCalls == 1 && g_jhMock.joinEdgesNet == (unsigned long long)(uintptr_t)pedNet);
+    TEST_CHECK(g_jhMock.refreshRoadCalls == 1 && g_jhMock.refreshRailCalls == 0);
+    TEST_CHECK(g_jhMock.fn146570Calls == 1 && g_jhMock.fn146570Arg1 == (unsigned long long)(uintptr_t)nPed &&
+               g_jhMock.fn146570Arg2 == 0);
+    TEST_CHECK(g_jhMock.fn147BC0Calls == 1 && g_jhMock.fn147BC0Arg1 == (unsigned long long)(uintptr_t)nPed &&
+               g_jhMock.fn147BC0Arg2 == 0);
+    TEST_CHECK(g_jhMock.fn59EFA0Calls == 1 && g_jhMock.fn59EFA0Ctx == (unsigned long long)(uintptr_t)ctx68 &&
+               g_jhMock.fn59EFA0Node == (unsigned long long)(uintptr_t)nPed);
+    TEST_CHECK(g_jhMock.fn054960Calls == 1 && g_jhMock.fn054960Val == (unsigned long long)(uintptr_t)nPed);
+    TEST_CHECK(g_jhMock.fn148590Calls == 0);
+    return true;
+}
+
+static bool VerifyRailPipeLoopJoinHub(BYTE* world, BYTE* railNet, BYTE* pipeNet,
+                                      BYTE* nRail, BYTE* nPipe, BYTE* nLoop, BYTE* eLoop)
+{
+    // 5. RAIL join: calls ONLY 0x564AF0 + 0x577A10 (no road node updates!).
+    ResetJoinHubMock(1, nullptr);
+    *(BYTE**)(world + 0xF6F0) = nRail;
+    RouteTools_JoinHubTool((unsigned long long)(uintptr_t)world, 1);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_jhMock.joinEdgesCalls == 1 && g_jhMock.joinEdgesNet == (unsigned long long)(uintptr_t)railNet);
+    TEST_CHECK(g_jhMock.refreshRailCalls == 1 && g_jhMock.refreshRailNet == (unsigned long long)(uintptr_t)railNet);
+    TEST_CHECK(g_jhMock.refreshRoadCalls == 0 && g_jhMock.fn146570Calls == 0 &&
+               g_jhMock.fn147BC0Calls == 0 && g_jhMock.fn59EFA0Calls == 0 && g_jhMock.fn148590Calls == 0);
+
+    // 6. PIPE (other network): calls ONLY 0x564AF0 (neither road nor rail refreshes).
+    ResetJoinHubMock(1, nullptr);
+    *(BYTE**)(world + 0xF6F0) = nPipe;
+    RouteTools_JoinHubTool((unsigned long long)(uintptr_t)world, 1);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_jhMock.joinEdgesCalls == 1 && g_jhMock.joinEdgesNet == (unsigned long long)(uintptr_t)pipeNet);
+    TEST_CHECK(g_jhMock.refreshRoadCalls == 0 && g_jhMock.refreshRailCalls == 0 && g_jhMock.fn146570Calls == 0);
+
+    // 7. Loop node (idx0 == idx1 in seg+0xD0..0xD8): calls 0x567A10 and never road updates.
+    ResetJoinHubMock(0, nullptr);
+    *(BYTE**)(world + 0xF6F0) = nLoop;
+    RouteTools_JoinHubTool((unsigned long long)(uintptr_t)world, 0);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_jhMock.removeLoopCalls == 1 && g_jhMock.removeLoopNet == (unsigned long long)(uintptr_t)pipeNet &&
+               g_jhMock.removeLoopSeg == (unsigned long long)(uintptr_t)eLoop);
+    TEST_CHECK(g_jhMock.joinEdgesCalls == 0 && g_jhMock.fn146570Calls == 0);
+    return true;
+}
+
+static bool SubTest_V1816_JoinHubExactAbiAndStride0x50()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    SeedRouteToolsRoutinesForTest();
+    InstallJoinHubMockHooks();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> ctx68(0x100, 0);
+    *(BYTE**)(world + 0x68) = ctx68.data();
+
+    // 4 distinct networks stored at stride 0x50 in world+0x140F0 (Road, Ped, Rail, Pipe)
+    std::vector<BYTE> roadNet(0xB00, 0), pedNet(0xB00, 0), railNet(0xB00, 0), pipeNet(0xB00, 0);
+    *(BYTE**)(world + 0xF840) = roadNet.data();
+    *(BYTE**)(world + 0xFA08) = pedNet.data();
+    *(BYTE**)(world + 0xF9A8) = railNet.data();
+    *(int*)(world + 0x140EC) = 4;
+    *(BYTE**)(world + 0x140F0 + 0 * 0x50) = roadNet.data();
+    *(BYTE**)(world + 0x140F0 + 1 * 0x50) = pedNet.data();
+    *(BYTE**)(world + 0x140F0 + 2 * 0x50) = railNet.data();
+    *(BYTE**)(world + 0x140F0 + 3 * 0x50) = pipeNet.data();
+
+    std::vector<BYTE> nRoad(0x100, 0), nPed(0x100, 0), nRail(0x100, 0), nPipe(0x100, 0);
+    std::vector<BYTE> nMergedA(0x100, 0), nMergedB(0x100, 0), nLoop(0x100, 0);
+    std::vector<BYTE> eR0(0x200, 0), eR1(0x200, 0), eRMerged(0x200, 0);
+    std::vector<BYTE> eP0(0x200, 0), eP1(0x200, 0);
+    std::vector<BYTE> eL0(0x200, 0), eL1(0x200, 0);
+    std::vector<BYTE> ePipe0(0x200, 0), ePipe1(0x200, 0), eLoop(0x200, 0);
+
+    *(BYTE**)(eRMerged.data() + 0x20) = nMergedA.data();
+    *(BYTE**)(eRMerged.data() + 0x28) = nMergedB.data();
+
+    const float pRoad[3] = { 100.0f, 10.0f, 200.0f };
+    const float pPed[3]  = { 200.0f, 10.0f, 200.0f };
+    const float pRail[3] = { 300.0f, 10.0f, 200.0f };
+    const float pPipe[3] = { 400.0f, 10.0f, 200.0f };
+    const float pLoop[3] = { 500.0f, 10.0f, 200.0f };
+
+    std::vector<BYTE*> roadNodeEdges, pedNodeEdges, railNodeEdges, pipeNodeEdges, loopNodeEdges;
+    InitJoinNodePair(nRoad, pRoad, roadNodeEdges, eR0.data(), eR1.data());
+    InitJoinNodePair(nPed, pPed, pedNodeEdges, eP0.data(), eP1.data());
+    InitJoinNodePair(nRail, pRail, railNodeEdges, eL0.data(), eL1.data());
+    InitJoinNodePair(nPipe, pPipe, pipeNodeEdges, ePipe0.data(), ePipe1.data());
+    InitJoinNodePair(nLoop, pLoop, loopNodeEdges, eLoop.data(), eLoop.data());
+
+    std::vector<BYTE*> loopExtra = { nLoop.data() };
+    WriteMockVectorHeader(eLoop.data() + 0xD0, loopExtra);
+
+    std::vector<BYTE*> roadNodes = { nRoad.data() }, pedNodes = { nPed.data() },
+                       railNodes = { nRail.data() }, pipeNodes = { nPipe.data(), nLoop.data() };
+    WriteMockVectorHeader(roadNet.data() + 0x298, roadNodes);
+    WriteMockVectorHeader(pedNet.data() + 0x298, pedNodes);
+    WriteMockVectorHeader(railNet.data() + 0x298, railNodes);
+    WriteMockVectorHeader(pipeNet.data() + 0x298, pipeNodes);
+
+    // Reserve capacity of 4 pointers for roadSegs so MockJoinEdges564AF0 can append eRMerged safely.
+    BYTE* roadSegBuf[4] = { eR0.data(), eR1.data(), nullptr, nullptr };
+    *(BYTE***)(roadNet.data() + 0x2B0) = roadSegBuf;
+    *(BYTE***)(roadNet.data() + 0x2B8) = roadSegBuf + 2;
+    *(BYTE***)(roadNet.data() + 0x2C0) = roadSegBuf + 4;
+
+    std::vector<BYTE*> pedSegs = { eP0.data(), eP1.data() };
+    std::vector<BYTE*> railSegs = { eL0.data(), eL1.data() };
+    std::vector<BYTE*> pipeSegs = { ePipe0.data(), ePipe1.data(), eLoop.data() };
+    WriteMockVectorHeader(pedNet.data() + 0x2B0, pedSegs);
+    WriteMockVectorHeader(railNet.data() + 0x2B0, railSegs);
+    WriteMockVectorHeader(pipeNet.data() + 0x2B0, pipeSegs);
+
+    // 1. Stride 0x50 lookup finds networks at index 1, 2, 3 (would fail with old i*8 stride).
+    unsigned long long foundNet = 0;
+    TEST_CHECK(RouteTools_FindNetworkNodeByPosForTest((unsigned long long)(uintptr_t)world, pPed, &foundNet) == (unsigned long long)(uintptr_t)nPed.data());
+    TEST_CHECK(foundNet == (unsigned long long)(uintptr_t)pedNet.data());
+    TEST_CHECK(RouteTools_FindNetworkNodeByPosForTest((unsigned long long)(uintptr_t)world, pPipe, &foundNet) == (unsigned long long)(uintptr_t)nPipe.data());
+    TEST_CHECK(foundNet == (unsigned long long)(uintptr_t)pipeNet.data());
+
+    Commands_SetSession(COMMANDS_HOST);
+    BYTE* press = g_mockExeBuffer + 0xA9EF51;
+
+    // 2. Vehicle blocker on edge (+0x38 != +0x40) or construction blocker (+0x100 != 0) must block capture!
+    BYTE* dummyVeh[1] = { world };
+    *(BYTE***)(eR0.data() + 0x38) = dummyVeh;
+    *(BYTE***)(eR0.data() + 0x40) = dummyVeh + 1;
+    *(BYTE**)(world + 0xF6F0) = nRoad.data();
+    *press = 1;
+    RouteTools_JoinHubTool((unsigned long long)(uintptr_t)world, 1);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+    *(BYTE***)(eR0.data() + 0x38) = nullptr;
+    *(BYTE***)(eR0.data() + 0x40) = nullptr;
+    *(unsigned long long*)(eR1.data() + 0x100) = 0x1234ULL;
+    RouteTools_JoinHubTool((unsigned long long)(uintptr_t)world, 1);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+    *(unsigned long long*)(eR1.data() + 0x100) = 0;
+
+    // 3. ROAD join with joined=1: verify exact 64-bit node pointer ABI (fixes 0x5AA0BF & 0x59F082 crashes!)
+    ResetJoinHubMock(1, eRMerged.data());
+    RouteTools_JoinHubTool((unsigned long long)(uintptr_t)world, 1);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    if (!VerifyRoadJoinHubResult(world, roadNet.data(), nMergedA.data(), nMergedB.data(), ctx68.data())) return false;
+
+    // 4. PEDESTRIAN join with joined=0: falls back to original node with secondary=0 and no 0x148590 call.
+    ResetJoinHubMock(0, nullptr);
+    *(BYTE**)(world + 0xF6F0) = nPed.data();
+    RouteTools_JoinHubTool((unsigned long long)(uintptr_t)world, 1);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    if (!VerifyPedJoinHubResult(pedNet.data(), nPed.data(), ctx68.data())) return false;
+
+    if (!VerifyRailPipeLoopJoinHub(world, railNet.data(), pipeNet.data(),
+                                   nRail.data(), nPipe.data(), nLoop.data(), eLoop.data())) {
+        return false;
+    }
+
+    *press = 0;
+    Commands_SetSession(COMMANDS_OFF);
+    return true;
+}
+
+struct HoverCursor2MockState {
+    int replayCalls;
+    int eraseCalls;
+    unsigned long long seenEdge;
+    unsigned long long seenNode;
+    float seenCursor[3];
+    float seenCursor2[3];
+};
+
+static HoverCursor2MockState g_hc2Mock = {};
+
+static unsigned long long __fastcall MockHoverSign43BD70(unsigned long long world, unsigned long long)
+{
+    if (g_mockExeBuffer[0xA9EF51] != 0) {
+        ++g_hc2Mock.replayCalls;
+        g_hc2Mock.seenEdge = *(unsigned long long*)(world + 0xF6E8);
+        g_hc2Mock.seenNode = *(unsigned long long*)(world + 0xF6F0);
+        memcpy(g_hc2Mock.seenCursor, (const void*)(world + 0xF9C), 12);
+        memcpy(g_hc2Mock.seenCursor2, (const void*)(world + 0xFA8), 12);
+    }
+    return 0;
+}
+
+static unsigned long long __fastcall MockHoverSignErase43C2E0(unsigned long long world, unsigned long long)
+{
+    if (g_mockExeBuffer[0xA9EF51] != 0) {
+        ++g_hc2Mock.eraseCalls;
+        g_hc2Mock.seenEdge = *(unsigned long long*)(world + 0xF6E8);
+        g_hc2Mock.seenNode = *(unsigned long long*)(world + 0xF6F0);
+    }
+    return 0;
+}
+
+static bool SubTest_V1816_HoverSignCursor2Sync()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    memset(&g_hc2Mock, 0, sizeof(g_hc2Mock));
+
+    TEST_CHECK(REPUBLICMP_PROTOCOL >= 68);
+
+    // Seed exact 16-byte prologue for HoverTools_Sign (kind 2 @ 0x43BD70), latch Ready(2), then install mock.
+    static const BYTE kSignPrologue[16] = {
+        0x48, 0x8b, 0xc4, 0x55, 0x48, 0x83, 0xec, 0x70,
+        0x80, 0xb9, 0xec, 0x0f, 0x00, 0x00, 0x00, 0x48
+    };
+    memcpy(g_mockExeBuffer + 0x43BD70u, kSignPrologue, sizeof(kSignPrologue));
+    HoverTools_ResetReadyForTest();
+    TEST_CHECK(HoverTools_Ready(2));
+    WriteAbsJmp12(g_mockExeBuffer + 0x43BD70u, (void*)&MockHoverSign43BD70);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadNet(0xB00, 0);
+    std::vector<BYTE> menuBuf(0x2D0 * 2, 0);
+    strncpy_s((char*)menuBuf.data(), 32, "road_sign_car", _TRUNCATE);
+    *(BYTE**)(world + 0xF840) = roadNet.data();
+    *(BYTE**)(world + 0xD320) = menuBuf.data();
+    *(BYTE**)(world + 0xD328) = menuBuf.data() + menuBuf.size();
+    *(BYTE**)(world + 0xD4C8) = menuBuf.data();
+
+    const float capCursor[3]  = { 100.0f, 10.0f, 200.0f };
+    const float capCursor2[3] = { 103.5f, 10.0f, 201.25f };
+    memcpy(world + 0xF9C, capCursor, 12);
+    memcpy(world + 0xFA8, capCursor2, 12);
+
+    Commands_SetSession(COMMANDS_HOST);
+    BYTE* press = g_mockExeBuffer + 0xA9EF51;
+    *press = 1;
+    HoverTools_Sign((unsigned long long)(uintptr_t)world, 0);
+    *press = 0;
+    TEST_CHECK(g_hc2Mock.replayCalls == 0);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+
+    // Simulate remote PC having its own completely different local cursor2 (+0xFA8) before replay.
+    const float remoteCursor2[3] = { 9000.0f, 50.0f, -8000.0f };
+    memcpy(world + 0xFA8, remoteCursor2, 12);
+
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_hc2Mock.replayCalls == 1);
+    TEST_CHECK(fabsf(g_hc2Mock.seenCursor[0] - 100.0f) < 1e-4f && fabsf(g_hc2Mock.seenCursor[2] - 200.0f) < 1e-4f);
+    TEST_CHECK(fabsf(g_hc2Mock.seenCursor2[0] - 103.5f) < 1e-4f && fabsf(g_hc2Mock.seenCursor2[2] - 201.25f) < 1e-4f);
+
+    // Local cursor2 must be restored cleanly after replay.
+    float afterCursor2[3] = {};
+    memcpy(afterCursor2, world + 0xFA8, 12);
+    TEST_CHECK(fabsf(afterCursor2[0] - 9000.0f) < 1e-4f && fabsf(afterCursor2[2] - (-8000.0f)) < 1e-4f);
+
+    Commands_SetSession(COMMANDS_OFF);
+    HoverTools_ResetReadyForTest();
+    return true;
+}
+
+static bool SubTest_V1816_SmokeRoadJoinSignHelpersAndPoison()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    SeedRouteToolsRoutinesForTest();
+    InstallJoinHubMockHooks();
+    memset(&g_hc2Mock, 0, sizeof(g_hc2Mock));
+
+    static const BYTE kSignErasePrologue[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xec, 0x30, 0x80, 0xb9,
+        0xec, 0x0f, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xd9
+    };
+    static const BYTE kSignPrologue[16] = {
+        0x48, 0x8b, 0xc4, 0x55, 0x48, 0x83, 0xec, 0x70,
+        0x80, 0xb9, 0xec, 0x0f, 0x00, 0x00, 0x00, 0x48
+    };
+    memcpy(g_mockExeBuffer + 0x43C2E0u, kSignErasePrologue, sizeof(kSignErasePrologue));
+    memcpy(g_mockExeBuffer + 0x43BD70u, kSignPrologue, sizeof(kSignPrologue));
+    HoverTools_ResetReadyForTest();
+    TEST_CHECK(HoverTools_Ready(1) && HoverTools_Ready(2));
+    WriteAbsJmp12(g_mockExeBuffer + 0x43C2E0u, (void*)&MockHoverSignErase43C2E0);
+    WriteAbsJmp12(g_mockExeBuffer + 0x43BD70u, (void*)&MockHoverSign43BD70);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> ctx68(0x100, 0), roadNet(0xB00, 0), menuBuf(0x2D0 * 2, 0);
+    strncpy_s((char*)menuBuf.data(), 32, "road_sign_car", _TRUNCATE);
+    strncpy_s((char*)(menuBuf.data() + 0x2D0), 32, "road_sign_erase", _TRUNCATE);
+    *(BYTE**)(world + 0x68) = ctx68.data();
+    *(BYTE**)(world + 0xF840) = roadNet.data();
+    *(BYTE**)(world + 0xD320) = menuBuf.data();
+    *(BYTE**)(world + 0xD328) = menuBuf.data() + menuBuf.size();
+    *(int*)(world + 0x140EC) = 1;
+    *(BYTE**)(world + 0x140F0) = roadNet.data();
+
+    std::vector<BYTE> nA(0x100, 0), nM(0x100, 0), nB(0x100, 0), e0(0x200, 0), e1(0x200, 0);
+    const float pA[3] = { 82.0f, 10.0f, 200.0f };
+    const float pM[3] = { 100.0f, 10.0f, 200.0f };
+    const float pB[3] = { 118.0f, 10.0f, 200.0f };
+    memcpy(nA.data() + 4, pA, 12);
+    memcpy(nB.data() + 4, pB, 12);
+    std::vector<BYTE*> mEdges;
+    InitJoinNodePair(nM, pM, mEdges, e0.data(), e1.data());
+
+    // Build a 6-point interior buffer (stride 24 bytes) for e0 so midIdx=3 is valid for HoverTools_Sign.
+    float e0Pts[6 * 6] = {};
+    for (int i = 0; i < 6; ++i) {
+        e0Pts[i * 6 + 0] = 82.0f + static_cast<float>(i) * 3.0f;
+        e0Pts[i * 6 + 1] = 10.0f;
+        e0Pts[i * 6 + 2] = 200.0f;
+    }
+    *(BYTE**)(e0.data() + 0x08) = reinterpret_cast<BYTE*>(e0Pts);
+    *(BYTE**)(e0.data() + 0x10) = reinterpret_cast<BYTE*>(e0Pts + 6 * 6);
+    *(BYTE**)(e0.data() + 0x20) = nA.data();
+    *(BYTE**)(e0.data() + 0x28) = nM.data();
+    *(BYTE**)(e1.data() + 0x20) = nM.data();
+    *(BYTE**)(e1.data() + 0x28) = nB.data();
+
+    std::vector<BYTE*> nodes = { nA.data(), nM.data(), nB.data() };
+    std::vector<BYTE*> edges = { e0.data(), e1.data() };
+    WriteMockVectorHeader(roadNet.data() + 0x298, nodes);
+    WriteMockVectorHeader(roadNet.data() + 0x2B0, edges);
+
+    // 1. SmokePoison diverges world+0xFA8 (cursor2) cleanly between HOST (< -1800) and CLIENT (> +1800).
+    SmokePoison_InitForTest(true, 12345ULL);
+    SmokePoison_ApplyFrameDivergence(g_mockExeBuffer, true, 10ULL, 12345ULL);
+    float hostC2[3] = {}, cliC2[3] = {};
+    memcpy(hostC2, world + 0xFA8, 12);
+    SmokePoison_ApplyFrameDivergence(g_mockExeBuffer, false, 10ULL, 12345ULL);
+    memcpy(cliC2, world + 0xFA8, 12);
+    TEST_CHECK(hostC2[0] < -1800.0f && cliC2[0] > 1800.0f);
+    SmokePoison_InitForTest(false, 20261130ULL);
+
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 2. RouteTools_SubmitSmokeJoinHub submits & replays ROUTE_JOIN_HUB cleanly.
+    ResetJoinHubMock(0, nullptr);
+    TEST_CHECK(RouteTools_SubmitSmokeJoinHub(pM));
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_jhMock.joinEdgesCalls == 1 && g_jhMock.fn146570Calls == 1 &&
+               g_jhMock.fn146570Arg1 == (unsigned long long)(uintptr_t)nM.data());
+
+    // 3. HoverTools_SubmitSmokeRoadSign places on edge with exact midIdx=3 point + cursor2 over poisoned local cursor2.
+    const float sidePos[3] = { 5.0f, 0.0f, 2.5f };
+    float outPt[3] = {};
+    TEST_CHECK(!HoverTools_HasRoadSignNearPos(pM, 8.0f));
+    TEST_CHECK(HoverTools_SubmitSmokeRoadSign("road_sign_car", pM, sidePos, false, outPt));
+    TEST_CHECK(fabsf(outPt[0] - 91.0f) < 1e-4f && fabsf(outPt[2] - 200.0f) < 1e-4f);
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_hc2Mock.replayCalls == 1 && g_hc2Mock.seenEdge == (unsigned long long)(uintptr_t)e0.data() &&
+               g_hc2Mock.seenNode == 0ULL);
+    TEST_CHECK(fabsf(g_hc2Mock.seenCursor[0] - 91.0f) < 1e-4f &&
+               fabsf(g_hc2Mock.seenCursor2[0] - 96.0f) < 1e-4f &&
+               fabsf(g_hc2Mock.seenCursor2[2] - 202.5f) < 1e-4f);
+
+    // 4. With sign attached (nM+0xB8 != 0), HasRoadSignNearPos returns true and road_sign_erase submits kind=1.
+    *(unsigned long long*)(nM.data() + 0xB8) = (unsigned long long)(uintptr_t)ctx68.data();
+    TEST_CHECK(HoverTools_HasRoadSignNearPos(pM, 8.0f));
+    const float zeroOff[3] = { 0.0f, 0.0f, 0.0f };
+    TEST_CHECK(HoverTools_SubmitSmokeRoadSign("road_sign_erase", pM, zeroOff, true, nullptr));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(g_hc2Mock.eraseCalls == 1 && g_hc2Mock.seenEdge == 0ULL &&
+               g_hc2Mock.seenNode == (unsigned long long)(uintptr_t)nM.data());
+
+    Commands_SetSession(COMMANDS_OFF);
+    HoverTools_ResetReadyForTest();
+    return true;
+}
+
 bool Test_Audit7Fixes_M1()
 {
     printf("    [Audit7-1: RVA_RESEARCH_RECOMPUTE Prologue, Fallback Clear & SP Isolation] ...\n"); fflush(stdout);
@@ -3373,6 +3922,15 @@ bool Test_Audit7Fixes_M1()
 
     printf("    [V1814-3: Group Tool Mode 12 ViewListScope & Modal Blocker Parity] ...\n"); fflush(stdout);
     if (!SubTest_V1814_GroupToolMode12ViewListAndModalBlock()) return false;
+
+    printf("    [V1816-1: JoinHub Exact ABI (Road/Ped/Rail/Pipe/Loop), Blocker Guard & Stride 0x50] ...\n"); fflush(stdout);
+    if (!SubTest_V1816_JoinHubExactAbiAndStride0x50()) return false;
+
+    printf("    [V1816-2: HoverTools_Sign cursor2 (+0xFA8) Capture, Replay & Restore] ...\n"); fflush(stdout);
+    if (!SubTest_V1816_HoverSignCursor2Sync()) return false;
+
+    printf("    [V1816-3: Live E2E Road JoinHub & RoadSign Helpers + cursor2 Poison] ...\n"); fflush(stdout);
+    if (!SubTest_V1816_SmokeRoadJoinSignHelpersAndPoison()) return false;
 
     return true;
 }

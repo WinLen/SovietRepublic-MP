@@ -21,6 +21,24 @@ struct SmokeMultiNetStep {
     unsigned long long waitTick;
 };
 
+struct SmokeRoadJoinSignStep {
+    int stage; // 0=main_road, 1=path_split, 2=demolish_path, 3=join_hub, 4=verify_join_place_sign,
+               // 5=toggle_sign, 6=erase_sign, 7=verify_erase_cleanup, 8=done
+    int beforeRoads;
+    int beforePaths;
+    float seg1Start[3];
+    float joinMid[3];
+    float seg2End[3];
+    float branchEnd[3];
+    float actualMid[3];
+    float alongDir[3];
+    float perpDir[3];
+    float signNodePos[3];
+    unsigned long long waitTick;
+    unsigned long long submitMs;
+    bool joinVerified;
+};
+
 struct SmokeWorldScenarios {
     bool camerasDiverged;
 
@@ -102,6 +120,8 @@ struct SmokeWorldScenarios {
     SmokeMultiNetStep powerStep;
     SmokeMultiNetStep pipeStep;
     SmokeMultiNetStep railStep;
+    SmokeRoadJoinSignStep hostJoinSign;
+    SmokeRoadJoinSignStep clientJoinSign;
 };
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase);
@@ -111,6 +131,10 @@ void SmokeWorld_TickBlock1(SmokeWorldScenarios* s, bool isHost, bool twoStates, 
                            unsigned long long tick);
 void SmokeWorld_TickBlock2Roads(SmokeWorldScenarios* s, bool isHost, bool twoStates,
                                 unsigned long long tick);
+void SmokeWorld_TickRoadJoinAndSigns(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                     unsigned long long hostStartTick,
+                                     unsigned long long clientStartTick,
+                                     unsigned long long tick);
 void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
                                   unsigned long long powerTick, unsigned long long pipeTick,
                                   unsigned long long railTick, unsigned long long tick);

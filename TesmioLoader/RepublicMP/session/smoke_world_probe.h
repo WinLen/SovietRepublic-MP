@@ -8,6 +8,7 @@
 void SmokeProbe_SetExeBase(const unsigned char* exeBase);
 bool SmokeProbe_ReadSummary(StateSummary* out);
 void SmokeProbe_LogParity(const char* tag, const char* role, unsigned long long tick);
+void SmokeProbe_EmitClientLatency(const char* step, const char* role, unsigned long long submitMs);
 void SmokeProbe_ReadNetCounts(int* outRoads, int* outPaths);
 int  SmokeProbe_ReadNetCategoryCount(int category);
 

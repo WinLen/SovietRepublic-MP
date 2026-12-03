@@ -4,6 +4,7 @@
 #include "hover_tools.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../core/diag_log.h"
 #include "../core/safe_mem.h"
 #include "../session/two_states.h"
 #include "../session/save_sync.h"
@@ -69,7 +70,7 @@ struct PickRef {
 struct PickState {
     unsigned char b658, b668, b6e8, b698;
     unsigned f678, f6e0, f6e4, f90, f6a8, f688;
-    unsigned nodePoint[3], edgePoint[3], cursor[3];
+    unsigned nodePoint[3], edgePoint[3], cursor[3], cursor2[3];
     PickRef refs[8];
 };
 struct HoverMsg {
@@ -99,6 +100,11 @@ bool HoverTools_Ready(int kind)
         if (!g_ready[kind]) Logf("republicmp  HOVER: the %s tool's routine differs - it stays as it was", kKindText[kind]);
     }
     return g_ready[kind] == 1;
+}
+
+void HoverTools_ResetReadyForTest()
+{
+    for (int i = 0; i < KINDS; i++) g_ready[i] = -1;
 }
 
 static BYTE* World() { return g_exeBase + WORLD_RVA; }
@@ -158,7 +164,7 @@ static bool FromRef(U64 world, U64 network, U64 roads, const PickRef& r, U64* ou
 struct RawPick {
     unsigned char b658, b668, b6e8, b698;
     unsigned f678, f6e0, f6e4, f90, f6a8, f688;
-    unsigned nodePoint[3], edgePoint[3], cursor[3];
+    unsigned nodePoint[3], edgePoint[3], cursor[3], cursor2[3];
     U64 refs[8];
 };
 
@@ -177,6 +183,8 @@ static void ReadPick(U64 world, RawPick& r)
     memcpy(r.nodePoint, (const void*)(world + 0xF6FC), 12);
     memcpy(r.edgePoint, (const void*)(world + 0xF70C), 12);
     memcpy(r.cursor, (const void*)(world + 0xF9C), 12);
+    // world+0xFA8..0xFB3: raw terrain hit point read by 0x440B90 (sign side detection in 0x43BD70).
+    memcpy(r.cursor2, (const void*)(world + 0xFA8), 12);
     for (int i = 0; i < 8; i++) r.refs[i] = Q(world + kRefOffsets[i]);
 }
 
@@ -195,6 +203,7 @@ static void WritePick(U64 world, const RawPick& r)
     memcpy((void*)(world + 0xF6FC), r.nodePoint, 12);
     memcpy((void*)(world + 0xF70C), r.edgePoint, 12);
     memcpy((void*)(world + 0xF9C), r.cursor, 12);
+    memcpy((void*)(world + 0xFA8), r.cursor2, 12);
     for (int i = 0; i < 8; i++) *(U64*)(world + kRefOffsets[i]) = r.refs[i];
 }
 
@@ -215,6 +224,7 @@ static bool Capture(int kind, U64 world, HoverMsg& m, const char** why)
         memcpy(s.nodePoint, r.nodePoint, 12);
         memcpy(s.edgePoint, r.edgePoint, 12);
         memcpy(s.cursor, r.cursor, 12);
+        memcpy(s.cursor2, r.cursor2, 12);
         for (int i = 0; i < 8; i++) ToRef(world, network, roads, r.refs[i], s.refs[i]);
         for (int i = 0; i < 3; i++) {
             float v;
@@ -222,6 +232,11 @@ static bool Capture(int kind, U64 world, HoverMsg& m, const char** why)
             if (!isfinite(v) || fabsf(v) > 1.0e6f) {
                 *why = "the cursor is not a point";
                 return false;
+            }
+            float v2;
+            memcpy(&v2, &s.cursor2[i], 4);
+            if (!isfinite(v2) || fabsf(v2) > 1.0e6f) {
+                s.cursor2[i] = s.cursor[i];
             }
         }
         // The tool: its place in the build menu.
@@ -332,6 +347,7 @@ static const char* Resolve(U64 world, const HoverMsg& m, RawPick& out)
     memcpy(out.nodePoint, s.nodePoint, 12);
     memcpy(out.edgePoint, s.edgePoint, 12);
     memcpy(out.cursor, s.cursor, 12);
+    memcpy(out.cursor2, s.cursor2, 12);
     for (int i = 0; i < 8; i++) {
         if (s.refs[i].tag > REF_BUILDING) return "unknown reference";
         if (!FromRef(world, network, roads, s.refs[i], &out.refs[i])) {
@@ -422,4 +438,148 @@ bool HoverTools_ApplyCommand(const void* data, size_t size)
          ok ? "made" : "the tool faulted", m.pick.refs[0].tag ? (int)m.pick.refs[0].index : -1,
          m.pick.refs[1].tag ? (int)m.pick.refs[1].index : -1, nodes, nodesAfter, edges, edgesAfter);
     return ok;
+}
+
+static bool FindSmokeRoadEdgeNear(U64 roadNet, const float nearPos[3], float maxDistXZ,
+                                  U64* outEdge, float outMidPt[3])
+{
+    U64 beg = Q(roadNet + EDGES), end = Q(roadNet + EDGES + 8);
+    if (!beg || end <= beg || ((end - beg) & 7ULL) != 0ULL) return false;
+    const size_t n = (size_t)((end - beg) / 8);
+    const size_t limit = n > 32768u ? 32768u : n;
+    const float maxSq = maxDistXZ * maxDistXZ;
+    for (size_t step = 0; step < limit; ++step) {
+        U64 edge = Q(beg + (limit - 1u - step) * 8);
+        if (!edge) continue;
+        U64 pb = Q(edge + 8), pe = Q(edge + 0x10);
+        if (!pb || pe <= pb) continue;
+        const size_t pts = (size_t)((pe - pb) / 24);
+        if (pts < 5u || pts > 4096u) continue;
+        const size_t midIdx = pts / 2u;
+        float pt[3] = {};
+        memcpy(pt, (const void*)(pb + midIdx * 24), 12);
+        const float dx = pt[0] - nearPos[0];
+        const float dz = pt[2] - nearPos[2];
+        if (dx * dx + dz * dz <= maxSq) {
+            *outEdge = edge;
+            memcpy(outMidPt, pt, 12);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool FindSmokeRoadSignNodeNear(U64 roadNet, const float nearPos[3], float maxDistXZ,
+                                      U64* outNode, float outPos[3])
+{
+    U64 beg = Q(roadNet + NODES), end = Q(roadNet + NODES + 8);
+    if (!beg || end <= beg || ((end - beg) & 7ULL) != 0ULL) return false;
+    const size_t n = (size_t)((end - beg) / 8);
+    const size_t limit = n > 65536u ? 65536u : n;
+    const float maxSq = maxDistXZ * maxDistXZ;
+    for (size_t step = 0; step < limit; ++step) {
+        U64 node = Q(beg + (limit - 1u - step) * 8);
+        if (!node || Q(node + 0xB8) == 0) continue;
+        float pt[3] = {};
+        memcpy(pt, (const void*)(node + 4), 12);
+        const float dx = pt[0] - nearPos[0];
+        const float dz = pt[2] - nearPos[2];
+        if (dx * dx + dz * dz <= maxSq) {
+            if (outNode) *outNode = node;
+            if (outPos) memcpy(outPos, pt, 12);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool BuildSmokeRoadSignMsg(U64 world, int kind, const char* toolName, const float nearPos[3],
+                                  const float sideOffset[3], bool targetNode,
+                                  HoverMsg* outMsg, float outTargetPt[3])
+{
+    U64 roadNet = Q(world + ROAD_NETWORK);
+    U64 menuBeg = Q(world + MENU_OFFSET);
+    U64 record = Ref_FindBuildMenuRecord(world, 0, toolName, NAME_BYTES);
+    if (!roadNet || !menuBeg || !record || record < menuBeg || ((record - menuBeg) % MENU_STRIDE) != 0) {
+        return false;
+    }
+    memset(outMsg, 0, sizeof(*outMsg));
+    outMsg->kind = kind;
+    outMsg->mode = 0;
+    outMsg->hover = 1;
+    outMsg->record = (int)((record - menuBeg) / MENU_STRIDE);
+    memcpy(outMsg->name, (const void*)record, NAME_BYTES);
+    outMsg->name[NAME_BYTES - 1] = 0;
+
+    U64 targetObj = 0;
+    float targetPt[3] = {};
+    if (targetNode) {
+        if (!FindSmokeRoadSignNodeNear(roadNet, nearPos, 12.0f, &targetObj, targetPt)) return false;
+        ToRef(world, roadNet, roadNet, targetObj, outMsg->pick.refs[1]);
+        if (outMsg->pick.refs[1].tag == REF_NONE) return false;
+        outMsg->pick.b658 = 1;
+    } else {
+        if (!FindSmokeRoadEdgeNear(roadNet, nearPos, 25.0f, &targetObj, targetPt)) return false;
+        ToRef(world, roadNet, roadNet, targetObj, outMsg->pick.refs[0]);
+        if (outMsg->pick.refs[0].tag == REF_NONE) return false;
+        outMsg->pick.b668 = 1;
+    }
+
+    const float cursor2[3] = {
+        targetPt[0] + sideOffset[0],
+        targetPt[1] + sideOffset[1],
+        targetPt[2] + sideOffset[2],
+    };
+    memcpy(outMsg->pick.nodePoint, targetPt, 12);
+    memcpy(outMsg->pick.edgePoint, targetPt, 12);
+    memcpy(outMsg->pick.cursor, targetPt, 12);
+    memcpy(outMsg->pick.cursor2, cursor2, 12);
+    memcpy(outTargetPt, targetPt, 12);
+    return true;
+}
+
+bool HoverTools_SubmitSmokeRoadSign(const char* toolName, const float nearPos[3],
+                                    const float sideOffset[3], bool targetNode,
+                                    float outTargetPos[3])
+{
+    if (!toolName || !toolName[0] || !nearPos || !sideOffset || !g_exeBase || !Commands_Capturing()) return false;
+    const int kind = (_stricmp(toolName, "road_sign_erase") == 0) ? 1 : 2;
+    if (!HoverTools_Ready(kind)) return false;
+
+    HoverMsg m = {};
+    float targetPt[3] = {};
+    bool built = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        built = BuildSmokeRoadSignMsg((U64)World(), kind, toolName, nearPos, sideOffset, targetNode, &m, targetPt);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        built = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (!built) return false;
+
+    const char* actDesc = HoverKindToastDesc(kind);
+    const bool allowed = (kind == 1) ? TwoStates_CheckDemolishAllowed(targetPt[0], targetPt[2], actDesc)
+                                     : TwoStates_CheckBuildAllowed(targetPt[0], targetPt[2], actDesc);
+    if (!allowed) return false;
+    if (outTargetPos) memcpy(outTargetPos, targetPt, 12);
+    Commands_Submit(LS_CMD_HOVER, &m, sizeof(m));
+    return true;
+}
+
+bool HoverTools_HasRoadSignNearPos(const float pos[3], float maxDistXZ)
+{
+    if (!pos || !g_exeBase) return false;
+    bool found = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        U64 roadNet = Q((U64)World() + ROAD_NETWORK);
+        if (roadNet) {
+            found = FindSmokeRoadSignNodeNear(roadNet, pos, maxDistXZ, nullptr, nullptr);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = false;
+    }
+    DiagLog_EndSafeSeh();
+    return found;
 }

@@ -27,6 +27,7 @@ void HoverTools_Bind(const TsmHost* host);
 
 // False when a kind's routine differs (the tool is then left as it was).
 bool HoverTools_Ready(int kind);
+void HoverTools_ResetReadyForTest();
 
 // The tool stubs of the Late dispatcher call these instead of the routines.
 unsigned __int64 HoverTools_Waypoint(unsigned __int64 world, unsigned __int64 a2);
@@ -38,3 +39,10 @@ unsigned __int64 HoverTools_Junction(unsigned __int64 world, unsigned __int64 mo
 
 // The command (lockstep/commands).
 bool HoverTools_ApplyCommand(const void* data, size_t size);
+
+// Live E2E smoke helpers: submit a road sign place/toggle/erase command using the real
+// HoverMsg + cursor2 wire format, and probe whether a road sign exists near a point.
+bool HoverTools_SubmitSmokeRoadSign(const char* toolName, const float nearPos[3],
+                                    const float sideOffset[3], bool targetNode,
+                                    float outTargetPos[3]);
+bool HoverTools_HasRoadSignNearPos(const float pos[3], float maxDistXZ);

@@ -539,6 +539,7 @@ HELDFRAME_RE = re.compile(
 )
 STATE_RE = re.compile(r"\bState=([A-Z0-9_]+)")
 SMOKE_DISC_RE = re.compile(r"\[SMOKE_DISCOVERY\]\s*(.*)")
+SMOKE_TICK_RE = re.compile(r"\[SMOKE_TICK\]\s*tick=(\d+)")
 SMOKE_ACT_RE = re.compile(
     r"\[SMOKE_ACT\]\s*step=(\S+)\s+role=(\S+)\s+status=(SUBMITTED|VERIFIED|SKIPPED|FAILED)(?:\s+detail=(.*))?"
 )
@@ -857,6 +858,12 @@ def process_log_chunk(
             print(f"[LATENCY] [{role}] step={lat_step} role={lat_role} latency={lat_ms}ms", flush=True)
 
         if key == "HOST_DIAG":
+            m_stk = SMOKE_TICK_RE.search(line)
+            if m_stk and not state.resync_in_progress:
+                stk = int(m_stk.group(1))
+                if stk > state.max_host_tick:
+                    state.max_host_tick = stk
+                    state.last_progress_time = time.monotonic()
             m_ls = LOCKSTEP_LINE_RE.search(line)
             if m_ls:
                 err = _handle_lockstep_match(state, m_ls)
@@ -1142,6 +1149,8 @@ def required_steps_for_profile(
             ("FOOTPATH_JOIN_ROAD", "HOST"),
             ("ROAD_UPGRADE_HOST", "HOST"),
             ("ROAD_DEMOLISH_CLEANUP", "HOST"),
+            ("ROAD_JOIN_HUB_HOST", "HOST"),
+            ("ROAD_SIGN_PLACE_TOGGLE_HOST", "HOST"),
             ("CAPTURE_BLD_SWITCH", "HOST"),
             ("CAPTURE_VEH_SWITCH", "HOST"),
             ("CAPTURE_SETTING_DIFF", "HOST"),
@@ -1161,6 +1170,10 @@ def required_steps_for_profile(
             ("FOOTPATH_JOIN_ROAD", "HOST"),
             ("ROAD_UPGRADE_HOST", "HOST"),
             ("ROAD_DEMOLISH_CLEANUP", "HOST"),
+            ("ROAD_JOIN_HUB_HOST", "HOST"),
+            ("ROAD_SIGN_PLACE_TOGGLE_HOST", "HOST"),
+            ("ROAD_JOIN_HUB_CLIENT", "CLIENT"),
+            ("ROAD_SIGN_PLACE_TOGGLE_CLIENT", "CLIENT"),
             ("NET_POWER_BUILD_DEMOLISH", "HOST"),
             ("NET_PIPE_BUILD_DEMOLISH", "HOST"),
             ("NET_RAIL_BUILD_DEMOLISH", "HOST"),

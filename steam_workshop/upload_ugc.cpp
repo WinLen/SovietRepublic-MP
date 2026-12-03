@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Overhauled Workshop ModSync (v1.2.0.9 layout, Host/Save/Vanilla modes, download consent, offline checks, pre-load config.ini normalization, UAF guards & full trailer/rocket/userbuilding checks).",
+                "v%s (Protocol %d) - Fixed Join Two Segments crash (0x5AA0BF/0x59F082 exact ABI, 0x50 net table stride & vehicle/blocker guard), fixed road sign placement/toggle DESYNC: networks (cursor2 world+0xFA8 sync), and expanded live E2E road/sign tests.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

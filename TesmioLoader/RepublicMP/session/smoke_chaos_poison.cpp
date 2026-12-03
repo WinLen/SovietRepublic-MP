@@ -110,6 +110,21 @@ static void PoisonCameraAndRay(const unsigned char* exeBase, bool isHost, uint64
         (void)SafeMemcpyPod(const_cast<unsigned char*>(exeBase) + WORLD_RVA + WORLD_MOUSE_RAY_OFFSET,
                             newRay, sizeof(newRay));
     }
+
+    // Also diverge local world+0xFA8 (cursor2 raw hit point read by 0x440B90 in HoverTools_Sign)
+    // so live E2E immediately catches any regression in HoverTools cursor2 replication.
+    float curCursor2[3] = {};
+    if (SafeMemcpyPod(curCursor2, exeBase + WORLD_RVA + 0xFA8u, sizeof(curCursor2))) {
+        const float poisonedCursor2[3] = {
+            isHost ? (-1800.0f - SmokePoison_NextFloat(rng, 10.0f, 120.0f))
+                   : ( 1800.0f + SmokePoison_NextFloat(rng, 10.0f, 120.0f)),
+            12.0f,
+            isHost ? (-1800.0f - SmokePoison_NextFloat(rng, 10.0f, 120.0f))
+                   : ( 1800.0f + SmokePoison_NextFloat(rng, 10.0f, 120.0f)),
+        };
+        (void)SafeMemcpyPod(const_cast<unsigned char*>(exeBase) + WORLD_RVA + 0xFA8u,
+                            poisonedCursor2, sizeof(poisonedCursor2));
+    }
 }
 
 static void PoisonInputBuffer(const unsigned char* exeBase, unsigned long long tick, uint64_t* rng)

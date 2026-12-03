@@ -5,6 +5,7 @@
 #include "route_tools.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../core/diag_log.h"
 #include "../core/safe_mem.h"
 #include "../core/engine_rva.h"
 #include "../session/two_states.h"
@@ -528,13 +529,14 @@ static bool InvokeArmedCaptureTool(U64 world, unsigned rva, bool useMarkPick, U6
                        : (g_depotSeen && g_depotAllowed && g_depot != 0);
 }
 
-static void SubmitPointRouteTool(unsigned kind, int index, const float pos[3], const char* actionDesc)
+static bool SubmitPointRouteTool(unsigned kind, int index, const float pos[3], const char* actionDesc)
 {
-    if (!TwoStates_CheckBuildAllowed(pos[0], pos[2], actionDesc)) return;
+    if (!TwoStates_CheckBuildAllowed(pos[0], pos[2], actionDesc)) return false;
     RouteMsg m;
     InitRouteMsg(m, kind, index);
     memcpy(m.posA, pos, 12);
     Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
+    return true;
 }
 
 U64 RouteTools_BojkaTool(U64 world, U64 mode)
@@ -607,16 +609,41 @@ U64 RouteTools_JoinHubStopTool(U64 world)
     return r;
 }
 
+static bool EdgeHasVehicleOrBlocker(U64 edge)
+{
+    if (!edge) return true;
+    U64 vBeg = Q(edge + 0x38), vEnd = Q(edge + 0x40);
+    if (((vEnd - vBeg) & ~7ULL) != 0) return true;
+    return Q(edge + 0x100) != 0;
+}
+
+// Matches SOVIET64.exe v1.2.0.9 0x3E8C23..0x3E8D61 (and 0x3E9340): a node is joinable
+// only when it joins two edges of identical type/subtype, has no attached signs/objects,
+// and neither edge has vehicles or construction blockers (error 0x4EBE).
+static bool JoinNodeCanBeJoined(U64 node)
+{
+    if (!node) return false;
+    U64 eBeg = Q(node + 0x28), eEnd = Q(node + 0x30);
+    if (!eBeg || ((eEnd - eBeg) & ~7ULL) != 16ULL) return false;
+    U64 e0 = Q(eBeg), e1 = Q(eBeg + 8);
+    if (!e0 || !e1) return false;
+    if (*(int*)(e0 + 0x120) != *(int*)(e1 + 0x120)) return false;
+    if (*(int*)(e0 + 0x124) != *(int*)(e1 + 0x124)) return false;
+    if (Q(node + 0xD0) != 0 || Q(node + 0xD8) != 0 || Q(node + 0xB8) != 0) return false;
+    return !EdgeHasVehicleOrBlocker(e0) && !EdgeHasVehicleOrBlocker(e1);
+}
+
 U64 RouteTools_JoinHubTool(U64 world, U64 a2)
 {
     U64 r = 0;
     if (!InvokeTwoArgPressTool(world, a2, 0x3E8A60, &r)) return r;
     __try {
         U64 node = Q(world + 0xF6F0);
-        if (node) {
+        if (node && JoinNodeCanBeJoined(node)) {
             float pos[3];
             memcpy(pos, (const void*)(node + 4), 12);
-            SubmitPointRouteTool(ROUTE_JOIN_HUB, 0, pos, Tr("объединение узлов сети", "joining network nodes"));
+            SubmitPointRouteTool(ROUTE_JOIN_HUB, (int)(a2 & 0xff), pos,
+                                 Tr("объединение узлов сети", "joining network nodes"));
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Refused(KindText(ROUTE_JOIN_HUB), "a fault while reading it");
@@ -1103,12 +1130,14 @@ static U64 FindNetworkNodeByPos(U64 world, const float pos[3], U64* outNet = nul
         }
         return 0;
     };
+    // SOVIET64.exe v1.2.0.9 0x3E8B50/0x3E92C7: world+0x140F0 is an array of 0x50-byte
+    // network descriptors whose first qword (+0x00) is the Network* pointer.
     int netCount = *(int*)(world + 0x140EC);
-    for (int i = 0; i < netCount && i < 64; i++) {
-        U64 n = checkNet(Q(world + 0x140F0 + i * 8));
+    for (int i = 0; i < netCount && i < 32; i++) {
+        U64 n = checkNet(Q(world + 0x140F0 + (U64)i * 0x50));
         if (n) return n;
     }
-    static const unsigned kExtraNets[2] = { 0xF9A8u, 0xFAC8u };
+    static const unsigned kExtraNets[4] = { 0xF840u, 0xF9A8u, 0xFA08u, 0xFAC8u };
     for (unsigned off : kExtraNets) {
         U64 n = checkNet(Q(world + off));
         if (n) return n;
@@ -1120,6 +1149,52 @@ unsigned __int64 RouteTools_FindNetworkNodeByPosForTest(unsigned __int64 world, 
 {
     if (!world || !pos) return 0;
     return FindNetworkNodeByPos(world, pos, outNet);
+}
+
+bool RouteTools_SubmitSmokeJoinHub(const float nodePos[3])
+{
+    if (!nodePos || !g_exeBase || !Commands_Capturing() || !RouteTools_Ready()) return false;
+    U64 world = (U64)World();
+    float pos[3] = {};
+    U64 foundNode = 0;
+    bool joinable = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        foundNode = FindNetworkNodeByPos(world, nodePos, nullptr);
+        if (foundNode) {
+            joinable = JoinNodeCanBeJoined(foundNode);
+            if (joinable) memcpy(pos, (const void*)(foundNode + 4), 12);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        foundNode = 0;
+        joinable = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (!foundNode || !joinable) {
+        int eCnt = -1, t0 = -1, t1 = -1;
+        U64 d0 = 0, d8 = 0, b8 = 0;
+        DiagLog_BeginSafeSeh();
+        __try {
+            if (foundNode) {
+                U64 eb = Q(foundNode + 0x28), ee = Q(foundNode + 0x30);
+                eCnt = (eb && ee >= eb) ? (int)((ee - eb) / 8) : 0;
+                if (eCnt >= 2) {
+                    U64 e0 = Q(eb), e1 = Q(eb + 8);
+                    t0 = e0 ? *(int*)(e0 + 0x120) : -2;
+                    t1 = e1 ? *(int*)(e1 + 0x120) : -2;
+                }
+                d0 = Q(foundNode + 0xD0);
+                d8 = Q(foundNode + 0xD8);
+                b8 = Q(foundNode + 0xB8);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        DiagLog_EndSafeSeh();
+        Logf("republicmp  ROUTE: smoke join_hub refused at (%.2f,%.2f,%.2f): node=%llX joinable=%d edges=%d t=%d/%d d0=%llX d8=%llX b8=%llX",
+             nodePos[0], nodePos[1], nodePos[2], foundNode, joinable ? 1 : 0, eCnt, t0, t1, d0, d8, b8);
+        return false;
+    }
+    return SubmitPointRouteTool(ROUTE_JOIN_HUB, 1, pos,
+                                Tr("объединение узлов сети", "joining network nodes"));
 }
 
 static void SyncJunctionCopyIfOpen(U64 world, U64 liveHub, U64 stopNode, bool remove)
@@ -1198,51 +1273,111 @@ static const char* ApplyJoinHubStop(const RouteMsg& m)
     return nullptr;
 }
 
+static bool IsLoopExtraNode(U64 seg, U64 node)
+{
+    if (!seg || !node) return false;
+    U64 lb = Q(seg + 0xD0), le = Q(seg + 0xD8);
+    for (U64 p = lb; p && p < le; p += 8) {
+        if (Q(p) == node) return true;
+    }
+    return false;
+}
+
+static void ApplyRoadOrPedJoinNodeUpdates(U64 world, U64 primaryNode, U64 secondaryNode, bool updateSecondary)
+{
+    if (g_exeBase[0x146570] != 0) {
+        ((void (*)(U64, U64, U64))(g_exeBase + 0x146570))(world, primaryNode, secondaryNode);
+    }
+    if (g_exeBase[0x147BC0] != 0) {
+        ((void (*)(U64, U64, U64))(g_exeBase + 0x147BC0))(world, primaryNode, secondaryNode);
+    }
+    if (g_exeBase[0x59EFA0] != 0) {
+        U64 ctx = Q(world + 0x68);
+        if (ctx) ((void (*)(U64, U64, U64, U64))(g_exeBase + 0x59EFA0))(ctx, primaryNode, 0, 0);
+    }
+    if (g_exeBase[0x054960] != 0) {
+        U64 tmpNode = primaryNode;
+        ((void (*)(U64, U64*))(g_exeBase + 0x054960))(world + 0x12070, &tmpNode);
+    }
+    if (updateSecondary && secondaryNode && g_exeBase[0x148590] != 0) {
+        ((void (*)(U64, U64, U64, unsigned char))(g_exeBase + 0x148590))(world, secondaryNode, 0, 1);
+    }
+}
+
+static const char* ApplyJoinHubSinglePass(U64 world, const float pos[3], bool* outDidLoopRemove)
+{
+    if (outDidLoopRemove) *outDidLoopRemove = false;
+    U64 net = 0;
+    U64 node = FindNetworkNodeByPos(world, pos, &net);
+    if (!node || !net) return "the node is gone";
+    if (!JoinNodeCanBeJoined(node)) return "node cannot be joined";
+    U64 eBeg = Q(node + 0x28);
+    U64 e0 = Q(eBeg), e1 = Q(eBeg + 8);
+    int idx0 = -1, idx1 = -1;
+    U64 nBeg = Q(net + 0x2B0), nEnd = Q(net + 0x2B8);
+    for (U64 p = nBeg; p && p < nEnd; p += 8) {
+        int idx = (int)((p - nBeg) / 8);
+        if (Q(p) == e0) idx0 = idx;
+        if (Q(p) == e1) idx1 = idx;
+    }
+    if (idx0 < 0 || idx1 < 0) return "edges not found in network";
+
+    // Loop / intermediate segment node (0x3E93AC..0x3E93E1): remove loop segment.
+    if (idx0 == idx1) {
+        if (!IsLoopExtraNode(e0, node)) return "node joins identical non-loop edge";
+        typedef void (*RemoveLoopSegFn)(U64 netPtr, U64 seg);
+        if (g_exeBase[0x567A10] != 0) ((RemoveLoopSegFn)(g_exeBase + 0x567A10))(net, e0);
+        if (outDidLoopRemove) *outDidLoopRemove = true;
+        return nullptr;
+    }
+
+    int lo = idx0 < idx1 ? idx0 : idx1;
+    int hi = idx0 < idx1 ? idx1 : idx0;
+    typedef unsigned char (*JoinEdgesFn)(U64 netPtr, int firstIdx, int secondIdx, unsigned char zero);
+
+    // Exact match to SOVIET64.exe v1.2.0.9 0x3E93E6..0x3E9593:
+    // Road (0xF840) / Pedestrian (0xFA08) vs Rail (0xF9A8) vs all other networks.
+    const bool isRoadOrPed = (net == Q(world + 0xF840)) || (net == Q(world + 0xFA08));
+    if (isRoadOrPed) {
+        unsigned char joined = (g_exeBase[0x564AF0] != 0)
+            ? ((JoinEdgesFn)(g_exeBase + 0x564AF0))(net, lo, hi, 0) : 0;
+        if (joined) {
+            U64 segBeg = Q(net + 0x2B0), segEnd = Q(net + 0x2B8);
+            if (segBeg && segEnd > segBeg) {
+                U64 lastSeg = Q(segEnd - 8);
+                U64 nodeA = lastSeg ? Q(lastSeg + 0x20) : 0;
+                U64 nodeB = lastSeg ? Q(lastSeg + 0x28) : 0;
+                if (g_exeBase[0x577D90] != 0) ((void (*)(U64))(g_exeBase + 0x577D90))(net);
+                ApplyRoadOrPedJoinNodeUpdates(world, nodeA, nodeB, true);
+            }
+            if (g_exeBase[0x577D90] != 0) ((void (*)(U64))(g_exeBase + 0x577D90))(net);
+        } else {
+            ApplyRoadOrPedJoinNodeUpdates(world, node, 0, false);
+            if (g_exeBase[0x577D90] != 0) ((void (*)(U64))(g_exeBase + 0x577D90))(net);
+        }
+        return nullptr;
+    }
+
+    if (g_exeBase[0x564AF0] != 0) ((JoinEdgesFn)(g_exeBase + 0x564AF0))(net, lo, hi, 0);
+    if (net == Q(world + 0xF9A8) && g_exeBase[0x577A10] != 0) {
+        ((void (*)(U64))(g_exeBase + 0x577A10))(Q(world + 0xF9A8));
+    }
+    return nullptr;
+}
+
 static const char* ApplyJoinHub(const RouteMsg& m)
 {
     U64 world = (U64)World();
     __try {
-        U64 net = 0;
-        U64 node = FindNetworkNodeByPos(world, m.posA, &net);
-        if (!node || !net) return "the node is gone";
-        U64 eBeg = Q(node + 0x28), eEnd = Q(node + 0x30);
-        if (!eBeg || (eEnd - eBeg) != 16) return "node does not join two edges";
-        U64 e0 = Q(eBeg), e1 = Q(eBeg + 8);
-        int idx0 = -1, idx1 = -1;
-        U64 nBeg = Q(net + 0x2B0), nEnd = Q(net + 0x2B8);
-        for (U64 p = nBeg; p && p < nEnd; p += 8) {
-            int idx = (int)((p - nBeg) / 8);
-            if (Q(p) == e0) idx0 = idx;
-            if (Q(p) == e1) idx1 = idx;
+        bool didLoopRemove = false;
+        const char* err = ApplyJoinHubSinglePass(world, m.posA, &didLoopRemove);
+        if (err) return err;
+        // 0x3E93CC..0x3E93DC: when invoked with a2 != 0 and a loop segment was removed,
+        // the game runs one recursive pass (a2 = 0) to join any remaining seam at the same point.
+        if (didLoopRemove && m.index != 0) {
+            bool secondLoop = false;
+            (void)ApplyJoinHubSinglePass(world, m.posA, &secondLoop);
         }
-        if (idx0 < 0 || idx1 < 0) return "edges not found in network";
-        int lo = idx0 < idx1 ? idx0 : idx1;
-        int hi = idx0 < idx1 ? idx1 : idx0;
-        if (idx0 != idx1) {
-            typedef void (*JoinEdgesFn)(U64 net, int lo, int hi, unsigned char zero);
-            if (g_exeBase[0x564AF0] != 0) ((JoinEdgesFn)(g_exeBase + 0x564AF0))(net, lo, hi, 0);
-        } else {
-            typedef void (*RemoveLoopSegFn)(U64 net, U64 seg);
-            if (g_exeBase[0x567A10] != 0) ((RemoveLoopSegFn)(g_exeBase + 0x567A10))(net, e0);
-        }
-        if (g_exeBase[0x577D90] != 0) ((void (*)(U64))(g_exeBase + 0x577D90))(net);
-        if (g_exeBase[0x146570] != 0) {
-            ((void (*)(U64, unsigned char, unsigned char))(g_exeBase + 0x146570))(
-                world, net == Q(world + 0x140F8) ? 1 : 0, 0);
-        }
-        if (g_exeBase[0x147BC0] != 0) ((void (*)(U64, unsigned char))(g_exeBase + 0x147BC0))(world, 0);
-        if (net == Q(world + 0x140F0) && g_exeBase[0x59EFA0] != 0) {
-            ((void (*)(U64))(g_exeBase + 0x59EFA0))(net);
-        }
-        if (idx0 != idx1 && g_exeBase[0x054960] != 0) {
-            U64 segBeg = Q(net + 0x2B0), segEnd = Q(net + 0x2B8);
-            if (segBeg && segBeg + (U64)lo * 8 < segEnd) {
-                U64 seg = Q(segBeg + (U64)lo * 8);
-                if (seg) ((void (*)(U64, U64*))(g_exeBase + 0x054960))(world + 0x12070, &seg);
-            }
-        }
-        if (g_exeBase[0x148590] != 0) ((void (*)(U64))(g_exeBase + 0x148590))(world);
-        if (g_exeBase[0x577A10] != 0) ((void (*)(U64))(g_exeBase + 0x577A10))(net);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return "the steps faulted";
     }

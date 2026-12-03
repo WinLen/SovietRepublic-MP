@@ -82,6 +82,8 @@ struct SmokeSchedule {
     unsigned long long netPower;
     unsigned long long netPipe;
     unsigned long long netRail;
+    unsigned long long roadJoinSignHost;
+    unsigned long long roadJoinSignClient;
     unsigned long long buyHost;
     unsigned long long buyClient;
     unsigned long long vehActions;
@@ -120,6 +122,7 @@ struct SmokeDriverState {
     bool resyncTimerChecked;
     bool lifecycleSitePlaced;
     bool lifecyclePrePoisoned;
+    bool lifecycleReconnTickEmitted;
     bool lifecyclePostChecked;
     int lastBoughtHostVeh;
     SmokeParityMark parity;
@@ -205,11 +208,13 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBlock2 = 422ULL;
         sc.capBldSw = 435ULL;
         sc.netPower = 440ULL;
+        sc.roadJoinSignHost = 445ULL;
         sc.netPipe = 510ULL;
         sc.capVehSw = 515ULL;
         sc.netRail = 580ULL;
         sc.capSetting = 610ULL;
         sc.capRules = 625ULL;
+        sc.roadJoinSignClient = 650ULL;
         sc.buyHost = 430ULL;
         sc.buyClient = 470ULL;
         sc.vehActions = 510ULL;
@@ -238,6 +243,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.block2Offset = 115ULL; // runs Block 2 at ticks 155..300
         sc.afterBlock2 = 305ULL;
         sc.capBldSw = 320ULL;
+        sc.roadJoinSignHost = 325ULL;
         sc.capVehSw = 375ULL;
         sc.capSetting = 495ULL;
         sc.buyHost = 315ULL;
@@ -319,14 +325,7 @@ static void LogSmokeAct(const char* step, const char* role, const char* status, 
 
 static void EmitClientSmokeLatency(const char* step, const char* role, ULONGLONG submitMs)
 {
-    if (!step || !role || strcmp(role, "CLIENT") != 0 || submitMs == 0ULL) return;
-    const ULONGLONG applyMs = GetTickCount64();
-    const ULONGLONG latencyMs = (applyMs >= submitMs) ? (applyMs - submitMs) : 0ULL;
-    DiagLog_Printf("SMOKE",
-                   "[SMOKE_LATENCY] step=%s role=CLIENT submit_ms=%llu apply_ms=%llu latency_ms=%llu",
-                   step, static_cast<unsigned long long>(submitMs),
-                   static_cast<unsigned long long>(applyMs),
-                   static_cast<unsigned long long>(latencyMs));
+    SmokeProbe_EmitClientLatency(step, role, static_cast<unsigned long long>(submitMs));
 }
 
 static bool IsFiniteMoneyMode()
@@ -1012,9 +1011,13 @@ static void TickLifecycleScenario(bool isHost, unsigned long long tick)
             s_state.lifecycleSitePlaced = true;
             SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 980ULL);
         }
-        if (!s_state.lifecyclePrePoisoned && tick >= 185ULL && tick < 220ULL) {
+        if (!s_state.lifecyclePrePoisoned && tick >= 215ULL && tick < 235ULL) {
             s_state.lifecyclePrePoisoned = true;
             SmokePoison_DivergePreResyncTimers(s_exeBase, isHost);
+        }
+        if (isHost && !s_state.lifecycleReconnTickEmitted && tick >= 220ULL) {
+            s_state.lifecycleReconnTickEmitted = true;
+            DiagLog_Printf("SMOKE", "[SMOKE_TICK] tick=%llu", tick);
         }
     }
     if (!isHost && s_reconnectPhaseClient && !s_state.resyncTimerChecked && tick >= 1ULL) {
@@ -1057,6 +1060,8 @@ static void TickCommonScenarios(const SmokeSchedule& sc, bool isHost, bool twoSt
         SmokeWorld_TickBlock1(&s_state.world, isHost, twoStates, sc.isFull, tick);
         if (sc.wantRoads) {
             SmokeWorld_TickBlock2Roads(&s_state.world, isHost, twoStates, tick + sc.block2Offset);
+            SmokeWorld_TickRoadJoinAndSigns(&s_state.world, isHost, twoStates,
+                                            sc.roadJoinSignHost, sc.roadJoinSignClient, tick);
         }
         if (sc.isFull) {
             SmokeWorld_TickMultiNetworks(&s_state.world, isHost, sc.netPower, sc.netPipe, sc.netRail, tick);

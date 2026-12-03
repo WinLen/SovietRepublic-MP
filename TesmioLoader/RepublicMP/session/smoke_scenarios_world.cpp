@@ -11,6 +11,8 @@
 #include "../determinism/state_hash.h"
 #include "../lockstep/brush_tools.h"
 #include "../lockstep/commands.h"
+#include "../lockstep/hover_tools.h"
+#include "../lockstep/route_tools.h"
 #include "../world_sync/buildings/build_sync.h"
 #include "../world_sync/networks/road_sync.h"
 
@@ -169,15 +171,7 @@ static void StepPlaceRoleBuilding(int stateOwner, const char* stepName, const ch
             SmokeProbe_FindNewestBuildingNear(cands[*tryIdx], 24.0f, outPos, outCat)) {
             *outPlaced = true;
             *phase = SW_DONE;
-            if (strcmp(role, "CLIENT") == 0 && s_placeClientSubmitMs > 0ULL) {
-                const ULONGLONG applyMs = GetTickCount64();
-                const ULONGLONG latencyMs = (applyMs >= s_placeClientSubmitMs) ? (applyMs - s_placeClientSubmitMs) : 0ULL;
-                DiagLog_Printf("SMOKE",
-                               "[SMOKE_LATENCY] step=%s role=CLIENT submit_ms=%llu apply_ms=%llu latency_ms=%llu",
-                               stepName, static_cast<unsigned long long>(s_placeClientSubmitMs),
-                               static_cast<unsigned long long>(applyMs),
-                               static_cast<unsigned long long>(latencyMs));
-            }
+            SmokeProbe_EmitClientLatency(stepName, role, static_cast<unsigned long long>(s_placeClientSubmitMs));
             char det[128] = {};
             _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,bld=%d->%d,pos=(%.1f,%.1f)",
                         outType, *bldBefore, s.buildings, outPos[0], outPos[2]);
@@ -383,13 +377,19 @@ void SmokeWorld_TickBlock1(SmokeWorldScenarios* s, bool isHost, bool twoStates, 
 }
 
 static void SubmitStraightSegment(int category, const float a[3], const float b[3],
-                                  int typeId, int variant, const RoadSyncRoadLink* startLink)
+                                  int typeId, int variant, const RoadSyncRoadLink* startLink,
+                                  const RoadSyncRoadLink* startOwnLink = nullptr,
+                                  int pointCount = 4)
 {
     auto msg = std::make_unique<RoadSyncMsg>();
     float adjA[3] = { a[0], a[1], a[2] };
     float adjB[3] = { b[0], b[1], b[2] };
     float sampledY = 0.0f;
-    if (TwoStates_SampleTerrainHeight(adjA[0], adjA[2], &sampledY)) adjA[1] = sampledY;
+    if (startOwnLink && startOwnLink->hasNode) {
+        memcpy(adjA, startOwnLink->node, 12);
+    } else if (TwoStates_SampleTerrainHeight(adjA[0], adjA[2], &sampledY)) {
+        adjA[1] = sampledY;
+    }
     if (TwoStates_SampleTerrainHeight(adjB[0], adjB[2], &sampledY)) adjB[1] = sampledY;
 
     msg->mode.rub = 1;
@@ -400,9 +400,14 @@ static void SubmitStraightSegment(int category, const float a[3], const float b[
     memcpy(msg->seg.startNode, adjA, 12);
     memcpy(msg->seg.endNode, adjB, 12);
     if (startLink) msg->seg.startLink = *startLink;
-    msg->seg.pointCount = 4;
-    for (int i = 0; i < 4; ++i) {
-        const float t = static_cast<float>(i + 1) / 5.0f;
+    if (startOwnLink) {
+        msg->seg.startOwnLink = *startOwnLink;
+        if (startOwnLink->hasNode) msg->seg.snapFlags |= 0x01u;
+    }
+    const int pts = (pointCount < 2) ? 2 : (pointCount > 32 ? 32 : pointCount);
+    msg->seg.pointCount = pts;
+    for (int i = 0; i < pts; ++i) {
+        const float t = static_cast<float>(i + 1) / static_cast<float>(pts + 1);
         msg->seg.points[i].pos[0] = adjA[0] + (adjB[0] - adjA[0]) * t;
         msg->seg.points[i].pos[2] = adjA[2] + (adjB[2] - adjA[2]) * t;
         msg->seg.points[i].pos[1] = TwoStates_SampleTerrainHeight(msg->seg.points[i].pos[0],
@@ -545,6 +550,27 @@ static bool SubmitDemolishSegment(int category, const RoadSyncRoadLink& link, bo
     return true;
 }
 
+static bool SubmitSmokeRoadUpgradePiece(const RoadSyncRoadLink& link, int newType)
+{
+    if (!Commands_Capturing()) return false;
+    RoadSyncUpgradeMsg u = {};
+    u.mode.rub = 1;
+    u.category = ROAD_SYNC_CATEGORY_ROAD;
+    u.newType = newType;
+    u.newVariant = 0;
+    u.pieceCount = 1;
+    memcpy(u.pieces[0].segStart, link.edgeA, 12);
+    memcpy(u.pieces[0].segEnd, link.edgeB, 12);
+    u.pieces[0].segPointCount = link.edgePoints;
+    u.pieces[0].rangeStart = -1;
+    u.pieces[0].rangeEnd = link.edgePoints;
+    u.pieces[0].oldType = -1;
+    u.pieces[0].oldVariant = 0;
+    u.pieces[0].flag39c = -1;
+    Commands_Submit(LS_CMD_UPGRADE, &u, sizeof(u));
+    return true;
+}
+
 static void StepRoadUpgradeAndDemolish(SmokeWorldScenarios* s, unsigned long long tick)
 {
     if (s->roadUpgradePhase == SW_PENDING && tick >= 345ULL) {
@@ -558,21 +584,7 @@ static void StepRoadUpgradeAndDemolish(SmokeWorldScenarios* s, unsigned long lon
             StateSummary sum = {};
             (void)SmokeProbe_ReadSummary(&sum);
             s->roadNetHashBefore = sum.hashNetworks;
-            RoadSyncUpgradeMsg u = {};
-            u.mode.rub = 1;
-            u.category = ROAD_SYNC_CATEGORY_ROAD;
-            u.newType = (curType == 0) ? 1 : 2;
-            u.newVariant = 0;
-            u.pieceCount = 1;
-            memcpy(u.pieces[0].segStart, link.edgeA, 12);
-            memcpy(u.pieces[0].segEnd, link.edgeB, 12);
-            u.pieces[0].segPointCount = link.edgePoints;
-            u.pieces[0].rangeStart = -1;
-            u.pieces[0].rangeEnd = link.edgePoints;
-            u.pieces[0].oldType = -1;
-            u.pieces[0].oldVariant = 0;
-            u.pieces[0].flag39c = -1;
-            Commands_Submit(LS_CMD_UPGRADE, &u, sizeof(u));
+            (void)SubmitSmokeRoadUpgradePiece(link, (curType == 0) ? 1 : 2);
             s->roadUpgradePhase = SW_SUBMITTED;
             LogWorldAct("ROAD_UPGRADE_HOST", "HOST", "SUBMITTED", "upgrade_piece");
         }
@@ -649,6 +661,274 @@ void SmokeWorld_TickBlock2Roads(SmokeWorldScenarios* s, bool isHost, bool twoSta
     StepRoadBuild(s, tick);
     StepFootpathJoin(s, tick);
     StepRoadUpgradeAndDemolish(s, tick);
+}
+
+static void CleanupSmokeJoinSignRoad(const SmokeRoadJoinSignStep* st)
+{
+    if (!st) return;
+    const float probes[3][3] = {
+        { st->actualMid[0], st->actualMid[1], st->actualMid[2] },
+        { (st->seg1Start[0] + st->actualMid[0]) * 0.5f, st->actualMid[1], (st->seg1Start[2] + st->actualMid[2]) * 0.5f },
+        { (st->actualMid[0] + st->seg2End[0]) * 0.5f, st->actualMid[1], (st->actualMid[2] + st->seg2End[2]) * 0.5f },
+    };
+    RoadSyncRoadLink link = {};
+    for (int i = 0; i < 3; ++i) {
+        if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, probes[i], 14.0f, &link, nullptr, nullptr)) {
+            (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, link, false);
+        }
+    }
+}
+
+static void FailRoadJoinSignPair(SmokeRoadJoinSignStep* st, const char* role,
+                                 const char* joinName, const char* signName, const char* reason)
+{
+    st->stage = 8;
+    if (!st->joinVerified) LogWorldAct(joinName, role, "FAILED", reason);
+    LogWorldAct(signName, role, "FAILED", reason);
+    CleanupSmokeJoinSignRoad(st);
+}
+
+static void StepRoadJoinBuildAndMerge(SmokeRoadJoinSignStep* st, int stateOwner, int candSlot,
+                                      const char* role, const char* joinName, const char* signName,
+                                      unsigned long long startTick, unsigned long long tick)
+{
+    if (st->stage == 0) {
+        if (tick < startTick) return;
+        float cands[4][3] = {};
+        const int nCand = SmokeProbe_FindClearBuildSites(stateOwner, false, 44.0f, cands, nullptr, 4);
+        if (nCand <= 0) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "no_clear_road_site");
+            return;
+        }
+        const float* base = cands[candSlot % nCand];
+        const float zBase = base[2] - 8.0f;
+        st->alongDir[0] = 1.0f; st->alongDir[1] = 0.0f; st->alongDir[2] = 0.0f;
+        st->perpDir[0] = 0.0f;  st->perpDir[1] = 0.0f;  st->perpDir[2] = 1.0f;
+        st->seg1Start[0] = base[0] - 18.0f; st->seg1Start[1] = base[1]; st->seg1Start[2] = zBase;
+        st->joinMid[0]   = base[0];         st->joinMid[1]   = base[1]; st->joinMid[2]   = zBase;
+        st->seg2End[0]   = base[0] + 18.0f; st->seg2End[1]   = base[1]; st->seg2End[2]   = zBase;
+        st->branchEnd[0] = base[0];         st->branchEnd[1] = base[1]; st->branchEnd[2] = zBase + 16.0f;
+        memcpy(st->actualMid, st->joinMid, 12);
+        st->beforeRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_ROAD, st->seg1Start, st->seg2End, 1, 0, nullptr, nullptr, 8);
+        st->waitTick = tick + 28ULL;
+        st->stage = 1;
+        LogWorldAct(joinName, role, "SUBMITTED", "build_road_t_junction_seam");
+        return;
+    }
+
+    if (st->stage == 1) {
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        if (nowRoads <= st->beforeRoads && tick < st->waitTick) return;
+        if (nowRoads <= st->beforeRoads) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "main_road_not_built");
+            return;
+        }
+        RoadSyncRoadLink mainLink = {};
+        if (!RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, st->joinMid, 16.0f, &mainLink, nullptr, nullptr)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "main_road_link_not_found");
+            return;
+        }
+        const float tStart[3] = {
+            (mainLink.edgeA[0] + mainLink.edgeB[0]) * 0.5f,
+            (mainLink.edgeA[1] + mainLink.edgeB[1]) * 0.5f,
+            (mainLink.edgeA[2] + mainLink.edgeB[2]) * 0.5f,
+        };
+        st->branchEnd[0] = tStart[0];
+        st->branchEnd[1] = tStart[1];
+        st->branchEnd[2] = tStart[2] + 16.0f;
+        int pathType = 0, pathVar = 0;
+        RoadSyncRoadLink pSample = {};
+        (void)RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_PEDESTRIAN, 1, false,
+                                              &pSample, nullptr, nullptr, &pathType, &pathVar);
+        st->beforeRoads = nowRoads;
+        st->beforePaths = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+        // Attach a perpendicular footpath at the midpoint: reliably splits A->B into A->M and M->B.
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_PEDESTRIAN, tStart, st->branchEnd, pathType, pathVar, &mainLink, nullptr, 4);
+        st->waitTick = tick + 28ULL;
+        st->stage = 2;
+        return;
+    }
+
+    if (st->stage == 2) {
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        const int nowPaths = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+        if ((nowRoads <= st->beforeRoads || nowPaths <= st->beforePaths) && tick < st->waitTick) return;
+        if (nowRoads <= st->beforeRoads || nowPaths <= st->beforePaths) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "footpath_did_not_split_road");
+            return;
+        }
+        const float branchMid[3] = {
+            st->branchEnd[0],
+            st->branchEnd[1],
+            st->branchEnd[2] - 8.0f,
+        };
+        RoadSyncRoadLink branchLink = {};
+        if (!RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_PEDESTRIAN, branchMid, 12.0f, &branchLink, nullptr, nullptr)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "split_footpath_link_not_found");
+            return;
+        }
+        // Read the exact ROAD seam node from the left split road segment (the road splits at pointIndex,
+        // which can differ by 1-2m from the footpath start point).
+        const float leftRoadMid[3] = {
+            (st->seg1Start[0] + st->joinMid[0]) * 0.5f,
+            st->joinMid[1],
+            (st->seg1Start[2] + st->joinMid[2]) * 0.5f,
+        };
+        RoadSyncRoadLink leftRoadLink = {};
+        if (!RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, leftRoadMid, 14.0f, &leftRoadLink, nullptr, nullptr)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "split_road_half_not_found");
+            return;
+        }
+        const float dAx = leftRoadLink.edgeA[0] - st->joinMid[0];
+        const float dAz = leftRoadLink.edgeA[2] - st->joinMid[2];
+        const float dBx = leftRoadLink.edgeB[0] - st->joinMid[0];
+        const float dBz = leftRoadLink.edgeB[2] - st->joinMid[2];
+        const float* seamEnd = ((dAx * dAx + dAz * dAz) <= (dBx * dBx + dBz * dBz)) ? leftRoadLink.edgeA : leftRoadLink.edgeB;
+        memcpy(st->actualMid, seamEnd, 12);
+
+        st->beforeRoads = nowRoads;
+        st->beforePaths = nowPaths;
+        // Demolish the footpath: leaves a real 2-edge road seam node at actualMid.
+        (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_PEDESTRIAN, branchLink, false);
+        st->waitTick = tick + 28ULL;
+        st->stage = 3;
+        return;
+    }
+
+    if (st->stage == 3) {
+        const int nowPaths = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+        if (nowPaths >= st->beforePaths && tick < st->waitTick) return;
+        if (nowPaths >= st->beforePaths) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "split_footpath_not_demolished");
+            return;
+        }
+        st->beforeRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        st->submitMs = GetTickCount64();
+        if (!RouteTools_SubmitSmokeJoinHub(st->actualMid)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "join_hub_submit_refused");
+            return;
+        }
+        st->waitTick = tick + 28ULL;
+        st->stage = 4;
+    }
+}
+
+static void StepRoadSignPlaceToggleErase(SmokeRoadJoinSignStep* st, const char* role,
+                                         const char* joinName, const char* signName,
+                                         unsigned long long tick)
+{
+    if (st->stage == 4) {
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        if (nowRoads >= st->beforeRoads && tick < st->waitTick) return;
+        if (nowRoads >= st->beforeRoads) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "join_hub_did_not_merge");
+            return;
+        }
+        SmokeProbe_EmitClientLatency(joinName, role, st->submitMs);
+        st->joinVerified = true;
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "segs=%d->%d", st->beforeRoads, nowRoads);
+        LogWorldAct(joinName, role, "VERIFIED", det);
+
+        const float sidePos[3] = {
+            st->alongDir[0] * 5.0f + st->perpDir[0] * 2.5f,
+            0.0f,
+            st->alongDir[2] * 5.0f + st->perpDir[2] * 2.5f,
+        };
+        st->beforeRoads = nowRoads;
+        st->submitMs = GetTickCount64();
+        if (!HoverTools_SubmitSmokeRoadSign("road_sign_car", st->actualMid, sidePos, false, st->signNodePos)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "sign_place_submit_failed");
+            return;
+        }
+        LogWorldAct(signName, role, "SUBMITTED", "place_road_sign_car");
+        st->waitTick = tick + 28ULL;
+        st->stage = 5;
+        return;
+    }
+
+    if (st->stage == 5) {
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        const bool hasSign = HoverTools_HasRoadSignNearPos(st->signNodePos, 10.0f);
+        if ((!hasSign || nowRoads <= st->beforeRoads) && tick < st->waitTick) return;
+        if (!hasSign || nowRoads <= st->beforeRoads) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "sign_not_placed");
+            return;
+        }
+        SmokeProbe_EmitClientLatency(signName, role, st->submitMs);
+        const float sideNeg[3] = {
+            -(st->alongDir[0] * 5.0f + st->perpDir[0] * 2.5f),
+            0.0f,
+            -(st->alongDir[2] * 5.0f + st->perpDir[2] * 2.5f),
+        };
+        if (!HoverTools_SubmitSmokeRoadSign("road_sign_car", st->signNodePos, sideNeg, true, nullptr)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "sign_toggle_submit_failed");
+            return;
+        }
+        st->waitTick = tick + 16ULL;
+        st->stage = 6;
+        return;
+    }
+
+    if (st->stage == 6) {
+        if (tick < st->waitTick) return;
+        if (!HoverTools_HasRoadSignNearPos(st->signNodePos, 10.0f)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "sign_missing_after_opposite_cursor2");
+            return;
+        }
+        st->beforeRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        const float zeroOff[3] = { 0.0f, 0.0f, 0.0f };
+        if (!HoverTools_SubmitSmokeRoadSign("road_sign_erase", st->signNodePos, zeroOff, true, nullptr)) {
+            FailRoadJoinSignPair(st, role, joinName, signName, "sign_erase_submit_failed");
+            return;
+        }
+        st->waitTick = tick + 28ULL;
+        st->stage = 7;
+        return;
+    }
+
+    if (st->stage == 7) {
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        const bool hasSign = HoverTools_HasRoadSignNearPos(st->signNodePos, 10.0f);
+        if ((hasSign || nowRoads >= st->beforeRoads) && tick < st->waitTick) return;
+        const bool ok = !hasSign && (nowRoads < st->beforeRoads);
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "segs=%d->%d,hasSign=%d",
+                    st->beforeRoads, nowRoads, hasSign ? 1 : 0);
+        LogWorldAct(signName, role, ok ? "VERIFIED" : "FAILED", det);
+        CleanupSmokeJoinSignRoad(st);
+        st->stage = 8;
+    }
+}
+
+void SmokeWorld_TickRoadJoinAndSigns(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                     unsigned long long hostStartTick,
+                                     unsigned long long clientStartTick,
+                                     unsigned long long tick)
+{
+    if (!s) return;
+    if (isHost && hostStartTick > 0ULL && s->hostJoinSign.stage < 8) {
+        if (s->hostJoinSign.stage <= 3) {
+            StepRoadJoinBuildAndMerge(&s->hostJoinSign, 1, 0, "HOST",
+                                      "ROAD_JOIN_HUB_HOST", "ROAD_SIGN_PLACE_TOGGLE_HOST",
+                                      hostStartTick, tick);
+        } else {
+            StepRoadSignPlaceToggleErase(&s->hostJoinSign, "HOST",
+                                         "ROAD_JOIN_HUB_HOST", "ROAD_SIGN_PLACE_TOGGLE_HOST", tick);
+        }
+    }
+    if (!isHost && clientStartTick > 0ULL && s->clientJoinSign.stage < 8) {
+        const int owner = twoStates ? 2 : 1;
+        if (s->clientJoinSign.stage <= 3) {
+            StepRoadJoinBuildAndMerge(&s->clientJoinSign, owner, 0, "CLIENT",
+                                      "ROAD_JOIN_HUB_CLIENT", "ROAD_SIGN_PLACE_TOGGLE_CLIENT",
+                                      clientStartTick, tick);
+        } else {
+            StepRoadSignPlaceToggleErase(&s->clientJoinSign, "CLIENT",
+                                         "ROAD_JOIN_HUB_CLIENT", "ROAD_SIGN_PLACE_TOGGLE_CLIENT", tick);
+        }
+    }
 }
 
 void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost, unsigned long long tick)

@@ -94,6 +94,17 @@ void SmokeProbe_LogParity(const char* tag, const char* role, unsigned long long 
                    s.lines, s.loans, s.hashNetworks, rubA, rubB, usdA, usdB);
 }
 
+void SmokeProbe_EmitClientLatency(const char* step, const char* role, unsigned long long submitMs)
+{
+    if (!step || !role || strcmp(role, "CLIENT") != 0 || submitMs == 0ULL) return;
+    const ULONGLONG applyMs = GetTickCount64();
+    const ULONGLONG latencyMs = (applyMs >= submitMs) ? (applyMs - submitMs) : 0ULL;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_LATENCY] step=%s role=CLIENT submit_ms=%llu apply_ms=%llu latency_ms=%llu",
+                   step, submitMs, static_cast<unsigned long long>(applyMs),
+                   static_cast<unsigned long long>(latencyMs));
+}
+
 void SmokeProbe_ReadNetCounts(int* outRoads, int* outPaths)
 {
     if (outRoads) *outRoads = -1;
