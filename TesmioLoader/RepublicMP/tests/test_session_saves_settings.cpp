@@ -3345,10 +3345,95 @@ static bool SubTest_CrashUpload_SettingsAndHttpPost()
     return true;
 }
 
+static bool SubTest_CrashUpload_PrevCrashDedupAndNewestFaultModule()
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(g_mockBaseDir) / "crash_prev_dedup_suite";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path gameDir = root / "game";
+    const fs::path baseDir = root / "base";
+    fs::create_directories(gameDir, ec);
+    fs::create_directories(baseDir, ec);
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    auto writeFileAndSetMtime = [](const fs::path& p, const std::string& data, uint64_t fileTimeTicks) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+        ofs.close();
+        HANDLE h = CreateFileA(p.string().c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            FILETIME ft = {};
+            ft.dwLowDateTime = static_cast<DWORD>(fileTimeTicks & 0xFFFFFFFFULL);
+            ft.dwHighDateTime = static_cast<DWORD>(fileTimeTicks >> 32);
+            SetFileTime(h, nullptr, nullptr, &ft);
+            CloseHandle(h);
+        }
+    };
+
+    const fs::path lastCrashPath = gameDir / "RepublicMP_LastCrash.log";
+    const fs::path loaderPrevPath = baseDir / "tesmioloader.prev.log";
+    constexpr uint64_t kOlderTime = 133500000000000000ULL;
+    constexpr uint64_t kNewerTime = 133500006000000000ULL; // +60s newer
+
+    writeFileAndSetMtime(lastCrashPath,
+                         "[UEF] EXCEPTION 0xC0000005 at SOVIET64.exe+0x720980\r\n",
+                         kOlderTime);
+    writeFileAndSetMtime(loaderPrevPath,
+                         "=== CRASH: Access Violation ===\r\n[12:01:00] multiplayer.dll+0x8310\r\n",
+                         kNewerTime);
+
+    const std::string gStr = gameDir.string();
+    const std::string bStr = baseDir.string();
+    const unsigned int detected = DiagLog_DetectPrevCrashFlagsForDir(gStr.c_str(), bStr.c_str());
+    TEST_CHECK(detected == (DIAG_PREV_CRASH_LAST_FILE | DIAG_PREV_CRASH_LOADER_PREV));
+
+    // 1. CrashUpload_FilterFreshPrevCrashFlags masks stale LastCrash.log while preserving fresh loader prev
+    const uint64_t fpLastOnly = CrashUpload_ComputeFingerprintForFlags(gStr.c_str(), bStr.c_str(), DIAG_PREV_CRASH_LAST_FILE);
+    TEST_CHECK(fpLastOnly != 0);
+    CrashUpload_MarkFingerprintUploaded(gStr.c_str(), fpLastOnly);
+    TEST_CHECK(CrashUpload_FilterFreshPrevCrashFlags(gStr.c_str(), bStr.c_str(), DIAG_PREV_CRASH_LAST_FILE) == 0u);
+    TEST_CHECK(CrashUpload_FilterFreshPrevCrashFlags(gStr.c_str(), bStr.c_str(), detected) == DIAG_PREV_CRASH_LOADER_PREV);
+
+    // 2. CrashUpload_ExtractNewestFaultModuleForFlags selects newest log (multiplayer.dll over older SOVIET64.exe)
+    char faultMod[64] = {};
+    TEST_CHECK(!CrashUpload_ExtractNewestFaultModuleForFlags(gStr.c_str(), bStr.c_str(), 0u, faultMod, sizeof(faultMod)));
+    TEST_CHECK(CrashUpload_ExtractNewestFaultModuleForFlags(gStr.c_str(), bStr.c_str(), detected, faultMod, sizeof(faultMod)));
+    TEST_CHECK(strcmp(faultMod, "multiplayer.dll") == 0);
+    TEST_CHECK(CrashUpload_ExtractNewestFaultModuleForFlags(gStr.c_str(), bStr.c_str(), DIAG_PREV_CRASH_LAST_FILE, faultMod, sizeof(faultMod)));
+    TEST_CHECK(strcmp(faultMod, "SOVIET64.exe") == 0);
+
+    // 3. DiagLog_ConsumeFreshPrevCrashForPeer: 1st call true + marker written, 2nd call false, new LastCrash -> true again
+    const fs::path peerGame = root / "peer_game";
+    const fs::path peerBase = root / "peer_base";
+    fs::create_directories(peerGame, ec);
+    fs::create_directories(peerBase, ec);
+    const fs::path peerLastCrash = peerGame / "RepublicMP_LastCrash.log";
+    const fs::path peerMarker = peerGame / "RepublicMP_PrevCrashSent.marker";
+    writeFileAndSetMtime(peerLastCrash, "[CRASH] EXCEPTION 0xC0000005 at SOVIET64.exe+0x720980\r\n", kOlderTime);
+
+    const std::string pgStr = peerGame.string();
+    const std::string pbStr = peerBase.string();
+    TEST_CHECK(!fs::exists(peerMarker, ec));
+    TEST_CHECK(DiagLog_ConsumeFreshPrevCrashForPeer(pgStr.c_str(), pbStr.c_str()));
+    TEST_CHECK(fs::exists(peerMarker, ec));
+    TEST_CHECK(!DiagLog_ConsumeFreshPrevCrashForPeer(pgStr.c_str(), pbStr.c_str()));
+
+    writeFileAndSetMtime(peerLastCrash, "[CRASH] NEW CRASH 0xC0000005 at RepublicMP.dll+0x1234\r\n", kNewerTime);
+    TEST_CHECK(DiagLog_ConsumeFreshPrevCrashForPeer(pgStr.c_str(), pbStr.c_str()));
+    TEST_CHECK(!DiagLog_ConsumeFreshPrevCrashForPeer(pgStr.c_str(), pbStr.c_str()));
+    return true;
+}
+
 bool Test_CrashUpload_ZipBundleDedupAndHttpPost()
 {
     return SubTest_CrashUpload_BuildZipAndCap() &&
-           SubTest_CrashUpload_SettingsAndHttpPost();
+           SubTest_CrashUpload_SettingsAndHttpPost() &&
+           SubTest_CrashUpload_PrevCrashDedupAndNewestFaultModule();
 }
 
 // ---------------------------------------------------------------------------

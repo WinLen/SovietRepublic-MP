@@ -9,6 +9,7 @@
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
 #include "../core/crash_upload.h"
 #include "../transport/network.h"
+#include "../transport/steam_p2p.h"
 #include <deque>
 #include <vector>
 #include <atomic>
@@ -82,6 +83,7 @@ struct LsMessage {
 };
 
 static SOCKET g_sock = INVALID_SOCKET;
+static std::atomic<bool> g_isSteamP2P{false};
 static volatile bool g_connected = false;
 static bool g_isHost = false;
 static HANDLE g_recvThread = nullptr;
@@ -324,6 +326,7 @@ static void ResetState()
     g_stalls = 0;
     g_lastGranted = 0;
     g_grantBacklog = 0;
+    g_isSteamP2P.store(false, std::memory_order_release);
     LeaveCriticalSection(&g_inLock);
 }
 
@@ -332,6 +335,7 @@ static bool Started(SOCKET s, bool host)
     if (s == INVALID_SOCKET) return false;
     ResetState();
     g_sock = s;
+    g_isSteamP2P.store(SteamP2P_IsSteamSocket(s), std::memory_order_release);
     g_isHost = host;
     g_connected = true;
     g_recvThread = CreateThread(nullptr, 0, RecvThread,
@@ -409,6 +413,18 @@ void LockstepNet_ResetTelemetry()
 
 bool LockstepNet_IsConnected() { return g_connected; }
 bool LockstepNet_IsHost() { return g_isHost; }
+bool LockstepNet_IsSteamP2P() { return g_isSteamP2P.load(std::memory_order_acquire); }
+
+bool LockstepNet_FormatTransportDiag(char* out, size_t outCap)
+{
+    if (!out || outCap == 0) return false;
+    out[0] = '\0';
+    Locks();
+    EnterCriticalSection(&g_sendLock);
+    const SOCKET s = g_sock;
+    LeaveCriticalSection(&g_sendLock);
+    return NetworkFormatSocketDiag(s, out, outCap);
+}
 static bool IsDesynced()
 {
     Locks();

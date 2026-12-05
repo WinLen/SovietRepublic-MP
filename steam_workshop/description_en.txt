@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.19 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.20 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.19 (Protocol 70):[/b] Steam P2P & save-transfer speedup overhaul: adaptive SteamNetworkingSockets012 (`GNS`) connect budget + 250ms fast-reject retries (eliminating cold SDR fallback to legacy), direct ICE P2P priority over SDR relay + multi-STUN list, 8 MB ACK-paced window & WAN ACK-storm fix (`512 KB` step), 16 MB `recvBuf` overflow guard, `MZ_BEST_SPEED` archive packing & zero-copy client backup, plus expanded E2E coverage.
+[b]What's new in v1.8.20 (Protocol 70):[/b] Steam GNS Lockstep stability & diagnostics (`kDefaultSdrPenaltyMs = 15`, 20s Steam P2P / 10s TCP silence timeout aligned with GNS failover, `[LOCKSTEP_NET]` stall/disconnect transport diagnostics), stale `PREV_CRASH` upload & peer-send deduplication with newest-log `fault_module` selection, plus unit and E2E verification gates.
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.19[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.20[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).

@@ -579,6 +579,12 @@ NET_BULK_SUMMARY_RE = re.compile(
     r"acks=(\d+)\s+chunks=(\d+)\s+ok=(\d+)\s+err=(\S+)"
 )
 NET_ACK_PACED_RE = re.compile(r"NETWORK:\s*finished ACK-paced\s+(.*)")
+LOCKSTEP_NET_RE = re.compile(
+    r"\[LOCKSTEP_NET\]\s+(silence_warn|disconnect_diag)\s+role=(\S+)\s+(?:reason=(\S+)\s+)?silenceMs=(\d+)\s+limitMs=(\d+)\s+(.*)"
+)
+PREV_CRASH_REMLOG_RE = re.compile(
+    r"(?:\[REMLOG\s*\].*?\breason='?(HOST_PREV_CRASH|PREV_CRASH)'?|\breason='(HOST_PREV_CRASH|PREV_CRASH)')"
+)
 UI_MIRROR_LINE_RE = re.compile(
     r"^(?:\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\]\s+\[TID:\d+\]\s+)?\[UI\s*\]\s"
 )
@@ -680,6 +686,8 @@ class SmokeState:
     client_delta_events: List[Dict[str, Any]] = field(default_factory=list)
     host_bulk_events: List[Dict[str, Any]] = field(default_factory=list)
     client_bulk_events: List[Dict[str, Any]] = field(default_factory=list)
+    lockstep_net_events: List[Dict[str, Any]] = field(default_factory=list)
+    spurious_prev_crash_events: List[str] = field(default_factory=list)
 
     def current_phase_ticks(self) -> int:
         if self.start_tick is None or self.max_host_tick < self.start_tick:
@@ -1026,6 +1034,33 @@ def process_log_chunk(
             m_ack = NET_ACK_PACED_RE.search(line)
             if m_ack:
                 print(f"[NET_ACK] [{role}] {m_ack.group(1).strip()}", flush=True)
+
+        m_lnet = LOCKSTEP_NET_RE.search(line)
+        if m_lnet:
+            detail = m_lnet.group(6).strip()
+            m_lmode = re.search(r"\bmode=(\S+)", detail)
+            lnet_rec: Dict[str, Any] = {
+                "kind": m_lnet.group(1),
+                "log_role": role,
+                "role": m_lnet.group(2),
+                "reason": m_lnet.group(3) or "",
+                "silence_ms": int(m_lnet.group(4)),
+                "limit_ms": int(m_lnet.group(5)),
+                "mode": m_lmode.group(1) if m_lmode else "",
+                "detail": detail,
+            }
+            state.lockstep_net_events.append(lnet_rec)
+            reason_s = f" reason={lnet_rec['reason']}" if lnet_rec["reason"] else ""
+            print(
+                f"[LOCKSTEP_NET] [{role}] {lnet_rec['kind']} role={lnet_rec['role']}{reason_s} "
+                f"silenceMs={lnet_rec['silence_ms']} limitMs={lnet_rec['limit_ms']} {detail}",
+                flush=True,
+            )
+
+        m_prev = PREV_CRASH_REMLOG_RE.search(line)
+        if m_prev:
+            prev_reason = m_prev.group(1) or m_prev.group(2)
+            state.spurious_prev_crash_events.append(f"{role}:{prev_reason}: {line.strip()}")
 
         if key == "HOST_DIAG":
             m_stk = SMOKE_TICK_RE.search(line)
@@ -1534,6 +1569,72 @@ def evaluate_net_bulk_gate(state: SmokeState, expected_transfers: int) -> Tuple[
     return failures, summary
 
 
+def evaluate_lockstep_net_gate(state: SmokeState, expect_disconnect: bool) -> Tuple[List[str], str]:
+    failures: List[str] = []
+    events = state.lockstep_net_events
+    warns = [e for e in events if e["kind"] == "silence_warn"]
+    diags = [e for e in events if e["kind"] == "disconnect_diag"]
+    timeout_diags = [e for e in diags if e["reason"] == "silence_timeout"]
+
+    if not expect_disconnect:
+        for e in timeout_diags:
+            failures.append(
+                f"unexpected [LOCKSTEP_NET] disconnect_diag reason=silence_timeout on {e['role']} "
+                f"(silenceMs={e['silence_ms']}, limitMs={e['limit_ms']}, mode={e['mode'] or 'unknown'})"
+            )
+    else:
+        expected_limit_for_mode = {"tcp": 10000, "gns": 20000, "legacy": 20000}
+        valid_diags = [
+            e for e in diags
+            if e["mode"] in expected_limit_for_mode and e["limit_ms"] == expected_limit_for_mode[e["mode"]]
+        ]
+        if not diags:
+            failures.append("missing [LOCKSTEP_NET] disconnect_diag entry on Host or Client (expect_disconnect=True)")
+        elif not valid_diags:
+            observed = ", ".join(
+                f"{e['role']}(reason={e['reason'] or 'none'},mode={e['mode'] or 'missing'},limitMs={e['limit_ms']})"
+                for e in diags
+            )
+            failures.append(
+                f"no [LOCKSTEP_NET] disconnect_diag with valid mode/limitMs "
+                f"(tcp->10000, gns|legacy->20000); observed=[{observed}]"
+            )
+
+    modes = sorted({e["mode"] for e in diags if e["mode"]}) or ["none"]
+    reasons = sorted({e["reason"] for e in diags if e["reason"]}) or ["none"]
+    status = "PASS" if not failures else f"FAIL({len(failures)}: {'; '.join(failures)})"
+    summary = (
+        f"expect_disconnect={int(expect_disconnect)} warns={len(warns)} diags={len(diags)} "
+        f"timeouts={len(timeout_diags)} modes=[{','.join(modes)}] reasons=[{','.join(reasons)}] Status={status}"
+    )
+    return failures, summary
+
+
+def evaluate_prev_crash_dedup_gate(state: SmokeState) -> Tuple[List[str], str]:
+    failures: List[str] = []
+    hits = state.spurious_prev_crash_events
+    if hits:
+        failures.append(f"spurious PREV_CRASH/HOST_PREV_CRASH remote log send(s) detected ({len(hits)}: {hits[0]})")
+    status = "PASS" if not failures else f"FAIL({len(failures)}: {'; '.join(failures)})"
+    summary = f"spurious={len(hits)} Status={status}"
+    return failures, summary
+
+
+STALE_CRASH_MARKER_FILES = (
+    "RepublicMP_LastCrash.log",
+    "RepublicMP_PrevCrashSent.marker",
+    "republicmp_crash_sent.dat",
+)
+
+
+def cleanup_stale_crash_markers(*inst_dirs: Path) -> None:
+    for d in inst_dirs:
+        for name in STALE_CRASH_MARKER_FILES:
+            p = d / name
+            if p.is_file():
+                p.unlink()
+
+
 def evaluate_shutdown_result(
     role_results: Dict[str, Tuple[Optional[int], bool]],
     crash_log_roles: Sequence[str],
@@ -1935,6 +2036,8 @@ def archive_failure_bundle(
     state: Optional[SmokeState] = None,
     perf_summary: str = "",
     delta_summary: str = "",
+    lockstep_net_summary: str = "",
+    prev_crash_summary: str = "",
 ) -> Path:
     bundle_dir = repo_root / "local" / "smoke_reports" / f"fail_{time.strftime('%Y%m%d_%H%M%S')}_seed{seed}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -1984,6 +2087,10 @@ def archive_failure_bundle(
         lines_out.append(f"PERF_GATES: {perf_summary}")
     if delta_summary:
         lines_out.append(f"SAVE_DELTA_GATE: {delta_summary}")
+    if lockstep_net_summary:
+        lines_out.append(f"LOCKSTEP_NET_GATE: {lockstep_net_summary}")
+    if prev_crash_summary:
+        lines_out.append(f"PREV_CRASH_DEDUP_GATE: {prev_crash_summary}")
     lines_out.append("")
     lines_out.append("=== Last 40 lines of HOST_DIAG ===")
     lines_out.extend(_read_log_tail_lines(host_dir / "RepublicMP_Diagnostics.log", 40))
@@ -2534,6 +2641,87 @@ def _self_test_v1818_gates() -> None:
     assert ("MEASUREMENT_TOOL_ISOLATION", "HOST") not in req_one
 
 
+def _self_test_lockstep_net_and_prev_crash_gates() -> None:
+    # 1. Clean normal pass (with silence_warn + conn_closed, no silence_timeout) -> PASS
+    st_norm = SmokeState()
+    norm_lines = "\n".join([
+        "[2026-12-05 22:00:00.100] [TID:1] [PLUGIN ] republicmp  [LOCKSTEP_NET] silence_warn role=HOST silenceMs=4200 limitMs=20000 mode=gns ch=5555 state=3 relay=1 ping=55ms qLoc=1.00 qRem=1.00 pendRel=0 unackedRel=0 outRate=1024 queueUs=0 endReason=0 desc='relay'",
+        "[2026-12-05 22:00:00.100] [TID:1] [UI     ] [LOCKSTEP_NET] silence_warn role=HOST silenceMs=4200 limitMs=20000 mode=gns ch=5555 state=3 relay=1 ping=55ms qLoc=1.00 qRem=1.00 pendRel=0 unackedRel=0 outRate=1024 queueUs=0 endReason=0 desc='relay'",
+        "[2026-12-05 22:00:01.000] [TID:1] [PLUGIN ] republicmp  [REMLOG ] Packaged client log bundle (reason='CLIENT_JOIN', raw=4096 B, wire=1024 B)",
+        "[2026-12-05 22:00:02.000] [TID:1] [PLUGIN ] republicmp  [REMLOG ] Saved 4 remote client log file(s) from 'Peer' (reason=HOST_JOIN) to C:\\g\\RemoteLogs\\HOST_JOIN",
+    ])
+    assert process_log_chunk(st_norm, "HOST_DIAG", "HOST", norm_lines, True) is None
+    assert len(st_norm.lockstep_net_events) == 1, f"Expected UI mirror dedup to 1 event, got {len(st_norm.lockstep_net_events)}"
+    f_norm, s_norm = evaluate_lockstep_net_gate(st_norm, expect_disconnect=False)
+    assert not f_norm and "Status=PASS" in s_norm, f"Expected normal pass, got {f_norm}"
+    f_pc_ok, s_pc_ok = evaluate_prev_crash_dedup_gate(st_norm)
+    assert not f_pc_ok and "spurious=0 Status=PASS" in s_pc_ok, f"Expected clean prev_crash pass, got {f_pc_ok}"
+
+    # 2. Normal pass with unexpected silence_timeout -> FAIL
+    st_to = SmokeState()
+    to_line = (
+        "[PLUGIN ] republicmp  [LOCKSTEP_NET] disconnect_diag role=CLIENT reason=silence_timeout "
+        "silenceMs=20050 limitMs=20000 mode=gns ch=5555 state=3 relay=0 ping=40ms qLoc=0.50 qRem=0.50 "
+        "pendRel=1 unackedRel=1 outRate=0 queueUs=0 endReason=0 desc='p2p'\n"
+    )
+    assert process_log_chunk(st_to, "CLI_DIAG", "CLIENT", to_line, True) is None
+    f_to, _ = evaluate_lockstep_net_gate(st_to, expect_disconnect=False)
+    assert f_to and any("silence_timeout" in f for f in f_to), f"Expected silence_timeout FAIL, got {f_to}"
+
+    # 3. Reconnect pass: mode=gns limitMs=20000 -> PASS; mode=legacy limitMs=20000 -> PASS; mode=tcp limitMs=10000 -> PASS
+    for mode_str, lim in (("gns", 20000), ("legacy", 20000), ("tcp", 10000)):
+        st_rec = SmokeState()
+        rec_line = (
+            f"[PLUGIN ] republicmp  [LOCKSTEP_NET] disconnect_diag role=HOST reason=conn_closed "
+            f"silenceMs=120 limitMs={lim} mode={mode_str} peer=127.0.0.1:5555 soErr=0\n"
+        )
+        assert process_log_chunk(st_rec, "HOST_DIAG", "HOST", rec_line, True) is None
+        f_rec, s_rec = evaluate_lockstep_net_gate(st_rec, expect_disconnect=True)
+        assert not f_rec and "Status=PASS" in s_rec, f"Expected reconnect PASS for {mode_str}/{lim}, got {f_rec}"
+
+    # 4. Reconnect pass: missing disconnect_diag -> FAIL; mismatched mode/limitMs -> FAIL
+    st_missing = SmokeState()
+    assert process_log_chunk(
+        st_missing, "HOST_DIAG", "HOST",
+        "[LOCKSTEP_NET] silence_warn role=HOST silenceMs=4000 limitMs=10000 mode=tcp peer=127.0.0.1:5555 soErr=0\n",
+        True,
+    ) is None
+    f_miss, _ = evaluate_lockstep_net_gate(st_missing, expect_disconnect=True)
+    assert f_miss and any("missing [LOCKSTEP_NET] disconnect_diag" in f for f in f_miss)
+
+    st_bad_lim = SmokeState()
+    assert process_log_chunk(
+        st_bad_lim, "HOST_DIAG", "HOST",
+        "[LOCKSTEP_NET] disconnect_diag role=HOST reason=conn_closed silenceMs=100 limitMs=10000 mode=gns ch=5555\n",
+        True,
+    ) is None
+    f_bl, _ = evaluate_lockstep_net_gate(st_bad_lim, expect_disconnect=True)
+    assert f_bl and any("valid mode/limitMs" in f for f in f_bl)
+
+    # 5. Spurious PREV_CRASH / HOST_PREV_CRASH rejection (ignoring UI mirrors)
+    for reason_txt in (
+        "[PLUGIN ] republicmp  [REMLOG ] Packaged client log bundle (reason='PREV_CRASH', raw=100 B, wire=80 B)\n",
+        "[PLUGIN ] republicmp  [REMLOG ] Saved 4 remote client log file(s) from 'Host' (reason=HOST_PREV_CRASH) to C:\\x\n",
+    ):
+        st_pc = SmokeState()
+        assert process_log_chunk(st_pc, "CLI_DIAG", "CLIENT", reason_txt, True) is None
+        f_pc, s_pc = evaluate_prev_crash_dedup_gate(st_pc)
+        assert f_pc and "spurious=1 Status=FAIL" in s_pc, f"Expected spurious prev_crash FAIL for {reason_txt!r}, got {f_pc}"
+
+    # 6. Pre-run crash marker cleanup helper
+    with tempfile.TemporaryDirectory() as tmpd:
+        hdir = Path(tmpd) / "host"
+        cdir = Path(tmpd) / "client"
+        for d in (hdir, cdir):
+            d.mkdir(parents=True, exist_ok=True)
+            for fname in STALE_CRASH_MARKER_FILES:
+                (d / fname).write_text("stale\n", encoding="utf-8")
+        cleanup_stale_crash_markers(hdir, cdir)
+        for d in (hdir, cdir):
+            for fname in STALE_CRASH_MARKER_FILES:
+                assert not (d / fname).exists(), f"Expected stale marker removed: {d / fname}"
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -2541,7 +2729,8 @@ def run_self_test() -> int:
         _self_test_parity_and_profiles()
         _self_test_delta_perf_and_shutdown()
         _self_test_v1818_gates()
-    print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity & shutdown gate checks PASSED.", flush=True)
+        _self_test_lockstep_net_and_prev_crash_gates()
+    print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash & shutdown gate checks PASSED.", flush=True)
     return 0
 
 
@@ -2601,10 +2790,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if csv_path is not None:
         print(f"[INFO] Soak CSV telemetry: {csv_path}", flush=True)
 
-    for d in (host_dir, client_dir):
-        crash_marker = d / "RepublicMP_LastCrash.log"
-        if crash_marker.is_file():
-            crash_marker.unlink()
+    cleanup_stale_crash_markers(host_dir, client_dir)
 
     logs = {
         "HOST_DIAG": host_dir / "RepublicMP_Diagnostics.log",
@@ -2860,6 +3046,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                         failure_reason = "[NET_BULK_GATE] " + "; ".join(bulk_failures)
                         dump_diag_tails = True
                         break
+                    lockstep_net_failures, _lockstep_net_summary = evaluate_lockstep_net_gate(
+                        state, expect_disconnect=(args.reconnect_at > 0)
+                    )
+                    if lockstep_net_failures:
+                        failure_reason = "[LOCKSTEP_NET_GATE] " + "; ".join(lockstep_net_failures)
+                        dump_diag_tails = True
+                        break
+                    prev_crash_failures, _prev_crash_summary = evaluate_prev_crash_dedup_gate(state)
+                    if prev_crash_failures:
+                        failure_reason = "[PREV_CRASH_DEDUP_GATE] " + "; ".join(prev_crash_failures)
+                        dump_diag_tails = True
+                        break
                     conflict_err = evaluate_conflict_clean_gate(state, allow_client_conflict=args.conflict_probe)
                     if conflict_err:
                         failure_reason = conflict_err
@@ -2983,6 +3181,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             _, bulk_summary = evaluate_net_bulk_gate(
                 state, expected_transfers=1 + max(0, expected_warm_count)
             )
+            _, lockstep_net_summary = evaluate_lockstep_net_gate(
+                state, expect_disconnect=(args.reconnect_at > 0)
+            )
+            _, prev_crash_summary = evaluate_prev_crash_dedup_gate(state)
             if failure_reason:
                 dump_diag_tails = True
                 archive_failure_bundle(
@@ -2996,6 +3198,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     state=state,
                     perf_summary=perf_summary,
                     delta_summary=delta_summary,
+                    lockstep_net_summary=lockstep_net_summary,
+                    prev_crash_summary=prev_crash_summary,
                 )
             if ephemeral_dir is not None and ephemeral_dir.exists():
                 shutil.rmtree(ephemeral_dir, ignore_errors=True)
@@ -3010,6 +3214,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[PERF_GATES] {perf_summary}", flush=True)
         print(f"[SAVE_DELTA_GATE] {delta_summary}", flush=True)
         print(f"[NET_BULK_GATE] {bulk_summary}", flush=True)
+        print(f"[LOCKSTEP_NET_GATE] {lockstep_net_summary}", flush=True)
+        print(f"[PREV_CRASH_DEDUP_GATE] {prev_crash_summary}", flush=True)
         return 1
 
     print(
@@ -3030,6 +3236,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"[PERF_GATES] {perf_summary}", flush=True)
     print(f"[SAVE_DELTA_GATE] {delta_summary}", flush=True)
     print(f"[NET_BULK_GATE] {bulk_summary}", flush=True)
+    print(f"[LOCKSTEP_NET_GATE] {lockstep_net_summary}", flush=True)
+    print(f"[PREV_CRASH_DEDUP_GATE] {prev_crash_summary}", flush=True)
     return 0
 
 

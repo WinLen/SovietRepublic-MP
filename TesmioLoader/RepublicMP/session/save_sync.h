@@ -180,6 +180,13 @@ bool SaveSync_IsHostRole(); // role of the current/last session
 ULONGLONG SaveSync_GetSessionAgeMs();
 #define SAVE_SYNC_STOP_BUTTON_DELAY_MS 2000
 
+static constexpr ULONGLONG LOCKSTEP_SILENCE_TCP_MS = 10000ULL;
+static constexpr ULONGLONG LOCKSTEP_SILENCE_STEAM_MS = 20000ULL;
+static constexpr ULONGLONG LOCKSTEP_SILENCE_WARN_MS = 4000ULL;
+
+// Computes the Lockstep silence timeout budget (Steam P2P allows extra time for GNS route failover).
+ULONGLONG SaveSync_ComputeLockstepSilenceTimeoutMs(bool isSteamP2P);
+
 // The other player's IP (host: the connected player, client: the host), or "".
 const char* SaveSync_GetPeerIp();
 

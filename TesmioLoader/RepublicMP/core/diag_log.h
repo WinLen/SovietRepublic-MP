@@ -45,11 +45,17 @@ bool DiagLog_BuildClientLogBundle(std::vector<unsigned char>& outPayload, const 
 bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size);
 bool DiagLog_IsSafeRemoteLogFileName(const char* name);
 bool DiagLog_HasPrevCrashOrDesyncLog(void);
+bool DiagLog_ConsumeFreshPrevCrashForPeer(const char* gameDir, const char* baseDir);
 bool DiagLog_DetectPrevCrashOrDesync(void);
 constexpr unsigned int DIAG_PREV_CRASH_LAST_FILE   = 1u << 0;
 constexpr unsigned int DIAG_PREV_CRASH_DIAG_PREV   = 1u << 1;
 constexpr unsigned int DIAG_PREV_CRASH_LOADER_PREV = 1u << 2;
 unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char* baseDir);
+bool DiagLog_TryStatPrevCrashFile(const char* gameDir, const char* baseDir, unsigned int flagBit,
+                                  char* outPath, size_t outPathCap, uint64_t* outWriteTime);
+uint64_t DiagLog_ComputePrevCrashFingerprintForFlags(const char* gameDir, const char* baseDir, unsigned int flags);
+bool DiagLog_MarkerHasFingerprint(const char* markerPath, uint64_t fp);
+void DiagLog_MarkerRecordFingerprint(const char* markerPath, uint64_t fp);
 const char* DiagLog_GetGameDir(void);
 const char* DiagLog_GetLoaderBaseDir(void);
 void DiagLog_ReadFileTail(const char* fullPath, size_t maxBytes, std::vector<unsigned char>& outBuf);

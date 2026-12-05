@@ -83,7 +83,7 @@ enum ESteamNetworkingConfigValue : int32_t {
 };
 
 static constexpr int32_t kIceEnable_All = 0x7fffffff;
-static constexpr int32_t kDefaultSdrPenaltyMs = 50;
+static constexpr int32_t kDefaultSdrPenaltyMs = 15;
 static constexpr int32_t kMaxRecvMessageSizeBytes = 1024 * 1024;
 static constexpr const char* kDefaultStunServerList =
     "155.133.252.40:3478,stun.l.google.com:19302,stun1.l.google.com:19302,stun.cloudflare.com:3478";

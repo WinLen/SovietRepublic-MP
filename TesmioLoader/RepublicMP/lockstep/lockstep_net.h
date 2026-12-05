@@ -48,6 +48,8 @@ void LockstepNet_Close();
 void LockstepNet_ResetTelemetry();
 bool LockstepNet_IsConnected();
 bool LockstepNet_IsHost();
+bool LockstepNet_IsSteamP2P();
+bool LockstepNet_FormatTransportDiag(char* out, size_t outCap);
 // The first state difference found (host; the player gets it from the host), or "".
 const char* LockstepNet_Desync();
 // Host: the last tick whose state summaries matched (0 = none compared yet).

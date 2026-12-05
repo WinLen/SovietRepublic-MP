@@ -105,6 +105,9 @@ void SteamP2P_UnregisterCallbacks();
 // Queries live P2P session state (connection active, SDR relay flag, send queue bytes).
 void SteamP2P_GetPerfStats(bool* outConnected, bool* outUsingRelay, int32_t* outQueuedBytes);
 
+// Formats live transport diagnostics (GNS or legacy P2P) for virtual socket `s`.
+bool SteamP2P_FormatSocketDiag(SOCKET s, char* out, size_t outCap);
+
 // Test-only hooks for exercising SteamSocketSlot ring buffer, scratch reuse, and s_dataCv
 // without steam_api64.dll in republicmp_tests.exe.
 SOCKET SteamP2P_CreateTestSocketForTest(uint64_t remoteSteamId, unsigned short port,

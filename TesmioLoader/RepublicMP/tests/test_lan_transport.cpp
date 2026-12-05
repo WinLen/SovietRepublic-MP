@@ -3166,6 +3166,9 @@ static bool MockSockets_GetConnectionInfo(void*, steam_gns::HSteamNetConnection 
     if (hConn == 1001u && g_mockGnsHub->conn1Relayed) {
         pInfo->m_nFlags = steam_gns::kConnInfoFlag_Relayed;
         pInfo->m_idPOPRelay = 0x667261u;
+        strncpy_s(pInfo->m_szConnectionDescription, sizeof(pInfo->m_szConnectionDescription), "mock_sdr_fra", _TRUNCATE);
+    } else {
+        strncpy_s(pInfo->m_szConnectionDescription, sizeof(pInfo->m_szConnectionDescription), "mock_ice_direct", _TRUNCATE);
     }
     return true;
 }
@@ -3234,6 +3237,10 @@ static int32_t MockUtils_GetConfigValue(void*, int32_t eVal, int32_t, intptr_t, 
     *cbRes = sizeof(int32_t);
     if (eVal == steam_gns::kConfig_SendRateMax) {
         *reinterpret_cast<int32_t*>(pRes) = g_mockGnsHub->sendRateMax;
+        return steam_gns::kEResultOK;
+    }
+    if (eVal == steam_gns::kConfig_P2P_Transport_SDR_Penalty) {
+        *reinterpret_cast<int32_t*>(pRes) = g_mockGnsHub->sdrPenalty;
         return steam_gns::kEResultOK;
     }
     return 2;
@@ -3884,6 +3891,68 @@ static bool RunZeroCopyBackupRenameCase(const std::filesystem::path& root)
     return true;
 }
 
+static bool RunGnsSdrPenaltyTimeoutAndSocketDiagCase()
+{
+    static_assert(steam_gns::kDefaultSdrPenaltyMs == 15, "kDefaultSdrPenaltyMs must be 15");
+    TEST_CHECK(steam_gns::kDefaultSdrPenaltyMs == 15);
+    TEST_CHECK(SaveSync_ComputeLockstepSilenceTimeoutMs(false) == 10000ULL);
+    TEST_CHECK(SaveSync_ComputeLockstepSilenceTimeoutMs(true) == 20000ULL);
+    TEST_CHECK(!LockstepNet_IsSteamP2P());
+
+    char diagBuf[384] = {};
+    char netDiagBuf[384] = {};
+    TEST_CHECK(!LockstepNet_FormatTransportDiag(diagBuf, sizeof(diagBuf)));
+    TEST_CHECK(strcmp(diagBuf, "mode=none") == 0);
+    TEST_CHECK(!SteamP2P_FormatSocketDiag(INVALID_SOCKET, diagBuf, sizeof(diagBuf)));
+    TEST_CHECK(!NetworkFormatSocketDiag(INVALID_SOCKET, netDiagBuf, sizeof(netDiagBuf)));
+    TEST_CHECK(strcmp(netDiagBuf, "mode=none") == 0);
+
+    // 1. Mock GNS SDR penalty readback & GNS socket diag
+    {
+        ScopedMockGnsEnv env(0u, 1024u * 1024u);
+        TEST_CHECK(env.hub.sdrPenalty == 15);
+        steam_gns::ESteamNetworkingConfigDataType cfgType = steam_gns::kConfigType_Int32;
+        int32_t readPenalty = -1;
+        size_t cbPenalty = sizeof(readPenalty);
+        TEST_CHECK(steam_gns::Utils_GetConfigValue(
+            &env.utils, steam_gns::kConfig_P2P_Transport_SDR_Penalty,
+            steam_gns::kConfigScope_Global, 0, &cfgType, &readPenalty, &cbPenalty) == steam_gns::kEResultOK);
+        TEST_CHECK(cfgType == steam_gns::kConfigType_Int32 && cbPenalty == sizeof(int32_t) && readPenalty == 15);
+
+        env.hub.conn1Relayed = true;
+        ScopedSteamTestSocket gnsSock;
+        gnsSock.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018199ULL, LOCKSTEP_PORT, 1001u, 10000u, true);
+        TEST_CHECK(gnsSock.s != INVALID_SOCKET && SteamP2P_IsGnsSocket(gnsSock.s));
+        TEST_CHECK(SteamP2P_FormatSocketDiag(gnsSock.s, diagBuf, sizeof(diagBuf)));
+        TEST_CHECK(strstr(diagBuf, "mode=gns ch=5560 state=3 relay=1 ping=25ms") != nullptr);
+        TEST_CHECK(strstr(diagBuf, "desc='mock_sdr_fra'") != nullptr);
+        TEST_CHECK(NetworkFormatSocketDiag(gnsSock.s, netDiagBuf, sizeof(netDiagBuf)));
+        TEST_CHECK(strcmp(netDiagBuf, diagBuf) == 0);
+    }
+
+    // 2. Legacy test Steam socket diag
+    {
+        ScopedSteamTestSocket legacySock;
+        legacySock.s = SteamP2P_CreateTestSocketForTest(76561198000018200ULL, SAVE_SYNC_PORT, 956u, 500u, true);
+        TEST_CHECK(legacySock.s != INVALID_SOCKET && !SteamP2P_IsGnsSocket(legacySock.s));
+        TEST_CHECK(SteamP2P_FormatSocketDiag(legacySock.s, diagBuf, sizeof(diagBuf)));
+        TEST_CHECK(strstr(diagBuf, "mode=legacy ch=5556 ") != nullptr);
+        TEST_CHECK(strstr(diagBuf, "active=") != nullptr && strstr(diagBuf, "relay=") != nullptr);
+        TEST_CHECK(NetworkFormatSocketDiag(legacySock.s, netDiagBuf, sizeof(netDiagBuf)));
+        TEST_CHECK(strcmp(netDiagBuf, diagBuf) == 0);
+    }
+
+    // 3. Real loopback TCP socket diag
+    {
+        ScopedWinSocket tcpSrv, tcpCli;
+        TEST_CHECK(OpenLoopbackTcpPair(&tcpSrv.s, &tcpCli.s));
+        TEST_CHECK(!SteamP2P_FormatSocketDiag(tcpCli.s, diagBuf, sizeof(diagBuf)));
+        TEST_CHECK(NetworkFormatSocketDiag(tcpCli.s, netDiagBuf, sizeof(netDiagBuf)));
+        TEST_CHECK(strstr(netDiagBuf, "mode=tcp peer=127.0.0.1 soErr=0") != nullptr);
+    }
+    return true;
+}
+
 } // namespace
 
 bool SubTest_V1817_SaveDeltaAndSteamP2PBulk()
@@ -3974,6 +4043,9 @@ bool Test_V1818_SteamGnsSaveTransferE2E()
 
     // Case 8: Client zero-copy backup rename fast-path (Root Cause #5)
     TEST_CHECK(RunZeroCopyBackupRenameCase(root));
+
+    // Case 9: GNS SDR penalty == 15, Lockstep silence timeouts, and GNS/legacy/TCP/INVALID socket diag
+    TEST_CHECK(RunGnsSdrPenaltyTimeoutAndSocketDiagCase());
 
     return true;
 }

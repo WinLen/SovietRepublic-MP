@@ -81,6 +81,7 @@ void NetworkDrainReadable(SOCKET sock, size_t maxBytes = 65536u);
 void NetworkShutdownSocket(SOCKET sock, int how = SD_BOTH);
 void NetworkCloseSocket(SOCKET sock);
 void NetworkGetPeerName(SOCKET sock, char* out, size_t outSize);
+bool NetworkFormatSocketDiag(SOCKET sock, char* out, size_t outCap);
 
 // Shared channel worker & socket activation helpers for BuildSync / RoadSync / TerrainSync.
 inline void NetworkActivateChannelSocket(SOCKET* dstSock, SOCKET sock,

@@ -123,7 +123,6 @@ static volatile bool g_lockstepChosen = true;
 static volatile bool g_dlcCheck = true; // refuse a join when the DLCs differ (both players' choice)
 static volatile bool g_lockstep = true; // the current session's mode (lockstep is permanent)
 #define LOCKSTEP_CONNECT_TIMEOUT_MS 180000 // the host loads the world again before it listens
-#define LOCKSTEP_SILENCE_MS 8000           // a game that sent nothing (not even a keepalive) is gone
 static const char* const kResyncReason = "re-sync";
 static std::atomic<uint16_t> g_testTcpPortOverride{0};
 static HANDLE g_localHostOpenEvent = nullptr;
@@ -504,11 +503,39 @@ static void ResetChannels()
 // on a state difference while "Re-sync on drift" is set (any limit: in
 // lockstep the games either match or they do not); the announcement goes
 // over the lockstep channel and both sides take the usual re-sync path.
+ULONGLONG SaveSync_ComputeLockstepSilenceTimeoutMs(bool isSteamP2P)
+{
+    return isSteamP2P ? LOCKSTEP_SILENCE_STEAM_MS : LOCKSTEP_SILENCE_TCP_MS;
+}
+
+static void LogLockstepTransportDiag(const char* eventTag, const char* role,
+                                     const char* reason, ULONGLONG silenceMs, ULONGLONG limitMs)
+{
+    char diag[384] = {};
+    LockstepNet_FormatTransportDiag(diag, sizeof(diag));
+    if (reason != nullptr && reason[0] != '\0') {
+        Logf("republicmp  [LOCKSTEP_NET] %s role=%s reason=%s silenceMs=%llu limitMs=%llu %s",
+             eventTag, role, reason,
+             static_cast<unsigned long long>(silenceMs),
+             static_cast<unsigned long long>(limitMs),
+             diag);
+    } else {
+        Logf("republicmp  [LOCKSTEP_NET] %s role=%s silenceMs=%llu limitMs=%llu %s",
+             eventTag, role,
+             static_cast<unsigned long long>(silenceMs),
+             static_cast<unsigned long long>(limitMs),
+             diag);
+    }
+}
+
 static const char* MonitorLockstep(bool client)
 {
     bool reported = false;
     ULONGLONG lastPing = 0;
     g_desyncSince = 0;
+    const ULONGLONG silenceLimitMs = SaveSync_ComputeLockstepSilenceTimeoutMs(LockstepNet_IsSteamP2P());
+    bool silenceWarned = false;
+    const char* const role = client ? "client" : "host";
     while (LockstepNet_IsConnected()) {
         if (g_disconnectRequested) return nullptr;
         ULONGLONG now = GetTickCount64();
@@ -518,7 +545,15 @@ static const char* MonitorLockstep(bool client)
         }
         // A game that froze or crashed keeps its socket open while Windows
         // reports it: it is gone once it stays silent.
-        if (LockstepNet_MsSinceReceived() > LOCKSTEP_SILENCE_MS) {
+        const ULONGLONG silenceMs = LockstepNet_MsSinceReceived();
+        if (silenceMs < 2000ULL) {
+            silenceWarned = false;
+        } else if (!silenceWarned && silenceMs >= LOCKSTEP_SILENCE_WARN_MS) {
+            silenceWarned = true;
+            LogLockstepTransportDiag("silence_warn", role, nullptr, silenceMs, silenceLimitMs);
+        }
+        if (silenceMs > silenceLimitMs) {
+            LogLockstepTransportDiag("disconnect_diag", role, "silence_timeout", silenceMs, silenceLimitMs);
             return client ? Tr("хост не отвечает (потеряна связь или закрыта игра)",
                                "host stopped responding (connection lost or closed)")
                           : Tr("второй игрок перестал отвечать", "the other game stopped answering");
@@ -552,6 +587,10 @@ static const char* MonitorLockstep(bool client)
         return kResyncReason;
     }
     if (g_disconnectRequested) return nullptr;
+    if (!g_resyncing) {
+        LogLockstepTransportDiag("disconnect_diag", role, "conn_closed",
+                                 LockstepNet_MsSinceReceived(), silenceLimitMs);
+    }
     return client ? Tr("хост закрыл сервер или разорвал соединение", "host closed the server or dropped connection")
                   : Tr("Lockstep-соединение закрыто", "the lockstep connection closed");
 }

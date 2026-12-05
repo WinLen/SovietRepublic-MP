@@ -1245,16 +1245,188 @@ unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char*
     return flags;
 }
 
+struct PrevCrashSpec {
+    unsigned int flagBit;
+    const char*  fileName;
+    bool         useLoaderDir;
+};
+
+static const PrevCrashSpec kPrevCrashSpecs[3] = {
+    { DIAG_PREV_CRASH_LAST_FILE,   "RepublicMP_LastCrash.log",        false },
+    { DIAG_PREV_CRASH_DIAG_PREV,   "RepublicMP_Diagnostics.prev.log", false },
+    { DIAG_PREV_CRASH_LOADER_PREV, "tesmioloader.prev.log",           true  }
+};
+
+static bool TryGetNonEmptyFileAttr(const char* fullPath, WIN32_FILE_ATTRIBUTE_DATA& outAttr)
+{
+    if (!fullPath || !fullPath[0]) return false;
+    return GetFileAttributesExA(fullPath, GetFileExInfoStandard, &outAttr) != FALSE &&
+           (outAttr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+           (outAttr.nFileSizeHigh != 0 || outAttr.nFileSizeLow != 0);
+}
+
+static bool TryStatPrevCrashSpec(const char* gameDir, const char* baseDir, const PrevCrashSpec& spec,
+                                 char* outPath, size_t outPathCap, WIN32_FILE_ATTRIBUTE_DATA& outAttr)
+{
+    if (!gameDir || !gameDir[0]) return false;
+    const char* primaryDir = (spec.useLoaderDir && baseDir && baseDir[0]) ? baseDir : gameDir;
+    char full[MAX_PATH] = {};
+    _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\%s", primaryDir, spec.fileName);
+    bool found = TryGetNonEmptyFileAttr(full, outAttr);
+    if (!found && spec.useLoaderDir && _stricmp(primaryDir, gameDir) != 0) {
+        _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\%s", gameDir, spec.fileName);
+        found = TryGetNonEmptyFileAttr(full, outAttr);
+    }
+    if (found && outPath && outPathCap > 0) {
+        strncpy_s(outPath, outPathCap, full, _TRUNCATE);
+    }
+    return found;
+}
+
+static void Fnv1aMixBytes(uint64_t& h, const void* ptr, size_t len)
+{
+    const unsigned char* p = static_cast<const unsigned char*>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+}
+
+bool DiagLog_TryStatPrevCrashFile(const char* gameDir, const char* baseDir, unsigned int flagBit,
+                                  char* outPath, size_t outPathCap, uint64_t* outWriteTime)
+{
+    if (outPath && outPathCap > 0) outPath[0] = '\0';
+    if (outWriteTime) *outWriteTime = 0;
+    if (!gameDir || !gameDir[0]) return false;
+
+    for (const PrevCrashSpec& spec : kPrevCrashSpecs) {
+        if (spec.flagBit != flagBit) continue;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (!TryStatPrevCrashSpec(gameDir, baseDir, spec, outPath, outPathCap, fad)) {
+            return false;
+        }
+        if (outWriteTime) {
+            ULARGE_INTEGER uli = {};
+            uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+            uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+            *outWriteTime = static_cast<uint64_t>(uli.QuadPart);
+        }
+        return true;
+    }
+    return false;
+}
+
+uint64_t DiagLog_ComputePrevCrashFingerprintForFlags(const char* gameDir, const char* baseDir, unsigned int flags)
+{
+    if (!gameDir || !gameDir[0] || flags == 0) return 0;
+
+    uint64_t h = 14695981039346656037ULL;
+    bool anyFound = false;
+    for (const PrevCrashSpec& spec : kPrevCrashSpecs) {
+        if ((flags & spec.flagBit) == 0) continue;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (!TryStatPrevCrashSpec(gameDir, baseDir, spec, nullptr, 0, fad)) continue;
+        anyFound = true;
+        Fnv1aMixBytes(h, spec.fileName, strlen(spec.fileName));
+        Fnv1aMixBytes(h, &fad.nFileSizeHigh, sizeof(fad.nFileSizeHigh));
+        Fnv1aMixBytes(h, &fad.nFileSizeLow, sizeof(fad.nFileSizeLow));
+        Fnv1aMixBytes(h, &fad.ftLastWriteTime, sizeof(fad.ftLastWriteTime));
+    }
+    if (!anyFound) return 0;
+    return h != 0 ? h : 1ULL;
+}
+
+bool DiagLog_MarkerHasFingerprint(const char* markerPath, uint64_t fp)
+{
+    if (!markerPath || !markerPath[0] || fp == 0) return false;
+    FILE* f = nullptr;
+    if (fopen_s(&f, markerPath, "r") != 0 || !f) return false;
+    char line[64] = {};
+    bool matched = false;
+    for (int i = 0; i < 8 && fgets(line, sizeof(line), f); ++i) {
+        const uint64_t saved = static_cast<uint64_t>(_strtoui64(line, nullptr, 16));
+        if (saved != 0 && saved == fp) {
+            matched = true;
+            break;
+        }
+    }
+    fclose(f);
+    return matched;
+}
+
+void DiagLog_MarkerRecordFingerprint(const char* markerPath, uint64_t fp)
+{
+    if (!markerPath || !markerPath[0] || fp == 0) return;
+    std::vector<uint64_t> history;
+    FILE* rf = nullptr;
+    if (fopen_s(&rf, markerPath, "r") == 0 && rf) {
+        char line[64] = {};
+        for (int i = 0; i < 8 && fgets(line, sizeof(line), rf); ++i) {
+            const uint64_t saved = static_cast<uint64_t>(_strtoui64(line, nullptr, 16));
+            if (saved != 0 && saved != fp) {
+                history.push_back(saved);
+            }
+        }
+        fclose(rf);
+    }
+    while (history.size() > 3) {
+        history.erase(history.begin());
+    }
+    history.push_back(fp);
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, markerPath, "w") != 0 || !f) return;
+    for (uint64_t v : history) {
+        fprintf(f, "%016llX\n", static_cast<unsigned long long>(v));
+    }
+    fclose(f);
+}
+
 bool DiagLog_DetectPrevCrashOrDesync(void)
 {
     return DiagLog_DetectPrevCrashFlagsForDir(g_gameDir, DiagLog_GetLoaderBaseDir()) != 0;
+}
+
+bool DiagLog_ConsumeFreshPrevCrashForPeer(const char* gameDir, const char* baseDir)
+{
+    if (!gameDir || !gameDir[0]) return false;
+
+    const unsigned int rawFlags = DiagLog_DetectPrevCrashFlagsForDir(gameDir, baseDir);
+    if (rawFlags == 0) return false;
+
+    char markerPath[MAX_PATH] = {};
+    _snprintf_s(markerPath, sizeof(markerPath), _TRUNCATE, "%s\\RepublicMP_PrevCrashSent.marker", gameDir);
+
+    unsigned int freshFlags = rawFlags;
+    uint64_t lastOnlyFp = 0;
+    if ((freshFlags & DIAG_PREV_CRASH_LAST_FILE) != 0) {
+        lastOnlyFp = DiagLog_ComputePrevCrashFingerprintForFlags(gameDir, baseDir, DIAG_PREV_CRASH_LAST_FILE);
+        if (lastOnlyFp != 0 && DiagLog_MarkerHasFingerprint(markerPath, lastOnlyFp)) {
+            freshFlags &= ~DIAG_PREV_CRASH_LAST_FILE;
+        }
+    }
+    if (freshFlags == 0) return false;
+
+    const uint64_t freshFp = DiagLog_ComputePrevCrashFingerprintForFlags(gameDir, baseDir, freshFlags);
+    if (freshFp != 0 && DiagLog_MarkerHasFingerprint(markerPath, freshFp)) {
+        return false;
+    }
+
+    if (freshFp != 0) {
+        DiagLog_MarkerRecordFingerprint(markerPath, freshFp);
+    }
+    if ((freshFlags & DIAG_PREV_CRASH_LAST_FILE) != 0 &&
+        lastOnlyFp != 0 && lastOnlyFp != freshFp) {
+        DiagLog_MarkerRecordFingerprint(markerPath, lastOnlyFp);
+    }
+    return true;
 }
 
 bool DiagLog_HasPrevCrashOrDesyncLog(void)
 {
     static bool s_checkedAndSent = false;
     if (s_checkedAndSent || !g_gameDir[0]) return false;
-    if (DiagLog_DetectPrevCrashOrDesync()) {
+    if (DiagLog_ConsumeFreshPrevCrashForPeer(g_gameDir, DiagLog_GetLoaderBaseDir())) {
         s_checkedAndSent = true;
         return true;
     }

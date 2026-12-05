@@ -1247,3 +1247,30 @@ void NetworkGetPeerName(SOCKET sock, char* out, size_t outSize)
         inet_ntop(AF_INET, &addr.sin_addr, out, outSize);
 }
 
+bool NetworkFormatSocketDiag(SOCKET sock, char* out, size_t outCap)
+{
+    if (!out || outCap == 0) return false;
+    out[0] = '\0';
+    if (sock == INVALID_SOCKET) {
+        _snprintf_s(out, outCap, _TRUNCATE, "mode=none");
+        return false;
+    }
+    if (SteamP2P_IsSteamSocket(sock)) {
+        if (SteamP2P_FormatSocketDiag(sock, out, outCap)) return true;
+        _snprintf_s(out, outCap, _TRUNCATE, "mode=none");
+        return false;
+    }
+    char peer[64] = {};
+    NetworkGetPeerName(sock, peer, sizeof(peer));
+    if (peer[0] == '\0') {
+        strncpy_s(peer, sizeof(peer), "unknown", _TRUNCATE);
+    }
+    int soErr = 0;
+    int errLen = static_cast<int>(sizeof(soErr));
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &errLen) != 0) {
+        soErr = WSAGetLastError();
+    }
+    _snprintf_s(out, outCap, _TRUNCATE, "mode=tcp peer=%s soErr=%d", peer, soErr);
+    return true;
+}
+

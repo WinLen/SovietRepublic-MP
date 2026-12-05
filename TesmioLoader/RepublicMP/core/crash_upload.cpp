@@ -13,6 +13,7 @@
 
 #include <windows.h>
 #include <winhttp.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -198,27 +199,19 @@ bool TryReadSpecTail(const char* gameDir, const char* baseDir, const LogSpec& sp
     return !outBuf.empty();
 }
 
-void PopulateConflictAndFaultMeta(const char* gameDir, const char* baseDir, CrashUploadMeta& meta, bool readPrevFault)
+void PopulateConflictAndFaultMeta(const char* gameDir, const char* baseDir, CrashUploadMeta& meta, unsigned int activeFlags)
 {
     meta.conflictCount = PluginConflict_GetCount();
     const std::string summary = PluginConflict_FormatSummary(3);
     if (!summary.empty()) {
         PluginConflict_CopyUtf8Truncated(meta.conflictSummary, sizeof(meta.conflictSummary), summary.c_str());
     }
-    if (!readPrevFault || !gameDir || !gameDir[0]) return;
+    if (activeFlags == 0 || !gameDir || !gameDir[0]) return;
 
-    static const size_t kProbeIndices[] = { 0, 1, 3 }; // LastCrash, Diagnostics.prev, tesmioloader.prev
-    for (size_t idx : kProbeIndices) {
-        std::vector<unsigned char> buf;
-        if (!TryReadSpecTail(gameDir, baseDir, kLogSpecs[idx], 64u * 1024u, buf)) continue;
-        buf.push_back('\0');
-        char rawFault[sizeof(meta.faultModule)] = {};
-        if (CrashUpload_ExtractFaultModuleFromText(reinterpret_cast<const char*>(buf.data()),
-                                                   rawFault, sizeof(rawFault))) {
-            const std::string faultUtf8 = PluginConflict_ToValidUtf8(rawFault);
-            PluginConflict_CopyUtf8Truncated(meta.faultModule, sizeof(meta.faultModule), faultUtf8.c_str());
-            break;
-        }
+    char rawFault[sizeof(meta.faultModule)] = {};
+    if (CrashUpload_ExtractNewestFaultModuleForFlags(gameDir, baseDir, activeFlags, rawFault, sizeof(rawFault))) {
+        const std::string faultUtf8 = PluginConflict_ToValidUtf8(rawFault);
+        PluginConflict_CopyUtf8Truncated(meta.faultModule, sizeof(meta.faultModule), faultUtf8.c_str());
     }
 }
 
@@ -267,22 +260,6 @@ bool TryBuildZipWithScale(const char* gameDir, const char* baseDir,
     }
     mz_zip_writer_end(&zip);
     return ok && logFilesAdded > 0 && !outZip.empty();
-}
-
-void Fnv1aMixBytes(uint64_t& h, const void* ptr, size_t len)
-{
-    const unsigned char* p = static_cast<const unsigned char*>(ptr);
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ULL;
-    }
-}
-
-bool TryGetFileStat(const char* fullPath, WIN32_FILE_ATTRIBUTE_DATA& outAttr)
-{
-    if (!fullPath || !fullPath[0]) return false;
-    return GetFileAttributesExA(fullPath, GetFileExInfoStandard, &outAttr) != FALSE &&
-           (outAttr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 std::string ResolveMarkerPath(const char* gameDir)
@@ -507,44 +484,7 @@ bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
 
 uint64_t CrashUpload_ComputeFingerprintForFlags(const char* gameDir, const char* baseDir, unsigned int flags)
 {
-    if (!gameDir || !gameDir[0] || flags == 0) return 0;
-
-    struct FingerprintSpec {
-        unsigned int flagBit;
-        const char*  fileName;
-        bool         useLoaderDir;
-    };
-    static const FingerprintSpec kSpecs[3] = {
-        { DIAG_PREV_CRASH_LAST_FILE,   "RepublicMP_LastCrash.log",        false },
-        { DIAG_PREV_CRASH_DIAG_PREV,   "RepublicMP_Diagnostics.prev.log", false },
-        { DIAG_PREV_CRASH_LOADER_PREV, "tesmioloader.prev.log",           true  }
-    };
-
-    uint64_t h = 14695981039346656037ULL;
-    bool anyFound = false;
-
-    for (const FingerprintSpec& spec : kSpecs) {
-        if ((flags & spec.flagBit) == 0) continue;
-        const char* primaryDir = (spec.useLoaderDir && baseDir && baseDir[0]) ? baseDir : gameDir;
-        char full[MAX_PATH] = {};
-        WIN32_FILE_ATTRIBUTE_DATA fad = {};
-        _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\%s", primaryDir, spec.fileName);
-        bool found = TryGetFileStat(full, fad);
-        if (!found && spec.useLoaderDir && primaryDir != gameDir) {
-            _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\%s", gameDir, spec.fileName);
-            found = TryGetFileStat(full, fad);
-        }
-        if (!found || (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0)) continue;
-
-        anyFound = true;
-        Fnv1aMixBytes(h, spec.fileName, strlen(spec.fileName));
-        Fnv1aMixBytes(h, &fad.nFileSizeHigh, sizeof(fad.nFileSizeHigh));
-        Fnv1aMixBytes(h, &fad.nFileSizeLow, sizeof(fad.nFileSizeLow));
-        Fnv1aMixBytes(h, &fad.ftLastWriteTime, sizeof(fad.ftLastWriteTime));
-    }
-
-    if (!anyFound) return 0;
-    return h != 0 ? h : 1ULL;
+    return DiagLog_ComputePrevCrashFingerprintForFlags(gameDir, baseDir, flags);
 }
 
 uint64_t CrashUpload_ComputePrevCrashFingerprint(const char* gameDir, const char* baseDir)
@@ -557,49 +497,77 @@ uint64_t CrashUpload_ComputePrevCrashFingerprint(const char* gameDir, const char
 bool CrashUpload_HasUploadedFingerprint(const char* gameDir, uint64_t fp)
 {
     if (!gameDir || !gameDir[0] || fp == 0) return false;
-    std::string marker = ResolveMarkerPath(gameDir);
-    FILE* f = nullptr;
-    if (fopen_s(&f, marker.c_str(), "r") != 0 || !f) return false;
-    char line[64] = {};
-    bool matched = false;
-    for (int i = 0; i < 8 && fgets(line, sizeof(line), f); ++i) {
-        const uint64_t saved = static_cast<uint64_t>(_strtoui64(line, nullptr, 16));
-        if (saved != 0 && saved == fp) {
-            matched = true;
-            break;
-        }
-    }
-    fclose(f);
-    return matched;
+    const std::string marker = ResolveMarkerPath(gameDir);
+    return DiagLog_MarkerHasFingerprint(marker.c_str(), fp);
 }
 
 void CrashUpload_MarkFingerprintUploaded(const char* gameDir, uint64_t fp)
 {
     if (!gameDir || !gameDir[0] || fp == 0) return;
-    std::string marker = ResolveMarkerPath(gameDir);
-    std::vector<uint64_t> history;
-    FILE* rf = nullptr;
-    if (fopen_s(&rf, marker.c_str(), "r") == 0 && rf) {
-        char line[64] = {};
-        for (int i = 0; i < 8 && fgets(line, sizeof(line), rf); ++i) {
-            const uint64_t saved = static_cast<uint64_t>(_strtoui64(line, nullptr, 16));
-            if (saved != 0 && saved != fp) {
-                history.push_back(saved);
-            }
-        }
-        fclose(rf);
-    }
-    while (history.size() > 3) {
-        history.erase(history.begin());
-    }
-    history.push_back(fp);
+    const std::string marker = ResolveMarkerPath(gameDir);
+    DiagLog_MarkerRecordFingerprint(marker.c_str(), fp);
+}
 
-    FILE* f = nullptr;
-    if (fopen_s(&f, marker.c_str(), "w") != 0 || !f) return;
-    for (uint64_t v : history) {
-        fprintf(f, "%016llX\n", static_cast<unsigned long long>(v));
+unsigned int CrashUpload_FilterFreshPrevCrashFlags(const char* gameDir, const char* baseDir, unsigned int flags)
+{
+    if ((flags & DIAG_PREV_CRASH_LAST_FILE) != 0 && gameDir && gameDir[0]) {
+        const uint64_t lastOnly = CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, DIAG_PREV_CRASH_LAST_FILE);
+        if (lastOnly != 0 && CrashUpload_HasUploadedFingerprint(gameDir, lastOnly)) {
+            flags &= ~DIAG_PREV_CRASH_LAST_FILE;
+        }
     }
-    fclose(f);
+    return flags;
+}
+
+bool CrashUpload_ExtractNewestFaultModuleForFlags(const char* gameDir, const char* baseDir, unsigned int activeFlags,
+                                                  char* outModule, size_t outCap)
+{
+    if (!outModule || outCap == 0) return false;
+    outModule[0] = '\0';
+    if (!gameDir || !gameDir[0] || activeFlags == 0) return false;
+
+    struct FaultCandidate {
+        uint64_t writeTime;
+        int priority;
+        std::string path;
+    };
+    struct CandidateSpec {
+        unsigned int flagBit;
+        int priority;
+    };
+    static const CandidateSpec kCandidateSpecs[3] = {
+        { DIAG_PREV_CRASH_LAST_FILE,   0 },
+        { DIAG_PREV_CRASH_DIAG_PREV,   1 },
+        { DIAG_PREV_CRASH_LOADER_PREV, 2 }
+    };
+
+    std::vector<FaultCandidate> candidates;
+    candidates.reserve(3);
+    for (const CandidateSpec& cs : kCandidateSpecs) {
+        if ((activeFlags & cs.flagBit) == 0) continue;
+        char fullPath[MAX_PATH] = {};
+        uint64_t writeTime = 0;
+        if (DiagLog_TryStatPrevCrashFile(gameDir, baseDir, cs.flagBit, fullPath, sizeof(fullPath), &writeTime)) {
+            candidates.push_back({ writeTime, cs.priority, fullPath });
+        }
+    }
+    if (candidates.empty()) return false;
+
+    std::sort(candidates.begin(), candidates.end(), [](const FaultCandidate& a, const FaultCandidate& b) {
+        if (a.writeTime != b.writeTime) return a.writeTime > b.writeTime;
+        return a.priority < b.priority;
+    });
+
+    for (const FaultCandidate& cand : candidates) {
+        std::vector<unsigned char> buf;
+        DiagLog_ReadFileTail(cand.path.c_str(), 64u * 1024u, buf);
+        if (buf.empty()) continue;
+        buf.push_back('\0');
+        if (CrashUpload_ExtractFaultModuleFromText(reinterpret_cast<const char*>(buf.data()), outModule, outCap)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool CrashUpload_PostZipToUrl(const char* urlUtf8, const char* ingestKey,
@@ -684,9 +652,12 @@ void CrashUpload_InitAndCheckPrevCrashAsync(void)
     const char* gameDir = DiagLog_GetGameDir();
     const char* baseDir = DiagLog_GetLoaderBaseDir();
     if (!gameDir || !gameDir[0]) return;
-    if (!DiagLog_DetectPrevCrashOrDesync()) return;
 
-    const uint64_t fp = CrashUpload_ComputePrevCrashFingerprint(gameDir, baseDir);
+    const unsigned int rawFlags = DiagLog_DetectPrevCrashFlagsForDir(gameDir, baseDir);
+    const unsigned int freshFlags = CrashUpload_FilterFreshPrevCrashFlags(gameDir, baseDir, rawFlags);
+    if (freshFlags == 0) return;
+
+    const uint64_t fp = CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, freshFlags);
     if (fp != 0 && CrashUpload_HasUploadedFingerprint(gameDir, fp)) {
         return;
     }
@@ -696,8 +667,9 @@ void CrashUpload_InitAndCheckPrevCrashAsync(void)
     job->baseDir = baseDir ? baseDir : "";
     job->uploadUrl = ResolveActiveUploadUrl();
     job->prevFingerprint = fp;
-    job->lastCrashOnlyFingerprint =
-        CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, DIAG_PREV_CRASH_LAST_FILE);
+    job->lastCrashOnlyFingerprint = ((freshFlags & DIAG_PREV_CRASH_LAST_FILE) != 0)
+        ? CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, DIAG_PREV_CRASH_LAST_FILE)
+        : 0;
     job->hasPrevFingerprint = true;
 
     strncpy_s(job->meta.reason, "PREV_CRASH", _TRUNCATE);
@@ -709,7 +681,7 @@ void CrashUpload_InitAndCheckPrevCrashAsync(void)
     SaveSync_GetDlcMasks(&job->meta.dlcHost, &job->meta.dlcClient, &job->meta.dlcCommon);
     job->meta.twoStatesMode = static_cast<int>(TwoStates_GetMode());
     FillPlayerTag(job->meta.playerTag, sizeof(job->meta.playerTag));
-    PopulateConflictAndFaultMeta(gameDir, baseDir, job->meta, true);
+    PopulateConflictAndFaultMeta(gameDir, baseDir, job->meta, freshFlags);
 
     SpawnWorkerJob(std::move(job));
 }
@@ -747,7 +719,7 @@ void CrashUpload_NotifyDesyncAsync(const char* desyncMsg, unsigned long long tic
     SaveSync_GetDlcMasks(&job->meta.dlcHost, &job->meta.dlcClient, &job->meta.dlcCommon);
     job->meta.twoStatesMode = static_cast<int>(TwoStates_GetMode());
     FillPlayerTag(job->meta.playerTag, sizeof(job->meta.playerTag));
-    PopulateConflictAndFaultMeta(gameDir, baseDir, job->meta, false);
+    PopulateConflictAndFaultMeta(gameDir, baseDir, job->meta, 0);
 
     SpawnWorkerJob(std::move(job));
 }

@@ -50,6 +50,9 @@ uint64_t CrashUpload_ComputeFingerprintForFlags(const char* gameDir, const char*
 uint64_t CrashUpload_ComputePrevCrashFingerprint(const char* gameDir, const char* baseDir);
 bool CrashUpload_HasUploadedFingerprint(const char* gameDir, uint64_t fp);
 void CrashUpload_MarkFingerprintUploaded(const char* gameDir, uint64_t fp);
+unsigned int CrashUpload_FilterFreshPrevCrashFlags(const char* gameDir, const char* baseDir, unsigned int flags);
+bool CrashUpload_ExtractNewestFaultModuleForFlags(const char* gameDir, const char* baseDir, unsigned int activeFlags,
+                                                  char* outModule, size_t outCap);
 bool CrashUpload_PostZipToUrl(const char* urlUtf8, const char* ingestKey,
                               const CrashUploadMeta& meta, const unsigned char* zipData,
                               size_t zipSize, unsigned long* outHttpStatus);
