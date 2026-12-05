@@ -51,7 +51,7 @@ bool NetworkReceiveFile(SOCKET sock, const char* outFilePath,
 
 // Application-ACK-paced file transfer for accurate sender progress/speed reporting
 // over buffered Steam P2P or OS TCP buffers. Receiver confirms written bytes via uint64 ACK.
-static constexpr size_t NETWORK_ACK_DEFAULT_WINDOW_BYTES = (4u * 1024u * 1024u);
+static constexpr size_t NETWORK_ACK_DEFAULT_WINDOW_BYTES = (8u * 1024u * 1024u);
 
 bool NetworkSendFileAckPaced(SOCKET sock, const char* filePath,
                              NetworkProgressFn onProgress = nullptr, void* userData = nullptr,

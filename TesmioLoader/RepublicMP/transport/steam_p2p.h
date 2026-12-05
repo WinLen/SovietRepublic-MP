@@ -82,6 +82,10 @@ SOCKET SteamP2P_Connect(uint64_t remoteSteamId, unsigned short port,
                         DWORD connectTimeoutMs, DWORD ioTimeoutMs,
                         volatile bool* cancelFlag);
 
+// Pure helper computing how much of connectTimeoutMs is allocated to GNS before
+// falling back to legacy ISteamNetworking005 (accounting for cold SDR warmup).
+DWORD SteamP2P_ComputeGnsConnectBudgetMs(DWORD connectTimeoutMs, bool legacyAvail, bool sdrReady);
+
 bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size);
 void SteamP2P_SetBulkMode(SOCKET s, bool enabled);
 bool SteamP2P_FlushSend(SOCKET s, DWORD timeoutMs);

@@ -79,7 +79,7 @@ bool ZipSaveDirectory(const char* srcDir, const char* outZipPath, ZipProgressFn 
         std::string archiveNameUtf8(reinterpret_cast<const char*>(u8Archive.data()), u8Archive.size());
         std::string fullPathUtf8 = PathToUtf8(entry.path());
 
-        if (!mz_zip_writer_add_file(&zip, archiveNameUtf8.c_str(), fullPathUtf8.c_str(), nullptr, 0, MZ_DEFAULT_LEVEL)) {
+        if (!mz_zip_writer_add_file(&zip, archiveNameUtf8.c_str(), fullPathUtf8.c_str(), nullptr, 0, MZ_BEST_SPEED)) {
             Logf("republicmp  SAVE_ZIP: couldn't add [%s]", archiveNameUtf8.c_str());
             mz_zip_writer_end(&zip);
             std::error_code rmEc;

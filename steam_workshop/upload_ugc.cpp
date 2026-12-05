@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed realistic/blueprint demolition, paused cancel-demolish drain & Dialog 0x424 dedup, fixed F1/F4 RenderWorld terrain drift & pickModes isolation, fixed CO residential +0x11B8 move-in & InviteCitizens/WorkerRelocate guards, added Steam GNS (012) P2P & foreign DLL conflict guard.",
+                "v%s (Protocol %d) - Steam P2P & save transfer overhaul: adaptive GNS connect budget + fast-reject retry, direct ICE priority over SDR relay + multi-STUN, 8MB window & WAN ACK-batching fix, 16MB recvBuf overflow guard, MZ_BEST_SPEED packing & zero-copy client backup, plus E2E tests.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

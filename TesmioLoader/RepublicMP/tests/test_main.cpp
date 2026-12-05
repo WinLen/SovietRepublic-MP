@@ -32,6 +32,7 @@ struct TestCase {
 
 bool Test_PacingAndHeldFrameSmoothness();
 bool Test_V1818_ConflictDeterminismAndDesyncDumps();
+bool Test_V1818_SteamGnsSaveTransferE2E();
 
 int main()
 {
@@ -146,6 +147,7 @@ int main()
         { "Wave2_F1DeterminismAndPickModes (RenderWorldTerrainRestore, ClearHover0xA2E658, BuildModePick, RoadSnapFlags, PoisonWidth)", &Test_Wave2_F1DeterminismAndPickModes },
         { "Wave2_SettingsSyncAndCoMoveIn (CoPositiveB00, PassiveBorderClamp, AutoPurchaseFilter, StateHashBldFields)", &Test_Wave2_SettingsSyncAndCoMoveIn },
         { "Wave2_InviteAndWorkerRelocateGuards (InviteCitizensValidation, UnlimitedMoney0x5A0, WorkerRelocateGuards)", &Test_Wave2_InviteAndWorkerRelocateGuards },
+        { "V1818_SteamGnsSaveTransferE2E (GNS Handshake, Cold/Warm SaveDelta, AckBatching, Disconnect, TCP E2E)", &Test_V1818_SteamGnsSaveTransferE2E },
     };
 
     for (const auto& tc : kTests) {

@@ -1647,6 +1647,7 @@ static bool HostLoadSharedWorld(const SessionHello& mine, const char* liveSaveNa
     if (rejoin) {
         TwoStates_CapturePreResyncCamera();
     }
+    SteamP2P_PrepareAccept(LOCKSTEP_PORT);
     TriggerLoadSave(liveSaveName);
     if (!WaitForLoadToFinish(0, &g_disconnectRequested) || !Determinism_SessionRunning()) {
         if (!g_disconnectRequested) {
@@ -2042,7 +2043,7 @@ static void SaveSync_IsolateClientSettings(const char* destDir, bool rejoin)
 }
 
 // Feature 32: Retain client backup
-static bool SaveSync_PreserveClientBackup(const char* destDir)
+static bool SaveSync_PreserveClientBackup(const char* destDir, bool moveDir = false)
 {
     const ULONGLONG startTick = GetTickCount64();
     auto countBackupFiles = [](const std::filesystem::path& root, size_t* outFiles, uint64_t* outBytes) {
@@ -2096,17 +2097,28 @@ static bool SaveSync_PreserveClientBackup(const char* destDir)
     }
     std::filesystem::remove_all(dst, ec);
     ec.clear();
-    std::filesystem::create_directories(dst, ec);
-    std::filesystem::copy(src, dst,
-                          std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing,
-                          ec);
-    if (!ec) {
+    bool moved = false;
+    if (moveDir) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        ec.clear();
+        std::filesystem::rename(src, dst, ec);
+        moved = !ec;
+        if (ec) ec.clear();
+    }
+    if (!moved) {
+        std::filesystem::create_directories(dst, ec);
+        std::filesystem::copy(src, dst,
+                              std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing,
+                              ec);
+    }
+    if (moved || !ec) {
         size_t files = 0;
         uint64_t bytes = 0;
         countBackupFiles(dst, &files, &bytes);
         g_skipDeltaManifestOnce.store(false, std::memory_order_release);
         if (H && H->log) {
-            Logf("republicmp  SAVE_SYNC: client backup copy preserved at [%s]", backupDir);
+            Logf("republicmp  SAVE_SYNC: client backup copy preserved at [%s] (mode=%s)",
+                 backupDir, moved ? "rename" : "copy");
         }
         logPreserved(files, bytes, true);
         return true;
@@ -2123,9 +2135,9 @@ void SaveSync_IsolateClientSettingsForTest(const char* destDir, bool rejoin)
     SaveSync_IsolateClientSettings(destDir, rejoin);
 }
 
-bool SaveSync_PreserveClientBackupForTest(const char* destDir)
+bool SaveSync_PreserveClientBackupForTest(const char* destDir, bool moveDir)
 {
-    return SaveSync_PreserveClientBackup(destDir);
+    return SaveSync_PreserveClientBackup(destDir, moveDir);
 }
 
 void SaveSync_FormatDisplayTarget(const char* rawTarget, unsigned short defaultPort,
@@ -2341,7 +2353,7 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
         }
     }
 
-    SaveSync_PreserveClientBackup(destDir);
+    SaveSync_PreserveClientBackup(destDir, true);
     {
         std::error_code rmEc;
         std::filesystem::remove_all(destDir, rmEc);

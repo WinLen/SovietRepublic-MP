@@ -196,6 +196,13 @@ static bool IsSafeRelativeSavePath(const std::string& rel)
     return true;
 }
 
+static void ConfigureLargeStdioBuf(FILE* f)
+{
+    if (f) {
+        setvbuf(f, nullptr, _IOFBF, 256 * 1024);
+    }
+}
+
 static bool HashSingleFile(const fs::path& filePath, uint32_t blockSize, bool collectBlocks,
                            uint64_t* outSize, uint32_t* outCrc32, uint64_t* outFnv64,
                            std::vector<uint64_t>* outBlocks,
@@ -209,6 +216,7 @@ static bool HashSingleFile(const fs::path& filePath, uint32_t blockSize, bool co
     }
     FILE* f = nullptr;
     if (_wfopen_s(&f, filePath.c_str(), L"rb") != 0 || !f) return false;
+    ConfigureLargeStdioBuf(f);
 
     std::error_code szEc;
     const uint64_t knownSize = fs::file_size(filePath, szEc);
@@ -626,6 +634,7 @@ static bool TryBuildBlockPatchForFile(const fs::path& filePath, const std::strin
 
     FILE* f = nullptr;
     if (_wfopen_s(&f, filePath.c_str(), L"rb") != 0 || !f) return false;
+    ConfigureLargeStdioBuf(f);
 
     std::vector<uint8_t> buf(blockSize);
     std::vector<DeltaPatchRun> runs;
@@ -934,7 +943,7 @@ static bool PackOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile, uint64_t* io
     outRecipe->op = DELTA_OP_FULL_FROM_ZIP;
     const std::string fullPathUtf8 = DeltaPathToUtf8(fullPath);
     if (!mz_zip_writer_add_file(zip, relPath.c_str(), fullPathUtf8.c_str(),
-                                nullptr, 0, MZ_DEFAULT_COMPRESSION)) {
+                                nullptr, 0, MZ_BEST_SPEED)) {
         Logf("republicmp  [SAVE_DELTA] pack_error mz_zip_writer_add_file failed for [%s]", relPath.c_str());
         return false;
     }
@@ -986,6 +995,7 @@ bool SaveDelta_PackZip(const char* srcDir, const SaveDeltaManifest* clientManife
         return PackColdFallback(srcDir, outZipPath, "tmp_fallback", startTick,
                                 outStats, onProgress, userData, cancelFlag);
     }
+    ConfigureLargeStdioBuf(blocksFile);
 
     RemoveFileQuiet(outZipFs);
     mz_zip_archive zip;
@@ -1045,7 +1055,7 @@ bool SaveDelta_PackZip(const char* srcDir, const SaveDeltaManifest* clientManife
     if (!zeroReuse && writtenBlockBytes > 0ULL) {
         const std::string tmpBlocksUtf8 = DeltaPathToUtf8(tmpBlocksFs);
         zipOk = (mz_zip_writer_add_file(&zip, kDeltaBlocksEntry, tmpBlocksUtf8.c_str(),
-                                        nullptr, 0, MZ_DEFAULT_COMPRESSION) != 0);
+                                        nullptr, 0, MZ_BEST_SPEED) != 0);
         if (!zipOk) {
             Logf("republicmp  [SAVE_DELTA] pack_error mz_zip_writer_add_file(%s) failed", kDeltaBlocksEntry);
         }
@@ -1064,7 +1074,7 @@ bool SaveDelta_PackZip(const char* srcDir, const SaveDeltaManifest* clientManife
                                     outStats, onProgress, userData, cancelFlag);
         }
         zipOk = (mz_zip_writer_add_mem(&zip, kDeltaRecipeEntry, recipeBytes.data(),
-                                       recipeBytes.size(), MZ_DEFAULT_COMPRESSION) != 0);
+                                       recipeBytes.size(), MZ_BEST_SPEED) != 0);
         if (!zipOk) {
             Logf("republicmp  [SAVE_DELTA] pack_error mz_zip_writer_add_mem(%s) failed", kDeltaRecipeEntry);
         }
@@ -1229,6 +1239,7 @@ static bool ReconstructOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile,
         LogDeltaVerifyFail(e, true, 0ULL, 0u, 0ULL);
         return false;
     }
+    ConfigureLargeStdioBuf(srcBase);
 
     FILE* dst = nullptr;
     if (_wfopen_s(&dst, dstPath.c_str(), L"wb") != 0 || !dst) {
@@ -1236,6 +1247,7 @@ static bool ReconstructOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile,
         LogDeltaVerifyFail(e, true, 0ULL, 0u, 0ULL);
         return false;
     }
+    ConfigureLargeStdioBuf(dst);
 
     uint64_t total = 0;
     uint32_t crc = MZ_CRC32_INIT;
@@ -1368,6 +1380,7 @@ static bool OpenValidatedBlocksStream(mz_zip_archive* zip, const fs::path& tmpBl
         if (outErrCode != nullptr) *outErrCode = "reconstruct";
         return false;
     }
+    ConfigureLargeStdioBuf(f);
     *outBlocksFile = f;
     return true;
 }

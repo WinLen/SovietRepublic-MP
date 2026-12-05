@@ -75,11 +75,18 @@ enum ESteamNetworkingConfigValue : int32_t {
     kConfig_RecvBufferSize = 47,
     kConfig_RecvBufferMessages = 48,
     kConfig_RecvMaxMessageSize = 49,
+    kConfig_P2P_STUN_ServerList = 103,
     kConfig_P2P_Transport_ICE_Enable = 104,
+    kConfig_P2P_Transport_ICE_Penalty = 105,
+    kConfig_P2P_Transport_SDR_Penalty = 106,
     kConfig_Callback_ConnectionStatusChanged = 201,
 };
 
 static constexpr int32_t kIceEnable_All = 0x7fffffff;
+static constexpr int32_t kDefaultSdrPenaltyMs = 50;
+static constexpr int32_t kMaxRecvMessageSizeBytes = 1024 * 1024;
+static constexpr const char* kDefaultStunServerList =
+    "155.133.252.40:3478,stun.l.google.com:19302,stun1.l.google.com:19302,stun.cloudflare.com:3478";
 
 static constexpr int kSend_Unreliable = 0;
 static constexpr int kSend_NoNagle = 1;

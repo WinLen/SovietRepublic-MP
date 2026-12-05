@@ -573,6 +573,11 @@ SAVE_DELTA_MANIFEST_RE = re.compile(
     r"\[SAVE_DELTA\]\s*(manifest_build|manifest_recv|client:\s*sent manifest|host:\s*received manifest)\b(.*)"
 )
 NET_BULK_RE = re.compile(r"\[NET_BULK\]\s*(.*)")
+NET_BULK_SUMMARY_RE = re.compile(
+    r"\[NET_BULK\]\s+dir=(SEND|RECV)\s+transport=(\S+)\s+bytes=(\d+)\s+ms=(\d+)\s+"
+    r"mbps=([0-9.]+)\s+window=(\d+)\s+peakInFlight=(\d+)\s+winWaits=(\d+)\((\d+)ms\)\s+"
+    r"acks=(\d+)\s+chunks=(\d+)\s+ok=(\d+)\s+err=(\S+)"
+)
 NET_ACK_PACED_RE = re.compile(r"NETWORK:\s*finished ACK-paced\s+(.*)")
 UI_MIRROR_LINE_RE = re.compile(
     r"^(?:\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\]\s+\[TID:\d+\]\s+)?\[UI\s*\]\s"
@@ -673,6 +678,8 @@ class SmokeState:
     client_action_latencies: List[Tuple[str, int]] = field(default_factory=list)
     host_delta_events: List[Dict[str, Any]] = field(default_factory=list)
     client_delta_events: List[Dict[str, Any]] = field(default_factory=list)
+    host_bulk_events: List[Dict[str, Any]] = field(default_factory=list)
+    client_bulk_events: List[Dict[str, Any]] = field(default_factory=list)
 
     def current_phase_ticks(self) -> int:
         if self.start_tick is None or self.max_host_tick < self.start_tick:
@@ -994,6 +1001,27 @@ def process_log_chunk(
         m_bulk = NET_BULK_RE.search(line)
         if m_bulk:
             print(f"[NET_BULK] [{role}] {m_bulk.group(1).strip()}", flush=True)
+            m_bs = NET_BULK_SUMMARY_RE.search(line)
+            if m_bs:
+                brec = {
+                    "dir": m_bs.group(1),
+                    "transport": m_bs.group(2),
+                    "bytes": int(m_bs.group(3)),
+                    "ms": int(m_bs.group(4)),
+                    "mbps": float(m_bs.group(5)),
+                    "window": int(m_bs.group(6)),
+                    "peakInFlight": int(m_bs.group(7)),
+                    "winWaits": int(m_bs.group(8)),
+                    "winWaitMs": int(m_bs.group(9)),
+                    "acks": int(m_bs.group(10)),
+                    "chunks": int(m_bs.group(11)),
+                    "ok": int(m_bs.group(12)),
+                    "err": m_bs.group(13),
+                }
+                if key == "HOST_DIAG" and brec["dir"] == "SEND":
+                    state.host_bulk_events.append(brec)
+                elif key == "CLI_DIAG" and brec["dir"] == "RECV":
+                    state.client_bulk_events.append(brec)
         else:
             m_ack = NET_ACK_PACED_RE.search(line)
             if m_ack:
@@ -1457,6 +1485,51 @@ def evaluate_delta_gate(
     summary = (
         f"cold={cold_archive}B(used={cold_used},v={cold_verified}) "
         f"warm={len(host_warm)}/{len(client_warm)}[{', '.join(ratios)}] Status={status}"
+    )
+    return failures, summary
+
+
+def evaluate_net_bulk_gate(state: SmokeState, expected_transfers: int) -> Tuple[List[str], str]:
+    failures: List[str] = []
+    host_ev = state.host_bulk_events
+    cli_ev = state.client_bulk_events
+    if len(host_ev) < expected_transfers:
+        failures.append(f"HOST missing [NET_BULK] SEND events ({len(host_ev)}/{expected_transfers})")
+    if len(cli_ev) < expected_transfers:
+        failures.append(f"CLIENT missing [NET_BULK] RECV events ({len(cli_ev)}/{expected_transfers})")
+
+    transports: List[str] = []
+    mbps_vals: List[float] = []
+    ack_ratios: List[str] = []
+    for idx, rec in enumerate(host_ev, 1):
+        transports.append(rec["transport"])
+        mbps_vals.append(rec["mbps"])
+        if rec["ok"] != 1 or rec["err"] != "none":
+            failures.append(f"HOST bulk #{idx} failed (ok={rec['ok']}, err={rec['err']})")
+        if rec["transport"] == "TCP" and rec["window"] != 8388608:
+            failures.append(f"HOST bulk #{idx} TCP window={rec['window']} != 8388608")
+        elif rec["transport"] == "SteamP2P" and rec["window"] not in (1048576, 8388608):
+            failures.append(f"HOST bulk #{idx} SteamP2P unexpected window={rec['window']}")
+
+    for idx, rec in enumerate(cli_ev, 1):
+        ack_ratios.append(f"#{idx}:{rec['acks']}/{rec['chunks']}")
+        if rec["ok"] != 1 or rec["err"] != "none":
+            failures.append(f"CLIENT bulk #{idx} failed (ok={rec['ok']}, err={rec['err']})")
+        if rec["bytes"] >= 2000000 and rec["chunks"] >= 16:
+            ack_cap = max(4, rec["chunks"] // 2)
+            if rec["acks"] > ack_cap:
+                failures.append(
+                    f"CLIENT bulk #{idx} per-chunk ACK storm (acks={rec['acks']} > {ack_cap}, chunks={rec['chunks']})"
+                )
+
+    tp_str = ",".join(sorted(set(transports))) if transports else "none"
+    mbps_str = (
+        f"{min(mbps_vals):.2f}-{max(mbps_vals):.2f}Mbps" if mbps_vals else "n/a"
+    )
+    status = "PASS" if not failures else f"FAIL({len(failures)}: {'; '.join(failures)})"
+    summary = (
+        f"xfers={len(host_ev)}/{len(cli_ev)} transport=[{tp_str}] "
+        f"speed={mbps_str} acks=[{', '.join(ack_ratios)}] Status={status}"
     )
     return failures, summary
 
@@ -2185,6 +2258,56 @@ def _self_test_delta_perf_and_shutdown() -> None:
     fails_uw, _ = evaluate_delta_gate(st_unexp_warm, expected_warm_count=0, cold_first_join=True)
     assert any("expected cold used=0" in f for f in fails_uw)
 
+    # [NET_BULK_GATE] checks (UI mirror dedup, valid TCP/SteamP2P xfer, ACK-storm block, window check, ok=0 check)
+    st_bulk_ok = SmokeState()
+    b_host = (
+        "[2026-12-05 03:00:00.100] [TID:1234] [PLUGIN ] republicmp  [NET_BULK] dir=SEND transport=TCP bytes=44827571 ms=420 mbps=106.73 window=8388608 peakInFlight=8388608 winWaits=6(20ms) acks=90 chunks=180 ok=1 err=none\n"
+        "[2026-12-05 03:00:00.100] [TID:1234] [UI     ] [NET_BULK] dir=SEND transport=TCP bytes=44827571 ms=420 mbps=106.73 window=8388608 peakInFlight=8388608 winWaits=6(20ms) acks=90 chunks=180 ok=1 err=none\n"
+    )
+    b_cli = (
+        "[2026-12-05 03:00:00.105] [TID:5678] [PLUGIN ] republicmp  [NET_BULK] dir=RECV transport=TCP bytes=44827571 ms=425 mbps=105.48 window=8388608 peakInFlight=0 winWaits=0(0ms) acks=88 chunks=685 ok=1 err=none\n"
+        "[2026-12-05 03:00:00.105] [TID:5678] [UI     ] [NET_BULK] dir=RECV transport=TCP bytes=44827571 ms=425 mbps=105.48 window=8388608 peakInFlight=0 winWaits=0(0ms) acks=88 chunks=685 ok=1 err=none\n"
+    )
+    assert process_log_chunk(st_bulk_ok, "HOST_DIAG", "HOST", b_host, True) is None
+    assert process_log_chunk(st_bulk_ok, "CLI_DIAG", "CLIENT", b_cli, True) is None
+    assert len(st_bulk_ok.host_bulk_events) == 1 and len(st_bulk_ok.client_bulk_events) == 1
+    fails_bo, sum_bo = evaluate_net_bulk_gate(st_bulk_ok, expected_transfers=1)
+    assert not fails_bo and "Status=PASS" in sum_bo, f"Expected [NET_BULK_GATE] PASS, got {fails_bo}"
+
+    st_storm = SmokeState()
+    assert process_log_chunk(
+        st_storm, "HOST_DIAG", "HOST",
+        "[NET_BULK] dir=SEND transport=SteamP2P bytes=44827571 ms=359295 mbps=0.12 window=1048576 peakInFlight=1048576 winWaits=621(327501ms) acks=684 chunks=2740 ok=1 err=none\n",
+        True,
+    ) is None
+    assert process_log_chunk(
+        st_storm, "CLI_DIAG", "CLIENT",
+        "[NET_BULK] dir=RECV transport=SteamP2P bytes=44827571 ms=359268 mbps=0.12 window=1048576 peakInFlight=0 winWaits=0(0ms) acks=684 chunks=685 ok=1 err=none\n",
+        True,
+    ) is None
+    fails_st, _ = evaluate_net_bulk_gate(st_storm, expected_transfers=1)
+    assert any("ACK storm" in f for f in fails_st), f"Expected ACK storm FAIL, got {fails_st}"
+
+    st_bad_win = SmokeState()
+    assert process_log_chunk(
+        st_bad_win, "HOST_DIAG", "HOST",
+        "[NET_BULK] dir=SEND transport=TCP bytes=4000000 ms=100 mbps=40.00 window=1048576 peakInFlight=1048576 winWaits=1(0ms) acks=16 chunks=16 ok=1 err=none\n",
+        True,
+    ) is None
+    assert process_log_chunk(
+        st_bad_win, "CLI_DIAG", "CLIENT",
+        "[NET_BULK] dir=RECV transport=TCP bytes=4000000 ms=100 mbps=40.00 window=8388608 peakInFlight=0 winWaits=0(0ms) acks=8 chunks=64 ok=1 err=none\n",
+        True,
+    ) is None
+    fails_bw, _ = evaluate_net_bulk_gate(st_bad_win, expected_transfers=1)
+    assert any("TCP window=1048576 != 8388608" in f for f in fails_bw), f"Expected bad window FAIL, got {fails_bw}"
+
+    st_ok0 = SmokeState()
+    st_ok0.host_bulk_events.append({"transport": "SteamP2P", "bytes": 1000, "ms": 10, "mbps": 0.1, "window": 8388608, "acks": 0, "chunks": 1, "ok": 0, "err": "io_err"})
+    st_ok0.client_bulk_events.append({"transport": "SteamP2P", "bytes": 1000, "ms": 10, "mbps": 0.1, "window": 8388608, "acks": 0, "chunks": 1, "ok": 1, "err": "none"})
+    fails_o0, _ = evaluate_net_bulk_gate(st_ok0, expected_transfers=1)
+    assert any("ok=0, err=io_err" in f for f in fails_o0), f"Expected ok=0 FAIL, got {fails_o0}"
+
     # Perf gates: min sample rejection + latency step attribution
     st_perf = SmokeState()
     pf_empty, _ = evaluate_perf_gates(st_perf, in_game_s=35.0)
@@ -2730,6 +2853,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         failure_reason = "[SAVE_DELTA_GATE] " + "; ".join(delta_failures)
                         dump_diag_tails = True
                         break
+                    bulk_failures, _bulk_summary = evaluate_net_bulk_gate(
+                        state, expected_transfers=1 + max(0, expected_warm_count)
+                    )
+                    if bulk_failures:
+                        failure_reason = "[NET_BULK_GATE] " + "; ".join(bulk_failures)
+                        dump_diag_tails = True
+                        break
                     conflict_err = evaluate_conflict_clean_gate(state, allow_client_conflict=args.conflict_probe)
                     if conflict_err:
                         failure_reason = conflict_err
@@ -2850,6 +2980,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             _, delta_summary = evaluate_delta_gate(
                 state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
             )
+            _, bulk_summary = evaluate_net_bulk_gate(
+                state, expected_transfers=1 + max(0, expected_warm_count)
+            )
             if failure_reason:
                 dump_diag_tails = True
                 archive_failure_bundle(
@@ -2876,6 +3009,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print_act_summary(state.act_states)
         print(f"[PERF_GATES] {perf_summary}", flush=True)
         print(f"[SAVE_DELTA_GATE] {delta_summary}", flush=True)
+        print(f"[NET_BULK_GATE] {bulk_summary}", flush=True)
         return 1
 
     print(
@@ -2895,6 +3029,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print_act_summary(state.act_states)
     print(f"[PERF_GATES] {perf_summary}", flush=True)
     print(f"[SAVE_DELTA_GATE] {delta_summary}", flush=True)
+    print(f"[NET_BULK_GATE] {bulk_summary}", flush=True)
     return 0
 
 

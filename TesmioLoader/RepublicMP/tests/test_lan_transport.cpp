@@ -1442,7 +1442,7 @@ bool SubTest_V1817_SaveDeltaMalformedManifestAndRecipeRejection()
 bool SubTest_V1817_SteamP2PBulkModeAndAckPacing()
 {
     TEST_CHECK(NetworkInit());
-    TEST_CHECK(NETWORK_ACK_DEFAULT_WINDOW_BYTES == (4u * 1024u * 1024u));
+    TEST_CHECK(NETWORK_ACK_DEFAULT_WINDOW_BYTES == (8u * 1024u * 1024u));
 
     // 1. Steam P2P bulk policy applies to save-transfer socket (5556) and NEVER to Lockstep (5560),
     //    while small payloads (< 1024 B, e.g. 8-byte ACKs & tail chunks) stay non-buffered (sendType == 2)!
@@ -1614,6 +1614,19 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         for (const std::string& line : lines_) {
             if (std::regex_search(line, re)) return true;
+        }
+        return false;
+    }
+
+    bool FindLastMatch(const char* pattern, std::smatch* outMatch) const
+    {
+        if (!pattern || !outMatch) return false;
+        const std::regex re(pattern);
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = lines_.rbegin(); it != lines_.rend(); ++it) {
+            if (std::regex_search(*it, *outMatch, re)) {
+                return true;
+            }
         }
         return false;
     }
@@ -2875,7 +2888,7 @@ bool SubTest_NetAudit_AckPacingAndSteamP2P()
         TEST_CHECK(sendOk && recvOk);
         std::vector<uint8_t> got;
         TEST_CHECK(ReadBytesFile(cyrOut, got) && got == cyrData);
-        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=TCP\s+bytes=\d+\s+ms=\d+\s+mbps=\d+\.\d{2}\s+window=4194304\s+peakInFlight=\d+\s+winWaits=\d+\(\d+ms\)\s+acks=\d+\s+chunks=\d+\s+ok=1\s+err=none)"));
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=TCP\s+bytes=\d+\s+ms=\d+\s+mbps=\d+\.\d{2}\s+window=8388608\s+peakInFlight=\d+\s+winWaits=\d+\(\d+ms\)\s+acks=\d+\s+chunks=\d+\s+ok=1\s+err=none)"));
         TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=RECV\s+transport=TCP\s+bytes=\d+\s+ms=\d+\s+mbps=\d+\.\d{2}\s+window=0\s+peakInFlight=0\s+winWaits=0\(0ms\)\s+acks=\d+\s+chunks=\d+\s+ok=1\s+err=none)"));
     }
 
@@ -2976,6 +2989,7 @@ struct MockGnsMessage {
     steam_gns::SteamNetworkingMessage_t msg;
     std::vector<uint8_t> storage;
     std::atomic<int>* liveCounter;
+    ULONGLONG readyTick = 0;
 };
 
 struct MockGnsHub {
@@ -2984,18 +2998,30 @@ struct MockGnsHub {
     std::deque<MockGnsMessage*> q1002To1001;
     std::atomic<int> liveMsgs{0};
     std::atomic<int> limitExceededHits{0};
+    std::atomic<int> connectCalls{0};
+    std::atomic<int> runCallbacksCalls{0};
+    std::atomic<int> recvMsgCalls{0};
     int32_t sendBufSize = 0;
     int32_t recvBufSize = 0;
+    int32_t recvBufMessages = 0;
+    int32_t recvMaxMsgSize = 0;
     int32_t sendRateMin = 0;
     int32_t sendRateMax = 0;
     int32_t nagleTime = -1;
     int32_t iceEnable = 0;
+    int32_t icePenalty = -1;
+    int32_t sdrPenalty = -1;
+    std::string stunServerList;
     void* statusCb = nullptr;
     steam_gns::HSteamListenSocket listenSock = 0;
+    steam_gns::HSteamNetConnection nextConnectConn = 2001u;
+    DWORD simulatedOneWayDelayMs = 0;
     bool accepted = false;
     bool conn1Closed = false;
     bool conn2Closed = false;
+    bool conn1Relayed = false;
     bool simulateConnectFail = false;
+    int rejectFirstConnectAttempts = 0;
     size_t maxQueueBytesPerDir = 1024u * 1024u;
 };
 
@@ -3041,7 +3067,12 @@ static steam_gns::HSteamNetConnection MockSockets_ConnectP2P(void*, const steam_
 {
     if (!g_mockGnsHub) return steam_gns::kInvalidConnection;
     std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
-    return g_mockGnsHub->simulateConnectFail ? steam_gns::kInvalidConnection : 2001u;
+    const int attempt = g_mockGnsHub->connectCalls.fetch_add(1) + 1;
+    if (g_mockGnsHub->simulateConnectFail) return steam_gns::kInvalidConnection;
+    if (g_mockGnsHub->rejectFirstConnectAttempts > 0) {
+        return static_cast<steam_gns::HSteamNetConnection>(2100 + attempt);
+    }
+    return g_mockGnsHub->nextConnectConn;
 }
 
 static int32_t MockSockets_AcceptConnection(void*, steam_gns::HSteamNetConnection)
@@ -3087,6 +3118,7 @@ static int32_t MockSockets_SendMessageToConnection(void*, steam_gns::HSteamNetCo
     box->msg.m_conn = (hConn == 1001u) ? 1002u : 1001u;
     box->msg.m_pfnRelease = &MockGns_ReleaseMsg;
     box->liveCounter = &g_mockGnsHub->liveMsgs;
+    box->readyTick = GetTickCount64() + g_mockGnsHub->simulatedOneWayDelayMs;
     g_mockGnsHub->liveMsgs.fetch_add(1);
     dstQ.push_back(box);
     return steam_gns::kEResultOK;
@@ -3101,10 +3133,14 @@ static int MockSockets_ReceiveMessagesOnConnection(void*, steam_gns::HSteamNetCo
                                                    steam_gns::SteamNetworkingMessage_t** ppOut, int nMax)
 {
     if (!g_mockGnsHub || !ppOut || nMax <= 0) return 0;
+    g_mockGnsHub->recvMsgCalls.fetch_add(1);
+    if (hConn != 1001u && hConn != 1002u) return 0;
     std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
     std::deque<MockGnsMessage*>& srcQ = (hConn == 1002u) ? g_mockGnsHub->q1001To1002 : g_mockGnsHub->q1002To1001;
+    const ULONGLONG now = GetTickCount64();
     int got = 0;
     while (got < nMax && !srcQ.empty()) {
+        if (srcQ.front()->readyTick > now) break;
         ppOut[got++] = &srcQ.front()->msg;
         srcQ.pop_front();
     }
@@ -3116,8 +3152,21 @@ static bool MockSockets_GetConnectionInfo(void*, steam_gns::HSteamNetConnection 
     if (!g_mockGnsHub || !pInfo) return false;
     std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
     memset(pInfo, 0, sizeof(*pInfo));
+    if (g_mockGnsHub->rejectFirstConnectAttempts > 0 && hConn >= 2101u) {
+        const int idx = static_cast<int>(hConn - 2100u);
+        if (idx <= g_mockGnsHub->rejectFirstConnectAttempts) {
+            pInfo->m_eState = steam_gns::kConnState_ClosedByPeer;
+            pInfo->m_eEndReason = 4001;
+            strncpy_s(pInfo->m_szEndDebug, sizeof(pInfo->m_szEndDebug), "no_listen_socket", _TRUNCATE);
+            return true;
+        }
+    }
     const bool closed = (hConn == 1001u) ? g_mockGnsHub->conn1Closed : g_mockGnsHub->conn2Closed;
     pInfo->m_eState = closed ? steam_gns::kConnState_ClosedByPeer : steam_gns::kConnState_Connected;
+    if (hConn == 1001u && g_mockGnsHub->conn1Relayed) {
+        pInfo->m_nFlags = steam_gns::kConnInfoFlag_Relayed;
+        pInfo->m_idPOPRelay = 0x667261u;
+    }
     return true;
 }
 
@@ -3136,7 +3185,10 @@ static int32_t MockSockets_GetConnectionRealTimeStatus(void*, steam_gns::HSteamN
     return steam_gns::kEResultOK;
 }
 
-static void MockSockets_RunCallbacks(void*) {}
+static void MockSockets_RunCallbacks(void*)
+{
+    if (g_mockGnsHub) g_mockGnsHub->runCallbacksCalls.fetch_add(1);
+}
 
 static steam_gns::ESteamNetworkingAvailability MockUtils_GetRelayNetworkStatus(void*, steam_gns::SteamRelayNetworkStatus_t* pDetails)
 {
@@ -3158,10 +3210,16 @@ static bool MockUtils_SetConfigValue(void*, int32_t eVal, int32_t, intptr_t, int
         const int32_t v = *reinterpret_cast<const int32_t*>(pArg);
         if (eVal == steam_gns::kConfig_SendBufferSize) g_mockGnsHub->sendBufSize = v;
         else if (eVal == steam_gns::kConfig_RecvBufferSize) g_mockGnsHub->recvBufSize = v;
+        else if (eVal == steam_gns::kConfig_RecvBufferMessages) g_mockGnsHub->recvBufMessages = v;
+        else if (eVal == steam_gns::kConfig_RecvMaxMessageSize) g_mockGnsHub->recvMaxMsgSize = v;
         else if (eVal == steam_gns::kConfig_SendRateMin) g_mockGnsHub->sendRateMin = v;
         else if (eVal == steam_gns::kConfig_SendRateMax) g_mockGnsHub->sendRateMax = v;
         else if (eVal == steam_gns::kConfig_NagleTime) g_mockGnsHub->nagleTime = v;
         else if (eVal == steam_gns::kConfig_P2P_Transport_ICE_Enable) g_mockGnsHub->iceEnable = v;
+        else if (eVal == steam_gns::kConfig_P2P_Transport_ICE_Penalty) g_mockGnsHub->icePenalty = v;
+        else if (eVal == steam_gns::kConfig_P2P_Transport_SDR_Penalty) g_mockGnsHub->sdrPenalty = v;
+    } else if (eType == steam_gns::kConfigType_String && eVal == steam_gns::kConfig_P2P_STUN_ServerList) {
+        g_mockGnsHub->stunServerList = reinterpret_cast<const char*>(pArg);
     } else if (eType == steam_gns::kConfigType_Ptr && eVal == steam_gns::kConfig_Callback_ConnectionStatusChanged) {
         g_mockGnsHub->statusCb = *reinterpret_cast<void* const*>(pArg);
     }
@@ -3215,31 +3273,344 @@ struct MockGnsUtilsIface {
     }
 };
 
+struct ScopedMockGnsEnv {
+    MockGnsHub hub;
+    MockGnsSocketsIface sockets;
+    MockGnsUtilsIface utils;
+
+    explicit ScopedMockGnsEnv(DWORD oneWayDelayMs = 0u, size_t maxQueueBytes = 1024u * 1024u)
+    {
+        hub.simulatedOneWayDelayMs = oneWayDelayMs;
+        hub.maxQueueBytesPerDir = maxQueueBytes;
+        g_mockGnsHub = &hub;
+        SteamP2P_SetMockGnsForTest(&sockets, &utils);
+    }
+
+    ~ScopedMockGnsEnv()
+    {
+        SteamP2P_SetMockGnsForTest(nullptr, nullptr);
+        std::lock_guard<std::mutex> lk(hub.mu);
+        MockGns_DrainQueue(hub.q1001To1002);
+        MockGns_DrainQueue(hub.q1002To1001);
+        g_mockGnsHub = nullptr;
+    }
+
+    ScopedMockGnsEnv(const ScopedMockGnsEnv&) = delete;
+    ScopedMockGnsEnv& operator=(const ScopedMockGnsEnv&) = delete;
+};
+
+struct ScopedTempDirGuard {
+    std::filesystem::path dir;
+    explicit ScopedTempDirGuard(const std::filesystem::path& p) : dir(p)
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~ScopedTempDirGuard()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+struct ParsedNetBulk {
+    std::string dir;
+    std::string transport;
+    unsigned long long bytes = 0;
+    unsigned long long ms = 0;
+    double mbps = 0.0;
+    size_t window = 0;
+    uint32_t acks = 0;
+    uint32_t chunks = 0;
+    int ok = 0;
+    std::string err;
+};
+
+static bool ParseLastNetBulk(const LogCaptureGuard& logs, const char* dir, ParsedNetBulk* out)
+{
+    if (!dir || !out) return false;
+    std::string pat = R"(\[NET_BULK\]\s+dir=)";
+    pat += dir;
+    pat += R"(\s+transport=(\S+)\s+bytes=(\d+)\s+ms=(\d+)\s+mbps=([0-9.]+)\s+window=(\d+)\s+peakInFlight=(\d+)\s+winWaits=\d+\(\d+ms\)\s+acks=(\d+)\s+chunks=(\d+)\s+ok=(\d+)\s+err=(\S+))";
+    std::smatch m;
+    if (!logs.FindLastMatch(pat.c_str(), &m) || m.size() < 11u) return false;
+    out->dir = dir;
+    out->transport = m[1].str();
+    out->bytes = _strtoui64(m[2].str().c_str(), nullptr, 10);
+    out->ms = _strtoui64(m[3].str().c_str(), nullptr, 10);
+    out->mbps = strtod(m[4].str().c_str(), nullptr);
+    out->window = static_cast<size_t>(_strtoui64(m[5].str().c_str(), nullptr, 10));
+    out->acks = static_cast<uint32_t>(strtoul(m[7].str().c_str(), nullptr, 10));
+    out->chunks = static_cast<uint32_t>(strtoul(m[8].str().c_str(), nullptr, 10));
+    out->ok = atoi(m[9].str().c_str());
+    out->err = m[10].str();
+    return true;
+}
+
+static bool CreateSyntheticSaveDir(const std::filesystem::path& dir, uint32_t seed)
+{
+    namespace fs = std::filesystem;
+    for (int i = 0; i < 12; ++i) {
+        char name[32] = {};
+        _snprintf_s(name, sizeof(name), _TRUNCATE, "sector_%02d.bin", i);
+        const size_t sz = (i < 2) ? (512u * 1024u) : (256u * 1024u);
+        if (!WriteBytesFile(dir / name, MakeDeterministicPattern(sz, seed + static_cast<uint32_t>(i * 37)))) {
+            return false;
+        }
+    }
+    if (!WriteBytesFile(dir / "stats.ini", MakeDeterministicPattern(2048u, seed + 501u))) return false;
+    if (!WriteBytesFile(dir / "header.bin", MakeDeterministicPattern(4096u, seed + 502u))) return false;
+    if (!WriteBytesFile(dir / "nested" / "orbits.dta", MakeDeterministicPattern(8192u, seed + 503u))) return false;
+    const bool ansiCyrillic = CanEncodeWideInAnsi(L"\u0440\u0435\u0441\u043f\u0443\u0431\u043b\u0438\u043a\u0430.bin");
+    const fs::path extraRel = ansiCyrillic ? fs::path(L"\u0440\u0435\u0441\u043f\u0443\u0431\u043b\u0438\u043a\u0430.bin")
+                                           : fs::path(L"republic_extra.bin");
+    return WriteBytesFile(dir / extraRel, MakeDeterministicPattern(16384u, seed + 504u));
+}
+
+static bool MutateSyntheticSaveDir(const std::filesystem::path& dir)
+{
+    std::vector<uint8_t> sec0;
+    if (!ReadBytesFile(dir / "sector_00.bin", sec0) || sec0.size() < 4u * SAVE_DELTA_BLOCK_SIZE) return false;
+    for (size_t i = 0; i < 256u; ++i) {
+        sec0[2u * SAVE_DELTA_BLOCK_SIZE + 64u + i] ^= 0x5Au;
+    }
+    if (!WriteBytesFile(dir / "sector_00.bin", sec0)) return false;
+    return WriteBytesFile(dir / "stats.ini", MakeDeterministicPattern(2048u, 0x9999u));
+}
+
+static std::vector<std::filesystem::path> CollectSortedRelativeFiles(const std::filesystem::path& root)
+{
+    namespace fs = std::filesystem;
+    std::vector<fs::path> rels;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec)) {
+        if (it->is_regular_file(ec)) {
+            rels.push_back(fs::relative(it->path(), root, ec));
+        }
+    }
+    std::sort(rels.begin(), rels.end());
+    return rels;
+}
+
+static bool VerifySaveDirsByteEqual(const std::filesystem::path& dirA, const std::filesystem::path& dirB)
+{
+    const auto listA = CollectSortedRelativeFiles(dirA);
+    const auto listB = CollectSortedRelativeFiles(dirB);
+    if (listA.empty() || listA != listB) return false;
+    for (const auto& rel : listA) {
+        std::vector<uint8_t> a, b;
+        if (!ReadBytesFile(dirA / rel, a) || !ReadBytesFile(dirB / rel, b) || a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool CopyDirRecursiveForTest(const std::filesystem::path& src, const std::filesystem::path& dst)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(dst, ec);
+    if (ec) return false;
+    fs::copy(src, dst, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    return !ec;
+}
+
+static bool ExchangeManifestOverSockets(SOCKET cliSock, SOCKET hostSock,
+                                        const std::filesystem::path& cliBackupDir,
+                                        SaveDeltaManifest* outHostManifest)
+{
+    std::vector<uint8_t> manifestBytes;
+    if (!SaveDelta_BuildManifest(cliBackupDir.string().c_str(), manifestBytes)) return false;
+    if (manifestBytes.empty() || manifestBytes.size() > SAVE_DELTA_MAX_MANIFEST) return false;
+    bool cliOk = false;
+    std::thread cliTh([&]() {
+        const uint32_t len = static_cast<uint32_t>(manifestBytes.size());
+        cliOk = NetworkSendExact(cliSock, &len, sizeof(len)) &&
+                NetworkSendExact(cliSock, manifestBytes.data(), manifestBytes.size());
+    });
+    uint32_t recvLen = 0;
+    bool hostOk = NetworkRecvExact(hostSock, &recvLen, sizeof(recvLen)) &&
+                  recvLen > 0u && recvLen <= SAVE_DELTA_MAX_MANIFEST;
+    std::vector<uint8_t> recvBuf(hostOk ? recvLen : 0u);
+    if (hostOk) {
+        hostOk = NetworkRecvExact(hostSock, recvBuf.data(), recvBuf.size()) &&
+                 SaveDelta_ParseManifest(recvBuf.data(), recvBuf.size(), outHostManifest);
+    }
+    cliTh.join();
+    return cliOk && hostOk;
+}
+
+static bool TransferZipAckPaced(SOCKET hostSock, SOCKET cliSock,
+                                const std::filesystem::path& hostZip,
+                                const std::filesystem::path& cliZip)
+{
+    bool recvOk = false;
+    std::thread rxTh([&]() {
+        recvOk = NetworkReceiveFileAckPaced(cliSock, cliZip.string().c_str(), nullptr, nullptr, nullptr);
+    });
+    const bool sendOk = NetworkSendFileAckPaced(hostSock, hostZip.string().c_str(), nullptr, nullptr, nullptr);
+    rxTh.join();
+    return sendOk && recvOk;
+}
+
+static bool RunColdAndWarmSaveDeltaOverSockets(SOCKET hostSock, SOCKET cliSock,
+                                               const std::filesystem::path& root,
+                                               const char* expectedTransport,
+                                               size_t expectedWindow,
+                                               bool expectGnsSummary,
+                                               bool verifyAckBatching)
+{
+    namespace fs = std::filesystem;
+    const fs::path hostSaveDir = root / "host_save";
+    const fs::path cliColdSaveDir = root / "cli_save_cold";
+    const fs::path cliBackupDir = root / "cli_backup";
+    const fs::path cliWarmSaveDir = root / "cli_save_warm";
+    const fs::path hostColdZip = root / "host_cold.zip";
+    const fs::path cliColdZip = root / "cli_cold.zip";
+    const fs::path hostWarmZip = root / "host_warm.zip";
+    const fs::path cliWarmZip = root / "cli_warm.zip";
+    TEST_CHECK(CreateSyntheticSaveDir(hostSaveDir, 0x8180u));
+
+    // Phase A: Cold join (null manifest -> full save archive over ACK-paced pipe)
+    SaveDeltaStats coldPack = {}, coldApply = {};
+    TEST_CHECK(SaveDelta_PackZip(hostSaveDir.string().c_str(), nullptr, hostColdZip.string().c_str(), &coldPack));
+    TEST_CHECK(!coldPack.usedDelta && coldPack.archiveBytes > 256u * 1024u);
+
+    LogCaptureGuard logs;
+    TEST_CHECK(TransferZipAckPaced(hostSock, cliSock, hostColdZip, cliColdZip));
+    TEST_CHECK(SaveDelta_ApplyZip(cliColdZip.string().c_str(), "", cliColdSaveDir.string().c_str(), &coldApply));
+    TEST_CHECK(!coldApply.usedDelta && coldApply.archiveBytes == coldPack.archiveBytes);
+    TEST_CHECK(VerifySaveDirsByteEqual(hostSaveDir, cliColdSaveDir));
+
+    ParsedNetBulk sendCold = {}, recvCold = {};
+    TEST_CHECK(ParseLastNetBulk(logs, "SEND", &sendCold));
+    TEST_CHECK(ParseLastNetBulk(logs, "RECV", &recvCold));
+    TEST_CHECK(sendCold.transport == expectedTransport && recvCold.transport == expectedTransport);
+    TEST_CHECK(sendCold.window == expectedWindow && sendCold.ok == 1 && sendCold.err == "none");
+    TEST_CHECK(recvCold.ok == 1 && recvCold.err == "none" && recvCold.bytes == coldPack.archiveBytes);
+    if (verifyAckBatching && recvCold.chunks >= 16u) {
+        TEST_CHECK(recvCold.acks <= recvCold.chunks / 2u);
+    }
+    if (expectGnsSummary) {
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\b.*\bmode=gns\b)"));
+    }
+
+    // Phase B: Warm delta resync (client manifest -> block delta ZIP -> verified byte-exact reconstruction)
+    TEST_CHECK(CopyDirRecursiveForTest(cliColdSaveDir, cliBackupDir));
+    TEST_CHECK(MutateSyntheticSaveDir(hostSaveDir));
+    SaveDeltaManifest hostManifest = {};
+    TEST_CHECK(ExchangeManifestOverSockets(cliSock, hostSock, cliBackupDir, &hostManifest));
+
+    SaveDeltaStats warmPack = {}, warmApply = {};
+    TEST_CHECK(SaveDelta_PackZip(hostSaveDir.string().c_str(), &hostManifest, hostWarmZip.string().c_str(), &warmPack));
+    TEST_CHECK(warmPack.usedDelta && warmPack.reusedBytes > warmPack.rawBytes / 2u);
+    TEST_CHECK(warmPack.archiveBytes > 0u && warmPack.archiveBytes < coldPack.archiveBytes / 2u);
+
+    logs.Clear();
+    TEST_CHECK(TransferZipAckPaced(hostSock, cliSock, hostWarmZip, cliWarmZip));
+    TEST_CHECK(SaveDelta_ApplyZip(cliWarmZip.string().c_str(), cliBackupDir.string().c_str(),
+                                  cliWarmSaveDir.string().c_str(), &warmApply));
+    TEST_CHECK(warmApply.usedDelta && warmApply.archiveBytes == warmPack.archiveBytes);
+    TEST_CHECK(VerifySaveDirsByteEqual(hostSaveDir, cliWarmSaveDir));
+
+    ParsedNetBulk sendWarm = {}, recvWarm = {};
+    TEST_CHECK(ParseLastNetBulk(logs, "SEND", &sendWarm));
+    TEST_CHECK(ParseLastNetBulk(logs, "RECV", &recvWarm));
+    TEST_CHECK(sendWarm.transport == expectedTransport && sendWarm.ok == 1 && recvWarm.ok == 1);
+    return true;
+}
+
+static bool OpenMockGnsConnectedPair(MockGnsHub* hub, SOCKET* outHostSock, SOCKET* outCliSock)
+{
+    if (!hub || !outHostSock || !outCliSock) return false;
+    hub->nextConnectConn = 1001u;
+    SteamP2P_PrepareAccept(SAVE_SYNC_PORT);
+    if (hub->listenSock != static_cast<steam_gns::HSteamListenSocket>(700 + SAVE_SYNC_PORT)) {
+        return false;
+    }
+
+    steam_gns::SteamNetConnectionStatusChangedCallback_t cbConnecting = {};
+    cbConnecting.m_hConn = 1002u;
+    cbConnecting.m_info.m_hListenSocket = hub->listenSock;
+    cbConnecting.m_info.m_identityRemote.SetSteamID64(76561198000018191ULL);
+    cbConnecting.m_info.m_eState = steam_gns::kConnState_Connecting;
+    SteamP2P_InvokeGnsStatusCbForTest(&cbConnecting);
+    if (!hub->accepted) return false;
+
+    *outCliSock = SteamP2P_Connect(76561198000018190ULL, SAVE_SYNC_PORT, 3000u, 15000u, nullptr);
+    *outHostSock = SteamP2P_TryAcceptOne(SAVE_SYNC_PORT, 15000u);
+    if (*outCliSock == INVALID_SOCKET || *outHostSock == INVALID_SOCKET) return false;
+
+    steam_gns::SteamNetConnectionStatusChangedCallback_t cbConn = {};
+    cbConn.m_info.m_eState = steam_gns::kConnState_Connected;
+    cbConn.m_hConn = 1001u;
+    SteamP2P_InvokeGnsStatusCbForTest(&cbConn);
+    cbConn.m_hConn = 1002u;
+    SteamP2P_InvokeGnsStatusCbForTest(&cbConn);
+    return SteamP2P_IsGnsSocket(*outCliSock) && SteamP2P_IsGnsSocket(*outHostSock);
+}
+
+static bool RunMidTransferDisconnectOrCancelCase(const std::filesystem::path& root, bool testCancelFlag)
+{
+    ScopedMockGnsEnv env(10u, 256u * 1024u);
+    ScopedSteamTestSocket hostSock, cliSock;
+    hostSock.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018192ULL, SAVE_SYNC_PORT, 1001u, 10000u, true);
+    cliSock.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018193ULL, SAVE_SYNC_PORT, 1002u, 10000u, true);
+    TEST_CHECK(hostSock.s != INVALID_SOCKET && cliSock.s != INVALID_SOCKET);
+
+    const std::filesystem::path bigSrc = root / (testCancelFlag ? "cancel_src.bin" : "drop_src.bin");
+    const std::filesystem::path bigDst = root / (testCancelFlag ? "cancel_dst.bin" : "drop_dst.bin");
+    TEST_CHECK(WriteBytesFile(bigSrc, MakeDeterministicPattern(4u * 1024u * 1024u, 0xCA70u)));
+
+    volatile bool cancelFlag = false;
+    bool recvOk = true, sendOk = true;
+    std::thread rxTh([&]() {
+        recvOk = NetworkReceiveFileAckPaced(cliSock.s, bigDst.string().c_str(),
+                                            nullptr, nullptr, testCancelFlag ? &cancelFlag : nullptr);
+    });
+    std::thread ctrlTh([&]() {
+        Sleep(35);
+        if (testCancelFlag) {
+            cancelFlag = true;
+        }
+        steam_gns::SteamNetConnectionStatusChangedCallback_t cbClose = {};
+        cbClose.m_info.m_eState = steam_gns::kConnState_ClosedByPeer;
+        cbClose.m_info.m_eEndReason = 1000;
+        cbClose.m_hConn = 1001u;
+        SteamP2P_InvokeGnsStatusCbForTest(&cbClose);
+        cbClose.m_hConn = 1002u;
+        SteamP2P_InvokeGnsStatusCbForTest(&cbClose);
+    });
+
+    const ULONGLONG t0 = GetTickCount64();
+    sendOk = NetworkSendFileAckPaced(hostSock.s, bigSrc.string().c_str(),
+                                     nullptr, nullptr, testCancelFlag ? &cancelFlag : nullptr);
+    ctrlTh.join();
+    rxTh.join();
+    const ULONGLONG dtMs = GetTickCount64() - t0;
+
+    TEST_CHECK(!sendOk && !recvOk && dtMs < 2500ULL);
+    return true;
+}
+
 static bool SubTest_V1818_SteamGnsSocketsAndAckWindow()
 {
-    MockGnsHub hub;
-    g_mockGnsHub = &hub;
-    MockGnsSocketsIface mockSockets;
-    MockGnsUtilsIface mockUtils;
-    struct MockCleanup {
-        MockGnsHub* h;
-        ~MockCleanup()
-        {
-            SteamP2P_SetMockGnsForTest(nullptr, nullptr);
-            std::lock_guard<std::mutex> lk(h->mu);
-            MockGns_DrainQueue(h->q1001To1002);
-            MockGns_DrainQueue(h->q1002To1001);
-            g_mockGnsHub = nullptr;
-        }
-    } guard{ &hub };
-
-    SteamP2P_SetMockGnsForTest(&mockSockets, &mockUtils);
+    ScopedMockGnsEnv env(0u, 1024u * 1024u);
+    MockGnsHub& hub = env.hub;
     TEST_CHECK(hub.sendBufSize == 16 * 1024 * 1024);
     TEST_CHECK(hub.recvBufSize == 16 * 1024 * 1024);
-    TEST_CHECK(hub.sendRateMin == 2 * 1024 * 1024);
-    TEST_CHECK(hub.sendRateMax == 32 * 1024 * 1024);
+    TEST_CHECK(hub.recvBufMessages == 4096);
+    TEST_CHECK(hub.recvMaxMsgSize == steam_gns::kMaxRecvMessageSizeBytes);
+    TEST_CHECK(hub.sendRateMin == 512 * 1024);
+    TEST_CHECK(hub.sendRateMax == 64 * 1024 * 1024);
     TEST_CHECK(hub.nagleTime == 0);
     TEST_CHECK(hub.iceEnable == steam_gns::kIceEnable_All);
+    TEST_CHECK(hub.icePenalty == 0);
+    TEST_CHECK(hub.sdrPenalty == steam_gns::kDefaultSdrPenaltyMs);
+    TEST_CHECK(hub.stunServerList == steam_gns::kDefaultStunServerList);
+    TEST_CHECK(hub.stunServerList.find("stun:") == std::string::npos);
     TEST_CHECK(hub.statusCb != nullptr);
 
     // 1. GNS policy on 5556 vs 5560 & listen/accept/connect handshake
@@ -3316,7 +3687,7 @@ static bool SubTest_V1818_SteamGnsSocketsAndAckWindow()
     TEST_CHECK(ReadBytesFile(dstPath, got) && got == payload);
     TEST_CHECK(hub.liveMsgs.load() == 0);
     TEST_CHECK(hub.limitExceededHits.load() > 0);
-    TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=SteamP2P\b.*\bwindow=4194304\b.*\bok=1\s+err=none)"));
+    TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=SteamP2P\b.*\bwindow=8388608\b.*\bok=1\s+err=none)"));
     TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\b.*\bmode=gns\b)"));
 
     // 4. Legacy Steam socket without override defaults to 1 MB window (not 4 MB)
@@ -3351,6 +3722,168 @@ static bool SubTest_V1818_SteamGnsSocketsAndAckWindow()
     return true;
 }
 
+static bool RunGnsConnectBudgetAndFastRejectRetryCase()
+{
+    // Pure budget calculations (cold SDR warmup vs warm SDR vs lockstep vs legacy-less)
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(30000u, true, false) == 20000u);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(30000u, true, true) == 14000u);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(6000u, true, false) == 4000u);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(3000u, true, false) == 3000u);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(0u, true, false) == 20000u);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(0u, true, true) == 14000u);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(0u, false, false) == 0u);
+
+    // Fast remote reject (host hasn't opened port 5560/5556 yet) retries GNS and succeeds on attempt #2
+    ScopedMockGnsEnv env(0u, 2u * 1024u * 1024u);
+    env.hub.rejectFirstConnectAttempts = 1;
+    ScopedSteamTestSocket retrySock;
+    retrySock.s = SteamP2P_Connect(76561198000018196ULL, LOCKSTEP_PORT, 3000u, 5000u, nullptr);
+    TEST_CHECK(retrySock.s != INVALID_SOCKET && SteamP2P_IsGnsSocket(retrySock.s));
+    TEST_CHECK(env.hub.connectCalls.load() == 2);
+    SteamP2P_CloseSocket(retrySock.s);
+    retrySock.s = INVALID_SOCKET;
+
+    // Idle client SteamP2P_FrameTick() pumps GNS callbacks so SDR warmup finishes in menu
+    Sleep(60);
+    const int beforeCb = env.hub.runCallbacksCalls.load();
+    SteamP2P_FrameTick();
+    TEST_CHECK(env.hub.runCallbacksCalls.load() > beforeCb);
+    return true;
+}
+
+static bool RunGnsDrainOverflowAndRelayRefreshCase()
+{
+    // Queue 20 MB (> 16 MB kMaxSlotRecvBufBytes) on mock GNS: DrainGnsSlotMessagesLocked must cap
+    // safeMaxMsgs by freeSpace so recvBuf never overflows or falsely sets remoteFin!
+    ScopedMockGnsEnv env(0u, 32u * 1024u * 1024u);
+    env.hub.conn1Relayed = true;
+    ScopedSteamTestSocket txSock, rxSock;
+    txSock.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018197ULL, SAVE_SYNC_PORT, 1001u, 10000u, true);
+    rxSock.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018198ULL, SAVE_SYNC_PORT, 1002u, 10000u, true);
+    TEST_CHECK(txSock.s != INVALID_SOCKET && rxSock.s != INVALID_SOCKET);
+
+    const std::vector<uint8_t> block256k = MakeDeterministicPattern(256u * 1024u, 0x7711u);
+    constexpr int kBlockCount = 80; // 20 MB total
+    for (int i = 0; i < kBlockCount; ++i) {
+        TEST_CHECK(MockSockets_SendMessageToConnection(
+            &env.sockets, 1001u, block256k.data(), static_cast<uint32_t>(block256k.size()),
+            steam_gns::kSend_ReliableNoNagle, nullptr) == steam_gns::kEResultOK);
+    }
+
+    TEST_CHECK(NetworkPollReadableBytes(rxSock.s, 50u, 1u) == 1);
+    size_t buffered = 0, cap = 0, head = 0;
+    TEST_CHECK(SteamP2P_GetSlotBufferStatsForTest(rxSock.s, &buffered, &cap, &head));
+    TEST_CHECK(buffered > 0u && buffered <= 16u * 1024u * 1024u);
+    TEST_CHECK(!NetworkPeerGone(rxSock.s));
+
+    // Verify SteamP2P_RecvExact skips redundant PumpSlotLocked/ReceiveMessages when recvBuf satisfies read
+    std::vector<uint8_t> chunk64k(65536u);
+    const int recvCallsBefore = env.hub.recvMsgCalls.load();
+    for (int k = 0; k < 4; ++k) {
+        TEST_CHECK(NetworkRecvExact(rxSock.s, chunk64k.data(), chunk64k.size()));
+        TEST_CHECK(memcmp(chunk64k.data(), block256k.data() + static_cast<size_t>(k) * 65536u, 65536u) == 0);
+    }
+    TEST_CHECK(env.hub.recvMsgCalls.load() == recvCallsBefore);
+
+    // Drain remaining 79 blocks byte-exact without overflow or message leaks
+    std::vector<uint8_t> got256k(256u * 1024u);
+    for (int i = 1; i < kBlockCount; ++i) {
+        TEST_CHECK(NetworkRecvExact(rxSock.s, got256k.data(), got256k.size()));
+        TEST_CHECK(got256k == block256k);
+    }
+    TEST_CHECK(env.hub.liveMsgs.load() == 0);
+
+    // Live ICE upgrade refresh: starts relayed (relay=1), upgrades to direct ICE (relay=0) before bulk end
+    LogCaptureGuard logs;
+    SteamP2P_SetBulkMode(txSock.s, true);
+    env.hub.conn1Relayed = false;
+    SteamP2P_SetBulkMode(txSock.s, false);
+    TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\s+relay=0\b.*\bmode=gns\b)"));
+    return true;
+}
+
+static bool RunWanStaggeredChunkNoAckStormCase(const std::filesystem::path& root)
+{
+    // Reproduce WAN staggered-chunk arrival (>5ms gap between 64KB chunks) that previously triggered
+    // bufferDrained (5ms poll stall + per-64KB ACK storm = 32 ACKs on 2 MB).
+    const std::filesystem::path outPath = root / "wan_stagger_out.bin";
+    constexpr size_t kChunkBytes = 65536u;
+    constexpr size_t kNumChunks = 32u; // 2 MB
+    const auto payload = MakeDeterministicPattern(kChunkBytes * kNumChunks, 0x57A6u);
+
+    ScopedWinSocket srv, cli;
+    TEST_CHECK(OpenLoopbackTcpPair(&srv.s, &cli.s));
+
+    LogCaptureGuard logs;
+    bool recvOk = false;
+    std::thread rxTh([&]() {
+        recvOk = NetworkReceiveFileAckPaced(cli.s, outPath.string().c_str(), nullptr, nullptr, nullptr);
+    });
+
+    const uint64_t totalLen = static_cast<uint64_t>(payload.size());
+    TEST_CHECK(NetworkSendExact(srv.s, &totalLen, sizeof(totalLen)));
+    uint64_t lastAck = 0;
+    uint32_t acksSeen = 0;
+    for (size_t i = 0; i < kNumChunks; ++i) {
+        TEST_CHECK(NetworkSendExact(srv.s, payload.data() + i * kChunkBytes, kChunkBytes));
+        while (NetworkPollReadableBytes(srv.s, 0u, sizeof(uint64_t)) > 0) {
+            uint64_t a = 0;
+            TEST_CHECK(NetworkRecvExact(srv.s, &a, sizeof(a)));
+            TEST_CHECK(a > lastAck && a <= totalLen);
+            lastAck = a;
+            ++acksSeen;
+        }
+        if (i + 1u < kNumChunks) {
+            Sleep(12); // > old 5ms bufferDrained threshold, < 40ms idle stall poll
+        }
+    }
+    while (lastAck < totalLen) {
+        uint64_t a = 0;
+        TEST_CHECK(NetworkRecvExact(srv.s, &a, sizeof(a)));
+        TEST_CHECK(a > lastAck && a <= totalLen);
+        lastAck = a;
+        ++acksSeen;
+    }
+    rxTh.join();
+    TEST_CHECK(recvOk);
+
+    std::vector<uint8_t> got;
+    TEST_CHECK(ReadBytesFile(outPath, got) && got == payload);
+    ParsedNetBulk recvRec = {};
+    TEST_CHECK(ParseLastNetBulk(logs, "RECV", &recvRec));
+    TEST_CHECK(recvRec.ok == 1 && recvRec.chunks == kNumChunks);
+    TEST_CHECK(recvRec.acks <= 10u && acksSeen == recvRec.acks);
+    return true;
+}
+
+static bool RunZeroCopyBackupRenameCase(const std::filesystem::path& root)
+{
+    namespace fs = std::filesystem;
+    char backupBuf[MAX_PATH] = {};
+    TEST_CHECK(SaveSync_GetGameSaveDirForTest(backupBuf, sizeof(backupBuf), "coop_client_backup"));
+    const fs::path backupDir(backupBuf);
+    const fs::path srcDir = root / "rename_src_save";
+    const auto payload = MakeDeterministicPattern(128u * 1024u, 0xBA5Eu);
+    TEST_CHECK(WriteBytesFile(srcDir / "world.bin", payload));
+    TEST_CHECK(WriteBytesFile(srcDir / "sub" / "meta.bin", MakeDeterministicPattern(4096u, 0xBA5Fu)));
+
+    struct BackupCleanup {
+        fs::path b;
+        ~BackupCleanup() { std::error_code e; fs::remove_all(b, e); SaveSync_SetSkipDeltaManifestOnceForTest(false); }
+    } cleanup{ backupDir };
+
+    SaveSync_SetSkipDeltaManifestOnceForTest(true);
+    LogCaptureGuard logs;
+    TEST_CHECK(SaveSync_PreserveClientBackupForTest(srcDir.string().c_str(), true));
+    std::error_code ec;
+    TEST_CHECK(!fs::exists(srcDir, ec));
+    TEST_CHECK(!SaveSync_GetSkipDeltaManifestOnceForTest());
+    std::vector<uint8_t> gotWorld;
+    TEST_CHECK(ReadBytesFile(backupDir / "world.bin", gotWorld) && gotWorld == payload);
+    TEST_CHECK(logs.HasRegex(R"(client backup copy preserved at \[.*\] \(mode=rename\))"));
+    return true;
+}
+
 } // namespace
 
 bool SubTest_V1817_SaveDeltaAndSteamP2PBulk()
@@ -3371,12 +3904,76 @@ bool SubTest_V1817_SaveDeltaAndSteamP2PBulk()
     fflush(stdout);
     if (!SubTest_V1817_SaveDeltaMalformedManifestAndRecipeRejection()) return false;
 
-    printf("    [V1817-4: SteamP2P Bulk Policy (5556 vs 5560, Small-Chunk ACKs, Receiver Pump) & 4MB Default Window] ...\n");
+    printf("    [V1817-4: SteamP2P Bulk Policy (5556 vs 5560, Small-Chunk ACKs, Receiver Pump) & 8MB Default Window] ...\n");
     fflush(stdout);
     if (!SubTest_V1817_SteamP2PBulkModeAndAckPacing()) return false;
 
     printf("    [V1818-GNS: SteamNetworkingSockets012 / Utils004 Transport, Backpressure & 1MB Legacy Window] ...\n");
     fflush(stdout);
     if (!SubTest_V1818_SteamGnsSocketsAndAckWindow()) return false;
+    return true;
+}
+
+bool Test_V1818_SteamGnsSaveTransferE2E()
+{
+    namespace fs = std::filesystem;
+    if (!H) { TsmBind(&g_mockHost); }
+    TEST_CHECK(NetworkInit());
+
+    const fs::path root = fs::path(g_mockBaseDir) / "v1818_save_transfer_e2e";
+    ScopedTempDirGuard dirGuard(root);
+
+    // Case 1: Full cold + warm SaveDelta E2E over SteamNetworkingSockets012 (~50ms WAN RTT, 1MB queue cap)
+    {
+        ScopedMockGnsEnv env(25u, 1024u * 1024u);
+        ScopedSteamTestSocket hostSock, cliSock;
+        TEST_CHECK(OpenMockGnsConnectedPair(&env.hub, &hostSock.s, &cliSock.s));
+        TEST_CHECK(RunColdAndWarmSaveDeltaOverSockets(
+            hostSock.s, cliSock.s, root / "gns", "SteamP2P", 8388608u, true, true));
+        TEST_CHECK(env.hub.liveMsgs.load() == 0);
+        TEST_CHECK(env.hub.limitExceededHits.load() > 0);
+    }
+
+    // Case 2: Mid-transfer ClosedByPeer disconnect and cancelFlag abort over Steam GNS
+    TEST_CHECK(RunMidTransferDisconnectOrCancelCase(root, false));
+    TEST_CHECK(RunMidTransferDisconnectOrCancelCase(root, true));
+
+    // Case 3: Real WinSock TCP loopback cold + warm SaveDelta E2E + ACK-batching verification
+    {
+        ScopedWinSocket srv, cli;
+        TEST_CHECK(OpenLoopbackTcpPair(&srv.s, &cli.s));
+        TEST_CHECK(RunColdAndWarmSaveDeltaOverSockets(
+            srv.s, cli.s, root / "tcp", "TCP", 8388608u, false, true));
+    }
+
+    // Case 4: Legacy fallback policy & 1 MB default window verification when GNS is absent
+    {
+        ScopedMockGnsEnv env(0u, 1024u * 1024u);
+        env.hub.simulateConnectFail = true;
+        TEST_CHECK(SteamP2P_Connect(76561198000018194ULL, SAVE_SYNC_PORT, 150u, 500u, nullptr) == INVALID_SOCKET);
+    }
+    ScopedSteamTestSocket legacySock;
+    legacySock.s = SteamP2P_CreateTestSocketForTest(76561198000018195ULL, SAVE_SYNC_PORT, 955u, 500u, true);
+    TEST_CHECK(legacySock.s != INVALID_SOCKET && !SteamP2P_IsGnsSocket(legacySock.s));
+    uint32_t chunk = 0;
+    int32_t qCap = 0;
+    int sendType = 0, pumpMax = 0;
+    SteamP2P_SetBulkMode(legacySock.s, true);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(legacySock.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
+    TEST_CHECK(chunk == 16384u && qCap == 524288 && sendType == 2 && pumpMax == 256);
+    SteamP2P_SetBulkMode(legacySock.s, false);
+
+    // Case 5: GNS cold SDR connect budget, fast-reject retry, and idle client callback pump (Root Cause #1)
+    TEST_CHECK(RunGnsConnectBudgetAndFastRejectRetryCase());
+
+    // Case 6: GNS DrainGnsSlotMessagesLocked 20MB>16MB overflow guard, recvBuf fast-path & live ICE relay refresh (Root Causes #2 & #4)
+    TEST_CHECK(RunGnsDrainOverflowAndRelayRefreshCase());
+
+    // Case 7: WAN staggered-chunk (>5ms gap) ACK-storm & stall regression test (Root Cause #3)
+    TEST_CHECK(RunWanStaggeredChunkNoAckStormCase(root));
+
+    // Case 8: Client zero-copy backup rename fast-path (Root Cause #5)
+    TEST_CHECK(RunZeroCopyBackupRenameCase(root));
+
     return true;
 }

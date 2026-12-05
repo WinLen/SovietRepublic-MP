@@ -976,6 +976,22 @@ bool NetworkSendFileAckPaced(SOCKET sock, const char* filePath,
     return ok;
 }
 
+static bool SendReceiveProgressAck(SOCKET sock, unsigned long long receivedTotal,
+                                   unsigned long long* lastAckSentBytes,
+                                   ULONGLONG* lastAckSentTick, uint32_t* ackCount,
+                                   const char** errCode)
+{
+    const uint64_t ackVal = static_cast<uint64_t>(receivedTotal);
+    if (!NetworkSendExact(sock, &ackVal, sizeof(ackVal))) {
+        if (errCode) *errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
+        return false;
+    }
+    if (ackCount) ++(*ackCount);
+    if (lastAckSentBytes) *lastAckSentBytes = receivedTotal;
+    if (lastAckSentTick) *lastAckSentTick = GetTickCount64();
+    return true;
+}
+
 bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
                                 NetworkProgressFn onProgress, void* userData,
                                 volatile bool* cancelFlag)
@@ -1011,8 +1027,9 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
         unsigned long long lastAckSentBytes = 0;
         ULONGLONG lastAckSentTick = GetTickCount64();
         unsigned long long nextLogMark = 4ULL * 1024ULL * 1024ULL;
-        static constexpr unsigned long long kAckStepBytes = 262144ULL;
+        static constexpr unsigned long long kAckStepBytes = 524288ULL;
         static constexpr ULONGLONG kAckStepMs = 150ULL;
+        static constexpr DWORD kIdleAckPollMs = 40u;
         bool loopFailed = false;
 
         while (receivedTotal < fileSize) {
@@ -1020,6 +1037,19 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
                 errCode = "cancel";
                 loopFailed = true;
                 break;
+            }
+            if (receivedTotal > lastAckSentBytes) {
+                const int pr = NetworkPollReadableBytes(sock, kIdleAckPollMs, 1u);
+                if (cancelFlag != nullptr && *cancelFlag) {
+                    errCode = "cancel";
+                    loopFailed = true;
+                    break;
+                }
+                if (pr == 0 && !SendReceiveProgressAck(sock, receivedTotal, &lastAckSentBytes,
+                                                       &lastAckSentTick, &bulkLog.acks, &errCode)) {
+                    loopFailed = true;
+                    break;
+                }
             }
             size_t toRead = static_cast<size_t>(std::min<unsigned long long>(buffer.size(), fileSize - receivedTotal));
             if (!NetworkRecvExact(sock, buffer.data(), toRead, cancelFlag)) {
@@ -1048,19 +1078,12 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
             const ULONGLONG now = GetTickCount64();
             const bool needProgressAck = (receivedTotal - lastAckSentBytes) >= kAckStepBytes ||
                                          (now - lastAckSentTick) >= kAckStepMs;
-            const bool bufferDrained = !needProgressAck &&
-                                       (receivedTotal > lastAckSentBytes) &&
-                                       (NetworkPollReadableBytes(sock, 5u, 1u) == 0);
-            if (receivedTotal < fileSize && (needProgressAck || bufferDrained)) {
-                const uint64_t ackVal = static_cast<uint64_t>(receivedTotal);
-                if (!NetworkSendExact(sock, &ackVal, sizeof(ackVal))) {
-                    errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
+            if (receivedTotal < fileSize && needProgressAck) {
+                if (!SendReceiveProgressAck(sock, receivedTotal, &lastAckSentBytes,
+                                            &lastAckSentTick, &bulkLog.acks, &errCode)) {
                     loopFailed = true;
                     break;
                 }
-                ++bulkLog.acks;
-                lastAckSentBytes = receivedTotal;
-                lastAckSentTick = now;
             }
         }
 
