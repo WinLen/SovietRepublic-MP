@@ -78,6 +78,9 @@
     <ClCompile Include="core\crash_upload.cpp">
       <Filter>core</Filter>
     </ClCompile>
+    <ClCompile Include="core\plugin_conflict.cpp">
+      <Filter>core</Filter>
+    </ClCompile>
     <ClCompile Include="world_sync\local_builds.cpp">
       <Filter>world_sync</Filter>
     </ClCompile>
@@ -314,6 +317,9 @@
     <ClInclude Include="core\crash_upload.h">
       <Filter>core</Filter>
     </ClInclude>
+    <ClInclude Include="core\plugin_conflict.h">
+      <Filter>core</Filter>
+    </ClInclude>
     <ClInclude Include="game\present_hook.h">
       <Filter>game</Filter>
     </ClInclude>
@@ -360,6 +366,9 @@
       <Filter>transport</Filter>
     </ClInclude>
     <ClInclude Include="transport\lan_discovery.h">
+      <Filter>transport</Filter>
+    </ClInclude>
+    <ClInclude Include="transport\steam_gns_abi.h">
       <Filter>transport</Filter>
     </ClInclude>
     <ClInclude Include="session\save_sync.h">

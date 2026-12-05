@@ -16,6 +16,7 @@
 #include "../session/two_states.h"
 #include "../session/save_sync.h"
 #include "../session/mod_sync.h"
+#include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include <stdio.h>
 #include <string.h>
@@ -1293,15 +1294,14 @@ bool LocalBuilds_PlacementPress()
         if (!LooksLikeValidType(typeName)) return false;
         msg.kind = BUILD_SYNC_KIND_PLACE;
         msg.mode = BuildMode_Read();
-        if (msg.mode.rub == 0 && msg.mode.usd == 0 && msg.mode.b00 > 0)
-            msg.mode.b00 = -msg.mode.b00;
         msg.cursorX = msg.x = *(float*)(world + CURSOR_X_OFFSET);
         msg.cursorY = msg.y = *(float*)(world + CURSOR_Y_OFFSET);
         msg.cursorZ = msg.z = *(float*)(world + CURSOR_Z_OFFSET);
         msg.cursorRot = *(float*)(world + CURSOR_YAW_OFFSET);
         msg.param5 = (unsigned long long)g_placeParam5;
         msg.mirrored = *(unsigned char*)(world + MIRROR_EFFECTIVE_OFFSET) != 0;
-        msg.pickModes = (*(unsigned char*)(world + 0xF6A0) ? 1 : 0) | (*(unsigned char*)(world + 0xF738) ? 2 : 0);
+        msg.pickModes = (*(unsigned char*)(world + WORLD_PICK_MODE_A_OFFSET) ? 1 : 0) |
+                        (*(unsigned char*)(world + WORLD_PICK_MODE_B_OFFSET) ? 2 : 0);
         strncpy_s(msg.typeName, typeName, _TRUNCATE);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1435,6 +1435,8 @@ void HookedUniversal(__int64 param_1, char* param_2, char param_3, char param_4,
         msg.cursorRot = cursorYaw;
         msg.param5 = (unsigned long long)param_5;
         msg.mirrored = *(unsigned char*)(param_1 + MIRROR_EFFECTIVE_OFFSET) != 0;
+        msg.pickModes = (*(unsigned char*)(param_1 + WORLD_PICK_MODE_A_OFFSET) ? 1 : 0) |
+                        (*(unsigned char*)(param_1 + WORLD_PICK_MODE_B_OFFSET) ? 2 : 0);
         strncpy_s(msg.typeName, LooksLikeValidType(typeName) ? typeName : "<unknown>", _TRUNCATE);
 
         Logf("republicmp  BUILD: placed type=[%s] objects=%lld pos=(%.2f,%.2f,%.2f) rotDeg=%.2f mirrored=%d cursor=(%.2f,%.2f,%.2f) footpath segments %+d",

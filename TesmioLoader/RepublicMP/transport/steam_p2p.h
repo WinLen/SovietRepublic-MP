@@ -68,6 +68,7 @@ uint64_t SteamP2P_ParseTargetSteamId(const char* target);
 
 // Virtual SOCKET helpers used by transport/network.cpp.
 bool SteamP2P_IsSteamSocket(SOCKET s);
+bool SteamP2P_IsGnsSocket(SOCKET s);
 
 // Polls once (non-blocking) for an incoming Steam P2P connection on `port`.
 // Returns a virtual SOCKET on success, or INVALID_SOCKET if none is ready yet.
@@ -117,3 +118,10 @@ bool SteamP2P_GetEffectiveSendPolicyForTest(SOCKET s, uint32_t* outChunk,
                                             uint32_t payloadBytes = 65536u,
                                             int* outPumpMaxFrames = nullptr);
 void SteamP2P_SimulateShutdownBulkClearForTest();
+
+// Test-only hooks for exercising SteamNetworkingSockets012 / SteamNetworkingUtils004
+// with an in-process mock vtable without requiring steam_api64.dll.
+void SteamP2P_SetMockGnsForTest(void* socketsIface, void* utilsIface);
+SOCKET SteamP2P_CreateTestGnsSocketForTest(uint64_t remoteSteamId, unsigned short port,
+                                           uint32_t gnsConn, DWORD ioTimeoutMs, bool connected);
+void SteamP2P_InvokeGnsStatusCbForTest(const void* statusChangedCb);

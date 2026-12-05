@@ -29,6 +29,18 @@
 #define PIPELINE_TO_EXPORT_RVA 0x1D0C40 // FUN_1401b7af0(world, bld): empties the export slots
 #define PIPELINE_TO_IMPORT_RVA 0x1D0D50 // FUN_1401b7c00(world, bld): fills the chosen resource
 #define AUTO_PURCHASE_RVA 0x18E180      // FUN_1401754d0(world, bld, value)
+#ifndef BLD_CAT_RESIDENTIAL
+#define BLD_CAT_RESIDENTIAL 2
+#endif
+#ifndef BLD_GET_CITIZENS_OFFSET
+#define BLD_GET_CITIZENS_OFFSET 0x11B8u
+#endif
+#ifndef WORLD_HAS_SOVIET_BORDER_OFFSET
+#define WORLD_HAS_SOVIET_BORDER_OFFSET 0x13748u
+#endif
+#ifndef WORLD_HAS_NATO_BORDER_OFFSET
+#define WORLD_HAS_NATO_BORDER_OFFSET 0x13750u
+#endif
 
 enum FieldKind { FIELD_BYTES, FIELD_SLOT0 };   // SLOT0: offset is inside storage slot 0
 enum FollowUp { FOLLOW_NONE, FOLLOW_PIPELINE, FOLLOW_AUTO_PURCHASE, FOLLOW_FACTORY_QUEUE };
@@ -361,7 +373,10 @@ static bool WriteField(BYTE* b, const WatchedField& f, unsigned long long value)
                 if (*(int*)(b + 0x9EC)) ((BuildingFn)(g_exeBase + PIPELINE_TO_EXPORT_RVA))(world, (__int64)b);
                 else if (*(int*)(b + 0x9E8)) ((BuildingFn)(g_exeBase + PIPELINE_TO_IMPORT_RVA))(world, (__int64)b);
             } else if (f.followUp == FOLLOW_AUTO_PURCHASE) {
-                ((AutoPurchaseFn)(g_exeBase + AUTO_PURCHASE_RVA))(world, (__int64)b, (int)value);
+                const int cat = CategoryOf(b);
+                if (cat != BLD_CAT_RESIDENTIAL && cat != 0x26 && cat != 0x29) {
+                    ((AutoPurchaseFn)(g_exeBase + AUTO_PURCHASE_RVA))(world, (__int64)b, (int)value);
+                }
             } else if (f.followUp == FOLLOW_FACTORY_QUEUE) {
                 unsigned long long qBeg = 0, qEnd = 0;
                 memcpy(&qBeg, b + BLD_FACTORY_QUEUE_BEGIN_OFFSET, sizeof(qBeg));
@@ -1241,6 +1256,49 @@ static bool DetectLsBuildingPod(
     return anyDiff;
 }
 
+bool SettingsSync_IsPassiveGetCitizensBorderClamp(
+    int category, float progress,
+    unsigned char hasSovietBorder, unsigned char hasNatoBorder,
+    int oldVal, int newVal)
+{
+    if (oldVal == newVal || !(progress < 1.0f) || category != BLD_CAT_RESIDENTIAL) {
+        return false;
+    }
+    // Exact match to SOVIET64.exe ConstructionWin (0x7C3301..0x7C3399):
+    // C++ signed truncating `/` and `%` by 100 replicates x86 magic-multiply idiv.
+    if (hasSovietBorder == 0 && hasNatoBorder == 0) {
+        return newVal == (oldVal % 100) + 200;
+    }
+    if (hasSovietBorder == 0 && hasNatoBorder != 0) {
+        return (oldVal / 100) == 0 && newVal == (oldVal % 100) + 100;
+    }
+    if (hasSovietBorder != 0 && hasNatoBorder == 0) {
+        return (oldVal >= 100 && oldVal < 200) && newVal == (oldVal % 100);
+    }
+    return false;
+}
+
+static bool IsPassiveGetCitizensClampOnBuilding(
+    const BYTE* b, int category, unsigned long long oldRaw, unsigned long long newRaw)
+{
+    if (!b || !g_exeBase || category != BLD_CAT_RESIDENTIAL) return false;
+    float progress = 1.0f;
+    unsigned char hasSoviet = 1u;
+    unsigned char hasNato = 1u;
+    if (!SafeReadPod((const float*)(b + BLD_PROGRESS_OFFSET), &progress)) return false;
+    const BYTE* world = g_exeBase + WORLD_RVA;
+    if (!SafeReadPod(world + WORLD_HAS_SOVIET_BORDER_OFFSET, &hasSoviet) ||
+        !SafeReadPod(world + WORLD_HAS_NATO_BORDER_OFFSET, &hasNato)) {
+        return false;
+    }
+    int oldVal = 0;
+    int newVal = 0;
+    memcpy(&oldVal, &oldRaw, sizeof(oldVal));
+    memcpy(&newVal, &newRaw, sizeof(newVal));
+    return SettingsSync_IsPassiveGetCitizensBorderClamp(
+        category, progress, hasSoviet, hasNato, oldVal, newVal);
+}
+
 void SettingsSync_LockstepDetect()
 {
     ULONGLONG now = GetTickCount64();
@@ -1259,6 +1317,12 @@ void SettingsSync_LockstepDetect()
         BYTE* b = old.b;
         for (int f = 0; f < kFieldCount; f++) {
             if (!(diff.changedFieldMask & (1u << f))) continue;
+            if (kFields[f].offset == (int)BLD_GET_CITIZENS_OFFSET &&
+                IsPassiveGetCitizensClampOnBuilding(b, old.category, old.values[f], diff.newFieldVals[f])) {
+                BYTE* p = FieldAddress(b, kFields[f]);
+                if (p) RawWrite(p, &old.values[f], kFields[f].size);
+                continue;
+            }
             if (CheckControlAllowed(b, diff.pos, userInteracted))
                 SubmitSetting(old, f, diff.newFieldVals[f], 0, nullptr, 0);
             BYTE* p = FieldAddress(b, kFields[f]);

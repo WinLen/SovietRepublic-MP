@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See probe_trace.h.
 #include "probe_trace.h"
+#include "../core/engine_rva.h"
 #include <string.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#define WORLD_RVA 0xA1EF20
-
-#define BLD_STORAGE_OFFSET 0x970
-#define BLD_TYPE_OFFSET 0x318
 #define BLD_POS_OFFSET 0x3A0
 #define TYPE_CATEGORY_OFFSET 0x368
-#define CIT_AGE_OFFSET 0xD4
-#define CIT_POS_OFFSET 0x620
-#define VEH_ID_OFFSET 0x4
-#define VEH_POS_OFFSET 0xE18
 #define SLOT_SIZE 0xE0
 #define ENTRY_SIZE 0x10
 
@@ -104,6 +97,10 @@ static const Mask kWorldMasks[] = {
     { 0x130C8, 4 },
     { 0xC768, 0x18 },
     { 0xD2C4, 4 },
+    // Local UI snap toggles (F4 near snap +0xF6A0, F1 grid snap +0xF738);
+    // isolated explicitly during building/road/hover replay.
+    { WORLD_PICK_MODE_A_OFFSET, 1 },
+    { WORLD_PICK_MODE_B_OFFSET, 1 },
 };
 
 // A list kind is a world vector of object pointers; a single kind is one

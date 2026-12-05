@@ -295,8 +295,22 @@ void BuildSync_StartClient(const char* hostIp)
                                ClientConnectWorkerThread, &g_workerThread);
 }
 
+static __int64 g_lastDemolishedBuilding = 0;
+
+__int64 BuildSync_GetLastDemolishedBuilding()
+{
+    return g_lastDemolishedBuilding;
+}
+
+void BuildSync_ClearLastDemolishedBuilding()
+{
+    g_lastDemolishedBuilding = 0;
+}
+
 void BuildSync_Reset()
 {
+    g_lastDemolishedBuilding = 0;
+    DemolishHook_Reset();
     if (g_connecting) g_cancelConnect = true;
     if (g_connected) {
         BuildSyncStatus("[BUILD_SYNC] connection reset by user");
@@ -596,8 +610,10 @@ static void DescribeNewObjects(float x, float z, char* out, size_t outSize)
             int cat = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
             float dx = *(float*)(obj + OBJ_POS_OFFSET) - x;
             float dz = *(float*)(obj + OBJ_POS_OFFSET + 8) - z;
-            int n = _snprintf_s(out + used, outSize - used, _TRUNCATE, "%s[cat %d at %+.1f,%+.1f progress %.3f]",
-                                shown ? " " : "", cat, dx, dz, *(float*)(obj + 0x604));
+            int workdays = 0;
+            SafeReadPod((const void*)(obj + BLD_WORKDAYS_OFFSET), &workdays);
+            int n = _snprintf_s(out + used, outSize - used, _TRUNCATE, "%s[cat %d at %+.1f,%+.1f progress %.3f workdays %d]",
+                                shown ? " " : "", cat, dx, dz, *(float*)(obj + 0x604), workdays);
             if (n < 0) break;
             used += (size_t)n;
             shown++;
@@ -712,10 +728,201 @@ bool BuildSync_CheckPlacementModAllowedForTest(const unsigned char* exeBase, con
     return IsRemoteBuildingPlacementModAllowed(exeBase, typeName);
 }
 
+#define LMB_HELD_RVA 0xA9EF50         // byte: left mouse button held
+#define LMB_JUST_PRESSED_RVA 0xA9EF51 // byte: pressed this frame
+
+struct PlacementDeterminismGuard {
+    bool active;
+    float mouseRay[3];
+    float cameraEye[3];
+    unsigned char keys[INPUT_STATE_WITH_BUTTONS_BYTES];
+};
+
+// Isolates per-PC camera eye, world mouse ray (+0xF90), and keyboard/mouse button state
+// during g_origUniversal so auto-road picking (0x3E38B0 -> fcaf0) and modifier/mirror
+// key queries behave identically on Host and Client. (Manager curves & drag state across
+// all 14 categories + 0xF9B0 are isolated by RoadSync_Save/RestoreAllManagersDragState.)
+static void ApplyPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
+                                         float cx, float cy, float cz,
+                                         PlacementDeterminismGuard* saved)
+{
+    if (!saved || !exeBase || !thisPtr) return;
+    memset(saved, 0, sizeof(*saved));
+    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
+    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
+    unsigned char* keys = (unsigned char*)(exeBase + HUD_MOUSE_STATE_RVA);
+    memcpy(saved->mouseRay, ray, sizeof(saved->mouseRay));
+    memcpy(saved->cameraEye, eye, sizeof(saved->cameraEye));
+    memcpy(saved->keys, keys, sizeof(saved->keys));
+    ray[0] = cx;
+    ray[1] = cy;
+    ray[2] = cz;
+    eye[0] = cx;
+    eye[1] = cy + 100.0f;
+    eye[2] = cz;
+    memset(keys, 0, sizeof(saved->keys));
+    saved->active = true;
+}
+
+static void RestorePlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
+                                           const PlacementDeterminismGuard* saved)
+{
+    if (!saved || !saved->active || !exeBase || !thisPtr) return;
+    memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
+    memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
+    memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
+}
+
+// POD guard shared by both legacy ApplyOneRemotePlacement and Lockstep
+// BuildSync_ApplyPlacementCommand (SEH __try/__finally safe).
+struct PlacementReplayContext {
+    bool active;
+    uintptr_t exeBase;
+    __int64 thisPtr;
+    float savedCursor[3];
+    float savedCopy[3];
+    float savedYaw;
+    unsigned char savedMirror;
+    __int64 savedSelected;
+    unsigned char savedPickModes[2];
+    BuildMode savedMode;
+    PlacementDeterminismGuard detGuard;
+    RoadSyncAllDragGuard dragGuard;
+    bool clearMenus;
+    unsigned char savedMenus[REPLAY_UI_FLAG_COUNT];
+    bool saveMouseButtons;
+    unsigned char savedHeld;
+    unsigned char savedPressed;
+};
+
+static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, const BuildSyncMsg& msg,
+                                        const char* typeName, bool clearMenus, bool saveMouseButtons,
+                                        PlacementReplayContext* ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->exeBase = exeBase;
+    ctx->thisPtr = thisPtr;
+    ctx->clearMenus = clearMenus;
+    ctx->saveMouseButtons = saveMouseButtons;
+
+    float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
+    float* cursorCopy = (float*)(thisPtr + CURSOR_COPY_OFFSET);
+    float* yaw = (float*)(thisPtr + CURSOR_YAW_OFFSET);
+    unsigned char* mirror = (unsigned char*)(thisPtr + MIRROR_TOGGLE_OFFSET);
+    __int64* selected = (__int64*)(thisPtr + SELECTED_ENTRY_OFFSET);
+    unsigned char* pickA = (unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET);
+    unsigned char* pickB = (unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET);
+
+    memcpy(ctx->savedCursor, cursor, sizeof(ctx->savedCursor));
+    memcpy(ctx->savedCopy, cursorCopy, sizeof(ctx->savedCopy));
+    ctx->savedYaw = *yaw;
+    ctx->savedMirror = *mirror;
+    ctx->savedSelected = *selected;
+    ctx->savedPickModes[0] = *pickA;
+    ctx->savedPickModes[1] = *pickB;
+    ctx->savedMode = BuildMode_Read();
+    if (saveMouseButtons) {
+        ctx->savedHeld = *(unsigned char*)(exeBase + LMB_HELD_RVA);
+        ctx->savedPressed = *(unsigned char*)(exeBase + LMB_JUST_PRESSED_RVA);
+    }
+    if (clearMenus) {
+        unsigned char* menus = (unsigned char*)thisPtr;
+        for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) ctx->savedMenus[i] = menus[kReplayUiFlagOffsets[i]];
+    }
+    RoadSync_SaveAllManagersDragState(&ctx->dragGuard);
+    ApplyPlacementDeterminismGuard(exeBase, thisPtr, msg.cursorX, msg.cursorY, msg.cursorZ, &ctx->detGuard);
+    ctx->active = true;
+
+    cursor[0] = cursorCopy[0] = msg.cursorX;
+    cursor[1] = cursorCopy[1] = msg.cursorY;
+    cursor[2] = cursorCopy[2] = msg.cursorZ;
+    *yaw = msg.cursorRot;
+    *mirror = msg.mirrored ? 1 : 0;
+    if (saveMouseButtons) {
+        *(unsigned char*)(exeBase + LMB_HELD_RVA) = 0;
+        *(unsigned char*)(exeBase + LMB_JUST_PRESSED_RVA) = 0;
+    }
+    RoadSync_ClearHover();
+    *pickA = (msg.pickModes & 1) ? 1 : 0;
+    *pickB = (msg.pickModes & 2) ? 1 : 0;
+    BuildMode_Write(msg.mode);
+    // Not strncpy_s: the debug CRT fills the rest of the buffer with
+    // 0xFE, and the game follows +0x48 as a pointer when it is nonzero.
+    memset(g_replayEntry, 0, sizeof(g_replayEntry));
+    memcpy(g_replayEntry, typeName, strnlen(typeName, 63));
+    *selected = (__int64)g_replayEntry;
+    if (clearMenus) {
+        unsigned char* menus = (unsigned char*)thisPtr;
+        for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) menus[kReplayUiFlagOffsets[i]] = 0;
+    }
+}
+
+static void EndPlacementReplayContext(PlacementReplayContext* ctx)
+{
+    if (!ctx || !ctx->active) return;
+    __int64 thisPtr = ctx->thisPtr;
+    uintptr_t exeBase = ctx->exeBase;
+    memcpy((void*)(thisPtr + CURSOR_X_OFFSET), ctx->savedCursor, sizeof(ctx->savedCursor));
+    memcpy((void*)(thisPtr + CURSOR_COPY_OFFSET), ctx->savedCopy, sizeof(ctx->savedCopy));
+    *(float*)(thisPtr + CURSOR_YAW_OFFSET) = ctx->savedYaw;
+    *(unsigned char*)(thisPtr + MIRROR_TOGGLE_OFFSET) = ctx->savedMirror;
+    *(__int64*)(thisPtr + SELECTED_ENTRY_OFFSET) = ctx->savedSelected;
+    if (ctx->saveMouseButtons) {
+        *(unsigned char*)(exeBase + LMB_HELD_RVA) = ctx->savedHeld;
+        *(unsigned char*)(exeBase + LMB_JUST_PRESSED_RVA) = ctx->savedPressed;
+    }
+    RoadSync_ClearHover();
+    *(unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET) = ctx->savedPickModes[0];
+    *(unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET) = ctx->savedPickModes[1];
+    if (ctx->clearMenus) {
+        unsigned char* menus = (unsigned char*)thisPtr;
+        for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) menus[kReplayUiFlagOffsets[i]] = ctx->savedMenus[i];
+    }
+    BuildMode_Write(ctx->savedMode);
+    RestorePlacementDeterminismGuard(exeBase, thisPtr, &ctx->detGuard);
+    RoadSync_RestoreAllManagersDragState(&ctx->dragGuard);
+    ctx->active = false;
+}
+
+static bool FinalizeRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, const char* typeName,
+                                    int roadsBefore, int pathsBefore)
+{
+    int newCount = 0;
+    float delta = 0.0f;
+    void* obj = PickMainNewObject(msg.x, msg.z, &newCount, &delta);
+    if (!obj) {
+        const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
+        Logf("republicmp  BUILD_SYNC: placement refused by the engine type=[%s] result=(%d,%d,%d)",
+             typeName, result[0], result[1], result[2]);
+        return false;
+    }
+    if (delta > MAIN_OBJECT_MAX_DELTA) {
+        // Something was built, but not where the sender's building
+        // is: no rotation for it, and no retry - a retry would build
+        // the helper objects again.
+        Logf("republicmp  BUILD_SYNC: placed type=[%s] objects=%d, but the nearest new object is %.3fm from the sender's - NOT verified, rotation not written",
+             typeName, newCount, delta);
+        return true;
+    }
+    *(float*)((char*)obj + OBJ_ROT_SIN_OFFSET) = msg.rotSin;
+    *(float*)((char*)obj + OBJ_ROT_COS_OFFSET) = msg.rotCos;
+    *(float*)((char*)obj + OBJ_ROT2_COS_OFFSET) = msg.rotCos;
+    *(float*)((char*)obj + OBJ_ROT2_SIN_OFFSET) = msg.rotSin;
+    *(float*)((char*)obj + OBJ_ROT3_NSIN_OFFSET) = -msg.rotSin;
+    *(float*)((char*)obj + OBJ_ROT3_COS_OFFSET) = msg.rotCos;
+    int roadsAdded = RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_ROAD) - roadsBefore;
+    float pos[3] = { msg.x, msg.y, msg.z };
+    RememberSelfConnected(pos, roadsAdded);
+    Logf("republicmp  BUILD_SYNC: placed type=[%s] objects=%d, main object delta to sender %.3fm, road segments %+d, footpath segments %+d",
+         typeName, newCount, delta, roadsAdded,
+         RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_PEDESTRIAN) - pathsBefore);
+    return true;
+}
+
 // Replays one placement through the engine's placement function with the
 // sender's inputs, then applies the sender's exact rotation to the main new
-// object. The local player's cursor/yaw/mirror are restored even if the call
-// throws. Returns true if a building was created.
+// object. Local cursor/yaw/mirror/pickModes/determinism state are restored even
+// if the call throws. Returns true if a building was created.
 static bool ApplyOneRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, int attempt)
 {
     if (!IsRemoteBuildingPlacementModAllowed(g_exeBase, msg.typeName)) {
@@ -723,36 +930,21 @@ static bool ApplyOneRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, in
     }
     bool placed = false;
     __try {
-        float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
-        float* cursorCopy = (float*)(thisPtr + CURSOR_COPY_OFFSET);
-        float* yaw = (float*)(thisPtr + CURSOR_YAW_OFFSET);
-        unsigned char* mirror = (unsigned char*)(thisPtr + MIRROR_TOGGLE_OFFSET);
-        float savedCursor[3] = { cursor[0], cursor[1], cursor[2] };
-        float savedCopy[3] = { cursorCopy[0], cursorCopy[1], cursorCopy[2] };
-        float savedYaw = *yaw;
-        unsigned char savedMirror = *mirror;
-
+        char typeName[64] = {};
+        strncpy_s(typeName, msg.typeName, _TRUNCATE);
+        PlacementReplayContext ctx = {};
         __try {
-            cursor[0] = cursorCopy[0] = msg.cursorX;
-            cursor[1] = cursorCopy[1] = msg.cursorY;
-            cursor[2] = cursorCopy[2] = msg.cursorZ;
-            *yaw = msg.cursorRot;
-            *mirror = msg.mirrored ? 1 : 0;
-
-            char typeName[64] = {};
-            strncpy_s(typeName, msg.typeName, _TRUNCATE);
-
             SnapshotBeforePlacement();
             int roadsBefore = RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_ROAD);
             int pathsBefore = RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_PEDESTRIAN);
+            BeginPlacementReplayContext((uintptr_t)g_exe, thisPtr, msg, typeName, false, false, &ctx);
 
-            BuildMode mine = BuildMode_Read();
             char theirsText[96], mineText[96];
             Logf("republicmp  BUILD_SYNC: applying type=[%s] cursor=(%.2f,%.2f,%.2f) cursorRot=%.4f mirrored=%d attempt %d/%d pay=%s (mine: %s)",
                  typeName, msg.cursorX, msg.cursorY, msg.cursorZ, msg.cursorRot, msg.mirrored,
                  attempt, BUILD_SYNC_MAX_APPLY_ATTEMPTS,
                  BuildMode_Describe(msg.mode, theirsText, sizeof(theirsText)),
-                 BuildMode_Describe(mine, mineText, sizeof(mineText)));
+                 BuildMode_Describe(ctx.savedMode, mineText, sizeof(mineText)));
 
             // The original (not the hook), so the placement is not sent back.
             // param_4/param_8 = 1 confirm the placement without a mouse click.
@@ -760,67 +952,20 @@ static bool ApplyOneRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, in
             LocalBuilds_BeginBuildingPlacement();
             TerrainSync_BeginForeignReplay();
             InterlockedIncrement(&g_applyingRemote);
-            // Built the way the sender chose; the local choice goes back after.
-            BuildMode_Write(msg.mode);
-            // The local player's selected menu entry must not leak into the
-            // replay - and the access-road routing reads it unchecked, so a
-            // player with nothing selected crashed it. A neutral entry named
-            // after the building stands in while the replay runs.
-            __int64* selected = (__int64*)(thisPtr + SELECTED_ENTRY_OFFSET);
-            __int64 savedSelected = *selected;
-            // Not strncpy_s: the debug CRT fills the rest of the buffer with
-            // 0xFE, and the game follows +0x48 as a pointer when it is nonzero.
-            memset(g_replayEntry, 0, sizeof(g_replayEntry));
-            memcpy(g_replayEntry, typeName, strnlen(typeName, 63));
-            *selected = (__int64)g_replayEntry;
-            // The same "camera-visible" edges as the sender's click (view_list_scope.h).
             bool scoped = ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
                                               msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN);
             __try {
                 g_origUniversal(thisPtr, typeName, 0, 1, msg.param5, 0xffffffff, 0, 1);
             } __finally {
                 if (scoped) ViewListScope_End();
-                *selected = savedSelected;
-                BuildMode_Write(mine);
                 InterlockedDecrement(&g_applyingRemote);
                 TerrainSync_EndForeignReplay();
                 LocalBuilds_EndBuildingPlacement();
             }
 
-            int newCount = 0;
-            float delta = 0.0f;
-            void* obj = PickMainNewObject(msg.x, msg.z, &newCount, &delta);
-            if (!obj) {
-                const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
-                Logf("republicmp  BUILD_SYNC: placement refused by the engine type=[%s] result=(%d,%d,%d)",
-                     typeName, result[0], result[1], result[2]);
-            } else if (delta > MAIN_OBJECT_MAX_DELTA) {
-                // Something was built, but not where the sender's building
-                // is: no rotation for it, and no retry - a retry would build
-                // the helper objects again.
-                placed = true;
-                Logf("republicmp  BUILD_SYNC: placed type=[%s] objects=%d, but the nearest new object is %.3fm from the sender's - NOT verified, rotation not written",
-                     typeName, newCount, delta);
-            } else {
-                placed = true;
-                *(float*)((char*)obj + OBJ_ROT_SIN_OFFSET) = msg.rotSin;
-                *(float*)((char*)obj + OBJ_ROT_COS_OFFSET) = msg.rotCos;
-                *(float*)((char*)obj + OBJ_ROT2_COS_OFFSET) = msg.rotCos;
-                *(float*)((char*)obj + OBJ_ROT2_SIN_OFFSET) = msg.rotSin;
-                *(float*)((char*)obj + OBJ_ROT3_NSIN_OFFSET) = -msg.rotSin;
-                *(float*)((char*)obj + OBJ_ROT3_COS_OFFSET) = msg.rotCos;
-                int roadsAdded = RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_ROAD) - roadsBefore;
-                float pos[3] = { msg.x, msg.y, msg.z };
-                RememberSelfConnected(pos, roadsAdded);
-                Logf("republicmp  BUILD_SYNC: placed type=[%s] objects=%d, main object delta to sender %.3fm, road segments %+d, footpath segments %+d",
-                     typeName, newCount, delta, roadsAdded,
-                     RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_PEDESTRIAN) - pathsBefore);
-            }
+            placed = FinalizeRemotePlacement(thisPtr, msg, typeName, roadsBefore, pathsBefore);
         } __finally {
-            cursor[0] = savedCursor[0]; cursor[1] = savedCursor[1]; cursor[2] = savedCursor[2];
-            cursorCopy[0] = savedCopy[0]; cursorCopy[1] = savedCopy[1]; cursorCopy[2] = savedCopy[2];
-            *yaw = savedYaw;
-            *mirror = savedMirror;
+            EndPlacementReplayContext(&ctx);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logf("republicmp  BUILD_SYNC: <exception applying remote placement>");
@@ -829,11 +974,14 @@ static bool ApplyOneRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, in
 }
 
 // The local building at `pos` (0.5 m in x/z, 1 m in y) with this type
-// category (-1 = any), nearest first; 0 if none.
+// category (-1 = any), nearest first (preferring active non-demolishing
+// buildings with +0xEA8 == 0 over demolishing ones); 0 if none.
 static __int64 FindBuildingAt(float x, float y, float z, int category)
 {
-    __int64 found = 0;
-    float bestD = 1e30f;
+    __int64 foundActive = 0;
+    float bestActiveD = 1e30f;
+    __int64 foundDemol = 0;
+    float bestDemolD = 1e30f;
     __try {
         const unsigned int kBeginRvas[2] = { VEC_BUILDINGS_BEGIN_RVA, VEC_CONSTRUCTIONS_BEGIN_RVA };
         const unsigned int kEndRvas[2]   = { VEC_BUILDINGS_END_RVA,   VEC_CONSTRUCTIONS_END_RVA };
@@ -850,13 +998,18 @@ static __int64 FindBuildingAt(float x, float y, float z, int category)
                 int cat = type ? *(int*)(type + TYPE_CATEGORY_OFFSET) : -1;
                 if (category >= 0 && cat != category) continue;
                 float d = dx * dx + dz * dz;
-                if (d < bestD) { bestD = d; found = b; }
+                if (*(const unsigned char*)(b + BLD_IS_DEMOLITION_SITE_OFFSET) == 0) {
+                    if (d < bestActiveD) { bestActiveD = d; foundActive = b; }
+                } else {
+                    if (d < bestDemolD) { bestDemolD = d; foundDemol = b; }
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        found = 0;
+        foundActive = 0;
+        foundDemol = 0;
     }
-    return found;
+    return foundActive ? foundActive : foundDemol;
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,13 +1319,22 @@ static void ApplyOneRemotePay(__int64 thisPtr, const BuildSyncMsg& msg)
 
 // Replays a remote demolition on the local building at the sender's
 // position. Returns false only if the replay threw; a building that is not
-// there (already gone) counts as done.
+// there (already gone) or already demolishing (!assignFromTool) counts as done.
 static bool ApplyOneRemoteDemolish(__int64 thisPtr, const BuildSyncMsg& msg)
 {
+    g_lastDemolishedBuilding = 0;
     __int64 found = FindBuildingAt(msg.x, msg.y, msg.z, msg.demolishCategory);
     if (!found) {
         Logf("republicmp  BUILD_SYNC: demolish at (%.2f,%.2f,%.2f) category=%d - no such building here (already gone), skipped",
              msg.x, msg.y, msg.z, msg.demolishCategory);
+        return true;
+    }
+
+    unsigned char alreadyDemolishing = 0;
+    if (SafeReadPod((const unsigned char*)(found + BLD_IS_DEMOLITION_SITE_OFFSET), &alreadyDemolishing) &&
+        alreadyDemolishing != 0 && !msg.assignFromTool) {
+        Logf("republicmp  [DEMOLISH] idempotent_skip bld=0x%llX at (%.2f,%.2f,%.2f) category=%d (+0xEA8=%u)",
+             (unsigned long long)found, msg.x, msg.y, msg.z, msg.demolishCategory, (unsigned)alreadyDemolishing);
         return true;
     }
 
@@ -1182,8 +1344,9 @@ static bool ApplyOneRemoteDemolish(__int64 thisPtr, const BuildSyncMsg& msg)
     InterlockedDecrement(&g_applyingRemote);
     TerrainSync_EndForeignReplay();
 
-    // Removed at once, or (realistic mode) turned into a demolition site
-    // that stays in the list until workers finish.
+    // DemolishBuilding (0x181190) marks +0xEA8=1 (+0xEAC=12.1f for immediate-delete
+    // blueprints/fields/no-stage objects, +0x761=1 for instant collapse, or realistic site);
+    // removal happens in RefreshSynchronizedBuildings (0x150420).
     bool stillListed = false;
     __try {
         const unsigned int kBeginRvas[2] = { VEC_BUILDINGS_BEGIN_RVA, VEC_CONSTRUCTIONS_BEGIN_RVA };
@@ -1196,12 +1359,15 @@ static bool ApplyOneRemoteDemolish(__int64 thisPtr, const BuildSyncMsg& msg)
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    Logf("republicmp  BUILD_SYNC: demolish at (%.2f,%.2f,%.2f) category=%d args=[%llx,%llx,%llx,%llx,%llx] eb1=%u shift=%u ctrl=%u %s",
+    if (ok && stillListed) {
+        g_lastDemolishedBuilding = found;
+    }
+    Logf("republicmp  BUILD_SYNC: demolish at (%.2f,%.2f,%.2f) category=%d args=[%llx,%llx,%llx,%llx,%llx] eb1=%u %s",
          msg.x, msg.y, msg.z, msg.demolishCategory,
          msg.demolishArgs[0] & 0xff, msg.demolishArgs[1] & 0xff, msg.demolishArgs[2] & 0xff,
          msg.demolishArgs[3] & 0xff, msg.demolishArgs[4] & 0xff,
-         msg.demolishEb1, msg.demolishShift, msg.demolishCtrl,
-         !ok ? "THREW" : stillListed ? "applied - building STILL in the list (demolition site?)" : "applied - building removed");
+         msg.demolishEb1,
+         !ok ? "THREW" : stillListed ? "applied - marked for demolition/collapse" : "applied - building removed");
     return ok;
 }
 
@@ -1221,76 +1387,6 @@ static bool ApplyOneRemoteDemolish(__int64 thisPtr, const BuildSyncMsg& msg)
 // its roads - the same outcome on every PC either way. No rotation is written
 // afterwards: every PC smooths the same yaw input alike.
 
-#define LMB_HELD_RVA 0xA9EF50         // byte: left mouse button held
-#define LMB_JUST_PRESSED_RVA 0xA9EF51 // byte: pressed this frame
-
-struct PlacementDeterminismGuard {
-    bool active;
-    float mouseRay[3];
-    float cameraEye[3];
-    unsigned char keys[INPUT_STATE_WITH_BUTTONS_BYTES];
-    uintptr_t netMgr[2];
-    float savedCurve[2];
-    float savedCurveAux[2];
-};
-
-// Isolates per-PC camera eye, world mouse ray (+0xF90), keyboard/mouse button state,
-// and road/pedestrian manager curve state during g_origUniversal so auto-road picking
-// (0x3E38B0 -> fcaf0) and modifier/mirror key queries behave identically on Host and Client.
-static void ApplyPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
-                                         float cx, float cy, float cz,
-                                         PlacementDeterminismGuard* saved)
-{
-    if (!saved || !exeBase || !thisPtr) return;
-    memset(saved, 0, sizeof(*saved));
-    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
-    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
-    unsigned char* keys = (unsigned char*)(exeBase + HUD_MOUSE_STATE_RVA);
-    memcpy(saved->mouseRay, ray, sizeof(saved->mouseRay));
-    memcpy(saved->cameraEye, eye, sizeof(saved->cameraEye));
-    memcpy(saved->keys, keys, sizeof(saved->keys));
-    ray[0] = cx;
-    ray[1] = cy;
-    ray[2] = cz;
-    eye[0] = cx;
-    eye[1] = cy + 100.0f;
-    eye[2] = cz;
-    memset(keys, 0, sizeof(saved->keys));
-    static const unsigned kMgrOffsets[2] = { WORLD_ROAD_MANAGER_OFFSET, WORLD_PED_MANAGER_OFFSET };
-    for (int i = 0; i < 2; ++i) {
-        uintptr_t mgrAddr = 0;
-        if (SafeReadPod((const void*)(thisPtr + kMgrOffsets[i]), &mgrAddr) &&
-            IsPointerLikeX64(static_cast<uint64_t>(mgrAddr))) {
-            float c0 = 0.0f;
-            float c1 = 0.0f;
-            if (SafeReadPod((const void*)(mgrAddr + NET_MGR_CURVE_OFFSET), &c0) &&
-                SafeReadPod((const void*)(mgrAddr + NET_MGR_CURVE_AUX_OFFSET), &c1)) {
-                saved->netMgr[i] = mgrAddr;
-                saved->savedCurve[i] = c0;
-                saved->savedCurveAux[i] = c1;
-                *(float*)(mgrAddr + NET_MGR_CURVE_OFFSET) = 0.0f;
-                *(float*)(mgrAddr + NET_MGR_CURVE_AUX_OFFSET) = 2.0f;
-            }
-        }
-    }
-    saved->active = true;
-}
-
-static void RestorePlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
-                                           const PlacementDeterminismGuard* saved)
-{
-    if (!saved || !saved->active || !exeBase || !thisPtr) return;
-    for (int i = 0; i < 2; ++i) {
-        if (saved->netMgr[i] != 0) {
-            *(float*)(saved->netMgr[i] + NET_MGR_CURVE_OFFSET) = saved->savedCurve[i];
-            *(float*)(saved->netMgr[i] + NET_MGR_CURVE_AUX_OFFSET) = saved->savedCurveAux[i];
-        }
-    }
-    memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
-    memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
-    memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
-}
-
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
 {
     if (!IsRemoteBuildingPlacementModAllowed(g_exeBase, msg.typeName)) {
@@ -1305,56 +1401,11 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
     __int64 thisPtr = GetPlacementManagerThisPtr();
     bool placed = false;
     __try {
-        float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
-        float* cursorCopy = (float*)(thisPtr + CURSOR_COPY_OFFSET);
-        float* yaw = (float*)(thisPtr + CURSOR_YAW_OFFSET);
-        unsigned char* mirror = (unsigned char*)(thisPtr + MIRROR_TOGGLE_OFFSET);
-        unsigned char* held = (unsigned char*)((uintptr_t)g_exe + LMB_HELD_RVA);
-        unsigned char* pressed = (unsigned char*)((uintptr_t)g_exe + LMB_JUST_PRESSED_RVA);
-        __int64* selected = (__int64*)(thisPtr + SELECTED_ENTRY_OFFSET);
-        float savedCursor[3] = { cursor[0], cursor[1], cursor[2] };
-        float savedCopy[3] = { cursorCopy[0], cursorCopy[1], cursorCopy[2] };
-        float savedYaw = *yaw;
-        unsigned char savedMirror = *mirror, savedHeld = *held, savedPressed = *pressed;
-        __int64 savedSelected = *selected;
-        // The clicking PC's pick modes (see BuildSyncMsg::pickModes).
-        unsigned char* pickModes[2] = {
-            (unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET),
-            (unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET)
-        };
-        unsigned char savedPickModes[2] = { *pickModes[0], *pickModes[1] };
-        // This PC's open menus would make the placement return at once
-        // (replay_menus.h); they read closed for the call.
-        unsigned char* menus = (unsigned char*)thisPtr;
-        unsigned char savedMenus[REPLAY_UI_FLAG_COUNT];
-        for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) savedMenus[i] = menus[kReplayUiFlagOffsets[i]];
-        BuildMode mine = BuildMode_Read();
-        PlacementDeterminismGuard detGuard = {};
         char typeName[64] = {};
         strncpy_s(typeName, msg.typeName, _TRUNCATE);
+        PlacementReplayContext ctx = {};
         __try {
-            ApplyPlacementDeterminismGuard((uintptr_t)g_exe, thisPtr,
-                                           msg.cursorX, msg.cursorY, msg.cursorZ, &detGuard);
-            cursor[0] = cursorCopy[0] = msg.cursorX;
-            cursor[1] = cursorCopy[1] = msg.cursorY;
-            cursor[2] = cursorCopy[2] = msg.cursorZ;
-            *yaw = msg.cursorRot;
-            *mirror = msg.mirrored ? 1 : 0;
-            *held = 0;
-            *pressed = 0;
-            // Clear hover BEFORE writing *pickModes[1] because HoverGlobals_Clear zeroes
-            // 0xA2E658 (which aliases WORLD_PICK_MODE_B_OFFSET = WORLD_RVA + 0xF738).
-            RoadSync_ClearHover();
-            *pickModes[0] = (msg.pickModes & 1) ? 1 : 0;
-            *pickModes[1] = (msg.pickModes & 2) ? 1 : 0;
-            BuildMode mode = msg.mode;
-            if (mode.rub == 0 && mode.usd == 0 && mode.b00 > 0)
-                mode.b00 = -mode.b00;
-            BuildMode_Write(mode);
-            memset(g_replayEntry, 0, sizeof(g_replayEntry));
-            memcpy(g_replayEntry, typeName, strnlen(typeName, 63));
-            *selected = (__int64)g_replayEntry;
-            for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) menus[kReplayUiFlagOffsets[i]] = 0;
+            BeginPlacementReplayContext((uintptr_t)g_exe, thisPtr, msg, typeName, true, true, &ctx);
             SnapshotBeforePlacement();
             bool scoped = ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
                                               msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN);
@@ -1363,6 +1414,7 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
             }
             LocalBuilds_BeginBuildingPlacement();
             InterlockedIncrement(&g_applyingRemote);
+            unsigned char* pressed = (unsigned char*)((uintptr_t)g_exe + LMB_JUST_PRESSED_RVA);
             const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
             int clickResult[3] = { 0, 0, 0 };
             int newCount = 0;
@@ -1400,18 +1452,7 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
                  withRoads ? "placed by the click frame" : placed ? "placed by the replay call, without access roads" : "refused by the engine",
                  newCount, clickResult[0], clickResult[1], clickResult[2], result[0], result[1], result[2], made);
         } __finally {
-            cursor[0] = savedCursor[0]; cursor[1] = savedCursor[1]; cursor[2] = savedCursor[2];
-            cursorCopy[0] = savedCopy[0]; cursorCopy[1] = savedCopy[1]; cursorCopy[2] = savedCopy[2];
-            *yaw = savedYaw;
-            *mirror = savedMirror;
-            *held = savedHeld;
-            *pressed = savedPressed;
-            *selected = savedSelected;
-            *pickModes[0] = savedPickModes[0];
-            *pickModes[1] = savedPickModes[1];
-            for (int i = 0; i < REPLAY_UI_FLAG_COUNT; i++) menus[kReplayUiFlagOffsets[i]] = savedMenus[i];
-            BuildMode_Write(mine);
-            RestorePlacementDeterminismGuard((uintptr_t)g_exe, thisPtr, &detGuard);
+            EndPlacementReplayContext(&ctx);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logf("republicmp  BUILD_SYNC: <exception making a placement command>");
@@ -1540,14 +1581,14 @@ void BuildSync_Tick()
             g_pending.erase(g_pending.begin());
             continue;
         }
-        // Everything else stays queued (in order) while the placement
-        // function is blocked.
-        if (PlacementGuardBusy(thisPtr)) break;
         if (p.msg.kind == BUILD_SYNC_KIND_DEMOLISH) {
             ApplyOneRemoteDemolish(thisPtr, p.msg);
             g_pending.erase(g_pending.begin());
             continue;
         }
+        // Everything else stays queued (in order) while the placement
+        // function is blocked.
+        if (PlacementGuardBusy(thisPtr)) break;
         if (p.msg.kind == BUILD_SYNC_KIND_ACCESS_ROAD) {
             // Not into a manager the local player is dragging with.
             if (LocalBuilds_IsToolDragActive()) break;

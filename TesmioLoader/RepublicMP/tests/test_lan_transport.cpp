@@ -9,8 +9,10 @@
 
 #include "test_harness.h"
 #include "../transport/network.h"
+#include "../transport/steam_gns_abi.h"
 #include "../lockstep/lockstep_net.h"
 #include "../third_party/miniz/miniz.h"
+#include <deque>
 #include <mutex>
 #include <regex>
 
@@ -1467,12 +1469,12 @@ bool SubTest_V1817_SteamP2PBulkModeAndAckPacing()
     SteamP2P_SetBulkMode(sTransfer, true);
     SteamP2P_SetBulkMode(sLockstep, true);
     TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 65536u, &pumpMax));
-    TEST_CHECK(chunk == 65536u && qCap == 2097152 && sendType == 3 && pumpMax == 256);
+    TEST_CHECK(chunk == 16384u && qCap == 524288 && sendType == 2 && pumpMax == 256);
     TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 1024u, &pumpMax));
-    TEST_CHECK(sendType == 3 && pumpMax == 256);
-    // Small chunks (< 1024 bytes) & 8-byte ACKs MUST NOT incur k_EP2PSendReliableWithBuffering (Nagle)!
+    TEST_CHECK(sendType == 2 && pumpMax == 256);
+    // Legacy ISteamNetworking005 MUST NEVER use k_EP2PSendReliableWithBuffering (3)!
     TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 1023u, &pumpMax));
-    TEST_CHECK(chunk == 65536u && qCap == 2097152 && sendType == 2 && pumpMax == 256);
+    TEST_CHECK(chunk == 16384u && qCap == 524288 && sendType == 2 && pumpMax == 256);
     TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sTransfer, &chunk, &qCap, &sendType, 8u, &pumpMax));
     TEST_CHECK(sendType == 2 && pumpMax == 256);
     // Port 5560 Lockstep remains completely immune!
@@ -1520,7 +1522,7 @@ bool SubTest_V1817_SteamP2PBulkModeAndAckPacing()
         int stAck = 0, stBulk = 0, pm = 0;
         const bool ok1 = SteamP2P_GetEffectiveSendPolicyForTest(ctx->sock, &c, &q, &stAck, 8u, &pm);
         const bool ok2 = SteamP2P_GetEffectiveSendPolicyForTest(ctx->sock, nullptr, nullptr, &stBulk, 65536u, nullptr);
-        ctx->policyOk = ok1 && ok2 && (c == 65536u) && (q == 2097152) && (stAck == 2) && (stBulk == 3) && (pm == 256);
+        ctx->policyOk = ok1 && ok2 && (c == 16384u) && (q == 524288) && (stAck == 2) && (stBulk == 2) && (pm == 256);
     };
     // Sending final ACK fails (no steam_api64.dll in test runner), exercising ScopedSteamBulkMode error teardown!
     TEST_CHECK(!NetworkReceiveFileAckPaced(sTransfer, steamRecvPath.string().c_str(), probeCb, &probeCtx, nullptr));
@@ -2916,9 +2918,9 @@ bool SubTest_NetAudit_AckPacingAndSteamP2P()
         SteamP2P_SetBulkMode(sA.s, true);
         SteamP2P_SetBulkMode(stale, false); // Stale ABA handle MUST NOT turn off sA!
         TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
-        TEST_CHECK(chunk == 65536u && qCap == 2097152 && sendType == 3 && pumpMax == 256);
+        TEST_CHECK(chunk == 16384u && qCap == 524288 && sendType == 2 && pumpMax == 256);
 
-        // (b) 65536 + 500 multi-chunk split: 65536 B buffered (3), 500 B tail non-buffered (2)
+        // (b) Legacy never switches to WithBuffering (3) for either large or small payloads
         TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 500u, &pumpMax));
         TEST_CHECK(sendType == 2 && pumpMax == 256);
 
@@ -2929,8 +2931,8 @@ bool SubTest_NetAudit_AckPacingAndSteamP2P()
         TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
 
         logs.Clear();
-        SteamP2P_SetBulkMode(sA.s, false); // Final-chunk flush policy switches sA to sendType=2 & emits summary
-        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\b)"));
+        SteamP2P_SetBulkMode(sA.s, false); // Final-chunk flush policy clears bulk & emits summary
+        TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\b.*\bmode=legacy\b)"));
         TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
         TEST_CHECK(sendType == 2 && pumpMax == 256); // sB still holds channel 5556 at 256!
 
@@ -2962,11 +2964,390 @@ bool SubTest_NetAudit_AckPacingAndSteamP2P()
         // (e) SteamP2P_Shutdown clearing bulk flags
         SteamP2P_SetBulkMode(sA.s, true);
         TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
-        TEST_CHECK(sendType == 3 && pumpMax == 256);
+        TEST_CHECK(chunk == 16384u && qCap == 524288 && sendType == 2 && pumpMax == 256);
         SteamP2P_SimulateShutdownBulkClearForTest();
         TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(sA.s, &chunk, &qCap, &sendType, 65536u, &pumpMax));
         TEST_CHECK(chunk == 16384u && qCap == 262144 && sendType == 2 && pumpMax == 64);
     }
+    return true;
+}
+
+struct MockGnsMessage {
+    steam_gns::SteamNetworkingMessage_t msg;
+    std::vector<uint8_t> storage;
+    std::atomic<int>* liveCounter;
+};
+
+struct MockGnsHub {
+    std::mutex mu;
+    std::deque<MockGnsMessage*> q1001To1002;
+    std::deque<MockGnsMessage*> q1002To1001;
+    std::atomic<int> liveMsgs{0};
+    std::atomic<int> limitExceededHits{0};
+    int32_t sendBufSize = 0;
+    int32_t recvBufSize = 0;
+    int32_t sendRateMin = 0;
+    int32_t sendRateMax = 0;
+    int32_t nagleTime = -1;
+    int32_t iceEnable = 0;
+    void* statusCb = nullptr;
+    steam_gns::HSteamListenSocket listenSock = 0;
+    bool accepted = false;
+    bool conn1Closed = false;
+    bool conn2Closed = false;
+    bool simulateConnectFail = false;
+    size_t maxQueueBytesPerDir = 1024u * 1024u;
+};
+
+static MockGnsHub* g_mockGnsHub = nullptr;
+
+static void MockGns_ReleaseMsg(steam_gns::SteamNetworkingMessage_t* pMsg)
+{
+    if (!pMsg) return;
+    MockGnsMessage* box = reinterpret_cast<MockGnsMessage*>(pMsg);
+    if (box->liveCounter) {
+        box->liveCounter->fetch_sub(1);
+    }
+    delete box;
+}
+
+static size_t MockGns_QueueBytes(const std::deque<MockGnsMessage*>& q)
+{
+    size_t total = 0;
+    for (const MockGnsMessage* m : q) {
+        if (m) total += m->storage.size();
+    }
+    return total;
+}
+
+static void MockGns_DrainQueue(std::deque<MockGnsMessage*>& q)
+{
+    while (!q.empty()) {
+        MockGnsMessage* m = q.front();
+        q.pop_front();
+        if (m) MockGns_ReleaseMsg(&m->msg);
+    }
+}
+
+static steam_gns::HSteamListenSocket MockSockets_CreateListenSocketP2P(void*, int port, int, const void*)
+{
+    if (!g_mockGnsHub || port <= 0) return steam_gns::kInvalidListenSocket;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    g_mockGnsHub->listenSock = static_cast<steam_gns::HSteamListenSocket>(700 + port);
+    return g_mockGnsHub->listenSock;
+}
+
+static steam_gns::HSteamNetConnection MockSockets_ConnectP2P(void*, const steam_gns::SteamNetworkingIdentity&, int, int, const void*)
+{
+    if (!g_mockGnsHub) return steam_gns::kInvalidConnection;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    return g_mockGnsHub->simulateConnectFail ? steam_gns::kInvalidConnection : 2001u;
+}
+
+static int32_t MockSockets_AcceptConnection(void*, steam_gns::HSteamNetConnection)
+{
+    if (!g_mockGnsHub) return 2;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    g_mockGnsHub->accepted = true;
+    return steam_gns::kEResultOK;
+}
+
+static bool MockSockets_CloseConnection(void*, steam_gns::HSteamNetConnection hConn, int, const char*, bool)
+{
+    if (!g_mockGnsHub) return false;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    if (hConn == 1001u) g_mockGnsHub->conn1Closed = true;
+    if (hConn == 1002u) g_mockGnsHub->conn2Closed = true;
+    return true;
+}
+
+static bool MockSockets_CloseListenSocket(void*, steam_gns::HSteamListenSocket)
+{
+    if (!g_mockGnsHub) return false;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    g_mockGnsHub->listenSock = 0;
+    return true;
+}
+
+static int32_t MockSockets_SendMessageToConnection(void*, steam_gns::HSteamNetConnection hConn,
+                                                   const void* pData, uint32_t cbData, int, int64_t*)
+{
+    if (!g_mockGnsHub || (!pData && cbData > 0)) return 2;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    std::deque<MockGnsMessage*>& dstQ = (hConn == 1001u) ? g_mockGnsHub->q1001To1002 : g_mockGnsHub->q1002To1001;
+    if (MockGns_QueueBytes(dstQ) + cbData > g_mockGnsHub->maxQueueBytesPerDir) {
+        g_mockGnsHub->limitExceededHits.fetch_add(1);
+        return steam_gns::kEResultLimitExceeded;
+    }
+    MockGnsMessage* box = new MockGnsMessage();
+    box->msg = {};
+    box->storage.assign(static_cast<const uint8_t*>(pData), static_cast<const uint8_t*>(pData) + cbData);
+    box->msg.m_pData = box->storage.empty() ? nullptr : box->storage.data();
+    box->msg.m_cbSize = static_cast<int32_t>(cbData);
+    box->msg.m_conn = (hConn == 1001u) ? 1002u : 1001u;
+    box->msg.m_pfnRelease = &MockGns_ReleaseMsg;
+    box->liveCounter = &g_mockGnsHub->liveMsgs;
+    g_mockGnsHub->liveMsgs.fetch_add(1);
+    dstQ.push_back(box);
+    return steam_gns::kEResultOK;
+}
+
+static int32_t MockSockets_FlushMessagesOnConnection(void*, steam_gns::HSteamNetConnection)
+{
+    return steam_gns::kEResultOK;
+}
+
+static int MockSockets_ReceiveMessagesOnConnection(void*, steam_gns::HSteamNetConnection hConn,
+                                                   steam_gns::SteamNetworkingMessage_t** ppOut, int nMax)
+{
+    if (!g_mockGnsHub || !ppOut || nMax <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    std::deque<MockGnsMessage*>& srcQ = (hConn == 1002u) ? g_mockGnsHub->q1001To1002 : g_mockGnsHub->q1002To1001;
+    int got = 0;
+    while (got < nMax && !srcQ.empty()) {
+        ppOut[got++] = &srcQ.front()->msg;
+        srcQ.pop_front();
+    }
+    return got;
+}
+
+static bool MockSockets_GetConnectionInfo(void*, steam_gns::HSteamNetConnection hConn, steam_gns::SteamNetConnectionInfo_t* pInfo)
+{
+    if (!g_mockGnsHub || !pInfo) return false;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    memset(pInfo, 0, sizeof(*pInfo));
+    const bool closed = (hConn == 1001u) ? g_mockGnsHub->conn1Closed : g_mockGnsHub->conn2Closed;
+    pInfo->m_eState = closed ? steam_gns::kConnState_ClosedByPeer : steam_gns::kConnState_Connected;
+    return true;
+}
+
+static int32_t MockSockets_GetConnectionRealTimeStatus(void*, steam_gns::HSteamNetConnection hConn,
+                                                       steam_gns::SteamNetConnectionRealTimeStatus_t* pStatus, int, void*)
+{
+    if (!g_mockGnsHub || !pStatus) return 2;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    memset(pStatus, 0, sizeof(*pStatus));
+    const std::deque<MockGnsMessage*>& outQ = (hConn == 1001u) ? g_mockGnsHub->q1001To1002 : g_mockGnsHub->q1002To1001;
+    const bool closed = (hConn == 1001u) ? g_mockGnsHub->conn1Closed : g_mockGnsHub->conn2Closed;
+    pStatus->m_eState = closed ? steam_gns::kConnState_ClosedByPeer : steam_gns::kConnState_Connected;
+    pStatus->m_nPing = 25;
+    pStatus->m_nSendRateBytesPerSecond = 32 * 1024 * 1024;
+    pStatus->m_cbPendingReliable = static_cast<int32_t>(MockGns_QueueBytes(outQ));
+    return steam_gns::kEResultOK;
+}
+
+static void MockSockets_RunCallbacks(void*) {}
+
+static steam_gns::ESteamNetworkingAvailability MockUtils_GetRelayNetworkStatus(void*, steam_gns::SteamRelayNetworkStatus_t* pDetails)
+{
+    if (pDetails) {
+        memset(pDetails, 0, sizeof(*pDetails));
+        pDetails->m_eAvail = steam_gns::kAvail_Current;
+    }
+    return steam_gns::kAvail_Current;
+}
+
+static bool MockUtils_CheckPingDataUpToDate(void*, float) { return true; }
+static steam_gns::SteamNetworkingMicroseconds MockUtils_GetLocalTimestamp(void*) { return 1234567LL; }
+
+static bool MockUtils_SetConfigValue(void*, int32_t eVal, int32_t, intptr_t, int32_t eType, const void* pArg)
+{
+    if (!g_mockGnsHub || !pArg) return false;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    if (eType == steam_gns::kConfigType_Int32) {
+        const int32_t v = *reinterpret_cast<const int32_t*>(pArg);
+        if (eVal == steam_gns::kConfig_SendBufferSize) g_mockGnsHub->sendBufSize = v;
+        else if (eVal == steam_gns::kConfig_RecvBufferSize) g_mockGnsHub->recvBufSize = v;
+        else if (eVal == steam_gns::kConfig_SendRateMin) g_mockGnsHub->sendRateMin = v;
+        else if (eVal == steam_gns::kConfig_SendRateMax) g_mockGnsHub->sendRateMax = v;
+        else if (eVal == steam_gns::kConfig_NagleTime) g_mockGnsHub->nagleTime = v;
+        else if (eVal == steam_gns::kConfig_P2P_Transport_ICE_Enable) g_mockGnsHub->iceEnable = v;
+    } else if (eType == steam_gns::kConfigType_Ptr && eVal == steam_gns::kConfig_Callback_ConnectionStatusChanged) {
+        g_mockGnsHub->statusCb = *reinterpret_cast<void* const*>(pArg);
+    }
+    return true;
+}
+
+static int32_t MockUtils_GetConfigValue(void*, int32_t eVal, int32_t, intptr_t, int32_t* pOutType, void* pRes, size_t* cbRes)
+{
+    if (!g_mockGnsHub || !pRes || !cbRes || *cbRes < sizeof(int32_t)) return 2;
+    std::lock_guard<std::mutex> lk(g_mockGnsHub->mu);
+    if (pOutType) *pOutType = steam_gns::kConfigType_Int32;
+    *cbRes = sizeof(int32_t);
+    if (eVal == steam_gns::kConfig_SendRateMax) {
+        *reinterpret_cast<int32_t*>(pRes) = g_mockGnsHub->sendRateMax;
+        return steam_gns::kEResultOK;
+    }
+    return 2;
+}
+
+struct MockGnsSocketsIface {
+    void** vptr;
+    void* vtbl[47];
+    MockGnsSocketsIface() : vptr(vtbl)
+    {
+        memset(vtbl, 0, sizeof(vtbl));
+        vtbl[2] = reinterpret_cast<void*>(&MockSockets_CreateListenSocketP2P);
+        vtbl[3] = reinterpret_cast<void*>(&MockSockets_ConnectP2P);
+        vtbl[4] = reinterpret_cast<void*>(&MockSockets_AcceptConnection);
+        vtbl[5] = reinterpret_cast<void*>(&MockSockets_CloseConnection);
+        vtbl[6] = reinterpret_cast<void*>(&MockSockets_CloseListenSocket);
+        vtbl[11] = reinterpret_cast<void*>(&MockSockets_SendMessageToConnection);
+        vtbl[13] = reinterpret_cast<void*>(&MockSockets_FlushMessagesOnConnection);
+        vtbl[14] = reinterpret_cast<void*>(&MockSockets_ReceiveMessagesOnConnection);
+        vtbl[15] = reinterpret_cast<void*>(&MockSockets_GetConnectionInfo);
+        vtbl[16] = reinterpret_cast<void*>(&MockSockets_GetConnectionRealTimeStatus);
+        vtbl[41] = reinterpret_cast<void*>(&MockSockets_RunCallbacks);
+    }
+};
+
+struct MockGnsUtilsIface {
+    void** vptr;
+    void* vtbl[25];
+    MockGnsUtilsIface() : vptr(vtbl)
+    {
+        memset(vtbl, 0, sizeof(vtbl));
+        vtbl[1] = reinterpret_cast<void*>(&MockUtils_GetRelayNetworkStatus);
+        vtbl[7] = reinterpret_cast<void*>(&MockUtils_CheckPingDataUpToDate);
+        vtbl[12] = reinterpret_cast<void*>(&MockUtils_GetLocalTimestamp);
+        vtbl[16] = reinterpret_cast<void*>(&MockUtils_SetConfigValue);
+        vtbl[17] = reinterpret_cast<void*>(&MockUtils_GetConfigValue);
+    }
+};
+
+static bool SubTest_V1818_SteamGnsSocketsAndAckWindow()
+{
+    MockGnsHub hub;
+    g_mockGnsHub = &hub;
+    MockGnsSocketsIface mockSockets;
+    MockGnsUtilsIface mockUtils;
+    struct MockCleanup {
+        MockGnsHub* h;
+        ~MockCleanup()
+        {
+            SteamP2P_SetMockGnsForTest(nullptr, nullptr);
+            std::lock_guard<std::mutex> lk(h->mu);
+            MockGns_DrainQueue(h->q1001To1002);
+            MockGns_DrainQueue(h->q1002To1001);
+            g_mockGnsHub = nullptr;
+        }
+    } guard{ &hub };
+
+    SteamP2P_SetMockGnsForTest(&mockSockets, &mockUtils);
+    TEST_CHECK(hub.sendBufSize == 16 * 1024 * 1024);
+    TEST_CHECK(hub.recvBufSize == 16 * 1024 * 1024);
+    TEST_CHECK(hub.sendRateMin == 2 * 1024 * 1024);
+    TEST_CHECK(hub.sendRateMax == 32 * 1024 * 1024);
+    TEST_CHECK(hub.nagleTime == 0);
+    TEST_CHECK(hub.iceEnable == steam_gns::kIceEnable_All);
+    TEST_CHECK(hub.statusCb != nullptr);
+
+    // 1. GNS policy on 5556 vs 5560 & listen/accept/connect handshake
+    SteamP2P_PrepareAccept(SAVE_SYNC_PORT);
+    TEST_CHECK(hub.listenSock == static_cast<steam_gns::HSteamListenSocket>(700 + SAVE_SYNC_PORT));
+
+    steam_gns::SteamNetConnectionStatusChangedCallback_t cbConnecting = {};
+    cbConnecting.m_hConn = 3001u;
+    cbConnecting.m_info.m_hListenSocket = hub.listenSock;
+    cbConnecting.m_info.m_identityRemote.SetSteamID64(76561198000018181ULL);
+    cbConnecting.m_info.m_eState = steam_gns::kConnState_Connecting;
+    SteamP2P_InvokeGnsStatusCbForTest(&cbConnecting);
+    TEST_CHECK(hub.accepted);
+
+    SOCKET acceptedSock = SteamP2P_TryAcceptOne(SAVE_SYNC_PORT, 5000u);
+    TEST_CHECK(acceptedSock != INVALID_SOCKET);
+    TEST_CHECK(SteamP2P_IsSteamSocket(acceptedSock) && SteamP2P_IsGnsSocket(acceptedSock));
+    SteamP2P_CloseSocket(acceptedSock);
+
+    // ConnectP2P failure cleanly returns INVALID_SOCKET without crashing
+    hub.simulateConnectFail = true;
+    TEST_CHECK(SteamP2P_Connect(76561198000018181ULL, SAVE_SYNC_PORT, 200u, 500u, nullptr) == INVALID_SOCKET);
+    hub.simulateConnectFail = false;
+
+    SOCKET connSock = SteamP2P_Connect(76561198000018181ULL, SAVE_SYNC_PORT, 2000u, 5000u, nullptr);
+    TEST_CHECK(connSock != INVALID_SOCKET && SteamP2P_IsGnsSocket(connSock));
+    SteamP2P_CloseSocket(connSock);
+
+    // 2. GNS bulk policy vs Lockstep 5560
+    ScopedSteamTestSocket gnsSender, gnsReceiver, gnsLock;
+    gnsSender.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018182ULL, SAVE_SYNC_PORT, 1001u, 10000u, true);
+    gnsReceiver.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018183ULL, SAVE_SYNC_PORT, 1002u, 10000u, true);
+    gnsLock.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018184ULL, LOCKSTEP_PORT, 1003u, 10000u, true);
+    TEST_CHECK(gnsSender.s != INVALID_SOCKET && gnsReceiver.s != INVALID_SOCKET && gnsLock.s != INVALID_SOCKET);
+    TEST_CHECK(SteamP2P_IsGnsSocket(gnsSender.s) && SteamP2P_IsGnsSocket(gnsReceiver.s));
+
+    uint32_t chunk = 0;
+    int32_t qCap = 0;
+    int sendType = 0, pumpMax = 0;
+    SteamP2P_SetBulkMode(gnsSender.s, true);
+    SteamP2P_SetBulkMode(gnsLock.s, true);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(gnsSender.s, &chunk, &qCap, &sendType, 262144u, &pumpMax));
+    TEST_CHECK(chunk == 262144u && qCap == 8388608 && sendType == steam_gns::kSend_ReliableNoNagle && pumpMax == 256);
+    TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(gnsLock.s, &chunk, &qCap, &sendType, 262144u, &pumpMax));
+    TEST_CHECK(chunk == 65536u && qCap == 524288 && sendType == steam_gns::kSend_ReliableNoNagle && pumpMax == 64);
+    SteamP2P_SetBulkMode(gnsSender.s, false);
+
+    // 3. Full 5 MB ACK-paced transfer over mock GNS with kEResultLimitExceeded backpressure + zero message leaks
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(g_mockBaseDir) / "v1818_gns_5mb";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } dirGuard{ root };
+
+    const fs::path srcPath = root / "src5mb.bin";
+    const fs::path dstPath = root / "dst5mb.bin";
+    const auto payload = MakeDeterministicPattern(5u * 1024u * 1024u + 137u, 0x818u);
+    TEST_CHECK(WriteBytesFile(srcPath, payload));
+
+    LogCaptureGuard logs;
+    bool sendOk = false, recvOk = false;
+    std::thread rxTh([&]() {
+        recvOk = NetworkReceiveFileAckPaced(gnsReceiver.s, dstPath.string().c_str(), nullptr, nullptr, nullptr);
+    });
+    sendOk = NetworkSendFileAckPaced(gnsSender.s, srcPath.string().c_str(), nullptr, nullptr, nullptr);
+    rxTh.join();
+
+    TEST_CHECK(sendOk && recvOk);
+    std::vector<uint8_t> got;
+    TEST_CHECK(ReadBytesFile(dstPath, got) && got == payload);
+    TEST_CHECK(hub.liveMsgs.load() == 0);
+    TEST_CHECK(hub.limitExceededHits.load() > 0);
+    TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=SteamP2P\b.*\bwindow=4194304\b.*\bok=1\s+err=none)"));
+    TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+steam_p2p_summary\s+ch=5556\b.*\bmode=gns\b)"));
+
+    // 4. Legacy Steam socket without override defaults to 1 MB window (not 4 MB)
+    logs.Clear();
+    ScopedSteamTestSocket legacyFail;
+    legacyFail.s = SteamP2P_CreateTestSocketForTest(76561198000018185ULL, SAVE_SYNC_PORT, 950u, 500u, true);
+    TEST_CHECK(legacyFail.s != INVALID_SOCKET);
+    TEST_CHECK(!SteamP2P_IsGnsSocket(legacyFail.s));
+    TEST_CHECK(!NetworkSendFileAckPaced(legacyFail.s, srcPath.string().c_str(), nullptr, nullptr, nullptr));
+    TEST_CHECK(logs.HasRegex(R"(\[NET_BULK\]\s+dir=SEND\s+transport=SteamP2P\b.*\bwindow=1048576\b.*\bok=0\b)"));
+
+    // 5. Status callback ClosedByPeer wakes blocked NetworkRecvExact immediately
+    ScopedSteamTestSocket gnsClosed;
+    gnsClosed.s = SteamP2P_CreateTestGnsSocketForTest(76561198000018186ULL, SAVE_SYNC_PORT, 1004u, 5000u, true);
+    std::thread closeTh([&]() {
+        Sleep(25);
+        steam_gns::SteamNetConnectionStatusChangedCallback_t cbClose = {};
+        cbClose.m_hConn = 1004u;
+        cbClose.m_info.m_eState = steam_gns::kConnState_ClosedByPeer;
+        cbClose.m_info.m_eEndReason = 1000;
+        SteamP2P_InvokeGnsStatusCbForTest(&cbClose);
+    });
+    uint8_t buf[16] = {};
+    const ULONGLONG t0 = GetTickCount64();
+    const bool closedRecv = NetworkRecvExact(gnsClosed.s, buf, sizeof(buf));
+    const ULONGLONG tDt = GetTickCount64() - t0;
+    closeTh.join();
+    TEST_CHECK(!closedRecv && tDt < 1000ULL);
+
+    SteamP2P_SetMockGnsForTest(nullptr, nullptr);
+    TEST_CHECK(hub.statusCb == nullptr);
     return true;
 }
 
@@ -2993,5 +3374,9 @@ bool SubTest_V1817_SaveDeltaAndSteamP2PBulk()
     printf("    [V1817-4: SteamP2P Bulk Policy (5556 vs 5560, Small-Chunk ACKs, Receiver Pump) & 4MB Default Window] ...\n");
     fflush(stdout);
     if (!SubTest_V1817_SteamP2PBulkModeAndAckPacing()) return false;
+
+    printf("    [V1818-GNS: SteamNetworkingSockets012 / Utils004 Transport, Backpressure & 1MB Legacy Window] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1818_SteamGnsSocketsAndAckWindow()) return false;
     return true;
 }

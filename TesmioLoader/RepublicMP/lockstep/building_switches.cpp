@@ -31,6 +31,13 @@
 #define MAX_WORDS 60
 #define NAME_AT 0x114        // a building's name (0x40 characters): text, never heap links
 #define NAME_END (0x114 + 0x80)
+#ifndef BLD_IS_DEMOLITION_SITE_OFFSET
+#define BLD_IS_DEMOLITION_SITE_OFFSET 0xEA8u
+#endif
+#ifndef BLD_CANCEL_DEMOLISH_OFFSET
+#define BLD_CANCEL_DEMOLISH_OFFSET 0xEB0u
+#endif
+static constexpr unsigned kCancelDemolishEb1Mask = 0x0000FF00u; // byte +0xEB1 owned by DemolishHook
 
 enum { KIND_BUILDING = 0, KIND_SLOT = 1, KIND_WORLD = 2, KIND_MANUAL_BUY = 3, KIND_UNIV_RESEARCH = 4, KIND_AUTO_BUY = 5 };
 static const char* const kKindText[6] = {
@@ -46,16 +53,17 @@ static const unsigned kRegionEach[4] = { SLOT_BYTES, 0x10, 0x10, 4 };
 struct WorldRange {
     unsigned at, size;
 };
-static const WorldRange kWorldRanges[] = { { 0xB20, 0x10 }, { 0xB30, 4 }, { 0xC838, 4 } };
+static const WorldRange kWorldRanges[] = { { 0xB20, 0x10 }, { 0xB30, 2 }, { 0xC838, 4 } };
 
 // Building words that are this PC's view (camera visibility and distance,
-// animation phase, ambience timer, piece index, the window's cost display)
+// animation phase, ambience timer, piece index, the window's cost display,
+// demolition/collapse state +0x760..+0x847 and +0xEA8..+0xEAF)
 // or std::vector headers / heap pointers inside BUILDING (from ~BUILDING at 164bb0):
 // never a setting.
 static const WorldRange kViewWords[] = {
-    { 0x5B8, 0x20 },  { 0x5E0, 0x18 },  { 0x600, 8 },     { 0x610, 0x150 }, { 0x848, 0x68 },
-    { 0x970, 0x78 },  { 0x9F8, 0x240 },
-    { 0xC70, 0x68 },  { 0xD38, 0xC4 },  { 0xE60, 0x48 },  { 0xEE0, 0x30 },
+    { 0x5B8, 0x20 },  { 0x5E0, 0x18 },  { 0x600, 8 },     { 0x610, 0x150 }, { 0x760, 0xE8 },
+    { 0x848, 0x68 },  { 0x970, 0x78 },  { 0x9F8, 0x240 },
+    { 0xC70, 0x68 },  { 0xD38, 0xC4 },  { 0xE60, 0x48 },  { 0xEA8, 8 },     { 0xEE0, 0x30 },
     { 0xF18, 0xB0 },  { 0xFCC, 0x54 },  { 0x1030, 0x18 }, { 0x1090, 0x18 }, { 0x10C8, 0x18 },
     { 0x1140, 0x18 }, { 0x1158, 8 },    { 0x1168, 0x30 }, { 0x11D8, 0x18 },
     { 0x1238, 0x30 }, { 0x1308, 8 },    { 0x1320, 0x18 }, { 0x1344, 4 },    { 0x137C, 4 },
@@ -142,6 +150,14 @@ static unsigned long long g_snapshotCount = 0;
 static unsigned long long g_mismatchCopyCount = 0;
 static std::vector<bool> g_noiseBuilding, g_noiseSlot[4], g_noiseWorld;
 static int g_noiseLogged = 0, g_heapLogged = 0, g_leftLogged = 0;
+static __int64 g_lastCancelDemolishBld = 0;
+
+__int64 BuildingSwitches_TakeLastCancelDemolishTarget()
+{
+    __int64 target = g_lastCancelDemolishBld;
+    g_lastCancelDemolishBld = 0;
+    return target;
+}
 
 // A building's category (type +0x360), for the log.
 static int Category(U64 building)
@@ -459,6 +475,10 @@ static bool CompareChangedRange(const Range& r, bool click)
         unsigned wa = *(const unsigned*)(old + q), wb = *(const unsigned*)(cur + q);
         if (wa == wb) continue;
         unsigned offset = r.base + q;
+        const bool isCancelDemolWord = (r.kind == KIND_BUILDING && offset == BLD_CANCEL_DEMOLISH_OFFSET);
+        if (isCancelDemolWord && (((wa ^ wb) & ~kCancelDemolishEb1Mask) == 0u)) {
+            continue;
+        }
         unsigned word = NoiseIndex(r, q);
         if (LeftOut(r, offset, click)) {
             if (click && g_leftLogged < 40) {
@@ -506,7 +526,10 @@ static bool CompareChangedRange(const Range& r, bool click)
             }
         }
         // Put back at once: the clicking PC's simulation never sees it before the command.
-        SafeWritePod((void*)(r.at + q), wa);
+        const unsigned revertWord = isCancelDemolWord
+                                        ? ((wa & ~kCancelDemolishEb1Mask) | (wb & kCancelDemolishEb1Mask))
+                                        : wa;
+        SafeWritePod((void*)(r.at + q), revertWord);
         m.words[m.count++] = { offset, wa, wb };
         anyEmittedOrLearned = true;
         if (m.count == MAX_WORDS) {
@@ -556,6 +579,7 @@ void BuildingSwitches_Reset()
     for (int i = 0; i < 4; ++i) g_noiseSlot[i].clear();
     g_noiseWorld.clear();
     g_noiseLogged = g_heapLogged = g_leftLogged = 0;
+    g_lastCancelDemolishBld = 0;
     SwitchBackoff_Reset(g_backoff);
     g_epoch = 0;
     g_snapshotCount = 0;
@@ -564,7 +588,7 @@ void BuildingSwitches_Reset()
 
 static bool IsOneByteWorldSetting(unsigned at)
 {
-    return (at >= 0xB30 && at <= 0xB33) || (at >= 0xC838 && at <= 0xC83B);
+    return (at >= 0xB30 && at <= 0xB31) || (at >= 0xC838 && at <= 0xC83B);
 }
 
 static void WorldWords()
@@ -589,7 +613,7 @@ static void WorldWords()
 static bool IsLocalPerStateWorldSetting(unsigned at)
 {
     return TwoStates_IsActive() &&
-           ((at >= 0xB20 && at <= 0xB33) ||
+           ((at >= 0xB20 && at <= 0xB31) ||
             (at >= 0xC838 && at <= 0xC83B));
 }
 
@@ -1013,10 +1037,23 @@ static void WriteSwitchWords(U64 building, const SwitchMsg& m, unsigned& differi
         } else {
             unsigned* p = (unsigned*)WordAddress(building, m, off);
             if (!p) continue;
-            if (*p != m.words[i].old && *p != m.words[i].now) differing++;
-            *p = m.words[i].now;
-            if (m.kind == KIND_BUILDING && off >= NAME_AT && off < NAME_END) {
-                renamedBuilding = true;
+            if (m.kind == KIND_BUILDING && off == BLD_CANCEL_DEMOLISH_OFFSET) {
+                const unsigned curWord = *p;
+                const unsigned curMasked = curWord & ~kCancelDemolishEb1Mask;
+                const unsigned oldMasked = m.words[i].old & ~kCancelDemolishEb1Mask;
+                const unsigned nowMasked = m.words[i].now & ~kCancelDemolishEb1Mask;
+                if (curMasked != oldMasked && curMasked != nowMasked) differing++;
+                *p = (curWord & kCancelDemolishEb1Mask) | nowMasked;
+                if (*(const BYTE*)(building + BLD_CANCEL_DEMOLISH_OFFSET) != 0 &&
+                    *(const BYTE*)(building + BLD_IS_DEMOLITION_SITE_OFFSET) != 0) {
+                    g_lastCancelDemolishBld = (__int64)building;
+                }
+            } else {
+                if (*p != m.words[i].old && *p != m.words[i].now) differing++;
+                *p = m.words[i].now;
+                if (m.kind == KIND_BUILDING && off >= NAME_AT && off < NAME_END) {
+                    renamedBuilding = true;
+                }
             }
         }
         if (m.kind == KIND_WORLD) // the session's value from now on
@@ -1034,6 +1071,7 @@ static void WriteSwitchWords(U64 building, const SwitchMsg& m, unsigned& differi
 
 bool BuildingSwitches_ApplyCommand(const void* data, size_t size)
 {
+    g_lastCancelDemolishBld = 0;
     if (size != sizeof(SwitchMsg)) return false;
     SwitchMsg m;
     memcpy(&m, data, sizeof(m));

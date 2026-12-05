@@ -754,7 +754,9 @@ static bool SubTest_Layer2WorkshopModGuardsAllPaths()
     *(BYTE**)(rocketRec.data() + 0x100u) = tBlockedSub;
     if (!CheckVehicleLayer2GuardsState(tTrailerLead, 4u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
     if (!CheckVehicleLayer2GuardsState(tRocketLead, 5u, false, "Workshop mod", linePtr, pairEntry, &ptrEntry, tAllowedMod)) return false;
+    TEST_CHECK(TwoStates_GetToastCountForTest() <= 1);
 
+    TwoStates_ClearToastsForTest();
     // DLC preservation on trailer/rocket & direct DLC vehicle
     *(BYTE**)(trailerRec.data() + 0x100u) = tDlc3Vehicle;
     *(BYTE**)(rocketRec.data() + 0x100u) = tDlc3Vehicle;
@@ -1758,6 +1760,353 @@ static bool SubTest_BuildingCountLimitPerStateAndTrailerSoftSync()
     return true;
 }
 
+static bool CaptureImmediateSoftSyncPacketsOverLoopback(unsigned long long startTick,
+                                                        unsigned long long numTicks,
+                                                        std::vector<std::vector<BYTE>>& outPackets,
+                                                        VehicleSoftSyncDiagStats* outHostStats,
+                                                        bool requestImmediate = true)
+{
+    outPackets.clear();
+    if (outHostStats) memset(outHostStats, 0, sizeof(*outHostStats));
+
+    uint16_t lsPort = 0u;
+    {
+        SOCKET probeSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        TEST_CHECK(probeSock != INVALID_SOCKET);
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int addrLen = static_cast<int>(sizeof(addr));
+        const bool bound = (bind(probeSock, reinterpret_cast<const sockaddr*>(&addr), addrLen) == 0 &&
+                            getsockname(probeSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+        if (bound) lsPort = ntohs(addr.sin_port);
+        closesocket(probeSock);
+        TEST_CHECK(bound && lsPort != 0u);
+    }
+    LockstepNet_SetPortForTest(lsPort);
+
+    volatile bool cancelHost = false;
+    SOCKET peerSock = INVALID_SOCKET;
+    std::thread connectTh([&]() {
+        Sleep(15);
+        for (int i = 0; i < 60 && peerSock == INVALID_SOCKET; ++i) {
+            peerSock = NetworkConnect("127.0.0.1", lsPort, 200u, 1000u, &cancelHost);
+            if (peerSock == INVALID_SOCKET) Sleep(15);
+        }
+    });
+    const bool hosted = LockstepNet_Host(5000u, &cancelHost);
+    connectTh.join();
+    if (!hosted || peerSock == INVALID_SOCKET) {
+        if (peerSock != INVALID_SOCKET) NetworkCloseSocket(peerSock);
+        LockstepNet_Close();
+        LockstepNet_SetPortForTest(0u);
+        return false;
+    }
+
+    std::thread readerTh([&]() {
+        for (;;) {
+            unsigned hdr[2] = {};
+            if (!NetworkRecvExact(peerSock, hdr, sizeof(hdr))) break;
+            const unsigned msgType = hdr[0];
+            const unsigned msgSize = hdr[1];
+            if (msgSize > LS_MAX_PAYLOAD) break;
+            std::vector<BYTE> body(msgSize);
+            if (msgSize > 0u && !NetworkRecvExact(peerSock, body.data(), msgSize)) break;
+            if (msgType == 10u /* LS_BYE */) break;
+            if (msgType == 3u /* LS_CMDS */ && msgSize > 12u) {
+                int rawKind = 0;
+                memcpy(&rawKind, body.data() + 8, sizeof(rawKind));
+                if ((rawKind & 0xFFFF) == LS_CMD_VEHICLE_SOFT_SYNC) {
+                    outPackets.emplace_back(body.begin() + 12, body.end());
+                }
+            }
+        }
+    });
+
+    Commands_SetSession(COMMANDS_HOST);
+    if (requestImmediate) VehicleSoftSync_RequestImmediate();
+    for (unsigned long long i = 0; i < numTicks; ++i) {
+        const unsigned long long t = startTick + i;
+        VehicleSoftSync_HostTick(t);
+        Commands_Boundary(t);
+    }
+    if (outHostStats) VehicleSoftSync_GetDiagStats(outHostStats);
+    Commands_SetSession(COMMANDS_OFF);
+    LockstepNet_Close();
+    readerTh.join();
+    NetworkCloseSocket(peerSock);
+    LockstepNet_SetPortForTest(0u);
+    return true;
+}
+
+static void InitVssMockVehicleNodes(BYTE* veh, float baseX, float baseY, float baseZ)
+{
+    static const unsigned kNodeOffsets[5] = { 0xD98u, 0xE54u, 0xF10u, 0xFCCu, 0x10B8u };
+    *(int32_t*)(veh + VEH_SIXTH_NODE_ACTIVE_OFFSET) = -1;
+    for (unsigned off : kNodeOffsets) {
+        float* n = (float*)(veh + off);
+        n[0] = n[5] = n[10] = n[15] = 1.0f;
+        n[32] = baseX;
+        n[33] = baseY;
+        n[34] = baseZ;
+    }
+}
+
+static bool SubTest_LargeMapImmediateBuildingSweep1087Blds()
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0);
+    const char* resFuel = (const char*)resTable.data();
+    strcpy_s((char*)resFuel, 32, "fuel");
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET)     = resTable.data();
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
+
+    struct MockFuelSlotEntry {
+        const char* res;
+        float amt;
+        float pad;
+    };
+    const size_t kNumBlds = 1087u;
+    const size_t kNumCons = 20u;
+    std::vector<BYTE> bldsPool(kNumBlds * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> slotsPool(kNumBlds * BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<MockFuelSlotEntry> entriesPool(kNumBlds);
+    std::vector<BYTE*> bldPtrs(kNumBlds, nullptr);
+
+    for (size_t i = 0; i < kNumBlds; ++i) {
+        BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
+        BYTE* sl = slotsPool.data() + i * BLD_STORAGE_SLOT_SIZE;
+        *(int*)b = static_cast<int>(1000u + i);
+        *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        entriesPool[i] = { resFuel, (i == 950u) ? 53.277f : 10.0f, 0.0f };
+        *(BYTE**)(sl + 0x00) = (BYTE*)(&entriesPool[i]);
+        *(BYTE**)(sl + 0x08) = (BYTE*)(&entriesPool[i] + 1);
+        *(BYTE**)(sl + 0x10) = (BYTE*)(&entriesPool[i] + 1);
+        *(BYTE**)(b + BLD_STORAGE_OFFSET)     = sl;
+        *(BYTE**)(b + BLD_STORAGE_OFFSET + 8) = sl + BLD_STORAGE_SLOT_SIZE;
+        bldPtrs[i] = b;
+    }
+
+    std::vector<BYTE> conPool(kNumCons * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> conPtrs(kNumCons, nullptr);
+    for (size_t i = 0; i < kNumCons; ++i) {
+        BYTE* c = conPool.data() + i * BUILDING_STRUCT_BYTES;
+        *(int*)c = static_cast<int>(5000u + i);
+        *(float*)(c + BLD_PROGRESS_OFFSET) = 0.25f;
+        conPtrs[i] = c;
+    }
+
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conPtrs);
+
+    std::vector<std::vector<BYTE>> packets;
+    VehicleSoftSyncDiagStats hostStats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 80ULL, packets, &hostStats));
+    TEST_CHECK(hostStats.immediateSweeps == 1ULL);
+    TEST_CHECK(packets.size() == 78u);
+    for (const auto& pkt : packets) {
+        TEST_CHECK(!pkt.empty() && pkt.size() <= LS_MAX_PAYLOAD);
+    }
+
+    // Drift index 950 gas station fuel by 0.001 and replay the captured 78 packets on Client
+    VehicleSoftSync_Reset();
+    entriesPool[950].amt = 53.276f;
+    for (const auto& pkt : packets) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+    }
+    TEST_CHECK_NEAR(entriesPool[950].amt, 53.277f, 1e-4f);
+    VehicleSoftSyncDiagStats clientStats = {};
+    VehicleSoftSync_GetDiagStats(&clientStats);
+    TEST_CHECK(clientStats.bldStorageUpdated >= 1ULL);
+
+    // Small map (<= 256 blds, <= 320 vehs) keeps 1 batch / 2 ticks cadence (8 batches across 16 ticks)
+    std::vector<BYTE*> smallBlds(bldPtrs.begin(), bldPtrs.begin() + 10);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, smallBlds);
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET)     = nullptr;
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET + 8) = nullptr;
+    std::vector<std::vector<BYTE>> smallPackets;
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 16ULL, smallPackets, nullptr));
+    TEST_CHECK(smallPackets.size() == 8u);
+
+    // Normal idle periodic sweep every 180 ticks still runs cleanly without RequestImmediate()
+    std::vector<std::vector<BYTE>> idlePackets;
+    VehicleSoftSyncDiagStats idleStats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(179ULL, 3ULL, idlePackets, &idleStats, false));
+    TEST_CHECK(idleStats.immediateSweeps == 0ULL);
+    TEST_CHECK(idlePackets.size() == 1u);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Fleet702ImmediateSweepExactCargo()
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0);
+    const char* resOil = (const char*)resTable.data();
+    strcpy_s((char*)resOil, 32, "oil");
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET)     = resTable.data();
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
+
+    std::vector<BYTE> activeSite(BUILDING_STRUCT_BYTES, 0);
+    *(int*)activeSite.data() = 888;
+    *(float*)(activeSite.data() + BLD_PROGRESS_OFFSET) = 0.50f;
+
+    struct MockOilCargo {
+        const char* res;
+        float amt;
+        float pad;
+    };
+    const size_t kNumVehs = 702u;
+    std::vector<BYTE> vehPool(kNumVehs * VEHICLE_STRUCT_BYTES, 0);
+    std::vector<MockOilCargo> cargoPool(kNumVehs);
+    std::vector<BYTE*> vehPtrs(kNumVehs, nullptr);
+
+    for (size_t i = 0; i < kNumVehs; ++i) {
+        BYTE* v = vehPool.data() + i * VEHICLE_STRUCT_BYTES;
+        *(unsigned*)(v + VEH_ID_OFFSET) = static_cast<unsigned>(2000u + i);
+        if (i == 0u) {
+            *(BYTE**)(v + VEH_CUR_BLD_OFFSET) = activeSite.data();
+            *(float*)(v + VEH_SPEED_OFFSET) = 0.0f;
+        } else {
+            *(float*)(v + VEH_SPEED_OFFSET) = 20.0f;
+        }
+        cargoPool[i] = { resOil, 10.0f + static_cast<float>(i % 20u), 0.0f };
+        *(BYTE**)(v + VEH_CARGO_OFFSET)      = (BYTE*)(&cargoPool[i]);
+        *(BYTE**)(v + VEH_CARGO_OFFSET + 8)  = (BYTE*)(&cargoPool[i] + 1);
+        *(BYTE**)(v + VEH_CARGO_OFFSET + 16) = (BYTE*)(&cargoPool[i] + 1);
+        vehPtrs[i] = v;
+    }
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehPtrs);
+
+    std::vector<std::vector<BYTE>> packets;
+    VehicleSoftSyncDiagStats hostStats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 36ULL, packets, &hostStats));
+    TEST_CHECK(hostStats.immediateSweeps == 1ULL);
+    TEST_CHECK(packets.size() == 36u);
+    for (const auto& pkt : packets) {
+        TEST_CHECK(!pkt.empty() && pkt.size() <= LS_MAX_PAYLOAD);
+    }
+
+    // Drift all 702 vehicles (< 2.0f at stopped vehicle 0 to prove exactCargo!) and replay
+    VehicleSoftSync_Reset();
+    for (size_t i = 0; i < kNumVehs; ++i) {
+        cargoPool[i].amt += (i == 0u) ? 0.25f : 3.5f;
+    }
+    for (const auto& pkt : packets) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+    }
+    for (size_t i = 0; i < kNumVehs; ++i) {
+        const float expected = 10.0f + static_cast<float>(i % 20u);
+        TEST_CHECK_NEAR(cargoPool[i].amt, expected, 1e-4f);
+    }
+    VehicleSoftSyncDiagStats clientStats = {};
+    VehicleSoftSync_GetDiagStats(&clientStats);
+    TEST_CHECK(clientStats.vehiclesSynced >= kNumVehs);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_ActivePathCatchupChildWagonAndDeadband()
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> loco(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> wagon(VEHICLE_STRUCT_BYTES, 0);
+    *(unsigned*)(loco.data() + VEH_ID_OFFSET) = 501u;
+    *(unsigned*)(wagon.data() + VEH_ID_OFFSET) = 502u;
+    *(float*)(loco.data() + VEH_SPEED_OFFSET) = 25.0f;
+    *(float*)(wagon.data() + VEH_SPEED_OFFSET) = 25.0f;
+
+    InitVssMockVehicleNodes(loco.data(), 165.0f, 10.0f, 200.0f);
+    InitVssMockVehicleNodes(wagon.data(), 150.0f, 10.0f, 200.0f);
+    *(BYTE**)(wagon.data() + VEH_PARENT_PTR_OFFSET) = loco.data();
+    std::vector<BYTE*> children = { wagon.data() };
+    WriteMockVectorHeader(loco.data() + VEH_CHILDREN_BEGIN_OFFSET, children);
+
+    // Active engine path via waypoints (+0x6A0 / +0x6A8)
+    *(uintptr_t*)(loco.data() + 0x6A0) = 0x2000u;
+    *(uintptr_t*)(loco.data() + 0x6A8) = 0x2030u;
+    TEST_CHECK(VehicleSoftSync_HasActiveEnginePathForTest(loco.data()));
+
+    BYTE* vehPtrs[2] = { loco.data(), wagon.data() };
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET)     = vehPtrs;
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehPtrs + 2;
+
+    std::vector<BYTE> pkt(8192, 0);
+    size_t pktSz = 0;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+
+    // Perturb Client loco + child wagon by -65m (from 165m -> 100m, wagon 150m -> 85m)
+    InitVssMockVehicleNodes(loco.data(), 100.0f, 10.0f, 200.0f);
+    InitVssMockVehicleNodes(wagon.data(), 85.0f, 10.0f, 200.0f);
+
+    // Step 1: 65m -> bounded step 30m -> remaining 35m; child wagon follows +30m; posBlended > 0, posSnapped == 0
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    VehicleSoftSyncDiagStats stats = {};
+    VehicleSoftSync_GetDiagStats(&stats);
+    TEST_CHECK(stats.posBlended == 1ULL);
+    TEST_CHECK(stats.posSnapped == 0ULL);
+    TEST_CHECK_NEAR(*(const float*)(loco.data() + VEH_POS_OFFSET), 130.0f, 1e-4f);
+    TEST_CHECK_NEAR(*(const float*)(wagon.data() + VEH_POS_OFFSET), 115.0f, 1e-4f);
+
+    // Step 2: 35m (< 50m) -> converges < 1m (exact 165m), child wagon follows to 150m, posSnapped stays 0
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    VehicleSoftSync_GetDiagStats(&stats);
+    TEST_CHECK(stats.posBlended == 2ULL);
+    TEST_CHECK(stats.posSnapped == 0ULL);
+    TEST_CHECK_NEAR(*(const float*)(loco.data() + VEH_POS_OFFSET), 165.0f, 1e-4f);
+    TEST_CHECK_NEAR(*(const float*)(wagon.data() + VEH_POS_OFFSET), 150.0f, 1e-4f);
+
+    // >= 500m with active path stays untouched
+    InitVssMockVehicleNodes(loco.data(), 665.0f, 10.0f, 200.0f);
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+    InitVssMockVehicleNodes(loco.data(), 165.0f, 10.0f, 200.0f);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    VehicleSoftSync_GetDiagStats(&stats);
+    TEST_CHECK(stats.posBlended == 2ULL);
+    TEST_CHECK(stats.posSnapped == 0ULL);
+    TEST_CHECK_NEAR(*(const float*)(loco.data() + VEH_POS_OFFSET), 165.0f, 1e-4f);
+
+    // < 1 cm in-building deadband does NOT snap; > 1 cm DOES snap
+    std::vector<BYTE> depot(BUILDING_STRUCT_BYTES, 0);
+    *(int*)depot.data() = 77;
+    *(float*)(depot.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *(uintptr_t*)(loco.data() + 0x6A0) = 0u;
+    *(uintptr_t*)(loco.data() + 0x6A8) = 0u;
+    *(BYTE**)(loco.data() + VEH_CUR_BLD_OFFSET) = depot.data();
+    *(float*)(loco.data() + VEH_SPEED_OFFSET) = 0.0f;
+    InitVssMockVehicleNodes(loco.data(), 200.005f, 10.0f, 200.0f);
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+    InitVssMockVehicleNodes(loco.data(), 200.000f, 10.0f, 200.0f); // 5 mm drift < 1 cm
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    VehicleSoftSync_GetDiagStats(&stats);
+    TEST_CHECK(stats.posSnapped == 0ULL);
+    TEST_CHECK_NEAR(*(const float*)(loco.data() + VEH_POS_OFFSET), 200.000f, 1e-6f);
+
+    InitVssMockVehicleNodes(loco.data(), 200.050f, 10.0f, 200.0f); // 5 cm drift > 1 cm
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+    InitVssMockVehicleNodes(loco.data(), 200.000f, 10.0f, 200.0f);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    VehicleSoftSync_GetDiagStats(&stats);
+    TEST_CHECK(stats.posSnapped == 1ULL);
+    TEST_CHECK_NEAR(*(const float*)(loco.data() + VEH_POS_OFFSET), 200.050f, 1e-4f);
+
+    HeldFrame_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
 bool Test_VehicleCargoAndScheduleSync()
 {
     return SubTest_StoppedTrainAndWagonEffectiveBld() &&
@@ -1765,7 +2114,10 @@ bool Test_VehicleCargoAndScheduleSync()
            SubTest_VehicleWindowScheduleAndLaunchCommands() &&
            SubTest_MultiResourceStorageSoftSyncAndManualBuy() &&
            SubTest_CoopGameSpeedAndTimerScaling() &&
-           SubTest_BuildingCountLimitPerStateAndTrailerSoftSync();
+           SubTest_BuildingCountLimitPerStateAndTrailerSoftSync() &&
+           SubTest_LargeMapImmediateBuildingSweep1087Blds() &&
+           SubTest_Fleet702ImmediateSweepExactCargo() &&
+           SubTest_ActivePathCatchupChildWagonAndDeadband();
 }
 
 // ---------------------------------------------------------------------------
@@ -3061,6 +3413,246 @@ static bool SubTest_DesyncCitizenAndBuildingBreakdown()
     return true;
 }
 
+static size_t CountSubstringOccurrences(const std::string& haystack, const char* needle)
+{
+    if (!needle || !needle[0]) return 0u;
+    size_t count = 0u;
+    size_t pos = 0u;
+    const size_t needleLen = strlen(needle);
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needleLen;
+    }
+    return count;
+}
+
+static bool SubTest_SoftSyncConBatchesAndCanonicalLogs()
+{
+    struct MockHostLogRestoreGuard {
+        void (*prev)(const char*, ...);
+        explicit MockHostLogRestoreGuard(void (*next)(const char*, ...)) : prev(g_mockHost.log)
+        {
+            g_mockHost.log = next;
+        }
+        ~MockHostLogRestoreGuard()
+        {
+            g_mockHost.log = prev;
+            g_desyncDiagLogBuf.clear();
+        }
+        MockHostLogRestoreGuard(const MockHostLogRestoreGuard&) = delete;
+        MockHostLogRestoreGuard& operator=(const MockHostLogRestoreGuard&) = delete;
+    };
+
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. P2-8 conBatches sizing (totalCon=40, totalBld=20 -> conCap=2 -> conBatches=20 > bldBatches=2) + fast=0 log
+    const size_t kBldsSmall = 20u;
+    const size_t kCons = 40u;
+    std::vector<BYTE> bldsPool(kBldsSmall * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> bldPtrs(kBldsSmall, nullptr);
+    for (size_t i = 0; i < kBldsSmall; ++i) {
+        BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
+        *(int*)b = static_cast<int>(100u + i);
+        *(float*)(b + BLD_PRODUCED_OFFSET) = 1.0f;
+        *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        bldPtrs[i] = b;
+    }
+    std::vector<BYTE> consPool(kCons * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> conPtrs(kCons, nullptr);
+    for (size_t i = 0; i < kCons; ++i) {
+        BYTE* c = consPool.data() + i * BUILDING_STRUCT_BYTES;
+        *(int*)c = static_cast<int>(2000u + i);
+        *(float*)(c + BLD_PROGRESS_OFFSET) = 0.25f;
+        conPtrs[i] = c;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conPtrs);
+
+    MockHostLogRestoreGuard logGuard(&DesyncDiagLogSink);
+    g_desyncDiagLogBuf.clear();
+
+    std::vector<std::vector<BYTE>> conPackets;
+    VehicleSoftSyncDiagStats conStats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 40ULL, conPackets, &conStats, true));
+    TEST_CHECK(conStats.immediateSweeps == 1ULL);
+    TEST_CHECK(conPackets.size() == 20u);
+    TEST_CHECK(g_desyncDiagLogBuf.find("SOFT_SYNC: immediate sweep start (blds=20, vehs=0, batches=20, fast=0)") != std::string::npos);
+
+    // 2. fast=1 immediate sweep log when totalBld > 256
+    VehicleSoftSync_Reset();
+    const size_t kBldsFast = 257u;
+    std::vector<BYTE> fastBldsPool(kBldsFast * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> fastBldPtrs(kBldsFast, nullptr);
+    for (size_t i = 0; i < kBldsFast; ++i) {
+        BYTE* b = fastBldsPool.data() + i * BUILDING_STRUCT_BYTES;
+        *(int*)b = static_cast<int>(3000u + i);
+        *(float*)(b + BLD_PRODUCED_OFFSET) = 1.0f;
+        *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        fastBldPtrs[i] = b;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, fastBldPtrs);
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET)     = nullptr;
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET + 8) = nullptr;
+
+    g_desyncDiagLogBuf.clear();
+    std::vector<std::vector<BYTE>> fastPackets;
+    VehicleSoftSyncDiagStats fastStats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 17ULL, fastPackets, &fastStats, true));
+    TEST_CHECK(fastStats.immediateSweeps == 1ULL);
+    TEST_CHECK(fastPackets.size() == 17u);
+    TEST_CHECK(g_desyncDiagLogBuf.find("SOFT_SYNC: immediate sweep start (blds=257, vehs=0, batches=17, fast=1)") != std::string::npos);
+
+    // 3. Active-path catch-up counter & rate limiter (first 8 logged in < 1s; Reset restores quota)
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+
+    std::vector<BYTE> veh(VEHICLE_STRUCT_BYTES, 0);
+    *(unsigned*)(veh.data() + VEH_ID_OFFSET) = 901u;
+    *(float*)(veh.data() + VEH_SPEED_OFFSET) = 20.0f;
+    *(uintptr_t*)(veh.data() + 0x6A0) = 0x2000u;
+    *(uintptr_t*)(veh.data() + 0x6A8) = 0x2030u;
+    InitVssMockVehicleNodes(veh.data(), 220.0f, 10.0f, 200.0f);
+
+    BYTE* vehPtrs[1] = { veh.data() };
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET)     = vehPtrs;
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehPtrs + 1;
+
+    std::vector<BYTE> pkt(8192, 0);
+    size_t pktSz = 0;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+
+    g_desyncDiagLogBuf.clear();
+    for (int i = 0; i < 15; ++i) {
+        InitVssMockVehicleNodes(veh.data(), 100.0f, 10.0f, 200.0f);
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    }
+
+    VehicleSoftSyncDiagStats catchupStats = {};
+    VehicleSoftSync_GetDiagStats(&catchupStats);
+    TEST_CHECK(catchupStats.activePathCatchups == 15ULL);
+    TEST_CHECK(catchupStats.posBlended == 15ULL);
+    TEST_CHECK(catchupStats.posSnapped == 0ULL);
+    TEST_CHECK(CountSubstringOccurrences(g_desyncDiagLogBuf, "SOFT_SYNC: active-path catch-up ") == 8u);
+    for (int i = 1; i <= 8; ++i) {
+        char expected[160] = {};
+        sprintf_s(expected, sizeof(expected), "SOFT_SYNC: active-path catch-up id=901 dist=120.0m -> step=30.0m (blended=%d)", i);
+        TEST_CHECK(g_desyncDiagLogBuf.find(expected) != std::string::npos);
+    }
+    TEST_CHECK(g_desyncDiagLogBuf.find("(blended=9)") == std::string::npos);
+
+    // Reset restores the 8-line log quota
+    VehicleSoftSync_Reset();
+    g_desyncDiagLogBuf.clear();
+    InitVssMockVehicleNodes(veh.data(), 100.0f, 10.0f, 200.0f);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    VehicleSoftSync_GetDiagStats(&catchupStats);
+    TEST_CHECK(catchupStats.activePathCatchups == 1ULL);
+    TEST_CHECK(CountSubstringOccurrences(g_desyncDiagLogBuf, "SOFT_SYNC: active-path catch-up ") == 1u);
+    TEST_CHECK(g_desyncDiagLogBuf.find("SOFT_SYNC: active-path catch-up id=901 dist=120.0m -> step=30.0m (blended=1)") != std::string::npos);
+
+    HeldFrame_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool RunRailSplineSoftSyncCase(int cat, uint8_t roadMode, uintptr_t curSeg, float driftM, bool expectTranslated)
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> vehType(WORLD_VEHICLE_TYPE_STRIDE, 0);
+    *(int32_t*)(vehType.data() + VEH_TYPE_CATEGORY_OFFSET) = cat;
+
+    std::vector<BYTE> veh(VEHICLE_STRUCT_BYTES, 0);
+    *(unsigned*)(veh.data() + VEH_ID_OFFSET) = 950u;
+    *(BYTE**)(veh.data() + VEH_TYPE_PTR_OFFSET) = vehType.data();
+    *(uint8_t*)(veh.data() + VEH_IS_RAIL_FLAG_OFFSET) = roadMode;
+    *(uintptr_t*)(veh.data() + VEH_RAIL_CUR_SEG_OFFSET) = curSeg;
+    *(float*)(veh.data() + VEH_FUEL_OFFSET) = 45.0f;
+    *(float*)(veh.data() + VEH_SPEED_OFFSET) = 35.0f;
+    *(uintptr_t*)(veh.data() + 0x6A0) = 0x2000u;
+    *(uintptr_t*)(veh.data() + 0x6A8) = 0x2030u;
+    const float hostX = 100.0f + driftM;
+    InitVssMockVehicleNodes(veh.data(), hostX, 10.0f, 200.0f);
+
+    BYTE* vehPtrs[1] = { veh.data() };
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET)     = vehPtrs;
+    *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehPtrs + 1;
+
+    std::vector<BYTE> pkt(8192, 0);
+    size_t pktSz = 0;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+
+    *(float*)(veh.data() + VEH_FUEL_OFFSET) = 10.0f;
+    *(float*)(veh.data() + VEH_SPEED_OFFSET) = 5.0f;
+    InitVssMockVehicleNodes(veh.data(), 100.0f, 10.0f, 200.0f);
+
+    TEST_CHECK(VehicleSoftSync_IsRailSplinePositionManaged(veh.data()) == !expectTranslated);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+
+    VehicleSoftSyncDiagStats stats = {};
+    VehicleSoftSync_GetDiagStats(&stats);
+    TEST_CHECK_NEAR(*(const float*)(veh.data() + VEH_FUEL_OFFSET), 45.0f, 1e-4f);
+    TEST_CHECK_NEAR(*(const float*)(veh.data() + VEH_SPEED_OFFSET), 35.0f, 1e-4f);
+    TEST_CHECK_NEAR(stats.lastMaxDriftM, driftM, 1e-2f);
+    TEST_CHECK(stats.posSnapped == 0ULL);
+
+    if (expectTranslated) {
+        const float expectedStep = (driftM >= 50.0f) ? 30.0f : driftM;
+        const unsigned long long expectedCatchup = (driftM >= 50.0f) ? 1ULL : 0ULL;
+        TEST_CHECK(stats.posBlended == 1ULL);
+        TEST_CHECK(stats.activePathCatchups == expectedCatchup);
+        TEST_CHECK_NEAR(*(const float*)(veh.data() + VEH_POS_OFFSET), 100.0f + expectedStep, 1e-4f);
+    } else {
+        TEST_CHECK(stats.posBlended == 0ULL);
+        TEST_CHECK(stats.activePathCatchups == 0ULL);
+        TEST_CHECK_NEAR(*(const float*)(veh.data() + VEH_POS_OFFSET), 100.0f, 1e-4f);
+    }
+    return true;
+}
+
+static bool SubTest_RailSplinePositionManagedSoftSync()
+{
+    TEST_CHECK(!VehicleSoftSync_IsRailSplinePositionManaged(nullptr));
+    std::vector<BYTE> nullTypeVeh(VEHICLE_STRUCT_BYTES, 0);
+    *(uint8_t*)(nullTypeVeh.data() + VEH_IS_RAIL_FLAG_OFFSET) = 0u;
+    *(uintptr_t*)(nullTypeVeh.data() + VEH_RAIL_CUR_SEG_OFFSET) = 0x3000u;
+    TEST_CHECK(!VehicleSoftSync_IsRailSplinePositionManaged(nullTypeVeh.data()));
+
+    struct CaseSpec {
+        int cat;
+        uint8_t roadMode;
+        uintptr_t curSeg;
+        float driftM;
+        bool expectTranslated;
+    };
+    static const CaseSpec kCases[] = {
+        { 3, 0u, 0x3000u, 120.0f, false }, // rail locomotive (spline-managed)
+        { 4, 0u, 0x3000u, 120.0f, false }, // rail motorcar/metro (spline-managed, >=50m)
+        { 4, 0u, 0x3000u,  20.0f, false }, // rail motorcar/metro (spline-managed, <50m)
+        { 5, 0u, 0x3000u, 120.0f, false }, // rail track builder/tram (spline-managed)
+        { 1, 0u,      0u, 120.0f, true  }, // road truck
+        { 3, 1u, 0x3000u, 120.0f, true  }, // rail vehicle in road mode (0x67D == 1)
+        { 4, 0u,      0u, 120.0f, true  }, // segment-less rail (0x798 == nullptr)
+        { 8, 0u,      0u, 120.0f, true  }, // airplane
+    };
+    for (const CaseSpec& c : kCases) {
+        if (!RunRailSplineSoftSyncCase(c.cat, c.roadMode, c.curSeg, c.driftM, c.expectTranslated)) {
+            return false;
+        }
+    }
+
+    HeldFrame_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
 bool Test_RcoRefuelHeldFrameAndSoftSyncFixes()
 {
     printf("    [T63-1: H_VehicleRefuel float ABI preservation & TwoStates econ] ...\n"); fflush(stdout);
@@ -3080,6 +3672,12 @@ bool Test_RcoRefuelHeldFrameAndSoftSyncFixes()
 
     printf("    [T63-6: Desync citizen & building-storage breakdown + 1/3 summary] ...\n"); fflush(stdout);
     if (!SubTest_DesyncCitizenAndBuildingBreakdown()) return false;
+
+    printf("    [T63-7: SoftSync conBatches sizing & canonical sweep/catch-up log limits] ...\n"); fflush(stdout);
+    if (!SubTest_SoftSyncConBatchesAndCanonicalLogs()) return false;
+
+    printf("    [T63-8: Rail-spline SoftSync position-translation guard] ...\n"); fflush(stdout);
+    if (!SubTest_RailSplinePositionManagedSoftSync()) return false;
 
     ResetMockWorldMemory();
     return true;

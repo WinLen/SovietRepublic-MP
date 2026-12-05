@@ -30,12 +30,15 @@ bool SmokeProbe_ReadRoadConstrSiteAtPos(const float nearPos[3], float maxDistXZ,
 bool SmokeProbe_FindBuildingTypeInMenu(const char* const* preferredNames, int nameCount,
                                        unsigned fallbackCategory, char* outName, size_t outCap);
 bool SmokeProbe_FindResidentialTypeInMenu(char* outName, size_t outCap);
+bool SmokeProbe_FindSmallestResidentialTypeInMenu(char* outName, size_t outCap);
 
 int  SmokeProbe_FindClearBuildSites(int stateOwner, bool inBorderZone, float minClearance,
                                     float outSites[][3], float outDir[3], int maxSites);
 
 bool SmokeProbe_FindNewestBuildingNear(const float nearPos[3], float maxDistXZ,
                                        float outPos[3], int* outCategory);
+unsigned long long SmokeProbe_FindBuildingPtrAtPos(const float pos[3], int category);
+bool SmokeProbe_ReadBuildingCitizenCount(unsigned long long bldPtr, int* outCount);
 
 bool SmokeProbe_FindOwnedBuildingForSetting(int stateOwner, float outPos[3], int* outCategory,
                                             unsigned long long* outWorkersWord);
@@ -50,3 +53,9 @@ bool SmokeProbe_ReadVehicleStopCount(unsigned long long vehPtr, unsigned* outCou
 
 bool SmokeProbe_ReadBuildingFieldAtPos(const float pos[3], int category, unsigned offset,
                                        unsigned size, unsigned long long* outVal);
+
+bool SmokeProbe_FindMovingActivePathVehicle(float minBldDistM, unsigned long long* outVehPtr,
+                                            unsigned* outVehId, float* outMinBldDist,
+                                            int* outCat = nullptr, float* outSpeed = nullptr);
+bool SmokeProbe_RunUtilityHashInvarianceCheck(char* outUtilName, size_t outUtilCap,
+                                              char* outCargoName, size_t outCargoCap);

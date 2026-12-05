@@ -1776,11 +1776,25 @@ static const char* ApplyJoinHub(const RouteMsg& m)
     return ApplyJoinHubGuarded(world, m, senderOwner);
 }
 
+static bool IsBuildingReadyForWorkerRelocate(U64 bld)
+{
+    float progress = 0.0f;
+    unsigned char isDemolishing = 1u;
+    if (!SafeReadPod((const float*)(bld + BLD_PROGRESS_OFFSET), &progress) ||
+        !SafeReadPod((const unsigned char*)(bld + BLD_IS_DEMOLITION_SITE_OFFSET), &isDemolishing)) {
+        return false;
+    }
+    return (progress >= 1.0f) && (isDemolishing == 0);
+}
+
 static const char* ApplyWorkerRelocate(const RouteMsg& m)
 {
     U64 world = (U64)World();
     U64 srcBld = Ref_BuildingAt(m.object), dstBld = Ref_BuildingAt(m.building);
     if (!srcBld || !dstBld) return "a building is gone";
+    if (!IsBuildingReadyForWorkerRelocate(srcBld) || !IsBuildingReadyForWorkerRelocate(dstBld)) {
+        return "building under construction or demolishing";
+    }
     DWORD faultCode = 0;
     DiagLog_BeginSafeSeh();
     __try {
@@ -2174,4 +2188,19 @@ bool RouteTools_ApplyCommand(const void* data, size_t size)
     Logf("republicmp  ROUTE: %s%s%s: %s", KindText(m.kind), detail, m.origin == g_origin ? " (this PC)" : "",
          why ? why : "done");
     return why == nullptr;
+}
+
+bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned long long dstBldPtr, int mode)
+{
+    if (!g_exeBase || !RouteTools_Ready() || !Commands_Capturing() ||
+        !IsPointerLikeX64(srcBldPtr) || !IsPointerLikeX64(dstBldPtr)) {
+        return false;
+    }
+    RouteMsg m = {};
+    InitRouteMsg(m, ROUTE_WORKER_RELOCATE, mode, false);
+    if (!Ref_Building(srcBldPtr, m.object) || !Ref_Building(dstBldPtr, m.building)) {
+        return false;
+    }
+    Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
+    return true;
 }

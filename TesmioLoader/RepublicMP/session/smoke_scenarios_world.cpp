@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See smoke_scenarios_world.h.
 #include "smoke_scenarios_world.h"
+#include "smoke_driver.h"
 #include "smoke_world_probe.h"
 #include "smoke_chaos_poison.h"
 #include "settings_sync.h"
@@ -8,13 +9,18 @@
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
+#include "../determinism/sim_patches.h"
 #include "../determinism/state_hash.h"
 #include "../lockstep/brush_tools.h"
+#include "../lockstep/building_switches.h"
 #include "../lockstep/commands.h"
+#include "../lockstep/game_calls.h"
 #include "../lockstep/hover_tools.h"
 #include "../lockstep/route_tools.h"
+#include "../lockstep/switch_common.h"
 #include "../world_sync/buildings/build_mode.h"
 #include "../world_sync/buildings/build_sync.h"
+#include "../world_sync/buildings/demolish_hook.h"
 #include "../world_sync/networks/road_sync.h"
 
 #include <math.h>
@@ -22,18 +28,105 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef BLD_CAT_RESIDENTIAL
+#define BLD_CAT_RESIDENTIAL 2
+#endif
+
 static void LogWorldAct(int gen, unsigned long long tick, const char* step, const char* role,
                         const char* status, const char* detail)
 {
     SmokeProbe_LogAct(step, role, status, gen, tick, detail);
 }
 
-void SmokeWorld_Reset(SmokeWorldScenarios* s)
+static const unsigned char* s_worldExeBase = nullptr;
+
+struct SmokeWave2State {
+    int f1Phase; // 0=pending, 1=armed, 2=done
+    bool f1Armed;
+    unsigned char f1OrigWireframe;
+    unsigned char f1OrigGridSnap;
+    unsigned char f1OrigNearSnap;
+    unsigned long long f1DriftFixesBefore;
+
+    int coResPhase;
+    int coResTryIdx;
+    int coResBldBefore;
+    int coResCandCount;
+    float coResCands[4][3];
+    unsigned long long coResSubmitTick;
+    unsigned long long coResVerifiedTick;
+    char coResType[64];
+    bool hasCoResBlueprint;
+    float coResPos[3];
+    int coResCat;
+
+    int coMovePhase; // 0=pending, 1=wait_place, 2=wait_setting_readback, 3=wait_complete_citizens, 4=done
+    int coMoveTryIdx;
+    int coMoveBldBefore;
+    int coMoveCandCount;
+    float coMoveCands[4][3];
+    unsigned long long coMoveStartTick;
+    unsigned long long coMoveStageTick;
+    unsigned long long coMoveDoneProgTick;
+    char coMoveType[64];
+    float coMovePos[3];
+    int coMoveCat;
+    unsigned char coMoveHasSoviet;
+
+    int constrGuardPhase; // 0=pending, 1=wait_verify, 2=done
+    unsigned long long constrGuardSubmitTick;
+    bool constrGuardClampOk;
+    bool constrGuardInviteSub;
+    bool constrGuardRelocSub;
+
+    bool demolRuleChecked;
+    bool demolRuleModified;
+    int demolOrigRule;
+
+    int pausedDemoPhase;
+    int pausedDemoBldBefore;
+    unsigned long long pausedDemoTick;
+    ULONGLONG pausedDemoSubmitMs;
+
+    int pausedCancelPhase; // 0=pending, 1=wait_demol_site, 2=wait_dup_drain, 3=wait_cancel_drain, 4=done
+    unsigned long long pausedCancelTick;
+    ULONGLONG pausedCancelStageMs;
+    float pausedCancelTimer;
+    bool pausedCancelHookUiOk;
+    bool pausedCancelDedupOk;
+    bool pausedCancelEb1Masked;
+    bool pausedCancelEb0Cap;
+};
+
+static SmokeWave2State s_wave2 = {};
+
+static void RestoreF1WireframeIfArmed()
 {
-    if (s) memset(s, 0, sizeof(*s));
+    if (!s_wave2.f1Armed || !s_worldExeBase) return;
+    unsigned char* const exe = const_cast<unsigned char*>(s_worldExeBase);
+    uintptr_t engine = 0;
+    if (SafeReadPod(exe + ENGINE_RVA, &engine) && IsPointerLikeX64(engine)) {
+        (void)SafeWritePod(reinterpret_cast<unsigned char*>(engine + 0x1Cu), s_wave2.f1OrigWireframe);
+    }
+    (void)SafeWritePod(exe + WORLD_RVA + WORLD_PICK_MODE_B_OFFSET, s_wave2.f1OrigGridSnap);
+    (void)SafeWritePod(exe + WORLD_RVA + WORLD_PICK_MODE_A_OFFSET, s_wave2.f1OrigNearSnap);
+    s_wave2.f1Armed = false;
 }
 
-static const unsigned char* s_worldExeBase = nullptr;
+void SmokeWorld_Reset(SmokeWorldScenarios* s)
+{
+    if (!s) return;
+    RestoreF1WireframeIfArmed();
+    memset(&s_wave2, 0, sizeof(s_wave2));
+    if (s->measToolArmed && s_worldExeBase) {
+        unsigned char* w = const_cast<unsigned char*>(s_worldExeBase) + WORLD_RVA;
+        (void)SafeWritePod(w + WORLD_SELECTED_TOOL_PTR_OFF, s->measSavedToolPtr);
+        (void)SafeWritePod(const_cast<unsigned char*>(s_worldExeBase) + HUD_MOUSE_STATE_RVA + INPUT_KEY_ARRAY_BYTES,
+                           static_cast<unsigned char>(0));
+    }
+    RoadSync_FreeSmokePedDragSnapshot(&s->pedDragSnap);
+    memset(s, 0, sizeof(*s));
+}
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase)
 {
@@ -102,12 +195,12 @@ static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool p
     Commands_Submit(LS_CMD_PLACE, &m, sizeof(m));
 }
 
-static void SubmitDemolishBuilding(const float pos[3], int category)
+static void SubmitDemolishBuilding(const float pos[3], int category, bool payRubles = true)
 {
     if (!pos || !Commands_Capturing()) return;
     BuildSyncMsg m = {};
     m.kind = BUILD_SYNC_KIND_DEMOLISH;
-    m.mode = MakeSmokeBuildMode(true);
+    m.mode = MakeSmokeBuildMode(payRubles);
     m.x = pos[0];
     m.y = pos[1];
     m.z = pos[2];
@@ -1647,4 +1740,961 @@ bool SmokeWorld_SubmitChaosNetDemolish(int category, bool hoverOnly, unsigned lo
         return false;
     }
     return SubmitDemolishSegment(category, sample, hoverOnly);
+}
+
+void SmokeWorld_TickUtilityHashInvariance(SmokeWorldScenarios* s, bool isHost,
+                                          unsigned long long checkTick, unsigned long long tick)
+{
+    if (!s || isHost || checkTick == 0ULL || s->utilHashDone || tick < checkTick) return;
+    s->utilHashDone = true;
+    char utilName[64] = {};
+    char cargoName[64] = {};
+    const bool ok = SmokeProbe_RunUtilityHashInvarianceCheck(utilName, sizeof(utilName),
+                                                             cargoName, sizeof(cargoName));
+    char det[160] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                ok ? "util=%s,cargo=%s,hashInv=1,cargoChanged=1,restored=1"
+                   : "util=%s,cargo=%s,check_failed",
+                utilName[0] ? utilName : "none", cargoName[0] ? cargoName : "none");
+    LogWorldAct(s->generation, tick, "UTILITY_TRANSIENT_HASH_INVARIANCE", "CLIENT",
+                ok ? "VERIFIED" : "FAILED", det);
+}
+
+static void SubmitPedDragResCandidate(SmokeWorldScenarios* s, unsigned long long tick)
+{
+    static const float kOffsets[4] = { 14.0f, 18.0f, 22.0f, -16.0f };
+    const int idx = (s->pedDragResTryIdx >= 0 && s->pedDragResTryIdx < 4) ? s->pedDragResTryIdx : 0;
+    float bldPos[3] = {
+        s->pedDragCenter[0], s->pedDragCenter[1],
+        s->pedDragCenter[2] + kOffsets[idx]
+    };
+    float sy = bldPos[1];
+    if (TwoStates_SampleTerrainHeight(bldPos[0], bldPos[2], &sy)) bldPos[1] = sy;
+    memcpy(s->pedDragLastTriedPos, bldPos, sizeof(s->pedDragLastTriedPos));
+    s->pedDragSubmitMs = GetTickCount64();
+    SubmitPlaceBuilding(s->pedDragResType, bldPos, true, 0);
+    s->pedDragWaitTick = tick + 8ULL;
+}
+
+static void TickPedDragClient(SmokeWorldScenarios* s, bool twoStates,
+                              unsigned long long cliPathTick, unsigned long long cliPlaceTick,
+                              unsigned long long tick)
+{
+    if (cliPathTick == 0ULL || cliPlaceTick == 0ULL || s->pedDragClientPhase >= 3) return;
+    if (s->pedDragClientPhase == 0 && tick >= cliPathTick) {
+        const int owner = twoStates ? 2 : 1;
+        float cands[4][3] = {};
+        const int nCand = SmokeProbe_FindClearBuildSites(owner, false, 48.0f, cands, nullptr, 4);
+        if (nCand <= 0 || !SmokeProbe_FindResidentialTypeInMenu(s->pedDragResType, sizeof(s->pedDragResType))) {
+            s->pedDragClientPhase = 3;
+            LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_PLACE", "CLIENT", "FAILED",
+                        (nCand <= 0) ? "no_clear_site" : "no_res_type");
+            return;
+        }
+        const float* base = cands[(nCand > 1) ? (nCand - 1) : 0];
+        memcpy(s->pedDragCenter, base, sizeof(s->pedDragCenter));
+        int pathType = 0;
+        int pathVar = 0;
+        RoadSyncRoadLink pSample = {};
+        (void)RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_PEDESTRIAN, 0, false,
+                                              &pSample, nullptr, nullptr, &pathType, &pathVar);
+        s->pedDragPedBefore = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+        const float p0[3] = { base[0] - 8.0f, base[1], base[2] };
+        const float p1[3] = { base[0] + 8.0f, base[1], base[2] };
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_PEDESTRIAN, p0, p1, pathType, pathVar, nullptr);
+        s->pedDragClientPhase = 1;
+        s->pedDragWaitTick = cliPlaceTick;
+        LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_PLACE", "CLIENT", "SUBMITTED", "footpath_16m");
+        return;
+    }
+    if (s->pedDragClientPhase == 1 && tick >= s->pedDragWaitTick) {
+        const int nowPaths = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+        if (nowPaths <= s->pedDragPedBefore) {
+            s->pedDragClientPhase = 3;
+            LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_PLACE", "CLIENT", "FAILED", "footpath_not_built");
+            return;
+        }
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s->pedDragBldBefore = sum.buildings;
+        s->pedDragPedBefore = nowPaths;
+        s->pedDragResTryIdx = 0;
+        SubmitPedDragResCandidate(s, tick);
+        s->pedDragClientPhase = 2;
+        return;
+    }
+    if (s->pedDragClientPhase == 2) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        if (sum.buildings > s->pedDragBldBefore &&
+            SmokeProbe_FindNewestBuildingNear(s->pedDragLastTriedPos, 28.0f, nullptr, nullptr)) {
+            const int nowPaths = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+            SmokeProbe_EmitClientLatency("PED_CONCURRENT_DRAG_PLACE", "CLIENT", s->pedDragSubmitMs);
+            s->pedDragClientPhase = 3;
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "bld=%d->%d,pedSegs=%d->%d",
+                        s->pedDragBldBefore, sum.buildings, s->pedDragPedBefore, nowPaths);
+            LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_PLACE", "CLIENT", "VERIFIED", det);
+            return;
+        }
+        if (tick >= s->pedDragWaitTick) {
+            if (s->pedDragResTryIdx + 1 < 4) {
+                ++s->pedDragResTryIdx;
+                SubmitPedDragResCandidate(s, tick);
+                return;
+            }
+            s->pedDragClientPhase = 3;
+            LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_PLACE", "CLIENT", "FAILED", "res_place_timeout");
+        }
+    }
+}
+
+static void TickPedDragHost(SmokeWorldScenarios* s,
+                            unsigned long long hostSetupTick, unsigned long long hostVerifyTick,
+                            unsigned long long tick)
+{
+    if (hostSetupTick == 0ULL || hostVerifyTick == 0ULL || s->pedDragHostPhase >= 2) return;
+    if (s->pedDragHostPhase == 0 && tick >= hostSetupTick) {
+        float cands[4][3] = {};
+        if (SmokeProbe_FindClearBuildSites(1, false, 36.0f, cands, nullptr, 4) <= 0) {
+            s->pedDragHostPhase = 2;
+            LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_HOST", "HOST", "FAILED", "no_clear_west_site");
+            return;
+        }
+        float westA[3] = { cands[0][0] - 8.0f, cands[0][1], cands[0][2] };
+        float westB[3] = { cands[0][0] + 8.0f, cands[0][1], cands[0][2] };
+        float sy = 0.0f;
+        if (TwoStates_SampleTerrainHeight(westA[0], westA[2], &sy)) westA[1] = sy;
+        if (TwoStates_SampleTerrainHeight(westB[0], westB[2], &sy)) westB[1] = sy;
+        if (RoadSync_SetupSmokePedestrianDrag(westA, westB, &s->pedDragSnap)) {
+            s->pedDragHostPhase = 1;
+            LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_HOST", "HOST", "SUBMITTED", "ped_drag_armed");
+        } else {
+            s->pedDragHostPhase = 2;
+            LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_HOST", "HOST", "FAILED", "setup_drag_failed");
+        }
+        return;
+    }
+    if (s->pedDragHostPhase == 1 && tick >= hostVerifyTick) {
+        SmokePedDragCheck chk = {};
+        const bool okCall = RoadSync_VerifyAndCancelSmokePedestrianDrag(&s->pedDragSnap, &chk);
+        const bool ok = okCall && chk.valid &&
+                        chk.endNode != 0 && !chk.endNodeInNetNodes &&
+                        chk.nodesPreserved &&
+                        chk.dragActiveBeforeCancel == 1u &&
+                        chk.dragActiveAfterCancel == 0u &&
+                        fabsf(chk.maxCommittedNodeDelta) <= 1e-4f;
+        s->pedDragHostPhase = 2;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "endInNet=%d,preserved=%d,maxDelta=%.2f,pedNodes=%d->%d,cancelled=%d",
+                    chk.endNodeInNetNodes ? 1 : 0, chk.nodesPreserved ? 1 : 0,
+                    static_cast<double>(chk.maxCommittedNodeDelta),
+                    chk.committedCountBefore, chk.committedCountAfter,
+                    (chk.dragActiveAfterCancel == 0u) ? 1 : 0);
+        LogWorldAct(s->generation, tick, "PED_CONCURRENT_DRAG_HOST", "HOST",
+                    ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+void SmokeWorld_TickPedConcurrentDrag(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                      unsigned long long cliPathTick, unsigned long long hostSetupTick,
+                                      unsigned long long cliPlaceTick, unsigned long long hostVerifyTick,
+                                      unsigned long long tick)
+{
+    if (!s) return;
+    if (isHost) {
+        TickPedDragHost(s, hostSetupTick, hostVerifyTick, tick);
+    } else {
+        TickPedDragClient(s, twoStates, cliPathTick, cliPlaceTick, tick);
+    }
+}
+
+alignas(16) static char kMeasToolBuf[0x1000] = "measurement";
+
+void SmokeWorld_PrepareMeasurementBeforeLate(void)
+{
+    if (!s_worldExeBase) return;
+    unsigned char* const exe = const_cast<unsigned char*>(s_worldExeBase);
+    unsigned char* const mouse = exe + HUD_MOUSE_STATE_RVA;
+    unsigned char* const w = exe + WORLD_RVA;
+    // Clear LMB/RMB (+0x300..+0x303) and Esc (+0x101) so o_late neither places markers nor cancels the tool.
+    (void)SafeWritePod(mouse + INPUT_KEY_ARRAY_BYTES, static_cast<uint32_t>(0));
+    (void)SafeWritePod(mouse + 0x101u, static_cast<unsigned char>(0));
+    (void)SafeWritePod(w + WORLD_SELECTED_TOOL_PTR_OFF, reinterpret_cast<uintptr_t>(kMeasToolBuf));
+}
+
+void SmokeWorld_TickMeasurementToolIsolation(SmokeWorldScenarios* s, bool isHost,
+                                             unsigned long long armTick, unsigned long long restoreTick,
+                                             unsigned long long tick)
+{
+    if (!s || !isHost || !s_worldExeBase || armTick == 0ULL || restoreTick == 0ULL || s->measToolPhase >= 2) {
+        return;
+    }
+    unsigned char* const w = const_cast<unsigned char*>(s_worldExeBase) + WORLD_RVA;
+
+    if (s->measToolPhase == 0 && tick >= armTick) {
+        uintptr_t measMgr = 0;
+        uintptr_t savedTool = 0;
+        if (!SafeReadPod(w + 0xD4F0u, &measMgr) || !IsPointerLikeX64(measMgr) ||
+            !SafeReadPod(w + WORLD_SELECTED_TOOL_PTR_OFF, &savedTool)) {
+            s->measToolPhase = 2;
+            LogWorldAct(s->generation, tick, "MEASUREMENT_TOOL_ISOLATION", "HOST", "FAILED", "invalid_meas_mgr");
+            return;
+        }
+        s->measSavedToolPtr = static_cast<unsigned long long>(savedTool);
+        s->measCallsBefore = SimPatches_GetMeasurementToolCalls();
+        SmokeWorld_PrepareMeasurementBeforeLate();
+        s->measToolArmed = true;
+        s->measToolPhase = 1;
+        LogWorldAct(s->generation, tick, "MEASUREMENT_TOOL_ISOLATION", "HOST", "SUBMITTED", "armed_837_846");
+        return;
+    }
+    if (s->measToolPhase == 1) {
+        if (tick >= restoreTick) {
+            (void)SafeWritePod(w + WORLD_SELECTED_TOOL_PTR_OFF, static_cast<uintptr_t>(s->measSavedToolPtr));
+            s->measToolArmed = false;
+            s->measToolPhase = 2;
+            const unsigned long long callsAfter = SimPatches_GetMeasurementToolCalls();
+            const unsigned long long delta = (callsAfter >= s->measCallsBefore)
+                ? (callsAfter - s->measCallsBefore) : 0ULL;
+            const bool ok = (delta >= 5ULL);
+            char det[64] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "toolCalls=+%llu", delta);
+            LogWorldAct(s->generation, tick, "MEASUREMENT_TOOL_ISOLATION", "HOST",
+                        ok ? "VERIFIED" : "FAILED", det);
+            return;
+        }
+        SmokeWorld_PrepareMeasurementBeforeLate();
+    }
+}
+
+bool SmokeWorld_IsF1WireframeArmed()
+{
+    return s_wave2.f1Armed;
+}
+
+struct LiveDriftProbeCtx {
+    void* terrain;
+    float* (*getPos)(void*, float[3]);
+    void (*setPos)(void*, const float[3]);
+};
+
+static void LiveWireframeDriftRenderBody(void* raw)
+{
+    const auto* ctx = static_cast<const LiveDriftProbeCtx*>(raw);
+    if (!ctx || !ctx->terrain || !ctx->getPos || !ctx->setPos) return;
+    float pos[3] = {};
+    float* res = ctx->getPos(ctx->terrain, pos);
+    if (res && res != pos) memcpy(pos, res, sizeof(pos));
+    volatile float y = pos[1];
+    y += 0.3f;
+    pos[1] = y;
+    ctx->setPos(ctx->terrain, pos);
+    res = ctx->getPos(ctx->terrain, pos);
+    if (res && res != pos) memcpy(pos, res, sizeof(pos));
+    y = pos[1];
+    y -= 0.3f;
+    pos[1] = y;
+    ctx->setPos(ctx->terrain, pos);
+}
+
+static bool RunLiveTerrainProbeSeh(void* terrain,
+                                   float* (*getPos)(void*, float[3]),
+                                   void (*setPos)(void*, const float[3]),
+                                   bool* outOrigRestored)
+{
+    if (outOrigRestored) *outOrigRestored = false;
+    if (!terrain || !getPos || !setPos) return false;
+    bool restored = false;
+    bool origRestored = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        float origPos[3] = {};
+        float* resOrig = getPos(terrain, origPos);
+        if (resOrig && resOrig != origPos) memcpy(origPos, resOrig, sizeof(origPos));
+        float probePos[3] = { origPos[0], 0.1f, origPos[2] };
+        setPos(terrain, probePos);
+        LiveDriftProbeCtx ctx = { terrain, getPos, setPos };
+        restored = SimPatches_TestRenderWorldTerrainPosRestore(
+            terrain, getPos, setPos, LiveWireframeDriftRenderBody, &ctx);
+        setPos(terrain, origPos);
+        float verifyPos[3] = {};
+        float* resVer = getPos(terrain, verifyPos);
+        if (resVer && resVer != verifyPos) memcpy(verifyPos, resVer, sizeof(verifyPos));
+        origRestored = (memcmp(verifyPos, origPos, sizeof(verifyPos)) == 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        restored = false;
+        origRestored = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (outOrigRestored) *outOrigRestored = origRestored;
+    return restored;
+}
+
+static void RunLiveTerrainPosDriftProbe(const unsigned char* exe, uintptr_t engine,
+                                        unsigned long long* outFixesDelta, bool* outOrigRestored)
+{
+    if (outFixesDelta) *outFixesDelta = 0ULL;
+    if (outOrigRestored) *outOrigRestored = false;
+    if (!exe || !IsPointerLikeX64(engine)) return;
+
+    void* terrain = nullptr;
+    float* (*getPos)(void*, float[3]) = nullptr;
+    void (*setPos)(void*, const float[3]) = nullptr;
+    if (!SafeReadPod(reinterpret_cast<const void* const*>(engine + ENGINE_TERRAIN_OFFSET), &terrain) ||
+        !IsPointerLikeX64(reinterpret_cast<uintptr_t>(terrain)) ||
+        !SafeReadPod(exe + IMPORT_TERRAIN_GET_POS_RVA, &getPos) ||
+        !SafeReadPod(exe + IMPORT_TERRAIN_SET_POS_RVA, &setPos) ||
+        !IsPointerLikeX64(reinterpret_cast<uintptr_t>(getPos)) ||
+        !IsPointerLikeX64(reinterpret_cast<uintptr_t>(setPos))) {
+        return;
+    }
+    const unsigned long long before = SimPatches_GetTerrainPosDriftFixes();
+    (void)RunLiveTerrainProbeSeh(terrain, getPos, setPos, outOrigRestored);
+    const unsigned long long after = SimPatches_GetTerrainPosDriftFixes();
+    if (outFixesDelta && after >= before) {
+        *outFixesDelta = after - before;
+    }
+}
+
+void SmokeWorld_TickF1WireframeGridSnap(int gen, bool isHost,
+                                        unsigned long long armTick, unsigned long long restoreTick,
+                                        unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || armTick == 0ULL || restoreTick == 0ULL || s_wave2.f1Phase >= 2) {
+        return;
+    }
+    unsigned char* const exe = const_cast<unsigned char*>(s_worldExeBase);
+    uintptr_t engine = 0;
+    if (!SafeReadPod(exe + ENGINE_RVA, &engine) || !IsPointerLikeX64(engine)) {
+        if (tick >= armTick) {
+            RestoreF1WireframeIfArmed();
+            s_wave2.f1Phase = 2;
+            LogWorldAct(gen, tick, "F1_WIREFRAME_GRID_SNAP_HOST", "HOST", "FAILED", "invalid_engine_ptr");
+        }
+        return;
+    }
+
+    unsigned char* const wirePtr = reinterpret_cast<unsigned char*>(engine + 0x1Cu);
+    unsigned char* const gridSnapPtr = exe + WORLD_RVA + WORLD_PICK_MODE_B_OFFSET;
+    unsigned char* const nearSnapPtr = exe + WORLD_RVA + WORLD_PICK_MODE_A_OFFSET;
+    if (s_wave2.f1Phase == 0 && tick >= armTick) {
+        if (!SafeReadPod(wirePtr, &s_wave2.f1OrigWireframe) ||
+            !SafeReadPod(gridSnapPtr, &s_wave2.f1OrigGridSnap) ||
+            !SafeReadPod(nearSnapPtr, &s_wave2.f1OrigNearSnap)) {
+            s_wave2.f1Phase = 2;
+            LogWorldAct(gen, tick, "F1_WIREFRAME_GRID_SNAP_HOST", "HOST", "FAILED", "read_f1_flags_failed");
+            return;
+        }
+        s_wave2.f1DriftFixesBefore = SimPatches_GetTerrainPosDriftFixes();
+        (void)SafeWritePod(wirePtr, static_cast<unsigned char>(1u));
+        (void)SafeWritePod(gridSnapPtr, static_cast<unsigned char>(1u));
+        (void)SafeWritePod(nearSnapPtr, static_cast<unsigned char>(1u));
+        s_wave2.f1Armed = true;
+        s_wave2.f1Phase = 1;
+        LogWorldAct(gen, tick, "F1_WIREFRAME_GRID_SNAP_HOST", "HOST", "SUBMITTED", "host_wireframe_grid_and_near_snap_on");
+        return;
+    }
+    if (s_wave2.f1Phase == 1 && tick >= restoreTick) {
+        unsigned char curWire = 0u;
+        unsigned char curGrid = 0u;
+        unsigned char curNear = 0u;
+        (void)SafeReadPod(wirePtr, &curWire);
+        (void)SafeReadPod(gridSnapPtr, &curGrid);
+        (void)SafeReadPod(nearSnapPtr, &curNear);
+        RestoreF1WireframeIfArmed();
+        s_wave2.f1Phase = 2;
+        unsigned long long probeFixes = 0ULL;
+        bool origRestored = false;
+        RunLiveTerrainPosDriftProbe(exe, engine, &probeFixes, &origRestored);
+        const unsigned long long fixesAfter = SimPatches_GetTerrainPosDriftFixes();
+        const unsigned long long totalDelta = (fixesAfter >= s_wave2.f1DriftFixesBefore)
+            ? (fixesAfter - s_wave2.f1DriftFixesBefore) : probeFixes;
+        const unsigned long long driftDelta = (totalDelta >= probeFixes) ? totalDelta : probeFixes;
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_F1] driftFixes=+%llu gridSnapAfterRoad=%u nearSnapAfterRoad=%u wireframe=%u origRestored=%u",
+                       driftDelta, static_cast<unsigned>(curGrid), static_cast<unsigned>(curNear),
+                       static_cast<unsigned>(curWire), origRestored ? 1u : 0u);
+        const bool ok = (curGrid == 1u && curNear == 1u && curWire == 1u && driftDelta >= 1ULL && origRestored);
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "gridSnap=%u,nearSnap=%u,wire=%u,driftFixes=+%llu,origRestored=%u",
+                    static_cast<unsigned>(curGrid), static_cast<unsigned>(curNear),
+                    static_cast<unsigned>(curWire), driftDelta, origRestored ? 1u : 0u);
+        LogWorldAct(gen, tick, "F1_WIREFRAME_GRID_SNAP_HOST", "HOST", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+static void SubmitCoResidentialWithB00(const char* typeName, const float pos[3], int b00Value)
+{
+    if (!typeName || !typeName[0] || !pos || !s_worldExeBase || !Commands_Capturing()) return;
+    unsigned char* const w = const_cast<unsigned char*>(s_worldExeBase) + WORLD_RVA;
+    int origB00 = 0;
+    const bool hadB00 = SafeReadPod(reinterpret_cast<const int*>(w + BUILD_MODE_B00_OFFSET), &origB00);
+    if (hadB00) {
+        (void)SafeWritePod(reinterpret_cast<int*>(w + BUILD_MODE_B00_OFFSET), b00Value);
+    }
+    BuildMode mode = BuildMode_Read();
+    if (hadB00) {
+        (void)SafeWritePod(reinterpret_cast<int*>(w + BUILD_MODE_B00_OFFSET), origB00);
+    }
+    mode.rub = 0;
+    mode.usd = 0;
+    mode.b00 = b00Value;
+    mode.b04 = 0;
+    mode.autoSearch = 0u;
+    mode.hasAutoSearch = 1u;
+
+    BuildSyncMsg m = {};
+    m.kind = BUILD_SYNC_KIND_PLACE;
+    m.mode = mode;
+    strncpy_s(m.typeName, typeName, _TRUNCATE);
+    m.x = m.cursorX = pos[0];
+    m.y = m.cursorY = pos[1];
+    m.z = m.cursorZ = pos[2];
+    m.cursorRot = 0.0f;
+    m.pickModes = 0;
+    Commands_Submit(LS_CMD_PLACE, &m, sizeof(m));
+}
+
+static bool ReadBuildingB00AndProg(const float pos[3], int cat, int32_t* outB00, float* outProg)
+{
+    if (outB00) *outB00 = 0;
+    if (outProg) *outProg = 1.0f;
+    unsigned long long rawB00 = 0;
+    unsigned long long rawProg = 0;
+    const bool okB = SmokeProbe_ReadBuildingFieldAtPos(pos, cat, BLD_GET_CITIZENS_OFFSET, 4u, &rawB00);
+    const bool okP = SmokeProbe_ReadBuildingFieldAtPos(pos, cat, BLD_PROGRESS_OFFSET, 4u, &rawProg);
+    if (okB && outB00) {
+        const uint32_t u32 = static_cast<uint32_t>(rawB00);
+        memcpy(outB00, &u32, sizeof(*outB00));
+    }
+    if (okP && outProg) {
+        const uint32_t u32 = static_cast<uint32_t>(rawProg);
+        memcpy(outProg, &u32, sizeof(*outProg));
+    }
+    return okB && okP;
+}
+
+void SmokeWorld_TickCoResidentialGetCitizens(int gen, bool isHost,
+                                             unsigned long long startTick, unsigned long long tick)
+{
+    static constexpr int kTargetB00 = 270;
+    if (!isHost || !s_worldExeBase || startTick == 0ULL || s_wave2.coResPhase == SW_DONE) return;
+    if (s_wave2.coResPhase == SW_PENDING && tick >= startTick) {
+        if (!SmokeProbe_FindResidentialTypeInMenu(s_wave2.coResType, sizeof(s_wave2.coResType))) {
+            s_wave2.coResPhase = SW_DONE;
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST", "FAILED", "no_res_type_in_menu");
+            return;
+        }
+        s_wave2.coResCandCount = SmokeProbe_FindClearBuildSites(1, false, 45.0f, s_wave2.coResCands, nullptr, 4);
+        if (s_wave2.coResCandCount <= 0) {
+            s_wave2.coResPhase = SW_DONE;
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST", "FAILED", "no_clear_site");
+            return;
+        }
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s_wave2.coResBldBefore = sum.buildings;
+        s_wave2.coResTryIdx = 0;
+        s_wave2.coResSubmitTick = tick;
+        const int slot = s_wave2.coResCandCount - 1;
+        SubmitCoResidentialWithB00(s_wave2.coResType, s_wave2.coResCands[slot], kTargetB00);
+        s_wave2.coResPhase = SW_SUBMITTED;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,b00=%d,at=(%.1f,%.1f)",
+                    s_wave2.coResType, kTargetB00, s_wave2.coResCands[slot][0], s_wave2.coResCands[slot][2]);
+        LogWorldAct(gen, tick, "CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST", "SUBMITTED", det);
+        return;
+    }
+    if (s_wave2.coResPhase == SW_SUBMITTED) {
+        const int slot = s_wave2.coResCandCount - 1 - s_wave2.coResTryIdx;
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        float outPos[3] = {};
+        int outCat = -1;
+        if (sum.buildings > s_wave2.coResBldBefore &&
+            SmokeProbe_FindNewestBuildingNear(s_wave2.coResCands[slot], 28.0f, outPos, &outCat)) {
+            int32_t b00Val = 0;
+            float prog = 1.0f;
+            const bool readOk = ReadBuildingB00AndProg(outPos, outCat, &b00Val, &prog);
+            const bool ok = readOk && outCat == BLD_CAT_RESIDENTIAL && b00Val == kTargetB00 && prog < 1.0f;
+            if (ok) {
+                s_wave2.hasCoResBlueprint = true;
+                s_wave2.coResVerifiedTick = tick;
+                memcpy(s_wave2.coResPos, outPos, sizeof(outPos));
+                s_wave2.coResCat = outCat;
+                // Keep blueprint at progress=0 until CONSTR_GUARDS and PAUSED_BLUEPRINT_DEMOLISH_DRAIN run.
+                SmokeWorld_SubmitSetting(outPos, outCat, SETTINGS_FIELD_STOP, 1ull);
+            }
+            s_wave2.coResPhase = SW_DONE;
+            char det[128] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,cat=%d,b00=%d,prog=%.2f,pos=(%.1f,%.1f)",
+                        s_wave2.coResType, outCat, b00Val, static_cast<double>(prog), outPos[0], outPos[2]);
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST", ok ? "VERIFIED" : "FAILED", det);
+            return;
+        }
+        if (tick >= s_wave2.coResSubmitTick + 12ULL * static_cast<unsigned long long>(s_wave2.coResTryIdx + 1)) {
+            if (s_wave2.coResTryIdx + 1 < s_wave2.coResCandCount) {
+                ++s_wave2.coResTryIdx;
+                const int nextSlot = s_wave2.coResCandCount - 1 - s_wave2.coResTryIdx;
+                SubmitCoResidentialWithB00(s_wave2.coResType, s_wave2.coResCands[nextSlot], kTargetB00);
+                return;
+            }
+            s_wave2.coResPhase = SW_DONE;
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,bld=%d->%d",
+                        s_wave2.coResType, s_wave2.coResBldBefore, sum.buildings);
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST", "FAILED", det);
+        }
+    }
+}
+
+void SmokeWorld_TickCoResidentialAutoMoveInComplete(int gen, bool isHost,
+                                                   unsigned long long startTick, unsigned long long tick)
+{
+    static constexpr int kSettingFieldAutoPurchase = 6;
+    static constexpr int kSettingFieldMoveRestrict = 12;
+    if (!isHost || !s_worldExeBase || startTick == 0ULL || s_wave2.coMovePhase >= 4) return;
+
+    if (s_wave2.coMovePhase == 0 && tick >= startTick) {
+        if (!SmokeProbe_FindSmallestResidentialTypeInMenu(s_wave2.coMoveType, sizeof(s_wave2.coMoveType))) {
+            s_wave2.coMovePhase = 4;
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST", "FAILED", "no_small_res_type");
+            return;
+        }
+        s_wave2.coMoveCandCount = SmokeProbe_FindClearBuildSites(1, false, 45.0f, s_wave2.coMoveCands, nullptr, 4);
+        if (s_wave2.coMoveCandCount <= 0) {
+            s_wave2.coMovePhase = 4;
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST", "FAILED", "no_clear_site");
+            return;
+        }
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s_wave2.coMoveBldBefore = sum.buildings;
+        s_wave2.coMoveTryIdx = 0;
+        s_wave2.coMoveStartTick = startTick;
+        s_wave2.coMoveStageTick = tick;
+        SubmitCoResidentialWithB00(s_wave2.coMoveType, s_wave2.coMoveCands[0], 270);
+        s_wave2.coMovePhase = 1;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,at=(%.1f,%.1f)",
+                    s_wave2.coMoveType, s_wave2.coMoveCands[0][0], s_wave2.coMoveCands[0][2]);
+        LogWorldAct(gen, tick, "CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST", "SUBMITTED", det);
+        return;
+    }
+
+    if (s_wave2.coMovePhase == 1) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        float outPos[3] = {};
+        int outCat = -1;
+        if (sum.buildings > s_wave2.coMoveBldBefore &&
+            SmokeProbe_FindNewestBuildingNear(s_wave2.coMoveCands[s_wave2.coMoveTryIdx], 28.0f, outPos, &outCat)) {
+            int32_t b00Val = 0;
+            float prog = 1.0f;
+            if (!ReadBuildingB00AndProg(outPos, outCat, &b00Val, &prog) ||
+                outCat != BLD_CAT_RESIDENTIAL || b00Val != 270 || prog >= 1.0f) {
+                s_wave2.coMovePhase = 4;
+                LogWorldAct(gen, tick, "CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST", "FAILED", "bad_initial_co_res");
+                return;
+            }
+            memcpy(s_wave2.coMovePos, outPos, sizeof(outPos));
+            s_wave2.coMoveCat = outCat;
+            SmokeWorld_SubmitSetting(outPos, outCat, kSettingFieldAutoPurchase, 65ULL);
+            SmokeWorld_SubmitSetting(outPos, outCat, kSettingFieldMoveRestrict, 1ULL);
+            s_wave2.coMoveStageTick = tick;
+            s_wave2.coMovePhase = 2;
+            return;
+        }
+        if (tick >= s_wave2.coMoveStageTick + 12ULL * static_cast<unsigned long long>(s_wave2.coMoveTryIdx + 1)) {
+            if (s_wave2.coMoveTryIdx + 1 < s_wave2.coMoveCandCount) {
+                ++s_wave2.coMoveTryIdx;
+                SubmitCoResidentialWithB00(s_wave2.coMoveType, s_wave2.coMoveCands[s_wave2.coMoveTryIdx], 270);
+                return;
+            }
+            s_wave2.coMovePhase = 4;
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST", "FAILED", "place_timeout");
+        }
+        return;
+    }
+
+    if (s_wave2.coMovePhase == 2 && tick >= s_wave2.coMoveStageTick + 15ULL) {
+        int32_t b00Val = 0;
+        float prog = 1.0f;
+        unsigned long long restrictVal = 0ULL;
+        const bool okRead = ReadBuildingB00AndProg(s_wave2.coMovePos, s_wave2.coMoveCat, &b00Val, &prog) &&
+            SmokeProbe_ReadBuildingFieldAtPos(s_wave2.coMovePos, s_wave2.coMoveCat,
+                                              BLD_MOVEIN_RESTRICTIONS_OFFSET, 8u, &restrictVal);
+        if (!okRead || b00Val != 65 || restrictVal != 1ULL) {
+            s_wave2.coMovePhase = 4;
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "setting_sync_mismatch,b00=%d,restrict=%llu",
+                        b00Val, restrictVal);
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST", "FAILED", det);
+            return;
+        }
+        unsigned char hasSoviet = 0u;
+        (void)SafeReadPod(s_worldExeBase + WORLD_RVA + WORLD_HAS_SOVIET_BORDER_OFFSET, &hasSoviet);
+        s_wave2.coMoveHasSoviet = hasSoviet;
+        SmokeWorld_SubmitSetting(s_wave2.coMovePos, s_wave2.coMoveCat, kSettingFieldMoveRestrict, 0ULL);
+        if (hasSoviet == 0u) {
+            SmokeWorld_SubmitSetting(s_wave2.coMovePos, s_wave2.coMoveCat, kSettingFieldAutoPurchase, 265ULL);
+        }
+        SmokeWorld_SubmitSetting(s_wave2.coMovePos, s_wave2.coMoveCat, SETTINGS_FIELD_PAY, 1ULL);
+        s_wave2.coMoveStageTick = tick;
+        s_wave2.coMovePhase = 3;
+        return;
+    }
+
+    if (s_wave2.coMovePhase == 3) {
+        int32_t b00Val = 0;
+        float prog = 0.0f;
+        unsigned long long restrictVal = 99ULL;
+        (void)ReadBuildingB00AndProg(s_wave2.coMovePos, s_wave2.coMoveCat, &b00Val, &prog);
+        (void)SmokeProbe_ReadBuildingFieldAtPos(s_wave2.coMovePos, s_wave2.coMoveCat,
+                                                BLD_MOVEIN_RESTRICTIONS_OFFSET, 8u, &restrictVal);
+        const unsigned long long bldPtr = SmokeProbe_FindBuildingPtrAtPos(s_wave2.coMovePos, s_wave2.coMoveCat);
+        int citCount = 0;
+        (void)SmokeProbe_ReadBuildingCitizenCount(bldPtr, &citCount);
+        if (prog >= 1.0f && s_wave2.coMoveDoneProgTick == 0ULL) {
+            s_wave2.coMoveDoneProgTick = tick;
+        }
+        const bool complete = (prog >= 1.0f && citCount > 0 && restrictVal == 0ULL);
+        const bool timedOut = (tick >= s_wave2.coMoveStartTick + 240ULL) ||
+            (s_wave2.coMoveDoneProgTick > 0ULL && tick >= s_wave2.coMoveDoneProgTick + 30ULL);
+        if (complete || timedOut) {
+            s_wave2.coMovePhase = 4;
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_CO_MOVEIN] type=%s b00=%d restrict=%llu progress=%.2f citizens=%d hasSoviet=%u",
+                           s_wave2.coMoveType, b00Val, restrictVal, static_cast<double>(prog),
+                           citCount, static_cast<unsigned>(s_wave2.coMoveHasSoviet));
+            char det[128] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE,
+                        "type=%s,b00=%d,restrict=%llu,prog=%.2f,cit=%d",
+                        s_wave2.coMoveType, b00Val, restrictVal, static_cast<double>(prog), citCount);
+            LogWorldAct(gen, tick, "CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST",
+                        complete ? "VERIFIED" : "FAILED", det);
+        }
+    }
+}
+
+static bool RunLivePassiveBorderClampCheck(const unsigned char* exe, unsigned long long blueprintPtr)
+{
+    if (!exe || !IsPointerLikeX64(static_cast<uintptr_t>(blueprintPtr))) return false;
+    unsigned char* const w = const_cast<unsigned char*>(exe) + WORLD_RVA;
+    unsigned char* const b = reinterpret_cast<unsigned char*>(static_cast<uintptr_t>(blueprintPtr));
+    int32_t origB00 = 0;
+    unsigned char origSov = 0u;
+    unsigned char origNato = 0u;
+    if (!SafeReadPod(reinterpret_cast<const int32_t*>(b + BLD_GET_CITIZENS_OFFSET), &origB00) ||
+        !SafeReadPod(w + WORLD_HAS_SOVIET_BORDER_OFFSET, &origSov) ||
+        !SafeReadPod(w + WORLD_HAS_NATO_BORDER_OFFSET, &origNato)) {
+        return false;
+    }
+    (void)SafeWritePod(reinterpret_cast<int32_t*>(b + BLD_GET_CITIZENS_OFFSET), static_cast<int32_t>(-80));
+    SettingsSync_LockstepBaseline();
+    (void)SafeWritePod(reinterpret_cast<int32_t*>(b + BLD_GET_CITIZENS_OFFSET), static_cast<int32_t>(120));
+    (void)SafeWritePod(w + WORLD_HAS_SOVIET_BORDER_OFFSET, static_cast<unsigned char>(0u));
+    (void)SafeWritePod(w + WORLD_HAS_NATO_BORDER_OFFSET, static_cast<unsigned char>(0u));
+    SettingsSync_LockstepDetect();
+    int32_t afterDetect = 0;
+    const bool okRead = SafeReadPod(reinterpret_cast<const int32_t*>(b + BLD_GET_CITIZENS_OFFSET), &afterDetect);
+    (void)SafeWritePod(w + WORLD_HAS_SOVIET_BORDER_OFFSET, origSov);
+    (void)SafeWritePod(w + WORLD_HAS_NATO_BORDER_OFFSET, origNato);
+    (void)SafeWritePod(reinterpret_cast<int32_t*>(b + BLD_GET_CITIZENS_OFFSET), origB00);
+    SettingsSync_LockstepBaseline();
+    return okRead && (afterDetect == -80);
+}
+
+void SmokeWorld_TickConstrGuards(int gen, bool isHost, bool hasSrcBld,
+                                 const float srcBldPos[3], int srcBldCat,
+                                 unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || s_wave2.constrGuardPhase >= 2) return;
+    if (s_wave2.constrGuardPhase == 0) {
+        if (!s_wave2.hasCoResBlueprint || tick < s_wave2.coResVerifiedTick + 5ULL) return;
+        const unsigned long long bpPtr = SmokeProbe_FindBuildingPtrAtPos(s_wave2.coResPos, s_wave2.coResCat);
+        int citBefore = -1;
+        if (!bpPtr || !SmokeProbe_ReadBuildingCitizenCount(bpPtr, &citBefore) || citBefore != 0) {
+            s_wave2.constrGuardPhase = 2;
+            LogWorldAct(gen, tick, "CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST", "FAILED", "blueprint_invalid");
+            return;
+        }
+        unsigned long long srcPtr = hasSrcBld ? SmokeProbe_FindBuildingPtrAtPos(srcBldPos, srcBldCat) : 0ULL;
+        if (!srcPtr || srcPtr == bpPtr) {
+            srcPtr = SmokeProbe_FindOwnedBuildingPtrEx(1, bpPtr);
+        }
+        s_wave2.constrGuardClampOk = RunLivePassiveBorderClampCheck(s_worldExeBase, bpPtr);
+        s_wave2.constrGuardInviteSub = GameCalls_SubmitSmokeInviteCitizensToBuilding(bpPtr, 2u);
+        s_wave2.constrGuardRelocSub = srcPtr ? RouteTools_SubmitSmokeWorkerRelocate(srcPtr, bpPtr, 0) : false;
+        s_wave2.constrGuardSubmitTick = tick;
+        s_wave2.constrGuardPhase = 1;
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "clamp=%u,inviteSub=%u,relocSub=%u",
+                    s_wave2.constrGuardClampOk ? 1u : 0u,
+                    s_wave2.constrGuardInviteSub ? 1u : 0u,
+                    s_wave2.constrGuardRelocSub ? 1u : 0u);
+        LogWorldAct(gen, tick, "CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST", "SUBMITTED", det);
+        return;
+    }
+    if (s_wave2.constrGuardPhase == 1 && tick >= s_wave2.constrGuardSubmitTick + 20ULL) {
+        const unsigned long long bpPtr = SmokeProbe_FindBuildingPtrAtPos(s_wave2.coResPos, s_wave2.coResCat);
+        int citAfter = -1;
+        (void)SmokeProbe_ReadBuildingCitizenCount(bpPtr, &citAfter);
+        int32_t b00After = 0;
+        float progAfter = 1.0f;
+        const bool okFields = ReadBuildingB00AndProg(s_wave2.coResPos, s_wave2.coResCat, &b00After, &progAfter);
+        s_wave2.constrGuardPhase = 2;
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_CONSTR] passiveBorderClamp=%u b00After=%d blueprintCitizens=%d inviteSubmitted=%u relocateSubmitted=%u",
+                       s_wave2.constrGuardClampOk ? 1u : 0u, b00After, citAfter,
+                       s_wave2.constrGuardInviteSub ? 1u : 0u, s_wave2.constrGuardRelocSub ? 1u : 0u);
+        const bool ok = okFields && s_wave2.constrGuardClampOk && s_wave2.constrGuardInviteSub &&
+                        s_wave2.constrGuardRelocSub && b00After == 270 && citAfter == 0 && progAfter < 1.0f;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "clamp=%u,b00=%d,cit=%d,prog=%.2f",
+                    s_wave2.constrGuardClampOk ? 1u : 0u, b00After, citAfter, static_cast<double>(progAfter));
+        LogWorldAct(gen, tick, "CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+void SmokeWorld_TickRealisticDemolRulePrep(int gen, bool isHost,
+                                           unsigned long long prepTick, unsigned long long tick)
+{
+    (void)gen;
+    if (!isHost || !s_worldExeBase || prepTick == 0ULL) return;
+    if (!s_wave2.demolRuleChecked && tick >= prepTick) {
+        s_wave2.demolRuleChecked = true;
+        int curRule = 0;
+        if (SafeReadPod(reinterpret_cast<const int*>(s_worldExeBase + WORLD_RVA + 0x5E0u), &curRule) &&
+            curRule <= 1 && Commands_SubmitSmokeDemolitionModeRule(2, &s_wave2.demolOrigRule)) {
+            s_wave2.demolRuleModified = true;
+        }
+        return;
+    }
+    if (s_wave2.demolRuleModified && SmokeWorld_IsPausedCancelDemolishDone() &&
+        tick > s_wave2.pausedCancelTick + 1ULL) {
+        s_wave2.demolRuleModified = false;
+        (void)Commands_SubmitSmokeDemolitionModeRule(s_wave2.demolOrigRule, nullptr);
+    }
+}
+
+bool SmokeWorld_IsPausedBlueprintDemolishDone()
+{
+    return s_wave2.pausedDemoPhase == SW_DONE;
+}
+
+void SmokeWorld_TickPausedBlueprintDemolish(int gen, bool isHost, unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || s_wave2.pausedDemoPhase == SW_DONE) return;
+    if (s_wave2.pausedDemoPhase == SW_PENDING) {
+        if (!s_wave2.hasCoResBlueprint) {
+            s_wave2.pausedDemoPhase = SW_DONE;
+            LogWorldAct(gen, tick, "PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST", "FAILED", "no_co_res_blueprint");
+            return;
+        }
+        unsigned long long ea8 = 0;
+        if (!SmokeProbe_ReadBuildingFieldAtPos(s_wave2.coResPos, s_wave2.coResCat,
+                                               BLD_IS_DEMOLITION_SITE_OFFSET, 1u, &ea8)) {
+            s_wave2.pausedDemoPhase = SW_DONE;
+            LogWorldAct(gen, tick, "PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST", "FAILED", "blueprint_missing_before_pause");
+            return;
+        }
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s_wave2.pausedDemoBldBefore = sum.buildings;
+        s_wave2.pausedDemoTick = tick;
+        s_wave2.pausedDemoSubmitMs = GetTickCount64();
+
+        SubmitDemolishBuilding(s_wave2.coResPos, s_wave2.coResCat, false);
+        s_wave2.pausedDemoPhase = SW_SUBMITTED;
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "pausedTick=%llu,bldBefore=%d", tick, sum.buildings);
+        LogWorldAct(gen, tick, "PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST", "SUBMITTED", det);
+        return;
+    }
+    if (s_wave2.pausedDemoPhase == SW_SUBMITTED) {
+        unsigned long long ea8 = 0;
+        const bool stillPresent = SmokeProbe_ReadBuildingFieldAtPos(s_wave2.coResPos, s_wave2.coResCat,
+                                                                    BLD_IS_DEMOLITION_SITE_OFFSET, 1u, &ea8);
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        if (!stillPresent && sum.buildings < s_wave2.pausedDemoBldBefore) {
+            s_wave2.pausedDemoPhase = SW_DONE;
+            s_wave2.hasCoResBlueprint = false;
+            const unsigned long long tickDelta = (tick >= s_wave2.pausedDemoTick)
+                ? (tick - s_wave2.pausedDemoTick) : 0ULL;
+            const bool ok = (tickDelta == 0ULL);
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "bld=%d->%d,tickDelta=%llu,goneWhilePaused=1",
+                        s_wave2.pausedDemoBldBefore, sum.buildings, tickDelta);
+            LogWorldAct(gen, tick, "PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST", ok ? "VERIFIED" : "FAILED", det);
+            return;
+        }
+        if (GetTickCount64() - s_wave2.pausedDemoSubmitMs >= 2200ULL) {
+            s_wave2.pausedDemoPhase = SW_DONE;
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "timeout_present=%d,ea8=%llu,bld=%d->%d",
+                        stillPresent ? 1 : 0, ea8, s_wave2.pausedDemoBldBefore, sum.buildings);
+            LogWorldAct(gen, tick, "PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST", "FAILED", det);
+        }
+    }
+}
+
+bool SmokeWorld_IsPausedCancelDemolishDone()
+{
+    return s_wave2.pausedCancelPhase >= 4;
+}
+
+static bool RunLiveBuildingSwitchCancelProbe(const unsigned char* exe, unsigned long long depotPtr,
+                                             bool* outEb1Masked, bool* outEb0Cap)
+{
+    *outEb1Masked = false;
+    *outEb0Cap = false;
+    if (!exe || !IsPointerLikeX64(static_cast<uintptr_t>(depotPtr)) || !Commands_Capturing()) return false;
+    uint32_t origWord = 0u;
+    unsigned char prevPress = 0u;
+    if (!SafeReadPod(reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(depotPtr) + BLD_CANCEL_DEMOLISH_OFFSET), &origWord) ||
+        !SafeReadPod(exe + SWITCH_PRESS_RVA, &prevPress)) {
+        return false;
+    }
+    if (!SafeWritePod(const_cast<unsigned char*>(exe) + SWITCH_PRESS_RVA, static_cast<unsigned char>(1u))) {
+        return false;
+    }
+    void* const cancelAddr = reinterpret_cast<void*>(static_cast<uintptr_t>(depotPtr) + BLD_CANCEL_DEMOLISH_OFFSET);
+    // 1) Mutate only byte +0xEB1 (DemolishHook byte): BuildingSwitches MUST mask it out (no revert, no cmd).
+    BuildingSwitches_Before(false);
+    (void)SafeWritePod(cancelAddr, origWord ^ 0x00000100u);
+    BuildingSwitches_After(false);
+    uint32_t afterNoise = 0u;
+    if (SafeReadPod(cancelAddr, &afterNoise) && afterNoise == (origWord ^ 0x00000100u)) {
+        *outEb1Masked = true;
+    }
+    (void)SafeWritePod(cancelAddr, origWord);
+
+    // 2) Set byte +0xEB0 = 1 (Cancel Demolition): BuildingSwitches captures it and reverts low byte locally.
+    BuildingSwitches_Before(false);
+    (void)SafeWritePod(cancelAddr, origWord | 0x00000001u);
+    BuildingSwitches_After(false);
+    uint32_t afterCap = 0u;
+    if (SafeReadPod(cancelAddr, &afterCap) && ((afterCap & 0xFFu) == (origWord & 0xFFu))) {
+        *outEb0Cap = true;
+    }
+    (void)SafeWritePod(const_cast<unsigned char*>(exe) + SWITCH_PRESS_RVA, prevPress);
+    return *outEb1Masked && *outEb0Cap;
+}
+
+void SmokeWorld_TickPausedCancelDemolish(int gen, bool isHost, bool hasDepot,
+                                         const float depotPos[3], int depotCat,
+                                         unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || s_wave2.pausedCancelPhase >= 4) return;
+    if (s_wave2.pausedCancelPhase == 0) {
+        if (!hasDepot || !depotPos) {
+            s_wave2.pausedCancelPhase = 4;
+            LogWorldAct(gen, tick, "PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST", "FAILED", "no_host_depot");
+            return;
+        }
+        const unsigned long long depotPtr = SmokeProbe_FindBuildingPtrAtPos(depotPos, depotCat);
+        int32_t demolModeRule = 0;
+        unsigned long long ea8 = 1ULL;
+        int bldId = 0;
+        (void)SafeReadPod(reinterpret_cast<const int32_t*>(s_worldExeBase + WORLD_RVA + 0x5E0u), &demolModeRule);
+        if (!depotPtr ||
+            !SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, BLD_IS_DEMOLITION_SITE_OFFSET, 1u, &ea8) ||
+            ea8 != 0ULL || demolModeRule <= 1 ||
+            !SafeReadPod(reinterpret_cast<const int*>(static_cast<uintptr_t>(depotPtr)), &bldId)) {
+            s_wave2.pausedCancelPhase = 4;
+            LogWorldAct(gen, tick, "PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST", "FAILED", "depot_or_rule_not_ready");
+            return;
+        }
+        s_wave2.pausedCancelHookUiOk = DemolishHook_CanTakeCallerForTest(0x83DA62ULL);
+        DemolishHook_Reset();
+        const bool d0 = !DemolishHook_CheckAndRecordPendingForTest(bldId, 1000ULL);
+        const bool d1 = DemolishHook_CheckAndRecordPendingForTest(bldId, 1100ULL);
+        const bool d2 = !DemolishHook_CheckAndRecordPendingForTest(bldId, 1400ULL);
+        DemolishHook_Reset();
+        s_wave2.pausedCancelDedupOk = (d0 && d1 && d2);
+        s_wave2.pausedCancelTick = tick;
+        s_wave2.pausedCancelStageMs = GetTickCount64();
+        SubmitDemolishBuilding(depotPos, depotCat, false);
+        s_wave2.pausedCancelPhase = 1;
+        LogWorldAct(gen, tick, "PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST", "SUBMITTED", "realistic_demolish_on_pause");
+        return;
+    }
+
+    if (s_wave2.pausedCancelPhase == 1) {
+        unsigned long long ea8 = 0ULL;
+        unsigned long long timerBits = 0ULL;
+        if (SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, BLD_IS_DEMOLITION_SITE_OFFSET, 1u, &ea8) &&
+            ea8 != 0ULL &&
+            SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, BLD_DEMOLISH_TIMER_OFFSET, 4u, &timerBits)) {
+            uint32_t u32 = static_cast<uint32_t>(timerBits);
+            float t = 0.0f;
+            memcpy(&t, &u32, sizeof(t));
+            s_wave2.pausedCancelTimer = t;
+            SubmitDemolishBuilding(depotPos, depotCat, false); // duplicate LS_CMD_DEMOLISH -> idempotent_skip
+            s_wave2.pausedCancelStageMs = GetTickCount64();
+            s_wave2.pausedCancelPhase = 2;
+            return;
+        }
+        if (GetTickCount64() - s_wave2.pausedCancelStageMs >= 2000ULL) {
+            s_wave2.pausedCancelPhase = 4;
+            LogWorldAct(gen, tick, "PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST", "FAILED", "demol_site_timeout");
+        }
+        return;
+    }
+
+    if (s_wave2.pausedCancelPhase == 2) {
+        if (GetTickCount64() - s_wave2.pausedCancelStageMs < 350ULL) return;
+        const unsigned long long depotPtr = SmokeProbe_FindBuildingPtrAtPos(depotPos, depotCat);
+        (void)RunLiveBuildingSwitchCancelProbe(s_worldExeBase, depotPtr,
+                                               &s_wave2.pausedCancelEb1Masked,
+                                               &s_wave2.pausedCancelEb0Cap);
+        s_wave2.pausedCancelStageMs = GetTickCount64();
+        s_wave2.pausedCancelPhase = 3;
+        return;
+    }
+
+    if (s_wave2.pausedCancelPhase == 3) {
+        unsigned long long ea8 = 1ULL;
+        unsigned long long progBits = 0ULL;
+        float prog = 0.0f;
+        const bool present = SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, BLD_IS_DEMOLITION_SITE_OFFSET, 1u, &ea8) &&
+            SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, BLD_PROGRESS_OFFSET, 4u, &progBits);
+        if (present) {
+            uint32_t u32 = static_cast<uint32_t>(progBits);
+            memcpy(&prog, &u32, sizeof(prog));
+        }
+        if (present && ea8 == 0ULL && prog >= 1.0f) {
+            s_wave2.pausedCancelPhase = 4;
+            const unsigned long long tickDelta = (tick >= s_wave2.pausedCancelTick)
+                ? (tick - s_wave2.pausedCancelTick) : 0ULL;
+            const bool timerOk = (s_wave2.pausedCancelTimer > 0.0f && s_wave2.pausedCancelTimer < 12.0f);
+            const bool ok = s_wave2.pausedCancelHookUiOk && s_wave2.pausedCancelDedupOk &&
+                            s_wave2.pausedCancelEb1Masked && s_wave2.pausedCancelEb0Cap &&
+                            timerOk && (tickDelta == 0ULL);
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_CANCEL_DEMOL] hookUi=%u dedup=%u eb1Masked=%u eb0Cap=%u timer=%.2f tickDelta=%llu restored=1",
+                           s_wave2.pausedCancelHookUiOk ? 1u : 0u, s_wave2.pausedCancelDedupOk ? 1u : 0u,
+                           s_wave2.pausedCancelEb1Masked ? 1u : 0u, s_wave2.pausedCancelEb0Cap ? 1u : 0u,
+                           static_cast<double>(s_wave2.pausedCancelTimer), tickDelta);
+            char det[128] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE,
+                        "ui=%u,dedup=%u,eb1Mask=%u,eb0Cap=%u,timer=%.2f,tickDelta=%llu",
+                        s_wave2.pausedCancelHookUiOk ? 1u : 0u, s_wave2.pausedCancelDedupOk ? 1u : 0u,
+                        s_wave2.pausedCancelEb1Masked ? 1u : 0u, s_wave2.pausedCancelEb0Cap ? 1u : 0u,
+                        static_cast<double>(s_wave2.pausedCancelTimer), tickDelta);
+            LogWorldAct(gen, tick, "PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST",
+                        ok ? "VERIFIED" : "FAILED", det);
+            return;
+        }
+        if (GetTickCount64() - s_wave2.pausedCancelStageMs >= 2500ULL) {
+            s_wave2.pausedCancelPhase = 4;
+            LogWorldAct(gen, tick, "PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST", "FAILED", "cancel_drain_timeout");
+        }
+    }
 }

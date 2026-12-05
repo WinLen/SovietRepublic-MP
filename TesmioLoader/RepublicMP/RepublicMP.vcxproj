@@ -182,6 +182,7 @@
     <ClCompile Include="core\main.cpp" />
     <ClCompile Include="core\diag_log.cpp" />
     <ClCompile Include="core\crash_upload.cpp" />
+    <ClCompile Include="core\plugin_conflict.cpp" />
     <ClCompile Include="world_sync\local_builds.cpp" />
     <ClCompile Include="game\present_hook.cpp" />
     <ClCompile Include="session\game_speed.cpp" />
@@ -313,6 +314,7 @@
     <ClInclude Include="core\version.h" />
     <ClInclude Include="core\diag_log.h" />
     <ClInclude Include="core\crash_upload.h" />
+    <ClInclude Include="core\plugin_conflict.h" />
     <ClInclude Include="core\engine_rva.h" />
     <ClInclude Include="core\safe_mem.h" />
     <ClInclude Include="world_sync\buildings\build_sync.h" />
@@ -324,6 +326,7 @@
     <ClInclude Include="save\save_delta.h" />
     <ClInclude Include="transport\network.h" />
     <ClInclude Include="transport\lan_discovery.h" />
+    <ClInclude Include="transport\steam_gns_abi.h" />
     <ClInclude Include="transport\steam_p2p.h" />
     <ClInclude Include="session\save_sync.h" />
     <ClInclude Include="session\smoke_driver.h" />

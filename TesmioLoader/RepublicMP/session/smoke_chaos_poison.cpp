@@ -174,17 +174,36 @@ static void PoisonNetworkManagersAndPickModes(const unsigned char* exeBase, bool
         }
     }
 
-    int existingMode = 0;
-    if (SafeReadPod(exeBase + WORLD_RVA + WORLD_PICK_MODE_A_OFFSET, &existingMode)) {
-        const int modeA = static_cast<int>(SmokePoison_NextU64(rng) % 3ULL);
-        const int modeB = static_cast<int>((SmokePoison_NextU64(rng) + (isHost ? 1ULL : 2ULL)) % 3ULL);
+    unsigned char existingModeA = 0;
+    unsigned char existingModeB = 0;
+    if (SafeReadPod(exeBase + WORLD_RVA + WORLD_PICK_MODE_A_OFFSET, &existingModeA) &&
+        SafeReadPod(exeBase + WORLD_RVA + WORLD_PICK_MODE_B_OFFSET, &existingModeB)) {
+        const unsigned char modeA = static_cast<unsigned char>(SmokePoison_NextU64(rng) & 1ULL);
+        const unsigned char modeB = static_cast<unsigned char>((SmokePoison_NextU64(rng) + (isHost ? 1ULL : 0ULL)) & 1ULL);
         (void)SafeWritePod(const_cast<unsigned char*>(exeBase) + WORLD_RVA + WORLD_PICK_MODE_A_OFFSET, modeA);
         (void)SafeWritePod(const_cast<unsigned char*>(exeBase) + WORLD_RVA + WORLD_PICK_MODE_B_OFFSET, modeB);
+    }
+
+    // Diverge 2-byte scratch money buffer (+0xB32) and CONTINUING_Y_OFFSET (+0xFC0)
+    // between Host and Client to verify zero switch spam and placement-guard isolation under --poison.
+    // (Never touch 0xA32150: that is CAMPAIGN_RVA, not PRESET_CURVE_MODE_RVA!)
+    uint16_t existingScratchB32 = 0;
+    if (SafeReadPod(exeBase + WORLD_RVA + WORLD_FORMAT_MONEY_BUF_OFF, &existingScratchB32)) {
+        const uint16_t scratchVal = static_cast<uint16_t>(
+            (isHost ? 0x1200u : 0x5600u) | (SmokePoison_NextU64(rng) & 0xFFu));
+        (void)SafeWritePod(const_cast<unsigned char*>(exeBase) + WORLD_RVA + WORLD_FORMAT_MONEY_BUF_OFF, scratchVal);
+    }
+
+    float existingContY = 0.0f;
+    if (SafeReadPod(exeBase + WORLD_RVA + 0xFC0u, &existingContY)) {
+        const float contYVal = (isHost ? -12.5f : 18.5f) + SmokePoison_NextFloat(rng, -2.0f, 2.0f);
+        (void)SafeWritePod(const_cast<unsigned char*>(exeBase) + WORLD_RVA + 0xFC0u, contYVal);
     }
 }
 
 void SmokePoison_ApplyFrameDivergence(const unsigned char* exeBase, bool isHost,
-                                      unsigned long long tick, unsigned long long seed)
+                                      unsigned long long tick, unsigned long long seed,
+                                      bool skipInputPoison)
 {
     if (!exeBase || !SmokePoison_IsEnabled()) return;
     if (Commands_IsApplyingRemote() || RoadSync_IsApplyingSegment()) return;
@@ -196,7 +215,9 @@ void SmokePoison_ApplyFrameDivergence(const unsigned char* exeBase, bool isHost,
     (void)SmokePoison_NextU64(&rng);
 
     PoisonCameraAndRay(exeBase, isHost, &rng);
-    PoisonInputBuffer(exeBase, tick, &rng);
+    if (!skipInputPoison) {
+        PoisonInputBuffer(exeBase, tick, &rng);
+    }
     PoisonNetworkManagersAndPickModes(exeBase, isHost, &rng);
 }
 

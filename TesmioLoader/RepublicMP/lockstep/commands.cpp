@@ -5,6 +5,7 @@
 #include "../determinism/sim_patches.h"
 #include "../world_sync/networks/road_sync.h"
 #include "../world_sync/buildings/build_sync.h"
+#include "../world_sync/buildings/demolish_hook.h"
 #include "../world_sync/replay_menus.h"
 #include "../world_sync/local_builds.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
@@ -27,11 +28,25 @@
 #include "rename.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
+#include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include <vector>
 #include <string.h>
 #include <math.h>
+
+#ifndef BLD_IS_DEMOLITION_SITE_OFFSET
+#define BLD_IS_DEMOLITION_SITE_OFFSET 0xEA8u
+#endif
+#ifndef BLD_COLLAPSE_ACTIVE_OFFSET
+#define BLD_COLLAPSE_ACTIVE_OFFSET 0x761u
+#endif
+#ifndef BLD_DEMOLISH_TIMER_OFFSET
+#define BLD_DEMOLISH_TIMER_OFFSET 0xEACu
+#endif
+#ifndef BLD_CANCEL_DEMOLISH_OFFSET
+#define BLD_CANCEL_DEMOLISH_OFFSET 0xEB0u
+#endif
 
 void Commands_Bind(const TsmHost* host)
 {
@@ -327,6 +342,44 @@ static size_t ReadPendingVehDeleteSpanBytes(const BYTE* world)
            ReadStdVecSpanBytes(world, WORLD_PENDING_VEH_DEL_B_OFFSET);
 }
 
+static void DrainCommandDemolishAndCancel(BYTE* world, int kind)
+{
+    if (!world) return;
+    if (kind == LS_CMD_DEMOLISH) {
+        const __int64 bld = BuildSync_GetLastDemolishedBuilding();
+        if (bld != 0) {
+            unsigned char isDemol = 0;
+            unsigned char isCollapse = 0;
+            float timer = 0.0f;
+            if (SafeReadPod((const unsigned char*)(bld + BLD_IS_DEMOLITION_SITE_OFFSET), &isDemol) &&
+                SafeReadPod((const unsigned char*)(bld + BLD_COLLAPSE_ACTIVE_OFFSET), &isCollapse) &&
+                SafeReadPod((const float*)(bld + BLD_DEMOLISH_TIMER_OFFSET), &timer) &&
+                isDemol != 0 && isCollapse == 0 && isfinite(timer) && timer > 12.0f) {
+                const bool drained = SimPatches_DrainDemolishedBuildingsInCommand(world, bld);
+                DiagLog_Printf("INFO",
+                               "[DEMOLISH] immediate boundary drain bld=0x%llX timer=%.2f drained=%d",
+                               (unsigned long long)bld, (double)timer, drained ? 1 : 0);
+            }
+        }
+        return;
+    }
+    if (kind == LS_CMD_BUILDING_SWITCH) {
+        const __int64 cancelBld = BuildingSwitches_TakeLastCancelDemolishTarget();
+        if (cancelBld != 0) {
+            unsigned char isDemol = 0;
+            unsigned char cancelFlag = 0;
+            if (SafeReadPod((const unsigned char*)(cancelBld + BLD_IS_DEMOLITION_SITE_OFFSET), &isDemol) &&
+                SafeReadPod((const unsigned char*)(cancelBld + BLD_CANCEL_DEMOLISH_OFFSET), &cancelFlag) &&
+                isDemol != 0 && cancelFlag != 0) {
+                const bool drained = SimPatches_DrainDemolishedBuildingsInCommand(world, cancelBld);
+                DiagLog_Printf("INFO",
+                               "[DEMOLISH] cancel-demolish boundary drain bld=0x%llX drained=%d",
+                               (unsigned long long)cancelBld, drained ? 1 : 0);
+            }
+        }
+    }
+}
+
 // Makes one command through the replay of its kind. The payload layout is the
 // wire layout of the replay multiplayer; a size that does not match refuses it.
 static void Apply(const Command& c)
@@ -374,9 +427,14 @@ static void Apply(const Command& c)
     BYTE* world = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
     const size_t pendingVehBefore = ReadPendingVehDeleteSpanBytes(world);
     const size_t pendingCityBefore = ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET);
+    BuildSync_ClearLastDemolishedBuilding();
+    (void)BuildingSwitches_TakeLastCancelDemolishTarget();
     if (isRemote) Commands_BeginRemoteReplayScope();
     bool ok = DispatchCommandPayload(c.kind, p, n);
     if (world) {
+        if (ok) {
+            DrainCommandDemolishAndCancel(world, c.kind);
+        }
         const size_t pendingVehAfter = ReadPendingVehDeleteSpanBytes(world);
         const size_t pendingCityAfter = ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET);
         const bool drainVeh = pendingVehAfter > pendingVehBefore;
@@ -385,6 +443,8 @@ static void Apply(const Command& c)
             SimPatches_DrainDeferredDeletesInCommand(world, drainVeh, drainCity);
         }
     }
+    BuildSync_ClearLastDemolishedBuilding();
+    (void)BuildingSwitches_TakeLastCancelDemolishTarget();
     if (isRemote) Commands_EndRemoteReplayScope();
     InputBlock_EndNeutral();
     InterlockedDecrement(&g_applying);
@@ -829,6 +889,28 @@ bool Commands_ApplyGameRulesForTest(const void* data, size_t size)
     return ApplyGameRules(data, size);
 }
 
+bool Commands_SubmitSmokeDemolitionModeRule(int newRuleVal, int* outOldRuleVal)
+{
+    if (outOldRuleVal) *outOldRuleVal = 0;
+    if (!g_exeBase || !Commands_Capturing()) return false;
+    const BYTE* world = g_exeBase + WORLD_RVA;
+    int oldRule = 0;
+    if (!SafeReadPod(reinterpret_cast<const int*>(world + 0x5E0u), &oldRule)) return false;
+    if (outOldRuleVal) *outOldRuleVal = oldRule;
+
+    LsGameRules m = {};
+    for (size_t i = 0; i < sizeof(kGameRules) / sizeof(kGameRules[0]); ++i) {
+        if (!SafeMemcpyPod(m.copy[i], world + kGameRules[i].rule, kGameRules[i].bytes)) {
+            return false;
+        }
+        if (kGameRules[i].rule == 0x5E0u) {
+            memcpy(m.copy[i], &newRuleVal, sizeof(newRuleVal));
+        }
+    }
+    Commands_Submit(LS_CMD_GAME_RULES, &m, sizeof(m));
+    return true;
+}
+
 void Commands_Collect()
 {
     if (!g_capturing) return;
@@ -902,6 +984,8 @@ void Commands_SetSession(int role)
     SettingsSync_LockstepReset();
     BuildingSwitches_Reset();
     VehicleSwitches_Reset();
+    DemolishHook_Reset();
+    BuildSync_ClearLastDemolishedBuilding();
     GameCalls_ResetSessionState();
     Lock();
     g_outbox.clear();

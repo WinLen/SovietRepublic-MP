@@ -31,6 +31,7 @@ struct TestCase {
 };
 
 bool Test_PacingAndHeldFrameSmoothness();
+bool Test_V1818_ConflictDeterminismAndDesyncDumps();
 
 int main()
 {
@@ -140,6 +141,11 @@ int main()
         { "ChaosPropertyFuzz_DirtyGlobalsCaptureAndInterleaving (500x Poison/Timer, C3dMeshFuzz, SwitchCapture, TwoStates)", &Test_ChaosPropertyFuzz },
         { "PacingAndHeldFrameSmoothness (AdaptiveWindow, ProportionalPacing, ClientFlush, HeldFrameDecay)", &Test_PacingAndHeldFrameSmoothness },
         { "V1817_ForkliftJoinHubAndSaveDelta (CargoDtor0x124C10, ZeroInit, VehicleCopy, JoinHubBMod, SaveDelta, P2PBulk)", &Test_V1817_ForkliftJoinHubAndSaveDelta },
+        { "V1818_ConflictDeterminismAndDesyncDumps (PluginConflict, VehSuppress, StateHashUtils, DesyncBuckets, Visibility)", &Test_V1818_ConflictDeterminismAndDesyncDumps },
+        { "Wave2_BuildingDemolitionFixes (Dialog424UiGate, SwitchMask0xEB1, Drain0x150420, Dedup350ms, Idempotency)", &Test_Wave2_BuildingDemolitionFixes },
+        { "Wave2_F1DeterminismAndPickModes (RenderWorldTerrainRestore, ClearHover0xA2E658, BuildModePick, RoadSnapFlags, PoisonWidth)", &Test_Wave2_F1DeterminismAndPickModes },
+        { "Wave2_SettingsSyncAndCoMoveIn (CoPositiveB00, PassiveBorderClamp, AutoPurchaseFilter, StateHashBldFields)", &Test_Wave2_SettingsSyncAndCoMoveIn },
+        { "Wave2_InviteAndWorkerRelocateGuards (InviteCitizensValidation, UnlimitedMoney0x5A0, WorkerRelocateGuards)", &Test_Wave2_InviteAndWorkerRelocateGuards },
     };
 
     for (const auto& tc : kTests) {

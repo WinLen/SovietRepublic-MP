@@ -311,9 +311,47 @@ static void LinkSpawnedChildToParent(U64 world)
     }
 }
 
+#ifndef BLD_CAT_RESIDENTIAL
+#define BLD_CAT_RESIDENTIAL 2
+#endif
+
+static bool ValidateInviteCitizensTarget(U64 building, U64* outBldType)
+{
+    const float progress = *(const float*)(building + BLD_PROGRESS_OFFSET);
+    const unsigned char isDemolishing = *(const unsigned char*)(building + BLD_IS_DEMOLITION_SITE_OFFSET);
+    if (!(progress >= 1.0f) || isDemolishing != 0) {
+        Logf("republicmp  GAME CALL: invite_citizens skipped (not ready: progress=%.2f demol=%u)",
+             progress, (unsigned)isDemolishing);
+        return false;
+    }
+
+    const U64 bldType = Q(building + BLD_TYPE_OFFSET);
+    const int cat = bldType ? *(const int*)(bldType + BLD_TYPE_CAT_OFF) : -1;
+    if (!bldType || cat != BLD_CAT_RESIDENTIAL) {
+        Logf("republicmp  GAME CALL: invite_citizens skipped (non-residential: cat=%d)", cat);
+        return false;
+    }
+
+    if (TwoStates_IsActive()) {
+        const int owner = TwoStates_GetCommandOwner();
+        if (owner != 0) {
+            const float* pos = (const float*)(building + OBJ_POS_OFFSET);
+            if (!TwoStates_CanControlBuilding(*(const int*)building, pos[0], pos[2], owner)) {
+                Logf("republicmp  GAME CALL: invite_citizens skipped (foreign owner=%d pos=(%.1f,%.1f))",
+                     owner, pos[0], pos[2]);
+                return false;
+            }
+        }
+    }
+    *outBldType = bldType;
+    return true;
+}
+
 static void InviteCitizensNow(U64 world, U64 building, unsigned mode)
 {
     if (!world || !building || mode > 3) return;
+    U64 bldType = 0;
+    if (!ValidateInviteCitizensTarget(building, &bldType)) return;
     typedef U64 (*SpawnCitizenFn)(U64 world, U64 bld, unsigned char isChild, unsigned char isSoviet, unsigned char isThirdWorld, unsigned char unusedZero);
     typedef int (*RandFn)();
     typedef float (*RandFloatFn)(float minVal, float maxVal);
@@ -330,8 +368,7 @@ static void InviteCitizensNow(U64 world, U64 building, unsigned mode)
         U64 cit = Q(p);
         if (cit && Q(cit + CIT_PARENT_PTR_OFF) == 0) currentIndependent++;
     }
-    U64 bldType = Q(building + BLD_TYPE_OFFSET);
-    U64 resSpec = bldType ? Q(bldType + BLD_TYPE_RES_SPEC_PTR_OFF) : 0;
+    U64 resSpec = Q(bldType + BLD_TYPE_RES_SPEC_PTR_OFF);
     if (!resSpec) return;
     int maxFlats = (int)(*(const float*)(resSpec + RES_SPEC_MAX_FLATS_FLOAT_OFF));
     if (currentIndependent >= maxFlats) return;
@@ -345,6 +382,7 @@ static void InviteCitizensNow(U64 world, U64 building, unsigned mode)
     const int childMod = isUsd ? 3 : 2;
     const unsigned char isSoviet = isUsd ? 0 : 1;
     const unsigned char isThirdWorld = isUsd ? 1 : 0;
+    const bool unlimitedMoney = (*(const int*)(world + WORLD_UNLIMITED_MONEY_OFFSET) != 0);
 
     float kExpertMult = *(const float*)(g_exeBase + RVA_INVITE_EXPERT_MULT_FLOAT);
     if (kExpertMult <= 0.0f) kExpertMult = 2.5f;
@@ -365,9 +403,10 @@ static void InviteCitizensNow(U64 world, U64 building, unsigned mode)
 
         float basePrice = *(const float*)(world + (isUsd ? WORLD_PRICE_IMMIGRANT_USD_OFF : WORLD_PRICE_IMMIGRANT_RUB_OFF));
         double price = (double)(basePrice * rateMult);
-        if (*treasury <= price || currentIndependent >= maxFlats) break;
+        if (currentIndependent >= maxFlats) break;
+        if (!unlimitedMoney && *treasury <= price) break;
 
-        *treasury -= price;
+        if (!unlimitedMoney) *treasury -= price;
         spawnCit(world, building, 0, isSoviet, isThirdWorld, 0);
         if (isExpert) {
             float edu = randFloatFn ? randFloatFn(kEduMin, kEduMax) : kEduMin;
@@ -3008,11 +3047,15 @@ static bool TryGetSmokeResidentialFreeFlats(U64 bld, int stateOwner, bool twoSta
 {
     if (!IsPointerLikeX64(bld)) return false;
     float progress = 0.0f;
-    if (!SafeReadPod((const float*)(bld + BLD_PROGRESS_OFFSET), &progress) || progress < 1.0f) return false;
+    if (!SafeReadPod((const float*)(bld + BLD_PROGRESS_OFFSET), &progress) || !(progress >= 1.0f)) return false;
+    unsigned char isDemol = 1u;
+    if (!SafeReadPod((const unsigned char*)(bld + BLD_IS_DEMOLITION_SITE_OFFSET), &isDemol) || isDemol != 0u) return false;
 
     U64 bldType = 0;
     U64 resSpec = 0;
+    int cat = -1;
     if (!SafeReadPod((const U64*)(bld + BLD_TYPE_OFFSET), &bldType) || !IsPointerLikeX64(bldType)) return false;
+    if (!SafeReadPod((const int*)(bldType + BLD_TYPE_CAT_OFF), &cat) || cat != BLD_CAT_RESIDENTIAL) return false;
     if (!SafeReadPod((const U64*)(bldType + BLD_TYPE_RES_SPEC_PTR_OFF), &resSpec) || !IsPointerLikeX64(resSpec)) return false;
 
     float maxFlatsF = 0.0f;
@@ -3113,6 +3156,22 @@ bool GameCalls_SubmitSmokeInviteCitizens(int stateOwner, unsigned mode, int* out
 
     Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
     if (outFreeFlats) *outFreeFlats = chosenFreeFlats;
+    return true;
+}
+
+bool GameCalls_SubmitSmokeInviteCitizensToBuilding(unsigned long long bldPtr, unsigned mode)
+{
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !Commands_Capturing() ||
+        !IsPointerLikeX64(bldPtr) || mode > 3u) {
+        return false;
+    }
+    const int siteIdx = FindSmokeInviteSiteIndex(mode);
+    if (siteIdx < 0) return false;
+    const U64 args[MAX_ARGS] = { (U64)World(), 0, 0, bldPtr, 0, 0, 0 };
+    GameCallMsg msg = {};
+    if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
+    if (!Commands_Capturing()) return false;
+    Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
     return true;
 }
 

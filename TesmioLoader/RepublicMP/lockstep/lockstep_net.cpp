@@ -101,6 +101,7 @@ static char g_desync[256] = "";
 static volatile unsigned long long g_lastMatched = 0; // the last tick both summaries matched
 static int g_hardMismatchCount = 0;
 static unsigned long long g_lastSoftDriftLogTick = 0;
+static unsigned g_lastSoftDriftLogMask = 0;
 
 // Player side.
 static std::deque<LsGrant> g_grants;
@@ -311,6 +312,7 @@ static void ResetState()
     g_lastMatched = 0;
     g_hardMismatchCount = 0;
     g_lastSoftDriftLogTick = 0;
+    g_lastSoftDriftLogMask = 0;
     g_hostStateKnown = false;
     g_hostState.paused = 1;
     g_hostState.speed = 1;
@@ -486,6 +488,7 @@ bool LockstepNet_CompareSummaryForTest(const StateSummary& a, const StateSummary
 
 static void LogDesyncSummaryLines(const StateSummary& a, const StateSummary& b)
 {
+    if (!H || !H->log) return;
     Logf("republicmp  LOCKSTEP:   counts host(bld=%d con=%d veh=%d cit=%d line=%d loan=%d) vs player(bld=%d con=%d veh=%d cit=%d line=%d loan=%d)",
          a.buildings, a.constructions, a.vehicles, a.citizens, a.lines, a.loans,
          b.buildings, b.constructions, b.vehicles, b.citizens, b.lines, b.loans);
@@ -507,12 +510,28 @@ static void CompareSummaryPair(unsigned long long tick, const StateSummary& a, c
 
     if (bldSoftDiff || conSoftDiff || vehLogicalDiff || vehPosDiff || citSoftDiff || moneyDiff) {
         VehicleSoftSync_RequestImmediate();
-        if (tick >= g_lastSoftDriftLogTick + 300) {
-            g_lastSoftDriftLogTick = tick;
-            Logf("republicmp  SOFT_SYNC: tick %llu in-transit drift (bldSoft=%d conSoft=%d vehLogic=%d vehPos=%d citSoft=%d money=%d, buildings %d/%d con %d/%d vehicles %d/%d cargo %.2f/%.2f citizens %d/%d age %.1f/%.1f rub %.2f/%.2f) - healing via LS_CMD_VEHICLE_SOFT_SYNC",
-                 tick, (int)bldSoftDiff, (int)conSoftDiff, (int)vehLogicalDiff, (int)vehPosDiff, (int)citSoftDiff, (int)moneyDiff,
-                 a.buildings, b.buildings, a.constructions, b.constructions, a.vehicles, b.vehicles, a.cargoTotal, b.cargoTotal,
-                 a.citizens, b.citizens, a.ageTotal, b.ageTotal, a.rub, b.rub);
+        const unsigned curMask =
+            (bldSoftDiff ? 1u : 0u) |
+            (conSoftDiff ? 2u : 0u) |
+            (vehLogicalDiff ? 4u : 0u) |
+            (vehPosDiff ? 8u : 0u) |
+            (citSoftDiff ? 16u : 0u) |
+            (moneyDiff ? 32u : 0u);
+        const bool timerElapsed = (tick >= g_lastSoftDriftLogTick + 300);
+        const bool newFlagActivated = ((curMask & ~g_lastSoftDriftLogMask) != 0u);
+        if (timerElapsed || newFlagActivated) {
+            if (timerElapsed) {
+                g_lastSoftDriftLogTick = tick;
+                g_lastSoftDriftLogMask = curMask;
+            } else {
+                g_lastSoftDriftLogMask |= curMask;
+            }
+            if (H && H->log) {
+                Logf("republicmp  SOFT_SYNC: tick %llu in-transit drift (bldSoft=%d conSoft=%d vehLogic=%d vehPos=%d citSoft=%d money=%d, buildings %d/%d con %d/%d vehicles %d/%d cargo %.2f/%.2f citizens %d/%d age %.1f/%.1f rub %.2f/%.2f) - healing via LS_CMD_VEHICLE_SOFT_SYNC",
+                     tick, (int)bldSoftDiff, (int)conSoftDiff, (int)vehLogicalDiff, (int)vehPosDiff, (int)citSoftDiff, (int)moneyDiff,
+                     a.buildings, b.buildings, a.constructions, b.constructions, a.vehicles, b.vehicles, a.cargoTotal, b.cargoTotal,
+                     a.citizens, b.citizens, a.ageTotal, b.ageTotal, a.rub, b.rub);
+            }
         }
     }
 
@@ -524,10 +543,12 @@ static void CompareSummaryPair(unsigned long long tick, const StateSummary& a, c
 
     VehicleSoftSync_RequestImmediate();
     if (++g_hardMismatchCount < 3) {
-        Logf("republicmp  LOCKSTEP: transient %sdifference after tick %llu (%d/3) - awaiting soft sync convergence (prod %.2f/%.2f storage %.2f/%.2f cargo %.2f/%.2f rub %.2f/%.2f usd %.2f/%.2f)",
-             what, tick, g_hardMismatchCount,
-             a.productionTotal, b.productionTotal, a.storageTotal, b.storageTotal,
-             a.cargoTotal, b.cargoTotal, a.rub, b.rub, a.usd, b.usd);
+        if (H && H->log) {
+            Logf("republicmp  LOCKSTEP: transient %sdifference after tick %llu (%d/3) - awaiting soft sync convergence (prod %.2f/%.2f storage %.2f/%.2f cargo %.2f/%.2f rub %.2f/%.2f usd %.2f/%.2f)",
+                 what, tick, g_hardMismatchCount,
+                 a.productionTotal, b.productionTotal, a.storageTotal, b.storageTotal,
+                 a.cargoTotal, b.cargoTotal, a.rub, b.rub, a.usd, b.usd);
+        }
         if (g_hardMismatchCount == 1) {
             LogDesyncSummaryLines(a, b);
         }
@@ -540,7 +561,9 @@ static void CompareSummaryPair(unsigned long long tick, const StateSummary& a, c
     EnterCriticalSection(&g_inLock);
     memcpy(g_desync, desyncBuf, sizeof(g_desync));
     LeaveCriticalSection(&g_inLock);
-    Logf("republicmp  LOCKSTEP: DESYNC - %s", desyncBuf);
+    if (H && H->log) {
+        Logf("republicmp  LOCKSTEP: DESYNC - %s", desyncBuf);
+    }
     LogDesyncSummaryLines(a, b);
     StateHash_LogDesyncBreakdown(what, tick);
     Send(LS_DESYNC, desyncBuf, strlen(desyncBuf)); // the player shows it too
@@ -570,6 +593,7 @@ void LockstepNet_ResetCompareForTest()
     g_hardMismatchCount = 0;
     g_lastMatched = 0;
     g_lastSoftDriftLogTick = 0;
+    g_lastSoftDriftLogMask = 0;
 }
 
 void LockstepNet_CompareSummariesForTest(unsigned long long tick, const StateSummary& hostSum, const StateSummary& playerSum)

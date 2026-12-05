@@ -130,6 +130,12 @@ struct RoadSyncRoadLink {
     float node[3];
 };
 
+// High bits of RoadSyncSegment::snapFlags carry sender's local pick/snap modes
+// (WORLD+0xF6A0 F4 near snap, WORLD+0xF738 F1 grid snap) for deterministic replay.
+#define ROAD_SYNC_SNAP_PICK_A   0x10u
+#define ROAD_SYNC_SNAP_PICK_B   0x20u
+#define ROAD_SYNC_SNAP_HAS_PICK 0x40u
+
 // Everything needed to rebuild one committed segment.
 struct RoadSyncSegment {
     int category;       // RoadSyncCategory
@@ -147,7 +153,7 @@ struct RoadSyncSegment {
     unsigned char snapModeStart;     // manager+0x74A
     unsigned char snapModeEnd;       // manager+0x74B
     unsigned char needsTerrainLevel; // manager+0x312: auto-level terrain along road/footpath in 0x518A80
-    unsigned char snapFlags;         // bit 0: +0x748, bit 1: +0x749, bit 2: +0x5CB, bit 3: +0x5CC
+    unsigned char snapFlags;         // bit 0: +0x748, bit 1: +0x749, bit 2: +0x5CB, bit 3: +0x5CC, bits 4..6: ROAD_SYNC_SNAP_PICK_*
     float snapOffsetStart[3];        // manager+0x74C..0x754
     float snapOffsetEnd[3];          // manager+0x758..0x760
     int pointCount;     // interior points, 0..ROAD_SYNC_MAX_POINTS (power-line spans can have 0-1)
@@ -355,6 +361,64 @@ void RoadSync_ReadFootpathLinks(__int64 manager, int category, RoadSyncSegment& 
 // game recomputes them on the next frame.
 void RoadSync_ClearHover();
 
+// Multi-manager drag state guard used around building placement replay so
+// auto-connected roads/footpaths cannot leave live committed nodes in
+// manager+0x428/+0x430 (nor clobber an active local drag on another tool).
+struct RoadSyncManagerDragState {
+    unsigned char dragActive;
+    bool managerHadDrag;
+    bool endNodeRejected;
+    bool saveFaulted;
+    bool hasCurve;
+    bool startNodeWasInNet;
+    bool field740WasInNet;
+    bool edge340WasInMgr;
+    bool node348WasInMgr;
+    bool seg360WasInRoad;
+    bool node370WasInRoad;
+    float curveValue;                // manager + 0x48 (NET_MGR_CURVE_OFFSET)
+    float curveAux;                  // manager + 0x4C (NET_MGR_CURVE_AUX_OFFSET)
+    void* previewA;                  // manager + 0x5F8
+    void* previewB;                  // manager + 0x600
+    __int64 startNode;               // manager + 0x428
+    __int64 endNode;                 // manager + 0x430
+    __int64 field740;                // manager + 0x740
+    unsigned char startAttached;     // manager + 0x748
+    unsigned char endAttached;       // manager + 0x749
+    unsigned char snapModeStart;     // manager + 0x74A
+    unsigned char snapModeEnd;       // manager + 0x74B
+    unsigned char snapFlag5CB;       // manager + 0x5CB
+    unsigned char snapFlag5CC;       // manager + 0x5CC
+    unsigned char needsTerrainLevel; // manager + 0x312
+    unsigned char startDir[24];      // manager + 0x328..0x33F
+    float snapOffsetStart[3];        // manager + 0x74C..0x757
+    float snapOffsetEnd[3];          // manager + 0x758..0x763
+    long long portBldStart;          // manager + 0x340
+    long long portIdxStart;          // manager + 0x348
+    long long portBldEnd;            // manager + 0x350
+    int portIdxEnd;                  // manager + 0x358
+    long long ownSegStart;           // manager + 0x360
+    int ownPtStart;                  // manager + 0x368
+    long long ownNodeStart;          // manager + 0x370
+    RoadSyncPoint* routePts;         // heap snapshot of manager + 0x410
+    int routeCount;
+};
+
+struct RoadSyncAllDragGuard {
+    bool active;
+    __int64 thisPtr;
+    unsigned char dragActive;        // thisPtr + TOOL_DRAG_ACTIVE_OFFSET
+    float continuingY;               // thisPtr + CONTINUING_Y_OFFSET_OFFSET (0xFC0)
+    unsigned char dragScratch[24];   // thisPtr + WORLD_DRAG_START_POS_OFFSET (0xD350)
+    bool hasSecondRailCurve;
+    float secondRailCurve;           // *(thisPtr + 0xF9B0) + 0x48
+    float secondRailCurveAux;        // *(thisPtr + 0xF9B0) + 0x4C
+    RoadSyncManagerDragState managers[ROAD_SYNC_CATEGORY_COUNT];
+};
+
+void RoadSync_SaveAllManagersDragState(RoadSyncAllDragGuard* out);
+void RoadSync_RestoreAllManagersDragState(RoadSyncAllDragGuard* saved);
+
 // Hooks FUN_1405258e0 / FUN_140525c30 (see RoadSyncPlanStartMsg). Call once
 // from TsmPluginStart.
 bool RoadSync_InstallPlanStartHooks();
@@ -451,6 +515,7 @@ void RoadSync_ClearPlannedSegments();
 __int64 RoadSync_FindNetworkLinkEdgeForTest(__int64 network, const RoadSyncRoadLink& l, const float* joinPos,
                                             bool requireInteriorPoint, int* outPointIndex, int* outMatchMode);
 bool RoadSync_SetRoadHoverForTest(const RoadSyncRoadLink& l, const float* joinPos);
+bool RoadSync_InPointerListForTest(__int64 list, __int64 p);
 
 // Smoke testbed helpers: find an existing or newly built segment without touching hover globals.
 bool RoadSync_FindSmokeSampleSegment(int category, int stateOwner, bool inBorderZone,
@@ -458,6 +523,37 @@ bool RoadSync_FindSmokeSampleSegment(int category, int stateOwner, bool inBorder
                                      float outPerpDir[3], int* outTypeId, int* outVariant);
 bool RoadSync_FindSmokeSegmentNearPos(int category, const float nearPos[3], float maxDistXZ,
                                       RoadSyncRoadLink* outLink, int* outTypeId, int* outVariant);
+
+// Pure-POD snapshot/check helpers for live concurrent pedestrian drag E2E verification.
+struct SmokePedCommittedNodeSnap {
+    __int64 nodePtr;
+    float pos[3];
+};
+
+struct SmokePedDragSnapshot {
+    bool valid;
+    __int64 startNode;
+    __int64 endNode;
+    int committedNodeCount;
+    SmokePedCommittedNodeSnap* committedNodes;
+};
+
+struct SmokePedDragCheck {
+    bool valid;
+    __int64 startNode;
+    __int64 endNode;
+    bool endNodeInNetNodes;
+    bool nodesPreserved;
+    unsigned char dragActiveBeforeCancel;
+    unsigned char dragActiveAfterCancel;
+    int committedCountBefore;
+    int committedCountAfter;
+    float maxCommittedNodeDelta;
+};
+
+void RoadSync_FreeSmokePedDragSnapshot(SmokePedDragSnapshot* snap);
+bool RoadSync_SetupSmokePedestrianDrag(const float startPos[3], const float endPos[3], SmokePedDragSnapshot* out);
+bool RoadSync_VerifyAndCancelSmokePedestrianDrag(SmokePedDragSnapshot* snap, SmokePedDragCheck* out);
 
 // Formats the applied-count tail for plan-start / group-tool log messages without false (DIFFERENT) in Lockstep.
 void RoadSync_FormatStartedSummary(const char* noun, bool ok, int started, int senderStarted,

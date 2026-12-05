@@ -3809,7 +3809,7 @@ bool Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap()
     TEST_CHECK(strcmp(outMenu, "custom_vehicle_station_x") == 0);
 
     // 2. SmokeProbe_FindOwnedBuildingForSetting respects TwoStates_BuildingPosKey(x, z)
-    std::vector<BYTE> bldEastBuf(0x1000, 0);
+    std::vector<BYTE> bldEastBuf(BUILDING_STRUCT_BYTES, 0);
     *(int*)(bldEastBuf.data()) = 111; // arbitrary raw ID != BuildingPosKey
     *(BYTE**)(bldEastBuf.data() + BLD_TYPE_OFFSET) = btypeDepot;
     *(float*)(bldEastBuf.data() + BLD_PROGRESS_OFFSET) = 1.0f;
@@ -3881,4 +3881,314 @@ bool Test_LiveE2eGameplayHelpers_ProbeParityAndBootstrap()
            SubTest_LiveE2e_EarlyGen0TicksNeverFailPending() &&
            SubTest_LiveE2e_ParityLineAndRoadConstrSiteProbe() &&
            SubTest_LiveE2e_WorldHelpersRespectScheduleAndFlags();
+}
+
+// ---------------------------------------------------------------------------
+// Wave-2 CO Residential Move-In, SettingsSync Border Clamp & StateHash Suite
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Wave2CoB00State {
+    bool pressResult;
+    int replayCalls;
+    int seenRub;
+    int seenUsd;
+    int seenB00;
+    BYTE* newBldPtr;
+    std::vector<BYTE*>* bldVec;
+};
+
+Wave2CoB00State g_w2CoB00 = {};
+
+void Wave2CoB00MockUniversal(__int64 thisPtr, char* /*typeName*/, char /*p3*/, char /*p4*/,
+                             unsigned __int64 /*p5*/, unsigned int /*p6*/,
+                             char /*p7*/, char /*p8*/)
+{
+    if (!BuildSync_IsApplyingRemote()) {
+        *reinterpret_cast<int*>(thisPtr + 0x11AB0u) = -1;
+        g_w2CoB00.pressResult = LocalBuilds_PlacementPress();
+        return;
+    }
+    ++g_w2CoB00.replayCalls;
+    g_w2CoB00.seenRub = *reinterpret_cast<const int*>(thisPtr + BUILD_MODE_RUB_OFFSET);
+    g_w2CoB00.seenUsd = *reinterpret_cast<const int*>(thisPtr + BUILD_MODE_USD_OFFSET);
+    g_w2CoB00.seenB00 = *reinterpret_cast<const int*>(thisPtr + BUILD_MODE_B00_OFFSET);
+    if (g_w2CoB00.bldVec && g_w2CoB00.newBldPtr && g_w2CoB00.bldVec->empty()) {
+        g_w2CoB00.bldVec->push_back(g_w2CoB00.newBldPtr);
+        WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, *g_w2CoB00.bldVec);
+    }
+}
+
+struct ScopedWave2Universal {
+    UniversalFn prev;
+    ScopedWave2Universal() : prev(g_origUniversal) { g_origUniversal = &Wave2CoB00MockUniversal; }
+    ~ScopedWave2Universal() { g_origUniversal = prev; }
+};
+
+struct Wave2AutoPurchaseMock {
+    int calls;
+    __int64 lastBld;
+    int lastVal;
+};
+
+Wave2AutoPurchaseMock g_w2AutoPurch = {};
+
+void __fastcall Wave2MockAutoPurchase(__int64 /*world*/, __int64 bld, int val)
+{
+    ++g_w2AutoPurch.calls;
+    g_w2AutoPurch.lastBld = bld;
+    g_w2AutoPurch.lastVal = val;
+}
+
+} // namespace
+
+static bool SubTest_Wave2_CoPlacementPreservesPositiveB00()
+{
+    ResetMockWorldMemory();
+    LocalBuilds_Bind(&g_mockHost);
+    BuildSync_Bind(&g_mockHost);
+    RoadSync_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *reinterpret_cast<int*>(world + BUILD_MODE_RUB_OFFSET) = 0;
+    *reinterpret_cast<int*>(world + BUILD_MODE_USD_OFFSET) = 0;
+    *reinterpret_cast<int*>(world + BUILD_MODE_B00_OFFSET) = 280;
+    *reinterpret_cast<int*>(world + BUILD_MODE_B04_OFFSET) = 0;
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 220.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 12.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 340.0f;
+
+    std::vector<BYTE> spawnedBld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<float*>(spawnedBld.data() + OBJ_POS_OFFSET) = 220.0f;
+    *reinterpret_cast<float*>(spawnedBld.data() + OBJ_POS_OFFSET + 4u) = 12.0f;
+    *reinterpret_cast<float*>(spawnedBld.data() + OBJ_POS_OFFSET + 8u) = 340.0f;
+    std::vector<BYTE*> bldVec;
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Commands_SetSession(COMMANDS_HOST);
+
+    g_w2CoB00 = {};
+    g_w2CoB00.newBldPtr = spawnedBld.data();
+    g_w2CoB00.bldVec = &bldVec;
+    ScopedWave2Universal hook;
+
+    char typeName[32] = "residental_brick_1";
+    HookedUniversal(reinterpret_cast<__int64>(world), typeName, 0, 0, 0, 0, 0, 0);
+    TEST_CHECK(g_w2CoB00.pressResult);
+    TEST_CHECK(Commands_Due(0));
+
+    // Change local world+0xB28 to a different value before boundary replay to prove wire value 280 travels intact
+    *reinterpret_cast<int*>(world + BUILD_MODE_B00_OFFSET) = -50;
+    Commands_Boundary(0);
+    TEST_CHECK(g_w2CoB00.replayCalls == 1);
+    TEST_CHECK(g_w2CoB00.seenRub == 0 && g_w2CoB00.seenUsd == 0);
+    TEST_CHECK(g_w2CoB00.seenB00 == 280);
+    TEST_CHECK(*reinterpret_cast<int*>(world + BUILD_MODE_B00_OFFSET) == -50);
+
+    // Direct BuildSync_ApplyPlacementCommand with rub=0, usd=0, b00=280 also preserves b00 == 280
+    bldVec.clear();
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+    g_w2CoB00.replayCalls = 0;
+    g_w2CoB00.seenB00 = 0;
+    BuildSyncMsg msg = {};
+    msg.kind = BUILD_SYNC_KIND_PLACE;
+    strncpy_s(msg.typeName, "residental_brick_1", _TRUNCATE);
+    msg.cursorX = msg.x = 220.0f;
+    msg.cursorY = msg.y = 12.0f;
+    msg.cursorZ = msg.z = 340.0f;
+    msg.mode.rub = 0;
+    msg.mode.usd = 0;
+    msg.mode.b00 = 280;
+    TEST_CHECK(BuildSync_ApplyPlacementCommand(msg));
+    TEST_CHECK(g_w2CoB00.replayCalls == 1 && g_w2CoB00.seenB00 == 280);
+
+    Commands_SetSession(COMMANDS_OFF);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    return true;
+}
+
+static bool SubTest_Wave2_PassiveGetCitizensBorderClamp()
+{
+    // 1. Direct predicate: all 3 border-clamp transitions and all negative rejections
+    TEST_CHECK(SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.25f, 0u, 0u, -80, 120));
+    TEST_CHECK(SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.0f, 0u, 0u, 80, 280));
+    TEST_CHECK(SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 0u, 1u, -80, 20));
+    TEST_CHECK(SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 0u, 1u, 80, 180));
+    TEST_CHECK(SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 1u, 0u, 180, 80));
+
+    TEST_CHECK(!SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 1u, 1u, -80, 120));
+    TEST_CHECK(!SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 0u, 0u, -80, 80));  // user checkbox
+    TEST_CHECK(!SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 0u, 1u, -80, 80));  // user checkbox
+    TEST_CHECK(!SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 1u, 0u, 80, 60));   // slider change
+    TEST_CHECK(!SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 1.0f, 0u, 0u, -80, 120)); // completed
+    TEST_CHECK(!SettingsSync_IsPassiveGetCitizensBorderClamp(0x0A, 0.5f, 0u, 0u, -80, 120));                // non-residential
+    TEST_CHECK(!SettingsSync_IsPassiveGetCitizensBorderClamp(BLD_CAT_RESIDENTIAL, 0.5f, 0u, 0u, 120, 120)); // unchanged
+
+    // 2. SettingsSync_LockstepDetect on opponent under-construction house with !hasSovietBorder:
+    //    silently reverts +0x11B8, emits 0 LS_CMD_SETTING commands and 0 "Forbidden" toasts
+    ResetMockWorldMemory();
+    SettingsSync_Bind(&g_mockHost);
+    SettingsSync_LockstepReset();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *(world + WORLD_HAS_SOVIET_BORDER_OFFSET) = 0u;
+    *(world + WORLD_HAS_NATO_BORDER_OFFSET) = 0u;
+
+    double sRub[2] = { 500000.0, 500000.0 };
+    double sUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, sRub, sUsd); // local = West (1)
+    TwoStates_ClearToastsForTest();
+
+    std::vector<BYTE> btype(0x400, 0);
+    *reinterpret_cast<int*>(btype.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    std::vector<BYTE> foreignHouse(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(foreignHouse.data()) = 909;
+    *reinterpret_cast<BYTE**>(foreignHouse.data() + BLD_TYPE_OFFSET) = btype.data();
+    *reinterpret_cast<float*>(foreignHouse.data() + OBJ_POS_OFFSET) = 1500.0f; // East territory (state 2)
+    *reinterpret_cast<float*>(foreignHouse.data() + OBJ_POS_OFFSET + 4u) = 10.0f;
+    *reinterpret_cast<float*>(foreignHouse.data() + OBJ_POS_OFFSET + 8u) = 300.0f;
+    *reinterpret_cast<float*>(foreignHouse.data() + BLD_PROGRESS_OFFSET) = 0.25f;
+    *reinterpret_cast<int*>(foreignHouse.data() + BLD_GET_CITIZENS_OFFSET) = -80;
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(1500.0f, 300.0f), 2);
+
+    std::vector<BYTE*> bldVec = { foreignHouse.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+
+    Commands_SetSession(COMMANDS_HOST);
+    SettingsSync_LockstepBaseline();
+
+    // Expire NotifyTerritoryRefused 1500ms cooldown from earlier suites so positive contrast fires deterministically
+    Sleep(1550);
+    TwoStates_ClearToastsForTest();
+
+    // Simulate passive border clamp on foreign building while clicking
+    g_mockExeBuffer[0xA9EF50u] = 1u;
+    *reinterpret_cast<int*>(foreignHouse.data() + BLD_GET_CITIZENS_OFFSET) = 120;
+    SettingsSync_LockstepDetect();
+    TEST_CHECK(*reinterpret_cast<int*>(foreignHouse.data() + BLD_GET_CITIZENS_OFFSET) == -80);
+    TEST_CHECK(!Commands_Due(0));
+    TEST_CHECK(TwoStates_GetToastCountForTest() == 0);
+
+    // Contrast: real user checkbox toggle (-80 -> +80) on foreign building STILL reverts & emits Forbidden toast
+    *reinterpret_cast<int*>(foreignHouse.data() + BLD_GET_CITIZENS_OFFSET) = 80;
+    SettingsSync_LockstepDetect();
+    TEST_CHECK(*reinterpret_cast<int*>(foreignHouse.data() + BLD_GET_CITIZENS_OFFSET) == -80);
+    TEST_CHECK(!Commands_Due(0));
+    TEST_CHECK(TwoStates_GetToastCountForTest() > 0);
+
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    Commands_SetSession(COMMANDS_OFF);
+    SettingsSync_LockstepReset();
+    TwoStates_OnSessionEnded();
+    return true;
+}
+
+static bool SubTest_Wave2_FollowAutoPurchaseCategoryFilter()
+{
+    ResetMockWorldMemory();
+    SettingsSync_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    WriteAbsJmp12(g_mockExeBuffer + 0x18E180u, reinterpret_cast<void*>(&Wave2MockAutoPurchase));
+    g_w2AutoPurch = {};
+
+    static const int kCats[4] = { BLD_CAT_RESIDENTIAL, 0x26, 0x29, 0x0A };
+    std::vector<std::vector<BYTE>> types(4, std::vector<BYTE>(0x400, 0));
+    std::vector<std::vector<BYTE>> blds(4, std::vector<BYTE>(BUILDING_STRUCT_BYTES, 0));
+    std::vector<BYTE*> bldPtrs;
+    for (int i = 0; i < 4; ++i) {
+        *reinterpret_cast<int*>(types[i].data() + BLD_TYPE_CAT_OFF) = kCats[i];
+        *reinterpret_cast<BYTE**>(blds[i].data() + BLD_TYPE_OFFSET) = types[i].data();
+        *reinterpret_cast<float*>(blds[i].data() + OBJ_POS_OFFSET) = 100.0f * static_cast<float>(i + 1);
+        *reinterpret_cast<float*>(blds[i].data() + OBJ_POS_OFFSET + 4u) = 10.0f;
+        *reinterpret_cast<float*>(blds[i].data() + OBJ_POS_OFFSET + 8u) = 200.0f;
+        bldPtrs.push_back(blds[i].data());
+    }
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldPtrs);
+
+    // kFields[6] is { "auto purchase", 0x11B8, 4, FIELD_BYTES, FOLLOW_AUTO_PURCHASE, { ANY, -1 } }
+    for (int i = 0; i < 4; ++i) {
+        SettingWire w = {};
+        w.field = 6;
+        w.category = kCats[i];
+        w.pos[0] = 100.0f * static_cast<float>(i + 1);
+        w.pos[1] = 10.0f;
+        w.pos[2] = 200.0f;
+        w.value = 280ull;
+        TEST_CHECK(SettingsSync_ApplyCommand(w));
+        TEST_CHECK(*reinterpret_cast<int*>(blds[i].data() + BLD_GET_CITIZENS_OFFSET) == 280);
+        if (i < 3) {
+            TEST_CHECK(g_w2AutoPurch.calls == 0);
+        } else {
+            TEST_CHECK(g_w2AutoPurch.calls == 1);
+            TEST_CHECK(g_w2AutoPurch.lastBld == reinterpret_cast<__int64>(blds[3].data()));
+            TEST_CHECK(g_w2AutoPurch.lastVal == 280);
+        }
+    }
+    return true;
+}
+
+static bool SubTest_Wave2_StateHashBuildingsDemolishAndMoveIn()
+{
+    ResetMockWorldMemory();
+    StateHash_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(bld.data() + 0x00) = 11;
+    *reinterpret_cast<float*>(bld.data() + BLD_PROGRESS_OFFSET) = 0.5f;
+    std::vector<BYTE*> bldVec = { bld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+
+    StateSummary s0 = {};
+    TEST_CHECK(StateHash_Compute(&s0));
+
+    // Mutate +0xEA8 (BLD_IS_DEMOLITION_SITE_OFFSET)
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+    StateSummary sDemol = {};
+    TEST_CHECK(StateHash_Compute(&sDemol));
+    TEST_CHECK(sDemol.hashBuildings != s0.hashBuildings);
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+
+    // Mutate +0x11B8 (BLD_GET_CITIZENS_OFFSET)
+    *reinterpret_cast<int*>(bld.data() + BLD_GET_CITIZENS_OFFSET) = 270;
+    StateSummary sGetCit = {};
+    TEST_CHECK(StateHash_Compute(&sGetCit));
+    TEST_CHECK(sGetCit.hashBuildings != s0.hashBuildings);
+    *reinterpret_cast<int*>(bld.data() + BLD_GET_CITIZENS_OFFSET) = 0;
+
+    // Mutate every byte in +0x1414..+0x141B (BLD_MOVEIN_RESTRICTIONS_OFFSET, 8 bytes)
+    for (unsigned off = 0u; off < 8u; ++off) {
+        bld[BLD_MOVEIN_RESTRICTIONS_OFFSET + off] = 1u;
+        StateSummary sMove = {};
+        TEST_CHECK(StateHash_Compute(&sMove));
+        TEST_CHECK(sMove.hashBuildings != s0.hashBuildings);
+        bld[BLD_MOVEIN_RESTRICTIONS_OFFSET + off] = 0u;
+    }
+
+    StateSummary sRestored = {};
+    TEST_CHECK(StateHash_Compute(&sRestored));
+    TEST_CHECK(sRestored.hashBuildings == s0.hashBuildings);
+    return true;
+}
+
+bool Test_Wave2_SettingsSyncAndCoMoveIn()
+{
+    printf("    [MoveIn-1: CO Placement Preserves Positive b00 (280)] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_CoPlacementPreservesPositiveB00()) return false;
+
+    printf("    [MoveIn-2: Passive GetCitizens Border Clamp & LockstepDetect Silence] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_PassiveGetCitizensBorderClamp()) return false;
+
+    printf("    [MoveIn-3: FOLLOW_AUTO_PURCHASE Skips Residential/Dorms, Runs on Cat 10] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_FollowAutoPurchaseCategoryFilter()) return false;
+
+    printf("    [MoveIn-4: StateHash Buildings Sensitivity (+0xEA8, +0x11B8, +0x1414..+0x141B)] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_StateHashBuildingsDemolishAndMoveIn()) return false;
+
+    return true;
 }

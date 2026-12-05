@@ -35,6 +35,7 @@
 #include "../session/updater.h"
 #include "../ui/native_menu.h"
 #include "diag_log.h"
+#include "plugin_conflict.h"
 #include "crash_upload.h"
 #include "safe_mem.h"
 #include "version.h"
@@ -153,12 +154,14 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
         return 1;
     }
 
+    DiagLog_LogStartupSummary();
+    PluginConflict_RunStartupScan(H);
+
     bool okUniversal = InstallInlineHook(g_exeBase + HOOK_UNIVERSAL_RVA, (void*)HookedUniversal,
                                           (void**)&g_origUniversal, kUniversalExpect,
                                           sizeof(kUniversalExpect), "republicmp universal");
     Logf("republicmp  universal hook: %d", okUniversal);
     if (!RepublicMP_ShouldProceedWithStartup(peSupported, okUniversal)) {
-        DiagLog_LogStartupSummary();
         Logf("republicmp  CRITICAL HOOK FAILED (universal hook=0) - incompatible or modified SOVIET64.exe build; "
              "disabling RepublicMP cleanly before starting UI/render threads");
         DiagLog_Printf("STARTUP",
@@ -206,7 +209,6 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
     NetworkInit();
     LanDiscovery_Init();
     Updater_Init();
-    DiagLog_LogStartupSummary();
     CrashUpload_InitAndCheckPrevCrashAsync();
 
     HANDLE presentHook = CreateThread(nullptr, 0, PresentHookThread, nullptr, 0, nullptr);

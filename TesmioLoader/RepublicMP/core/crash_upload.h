@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string>
 #include <vector>
 
 #ifndef REPUBLICMP_CRASH_UPLOAD_URL
@@ -35,9 +36,14 @@ struct CrashUploadMeta {
     uint32_t dlcCommon;
     int twoStatesMode;
     char playerTag[96];
+    char faultModule[64];
+    int conflictCount;
+    char conflictSummary[128];
 };
 
 // Pure / testable helpers
+bool CrashUpload_ExtractFaultModuleFromText(const char* text, char* outModule, size_t outCap);
+std::string CrashUpload_BuildReportInfoJson(const CrashUploadMeta& meta);
 bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
                                 const CrashUploadMeta& meta, std::vector<unsigned char>& outZip);
 uint64_t CrashUpload_ComputeFingerprintForFlags(const char* gameDir, const char* baseDir, unsigned int flags);

@@ -43,7 +43,9 @@ bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName
 #define FCAF0_RVA 0x5230E0                // drag tick
 #define COMMIT_RVA 0x53F070               // commit
 #define VEC_ASSIGN_RVA 0x238310           // std::vector<24-byte record>::operator=
+#define QUEUE_DELETE_MESH_RVA 0x568DC0    // queue preview mesh deletion
 #define MANAGER_RESET_RVA 0x568EF0        // FUN_140542a30(manager, manager+0x408): clears the tool's preview state
+#define SECOND_RAIL_NETWORK_OFFSET 0xF9B0 // reset-only secondary rail network manager
 #define ROAD_DEMOLISH_TYPE 0x65           // fcaf0 type argument of the demolish tool
 
 #define LMB_HELD_RVA 0xA9EF50             // byte: left mouse button held
@@ -268,6 +270,30 @@ static __int64 GetWorldThisPtr()
     return (__int64)((uintptr_t)g_exe + UNIVERSAL_THIS_RVA);
 }
 
+static bool IsEngineStubCallable(unsigned int rva)
+{
+    return g_exeBase != nullptr && g_exeBase[rva] != 0x00 && g_exeBase[rva] != 0xC3;
+}
+
+static void SafeQueueDeleteMesh(__int64 manager, void* mesh)
+{
+    if (!mesh || !IsEngineStubCallable(QUEUE_DELETE_MESH_RVA)) return;
+    typedef void (*QueueDeleteMeshFn)(__int64 mgr, void* mesh);
+    ((QueueDeleteMeshFn)(g_exeBase + QUEUE_DELETE_MESH_RVA))(manager, mesh);
+}
+
+static void SafeCallManagerReset(__int64 manager)
+{
+    if (!manager || !IsEngineStubCallable(MANAGER_RESET_RVA)) return;
+    ((ManagerResetFn)(g_exeBase + MANAGER_RESET_RVA))(manager, manager + MANAGER_RESET_STATE_OFFSET);
+}
+
+static void SafeCallVecAssign(__int64* dst, const void* srcVectorHeader)
+{
+    if (!dst || !srcVectorHeader || !IsEngineStubCallable(VEC_ASSIGN_RVA)) return;
+    ((VecAssignFn)(g_exeBase + VEC_ASSIGN_RVA))(dst, srcVectorHeader);
+}
+
 static bool IsWorldLoaded()
 {
     return SafeIsWorldLoaded(g_exeBase);
@@ -298,7 +324,9 @@ static void HoverGlobals_Clear()
         memset((void*)((uintptr_t)g_exe + 0xA2E61C), 0, 12);
         *(unsigned char*)((uintptr_t)g_exe + 0xA2E628) = 0;
         memset((void*)((uintptr_t)g_exe + 0xA2E62C), 0, 12);
-        *(unsigned char*)((uintptr_t)g_exe + 0xA2E658) = 0;
+        // NOTE: Do NOT zero 0xA2E658 here! 0xA2E658 == WORLD_RVA (0xA1EF20) + WORLD_PICK_MODE_B_OFFSET (0xF738),
+        // which is the local player's persistent F1 Grid Snap toggle (not a transient hover pointer).
+        // Road replay isolates 0xF6A0/0xF738 explicitly via ScopedRoadPickModesGuard.
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -425,16 +453,44 @@ static void CheckAttachedPowerNode(__int64 node, const float want[3], const char
 
 static bool InPointerList(__int64 list, __int64 p)
 {
-    __int64* it = *(__int64**)list;
-    __int64* end = *(__int64**)(list + 8);
-    for (; it && it < end; ++it)
-        if (*it == p) return true;
-    return false;
+    __int64* it = nullptr;
+    __int64* end = nullptr;
+    if (!SafeReadPod((const void*)list, &it) || !SafeReadPod((const void*)(list + 8), &end))
+        return false;
+    if (!it || !end || end <= it || !IsPointerLikeX64((uint64_t)(uintptr_t)it)) {
+        return false;
+    }
+    const uintptr_t begAddr = (uintptr_t)it;
+    const uintptr_t endAddr = (uintptr_t)end;
+    const size_t bytes = (size_t)(endAddr - begAddr);
+    if ((bytes % sizeof(__int64)) != 0) return false;
+    const size_t count = bytes / sizeof(__int64);
+    if (count == 0 || count > 1048576u) return false;
+    if (!IsPointerLikeX64((uint64_t)(uintptr_t)(end - 1))) {
+        return false;
+    }
+    bool found = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (; it < end; ++it) {
+            if (*it == p) {
+                found = true;
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = false;
+    }
+    DiagLog_EndSafeSeh();
+    return found;
 }
 
 static __int64 RoadNetwork()
 {
-    return *(__int64*)(GetWorldThisPtr() + ROAD_NETWORK_OFFSET);
+    __int64 net = 0;
+    if (!g_exeBase) return 0;
+    if (!SafeReadPod((const void*)(GetWorldThisPtr() + ROAD_NETWORK_OFFSET), &net)) return 0;
+    return net;
 }
 
 // Caller wraps in __try.
@@ -478,6 +534,17 @@ void RoadSync_ReadFootpathLinks(__int64 manager, int category, RoadSyncSegment& 
     memset(seg.snapOffsetStart, 0, sizeof(seg.snapOffsetStart));
     memset(seg.snapOffsetEnd, 0, sizeof(seg.snapOffsetEnd));
 
+    unsigned char pickBits = 0;
+    unsigned char pickA = 0;
+    unsigned char pickB = 0;
+    if (g_exe &&
+        SafeReadPod((const unsigned char*)(GetWorldThisPtr() + WORLD_PICK_MODE_A_OFFSET), &pickA) &&
+        SafeReadPod((const unsigned char*)(GetWorldThisPtr() + WORLD_PICK_MODE_B_OFFSET), &pickB)) {
+        pickBits = static_cast<unsigned char>((pickA ? ROAD_SYNC_SNAP_PICK_A : 0u) |
+                                              (pickB ? ROAD_SYNC_SNAP_PICK_B : 0u) |
+                                              ROAD_SYNC_SNAP_HAS_PICK);
+    }
+
     __try {
         // Own-network hover links for ALL categories (rail switches, mid-segment T-junctions):
         // fc040 copies the start hover edge/node from 0xA2E600/0xA2E680 & 0xA2E608/0xA2E688
@@ -498,10 +565,12 @@ void RoadSync_ReadFootpathLinks(__int64 manager, int category, RoadSyncSegment& 
         seg.snapModeStart = *(unsigned char*)(manager + 0x74A);
         seg.snapModeEnd   = *(unsigned char*)(manager + 0x74B);
         seg.needsTerrainLevel = *(unsigned char*)(manager + 0x312);
-        seg.snapFlags = (*(unsigned char*)(manager + 0x748) ? 0x01 : 0) |
-                        (*(unsigned char*)(manager + 0x749) ? 0x02 : 0) |
-                        (*(unsigned char*)(manager + 0x5CB) ? 0x04 : 0) |
-                        (*(unsigned char*)(manager + 0x5CC) ? 0x08 : 0);
+        seg.snapFlags = static_cast<unsigned char>(
+                        (*(unsigned char*)(manager + 0x748) ? 0x01u : 0u) |
+                        (*(unsigned char*)(manager + 0x749) ? 0x02u : 0u) |
+                        (*(unsigned char*)(manager + 0x5CB) ? 0x04u : 0u) |
+                        (*(unsigned char*)(manager + 0x5CC) ? 0x08u : 0u) |
+                        pickBits);
         memcpy(seg.snapOffsetStart, (const void*)(manager + 0x74C), 12);
         memcpy(seg.snapOffsetEnd,   (const void*)(manager + 0x758), 12);
 
@@ -900,23 +969,58 @@ static void RestoreRoadReplayInputGuard(uintptr_t exeBase, __int64 thisPtr, cons
     memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
 }
 
+// Isolates local F4 near-snap (+0xF6A0) and F1 grid-snap (+0xF738) during road/upgrade/demolish
+// replay: saves local bytes, writes sender's pickModes (or 0 if absent), and restores on scope exit.
+struct ScopedRoadPickModesGuard {
+    __int64 thisPtr;
+    unsigned char savedA;
+    unsigned char savedB;
+    bool active;
+
+    ScopedRoadPickModesGuard(__int64 worldPtr, bool hasPick, unsigned char pickModes)
+        : thisPtr(worldPtr), savedA(0), savedB(0), active(false)
+    {
+        if (!thisPtr || !IsPointerLikeX64((uint64_t)thisPtr)) return;
+        if (!SafeReadPod((const unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET), &savedA) ||
+            !SafeReadPod((const unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET), &savedB)) {
+            return;
+        }
+        active = true;
+        const unsigned char targetA = (hasPick && (pickModes & 0x01u) != 0u) ? 1u : 0u;
+        const unsigned char targetB = (hasPick && (pickModes & 0x02u) != 0u) ? 1u : 0u;
+        (void)SafeWritePod((unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET), targetA);
+        (void)SafeWritePod((unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET), targetB);
+    }
+
+    ~ScopedRoadPickModesGuard()
+    {
+        if (!active) return;
+        (void)SafeWritePod((unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET), savedA);
+        (void)SafeWritePod((unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET), savedB);
+        active = false;
+    }
+
+    ScopedRoadPickModesGuard(const ScopedRoadPickModesGuard&) = delete;
+    ScopedRoadPickModesGuard& operator=(const ScopedRoadPickModesGuard&) = delete;
+};
+
 static void ResetManagerDragState(__int64 manager)
 {
     if (!IsPointerLikeX64((uint64_t)manager)) return;
     unsigned char tailProbe = 0;
     if (!SafeMemcpyPod(&tailProbe, (const void*)(manager + 0x74B), 1)) return;
+    DiagLog_BeginSafeSeh();
     __try {
-        typedef void (*QueueDeleteMeshFn)(__int64 mgr, void* mesh);
-        QueueDeleteMeshFn queueDeleteMesh = (QueueDeleteMeshFn)((uintptr_t)g_exe + 0x568DC0);
         const int kExtraPreviewOffsets[2] = { 0x5F8, 0x600 };
         for (int off : kExtraPreviewOffsets) {
             void* p = *(void**)(manager + off);
             if (p) {
-                queueDeleteMesh(manager, p);
+                SafeQueueDeleteMesh(manager, p);
                 *(void**)(manager + off) = nullptr;
             }
         }
         *(unsigned char*)(manager + 0x312) = 0;
+        memset((void*)(manager + 0x328), 0, 24);
         *(long long*)(manager + MGR_ROAD_LINK_OFFSET) = 0;
         *(long long*)(manager + MGR_ROAD_LINK_EXTRA_OFFSET) = 0;
         *(long long*)(manager + 0x340) = 0;
@@ -948,9 +1052,10 @@ static void ResetManagerDragState(__int64 manager)
         }
         *(__int64*)(manager + MGR_START_NODE_OFFSET) = 0;
         *(__int64*)(manager + MGR_END_NODE_OFFSET) = 0;
-        ((ManagerResetFn)((uintptr_t)g_exe + MANAGER_RESET_RVA))(manager, manager + MANAGER_RESET_STATE_OFFSET);
+        SafeCallManagerReset(manager);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    DiagLog_EndSafeSeh();
 }
 
 static std::unordered_map<__int64, uint8_t> g_plannedSegOwner;
@@ -1107,7 +1212,15 @@ static bool ApplySegmentImpl(const RoadSyncSegment& seg, bool* outEngineAccepted
     BoxAdd(box, seg.endNode);
     for (int i = 0; i < seg.pointCount && i < ROAD_SYNC_MAX_POINTS; i++) BoxAdd(box, seg.points[i].pos);
     bool scoped = BeginScope(box, SCOPE_ROAD_MARGIN);
-    bool ok = ApplySegmentImplInner(seg, outEngineAccepted);
+    bool ok = false;
+    {
+        const bool hasPick = (seg.snapFlags & ROAD_SYNC_SNAP_HAS_PICK) != 0u;
+        const unsigned char pickModes = static_cast<unsigned char>(
+            ((seg.snapFlags & ROAD_SYNC_SNAP_PICK_A) ? 0x01u : 0u) |
+            ((seg.snapFlags & ROAD_SYNC_SNAP_PICK_B) ? 0x02u : 0u));
+        ScopedRoadPickModesGuard pickGuard(GetWorldThisPtr(), hasPick, pickModes);
+        ok = ApplySegmentImplInner(seg, outEngineAccepted);
+    }
     if (scoped) ViewListScope_End();
 
     if (ok && manager && (owner == 1 || owner == 2))
@@ -1149,18 +1262,31 @@ static void EnsureDragNode(__int64 manager, int nodeOffset)
 static RoadSyncPoint* SnapshotManagerRoute(__int64 manager, int* outCount)
 {
     if (outCount) *outCount = 0;
-    if (!manager) return nullptr;
-    char* rBeg = *(char**)(manager + MGR_ROUTE_BEGIN_OFFSET);
-    char* rEnd = *(char**)(manager + MGR_ROUTE_END_OFFSET);
-    if (!rBeg || !rEnd || rEnd <= rBeg) return nullptr;
-    size_t bytes = (size_t)(rEnd - rBeg);
-    if (bytes % sizeof(RoadSyncPoint) != 0) return nullptr;
-    int count = (int)(bytes / sizeof(RoadSyncPoint));
-    if (count <= 0 || count > ROAD_SYNC_MAX_POINTS) return nullptr;
+    if (!IsPointerLikeX64((uint64_t)manager)) return nullptr;
+    const char* rBeg = nullptr;
+    const char* rEnd = nullptr;
+    if (!SafeReadPod((const void*)(manager + MGR_ROUTE_BEGIN_OFFSET), &rBeg) ||
+        !SafeReadPod((const void*)(manager + MGR_ROUTE_END_OFFSET), &rEnd)) {
+        return nullptr;
+    }
+    if (!rBeg || !rEnd || rEnd <= rBeg || !IsPointerLikeX64((uint64_t)(uintptr_t)rBeg)) {
+        return nullptr;
+    }
+    const uintptr_t begAddr = (uintptr_t)rBeg;
+    const uintptr_t endAddr = (uintptr_t)rEnd;
+    const size_t bytes = (size_t)(endAddr - begAddr);
+    if ((bytes % sizeof(RoadSyncPoint)) != 0) return nullptr;
+    const size_t count = bytes / sizeof(RoadSyncPoint);
+    if (count == 0 || count > ROAD_SYNC_MAX_POINTS) return nullptr;
+    const RoadSyncPoint* lastElem = (const RoadSyncPoint*)rEnd - 1;
+    if (!IsPointerLikeX64((uint64_t)(uintptr_t)lastElem)) return nullptr;
     RoadSyncPoint* pts = (RoadSyncPoint*)malloc(count * sizeof(RoadSyncPoint));
     if (!pts) return nullptr;
-    memcpy(pts, rBeg, count * sizeof(RoadSyncPoint));
-    if (outCount) *outCount = count;
+    if (!SafeMemcpyPod(pts, rBeg, count * sizeof(RoadSyncPoint))) {
+        free(pts);
+        return nullptr;
+    }
+    if (outCount) *outCount = (int)count;
     return pts;
 }
 
@@ -1168,39 +1294,19 @@ static void RestoreManagerRoute(__int64 manager, const RoadSyncPoint* pts, int c
 {
     if (!manager || !pts || count <= 0) return;
     RawVectorHeader route = { pts, pts + count, pts + count };
-    ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
+    SafeCallVecAssign((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
 }
 
-struct SavedManagerDragState {
-    unsigned char dragActive;
-    bool managerHadDrag;
-    bool startNodeWasInNet;
-    bool field740WasInNet;
-    bool edge340WasInMgr;
-    bool node348WasInMgr;
-    bool seg360WasInRoad;
-    bool node370WasInRoad;
-    void* previewA;
-    void* previewB;
-    __int64 startNode;
-    __int64 endNode;
-    __int64 field740;
-    unsigned char startAttached;
-    unsigned char endAttached;
-    unsigned char snapModeStart;
-    unsigned char snapModeEnd;
-    float snapOffsetStart[3];
-    float snapOffsetEnd[3];
-    long long portBldStart;
-    long long portIdxStart;
-    long long portBldEnd;
-    int portIdxEnd;
-    long long ownSegStart;
-    int ownPtStart;
-    long long ownNodeStart;
-    RoadSyncPoint* routePts;
-    int routeCount;
-};
+using SavedManagerDragState = RoadSyncManagerDragState;
+
+static void FreeSavedManagerRoute(SavedManagerDragState* st)
+{
+    if (!st) return;
+    RoadSyncPoint* pts = st->routePts;
+    st->routePts = nullptr;
+    st->routeCount = 0;
+    if (pts) free(pts);
+}
 
 static bool SavedDragAnchorsValid(__int64 manager, const SavedManagerDragState& st)
 {
@@ -1214,98 +1320,392 @@ static bool SavedDragAnchorsValid(__int64 manager, const SavedManagerDragState& 
     return true;
 }
 
-static void SaveManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerDragState* out)
+static void SaveManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerDragState* out,
+                                 const char* categoryName)
 {
+    if (!out) return;
     memset(out, 0, sizeof(*out));
-    if (!thisPtr || !manager) return;
-    out->dragActive = *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET);
-    if (out->dragActive == 0) return;
-    void* previewA = *(void**)(manager + 0x5F8);
-    void* previewB = *(void**)(manager + 0x600);
-    __int64 startNode = *(__int64*)(manager + MGR_START_NODE_OFFSET);
-    __int64 endNode = *(__int64*)(manager + MGR_END_NODE_OFFSET);
-    RoadSyncPoint* routePts = SnapshotManagerRoute(manager, &out->routeCount);
-    if (!previewA && !previewB && !startNode && !endNode && out->routeCount == 0) {
-        if (routePts) free(routePts);
+    if (!IsPointerLikeX64((uint64_t)thisPtr) || !IsPointerLikeX64((uint64_t)manager)) return;
+    unsigned char dragActive = 0;
+    if (!SafeReadPod((const void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), &dragActive)) return;
+    out->dragActive = dragActive;
+    if (dragActive == 0) return;
+    unsigned char tailProbe = 0;
+    if (!SafeMemcpyPod(&tailProbe, (const void*)(manager + 0x763), 1)) return;
+
+    bool logRejectedEndNode = false;
+    __int64 rejectedEndNodeVal = 0;
+    bool sehThrew = false;
+
+    DiagLog_BeginSafeSeh();
+    __try {
+        void* previewA = *(void**)(manager + 0x5F8);
+        void* previewB = *(void**)(manager + 0x600);
+        __int64 startNode = *(__int64*)(manager + MGR_START_NODE_OFFSET);
+        __int64 endNode = *(__int64*)(manager + MGR_END_NODE_OFFSET);
+        // Invariant: a committed live node in NET_NODES can never be restored into +0x430 (endNode).
+        if (endNode != 0 && InPointerList(manager + NET_NODES_OFFSET, endNode)) {
+            out->managerHadDrag = false;
+            out->endNodeRejected = true;
+            logRejectedEndNode = true;
+            rejectedEndNodeVal = endNode;
+            __leave;
+        }
+        RoadSyncPoint* routePts = SnapshotManagerRoute(manager, &out->routeCount);
+        out->routePts = routePts;
+        if (!previewA && !previewB && !startNode && !endNode && out->routeCount == 0) {
+            FreeSavedManagerRoute(out);
+            __leave;
+        }
+        out->startNode = startNode;
+        out->endNode = endNode;
+        out->field740 = *(__int64*)(manager + 0x740);
+        out->startAttached = *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET);
+        out->endAttached = *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET);
+        out->snapModeStart = *(unsigned char*)(manager + 0x74A);
+        out->snapModeEnd = *(unsigned char*)(manager + 0x74B);
+        out->snapFlag5CB = *(unsigned char*)(manager + 0x5CB);
+        out->snapFlag5CC = *(unsigned char*)(manager + 0x5CC);
+        out->needsTerrainLevel = *(unsigned char*)(manager + 0x312);
+        memcpy(out->startDir, (const void*)(manager + 0x328), sizeof(out->startDir));
+        memcpy(out->snapOffsetStart, (const void*)(manager + 0x74C), 12);
+        memcpy(out->snapOffsetEnd, (const void*)(manager + 0x758), 12);
+        out->portBldStart = *(long long*)(manager + 0x340);
+        out->portIdxStart = *(long long*)(manager + 0x348);
+        out->portBldEnd = *(long long*)(manager + 0x350);
+        out->portIdxEnd = *(int*)(manager + 0x358);
+        out->ownSegStart = *(long long*)(manager + 0x360);
+        out->ownPtStart = *(int*)(manager + 0x368);
+        out->ownNodeStart = *(long long*)(manager + 0x370);
+        out->startNodeWasInNet = (out->startNode != 0 && InPointerList(manager + NET_NODES_OFFSET, out->startNode));
+        out->field740WasInNet = (out->field740 != 0 && InPointerList(manager + NET_NODES_OFFSET, out->field740));
+        out->edge340WasInMgr = (out->portBldStart != 0 && InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, out->portBldStart));
+        out->node348WasInMgr = (out->portIdxStart != 0 && InPointerList(manager + NET_NODES_OFFSET, out->portIdxStart));
+        __int64 roadNet = (out->ownSegStart != 0 || out->ownNodeStart != 0) ? RoadNetwork() : 0;
+        out->seg360WasInRoad = (roadNet != 0 && out->ownSegStart != 0 &&
+                                InPointerList(roadNet + MGR_SEGMENTS_BEGIN_OFFSET, out->ownSegStart));
+        out->node370WasInRoad = (roadNet != 0 && out->ownNodeStart != 0 &&
+                                 InPointerList(roadNet + NET_NODES_OFFSET, out->ownNodeStart));
+        // Commit preview ownership only after all reads succeed so mid-save SEH never strands previews.
+        out->previewA = previewA;
+        out->previewB = previewB;
+        out->managerHadDrag = true;
+        *(void**)(manager + 0x5F8) = nullptr;
+        *(void**)(manager + 0x600) = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        sehThrew = true;
+    }
+    DiagLog_EndSafeSeh();
+
+    if (sehThrew) {
+        FreeSavedManagerRoute(out);
+        out->managerHadDrag = false;
+        out->saveFaulted = true;
+        out->previewA = nullptr;
+        out->previewB = nullptr;
+    }
+    if (logRejectedEndNode && H && H->log) {
+        Logf("republicmp  ROAD_SYNC: rejected committed endNode in %s (endNode=0x%llX)",
+             (categoryName && categoryName[0]) ? categoryName : "?",
+             (unsigned long long)rejectedEndNodeVal);
+    }
+}
+
+static bool ManagerHasLiveDragFields(__int64 mgr)
+{
+    if (!IsPointerLikeX64((uint64_t)mgr)) return false;
+    __int64 sNode = 0;
+    __int64 eNode = 0;
+    void* pA = nullptr;
+    void* pB = nullptr;
+    const char* rBeg = nullptr;
+    const char* rEnd = nullptr;
+    if (!SafeReadPod((const void*)(mgr + MGR_START_NODE_OFFSET), &sNode) ||
+        !SafeReadPod((const void*)(mgr + MGR_END_NODE_OFFSET), &eNode) ||
+        !SafeReadPod((const void*)(mgr + 0x5F8), &pA) ||
+        !SafeReadPod((const void*)(mgr + 0x600), &pB) ||
+        !SafeReadPod((const void*)(mgr + MGR_ROUTE_BEGIN_OFFSET), &rBeg) ||
+        !SafeReadPod((const void*)(mgr + MGR_ROUTE_END_OFFSET), &rEnd)) {
+        return false;
+    }
+    if (eNode != 0 && InPointerList(mgr + NET_NODES_OFFSET, eNode)) {
+        return false;
+    }
+    const bool hasRoute = (rBeg && rEnd && rEnd > rBeg);
+    return sNode != 0 || eNode != 0 || pA != nullptr || pB != nullptr || hasRoute;
+}
+
+static bool HasOtherManagerActiveDrag(__int64 thisPtr, __int64 excludeMgr)
+{
+    if (!IsPointerLikeX64((uint64_t)thisPtr)) return false;
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        __int64 mgr = 0;
+        if (!SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr)) continue;
+        if (!mgr || mgr == excludeMgr) continue;
+        if (ManagerHasLiveDragFields(mgr)) return true;
+    }
+    return false;
+}
+
+static void CancelOrKeepOtherDragActive(__int64 thisPtr, __int64 manager, unsigned char restoredDragActive)
+{
+    if (HasOtherManagerActiveDrag(thisPtr, manager)) {
+        SafeWritePod((void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), restoredDragActive);
+    } else {
+        ClearWorldToolDragScratch(thisPtr);
+        SafeWritePod((void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), (unsigned char)0);
+    }
+}
+
+static void RestoreManagerDragStateFields(__int64 thisPtr, __int64 manager, const SavedManagerDragState* st,
+                                          bool writeDragActive, bool* outInvalidated, bool* outRestored = nullptr)
+{
+    if (!st || !thisPtr || !manager || st->dragActive == 0) return;
+    if (!st->managerHadDrag) {
+        if (writeDragActive) {
+            if (st->endNodeRejected || st->saveFaulted) {
+                CancelOrKeepOtherDragActive(thisPtr, manager, st->dragActive);
+            } else {
+                *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = st->dragActive;
+            }
+        }
         return;
     }
-    out->managerHadDrag = true;
-    out->previewA = previewA;
-    out->previewB = previewB;
-    *(void**)(manager + 0x5F8) = nullptr;
-    *(void**)(manager + 0x600) = nullptr;
-    out->startNode = startNode;
-    out->endNode = endNode;
-    out->field740 = *(__int64*)(manager + 0x740);
-    out->startAttached = *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET);
-    out->endAttached = *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET);
-    out->snapModeStart = *(unsigned char*)(manager + 0x74A);
-    out->snapModeEnd = *(unsigned char*)(manager + 0x74B);
-    memcpy(out->snapOffsetStart, (const void*)(manager + 0x74C), 12);
-    memcpy(out->snapOffsetEnd, (const void*)(manager + 0x758), 12);
-    out->portBldStart = *(long long*)(manager + 0x340);
-    out->portIdxStart = *(long long*)(manager + 0x348);
-    out->portBldEnd = *(long long*)(manager + 0x350);
-    out->portIdxEnd = *(int*)(manager + 0x358);
-    out->ownSegStart = *(long long*)(manager + 0x360);
-    out->ownPtStart = *(int*)(manager + 0x368);
-    out->ownNodeStart = *(long long*)(manager + 0x370);
-    out->routePts = routePts;
-    out->startNodeWasInNet = (out->startNode != 0 && InPointerList(manager + NET_NODES_OFFSET, out->startNode));
-    out->field740WasInNet = (out->field740 != 0 && InPointerList(manager + NET_NODES_OFFSET, out->field740));
-    out->edge340WasInMgr = (out->portBldStart != 0 && InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, out->portBldStart));
-    out->node348WasInMgr = (out->portIdxStart != 0 && InPointerList(manager + NET_NODES_OFFSET, out->portIdxStart));
-    __int64 roadNet = (out->ownSegStart != 0 || out->ownNodeStart != 0) ? RoadNetwork() : 0;
-    out->seg360WasInRoad = (roadNet != 0 && out->ownSegStart != 0 &&
-                            InPointerList(roadNet + MGR_SEGMENTS_BEGIN_OFFSET, out->ownSegStart));
-    out->node370WasInRoad = (roadNet != 0 && out->ownNodeStart != 0 &&
-                             InPointerList(roadNet + NET_NODES_OFFSET, out->ownNodeStart));
+    unsigned char tailProbe = 0;
+    if (!SafeMemcpyPod(&tailProbe, (const void*)(manager + 0x763), 1) ||
+        !SavedDragAnchorsValid(manager, *st)) {
+        SafeQueueDeleteMesh(manager, st->previewA);
+        SafeQueueDeleteMesh(manager, st->previewB);
+        ResetManagerDragState(manager);
+        if (writeDragActive) {
+            CancelOrKeepOtherDragActive(thisPtr, manager, st->dragActive);
+        }
+        if (outInvalidated) *outInvalidated = true;
+        Logf("republicmp  ROAD_SYNC: cancelled saved local drag because replayed command invalidated its anchor");
+        return;
+    }
+    *(void**)(manager + 0x5F8) = st->previewA;
+    *(void**)(manager + 0x600) = st->previewB;
+    if (st->startNode) *(__int64*)(manager + MGR_START_NODE_OFFSET) = st->startNode;
+    if (st->endNode) *(__int64*)(manager + MGR_END_NODE_OFFSET) = st->endNode;
+    EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+    EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+    *(__int64*)(manager + 0x740) = st->field740;
+    *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) = st->startAttached;
+    *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = st->endAttached;
+    *(unsigned char*)(manager + 0x74A) = st->snapModeStart;
+    *(unsigned char*)(manager + 0x74B) = st->snapModeEnd;
+    *(unsigned char*)(manager + 0x5CB) = st->snapFlag5CB;
+    *(unsigned char*)(manager + 0x5CC) = st->snapFlag5CC;
+    *(unsigned char*)(manager + 0x312) = st->needsTerrainLevel;
+    memcpy((void*)(manager + 0x328), st->startDir, sizeof(st->startDir));
+    memcpy((void*)(manager + 0x74C), st->snapOffsetStart, 12);
+    memcpy((void*)(manager + 0x758), st->snapOffsetEnd, 12);
+    *(long long*)(manager + 0x340) = st->portBldStart;
+    *(long long*)(manager + 0x348) = st->portIdxStart;
+    *(long long*)(manager + 0x350) = st->portBldEnd;
+    *(int*)(manager + 0x358) = st->portIdxEnd;
+    *(long long*)(manager + 0x360) = st->ownSegStart;
+    *(int*)(manager + 0x368) = st->ownPtStart;
+    *(long long*)(manager + 0x370) = st->ownNodeStart;
+    RestoreManagerRoute(manager, st->routePts, st->routeCount);
+    if (outRestored) *outRestored = true;
+    if (writeDragActive) {
+        *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = st->dragActive;
+    }
 }
 
 static void RestoreManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerDragState* st)
 {
     if (!st) return;
-    if (thisPtr && manager && st->dragActive != 0) {
-        if (!st->managerHadDrag) {
-            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = st->dragActive;
-        } else if (!SavedDragAnchorsValid(manager, *st)) {
-            typedef void (*QueueDeleteMeshFn)(__int64 mgr, void* mesh);
-            QueueDeleteMeshFn queueDeleteMesh = (QueueDeleteMeshFn)((uintptr_t)g_exe + 0x568DC0);
-            if (st->previewA) queueDeleteMesh(manager, st->previewA);
-            if (st->previewB) queueDeleteMesh(manager, st->previewB);
-            ResetManagerDragState(manager);
-            ClearWorldToolDragScratch(thisPtr);
-            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
-            Logf("republicmp  ROAD_SYNC: cancelled saved local drag because replayed command invalidated its anchor");
-        } else {
-            *(void**)(manager + 0x5F8) = st->previewA;
-            *(void**)(manager + 0x600) = st->previewB;
-            if (st->startNode) *(__int64*)(manager + MGR_START_NODE_OFFSET) = st->startNode;
-            if (st->endNode) *(__int64*)(manager + MGR_END_NODE_OFFSET) = st->endNode;
-            EnsureDragNode(manager, MGR_START_NODE_OFFSET);
-            EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-            *(__int64*)(manager + 0x740) = st->field740;
-            *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) = st->startAttached;
-            *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = st->endAttached;
-            *(unsigned char*)(manager + 0x74A) = st->snapModeStart;
-            *(unsigned char*)(manager + 0x74B) = st->snapModeEnd;
-            memcpy((void*)(manager + 0x74C), st->snapOffsetStart, 12);
-            memcpy((void*)(manager + 0x758), st->snapOffsetEnd, 12);
-            *(long long*)(manager + 0x340) = st->portBldStart;
-            *(long long*)(manager + 0x348) = st->portIdxStart;
-            *(long long*)(manager + 0x350) = st->portBldEnd;
-            *(int*)(manager + 0x358) = st->portIdxEnd;
-            *(long long*)(manager + 0x360) = st->ownSegStart;
-            *(int*)(manager + 0x368) = st->ownPtStart;
-            *(long long*)(manager + 0x370) = st->ownNodeStart;
-            RestoreManagerRoute(manager, st->routePts, st->routeCount);
-            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = st->dragActive;
+    RestoreManagerDragStateFields(thisPtr, manager, st, true, nullptr);
+    FreeSavedManagerRoute(st);
+}
+
+static void SaveAndNormalizeManagerCurve(__int64 manager, bool* outHasCurve, float* outCurve, float* outAux)
+{
+    if (!IsPointerLikeX64((uint64_t)manager)) return;
+    float c0 = 0.0f;
+    float c1 = 0.0f;
+    if (SafeReadPod((const void*)(manager + NET_MGR_CURVE_OFFSET), &c0) &&
+        SafeReadPod((const void*)(manager + NET_MGR_CURVE_AUX_OFFSET), &c1)) {
+        *outHasCurve = true;
+        *outCurve = c0;
+        *outAux = c1;
+        SafeWritePod((void*)(manager + NET_MGR_CURVE_OFFSET), 0.0f);
+        SafeWritePod((void*)(manager + NET_MGR_CURVE_AUX_OFFSET), 2.0f);
+    }
+}
+
+static void RestoreManagerCurve(__int64 manager, bool hasCurve, float curve, float aux)
+{
+    if (!hasCurve || !IsPointerLikeX64((uint64_t)manager)) return;
+    SafeWritePod((void*)(manager + NET_MGR_CURVE_OFFSET), curve);
+    SafeWritePod((void*)(manager + NET_MGR_CURVE_AUX_OFFSET), aux);
+}
+
+static void ResetRestoredManagers(__int64 thisPtr, const bool restoredPerCat[ROAD_SYNC_CATEGORY_COUNT])
+{
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        if (!restoredPerCat[c]) continue;
+        __int64 mgr = 0;
+        if (SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) &&
+            IsPointerLikeX64((uint64_t)mgr)) {
+            ResetManagerDragState(mgr);
         }
     }
-    if (st->routePts) {
-        free(st->routePts);
-        st->routePts = nullptr;
+}
+
+void RoadSync_SaveAllManagersDragState(RoadSyncAllDragGuard* out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!g_exeBase) return;
+    const __int64 thisPtr = GetWorldThisPtr();
+    if (!IsPointerLikeX64((uint64_t)thisPtr)) return;
+    out->thisPtr = thisPtr;
+    SafeReadPod((const void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), &out->dragActive);
+    SafeReadPod((const void*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET), &out->continuingY);
+    SafeMemcpyPod(out->dragScratch, (const void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET), sizeof(out->dragScratch));
+    // Mark active before looping managers so mid-save SEH still triggers __finally restore/cleanup.
+    out->active = true;
+
+    int activeMgrs = 0;
+    int rejectedMgrs = 0;
+    const char* primaryActiveCat = nullptr;
+    const char* primaryRejectedCat = nullptr;
+
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        __int64 mgr = 0;
+        if (!SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) ||
+            !IsPointerLikeX64((uint64_t)mgr)) {
+            continue;
+        }
+        SaveManagerDragState(thisPtr, mgr, &out->managers[c], g_categories[c].name);
+        if (out->managers[c].managerHadDrag) {
+            ++activeMgrs;
+            if (!primaryActiveCat) primaryActiveCat = g_categories[c].name;
+        }
+        if (out->managers[c].endNodeRejected) {
+            ++rejectedMgrs;
+            if (!primaryRejectedCat) primaryRejectedCat = g_categories[c].name;
+        }
+        SaveAndNormalizeManagerCurve(mgr, &out->managers[c].hasCurve,
+                                     &out->managers[c].curveValue, &out->managers[c].curveAux);
+        ResetManagerDragState(mgr);
     }
+
+    __int64 secondRailMgr = 0;
+    if (SafeReadPod((const void*)(thisPtr + SECOND_RAIL_NETWORK_OFFSET), &secondRailMgr) &&
+        IsPointerLikeX64((uint64_t)secondRailMgr)) {
+        SaveAndNormalizeManagerCurve(secondRailMgr, &out->hasSecondRailCurve,
+                                     &out->secondRailCurve, &out->secondRailCurveAux);
+        ResetManagerDragState(secondRailMgr);
+    }
+
+    SafeWritePod((void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), (unsigned char)0);
+    ClearWorldToolDragScratch(thisPtr);
+
+    if ((activeMgrs > 0 || rejectedMgrs > 0) && H && H->log) {
+        const char* primaryCat = primaryActiveCat ? primaryActiveCat : (primaryRejectedCat ? primaryRejectedCat : "NONE");
+        Logf("republicmp  ROAD_SYNC: saved drag guard (dragActive=%u, activeMgrs=%d, rejectedMgrs=%d, primary=%s)",
+             (unsigned)out->dragActive, activeMgrs, rejectedMgrs, primaryCat);
+    }
+}
+
+void RoadSync_RestoreAllManagersDragState(RoadSyncAllDragGuard* saved)
+{
+    if (!saved) return;
+    if (!saved->active || !g_exeBase || !IsPointerLikeX64((uint64_t)saved->thisPtr)) {
+        for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+            FreeSavedManagerRoute(&saved->managers[c]);
+        }
+        saved->active = false;
+        return;
+    }
+    const __int64 thisPtr = saved->thisPtr;
+
+    // Reset EVERY manager first so newly committed live nodes in +0x428/+0x430
+    // are always detached even when saved->dragActive == 0.
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        __int64 mgr = 0;
+        if (SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) &&
+            IsPointerLikeX64((uint64_t)mgr)) {
+            ResetManagerDragState(mgr);
+        }
+    }
+    __int64 secondRailMgr = 0;
+    if (SafeReadPod((const void*)(thisPtr + SECOND_RAIL_NETWORK_OFFSET), &secondRailMgr) &&
+        IsPointerLikeX64((uint64_t)secondRailMgr)) {
+        ResetManagerDragState(secondRailMgr);
+        RestoreManagerCurve(secondRailMgr, saved->hasSecondRailCurve,
+                            saved->secondRailCurve, saved->secondRailCurveAux);
+    }
+
+    SafeWritePod((void*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET), saved->continuingY);
+    unsigned char scratchProbe = 0;
+    if (SafeMemcpyPod(&scratchProbe, (const void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET + WORLD_DRAG_SCRATCH_BYTES - 1), 1)) {
+        SafeMemcpyPod((void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET), saved->dragScratch, sizeof(saved->dragScratch));
+    }
+
+    bool anyInvalidated = false;
+    bool anyRestored = false;
+    bool anyEndNodeRejected = false;
+    bool anySaveFaulted = false;
+    bool restoredPerCat[ROAD_SYNC_CATEGORY_COUNT] = {};
+    int restoredMgrs = 0;
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        if (saved->managers[c].endNodeRejected) {
+            anyEndNodeRejected = true;
+        }
+        if (saved->managers[c].saveFaulted) {
+            anySaveFaulted = true;
+        }
+        __int64 mgr = 0;
+        if (SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) &&
+            IsPointerLikeX64((uint64_t)mgr)) {
+            RestoreManagerCurve(mgr, saved->managers[c].hasCurve,
+                                saved->managers[c].curveValue, saved->managers[c].curveAux);
+            bool mgrRestored = false;
+            DiagLog_BeginSafeSeh();
+            __try {
+                RestoreManagerDragStateFields(thisPtr, mgr, &saved->managers[c], false, &anyInvalidated, &mgrRestored);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                anyInvalidated = true;
+            }
+            DiagLog_EndSafeSeh();
+            if (mgrRestored) {
+                anyRestored = true;
+                restoredPerCat[c] = true;
+                ++restoredMgrs;
+            }
+        } else if (saved->managers[c].managerHadDrag) {
+            anyInvalidated = true;
+        }
+        FreeSavedManagerRoute(&saved->managers[c]);
+    }
+    if ((anyEndNodeRejected || anySaveFaulted) && !anyRestored) {
+        anyInvalidated = true;
+    }
+
+    if (anyInvalidated) {
+        ResetRestoredManagers(thisPtr, restoredPerCat);
+        restoredMgrs = 0;
+        ClearWorldToolDragScratch(thisPtr);
+    }
+    const unsigned char dragActiveAfter = (unsigned char)(anyInvalidated ? 0 : saved->dragActive);
+    SafeWritePod((void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), dragActiveAfter);
+
+    if (saved->dragActive != 0 && (restoredMgrs > 0 || anyInvalidated || anyEndNodeRejected || anySaveFaulted) &&
+        H && H->log) {
+        Logf("republicmp  ROAD_SYNC: drag guard %s (restoredMgrs=%d, invalidated=%d, endNodeRejected=%d, dragActiveAfter=%u)",
+             anyInvalidated ? "cancelled" : "restored",
+             restoredMgrs,
+             anyInvalidated ? 1 : 0,
+             anyEndNodeRejected ? 1 : 0,
+             (unsigned)dragActiveAfter);
+    }
+    saved->active = false;
 }
 
 static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAccepted)
@@ -1368,13 +1768,13 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             savedCursor[0] = *(float*)(thisPtr + CURSOR_X_OFFSET);
             savedCursor[1] = *(float*)(thisPtr + CURSOR_Y_OFFSET);
             savedCursor[2] = *(float*)(thisPtr + CURSOR_Z_OFFSET);
-            SaveManagerDragState(thisPtr, manager, &savedDrag);
-            ResetManagerDragState(manager);
-            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
             savedCurve = *(float*)(manager + MGR_CURVE_OFFSET);
             savedRelax = *(float*)(manager + MGR_RELAX_TIMER_OFFSET);
             savedPresetCurveMode = *presetCurveMode;
             saved = true;
+            SaveManagerDragState(thisPtr, manager, &savedDrag, info->name);
+            ResetManagerDragState(manager);
+            *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
 
             ClearWorldToolDragScratch(thisPtr);
             *presetCurveMode = -1;
@@ -1500,7 +1900,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
                                                       0, 0, 0, (__int64)&route, 0, 0);
             // Explicitly assign seg.points (route) to manager+0x408 after fcaf0 in case fcaf0
             // took an early exit on its internal Bézier curve [rbp+0x170] or mutated +0x410.
-            ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
+            SafeCallVecAssign((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
             EnsureDragNode(manager, MGR_START_NODE_OFFSET);
             EnsureDragNode(manager, MGR_END_NODE_OFFSET);
 
@@ -1598,6 +1998,8 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
                 *(float*)(manager + MGR_CURVE_OFFSET) = savedCurve;
                 *(float*)(manager + MGR_RELAX_TIMER_OFFSET) = savedRelax;
                 RestoreManagerDragState(thisPtr, manager, &savedDrag);
+            } else {
+                FreeSavedManagerRoute(&savedDrag);
             }
             RestoreRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, &inputGuard);
             *(unsigned char*)((uintptr_t)g_exe + 0xA2E628) = 0;
@@ -1721,7 +2123,11 @@ static bool ApplyUpgradePiece(int category, const RoadSyncUpgradeMsg& msg, const
     BoxAdd(box, piece.segStart);
     BoxAdd(box, piece.segEnd);
     bool scoped = BeginScope(box, SCOPE_ROAD_MARGIN * 2);
-    bool ok = ApplyUpgradePieceInner(category, msg, piece);
+    bool ok = false;
+    {
+        ScopedRoadPickModesGuard pickGuard(GetWorldThisPtr(), msg.mode.hasPickModes != 0u, msg.mode.pickModes);
+        ok = ApplyUpgradePieceInner(category, msg, piece);
+    }
     if (scoped) ViewListScope_End();
     return ok;
 }
@@ -1801,7 +2207,7 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
             // Route buffer = the segment's own records strictly inside the range.
             int first = rs + 1, n = re - first;
             RawVectorHeader route = { pts + first, pts + first + (n > 0 ? n : 0), pts + first + (n > 0 ? n : 0) };
-            ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
+            SafeCallVecAssign((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
 
             *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = seg;
             *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = rs;
@@ -1874,7 +2280,7 @@ static int ApplyUpgrade(const RoadSyncUpgradeMsg& msg)
         manager = *(__int64*)(thisPtr + info->managerOffset);
         if (manager) {
             if (*(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0)
-                SaveManagerDragState(thisPtr, manager, &savedDrag);
+                SaveManagerDragState(thisPtr, manager, &savedDrag, info->name);
             ResetManagerDragState(manager);
             *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
         }
@@ -2015,7 +2421,7 @@ static bool AdoptSenderRange(__int64 manager, const RoadSyncDemolishMsg& m, int*
 
     int first = rs + 1, n = re - first;
     RawVectorHeader route = { pts + first, pts + first + (n > 0 ? n : 0), pts + first + (n > 0 ? n : 0) };
-    ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
+    SafeCallVecAssign((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &route);
     *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = seg;
     *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = rs;
     *(int*)(manager + MGR_UPG_RANGE_END_OFFSET) = re;
@@ -2189,7 +2595,7 @@ static bool ArmHoverNodeDemolish(__int64 manager, __int64 hoverNode)
 }
 
 static bool TryArmHoverEdgeDemolish(__int64 manager, __int64 hoverEdge, const float cursorPos[3], int demType,
-                                    ManagerResetFn reset, Fcaf0Fn fcaf0, bool* outViaNode, bool* outDirect)
+                                    Fcaf0Fn fcaf0, bool* outViaNode, bool* outDirect)
 {
     if (!manager || !hoverEdge || !IsPointerLikeX64((uint64_t)hoverEdge)) return false;
     __int64 n0 = *(__int64*)(hoverEdge + SEG_NODE0_OFFSET);
@@ -2199,7 +2605,7 @@ static bool TryArmHoverEdgeDemolish(__int64 manager, __int64 hoverEdge, const fl
     for (int k = 0; k < 2; k++) {
         if (!tryNodes[k]) continue;
         WriteHoveredNodeGlobals(1, tryNodes[k]);
-        reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
+        SafeCallManagerReset(manager);
         fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
         if (*(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0) {
             if (outViaNode) *outViaNode = true;
@@ -2216,7 +2622,7 @@ static bool TryArmHoverEdgeDemolish(__int64 manager, __int64 hoverEdge, const fl
     SetNodePos(endNode, (const float*)(n1 + NODE_POS_OFFSET));
     const RoadSyncPoint* pts = *(const RoadSyncPoint**)(hoverEdge + SEG_POINTS_BEGIN_OFFSET);
     RawVectorHeader emptyRoute = { pts, pts, pts };
-    ((VecAssignFn)((uintptr_t)g_exe + VEC_ASSIGN_RVA))((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &emptyRoute);
+    SafeCallVecAssign((__int64*)(manager + MGR_ROUTE_BEGIN_OFFSET), &emptyRoute);
     *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
     *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = hoverEdge;
     *(int*)(manager + MGR_UPG_RANGE_START_OFFSET) = -1;
@@ -2232,7 +2638,7 @@ static bool TryArmHoverEdgeDemolish(__int64 manager, __int64 hoverEdge, const fl
 
 static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m, int demType,
                                    __int64 resolvedHoverNode, __int64 resolvedHoverEdge,
-                                   ManagerResetFn reset, Fcaf0Fn fcaf0,
+                                   Fcaf0Fn fcaf0,
                                    bool* viaNode, bool* direct, bool* hoverNodeDirect)
 {
     unsigned char gate = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET);
@@ -2254,7 +2660,7 @@ static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m
         for (int k = 0; k < 2 && !*viaNode; k++) {
             if (!tryNodes[k]) continue;
             WriteHoveredNodeGlobals(1, tryNodes[k]);
-            reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
+            SafeCallManagerReset(manager);
             fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
             *viaNode = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) != 0;
         }
@@ -2277,7 +2683,7 @@ static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m
         EnsureDragNode(manager, MGR_END_NODE_OFFSET);
         *hoverNodeDirect = ArmHoverNodeDemolish(manager, resolvedHoverNode);
     } else if (gate == 0 && !m.hasRange && resolvedHoverNode == 0 && resolvedHoverEdge != 0) {
-        TryArmHoverEdgeDemolish(manager, resolvedHoverEdge, m.cursor, demType, reset, fcaf0, viaNode, direct);
+        TryArmHoverEdgeDemolish(manager, resolvedHoverEdge, m.cursor, demType, fcaf0, viaNode, direct);
     }
 }
 
@@ -2307,7 +2713,11 @@ static bool ApplyDemolish(const RoadSyncDemolishMsg& m, bool* outRemoved)
         }
     }
     bool scoped = BeginScope(box, SCOPE_ROAD_MARGIN);
-    bool ok = ApplyDemolishInner(m, outRemoved);
+    bool ok = false;
+    {
+        ScopedRoadPickModesGuard pickGuard(GetWorldThisPtr(), m.mode.hasPickModes != 0u, m.mode.pickModes);
+        ok = ApplyDemolishInner(m, outRemoved);
+    }
     if (scoped) ViewListScope_End();
     return ok;
 }
@@ -2329,7 +2739,6 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
 
     unsigned char* lmbHeld = (unsigned char*)((uintptr_t)g_exe + LMB_HELD_RVA);
     unsigned char* lmbJustPressed = (unsigned char*)((uintptr_t)g_exe + LMB_JUST_PRESSED_RVA);
-    ManagerResetFn reset = (ManagerResetFn)((uintptr_t)g_exe + MANAGER_RESET_RVA);
     Fcaf0Fn fcaf0 = (Fcaf0Fn)((uintptr_t)g_exe + FCAF0_RVA);
     RoadCommitFn commit = g_origRoadCommit ? g_origRoadCommit : (RoadCommitFn)((uintptr_t)g_exe + COMMIT_RVA);
 
@@ -2349,7 +2758,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
             __try {
                 ApplyRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, m.cursor, &inputGuard);
                 if (*(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0)
-                    SaveManagerDragState(thisPtr, manager, &savedDrag);
+                    SaveManagerDragState(thisPtr, manager, &savedDrag, info->name);
                 // Always reset manager state before demolish so Host and Client start from
                 // identical fresh drag nodes (never mutating a real network node via SetNodePos
                 // or inheriting stale upgrade/demolish fields such as +0x394 != -1).
@@ -2370,11 +2779,11 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                     SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), m.cursor);
                     SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), m.cursor);
                     ClearManagerUpgradeDemolishState(manager);
-                    reset(manager, manager + MANAGER_RESET_STATE_OFFSET);
+                    SafeCallManagerReset(manager);
                     float c[3] = { m.cursor[0], m.cursor[1], m.cursor[2] };
                     fcaf0(manager, c, demType, 0, 0, 0, 0, 0, 0, 0);
                     TryArmDemolishFallback(manager, m, demType, resolvedHoverNode, resolvedHoverEdge,
-                                           reset, fcaf0, &viaNode, &direct, &hoverNodeDirect);
+                                           fcaf0, &viaNode, &direct, &hoverNodeDirect);
                     gate = *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET);
                     hasStartNode = (*(__int64*)(manager + MGR_START_NODE_OFFSET) != 0);
                     hasEndNode = (*(__int64*)(manager + MGR_END_NODE_OFFSET) != 0);
@@ -3046,6 +3455,7 @@ int RoadSync_SendDemolish(int category, const float cursor[3], const float* rang
     s_item.dem.cursor[1] = cursor[1];
     s_item.dem.cursor[2] = cursor[2];
     s_item.dem.terrainFence = TerrainSync_GetFenceSeq();
+    s_item.dem.mode = BuildMode_Read();
     if (rangeA && rangeB) {
         s_item.dem.hasRange = 1;
         memcpy(s_item.dem.rangeA, rangeA, sizeof(s_item.dem.rangeA));
@@ -4744,4 +5154,208 @@ bool RoadSync_FindSmokeSegmentNearPos(int category, const float nearPos[3], floa
     if (!nearPos) return false;
     return FindSmokeSegmentImpl(category, 0, false, nearPos, maxDistXZ, 0, true,
                                 outLink, nullptr, nullptr, outTypeId, outVariant);
+}
+
+bool RoadSync_InPointerListForTest(__int64 list, __int64 p)
+{
+    return InPointerList(list, p);
+}
+
+void RoadSync_FreeSmokePedDragSnapshot(SmokePedDragSnapshot* snap)
+{
+    if (!snap) return;
+    if (snap->committedNodes) {
+        free(snap->committedNodes);
+        snap->committedNodes = nullptr;
+    }
+    snap->committedNodeCount = 0;
+    snap->valid = false;
+}
+
+static bool SnapshotPedCommittedNodes(__int64 pedMgr, SmokePedDragSnapshot* out)
+{
+    if (!out || !IsPointerLikeX64((uint64_t)pedMgr)) return false;
+    __int64* it = nullptr;
+    __int64* end = nullptr;
+    if (!SafeReadPod((const void*)(pedMgr + NET_NODES_OFFSET), &it) ||
+        !SafeReadPod((const void*)(pedMgr + NET_NODES_OFFSET + 8), &end)) {
+        return false;
+    }
+    if (!it || !end || end == it) {
+        out->committedNodes = nullptr;
+        out->committedNodeCount = 0;
+        return true;
+    }
+    if (end < it || !IsPointerLikeX64((uint64_t)(uintptr_t)it)) return false;
+    const size_t bytes = (size_t)((uintptr_t)end - (uintptr_t)it);
+    if ((bytes % sizeof(__int64)) != 0) return false;
+    const size_t count = bytes / sizeof(__int64);
+    if (count > 262144u) return false;
+    if (!IsPointerLikeX64((uint64_t)(uintptr_t)(end - 1))) return false;
+
+    SmokePedCommittedNodeSnap* buf =
+        (SmokePedCommittedNodeSnap*)malloc(count * sizeof(SmokePedCommittedNodeSnap));
+    if (!buf) return false;
+
+    int written = 0;
+    bool ok = true;
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (size_t i = 0; i < count; ++i) {
+            const __int64 node = it[i];
+            if (!IsPointerLikeX64((uint64_t)node)) continue;
+            const float* p = (const float*)(node + NODE_POS_OFFSET);
+            buf[written].nodePtr = node;
+            buf[written].pos[0] = p[0];
+            buf[written].pos[1] = p[1];
+            buf[written].pos[2] = p[2];
+            ++written;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    out->committedNodes = buf;
+    out->committedNodeCount = written;
+    return true;
+}
+
+static bool MeasurePedCommittedNodeDelta(const SmokePedDragSnapshot* snap, float* outMaxDelta)
+{
+    if (outMaxDelta) *outMaxDelta = 0.0f;
+    if (!snap || snap->committedNodeCount <= 0 || !snap->committedNodes) return true;
+    float maxDelta = 0.0f;
+    bool ok = true;
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (int i = 0; i < snap->committedNodeCount; ++i) {
+            const __int64 node = snap->committedNodes[i].nodePtr;
+            if (!IsPointerLikeX64((uint64_t)node)) {
+                ok = false;
+                break;
+            }
+            const float* p = (const float*)(node + NODE_POS_OFFSET);
+            const float dx = p[0] - snap->committedNodes[i].pos[0];
+            const float dy = p[1] - snap->committedNodes[i].pos[1];
+            const float dz = p[2] - snap->committedNodes[i].pos[2];
+            const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d > maxDelta) maxDelta = d;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (outMaxDelta) *outMaxDelta = maxDelta;
+    return ok;
+}
+
+bool RoadSync_SetupSmokePedestrianDrag(const float startPos[3], const float endPos[3], SmokePedDragSnapshot* out)
+{
+    if (!startPos || !endPos || !out || !g_exeBase) return false;
+    RoadSync_FreeSmokePedDragSnapshot(out);
+    memset(out, 0, sizeof(*out));
+
+    const __int64 thisPtr = GetWorldThisPtr();
+    if (!IsPointerLikeX64((uint64_t)thisPtr)) return false;
+    __int64 pedMgr = 0;
+    if (!SafeReadPod((const void*)(thisPtr + g_categories[ROAD_SYNC_CATEGORY_PEDESTRIAN].managerOffset), &pedMgr) ||
+        !IsPointerLikeX64((uint64_t)pedMgr)) {
+        return false;
+    }
+
+    RoadSync_ClearCategoryPreview(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        if (c == ROAD_SYNC_CATEGORY_PEDESTRIAN) continue;
+        __int64 mgr = 0;
+        if (SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) &&
+            IsPointerLikeX64((uint64_t)mgr)) {
+            ResetManagerDragState(mgr);
+        }
+    }
+
+    const __int64 startNode = AllocFreshDragNode();
+    const __int64 endNode = AllocFreshDragNode();
+    if (!startNode || !endNode) {
+        return false;
+    }
+
+    SetNodePos(startNode, startPos);
+    SetNodePos(endNode, endPos);
+
+    SafeWritePod((void*)(pedMgr + MGR_START_NODE_OFFSET), startNode);
+    SafeWritePod((void*)(pedMgr + MGR_END_NODE_OFFSET), endNode);
+    SafeWritePod((void*)(pedMgr + MGR_START_ATTACHED_OFFSET), (unsigned char)0);
+    SafeWritePod((void*)(pedMgr + MGR_END_ATTACHED_OFFSET), (unsigned char)0);
+
+    RoadSyncPoint routePts[2] = {};
+    memcpy(routePts[0].pos, startPos, 12);
+    memcpy(routePts[1].pos, endPos, 12);
+    RestoreManagerRoute(pedMgr, routePts, 2);
+
+    SafeWritePod((void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), (unsigned char)1);
+    SafeWritePod((void*)(thisPtr + WORLD_SELECTED_TOOL_PTR_OFF), (__int64)0);
+
+    if (!SnapshotPedCommittedNodes(pedMgr, out)) {
+        RoadSync_CancelLocalDrag();
+        RoadSync_FreeSmokePedDragSnapshot(out);
+        return false;
+    }
+    out->startNode = startNode;
+    out->endNode = endNode;
+    out->valid = true;
+    return true;
+}
+
+bool RoadSync_VerifyAndCancelSmokePedestrianDrag(SmokePedDragSnapshot* snap, SmokePedDragCheck* out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!snap || !snap->valid || !out || !g_exeBase) {
+        RoadSync_FreeSmokePedDragSnapshot(snap);
+        return false;
+    }
+
+    const __int64 thisPtr = GetWorldThisPtr();
+    __int64 pedMgr = 0;
+    if (!IsPointerLikeX64((uint64_t)thisPtr) ||
+        !SafeReadPod((const void*)(thisPtr + g_categories[ROAD_SYNC_CATEGORY_PEDESTRIAN].managerOffset), &pedMgr) ||
+        !IsPointerLikeX64((uint64_t)pedMgr)) {
+        RoadSync_FreeSmokePedDragSnapshot(snap);
+        return false;
+    }
+
+    __int64 curStartNode = 0;
+    __int64 curEndNode = 0;
+    unsigned char dragActiveBefore = 0;
+    SafeReadPod((const void*)(pedMgr + MGR_START_NODE_OFFSET), &curStartNode);
+    SafeReadPod((const void*)(pedMgr + MGR_END_NODE_OFFSET), &curEndNode);
+    SafeReadPod((const void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), &dragActiveBefore);
+
+    const bool endInNet = (curEndNode != 0 && InPointerList(pedMgr + NET_NODES_OFFSET, curEndNode));
+    const int committedAfter = (int)SafeCountStdVector((const void*)(pedMgr + NET_NODES_OFFSET), sizeof(__int64));
+    float maxDelta = 0.0f;
+    const bool deltaOk = MeasurePedCommittedNodeDelta(snap, &maxDelta);
+
+    RoadSync_CancelLocalDrag();
+
+    unsigned char dragActiveAfter = 0;
+    SafeReadPod((const void*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET), &dragActiveAfter);
+
+    out->startNode = curStartNode;
+    out->endNode = curEndNode;
+    out->endNodeInNetNodes = endInNet;
+    out->nodesPreserved = (curStartNode == snap->startNode && curEndNode == snap->endNode);
+    out->dragActiveBeforeCancel = dragActiveBefore;
+    out->dragActiveAfterCancel = dragActiveAfter;
+    out->committedCountBefore = snap->committedNodeCount;
+    out->committedCountAfter = committedAfter;
+    out->maxCommittedNodeDelta = maxDelta;
+    out->valid = deltaOk;
+
+    RoadSync_FreeSmokePedDragSnapshot(snap);
+    return out->valid;
 }

@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.17 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.18 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.17 (Protocol 69):[/b] Fixed silent CargoSettings / ApplyGoThere / ApplyVehicleCopy crashes on forklifts, trains, trolleybuses and vehicles (`0x124C10` + `memset(0)`), fixed `CALL_ADD_BORDER_STOP` `r14` crash (`AV 0x265`) with SafeSEH guards, fixed `ROUTE_JOIN_HUB` (`money` / `bld-storage`) desyncs & `WORLD+0xC838` `BuildMode` + `TwoStates` owner sync, added 64 KB block-level Delta Save Sync + 4 MB ACK window + Steam P2P 64 KB bulk mode (cutting resync/rejoin transfer traffic up to 5x), and hardened `diag_log` UEF/VEH/terminate crash capture & structured diagnostics.
+[b]What's new in v1.8.18 (Protocol 70):[/b] Fixed realistic/blueprint building demolition (Dialog `0x424` UI capture, 350ms Shift+LMB dedup, idempotent `LS_CMD_DEMOLISH`, instant paused drain `0x150420` & Cancel Demolition `+0xEB0` with `+0xEB1` mask), fixed `F1`/`F4` wireframe & grid-snap determinism (`RenderWorld 0x4A8D15` bit-exact terrain restore & pick-mode isolation), fixed CO under-construction residential `+0x11B8` move-in, border-clamp, `FOLLOW_AUTO_PURCHASE`, `InviteCitizens` & `WorkerRelocate` guards, added Steam Networking Sockets (`GNS 012`) P2P transport, foreign/duplicate DLL conflict guard, concurrent ped-drag & active-path vehicle `SoftSync` fixes, and full live E2E coverage.
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.17[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.18[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).

@@ -2,6 +2,9 @@
 // Core & Determinism Test Suites (#1, #2, #3, #48, #49, #50).
 
 #include "test_harness.h"
+#include "../core/plugin_conflict.h"
+#include "../session/smoke_chaos_poison.h"
+#include "../session/smoke_world_probe.h"
 #include <atomic>
 #include <limits>
 #include <new>
@@ -33,16 +36,16 @@ static bool SubTest_PowerHighAndLateToolStubRegressions()
     TEST_CHECK(RoadSync_GetCategoryWrapperRvaForTest(-1) == 0u);
     TEST_CHECK(RoadSync_GetCategoryWrapperRvaForTest(ROAD_SYNC_CATEGORY_COUNT) == 0u);
 
-    // 2. kToolCalls table has zero duplicates and covers all 186 Late tool dispatch sites.
+    // 2. kToolCalls table has zero duplicates and covers all 187 Late tool dispatch sites.
     TEST_CHECK(SimPatches_AllToolCallSitesUniqueForTest());
-    TEST_CHECK(SimPatches_GetToolCallCountForTest() == 186u);
+    TEST_CHECK(SimPatches_GetToolCallCountForTest() == 187u);
 
     static const unsigned kAddedToolSites[][2] = {
         { 0x3318ECu, 0x3EE750u }, { 0x331B04u, 0x3EF150u }, { 0x331C30u, 0x3EF150u }, { 0x33208Du, 0x43C3E0u },
         { 0x3321C9u, 0x3CFEC0u }, { 0x3321EFu, 0x3CFEC0u }, { 0x332322u, 0x3D0310u }, { 0x3325F1u, 0x3D77E0u },
         { 0x33263Fu, 0x3D77E0u }, { 0x332666u, 0x3D77E0u }, { 0x33268Du, 0x3D77E0u }, { 0x3326B4u, 0x3D77E0u },
         { 0x332727u, 0x3D77E0u }, { 0x3327C0u, 0x3D9F30u }, { 0x33285Au, 0x3D9F30u }, { 0x332DB7u, 0x1EF1D0u },
-        { 0x332DD7u, 0x1F5AE0u }, { 0x333334u, 0x6168F0u },
+        { 0x332DD7u, 0x1F5AE0u }, { 0x333334u, 0x6168F0u }, { 0x33337Au, 0x61F3D0u },
     };
     for (const auto& pair : kAddedToolSites) {
         TEST_CHECK(SimPatches_HasToolCallForTest(pair[0], pair[1]));
@@ -1872,10 +1875,12 @@ static bool SubTest_M9_4_TwoStatesRemediation()
     TEST_CHECK_NEAR(avgRub, 4.0f, 1e-3f);
     TEST_CHECK(spawnRub == 6);
 
-    // World settings local-per-state exclusion
+    // World settings local-per-state exclusion (0xB30..0xB31 only; 0xB32..0xB33 is FormatMoney scratch)
     TEST_CHECK(BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xB20));
     TEST_CHECK(BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xB30));
-    TEST_CHECK(BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xB33));
+    TEST_CHECK(BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xB31));
+    TEST_CHECK(!BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xB32));
+    TEST_CHECK(!BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xB33));
     TEST_CHECK(BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xC838));
     TEST_CHECK(BuildingSwitches_IsLocalPerStateWorldSettingForTest(0xC83B));
     TEST_CHECK(!BuildingSwitches_IsLocalPerStateWorldSettingForTest(0x1000));
@@ -2587,14 +2592,17 @@ static bool SubTest_M9_4_Challenger1_MachineryAndTransitSmoothing()
     VehicleSoftSync_GetDiagStats(&stats);
     TEST_CHECK(stats.posBlended >= 1);
 
-    // 65m drift (>= 50m) with active path: NOT snapped
-    unsigned long long snappedBefore = stats.posSnapped;
+    // 55m-65m drift (>= 50m) with active path: bounded active-path catch-up (posBlended++, NOT snapped)
+    const unsigned long long snappedBefore = stats.posSnapped;
+    const unsigned long long blendedBefore = stats.posBlended;
     msg->entries[0].pos[0] = 565.0f;
     TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), sz));
     VehicleSoftSync_GetDiagStats(&stats);
-    TEST_CHECK(stats.posSnapped == snappedBefore); // Not snapped while navigating!
+    TEST_CHECK(stats.posBlended == blendedBefore + 1);
+    TEST_CHECK(stats.posSnapped == snappedBefore); // Bounded catch-up, not snapped while navigating!
 
-    // 65m drift without active path: snapped!
+    // 65m drift without active path: reset bus to 500.0f and clear +0x6A0/+0x6A8 -> snapped!
+    *(float*)(bus.data() + VEH_POS_OFFSET + 0) = 500.0f;
     *(uintptr_t*)(bus.data() + 0x6A0) = 0;
     *(uintptr_t*)(bus.data() + 0x6A8) = 0;
     TEST_CHECK(!VehicleSoftSync_HasActiveEnginePathForTest(bus.data()));
@@ -2853,17 +2861,39 @@ static bool SubTest_Perf_KeyDownAndFillingEventCache()
             (void)Determinism_SetEventFastPathForTest(hOther, &m, &fs);
         }
     });
+    struct ThreadJoinGuard {
+        std::atomic<bool>& stopFlag;
+        std::thread& th;
+        ThreadJoinGuard(std::atomic<bool>& s, std::thread& t) : stopFlag(s), th(t) {}
+        ~ThreadJoinGuard()
+        {
+            stopFlag.store(true, std::memory_order_release);
+            if (th.joinable()) th.join();
+        }
+        ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+        ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+    } hammerGuard(stopWorker, renderHammer);
+
     for (int iter = 0; iter < 100; ++iter) {
         HANDLE hOldIter = (HANDLE)(uintptr_t)(0x20000u + (unsigned)iter * 4u);
-        *(HANDLE*)(fillingObj.data() + FILLING_START_EVENT_OFFSET) = hOldIter;
+        (void)InterlockedExchangePointer(
+            reinterpret_cast<PVOID volatile*>(fillingObj.data() + FILLING_START_EVENT_OFFSET), hOldIter);
         Determinism_Restart();
         (void)Determinism_SetEventFastPathForTest(hOther, &matched, &fastSkip);
         HANDLE hNewIter = Determinism_CreateEventForTest(L"FillingrStart");
-        TEST_CHECK(hNewIter != nullptr);
+        if (!hNewIter) return false;
         YieldProcessor();
-        *(HANDLE*)(fillingObj.data() + FILLING_START_EVENT_OFFSET) = hNewIter;
+        (void)InterlockedExchangePointer(
+            reinterpret_cast<PVOID volatile*>(fillingObj.data() + FILLING_START_EVENT_OFFSET), hNewIter);
         const bool waitRes = Determinism_SetEventFastPathForTest(hNewIter, &matched, &fastSkip);
-        TEST_CHECK(waitRes && matched && !fastSkip);
+        if (!(waitRes && matched && !fastSkip)) {
+            printf("  [DIAG] iter=%d waitRes=%d matched=%d fastSkip=%d hOldIter=%p hNewIter=%p obj60=%p\n",
+                   iter, (int)waitRes, (int)matched, (int)fastSkip,
+                   (void*)hOldIter, (void*)hNewIter,
+                   (void*)(*(HANDLE*)(fillingObj.data() + FILLING_START_EVENT_OFFSET)));
+            CloseHandle(hNewIter);
+            return false;
+        }
         CloseHandle(hNewIter);
     }
     stopWorker.store(true, std::memory_order_release);
@@ -6091,4 +6121,1394 @@ bool Test_SpaceProgramPhase4_TwoStatesSpaceRace()
            SubTest_Phase4_MissionControlHudAndBorderContracts() &&
            SubTest_Phase4_StateHashPersistenceAndSpIsolation() &&
            SubTest_Phase4_ReviewRegressions();
+}
+
+// ---------------------------------------------------------------------------
+// Test: V1818_ConflictDeterminismAndDesyncDumps
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct V1818MockConflictItem {
+    int kind;
+    int wasEnabled;
+    std::string file;
+    std::string path;
+};
+
+const std::vector<V1818MockConflictItem>* g_v1818ConflictItems = nullptr;
+
+int V1818MockConflict_Count()
+{
+    return g_v1818ConflictItems ? static_cast<int>(g_v1818ConflictItems->size()) : 0;
+}
+
+int V1818MockConflict_GetInfo(int index, int* kindOut, int* wasEnabledOut,
+                              char* fileOut, int fileMax, char* fullPathOut, int pathMax)
+{
+    if (!g_v1818ConflictItems || index < 0 || static_cast<size_t>(index) >= g_v1818ConflictItems->size()) {
+        return 0;
+    }
+    const auto& it = (*g_v1818ConflictItems)[static_cast<size_t>(index)];
+    if (kindOut) *kindOut = it.kind;
+    if (wasEnabledOut) *wasEnabledOut = it.wasEnabled;
+    if (fileOut && fileMax > 0) strncpy_s(fileOut, static_cast<size_t>(fileMax), it.file.c_str(), _TRUNCATE);
+    if (fullPathOut && pathMax > 0) strncpy_s(fullPathOut, static_cast<size_t>(pathMax), it.path.c_str(), _TRUNCATE);
+    return 1;
+}
+
+const TsmConflictApi g_v1818MockConflictApi = {
+    &V1818MockConflict_Count,
+    &V1818MockConflict_GetInfo
+};
+
+const void* V1818MockHost_Consume(const char* name, unsigned version)
+{
+    if (name && strcmp(name, TSM_SERVICE_CONFLICTS) == 0 && version == TSM_CONFLICTS_VERSION) {
+        return &g_v1818MockConflictApi;
+    }
+    return MockHost_Consume(name, version);
+}
+
+std::wstring V1818Utf8ToWide(const char* s)
+{
+    if (!s || !s[0]) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &out[0], n);
+    if (!out.empty() && out.back() == L'\0') out.pop_back();
+    return out;
+}
+
+std::string V1818WideToUtf8(const std::wstring& ws)
+{
+    if (ws.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, &out[0], n, nullptr, nullptr);
+    if (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+}
+
+bool V1818TouchDummyFile(const std::filesystem::path& p)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, p.c_str(), L"wb") != 0 || !f) return false;
+    const char stub[2] = { 'M', 'Z' };
+    const size_t wr = fwrite(stub, 1, sizeof(stub), f);
+    fclose(f);
+    return wr == sizeof(stub);
+}
+
+struct V1818ScopedTempDir {
+    std::filesystem::path root;
+    V1818ScopedTempDir()
+    {
+        wchar_t buf[MAX_PATH] = {};
+        _snwprintf_s(buf, _TRUNCATE, L"rmp_v1818_%lu_%llu",
+                     static_cast<unsigned long>(GetCurrentProcessId()),
+                     static_cast<unsigned long long>(GetTickCount64()));
+        root = std::filesystem::temp_directory_path() / buf;
+        std::error_code ec;
+        std::filesystem::create_directories(root, ec);
+    }
+    ~V1818ScopedTempDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+    V1818ScopedTempDir(const V1818ScopedTempDir&) = delete;
+    V1818ScopedTempDir& operator=(const V1818ScopedTempDir&) = delete;
+};
+
+struct V1818LogCaptureGuard {
+    static std::vector<std::string>* s_lines;
+    std::vector<std::string> lines;
+
+    static void Capture(const char* fmt, ...)
+    {
+        if (!s_lines || !fmt) return;
+        char buf[2048] = {};
+        va_list ap;
+        va_start(ap, fmt);
+        _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+        va_end(ap);
+        s_lines->emplace_back(buf);
+    }
+
+    V1818LogCaptureGuard()
+    {
+        s_lines = &lines;
+        g_mockHost.log = &Capture;
+    }
+    ~V1818LogCaptureGuard()
+    {
+        g_mockHost.log = &MockHost_Log;
+        s_lines = nullptr;
+    }
+    V1818LogCaptureGuard(const V1818LogCaptureGuard&) = delete;
+    V1818LogCaptureGuard& operator=(const V1818LogCaptureGuard&) = delete;
+
+    std::string FindFirst(const char* substr) const
+    {
+        for (const auto& l : lines) {
+            if (l.find(substr) != std::string::npos) return l;
+        }
+        return "";
+    }
+};
+std::vector<std::string>* V1818LogCaptureGuard::s_lines = nullptr;
+
+} // namespace
+
+static bool SubTest_V1818_PluginConflictClassificationAndScan()
+{
+    struct ScopedConflictReset {
+        ~ScopedConflictReset()
+        {
+            g_v1818ConflictItems = nullptr;
+            PluginConflict_ResetForTest();
+        }
+    } conflictGuard;
+
+    // 1. Classification matrix
+    TEST_CHECK(PluginConflict_ClassifyFileName("multiplayer.dll") == TSM_CONFLICT_FOREIGN_MP);
+    TEST_CHECK(PluginConflict_ClassifyFileName("MULTIPLAYER.DLL") == TSM_CONFLICT_FOREIGN_MP);
+    TEST_CHECK(PluginConflict_ClassifyFileName("wrsr_mp.dll") == TSM_CONFLICT_FOREIGN_MP);
+    TEST_CHECK(PluginConflict_ClassifyFileName("RepublicMP_old.dll") == TSM_CONFLICT_DUPLICATE_RMP);
+    TEST_CHECK(PluginConflict_ClassifyFileName("RepublicMP (1).dll") == TSM_CONFLICT_DUPLICATE_RMP);
+
+    static const char* const kAllowedDlls[] = {
+        "RepublicMP.dll", "RepublicMP.dll.old", "foo.dll_bak",
+        "accumulator.dll", "aging.dll", "buildings.dll", "cities.dll",
+        "daynight.dll", "depletion.dll", "deposits.dll", "easystart.dll",
+        "needs.dll", "resources.dll", "walking.dll"
+    };
+    for (const char* name : kAllowedDlls) {
+        TEST_CHECK(PluginConflict_ClassifyFileName(name) == 0);
+    }
+
+    // ModSync blocked plugin ID filter
+    static const char* const kBlockedIds[] = {
+        "multiplayer", "MULTIPLAYER", "wrsr_mp", "coop", "RepublicMP_old", "RepublicMP (1)"
+    };
+    for (const char* id : kBlockedIds) {
+        TEST_CHECK(PluginConflict_IsBlockedPluginId(id));
+    }
+    TEST_CHECK(!PluginConflict_IsBlockedPluginId("RepublicMP"));
+    TEST_CHECK(!PluginConflict_IsBlockedPluginId("depletion"));
+    TEST_CHECK(!PluginConflict_IsBlockedPluginId("cities"));
+    TEST_CHECK(!PluginConflict_IsBlockedPluginId("walking"));
+
+    // 2. Temp-dir + mock TsmConflictApi dedup, WarningBlocked -> CriticalLoaded upgrade, Cyrillic UTF-8 path
+    V1818ScopedTempDir tmp;
+    const std::filesystem::path cyrDir = tmp.root / V1818Utf8ToWide("\xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80");
+    const std::filesystem::path pluginDir = cyrDir / L"plugins";
+    const std::filesystem::path mpDll = pluginDir / L"multiplayer.dll";
+    TEST_CHECK(V1818TouchDummyFile(mpDll));
+    const std::string mpUtf8 = V1818WideToUtf8(mpDll.wstring());
+
+    std::vector<V1818MockConflictItem> apiItems = {
+        { TSM_CONFLICT_FOREIGN_MP, 1, "multiplayer.dll", mpUtf8 },
+        { TSM_CONFLICT_CRITICAL_LOADED, 1, "multiplayer.dll", mpUtf8 }
+    };
+    g_v1818ConflictItems = &apiItems;
+    TsmHost mockHost = g_mockHost;
+    mockHost.consume = &V1818MockHost_Consume;
+
+    PluginConflict_ResetForTest();
+    PluginConflict_ScanDirectoriesForTest(
+        V1818WideToUtf8(pluginDir.wstring()).c_str(),
+        V1818WideToUtf8(cyrDir.wstring()).c_str(),
+        nullptr,
+        &mockHost);
+    TEST_CHECK(PluginConflict_HasConflicts());
+    TEST_CHECK(PluginConflict_HasLoadedConflict());
+    TEST_CHECK(PluginConflict_GetCount() == 1);
+    const std::vector<PluginConflictEntry> entriesCrit = PluginConflict_GetEntries();
+    TEST_CHECK(entriesCrit.size() == 1);
+    TEST_CHECK(entriesCrit[0].severity == PluginConflictSeverity::CriticalLoaded);
+    TEST_CHECK(entriesCrit[0].kind == PluginConflictKind::ForeignMpLoaded);
+    TEST_CHECK(strstr(entriesCrit[0].fullPath, "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80") != nullptr);
+    TEST_CHECK(PluginConflict_FormatSummary().find("multiplayer.dll (loaded)") != std::string::npos);
+    TEST_CHECK(!PluginConflict_FormatBannerTitle(true).empty());
+    TEST_CHECK(!PluginConflict_FormatBannerTitle(false).empty());
+    TEST_CHECK(PluginConflict_FormatBannerBody(true).find("multiplayer.dll") != std::string::npos);
+    TEST_CHECK(PluginConflict_FormatBannerBody(false).find("multiplayer.dll") != std::string::npos);
+    TEST_CHECK(PluginConflict_FormatToast(true).find("multiplayer.dll") != std::string::npos);
+    TEST_CHECK(PluginConflict_FormatToast(false).find("multiplayer.dll") != std::string::npos);
+
+    // 3. Dual clean Workshop 3823543010 + 3834234182 -> 0 conflicts; forbidden root RepublicMP.dll -> flagged
+    g_v1818ConflictItems = nullptr;
+    const std::filesystem::path cleanPlugDir = tmp.root / L"clean_plugins";
+    const std::filesystem::path cleanGameDir = tmp.root / L"clean_game";
+    const std::filesystem::path wsRoot = tmp.root / L"workshop";
+    TEST_CHECK(V1818TouchDummyFile(cleanPlugDir / L"RepublicMP.dll"));
+    TEST_CHECK(V1818TouchDummyFile(wsRoot / L"3823543010" / L"TesmioLoader" / L"build" / L"plugins" / L"RepublicMP.dll"));
+    TEST_CHECK(V1818TouchDummyFile(wsRoot / L"3834234182" / L"TesmioLoader" / L"build" / L"plugins" / L"RepublicMP.dll"));
+
+    PluginConflict_ResetForTest();
+    PluginConflict_ScanDirectoriesForTest(
+        V1818WideToUtf8(cleanPlugDir.wstring()).c_str(),
+        V1818WideToUtf8(cleanGameDir.wstring()).c_str(),
+        V1818WideToUtf8(wsRoot.wstring()).c_str(),
+        nullptr);
+    TEST_CHECK(!PluginConflict_HasConflicts());
+    TEST_CHECK(PluginConflict_GetCount() == 0);
+
+    TEST_CHECK(V1818TouchDummyFile(wsRoot / L"3823543010" / L"RepublicMP.dll"));
+    PluginConflict_ScanDirectoriesForTest(
+        V1818WideToUtf8(cleanPlugDir.wstring()).c_str(),
+        V1818WideToUtf8(cleanGameDir.wstring()).c_str(),
+        V1818WideToUtf8(wsRoot.wstring()).c_str(),
+        nullptr);
+    TEST_CHECK(PluginConflict_HasConflicts());
+    TEST_CHECK(!PluginConflict_HasLoadedConflict());
+    TEST_CHECK(PluginConflict_GetCount() == 1);
+    const std::vector<PluginConflictEntry> entriesWarn = PluginConflict_GetEntries();
+    TEST_CHECK(entriesWarn.size() == 1);
+    TEST_CHECK(entriesWarn[0].kind == PluginConflictKind::DuplicateRmpOnDisk);
+    TEST_CHECK(entriesWarn[0].severity == PluginConflictSeverity::WarningBlocked);
+    TEST_CHECK(PluginConflict_FormatSummary().find("RepublicMP.dll (blocked)") != std::string::npos);
+    TEST_CHECK(!PluginConflict_FormatBannerTitle(true).empty());
+    TEST_CHECK(!PluginConflict_FormatBannerTitle(false).empty());
+    TEST_CHECK(PluginConflict_FormatBannerBody(true).find("RepublicMP.dll") != std::string::npos);
+    TEST_CHECK(PluginConflict_FormatBannerBody(false).find("RepublicMP.dll") != std::string::npos);
+    TEST_CHECK(PluginConflict_FormatToast(true).find("RepublicMP.dll") != std::string::npos);
+    TEST_CHECK(PluginConflict_FormatToast(false).find("RepublicMP.dll") != std::string::npos);
+    return true;
+}
+
+static bool SubTest_V1818_VehForeignSuppressAndCrashUploadJson()
+{
+    struct ScopedReset {
+        char cleanupCrashLogPath[MAX_PATH] = {};
+        ScopedReset()
+        {
+            const char* gd = DiagLog_GetGameDir();
+            if (gd && gd[0]) {
+                char p[MAX_PATH] = {};
+                _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\RepublicMP_LastCrash.log", gd);
+                if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) {
+                    strncpy_s(cleanupCrashLogPath, p, _TRUNCATE);
+                }
+            }
+        }
+        ~ScopedReset()
+        {
+            DiagLog_ResetCrashStateForTest();
+            PluginConflict_ResetForTest();
+            if (cleanupCrashLogPath[0]) {
+                DeleteFileA(cleanupCrashLogPath);
+            }
+        }
+    } resetGuard;
+
+    PluginConflict_ResetForTest();
+    DiagLog_ResetCrashStateForTest();
+    PluginConflict_RegisterForeignRangeForTest(0x7FF910000000ULL, 0x100000u);
+
+    DiagLogCaptureGuard_Core logs;
+    CONTEXT ctx = {};
+    EXCEPTION_RECORD recForeign = {}, recNormal = {}, recUef = {};
+    EXCEPTION_POINTERS epForeign = MakeSyntheticEp(recForeign, ctx, EXCEPTION_ACCESS_VIOLATION, 0x7FF910001234ULL);
+    for (int i = 0; i < 25; ++i) {
+        TEST_CHECK(DiagLog_InvokeVehForTest(&epForeign) == EXCEPTION_CONTINUE_SEARCH);
+    }
+    TEST_CHECK(DiagLog_GetVehLogCountForTest() == 0);
+    TEST_CHECK(logs.CountMatch("CONFLICT", "First-chance exception") == 1);
+
+    EXCEPTION_POINTERS epNormal = MakeSyntheticEp(recNormal, ctx, EXCEPTION_ACCESS_VIOLATION, 0x00401000ULL);
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epNormal) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_GetVehLogCountForTest() == 1);
+    TEST_CHECK(logs.HasMatch("CRASH", "[VEH] EXCEPTION 0xC0000005"));
+
+    EXCEPTION_POINTERS epForeignFatal = MakeSyntheticEp(recUef, ctx, EXCEPTION_ACCESS_VIOLATION, 0x7FF910005678ULL);
+    TEST_CHECK(DiagLog_InvokeUefForTest(&epForeignFatal, &DiagTest_MockPrevUef) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(logs.HasMatch("CRASH", "[UEF] EXCEPTION 0xC0000005"));
+
+    char faultMod[64] = {};
+    TEST_CHECK(CrashUpload_ExtractFaultModuleFromText(
+        "[UEF] EXCEPTION 0xC0000005 at multiplayer.dll+0x1234 (0x7FF910005678)", faultMod, sizeof(faultMod)));
+    TEST_CHECK(strcmp(faultMod, "multiplayer.dll") == 0);
+    memset(faultMod, 0, sizeof(faultMod));
+    TEST_CHECK(CrashUpload_ExtractFaultModuleFromText(
+        "=== CRASH: 0xC0000005\r\n    C:\\Game\\multiplayer.dll + 0x8310", faultMod, sizeof(faultMod)));
+    TEST_CHECK(strcmp(faultMod, "multiplayer.dll") == 0);
+
+    CrashUploadMeta meta = {};
+    strncpy_s(meta.reason, "CRASH", _TRUNCATE);
+    strncpy_s(meta.role, "HOST", _TRUNCATE);
+    strncpy_s(meta.faultModule, faultMod, _TRUNCATE);
+    meta.conflictCount = 2;
+    strncpy_s(meta.conflictSummary, "multiplayer.dll (loaded), RepublicMP_old.dll (blocked)", _TRUNCATE);
+    const std::string json = CrashUpload_BuildReportInfoJson(meta);
+    TEST_CHECK(json.find("\"fault_module\": \"multiplayer.dll\"") != std::string::npos);
+    TEST_CHECK(json.find("\"conflict_count\": 2") != std::string::npos);
+    TEST_CHECK(json.find("\"conflicts\": \"multiplayer.dll (loaded), RepublicMP_old.dll (blocked)\"") != std::string::npos);
+    return true;
+}
+
+static bool SubTest_V1818_StateHashUtilitiesAndQuantization()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Building transient utilities vs real storage/progress/produced/workers, plus vehicle utility cargo
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> slots(4u * BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> bldEntries(4u * 0x10u, 0);
+    for (size_t s = 0; s < 4u; ++s) {
+        BYTE* slot = slots.data() + s * BLD_STORAGE_SLOT_SIZE;
+        BYTE* ent = bldEntries.data() + s * 0x10u;
+        *(BYTE**)(slot + 0x00) = ent;
+        *(BYTE**)(slot + 0x08) = ent + 0x10u;
+    }
+    *(int*)(bld.data() + 0x00) = 1;
+    *(float*)(bld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *(float*)(bld.data() + BLD_PRODUCED_OFFSET) = 10.0f;
+    *(BYTE**)(bld.data() + BLD_STORAGE_OFFSET) = slots.data();
+    *(BYTE**)(bld.data() + BLD_STORAGE_OFFSET + 8) = slots.data() + slots.size();
+    std::vector<BYTE*> bldVec = { bld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+
+    std::vector<BYTE> vehCargo(0x10u, 0);
+    std::vector<BYTE> veh0(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> vehChild(VEHICLE_STRUCT_BYTES, 0);
+    *(int*)(veh0.data() + VEH_ID_OFFSET) = 10;
+    *(float*)(veh0.data() + VEH_POS_OFFSET + 0) = 100.00f;
+    *(float*)(veh0.data() + VEH_POS_OFFSET + 4) = 20.00f;
+    *(float*)(veh0.data() + VEH_POS_OFFSET + 8) = 300.00f;
+    *(BYTE**)(veh0.data() + VEH_BAY_TARGET_BLD_OFFSET) = bld.data(); // NOT skipped!
+    *(BYTE**)(veh0.data() + VEH_CARGO_OFFSET) = vehCargo.data();
+    *(BYTE**)(veh0.data() + VEH_CARGO_OFFSET + 8) = vehCargo.data() + vehCargo.size();
+
+    *(int*)(vehChild.data() + VEH_ID_OFFSET) = 11;
+    *(float*)(vehChild.data() + VEH_POS_OFFSET + 0) = 50.0f;
+    *(BYTE**)(vehChild.data() + VEH_PARENT_PTR_OFFSET) = veh0.data(); // isChild = true -> skipped!
+
+    std::vector<BYTE*> vehVec = { veh0.data(), vehChild.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehVec);
+
+    StateSummary base = {};
+    TEST_CHECK(StateHash_Compute(&base));
+
+    static const char* const kTransientNames[4] = { "eletric", "water", "usagewater", "heat" };
+    for (size_t s = 0; s < 4u; ++s) {
+        *(const char**)(bldEntries.data() + s * 0x10u + 0x00) = kTransientNames[s];
+        *(float*)(bldEntries.data() + s * 0x10u + 0x08) = 123.45f;
+    }
+    StateSummary sUtil = {};
+    TEST_CHECK(StateHash_Compute(&sUtil));
+    TEST_CHECK(sUtil.hashBuildings == base.hashBuildings);
+    TEST_CHECK_NEAR(sUtil.storageTotal, base.storageTotal, 1e-6);
+
+    static const char* const kRealResNames[4] = { "fuel", "food", "steel", "waste_bio" };
+    for (size_t s = 0; s < 4u; ++s) {
+        for (size_t k = 0; k < 4u; ++k) {
+            *(float*)(bldEntries.data() + k * 0x10u + 0x08) = 0.0f;
+        }
+        *(const char**)(bldEntries.data() + 0x00) = kRealResNames[s];
+        *(float*)(bldEntries.data() + 0x08) = 15.0f;
+        StateSummary sReal = {};
+        TEST_CHECK(StateHash_Compute(&sReal));
+        TEST_CHECK(sReal.hashBuildings != base.hashBuildings);
+        TEST_CHECK(sReal.storageTotal > base.storageTotal + 10.0);
+    }
+    *(float*)(bldEntries.data() + 0x08) = 0.0f;
+
+    // Progress, produced, workers still hash
+    *(float*)(bld.data() + BLD_PROGRESS_OFFSET) = 0.50f;
+    StateSummary sProg = {};
+    TEST_CHECK(StateHash_Compute(&sProg));
+    TEST_CHECK(sProg.hashBuildings != base.hashBuildings);
+    *(float*)(bld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+
+    *(float*)(bld.data() + BLD_PRODUCED_OFFSET) = 25.0f;
+    StateSummary sProd = {};
+    TEST_CHECK(StateHash_Compute(&sProd));
+    TEST_CHECK(sProd.hashBuildings != base.hashBuildings);
+    *(float*)(bld.data() + BLD_PRODUCED_OFFSET) = 10.0f;
+
+    std::vector<BYTE*> workerVec = { bld.data() }; // dummy pointer element for count
+    WriteMockVectorHeader(bld.data() + BLD_WORKERS_OFFSET, workerVec);
+    StateSummary sWrk = {};
+    TEST_CHECK(StateHash_Compute(&sWrk));
+    TEST_CHECK(sWrk.hashBuildings != base.hashBuildings);
+    workerVec.clear();
+    WriteMockVectorHeader(bld.data() + BLD_WORKERS_OFFSET, workerVec);
+
+    // Vehicle cargo water / usagewater STILL hashes
+    *(const char**)(vehCargo.data() + 0x00) = "water";
+    *(float*)(vehCargo.data() + 0x08) = 8.0f;
+    StateSummary sVehWater = {};
+    TEST_CHECK(StateHash_Compute(&sVehWater));
+    TEST_CHECK(sVehWater.hashVehicles != base.hashVehicles);
+    TEST_CHECK(sVehWater.cargoTotal > base.cargoTotal + 5.0);
+
+    *(const char**)(vehCargo.data() + 0x00) = "usagewater";
+    StateSummary sVehUsageWater = {};
+    TEST_CHECK(StateHash_Compute(&sVehUsageWater));
+    TEST_CHECK(sVehUsageWater.hashVehicles != base.hashVehicles);
+    TEST_CHECK(sVehUsageWater.hashVehicles != sVehWater.hashVehicles);
+
+    // 2. hashVehiclesPos 0.10m quantization + child skip + bay target NOT skipped
+    *(float*)(veh0.data() + VEH_POS_OFFSET + 0) = 100.001f;
+    StateSummary sPosJitter = {};
+    TEST_CHECK(StateHash_Compute(&sPosJitter));
+    TEST_CHECK(sPosJitter.hashVehiclesPos == base.hashVehiclesPos);
+
+    *(float*)(vehChild.data() + VEH_POS_OFFSET + 0) = 90.0f;
+    StateSummary sChildMove = {};
+    TEST_CHECK(StateHash_Compute(&sChildMove));
+    TEST_CHECK(sChildMove.hashVehiclesPos == base.hashVehiclesPos);
+
+    *(float*)(veh0.data() + VEH_POS_OFFSET + 0) = 100.50f;
+    StateSummary sPosDrift = {};
+    TEST_CHECK(StateHash_Compute(&sPosDrift));
+    TEST_CHECK(sPosDrift.hashVehiclesPos != base.hashVehiclesPos);
+
+    // 3. HashSingleNetworkMgr committed node position teleport detection
+    std::vector<BYTE> roadMgr(0x400, 0);
+    std::vector<BYTE> node0(32, 0);
+    *(float*)(node0.data() + 4) = 50.00f;
+    *(float*)(node0.data() + 8) = 10.00f;
+    *(float*)(node0.data() + 12) = 80.00f;
+    std::vector<BYTE*> nodeVec = { node0.data() };
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, nodeVec);
+    *(BYTE**)(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+
+    StateSummary sNetBase = {}, sNetJitter = {}, sNetTeleport = {};
+    TEST_CHECK(StateHash_Compute(&sNetBase));
+    *(float*)(node0.data() + 4) = 50.001f;
+    TEST_CHECK(StateHash_Compute(&sNetJitter));
+    TEST_CHECK(sNetJitter.hashNetworks == sNetBase.hashNetworks);
+
+    *(float*)(node0.data() + 4) = 55.00f;
+    TEST_CHECK(StateHash_Compute(&sNetTeleport));
+    TEST_CHECK(sNetTeleport.hashNetworks != sNetBase.hashNetworks);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1818_DesyncDumpsAndVisibility()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    V1818LogCaptureGuard cap;
+
+    // 1. Buildings: 1300 entries -> [0..1199] multi-slot 0.000 + "eletric"-only inert, [1200] active steel, [1201..1299] inert
+    constexpr size_t kNumBlds = 1300;
+    std::vector<BYTE> bldsRaw(kNumBlds * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> bldPtrs(kNumBlds, nullptr);
+    std::vector<BYTE> inertSlots(2u * BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> inertEntries(2u * 0x10u, 0);
+    *(const char**)(inertEntries.data() + 0x00) = "eletric";
+    *(float*)(inertEntries.data() + 0x08) = 250.0f;
+    *(const char**)(inertEntries.data() + 0x10) = "coal";
+    *(float*)(inertEntries.data() + 0x18) = 0.0f;
+    *(BYTE**)(inertSlots.data() + 0x00) = inertEntries.data();
+    *(BYTE**)(inertSlots.data() + 0x08) = inertEntries.data() + 0x10u;
+    *(BYTE**)(inertSlots.data() + BLD_STORAGE_SLOT_SIZE + 0x00) = inertEntries.data() + 0x10u;
+    *(BYTE**)(inertSlots.data() + BLD_STORAGE_SLOT_SIZE + 0x08) = inertEntries.data() + 0x20u;
+
+    std::vector<BYTE> activeSlot(BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> activeEntry(0x10u, 0);
+    *(const char**)(activeEntry.data() + 0x00) = "steel";
+    *(float*)(activeEntry.data() + 0x08) = 12.5f;
+    *(BYTE**)(activeSlot.data() + 0x00) = activeEntry.data();
+    *(BYTE**)(activeSlot.data() + 0x08) = activeEntry.data() + 0x10u;
+
+    for (size_t i = 0; i < kNumBlds; ++i) {
+        BYTE* b = bldsRaw.data() + i * BUILDING_STRUCT_BYTES;
+        bldPtrs[i] = b;
+        *(int*)(b + 0x00) = static_cast<int>(10000 + i);
+        *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        *(float*)(b + BLD_PRODUCED_OFFSET) = 0.0f;
+        if (i == 1200u) {
+            *(BYTE**)(b + BLD_STORAGE_OFFSET) = activeSlot.data();
+            *(BYTE**)(b + BLD_STORAGE_OFFSET + 8) = activeSlot.data() + BLD_STORAGE_SLOT_SIZE;
+        } else {
+            *(BYTE**)(b + BLD_STORAGE_OFFSET) = inertSlots.data();
+            *(BYTE**)(b + BLD_STORAGE_OFFSET + 8) = inertSlots.data() + inertSlots.size();
+        }
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+
+    // 1b. Test SimPatches_TestNormalizeAllBuildingVisibility across typed & untyped buildings
+    std::vector<BYTE> fakeBldType(0x400, 0);
+    *(BYTE**)(bldPtrs[0] + BLD_TYPE_OFFSET) = fakeBldType.data();
+    bldPtrs[0][0x115A] = 1;
+    *(float*)(bldPtrs[0] + 0x115C) = 12.5f;
+    *(BYTE**)(bldPtrs[1] + BLD_TYPE_OFFSET) = nullptr;
+    bldPtrs[1][0x115A] = 1;
+    *(float*)(bldPtrs[1] + 0x115C) = 10.0f;
+    SimPatches_TestNormalizeAllBuildingVisibility();
+    TEST_CHECK(bldPtrs[0][0x115A] == 0);
+    TEST_CHECK_NEAR(*(float*)(bldPtrs[0] + 0x115C), 100000.0f, 1e-3f);
+    TEST_CHECK(bldPtrs[1][0x115A] == 0);
+    TEST_CHECK_NEAR(*(float*)(bldPtrs[1] + 0x115C), 100000.0f, 1e-3f);
+
+    // 2. Vehicles: 520 entries -> [500] moving + loaded fuel tanker
+    constexpr size_t kNumVehs = 520;
+    std::vector<BYTE> vehsRaw(kNumVehs * VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE*> vehPtrs(kNumVehs, nullptr);
+    std::vector<BYTE> tankerCargo(0x10u, 0);
+    *(const char**)(tankerCargo.data() + 0x00) = "fuel";
+    *(float*)(tankerCargo.data() + 0x08) = 5.0f;
+    for (size_t i = 0; i < kNumVehs; ++i) {
+        BYTE* v = vehsRaw.data() + i * VEHICLE_STRUCT_BYTES;
+        vehPtrs[i] = v;
+        *(unsigned*)(v + VEH_ID_OFFSET) = static_cast<unsigned>(2000 + i);
+        if (i == 500u) {
+            *(BYTE**)(v + VEH_CUR_BLD_OFFSET) = nullptr;
+            *(BYTE**)(v + VEH_CARGO_OFFSET) = tankerCargo.data();
+            *(BYTE**)(v + VEH_CARGO_OFFSET + 8) = tankerCargo.data() + 0x10u;
+        } else {
+            *(BYTE**)(v + VEH_CUR_BLD_OFFSET) = bldPtrs[0];
+        }
+    }
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehPtrs);
+
+    // 3. Citizens: 3600 entries -> [3500] foreign worker with age diff
+    constexpr size_t kNumCits = 3600;
+    constexpr size_t kCitBytes = 0x760;
+    std::vector<BYTE> citsRaw(kNumCits * kCitBytes, 0);
+    std::vector<BYTE*> citPtrs(kNumCits, nullptr);
+    for (size_t i = 0; i < kNumCits; ++i) {
+        BYTE* c = citsRaw.data() + i * kCitBytes;
+        citPtrs[i] = c;
+        *(BYTE**)(c + CIT_HOME_BUILDING_OFFSET) = bldPtrs[0];
+        *(float*)(c + CIT_AGE_OFFSET) = 25.0f;
+        if (i == 3500u) {
+            *(int*)(c + CIT_INFANT_FLAG_OFFSET) = 1; // foreign worker
+            *(float*)(c + CIT_AGE_OFFSET) = 31.5f;
+        }
+    }
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, citPtrs);
+
+    StateHash_LogDesyncBreakdown("buildings,veh,cit", 777);
+
+    const std::string bldSum = cap.FindFirst("DESYNC_DUMP[bld_sum]");
+    TEST_CHECK(!bldSum.empty());
+    TEST_CHECK(bldSum.find("inertSkipped=1299") != std::string::npos);
+    TEST_CHECK(bldSum.find("dumped=1") != std::string::npos);
+    TEST_CHECK(bldSum.find("omittedActive=0") != std::string::npos);
+    TEST_CHECK(bldSum.find("liveTick=") != std::string::npos);
+    const std::string bldRow = cap.FindFirst("DESYNC_DUMP[bld] t=777 i=1200");
+    TEST_CHECK(!bldRow.empty() && bldRow.find("steel=12.500") != std::string::npos);
+
+    TEST_CHECK(!cap.FindFirst("DESYNC_DUMP[veh_bucket] t=777 range=0..127").empty());
+    TEST_CHECK(!cap.FindFirst("DESYNC_DUMP[veh_bucket] t=777 range=384..511").empty());
+    TEST_CHECK(!cap.FindFirst("DESYNC_DUMP[veh_bucket] t=777 range=512..519").empty());
+    const std::string vehRow = cap.FindFirst("DESYNC_DUMP[veh] t=777 i=500");
+    TEST_CHECK(!vehRow.empty() && vehRow.find("fuel=5.000") != std::string::npos);
+
+    const std::string citSum = cap.FindFirst("DESYNC_DUMP[cit_sum]");
+    TEST_CHECK(!citSum.empty() && citSum.find("liveTick=") != std::string::npos);
+    const std::string citBucketA = cap.FindFirst("DESYNC_DUMP[cit_bucket] t=777 range=3072..3583");
+    TEST_CHECK(!citBucketA.empty());
+    const std::string citForeign = cap.FindFirst("DESYNC_DUMP[cit_foreign] t=777 i=3500");
+    TEST_CHECK(!citForeign.empty() && citForeign.find("age=31.50") != std::string::npos);
+
+    // Mutate foreign worker [3500] age and confirm cit_bucket citH catches it
+    cap.lines.clear();
+    *(float*)(citPtrs[3500] + CIT_AGE_OFFSET) = 44.5f;
+    StateHash_LogDesyncBreakdown("cit", 778);
+    const std::string citBucketB = cap.FindFirst("DESYNC_DUMP[cit_bucket] t=778 range=3072..3583");
+    TEST_CHECK(!citBucketB.empty());
+    const size_t posA = citBucketA.find("citH=");
+    const size_t posB = citBucketB.find("citH=");
+    TEST_CHECK(posA != std::string::npos && posB != std::string::npos);
+    TEST_CHECK(citBucketA.substr(posA) != citBucketB.substr(posB));
+
+    // Verify DESYNC_DUMP[bld_sum] includes utilSkipped= from the 1299 inert "eletric" buildings
+    TEST_CHECK(bldSum.find("utilSkipped=1299") != std::string::npos);
+
+    // Pure vehicle desync emits DESYNC_DUMP[veh_sum] with liveTick=
+    cap.lines.clear();
+    StateHash_LogDesyncBreakdown("veh", 779);
+    const std::string vehSum = cap.FindFirst("DESYNC_DUMP[veh_sum]");
+    TEST_CHECK(!vehSum.empty());
+    TEST_CHECK(vehSum.find("total=520") != std::string::npos);
+    TEST_CHECK(vehSum.find("overflow=1") != std::string::npos);
+    TEST_CHECK(vehSum.find("liveTick=") != std::string::npos);
+
+    // Single building with 2 transient utilities ("eletric"+"heat") + 1 real cargo ("steel") -> utilSkipped=2
+    std::vector<BYTE> mixSlot(BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> mixEntries(3u * 0x10u, 0);
+    *(const char**)(mixEntries.data() + 0x00) = "eletric";
+    *(float*)(mixEntries.data() + 0x08) = 15.0f;
+    *(const char**)(mixEntries.data() + 0x10) = "heat";
+    *(float*)(mixEntries.data() + 0x18) = 4.0f;
+    *(const char**)(mixEntries.data() + 0x20) = "steel";
+    *(float*)(mixEntries.data() + 0x28) = 7.5f;
+    *(BYTE**)(mixSlot.data() + 0x00) = mixEntries.data();
+    *(BYTE**)(mixSlot.data() + 0x08) = mixEntries.data() + mixEntries.size();
+    *(BYTE**)(bldPtrs[0] + BLD_STORAGE_OFFSET) = mixSlot.data();
+    *(BYTE**)(bldPtrs[0] + BLD_STORAGE_OFFSET + 8) = mixSlot.data() + mixSlot.size();
+    std::vector<BYTE*> singleBldVec = { bldPtrs[0] };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, singleBldVec);
+    cap.lines.clear();
+    StateHash_LogDesyncBreakdown("buildings", 780);
+    const std::string bldMixSum = cap.FindFirst("DESYNC_DUMP[bld_sum]");
+    TEST_CHECK(!bldMixSum.empty());
+    TEST_CHECK(bldMixSum.find("utilSkipped=2") != std::string::npos);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool V1818CreateLoopbackPair(SOCKET* outSrv, SOCKET* outCli)
+{
+    *outSrv = INVALID_SOCKET;
+    *outCli = INVALID_SOCKET;
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) return false;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(ls, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(ls, 1) != 0) {
+        closesocket(ls);
+        return false;
+    }
+    int alen = static_cast<int>(sizeof(addr));
+    if (getsockname(ls, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) {
+        closesocket(ls);
+        return false;
+    }
+    SOCKET cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (cli == INVALID_SOCKET ||
+        connect(cli, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (cli != INVALID_SOCKET) closesocket(cli);
+        closesocket(ls);
+        return false;
+    }
+    SOCKET srv = accept(ls, nullptr, nullptr);
+    closesocket(ls);
+    if (srv == INVALID_SOCKET) {
+        closesocket(cli);
+        return false;
+    }
+    *outSrv = srv;
+    *outCli = cli;
+    return true;
+}
+
+namespace {
+
+struct V1818MockPluginEntry {
+    const char* id;
+    int localEnabled;
+};
+
+static const V1818MockPluginEntry* g_v1818MockPlugins = nullptr;
+static int g_v1818MockPluginCount = 0;
+static std::string g_v1818LastOverrideCsv;
+
+static int V1818MockPlug_Count(void)
+{
+    return g_v1818MockPluginCount;
+}
+
+static int V1818MockPlug_GetInfo(int index, char* idOut, int idMax, char* iniOut, int iniMax,
+                                 int* localEnOut, int* effEnOut)
+{
+    if (!g_v1818MockPlugins || index < 0 || index >= g_v1818MockPluginCount) return 0;
+    const auto& p = g_v1818MockPlugins[index];
+    if (idOut && idMax > 0) strncpy_s(idOut, static_cast<size_t>(idMax), p.id, _TRUNCATE);
+    if (iniOut && iniMax > 0) iniOut[0] = '\0';
+    if (localEnOut) *localEnOut = p.localEnabled;
+    if (effEnOut) *effEnOut = p.localEnabled;
+    return 1;
+}
+
+static int V1818MockPlug_SetLocalEnabled(const char*, int) { return 1; }
+
+static int V1818MockPlug_SetSessionOverride(const char*, const char* enabledCsv)
+{
+    g_v1818LastOverrideCsv = enabledCsv ? enabledCsv : "";
+    return 1;
+}
+
+static void V1818MockPlug_ClearSessionOverride(void)
+{
+    g_v1818LastOverrideCsv.clear();
+}
+
+static const TsmPluginManagerApi g_v1818MockPluginApi = {
+    &V1818MockPlug_Count,
+    &V1818MockPlug_GetInfo,
+    &V1818MockPlug_SetLocalEnabled,
+    &V1818MockPlug_SetSessionOverride,
+    &V1818MockPlug_ClearSessionOverride
+};
+
+static const void* V1818MockPlugHost_Consume(const char* name, unsigned version)
+{
+    if (name && strcmp(name, TSM_SERVICE_PLUGINS) == 0 && version == TSM_PLUGINS_VERSION) {
+        return &g_v1818MockPluginApi;
+    }
+    return V1818MockHost_Consume(name, version);
+}
+
+} // namespace
+
+static bool IsValidUtf8Strict(const char* s, size_t len)
+{
+    if (!s) return false;
+    if (len == 0u) return true;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, static_cast<int>(len), nullptr, 0) > 0;
+}
+
+static bool SubTest_V1818_DuplicateBlockedDedupAndUtf8Truncation()
+{
+    struct ScopedConflictReset {
+        ~ScopedConflictReset()
+        {
+            g_v1818ConflictItems = nullptr;
+            PluginConflict_ResetForTest();
+        }
+    } guard;
+
+    // 1. DuplicateRmpBlocked + ForeignMpBlocked -> loaded=0, blocked=2, disk=0
+    V1818ScopedTempDir tmp;
+    const std::filesystem::path pluginDir = tmp.root / L"plugins";
+    const std::filesystem::path mpDll = pluginDir / L"multiplayer.dll";
+    const std::filesystem::path dupDll = pluginDir / L"RepublicMP_dup.dll";
+    TEST_CHECK(V1818TouchDummyFile(mpDll));
+    TEST_CHECK(V1818TouchDummyFile(dupDll));
+
+    std::vector<V1818MockConflictItem> items = {
+        { TSM_CONFLICT_FOREIGN_MP, 0, "multiplayer.dll", V1818WideToUtf8(mpDll.wstring()) },
+        { TSM_CONFLICT_DUPLICATE_RMP, 0, "RepublicMP_dup.dll", V1818WideToUtf8(dupDll.wstring()) }
+    };
+    g_v1818ConflictItems = &items;
+    TsmHost mockHost = g_mockHost;
+    mockHost.consume = &V1818MockHost_Consume;
+
+    PluginConflict_ResetForTest();
+    {
+        DiagLogCaptureGuard_Core diagLogs;
+        PluginConflict_ScanDirectoriesForTest(
+            V1818WideToUtf8(pluginDir.wstring()).c_str(),
+            V1818WideToUtf8(tmp.root.wstring()).c_str(),
+            nullptr,
+            &mockHost);
+        TEST_CHECK(diagLogs.HasMatch("CONFLICT", "Detected 2 conflicting DLL(s) (loaded=0, blocked=2, disk=0)"));
+    }
+    TEST_CHECK(PluginConflict_GetCount() == 2);
+    TEST_CHECK(!PluginConflict_HasLoadedConflict());
+    TEST_CHECK(strcmp(PluginConflict_KindTag(PluginConflictKind::DuplicateRmpBlocked), "DUPLICATE_RMP_BLOCKED") == 0);
+    const std::vector<PluginConflictEntry> entries = PluginConflict_GetEntries();
+    TEST_CHECK(entries.size() == 2);
+    bool sawForeignBlocked = false;
+    bool sawDupBlocked = false;
+    for (const auto& e : entries) {
+        TEST_CHECK(e.severity == PluginConflictSeverity::WarningBlocked);
+        if (e.kind == PluginConflictKind::ForeignMpBlocked) sawForeignBlocked = true;
+        if (e.kind == PluginConflictKind::DuplicateRmpBlocked) sawDupBlocked = true;
+    }
+    TEST_CHECK(sawForeignBlocked && sawDupBlocked);
+
+    // 2. \\?\ , \\?\UNC\ , and trailing-slash path deduplication
+    items = {
+        { TSM_CONFLICT_FOREIGN_MP, 0, "multiplayer.dll", "\\\\?\\C:\\Games\\SR\\plugins\\multiplayer.dll\\" },
+        { TSM_CONFLICT_FOREIGN_MP, 0, "multiplayer.dll", "C:\\Games\\SR\\plugins\\multiplayer.dll" },
+        { TSM_CONFLICT_FOREIGN_MP, 0, "wrsr_mp.dll", "\\\\?\\UNC\\srv\\share\\plugins\\wrsr_mp.dll\\" },
+        { TSM_CONFLICT_FOREIGN_MP, 0, "wrsr_mp.dll", "\\\\srv\\share\\plugins\\wrsr_mp.dll" }
+    };
+    PluginConflict_ResetForTest();
+    PluginConflict_RunStartupScan(&mockHost);
+    TEST_CHECK(PluginConflict_GetCount() == 2);
+
+    // 3. PluginConflict_CopyUtf8Truncated never splits Cyrillic 2B or 3B/4B UTF-8 sequences
+    static const char kCyr[] =
+        "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80\xD0\x90\xD0\x91\xD0\x92\xD0\x93";
+    char b5[5] = {}, b6[6] = {}, b7[7] = {}, b8[8] = {};
+    PluginConflict_CopyUtf8Truncated(b5, sizeof(b5), kCyr);
+    PluginConflict_CopyUtf8Truncated(b6, sizeof(b6), kCyr);
+    PluginConflict_CopyUtf8Truncated(b7, sizeof(b7), kCyr);
+    PluginConflict_CopyUtf8Truncated(b8, sizeof(b8), kCyr);
+    TEST_CHECK(IsValidUtf8Strict(b5, strlen(b5)) && strlen(b5) == 4u);
+    TEST_CHECK(IsValidUtf8Strict(b6, strlen(b6)) && strlen(b6) == 4u);
+    TEST_CHECK(IsValidUtf8Strict(b7, strlen(b7)) && strlen(b7) == 6u);
+    TEST_CHECK(IsValidUtf8Strict(b8, strlen(b8)) && strlen(b8) == 6u);
+
+    static const char kMulti[] = "\xE2\x82\xAC\xF0\x9F\x9A\x80";
+    char m4[4] = {}, m6[6] = {};
+    PluginConflict_CopyUtf8Truncated(m4, sizeof(m4), kMulti);
+    PluginConflict_CopyUtf8Truncated(m6, sizeof(m6), kMulti);
+    TEST_CHECK(IsValidUtf8Strict(m4, strlen(m4)) && strlen(m4) == 3u);
+    TEST_CHECK(IsValidUtf8Strict(m6, strlen(m6)) && strlen(m6) == 3u);
+    return true;
+}
+
+static bool SubTest_V1818_CrashUploadCp1251ZipAndModSyncDedup()
+{
+    struct ScopedRestore {
+        ~ScopedRestore()
+        {
+            g_v1818MockPlugins = nullptr;
+            g_v1818MockPluginCount = 0;
+            g_v1818LastOverrideCsv.clear();
+            ModSync_EndSession();
+            ModSync_ResetCatalogForTest();
+            ModSync_Bind(&g_mockHost);
+        }
+    } restore;
+
+    // 1. CrashUpload CP-1251 bytes -> valid UTF-8 JSON & [CRASH_UP] Built report zip
+    V1818ScopedTempDir tmp;
+    const std::filesystem::path diagPath = tmp.root / L"RepublicMP_Diagnostics.log";
+    const std::filesystem::path loaderPath = tmp.root / L"tesmioloader.log";
+    TEST_CHECK(V1818TouchDummyFile(diagPath));
+    TEST_CHECK(V1818TouchDummyFile(loaderPath));
+    const std::string dirUtf8 = V1818WideToUtf8(tmp.root.wstring());
+
+    CrashUploadMeta meta = {};
+    strncpy_s(meta.reason, "CRASH", _TRUNCATE);
+    strncpy_s(meta.role, "HOST", _TRUNCATE);
+    strncpy_s(meta.faultModule, "\xCF\xF3\xF2\xFC.dll", _TRUNCATE);
+    meta.conflictCount = 1;
+    strncpy_s(meta.conflictSummary, "\xCE\xF8\xE8\xE1\xEA\xE0 (blocked)", _TRUNCATE);
+    const std::string json = CrashUpload_BuildReportInfoJson(meta);
+    TEST_CHECK(IsValidUtf8Strict(json.data(), json.size()));
+    TEST_CHECK(json.find("\"fault_module\": \"") != std::string::npos);
+
+    std::vector<unsigned char> zipBytes;
+    {
+        DiagLogCaptureGuard_Core logs;
+        TEST_CHECK(CrashUpload_BuildReportZip(dirUtf8.c_str(), dirUtf8.c_str(), meta, zipBytes));
+        TEST_CHECK(!zipBytes.empty());
+        TEST_CHECK(logs.HasMatch("CRASH_UP", "Built report zip"));
+    }
+
+    // 2. ModSync Filtered conflicting plugin dedup across catalog, required, override + Host exclusion
+    static const V1818MockPluginEntry kPlugEntries[] = {
+        { "RepublicMP", 1 },
+        { "multiplayer", 1 },
+        { "RepublicMP_old", 1 }
+    };
+    g_v1818MockPlugins = kPlugEntries;
+    g_v1818MockPluginCount = 3;
+    g_v1818LastOverrideCsv.clear();
+
+    TsmHost plugHost = g_mockHost;
+    plugHost.consume = &V1818MockPlugHost_Consume;
+    ModSync_Bind(&plugHost);
+    ModSync_EndSession();
+    ModSync_ResetCatalogForTest();
+
+    {
+        DiagLogCaptureGuard_Core logs;
+        ModSync_RefreshCatalog();
+        ModSync_RefreshCatalog();
+        TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'multiplayer' (stage=catalog)") == 1);
+        TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'RepublicMP_old' (stage=catalog)") == 1);
+
+        for (int iter = 0; iter < 2; ++iter) {
+            SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+            TEST_CHECK(V1818CreateLoopbackPair(&srv, &cli));
+            std::thread hostThread([&]() {
+#pragma pack(push, 1)
+                struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+                struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+                memcpy(hdr.magic, "RPMPMOD3", 8);
+                hdr.packMode = static_cast<uint32_t>(MOD_PACK_VANILLA_ONLY);
+                strncpy_s(hdr.csv, "multiplayer,RepublicMP", _TRUNCATE);
+                if (NetworkSendExact(srv, &hdr, sizeof(hdr))) {
+                    (void)NetworkRecvExact(srv, &resp, sizeof(resp));
+                }
+            });
+            char err[256] = {};
+            const ModSyncClientResult cres = ModSync_ClientHandshake(cli, err, sizeof(err));
+            hostThread.join();
+            closesocket(srv);
+            closesocket(cli);
+            TEST_CHECK(cres == MOD_SYNC_CLIENT_OK);
+            ModSync_TickMainThread();
+        }
+        TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'multiplayer' (stage=required)") == 1);
+        TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'multiplayer' (stage=override)") == 1);
+        TEST_CHECK(g_v1818LastOverrideCsv == "RepublicMP");
+
+        ModSync_EndSession();
+        ModSync_RefreshCatalog();
+        TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'multiplayer' (stage=catalog)") == 2);
+
+        // Host handshake never leaks blocked plugins in enabledPluginsCsv
+        SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+        TEST_CHECK(V1818CreateLoopbackPair(&srv, &cli));
+        char hostCsv[256] = {};
+        std::thread cliThread([&]() {
+#pragma pack(push, 1)
+            struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+            struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+            if (NetworkRecvExact(cli, &hdr, sizeof(hdr))) {
+                strncpy_s(hostCsv, hdr.csv, _TRUNCATE);
+                memcpy(resp.magic, "RPMPRESP", 8);
+                resp.status = 0;
+                (void)NetworkSendExact(cli, &resp, sizeof(resp));
+            }
+        });
+        char err[256] = {};
+        const ModSyncHostResult hres = ModSync_HostHandshake(srv, "", err, sizeof(err));
+        cliThread.join();
+        closesocket(srv);
+        closesocket(cli);
+        TEST_CHECK(hres == MOD_SYNC_HOST_OK);
+        TEST_CHECK(strstr(hostCsv, "multiplayer") == nullptr);
+        TEST_CHECK(strstr(hostCsv, "RepublicMP_old") == nullptr);
+    }
+    return true;
+}
+
+static bool SubTest_V1818_GuardPageVisNormDisastersAndSafeRead()
+{
+    SimPatches_Bind(&g_mockHost);
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    const SIZE_T pageSz = si.dwPageSize;
+
+    // 1. NormalizeAllBuildingVisibility with PAGE_NOACCESS guard page immediately after end
+    BYTE* pages = static_cast<BYTE*>(VirtualAlloc(nullptr, pageSz * 2u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    TEST_CHECK(pages != nullptr);
+    DWORD oldProt = 0;
+    TEST_CHECK(VirtualProtect(pages + pageSz, pageSz, PAGE_NOACCESS, &oldProt) != 0);
+
+    std::vector<BYTE> bld0(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> bld1(BUILDING_STRUCT_BYTES, 0);
+    bld0[0x115A] = 1;
+    *(float*)(bld0.data() + 0x115C) = 12.5f;
+    bld1[0x115A] = 0;
+    *(float*)(bld1.data() + 0x115C) = 100000.0f;
+
+    BYTE** vecPtrs = reinterpret_cast<BYTE**>(pages + pageSz - 2u * sizeof(BYTE*));
+    vecPtrs[0] = bld0.data();
+    vecPtrs[1] = bld1.data();
+    *(BYTE***)(world + WORLD_BUILDINGS_OFFSET) = vecPtrs;
+    *(BYTE***)(world + WORLD_BUILDINGS_OFFSET + 8) = vecPtrs + 2;
+
+    {
+        V1818LogCaptureGuard cap;
+        SimPatches_TestNormalizeAllBuildingVisibility();
+        TEST_CHECK(bld0[0x115A] == 0);
+        TEST_CHECK_NEAR(*(float*)(bld0.data() + 0x115C), 100000.0f, 1e-3f);
+        TEST_CHECK(!cap.FindFirst("SIM_PATCHES: normalized building visibility (count=2, reset=1)").empty());
+    }
+    VirtualFree(pages, 0, MEM_RELEASE);
+    ResetMockWorldMemory();
+
+    // 2. SimPatches_TestDetDisastersHeldSkip called 200x -> 1 log with skips=1 and getter == 200
+    *(float*)(world + 0xD300u) = -0.001f;
+    const unsigned long long baseSkips = SimPatches_GetDisasterHeldSkips();
+    {
+        V1818LogCaptureGuard cap;
+        for (int i = 0; i < 200; ++i) {
+            SimPatches_TestDetDisastersHeldSkip(world);
+        }
+        TEST_CHECK(SimPatches_GetDisasterHeldSkips() == baseSkips + 200ULL);
+        int matchCount = 0;
+        for (const auto& l : cap.lines) {
+            if (l.find("SIM_PATCHES: DetDisasters skipped on held frame") != std::string::npos) {
+                ++matchCount;
+                if (baseSkips == 0ULL) {
+                    TEST_CHECK(l.find("skips=1, timer=-0.001") != std::string::npos);
+                }
+            }
+        }
+        if (baseSkips == 0ULL) {
+            TEST_CHECK(matchCount == 1);
+        }
+    }
+
+    // 3. SafeReadAlignedPtr invalid read log
+    BYTE* noAccess = static_cast<BYTE*>(VirtualAlloc(nullptr, pageSz, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+    TEST_CHECK(noAccess != nullptr);
+    Determinism_ClearFillingWorkQueues(g_mockExeBuffer);
+    *(uintptr_t*)(g_mockExeBuffer + FILLING_OBJ_RVA) = reinterpret_cast<uintptr_t>(noAccess);
+    {
+        DiagLogCaptureGuard_Core logs;
+        bool matched = false;
+        bool fastSkip = false;
+        TEST_CHECK(!Determinism_SetEventFastPathForTest(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x1234)),
+                                                        &matched, &fastSkip));
+        TEST_CHECK(logs.HasMatch("DET", "SafeReadAlignedPtr guarded invalid read addr="));
+    }
+    *(uintptr_t*)(g_mockExeBuffer + FILLING_OBJ_RVA) = 0u;
+    Determinism_ClearFillingWorkQueues(g_mockExeBuffer);
+    VirtualFree(noAccess, 0, MEM_RELEASE);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1818_StateHashLogAndSmokeProbes()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    SmokeProbe_SetExeBase(g_mockExeBuffer);
+
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> slots(2u * BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> entries(2u * 0x10u, 0);
+    *(const char**)(entries.data() + 0x00) = "eletric";
+    *(float*)(entries.data() + 0x08) = 42.0f;
+    *(const char**)(entries.data() + 0x10) = "steel";
+    *(float*)(entries.data() + 0x18) = 12.0f;
+    *(BYTE**)(slots.data() + 0x00) = entries.data();
+    *(BYTE**)(slots.data() + 0x08) = entries.data() + 0x10u;
+    *(BYTE**)(slots.data() + BLD_STORAGE_SLOT_SIZE + 0x00) = entries.data() + 0x10u;
+    *(BYTE**)(slots.data() + BLD_STORAGE_SLOT_SIZE + 0x08) = entries.data() + 0x20u;
+    *(int*)(bld.data() + 0x00) = 1;
+    *(float*)(bld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *(float*)(bld.data() + OBJ_POS_OFFSET + 0) = 0.0f;
+    *(float*)(bld.data() + OBJ_POS_OFFSET + 8) = 0.0f;
+    *(BYTE**)(bld.data() + BLD_STORAGE_OFFSET) = slots.data();
+    *(BYTE**)(bld.data() + BLD_STORAGE_OFFSET + 8) = slots.data() + slots.size();
+    std::vector<BYTE*> bldVec = { bld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+
+    // 1. [STATE_HASH] Transient utility filter active emitted ONCE across 2 StateHash_Compute calls
+    StateSummary tmpSum = {};
+    Determinism_SetStepCountForTest(10ULL);
+    TEST_CHECK(StateHash_Compute(&tmpSum));
+    Determinism_SetStepCountForTest(1ULL);
+    {
+        DiagLogCaptureGuard_Core logs;
+        StateSummary s1 = {}, s2 = {};
+        TEST_CHECK(StateHash_Compute(&s1));
+        TEST_CHECK(StateHash_Compute(&s2));
+        TEST_CHECK(logs.CountMatch("STATE_HASH", "Transient utility filter active") == 1);
+    }
+    Determinism_SetStepCountForTest(0ULL);
+
+    // 2. SmokeProbe_RunUtilityHashInvarianceCheck
+    char utilName[64] = {};
+    char cargoName[64] = {};
+    TEST_CHECK(SmokeProbe_RunUtilityHashInvarianceCheck(utilName, sizeof(utilName), cargoName, sizeof(cargoName)));
+    TEST_CHECK(strcmp(utilName, "eletric") == 0);
+    TEST_CHECK(strcmp(cargoName, "steel") == 0);
+    TEST_CHECK_NEAR(*(float*)(entries.data() + 0x08), 42.0f, 1e-6f);
+    TEST_CHECK_NEAR(*(float*)(entries.data() + 0x18), 12.0f, 1e-6f);
+
+    // 3. SmokeProbe_FindMovingActivePathVehicle picks farthest > 40m active-path moving vehicle
+    std::vector<BYTE> vNear(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> vChild(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> vFar(VEHICLE_STRUCT_BYTES, 0);
+    auto initMovingVeh = [](std::vector<BYTE>& v, unsigned id, float x, float speed) {
+        *(unsigned*)(v.data() + VEH_ID_OFFSET) = id;
+        *(float*)(v.data() + VEH_POS_OFFSET + 0) = x;
+        *(float*)(v.data() + VEH_SPEED_OFFSET) = speed;
+        *(uintptr_t*)(v.data() + 0x6A0u) = 0x1000u;
+        *(uintptr_t*)(v.data() + 0x6A8u) = 0x1020u;
+    };
+    initMovingVeh(vNear, 101u, 15.0f, 12.0f);   // too close (15m <= 40m)
+    initMovingVeh(vChild, 102u, 200.0f, 12.0f); // child -> ineligible
+    *(BYTE**)(vChild.data() + VEH_PARENT_PTR_OFFSET) = vNear.data();
+    initMovingVeh(vFar, 103u, 120.0f, 15.0f);   // eligible, 120m > 40m
+    std::vector<BYTE*> vehVec = { vNear.data(), vChild.data(), vFar.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehVec);
+
+    unsigned long long chosenPtr = 0ULL;
+    unsigned chosenId = 0u;
+    float minBldDist = 0.0f;
+    TEST_CHECK(SmokeProbe_FindMovingActivePathVehicle(40.0f, &chosenPtr, &chosenId, &minBldDist));
+    TEST_CHECK(chosenPtr == reinterpret_cast<unsigned long long>(vFar.data()));
+    TEST_CHECK(chosenId == 103u);
+    TEST_CHECK_NEAR(minBldDist, 120.0f, 1e-2f);
+
+    // 3b. Rail-spline vehicles (cat in {3,4,5}, 0x67D=0, 0x798!=null) are excluded even when farthest;
+    //     road vehicles (cat==1) are preferred over airplanes (cat==8), with fallback to cat==8 when no road qualifies.
+    std::vector<BYTE> vtRail(0x400u, 0), vtRoad(0x400u, 0), vtAir(0x400u, 0);
+    *(int32_t*)(vtRail.data() + VEH_TYPE_CATEGORY_OFFSET) = 4;
+    *(int32_t*)(vtRoad.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+    *(int32_t*)(vtAir.data() + VEH_TYPE_CATEGORY_OFFSET) = 8;
+
+    std::vector<BYTE> vRail(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> vRoad(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> vAir(VEHICLE_STRUCT_BYTES, 0);
+    initMovingVeh(vRail, 201u, 300.0f, 18.0f);
+    *(BYTE**)(vRail.data() + VEH_TYPE_PTR_OFFSET) = vtRail.data();
+    *(BYTE*)(vRail.data() + VEH_IS_RAIL_FLAG_OFFSET) = 0u;
+    *(uintptr_t*)(vRail.data() + VEH_RAIL_CUR_SEG_OFFSET) = 0x2000u;
+
+    initMovingVeh(vAir, 202u, 250.0f, 45.0f);
+    *(BYTE**)(vAir.data() + VEH_TYPE_PTR_OFFSET) = vtAir.data();
+
+    initMovingVeh(vRoad, 203u, 110.0f, 14.0f);
+    *(BYTE**)(vRoad.data() + VEH_TYPE_PTR_OFFSET) = vtRoad.data();
+
+    std::vector<BYTE*> prefVec = { vRail.data(), vAir.data(), vRoad.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, prefVec);
+    int chosenCat = -1;
+    float chosenSpeed = 0.0f;
+    TEST_CHECK(SmokeProbe_FindMovingActivePathVehicle(40.0f, &chosenPtr, &chosenId, &minBldDist, &chosenCat, &chosenSpeed));
+    TEST_CHECK(chosenPtr == reinterpret_cast<unsigned long long>(vRoad.data()));
+    TEST_CHECK(chosenId == 203u);
+    TEST_CHECK(chosenCat == 1);
+    TEST_CHECK_NEAR(chosenSpeed, 14.0f, 1e-4f);
+    TEST_CHECK_NEAR(minBldDist, 110.0f, 1e-2f);
+
+    *(float*)(vRoad.data() + VEH_POS_OFFSET + 0) = 15.0f;
+    TEST_CHECK(SmokeProbe_FindMovingActivePathVehicle(40.0f, &chosenPtr, &chosenId, &minBldDist, &chosenCat, &chosenSpeed));
+    TEST_CHECK(chosenPtr == reinterpret_cast<unsigned long long>(vAir.data()));
+    TEST_CHECK(chosenId == 202u);
+    TEST_CHECK(chosenCat == 8);
+    TEST_CHECK_NEAR(chosenSpeed, 45.0f, 1e-4f);
+    TEST_CHECK_NEAR(minBldDist, 250.0f, 1e-2f);
+
+    SmokeProbe_SetExeBase(nullptr);
+    ResetMockWorldMemory();
+    return true;
+}
+
+bool Test_V1818_ConflictDeterminismAndDesyncDumps()
+{
+    return SubTest_V1818_PluginConflictClassificationAndScan() &&
+           SubTest_V1818_VehForeignSuppressAndCrashUploadJson() &&
+           SubTest_V1818_StateHashUtilitiesAndQuantization() &&
+           SubTest_V1818_DesyncDumpsAndVisibility() &&
+           SubTest_V1818_DuplicateBlockedDedupAndUtf8Truncation() &&
+           SubTest_V1818_CrashUploadCp1251ZipAndModSyncDedup() &&
+           SubTest_V1818_GuardPageVisNormDisastersAndSafeRead() &&
+           SubTest_V1818_StateHashLogAndSmokeProbes();
+}
+
+// ---------------------------------------------------------------------------
+// Wave-2 F1 Wireframe Terrain Pos Restore & PickModes Determinism Suite
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Wave2MockTerrain {
+    float pos[3];
+    int getCalls;
+    int setCalls;
+};
+
+float* Wave2MockTerrainGetPos(void* terrain, float out[3])
+{
+    auto* t = static_cast<Wave2MockTerrain*>(terrain);
+    ++t->getCalls;
+    memcpy(out, t->pos, sizeof(t->pos));
+    return out;
+}
+
+void Wave2MockTerrainSetPos(void* terrain, const float in[3])
+{
+    auto* t = static_cast<Wave2MockTerrain*>(terrain);
+    ++t->setCalls;
+    memcpy(t->pos, in, sizeof(t->pos));
+}
+
+void Wave2MockWireframeShiftRenderBody(void* ctx)
+{
+    auto* t = static_cast<Wave2MockTerrain*>(ctx);
+    // Exact SOVIET64.exe 0xE053..0xE16E F1 wireframe render pass: y += 0.3f then y -= 0.3f
+    volatile float shifted = t->pos[1] + 0.3f;
+    t->pos[1] = shifted - 0.3f;
+}
+
+void Wave2MockNoOpRenderBody(void* /*ctx*/)
+{
+}
+
+} // namespace
+
+static bool SubTest_Wave2_RenderWorldTerrainPosRestore()
+{
+    // Heights where IEEE-754 float32 (y + 0.3f) - 0.3f loses >= 1 ULP (binade crossings & negative fractional)
+    static const float kDriftY[3] = { 0.1f, 7.9f, -1.93582141f };
+    for (int i = 0; i < 3; ++i) {
+        Wave2MockTerrain terrain = { { 123.45f, kDriftY[i], -678.9f }, 0, 0 };
+        float saved[3] = {};
+        memcpy(saved, terrain.pos, sizeof(saved));
+
+        // Verify float32 (y + 0.3f) - 0.3f genuinely drifts by >= 1 ULP for each test value
+        volatile float probe = kDriftY[i] + 0.3f;
+        const float drifted = probe - 0.3f;
+        TEST_CHECK(memcmp(&drifted, &kDriftY[i], sizeof(float)) != 0);
+
+        const unsigned long long fixesBefore = SimPatches_GetTerrainPosDriftFixes();
+        const bool fixed = SimPatches_TestRenderWorldTerrainPosRestore(
+            &terrain, &Wave2MockTerrainGetPos, &Wave2MockTerrainSetPos,
+            &Wave2MockWireframeShiftRenderBody, &terrain);
+        TEST_CHECK(fixed);
+        TEST_CHECK(memcmp(terrain.pos, saved, 12u) == 0);
+        TEST_CHECK(terrain.setCalls == 1);
+        TEST_CHECK(SimPatches_GetTerrainPosDriftFixes() == fixesBefore + 1ULL);
+    }
+
+    // Same-binade height 10.1f where (10.1f + 0.3f) - 0.3f is exact in float32 must NOT increment fixes
+    Wave2MockTerrain exactTerrain = { { 123.45f, 10.1f, -678.9f }, 0, 0 };
+    const unsigned long long fixesExactBefore = SimPatches_GetTerrainPosDriftFixes();
+    const bool fixedExact = SimPatches_TestRenderWorldTerrainPosRestore(
+        &exactTerrain, &Wave2MockTerrainGetPos, &Wave2MockTerrainSetPos,
+        &Wave2MockWireframeShiftRenderBody, &exactTerrain);
+    TEST_CHECK(!fixedExact);
+    TEST_CHECK(exactTerrain.setCalls == 0);
+    TEST_CHECK(SimPatches_GetTerrainPosDriftFixes() == fixesExactBefore);
+
+    // No-op render body (zero drift) must NOT write SetPosition or increment drift fix counter
+    Wave2MockTerrain cleanTerrain = { { 1.0f, 10.1f, 2.0f }, 0, 0 };
+    const unsigned long long fixesCleanBefore = SimPatches_GetTerrainPosDriftFixes();
+    const bool fixedClean = SimPatches_TestRenderWorldTerrainPosRestore(
+        &cleanTerrain, &Wave2MockTerrainGetPos, &Wave2MockTerrainSetPos,
+        &Wave2MockNoOpRenderBody, &cleanTerrain);
+    TEST_CHECK(!fixedClean);
+    TEST_CHECK(cleanTerrain.setCalls == 0);
+    TEST_CHECK(SimPatches_GetTerrainPosDriftFixes() == fixesCleanBefore);
+    return true;
+}
+
+static bool SubTest_Wave2_HoverClearAndBuildModePickModes()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. RoadSync_ClearHover / HoverGlobals_Clear preserves 0xF6A0 and 0xF738 (0xA2E658)
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 1u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 1u;
+    TEST_CHECK(*(g_mockExeBuffer + 0xA2E658u) == 1u);
+
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E608u) = 0x10101010ll;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E610u) = 0x11112222ll;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E640u) = 0x22223333ll;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E650u) = 0x33334444ll;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E660u) = 0x44445555ll;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E688u) = 0x55556666ll;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E690u) = 0x66667777ll;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E698u) = 0x77778888ll;
+    *(g_mockExeBuffer + 0xA2E618u) = 1u;
+    *(g_mockExeBuffer + 0xA2E628u) = 1u;
+    *(g_mockExeBuffer + 0xA2E6A8u) = 1u;
+
+    RoadSync_ClearHover();
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E608u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E610u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E640u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E650u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E660u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E688u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E690u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E698u) == 0);
+    TEST_CHECK(*(g_mockExeBuffer + 0xA2E618u) == 0u);
+    TEST_CHECK(*(g_mockExeBuffer + 0xA2E628u) == 0u);
+    TEST_CHECK(*(g_mockExeBuffer + 0xA2E6A8u) == 0u);
+    TEST_CHECK(*(world + WORLD_PICK_MODE_A_OFFSET) == 1u);
+    TEST_CHECK(*(world + WORLD_PICK_MODE_B_OFFSET) == 1u);
+    TEST_CHECK(*(g_mockExeBuffer + 0xA2E658u) == 1u);
+
+    // 2. BuildMode sizeof == 20, Read populates pickModes + hasPickModes, Write leaves 0xF6A0/0xF738 untouched
+    static_assert(sizeof(BuildMode) == 20, "BuildMode must remain 20 bytes");
+    *reinterpret_cast<int*>(world + BUILD_MODE_RUB_OFFSET) = 0;
+    *reinterpret_cast<int*>(world + BUILD_MODE_USD_OFFSET) = 0;
+    *reinterpret_cast<int*>(world + BUILD_MODE_B00_OFFSET) = 270;
+    *reinterpret_cast<int*>(world + BUILD_MODE_B04_OFFSET) = 15;
+    *(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) = 1u;
+
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 1u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 0u;
+    BuildMode mA = BuildMode_Read();
+    TEST_CHECK(mA.hasPickModes == 1u && mA.pickModes == 0x01u && mA.b00 == 270);
+
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 0u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 1u;
+    BuildMode mB = BuildMode_Read();
+    TEST_CHECK(mB.hasPickModes == 1u && mB.pickModes == 0x02u);
+
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 1u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 1u;
+    BuildMode mAB = BuildMode_Read();
+    TEST_CHECK(mAB.hasPickModes == 1u && mAB.pickModes == 0x03u);
+
+    BuildMode wZero = {};
+    wZero.rub = 1;
+    wZero.b00 = 180;
+    wZero.hasAutoSearch = 1u;
+    wZero.autoSearch = 0u;
+    wZero.pickModes = 0u;
+    wZero.hasPickModes = 1u;
+    BuildMode_Write(wZero);
+    TEST_CHECK(*reinterpret_cast<int*>(world + BUILD_MODE_RUB_OFFSET) == 1);
+    TEST_CHECK(*reinterpret_cast<int*>(world + BUILD_MODE_B00_OFFSET) == 180);
+    TEST_CHECK(*(world + WORLD_AUTO_SEARCH_OFFICES_OFFSET) == 0u);
+    TEST_CHECK(*(world + WORLD_PICK_MODE_A_OFFSET) == 1u);
+    TEST_CHECK(*(world + WORLD_PICK_MODE_B_OFFSET) == 1u);
+    return true;
+}
+
+static bool SubTest_Wave2_RoadSyncPickFlagsAndPoisonWidth()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. RoadSync_ReadFootpathLinks packs ROAD_SYNC_SNAP_PICK_A | PICK_B | HAS_PICK into seg.snapFlags
+    std::vector<BYTE> mgr(0x800, 0);
+    mgr[0x748u] = 1u;
+    mgr[0x5CBu] = 1u;
+    auto seg = std::make_unique<RoadSyncSegment>();
+
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 1u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 1u;
+    RoadSync_ReadFootpathLinks(reinterpret_cast<__int64>(mgr.data()), ROAD_SYNC_CATEGORY_ROAD, *seg);
+    TEST_CHECK((seg->snapFlags & ROAD_SYNC_SNAP_HAS_PICK) != 0u);
+    TEST_CHECK((seg->snapFlags & ROAD_SYNC_SNAP_PICK_A) != 0u);
+    TEST_CHECK((seg->snapFlags & ROAD_SYNC_SNAP_PICK_B) != 0u);
+    TEST_CHECK((seg->snapFlags & 0x0Fu) == (0x01u | 0x04u));
+
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 0u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 1u;
+    RoadSync_ReadFootpathLinks(reinterpret_cast<__int64>(mgr.data()), ROAD_SYNC_CATEGORY_ROAD, *seg);
+    TEST_CHECK((seg->snapFlags & ROAD_SYNC_SNAP_HAS_PICK) != 0u);
+    TEST_CHECK((seg->snapFlags & ROAD_SYNC_SNAP_PICK_A) == 0u);
+    TEST_CHECK((seg->snapFlags & ROAD_SYNC_SNAP_PICK_B) != 0u);
+
+    // 2. SmokePoison_ApplyFrameDivergence writes ONLY 1 byte at 0xF6A0 and 0xF738, preserving +1..+3 sentinels
+    static const BYTE kSentA[3] = { 0xAAu, 0xBBu, 0xCCu };
+    static const BYTE kSentB[3] = { 0xDDu, 0xEEu, 0xFFu };
+    memcpy(world + WORLD_PICK_MODE_A_OFFSET + 1u, kSentA, sizeof(kSentA));
+    memcpy(world + WORLD_PICK_MODE_B_OFFSET + 1u, kSentB, sizeof(kSentB));
+
+    SmokePoison_InitForTest(true, 0x20261204ULL);
+    for (unsigned long long t = 1ULL; t <= 12ULL; ++t) {
+        SmokePoison_ApplyFrameDivergence(g_mockExeBuffer, (t & 1ULL) == 0ULL, t, 0x20261204ULL, false);
+        TEST_CHECK(*(world + WORLD_PICK_MODE_A_OFFSET) <= 1u);
+        TEST_CHECK(*(world + WORLD_PICK_MODE_B_OFFSET) <= 1u);
+        TEST_CHECK(memcmp(world + WORLD_PICK_MODE_A_OFFSET + 1u, kSentA, sizeof(kSentA)) == 0);
+        TEST_CHECK(memcmp(world + WORLD_PICK_MODE_B_OFFSET + 1u, kSentB, sizeof(kSentB)) == 0);
+    }
+    SmokePoison_InitForTest(false, 0ULL);
+    return true;
+}
+
+bool Test_Wave2_F1DeterminismAndPickModes()
+{
+    printf("    [F1-1: RenderWorld Terrain Pos Bit-Exact Restore (y+-0.3f)] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_RenderWorldTerrainPosRestore()) return false;
+
+    printf("    [F1-2: HoverGlobals_Clear & BuildMode pickModes Isolation] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_HoverClearAndBuildModePickModes()) return false;
+
+    printf("    [F1-3: RoadSync snapFlags Pick Bits & SmokePoison 1-Byte Width] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_RoadSyncPickFlagsAndPoisonWidth()) return false;
+
+    return true;
 }

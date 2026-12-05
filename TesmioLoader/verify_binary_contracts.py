@@ -859,7 +859,7 @@ def _extract_sim_patches(clean: str, env: Dict[str, int], arrays: Dict[str, byte
                 res.write_intervals.append(WriteInterval(s_rva, len(bs), "iat_call_relay", f"pickRay@0x{s_rva:X}", rel))
                 res.pick_ray_checks.append(PickRayCheck(s_rva, bs, rel))
 
-    # 8 single relay sites
+    # 9 single relay sites
     relay_pairs = [
         ("GETNODE_SITE", "kGetNodeOriginal", "iat_call_relay"),
         ("SAPLING_RENDER_CALL", "kSaplingRenderOriginal", "call_relay"),
@@ -869,6 +869,7 @@ def _extract_sim_patches(clean: str, env: Dict[str, int], arrays: Dict[str, byte
         ("PREPARE_CALL", "kPrepareCallOriginal", "call_relay"),
         ("PLACE_PRESS_SITE", "kPlacePressOriginal", "iat_call_relay"),
         ("BUY_PRESS_SITE", "kBuyPressOriginal", "iat_call_relay"),
+        ("RENDER_WORLD_CALL_RVA", "kRenderWorldCallOriginal", "call_relay"),
     ]
     for site_sym, arr_sym, kind in relay_pairs:
         if site_sym in env and arr_sym in arrays:
@@ -1228,6 +1229,8 @@ def check_4_iat_resolution(pe: PeFile, contracts: ExtractedContracts) -> Tuple[b
 
     expected_substrings = {
         0x8B1010: "C3DVECTOR3",
+        0x8B1090: "GetPosition@C3D_TERRAIN",
+        0x8B1098: "SetPosition@C3D_TERRAIN",
         0x8B1118: "C3DVec3Normalize",
         0x8B1518: "CreateManagedTexture",
         0x8B1528: "CalculateFinal",
@@ -1356,6 +1359,9 @@ def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]
         (0x86F0F5, bytes.fromhex("4C3B4F20"),           "CIT dest vs home cmp r9,[rdi+0x20]"),
         (0x27795A, bytes.fromhex("4C8B81A8280100488BDA4C2B81A0280100"), "FindTagId world+0x128A0/0x128A8"),
         (0x2779A0, bytes.fromhex("4D6BC044"),           "FindTagId stride 0x44"),
+        (0x69BF2E, bytes.fromhex("4038BB181400007427"), "Farm vehicle camera-distance gate cmp [rbx+0x1418],dil; je +0x27"),
+        (0x69C2CA, bytes.fromhex("F30F11BB440D0000"),   "Farm vehicle speed write movss [rbx+0x0D44],xmm7"),
+        (0x32C1CA, bytes.fromhex("F3410F108600D30000"), "DetDisasters pre-check movss xmm0,[r14+0xD300]"),
     ]
     for rva, exp, desc in exact_bytes:
         got = pe.read_rva(rva, len(exp))
@@ -1450,7 +1456,17 @@ def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]
         (0x3E9777, 0x124C10, "GoThereTool -> CargoHalf::~CargoHalf (lower)"),
         (0x8064D7, 0x421280, "CALL_DEPOT_ROW_UNCOUPLE -> 0x421280"),
         (0x806528, 0x420960, "CALL_DEPOT_ROW_COUPLE -> 0x420960"),
+        (0x4A8D15, 0x0000D7B0, "RENDER_WORLD_CALL_RVA -> RENDER_WORLD_FN_RVA"),
+        (0x32BEF0, 0x150420, "Late -> RVA_REFRESH_SYNC_BUILDINGS"),
     ]
+    _verify_ff15_iat(pe, 0x0000E069, 0x8B1090, "RenderWorld wireframe GetPosition (pre)", errs)
+    _verify_ff15_iat(pe, 0x0000E0A9, 0x8B1098, "RenderWorld wireframe SetPosition (pre)", errs)
+    _verify_ff15_iat(pe, 0x0000E12E, 0x8B1090, "RenderWorld wireframe GetPosition (post)", errs)
+    _verify_ff15_iat(pe, 0x0000E16E, 0x8B1098, "RenderWorld wireframe SetPosition (post)", errs)
+    if pe.read_rva(0x054960, 24) != bytes.fromhex("48895c2408574883ec20488b4108488bfa488bd9483bd073"):
+        errs.append("RVA_VEC_PTR_PUSH_BACK @0x054960 prologue mismatch")
+    if pe.read_rva(0x150420, 23) != bytes.fromhex("488bc4554154415541564157488d68884881ec50010000"):
+        errs.append("RVA_REFRESH_SYNC_BUILDINGS @0x150420 prologue mismatch")
     for site_rva, expected_target, desc in direct_calls:
         insn = pe.read_rva(site_rva, 5)
         if not insn or insn[0] != 0xE8:
@@ -1794,6 +1810,8 @@ def check_7_iat_abi(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]:
         ("determinism/sim_patches.cpp", "?ChangeValuesTo@C3D_MATERIAL@@QEAAXVC3DVECTOR4@@@Z", "typedef", "C3dChangeValuesToFn"),
         ("determinism/sim_patches.cpp", "?RestoreOriginalValues@C3D_MATERIAL@@QEAAXXZ", "typedef", "C3dRestoreOriginalValuesFn"),
         ("determinism/sim_patches.cpp", "?Render@C3D_MESH@@QEAAXH_N0HHPEAVC3DAPI_SHADERS@@0PEAVC3DAPI_BUFFER@@II2IIM@Z", "typedef", "C3dMeshRenderFn"),
+        ("determinism/sim_patches.cpp", "?GetPosition@C3D_TERRAIN@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "TerrainGetPosFn"),
+        ("determinism/sim_patches.cpp", "?SetPosition@C3D_TERRAIN@@QEAAXVC3DVECTOR3@@@Z", "typedef", "TerrainSetPosFn"),
         ("determinism/held_frame.cpp", "?GetFragment@C3D_BUILDING@@QEAAPEAUFRAGMENT@1@HH@Z", "typedef", "FragmentFn"),
         ("determinism/held_frame.cpp", "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z", "typedef", "GetNodeFn"),
         ("determinism/held_frame.cpp", "?GetPosition@C3D_NODE@@QEAA?AVC3DVECTOR3@@XZ", "typedef", "PositionFn"),
@@ -1935,6 +1953,18 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("WORLD_PICK_MODE_A_OFFSET",          0x3E390B, "4180bf",     4),
         ("WORLD_PICK_MODE_B_OFFSET",          0x3E3B36, "4138bf",     4),
         ("WORLD_AUTO_SEARCH_OFFICES_OFFSET",  0x097D41, "41388f",     4),
+        ("BLD_WORKDAYS_OFFSET",               0x173656, "8b9f",       4),
+        ("ENGINE_TERRAIN_OFFSET",             0x00E05D, "488b8e",     4),
+        ("WORLD_SYNC_BLD_DEMOLISH_VEC_OFF",   0x1504A6, "492b9d",     4),
+        ("WORLD_SYNC_BLD_AUX1_VEC_OFF",       0x151203, "492b85",     4),
+        ("WORLD_SYNC_BLD_AUX2_VEC_OFF",       0x15135A, "492b85",     4),
+        ("WORLD_HAS_SOVIET_BORDER_OFFSET",    0x7C3301, "410fb685",   4),
+        ("WORLD_HAS_NATO_BORDER_OFFSET",      0x7C330D, "413885",     4),
+        ("BLD_COLLAPSE_ACTIVE_OFFSET",        0x1505E7, "80be",       4),
+        ("BLD_DEMOLISH_TIMER_OFFSET",         0x150744, "f30f5886",   4),
+        ("BLD_CANCEL_DEMOLISH_OFFSET",        0x1505CE, "80be",       4),
+        ("BLD_GET_CITIZENS_OFFSET",           0x7C32E9, "418986",     4),
+        ("BLD_MOVEIN_RESTRICTIONS_OFFSET",    0x87DCC0, "80ba",       4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

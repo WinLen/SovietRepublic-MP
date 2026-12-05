@@ -110,6 +110,7 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    core\main.cpp ^
    core\diag_log.cpp ^
    core\crash_upload.cpp ^
+   core\plugin_conflict.cpp ^
    game\save_load.cpp ^
    game\present_hook.cpp ^
    game\imgui_hook.cpp ^
@@ -207,7 +208,7 @@ if ($analyzeExit -ne 0 -or $warns.Count -gt 0) {
     Write-Error "MSVC /analyze failed with exit code $analyzeExit and $($warns.Count) warning(s)"
     exit 1
 }
-Write-Host "[PASS] MSVC /analyze completed cleanly across all 81 compilation units (0 warnings)." -ForegroundColor Green
+Write-Host "[PASS] MSVC /analyze completed cleanly across all 82 compilation units (0 warnings)." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host " [4/7] Running LLVM clang-tidy Static Analyzer" -ForegroundColor Cyan
@@ -238,6 +239,7 @@ cd /d "$repDir"
    core\main.cpp ^
    core\diag_log.cpp ^
    core\crash_upload.cpp ^
+   core\plugin_conflict.cpp ^
    determinism\state_hash.cpp ^
    determinism\determinism.cpp ^
    game\imgui_hook.cpp ^
@@ -377,6 +379,7 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    core\main.cpp ^
    core\diag_log.cpp ^
    core\crash_upload.cpp ^
+   core\plugin_conflict.cpp ^
    game\save_load.cpp ^
    game\present_hook.cpp ^
    game\imgui_hook.cpp ^

@@ -828,10 +828,13 @@ bool NetworkSendFileAckPaced(SOCKET sock, const char* filePath,
                              volatile bool* cancelFlag, size_t maxWindowBytes,
                              DWORD ackTimeoutMs)
 {
-    const size_t windowCap = (maxWindowBytes > 0) ? maxWindowBytes : NETWORK_ACK_DEFAULT_WINDOW_BYTES;
+    const bool isSteam = SteamP2P_IsSteamSocket(sock);
+    const bool isLegacySteam = isSteam && !SteamP2P_IsGnsSocket(sock);
+    const size_t defaultWindow = isLegacySteam ? (1024u * 1024u) : NETWORK_ACK_DEFAULT_WINDOW_BYTES;
+    const size_t windowCap = (maxWindowBytes > 0) ? maxWindowBytes : defaultWindow;
     NetBulkTelemetry bulkLog = {};
     bulkLog.dir = "SEND";
-    bulkLog.isSteam = SteamP2P_IsSteamSocket(sock);
+    bulkLog.isSteam = isSteam;
     bulkLog.windowCap = windowCap;
     QueryPerformanceFrequency(&bulkLog.qpcFreq);
     QueryPerformanceCounter(&bulkLog.qpcStart);
@@ -846,13 +849,14 @@ bool NetworkSendFileAckPaced(SOCKET sock, const char* filePath,
             errCode = "io_err";
             break;
         }
+        setvbuf(f, nullptr, _IOFBF, 256 * 1024);
         ScopedSteamBulkMode bulkGuard(sock);
         if (!NetworkSendExact(sock, &fileSize, sizeof(fileSize))) {
             errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";
             break;
         }
 
-        static constexpr size_t kChunkMax = 65536u;
+        const size_t kChunkMax = isLegacySteam ? 65536u : 262144u;
         std::vector<char> buffer(kChunkMax);
         const DWORD stallLimitMs = (ackTimeoutMs > 0) ? ackTimeoutMs : 60000u;
 
@@ -992,6 +996,7 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
         if (!RecvFileSizeHeaderAndOpenOut(sock, outFilePath, &fileSize, &f, cancelFlag, &errCode)) {
             break;
         }
+        setvbuf(f, nullptr, _IOFBF, 256 * 1024);
 
         std::filesystem::path fp(outFilePath);
         auto removePartialFile = [&fp]() {
@@ -1007,7 +1012,7 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
         ULONGLONG lastAckSentTick = GetTickCount64();
         unsigned long long nextLogMark = 4ULL * 1024ULL * 1024ULL;
         static constexpr unsigned long long kAckStepBytes = 262144ULL;
-        static constexpr ULONGLONG kAckStepMs = 200ULL;
+        static constexpr ULONGLONG kAckStepMs = 150ULL;
         bool loopFailed = false;
 
         while (receivedTotal < fileSize) {
@@ -1041,12 +1046,12 @@ bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
             if (onProgress) onProgress(receivedTotal, fileSize, userData);
 
             const ULONGLONG now = GetTickCount64();
-            const bool bufferDrained = (receivedTotal > lastAckSentBytes) &&
-                                       (NetworkPollReadableBytes(sock, 0u, 1u) == 0);
-            if (receivedTotal < fileSize &&
-                (bufferDrained ||
-                 (receivedTotal - lastAckSentBytes) >= kAckStepBytes ||
-                 (now - lastAckSentTick) >= kAckStepMs)) {
+            const bool needProgressAck = (receivedTotal - lastAckSentBytes) >= kAckStepBytes ||
+                                         (now - lastAckSentTick) >= kAckStepMs;
+            const bool bufferDrained = !needProgressAck &&
+                                       (receivedTotal > lastAckSentBytes) &&
+                                       (NetworkPollReadableBytes(sock, 5u, 1u) == 0);
+            if (receivedTotal < fileSize && (needProgressAck || bufferDrained)) {
                 const uint64_t ackVal = static_cast<uint64_t>(receivedTotal);
                 if (!NetworkSendExact(sock, &ackVal, sizeof(ackVal))) {
                     errCode = NetworkPeerGone(sock) ? "peer_gone" : "io_err";

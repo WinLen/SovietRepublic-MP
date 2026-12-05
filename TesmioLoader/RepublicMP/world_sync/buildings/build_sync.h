@@ -160,6 +160,12 @@ bool BuildSync_IsApplyingRemote();
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg);
 bool BuildSync_ApplyDemolishCommand(const BuildSyncMsg& msg);
 
+// Last building pointer acted on by ApplyOneRemoteDemolish / BuildSync_ApplyDemolishCommand
+// (0 if skipped, absent, or already removed). Used by lockstep/commands to drain
+// immediate building deletions at command boundaries even while paused.
+__int64 BuildSync_GetLastDemolishedBuilding();
+void BuildSync_ClearLastDemolishedBuilding();
+
 // Per-frame (game thread, Present hook): sends queued placements and applies
 // received ones once the world is loaded.
 void BuildSync_Tick();

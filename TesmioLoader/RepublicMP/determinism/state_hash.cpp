@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See state_hash.h.
 #include "state_hash.h"
+#include "determinism.h"
 #include "../lockstep/world_refs.h"
 #include "../session/two_states.h"
 #include "../core/diag_log.h"
@@ -12,6 +13,12 @@
 
 #define BLD_INDEX_OFFSET 0x00
 #define VEH_INDEX_OFFSET VEH_ID_OFFSET
+#ifndef BLD_GET_CITIZENS_OFFSET
+#define BLD_GET_CITIZENS_OFFSET 0x11B8u
+#endif
+#ifndef BLD_MOVEIN_RESTRICTIONS_OFFSET
+#define BLD_MOVEIN_RESTRICTIONS_OFFSET 0x1414u
+#endif
 
 #define CIT_PLACED_AGE 1.0f // a citizen in their first year may not be placed yet
 
@@ -66,9 +73,46 @@ static inline unsigned long long Mix64Finalizer(unsigned long long x)
     return x ^ (x >> 31);
 }
 
+static void MixQuantizedFloatScale(unsigned long long& h, float v, double scale, float deadband)
+{
+    if (!isfinite(v) || (deadband > 0.0f && fabsf(v) <= deadband)) {
+        long long q = 0;
+        Mix(h, &q, sizeof(q));
+        return;
+    }
+    double scaled = (double)v * scale;
+    if (scaled > 9.0e15) scaled = 9.0e15;
+    else if (scaled < -9.0e15) scaled = -9.0e15;
+    long long q = llround(scaled);
+    Mix(h, &q, sizeof(q));
+}
+
+static inline void MixQuantizedFloat(unsigned long long& h, float v)
+{
+    MixQuantizedFloatScale(h, v, 10000.0, 1e-6f);
+}
+
+static inline void MixQuantizedCoord01(unsigned long long& h, float v)
+{
+    MixQuantizedFloatScale(h, v, 10.0, 0.0f);
+}
+
+static bool IsTransientUtilityResource(const char* name)
+{
+    const uintptr_t addr = (uintptr_t)name;
+    // Engine Resource* is 8-byte aligned; mask alignment bits so unaligned test string literals
+    // are still safely validated through IsPointerLikeX64 before strcmp.
+    if (!name || !IsPointerLikeX64(addr & ~7ULL)) return false;
+    return strcmp(name, "eletric") == 0 ||
+           strcmp(name, "water") == 0 ||
+           strcmp(name, "usagewater") == 0 ||
+           strcmp(name, "heat") == 0;
+}
+
 // Resource entries {Resource*, amount, x} of one vector: order-independent,
 // zero-slot-invariant, quantized names and amounts (eliminates -0.0f / 1 ULP noise).
-static void MixEntries(unsigned long long& h, BYTE* vec, double& total)
+static int MixEntries(unsigned long long& h, BYTE* vec, double& total,
+                      bool skipTransientUtilities = false, int* outUtilSkipped = nullptr)
 {
     long long n = Count(vec, ENTRY_SIZE);
     if (n > MAX_ENTRIES) n = MAX_ENTRIES;
@@ -78,6 +122,10 @@ static void MixEntries(unsigned long long& h, BYTE* vec, double& total)
     unsigned long long accXor = 0;
     for (long long i = 0; i < n; i++, e += ENTRY_SIZE) {
         const char* res = *(const char**)e;
+        if (skipTransientUtilities && IsTransientUtilityResource(res)) {
+            if (outUtilSkipped) ++(*outUtilSkipped);
+            continue;
+        }
         float amount = *(float*)(e + ENTRY_AMOUNT_OFFSET);
         if (!isfinite(amount)) continue;
         total += amount;
@@ -98,6 +146,7 @@ static void MixEntries(unsigned long long& h, BYTE* vec, double& total)
     MixInt(h, activeCount);
     Mix(h, &accSum, sizeof(accSum));
     Mix(h, &accXor, sizeof(accXor));
+    return activeCount;
 }
 
 static void HashConstructions(BYTE* w, StateSummary* out)
@@ -146,6 +195,42 @@ static const NetworkHashDesc kNetworkDescs[14] = {
     { 0xFB90u, "WATERPIPE"   }
 };
 
+static void HashNetworkMgrNodeRange(BYTE** nodeList, long long start, long long end, unsigned long long& h)
+{
+    for (long long i = start; i < end; ++i) {
+        BYTE* node = nullptr;
+        if (!SafeReadPod(nodeList + i, &node) || !node ||
+            !IsPointerLikeX64((uint64_t)(uintptr_t)node)) {
+            MixInt(h, -1);
+            continue;
+        }
+        float pos[3] = {};
+        if (!SafeMemcpyPod(pos, node + 4, sizeof(pos))) {
+            MixInt(h, -1);
+            continue;
+        }
+        MixQuantizedCoord01(h, pos[0]);
+        MixQuantizedCoord01(h, pos[1]);
+        MixQuantizedCoord01(h, pos[2]);
+    }
+}
+
+static void HashNetworkMgrNodes(BYTE* mgr, long long outNodes, unsigned long long& h)
+{
+    if (outNodes <= 0) return;
+    BYTE** nodeList = nullptr;
+    if (!SafeReadPod(mgr + NET_NODES_OFFSET, &nodeList) || !nodeList ||
+        !IsPointerLikeX64((uint64_t)(uintptr_t)nodeList)) {
+        return;
+    }
+    if (outNodes <= 8192) {
+        HashNetworkMgrNodeRange(nodeList, 0, outNodes, h);
+        return;
+    }
+    HashNetworkMgrNodeRange(nodeList, 0, 4096, h);
+    HashNetworkMgrNodeRange(nodeList, outNodes - 4096, outNodes, h);
+}
+
 static void HashSingleNetworkMgr(BYTE* mgr, unsigned long long& h, long long& outNodes, long long& outSegs,
                                  int& outLastType, int& outLastDir)
 {
@@ -158,6 +243,7 @@ static void HashSingleNetworkMgr(BYTE* mgr, unsigned long long& h, long long& ou
     outSegs  = Count(mgr + MGR_SEGMENTS_BEGIN_OFFSET, 8);
     MixInt(h, (int)outNodes);
     MixInt(h, (int)outSegs);
+    HashNetworkMgrNodes(mgr, outNodes, h);
     if (outSegs > 0) {
         BYTE** segList = *(BYTE***)(mgr + MGR_SEGMENTS_BEGIN_OFFSET);
         if (segList) {
@@ -267,20 +353,6 @@ static void HashBalances(BYTE* w, StateSummary* out)
         out->usdState[0] = out->usd;
         out->usdState[1] = 0.0;
     }
-}
-
-static void MixQuantizedFloat(unsigned long long& h, float v)
-{
-    if (!isfinite(v) || fabsf(v) <= 1e-6f) {
-        long long q = 0;
-        Mix(h, &q, sizeof(q));
-        return;
-    }
-    double scaled = (double)v * 10000.0;
-    if (scaled > 9.0e15) scaled = 9.0e15;
-    else if (scaled < -9.0e15) scaled = -9.0e15;
-    long long q = llround(scaled);
-    Mix(h, &q, sizeof(q));
 }
 
 static bool HasActiveSpaceVehicleState(const BYTE* v)
@@ -412,6 +484,7 @@ bool StateHash_Compute(StateSummary* out)
         out->hashLoans = out->hashResearch = out->hashSpace = seed;
     BYTE* w = g_exeBase + WORLD_RVA;
     bool ok = false;
+    int utilSkipped = 0;
     DiagLog_BeginSafeSeh();
     __try {
         out->day = *(int*)(w + WORLD_DAY_OFFSET);
@@ -435,6 +508,9 @@ bool StateHash_Compute(StateSummary* out)
                 if (!b) { MixInt(out->hashBuildings, -1); continue; }
                 MixInt(out->hashBuildings, *(int*)(b + BLD_INDEX_OFFSET));
                 MixFloat(out->hashBuildings, *(float*)(b + BLD_PROGRESS_OFFSET));
+                MixInt(out->hashBuildings, (int)(*(const unsigned char*)(b + BLD_IS_DEMOLITION_SITE_OFFSET)));
+                MixInt(out->hashBuildings, *(const int*)(b + BLD_GET_CITIZENS_OFFSET));
+                Mix(out->hashBuildings, b + BLD_MOVEIN_RESTRICTIONS_OFFSET, 8u);
                 float produced = *(float*)(b + BLD_PRODUCED_OFFSET);
                 MixFloat(out->hashBuildings, produced);
                 out->productionTotal += produced;
@@ -443,7 +519,7 @@ bool StateHash_Compute(StateSummary* out)
                 long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
                 if (ns > 64) ns = 64;
                 for (long long s = 0; s < ns; s++)
-                    MixEntries(out->hashBuildings, slots + s * BLD_STORAGE_SLOT_SIZE, out->storageTotal);
+                    MixEntries(out->hashBuildings, slots + s * BLD_STORAGE_SLOT_SIZE, out->storageTotal, true, &utilSkipped);
             }
 
             HashConstructions(w, out);
@@ -463,8 +539,15 @@ bool StateHash_Compute(StateSummary* out)
                 MixInt(out->hashVehicles, *(int*)(v + VEH_SCHED_IDX_OFFSET));
                 MixEntries(out->hashVehicles, v + VEH_CARGO_OFFSET, out->cargoTotal);
 
-                MixInt(out->hashVehiclesPos, vid);
-                Mix(out->hashVehiclesPos, v + VEH_POS_OFFSET, 12);
+                const bool isChild = (*(const void* const*)(v + VEH_PARENT_PTR_OFFSET) != nullptr) ||
+                                     (*(const void* const*)(v + VEH_LINK_PTR_OFFSET) != nullptr);
+                if (!isChild) {
+                    MixInt(out->hashVehiclesPos, vid);
+                    const float* pos = (const float*)(v + VEH_POS_OFFSET);
+                    MixQuantizedCoord01(out->hashVehiclesPos, pos[0]);
+                    MixQuantizedCoord01(out->hashVehiclesPos, pos[1]);
+                    MixQuantizedCoord01(out->hashVehiclesPos, pos[2]);
+                }
             }
 
             long long nc = Count(w + WORLD_CITIZENS_OFFSET, 8);
@@ -492,6 +575,19 @@ bool StateHash_Compute(StateSummary* out)
         ok = false;
     }
     DiagLog_EndSafeSeh();
+    static bool s_loggedUtilFilter = false;
+    static unsigned long long s_prevUtilStep = 0;
+    const unsigned long long curStep = Determinism_StepCount();
+    if (curStep < s_prevUtilStep) {
+        s_loggedUtilFilter = false;
+    }
+    s_prevUtilStep = curStep;
+    if (ok && utilSkipped > 0 && !s_loggedUtilFilter) {
+        s_loggedUtilFilter = true;
+        DiagLog_Printf("STATE_HASH",
+                       "Transient utility filter active (utilSkipped=%d, realStorage=%.2f, blds=%d)",
+                       utilSkipped, out->storageTotal, out->buildings);
+    }
     return ok;
 }
 
@@ -533,15 +629,14 @@ static bool FillBuildings(BuildingRecord* out, long long n)
             r.produced = *(float*)(b + BLD_PRODUCED_OFFSET);
             r.workers = (int)Count(b + BLD_WORKERS_OFFSET, 8);
             unsigned long long h = 0xcbf29ce484222325ull;
-            double unused = 0;
             BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
             long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
             if (ns > 64) ns = 64;
             for (long long s = 0; s < ns; s++) {
                 double amount = 0;
-                MixEntries(h, slots + s * BLD_STORAGE_SLOT_SIZE, amount);
+                const int activeEntries = MixEntries(h, slots + s * BLD_STORAGE_SLOT_SIZE, amount, true);
                 if (s < RECORD_SLOTS) {
-                    r.slotEntries[s] = (int)Count(slots + s * BLD_STORAGE_SLOT_SIZE, ENTRY_SIZE);
+                    r.slotEntries[s] = activeEntries;
                     r.slotAmount[s] = (float)amount;
                 }
             }
@@ -648,6 +743,8 @@ struct DesyncBldInfo {
     float progress;
     float produced;
     long long workers;
+    int hashedStorageCount;
+    int utilSkipped;
     unsigned long long storageHash;
     double storageSum;
     char storDetail[128];
@@ -778,9 +875,11 @@ static bool ReadDesyncBldRow(BYTE* w, int listOff, long long idx, DesyncBldInfo*
             size_t storPos = 0;
             int storShown = 0;
             if (slots && IsPointerLikeX64((uint64_t)(uintptr_t)slots)) {
+                const bool skipTransient = (listOff == WORLD_BUILDINGS_OFFSET);
                 for (long long s = 0; s < ns; s++) {
                     BYTE* slotVec = slots + s * BLD_STORAGE_SLOT_SIZE;
-                    MixEntries(out->storageHash, slotVec, out->storageSum);
+                    out->hashedStorageCount += MixEntries(out->storageHash, slotVec, out->storageSum,
+                                                          skipTransient, &out->utilSkipped);
                     AppendStorageEntries(slotVec, out->storDetail, sizeof(out->storDetail),
                                          storPos, storShown, 8, true);
                 }
@@ -794,18 +893,91 @@ static bool ReadDesyncBldRow(BYTE* w, int listOff, long long idx, DesyncBldInfo*
     return ok;
 }
 
+struct DesyncVehBucketAcc {
+    long long startIdx;
+    int n;
+    unsigned long long posH;
+    unsigned long long logicH;
+    unsigned long long cargoH;
+    double cargoSum;
+};
+
+static void MixDesyncVehBucket(DesyncVehBucketAcc* acc, long long idx, bool valid, const DesyncVehInfo& info)
+{
+    MixInt(acc->posH, static_cast<int>(idx));
+    MixInt(acc->logicH, static_cast<int>(idx));
+    MixInt(acc->cargoH, static_cast<int>(idx));
+    if (!valid) {
+        MixInt(acc->posH, -1);
+        MixInt(acc->logicH, -1);
+        MixInt(acc->cargoH, -1);
+        return;
+    }
+    ++acc->n;
+    MixInt(acc->posH, static_cast<int>(info.id));
+    MixQuantizedCoord01(acc->posH, info.pos[0]);
+    MixQuantizedCoord01(acc->posH, info.pos[1]);
+    MixQuantizedCoord01(acc->posH, info.pos[2]);
+    MixInt(acc->logicH, static_cast<int>(info.id));
+    MixInt(acc->logicH, info.sched);
+    MixInt(acc->logicH, info.curBld);
+    MixInt(acc->logicH, info.bayBld);
+    MixInt(acc->cargoH, static_cast<int>(info.id));
+    Mix(acc->cargoH, &info.cargoHash, sizeof(info.cargoHash));
+    if (isfinite(info.cargoSum)) {
+        acc->cargoSum += info.cargoSum;
+    }
+}
+
+static void LogDesyncVehRow(unsigned long long tick, long long idx, const DesyncVehInfo& info)
+{
+    Logf("republicmp  DESYNC_DUMP[veh] t=%llu i=%lld id=%u sched=%d bld=(%d,%d) cargoN=%lld cargoH=%016llX cargoSum=%.3f pos=(%.2f,%.2f,%.2f) cargo=[%s]",
+         tick, idx, info.id, info.sched, info.curBld, info.bayBld, info.cargoCount,
+         info.cargoHash, info.cargoSum, info.pos[0], info.pos[1], info.pos[2], info.cargoDetail);
+}
+
+static void LogDesyncVehicleBuckets(BYTE* w, long long nv, unsigned long long tick)
+{
+    if (nv <= 0) return;
+    static constexpr long long kBucketSize = 128;
+    static constexpr int kOverflowCap = 128;
+    const unsigned long long seed = 0xcbf29ce484222325ull;
+    DesyncVehBucketAcc bucket = { 0, 0, seed, seed, seed, 0.0 };
+    int dumped = 0;
+    int overflowDumped = 0;
+    int omittedOverflow = 0;
+
+    for (long long i = 0; i < nv; ++i) {
+        DesyncVehInfo info = {};
+        const bool valid = ReadDesyncVehRow(w, i, &info);
+        MixDesyncVehBucket(&bucket, i, valid, info);
+        if (valid && i < 256) {
+            LogDesyncVehRow(tick, i, info);
+            ++dumped;
+        } else if (valid && i >= 256 && (info.cargoSum > 0.0005 || info.curBld < 0)) {
+            if (overflowDumped < kOverflowCap) {
+                LogDesyncVehRow(tick, i, info);
+                ++dumped;
+                ++overflowDumped;
+            } else {
+                ++omittedOverflow;
+            }
+        }
+        if (i == nv - 1 || (i - bucket.startIdx + 1) >= kBucketSize) {
+            Logf("republicmp  DESYNC_DUMP[veh_bucket] t=%llu range=%lld..%lld n=%d posH=%016llX logicH=%016llX cargoH=%016llX cargoSum=%.3f",
+                 tick, bucket.startIdx, i, bucket.n, bucket.posH, bucket.logicH, bucket.cargoH, bucket.cargoSum);
+            bucket = { i + 1, 0, seed, seed, seed, 0.0 };
+        }
+    }
+    Logf("republicmp  DESYNC_DUMP[veh_sum] t=%llu total=%lld dumped=%d overflow=%d omittedOverflow=%d liveTick=%llu",
+         tick, nv, dumped, overflowDumped, omittedOverflow, Determinism_StepCount());
+}
+
 static void LogDesyncVehicles(BYTE* w, unsigned long long tick)
 {
     long long nv = ListCount(WORLD_VEHICLES_OFFSET);
     if (nv <= 0) return;
-    long long limit = (nv > 256) ? 256 : nv;
-    for (long long i = 0; i < limit; i++) {
-        DesyncVehInfo info = {};
-        if (!ReadDesyncVehRow(w, i, &info)) continue;
-        Logf("republicmp  DESYNC_DUMP[veh] t=%llu i=%lld id=%u sched=%d bld=(%d,%d) cargoN=%lld cargoH=%016llX cargoSum=%.3f pos=(%.2f,%.2f,%.2f) cargo=[%s]",
-             tick, i, info.id, info.sched, info.curBld, info.bayBld, info.cargoCount,
-             info.cargoHash, info.cargoSum, info.pos[0], info.pos[1], info.pos[2], info.cargoDetail);
-    }
+    LogDesyncVehicleBuckets(w, nv, tick);
 }
 
 struct DesyncBldBucketAcc {
@@ -817,20 +989,10 @@ struct DesyncBldBucketAcc {
     double storSum;
 };
 
-static void ResetDesyncBldBucket(DesyncBldBucketAcc* acc, long long startIdx, unsigned long long seed)
+static bool IsInertDesyncBld(const DesyncBldInfo& info)
 {
-    acc->startIdx = startIdx;
-    acc->count = 0;
-    acc->active = 0;
-    acc->storH = seed;
-    acc->progH = seed;
-    acc->storSum = 0.0;
-}
-
-static bool IsInertDesyncBld(const DesyncBldInfo& info, unsigned long long seed)
-{
-    return info.storageHash == seed && info.progress >= 0.9999f &&
-           info.produced == 0.0f && info.workers == 0;
+    return info.hashedStorageCount == 0 && info.storageSum <= 0.0005 &&
+           info.progress >= 0.9999f && info.produced == 0.0f && info.workers == 0;
 }
 
 static void MixDesyncBldBucket(DesyncBldBucketAcc* acc, long long idx, bool valid, const DesyncBldInfo& info)
@@ -869,9 +1031,9 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
     int storageOverflow = 0;
     int omittedActive = 0;
     int inertSkipped = 0;
+    int utilSkipped = 0;
     unsigned long long inertH = seed;
-    DesyncBldBucketAcc bucket = {};
-    ResetDesyncBldBucket(&bucket, 0, seed);
+    DesyncBldBucketAcc bucket = { 0, 0, 0, seed, seed, 0.0 };
 
     for (long long i = 0; i < n; i++) {
         DesyncBldInfo info = {};
@@ -880,7 +1042,8 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
             MixDesyncBldBucket(&bucket, i, valid, info);
         }
         if (valid) {
-            if (allowSkipInert && IsInertDesyncBld(info, seed)) {
+            utilSkipped += info.utilSkipped;
+            if (allowSkipInert && IsInertDesyncBld(info)) {
                 ++inertSkipped;
                 MixInt(inertH, static_cast<int>(i));
                 MixInt(inertH, info.id);
@@ -888,7 +1051,7 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
             } else {
                 ++bucket.active;
                 const bool withinCap = (dumped < cap);
-                const bool priorityStorage = (!withinCap && info.storageHash != seed &&
+                const bool priorityStorage = (!withinCap && info.hashedStorageCount > 0 &&
                                               storageOverflow < kStorageOverflowCap);
                 if (withinCap || priorityStorage) {
                     Logf("republicmp  DESYNC_DUMP[%s] t=%llu i=%lld id=%d cat=%d prog=%.4f prod=%.2f wrk=%lld storH=%016llX storSum=%.3f stor=[%s]",
@@ -905,11 +1068,11 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
             Logf("republicmp  DESYNC_DUMP[%s_bucket] t=%llu range=%lld..%lld n=%d active=%d storH=%016llX progH=%016llX storSum=%.3f",
                  tag, tick, bucket.startIdx, i, bucket.count, bucket.active,
                  bucket.storH, bucket.progH, bucket.storSum);
-            ResetDesyncBldBucket(&bucket, i + 1, seed);
+            bucket = { i + 1, 0, 0, seed, seed, 0.0 };
         }
     }
-    Logf("republicmp  DESYNC_DUMP[%s_sum] t=%llu total=%lld dumped=%d inertSkipped=%d inertH=%016llX omittedActive=%d",
-         tag, tick, n, dumped, inertSkipped, inertH, omittedActive);
+    Logf("republicmp  DESYNC_DUMP[%s_sum] t=%llu total=%lld dumped=%d inertSkipped=%d inertH=%016llX omittedActive=%d liveTick=%llu utilSkipped=%d",
+         tag, tick, n, dumped, inertSkipped, inertH, omittedActive, Determinism_StepCount(), utilSkipped);
 }
 
 static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
@@ -962,12 +1125,121 @@ static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
     return ok;
 }
 
+struct DesyncCitBucketAcc {
+    long long startIdx;
+    long long endIdx;
+    long long living;
+    long long foreign;
+    double ageSum;
+    unsigned long long citH;
+};
+
+static bool ReadDesyncCitizenBucketChunk(BYTE* w, long long start, long long end,
+                                         DesyncCitBucketAcc* outBucket,
+                                         DesyncCitRow* foreignRing, int* foreignWrite, int* foreignCount)
+{
+    if (!w || !outBucket || start < 0 || end <= start) return false;
+    outBucket->startIdx = start;
+    outBucket->endIdx = end - 1;
+    outBucket->living = 0;
+    outBucket->foreign = 0;
+    outBucket->ageSum = 0.0;
+    outBucket->citH = 0xcbf29ce484222325ull;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const long long liveCount = Count(w + WORLD_CITIZENS_OFFSET, 8);
+        if (end > liveCount) end = liveCount;
+        if (end > start) {
+            outBucket->endIdx = end - 1;
+            BYTE** cl = *(BYTE***)(w + WORLD_CITIZENS_OFFSET);
+            if (cl && IsPointerLikeX64((uint64_t)(uintptr_t)cl)) {
+                for (long long i = start; i < end; ++i) {
+                    MixInt(outBucket->citH, static_cast<int>(i));
+                    BYTE* c = cl[i];
+                    if (!c || !IsPointerLikeX64((uint64_t)(uintptr_t)c)) {
+                        MixInt(outBucket->citH, -1);
+                        continue;
+                    }
+                    const int homeId = SafeReadBldIndexPtr(*(BYTE* const*)(c + CIT_HOME_BUILDING_OFFSET));
+                    const int curBldId = SafeReadBldIndexPtr(*(BYTE* const*)(c + CIT_CUR_BLD_OFFSET));
+                    const int destBldId = SafeReadBldIndexPtr(*(BYTE* const*)(c + CIT_DEST_BLD_OFFSET));
+                    const float age = *(const float*)(c + CIT_AGE_OFFSET);
+                    const int f71C = *(const int*)(c + CIT_INFANT_FLAG_OFFSET);
+                    const int f748 = *(const int*)(c + CIT_UNBORN_FLAG_OFFSET);
+                    const bool isForeign = (f71C != 0 || f748 != 0);
+                    if (isForeign) {
+                        ++outBucket->foreign;
+                        if (foreignRing && foreignWrite && foreignCount) {
+                            DesyncCitRow& slot = foreignRing[*foreignWrite];
+                            memset(&slot, 0, sizeof(slot));
+                            slot.idx = i;
+                            slot.homeId = homeId;
+                            slot.curBldId = curBldId;
+                            slot.destBldId = destBldId;
+                            slot.age = age;
+                            *foreignWrite = (*foreignWrite + 1) % 16;
+                            if (*foreignCount < 16) ++(*foreignCount);
+                        }
+                    } else {
+                        ++outBucket->living;
+                    }
+                    if (isfinite(age)) {
+                        outBucket->ageSum += static_cast<double>(age);
+                    }
+                    MixInt(outBucket->citH, homeId);
+                    MixInt(outBucket->citH, curBldId);
+                    MixInt(outBucket->citH, destBldId);
+                    MixInt(outBucket->citH, f71C);
+                    MixInt(outBucket->citH, f748);
+                    MixQuantizedFloat(outBucket->citH, age);
+                }
+                ok = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void LogDesyncCitizenBuckets(BYTE* w, long long nc, unsigned long long tick)
+{
+    if (nc <= 0) return;
+    static constexpr long long kCitBucketSize = 512;
+    DesyncCitRow foreignRing[16] = {};
+    int foreignWrite = 0;
+    int foreignCount = 0;
+
+    for (long long start = 0; start < nc; start += kCitBucketSize) {
+        long long end = start + kCitBucketSize;
+        if (end > nc) end = nc;
+        DesyncCitBucketAcc bucket = {};
+        if (!ReadDesyncCitizenBucketChunk(w, start, end, &bucket, foreignRing, &foreignWrite, &foreignCount)) {
+            break;
+        }
+        Logf("republicmp  DESYNC_DUMP[cit_bucket] t=%llu range=%lld..%lld living=%lld foreign=%lld ageSum=%.2f citH=%016llX",
+             tick, bucket.startIdx, bucket.endIdx, bucket.living, bucket.foreign, bucket.ageSum, bucket.citH);
+    }
+
+    if (foreignCount > 0) {
+        const int first = (foreignCount < 16) ? 0 : foreignWrite;
+        for (int k = 0; k < foreignCount; ++k) {
+            const DesyncCitRow& r = foreignRing[(first + k) % 16];
+            Logf("republicmp  DESYNC_DUMP[cit_foreign] t=%llu i=%lld home=%d bld=%d dst=%d age=%.2f",
+                 tick, r.idx, r.homeId, r.curBldId, r.destBldId, r.age);
+        }
+    }
+}
+
 static void LogDesyncCitizens(BYTE* w, unsigned long long tick)
 {
     DesyncCitSnapshot snap = {};
     if (!ReadDesyncCitizensSnapshot(w, &snap)) return;
-    Logf("republicmp  DESYNC_DUMP[cit_sum] t=%llu total=%lld living=%lld foreign=%lld homeless=%lld",
-         tick, snap.total, snap.living, snap.foreign, snap.homeless);
+    Logf("republicmp  DESYNC_DUMP[cit_sum] t=%llu total=%lld living=%lld foreign=%lld homeless=%lld liveTick=%llu",
+         tick, snap.total, snap.living, snap.foreign, snap.homeless, Determinism_StepCount());
+    LogDesyncCitizenBuckets(w, snap.total, tick);
     for (int i = 0; i < snap.tailCount; ++i) {
         const DesyncCitRow& r = snap.tail[i];
         Logf("republicmp  DESYNC_DUMP[cit] t=%llu i=%lld home=%d bld=%d dst=%d age=%.2f flags=(%d,%d,%u) pos=(%.2f,%.2f,%.2f)",

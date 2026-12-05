@@ -30,6 +30,18 @@
 void DemolishHook_Bind(const TsmHost* host);
 bool InstallDemolishHook();
 
+// Clears pending-demolish dedup cache and legacy capture buffer on session reset.
+void DemolishHook_Reset();
+
+// Testable dedup cache probe: returns true if bldId is already pending within 350ms
+// (duplicate -> caller suppresses resubmit); otherwise records (bldId, nowMs) in the
+// bounded 8-entry cache and returns false.
+bool DemolishHook_CheckAndRecordPendingForTest(int bldId, ULONGLONG nowMs);
+
+// Testable caller-gating probe: Dialog 0x424 (0x83DA62) uses Commands_TakeUi();
+// world tools use Commands_TakeLocal().
+bool DemolishHook_CanTakeCallerForTest(unsigned long long callerRva);
+
 // Per-frame (game thread, Present hook, after TerrainSync_Tick): sends the
 // demolitions captured since the last frame.
 void DemolishHook_Tick();
@@ -41,6 +53,7 @@ bool DemolishHook_InDemolish();
 struct BuildSyncMsg;
 
 // Calls the original (unhooked) function, for replaying a remote demolition.
-// Applies the sender's building+0xeb1, Shift/Ctrl modifiers, BuildMode, dialog 0x424
-// settings, and demolition office tool assignment. Returns false if it threw.
+// Applies the sender's building+0xeb1, BuildMode, dialog 0x424 settings, and
+// demolition office tool assignment. Skips re-calling non-idempotent 0x181190
+// when building+0xEA8 is already nonzero. Returns false if it threw.
 bool DemolishHook_CallOriginal(__int64 thisPtr, __int64 building, const BuildSyncMsg& msg);

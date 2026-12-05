@@ -2,7 +2,7 @@
 // World-level live E2E gameplay scenarios (placements, borders, construction, roads, terrain).
 #pragma once
 
-struct RoadSyncRoadLink;
+#include "../world_sync/networks/road_sync.h"
 
 enum SmokeWorldStepPhase {
     SW_PENDING = 0,
@@ -142,6 +142,27 @@ struct SmokeWorldScenarios {
     int constrCliPreMergeSegs;
     unsigned long long constrCliMergeTick;
     unsigned long long constrCliWaitEndTick;
+
+    // v1.8.18 Gen-0 scenarios
+    bool utilHashDone;
+
+    int pedDragClientPhase;
+    float pedDragCenter[3];
+    float pedDragLastTriedPos[3];
+    int pedDragPedBefore;
+    int pedDragBldBefore;
+    int pedDragResTryIdx;
+    char pedDragResType[64];
+    unsigned long long pedDragWaitTick;
+    unsigned long long pedDragSubmitMs;
+
+    int pedDragHostPhase;
+    SmokePedDragSnapshot pedDragSnap;
+
+    int measToolPhase;
+    bool measToolArmed;
+    unsigned long long measSavedToolPtr;
+    unsigned long long measCallsBefore;
 };
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase);
@@ -169,6 +190,16 @@ void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost,
 void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost,
                                          unsigned long long submitTick, unsigned long long tick);
 void SmokeWorld_ResetPostResyncPaidSite(SmokeWorldScenarios* s);
+void SmokeWorld_TickUtilityHashInvariance(SmokeWorldScenarios* s, bool isHost,
+                                          unsigned long long checkTick, unsigned long long tick);
+void SmokeWorld_TickPedConcurrentDrag(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                      unsigned long long cliPathTick, unsigned long long hostSetupTick,
+                                      unsigned long long cliPlaceTick, unsigned long long hostVerifyTick,
+                                      unsigned long long tick);
+void SmokeWorld_TickMeasurementToolIsolation(SmokeWorldScenarios* s, bool isHost,
+                                             unsigned long long armTick, unsigned long long restoreTick,
+                                             unsigned long long tick);
+void SmokeWorld_PrepareMeasurementBeforeLate(void);
 
 bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng);
 bool SmokeWorld_SubmitChaosNetSegment(int category, int stateOwner, unsigned long long* rng);

@@ -687,6 +687,9 @@ struct SovietStatResEntry {
 #ifndef BLD_PAY_USD_OFFSET
 #define BLD_PAY_USD_OFFSET          0x609
 #endif
+#ifndef BLD_WORKDAYS_OFFSET
+#define BLD_WORKDAYS_OFFSET         0x628
+#endif
 #ifndef BLD_STORAGE_OFFSET
 #define BLD_STORAGE_OFFSET          0x970
 #endif
@@ -1973,7 +1976,10 @@ static_assert(WORLD_BLD_COUNT_LIMIT_VEC_PTR_OFFSET == 0x0080u &&
 #define VEH_DEPOT_SLOT_IDX_OFFSET            0x0510u   // int32_t depot / construction slot index (-1 when none)
 #endif
 #ifndef VEH_IS_RAIL_FLAG_OFFSET
-#define VEH_IS_RAIL_FLAG_OFFSET              0x067Du   // uint8_t 1 for rail / track builder vehicles
+#define VEH_IS_RAIL_FLAG_OFFSET              0x067Du   // uint8_t road-mode override at 0x69F8B4..0x69FA79: non-zero dispatches to road (0x6CCDC0); 0 with cat in {3,4,5} dispatches to rail spline (0x6DAFC0)
+#endif
+#ifndef VEH_RAIL_CUR_SEG_OFFSET
+#define VEH_RAIL_CUR_SEG_OFFSET              0x0798u   // void* active rail segment pointer (0x6DF92E..0x6DFCDC / 0x6DAFC0)
 #endif
 #ifndef VEH_ORDERS_BEGIN_OFFSET
 #define VEH_ORDERS_BEGIN_OFFSET              0x0680u   // std::vector<BUILDING*> begin on VEHICLE (8 bytes/ptr; alias of VEH_STOP_BLD_PTR_VEC_OFF)
@@ -2017,6 +2023,8 @@ static_assert(VEH_CARRIED_END_OFFSET == VEH_CARRIED_BEGIN_OFFSET + 8u &&
               VEH_WORKPLACE_BLD_OFFSET == VEH_CUR_BLD_OFFSET + 8u &&
               VEH_ORDERS_BEGIN_OFFSET == VEH_STOP_BLD_PTR_VEC_OFF &&
               VEH_ORDERS_END_OFFSET == VEH_ORDERS_BEGIN_OFFSET + 8u &&
+              VEH_IS_RAIL_FLAG_OFFSET == 0x067Du &&
+              VEH_RAIL_CUR_SEG_OFFSET == 0x0798u &&
               VEH_REVERSE_NEEDED_FLAG_OFFSET == 0xD78u &&
               VEH_TYPE_SKILLS_END_OFFSET == VEH_TYPE_SKILLS_BEGIN_OFFSET + 8u &&
               VEH_TYPE_SKILL_ENTRY_BYTES == 16u &&
@@ -3065,8 +3073,79 @@ static_assert(FN_UI_PLAY_SOUND_RVA == 0x422E60u &&
               MIDDAY_PRICE_TIMER_RVA == 0x9E0828u &&
               WORLD_RESOURCE_RUB_PRICE_OFF == 0x5Cu &&
               C3D_MESH_SUBMESH_COUNT_OFFSET == 0x44u &&
-              C3D_MESH_SUBMESH_ARRAY_OFFSET == 0x58u,
+              C3D_MESH_SUBMESH_ARRAY_OFFSET == 0x58u &&
+              BLD_WORKDAYS_OFFSET == 0x628,
               "Purchase sound, citizen desync, placement ray, and v1.8.9 RVAs/offsets must match SOVIET64.exe");
+
+// ---------------------------------------------------------------------------
+// F1 Wireframe Terrain-Pos Restore, Paused Demolish Drain & Citizen Move-In
+// ---------------------------------------------------------------------------
+
+#ifndef RENDER_WORLD_CALL_RVA
+#define RENDER_WORLD_CALL_RVA               0x4A8D15u // call 0x0000D7B0 on Render Thread
+#endif
+#ifndef RENDER_WORLD_FN_RVA
+#define RENDER_WORLD_FN_RVA                 0x0000D7B0u // RenderWorld (wireframe/overlay passes shift C3D_TERRAIN pos.y by +-0.3f)
+#endif
+#ifndef IMPORT_TERRAIN_GET_POS_RVA
+#define IMPORT_TERRAIN_GET_POS_RVA          0x8B1090u // C3D_TERRAIN::GetPosition
+#endif
+#ifndef IMPORT_TERRAIN_SET_POS_RVA
+#define IMPORT_TERRAIN_SET_POS_RVA          0x8B1098u // C3D_TERRAIN::SetPosition
+#endif
+#ifndef RVA_REFRESH_SYNC_BUILDINGS
+#define RVA_REFRESH_SYNC_BUILDINGS          0x150420u // Late pass draining WORLD+0x11EA8/0x11EC0/0x11ED8
+#endif
+#ifndef WORLD_SYNC_BLD_DEMOLISH_VEC_OFF
+#define WORLD_SYNC_BLD_DEMOLISH_VEC_OFF     0x11EA8u  // std::vector<BUILDING*> pending demolish/cancel/collapse drain
+#endif
+#ifndef WORLD_SYNC_BLD_AUX1_VEC_OFF
+#define WORLD_SYNC_BLD_AUX1_VEC_OFF         0x11EC0u  // std::vector<BUILDING*> auxiliary Late sync queue 1
+#endif
+#ifndef WORLD_SYNC_BLD_AUX2_VEC_OFF
+#define WORLD_SYNC_BLD_AUX2_VEC_OFF         0x11ED8u  // std::vector<BUILDING*> auxiliary Late sync queue 2
+#endif
+#ifndef WORLD_HAS_SOVIET_BORDER_OFFSET
+#define WORLD_HAS_SOVIET_BORDER_OFFSET      0x13748u  // uint8_t map has Soviet border connection (0x7C3301)
+#endif
+#ifndef WORLD_HAS_NATO_BORDER_OFFSET
+#define WORLD_HAS_NATO_BORDER_OFFSET        0x13750u  // uint8_t map has NATO border connection (0x7C330D)
+#endif
+#ifndef BLD_COLLAPSE_ACTIVE_OFFSET
+#define BLD_COLLAPSE_ACTIVE_OFFSET          0x761u    // uint8_t building instant collapse animation active
+#endif
+#ifndef BLD_DEMOLISH_TIMER_OFFSET
+#define BLD_DEMOLISH_TIMER_OFFSET           0xEACu    // float demolish timer (> 12.0f triggers DeleteBuilding 0x17B600)
+#endif
+#ifndef BLD_CANCEL_DEMOLISH_OFFSET
+#define BLD_CANCEL_DEMOLISH_OFFSET          0xEB0u    // uint8_t cancel demolition flag (triggers 0x1BA020)
+#endif
+#ifndef BLD_GET_CITIZENS_OFFSET
+#define BLD_GET_CITIZENS_OFFSET             0x11B8u   // int32_t residential "get citizens" / non-residential auto-purchase field
+#endif
+#ifndef BLD_MOVEIN_RESTRICTIONS_OFFSET
+#define BLD_MOVEIN_RESTRICTIONS_OFFSET      0x1414u   // 8-byte residential citizen move-in restrictions block (0x87DCC0)
+#endif
+
+static_assert(RENDER_WORLD_CALL_RVA == 0x4A8D15u &&
+              RENDER_WORLD_FN_RVA == 0x0000D7B0u &&
+              ENGINE_TERRAIN_OFFSET == 0xF78u &&
+              IMPORT_TERRAIN_GET_POS_RVA == 0x8B1090u &&
+              IMPORT_TERRAIN_SET_POS_RVA == IMPORT_TERRAIN_GET_POS_RVA + 8u &&
+              RVA_VEC_PTR_PUSH_BACK == 0x054960u &&
+              RVA_REFRESH_SYNC_BUILDINGS == 0x150420u &&
+              WORLD_SYNC_BLD_DEMOLISH_VEC_OFF == 0x11EA8u &&
+              WORLD_SYNC_BLD_AUX1_VEC_OFF == WORLD_SYNC_BLD_DEMOLISH_VEC_OFF + 0x18u &&
+              WORLD_SYNC_BLD_AUX2_VEC_OFF == WORLD_SYNC_BLD_AUX1_VEC_OFF + 0x18u &&
+              WORLD_HAS_SOVIET_BORDER_OFFSET == 0x13748u &&
+              WORLD_HAS_NATO_BORDER_OFFSET == WORLD_HAS_SOVIET_BORDER_OFFSET + 8u &&
+              BLD_COLLAPSE_ACTIVE_OFFSET == 0x761u &&
+              BLD_DEMOLISH_TIMER_OFFSET == BLD_IS_DEMOLITION_SITE_OFFSET + 4u &&
+              BLD_CANCEL_DEMOLISH_OFFSET == BLD_DEMOLISH_TIMER_OFFSET + 4u &&
+              BLD_GET_CITIZENS_OFFSET == 0x11B8u &&
+              BLD_MOVEIN_RESTRICTIONS_OFFSET == 0x1414u &&
+              BLD_MOVEIN_RESTRICTIONS_OFFSET + 8u <= BUILDING_STRUCT_BYTES,
+              "F1 render world, paused demolish drain, border availability, and citizen move-in RVAs/offsets must match SOVIET64.exe v1.2.0.9");
 
 
 

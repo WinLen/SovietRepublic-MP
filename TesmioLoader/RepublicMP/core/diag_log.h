@@ -24,6 +24,7 @@ typedef void (*DiagLogPrintfTestSinkFn)(const char* category, const char* body, 
 void DiagLog_SetPrintfTestSinkForTest(DiagLogPrintfTestSinkFn sink, void* ctx);
 long DiagLog_GetVehLogCountForTest(void);
 void DiagLog_SetFrameThreadIdForTest(unsigned long tid);
+void DiagLog_ResetCrashStateForTest(void);
 
 // Called every frame from SaveSync_Tick() to record state transitions and
 // periodic 5-second session/lockstep/SteamP2P telemetry snapshots.

@@ -25,6 +25,9 @@
 #include "../core/diag_log.h"
 #include "../core/crash_upload.h"
 #include "../core/engine_rva.h"
+#ifndef BLD_CAT_RESIDENTIAL
+#define BLD_CAT_RESIDENTIAL 2
+#endif
 #include "../core/safe_mem.h"
 #include "../lockstep/world_refs.h"
 #include "../lockstep/commands.h"
@@ -55,6 +58,7 @@
 #include "../lockstep/rename.h"
 #include "../world_sync/buildings/build_mode.h"
 #include "../world_sync/buildings/build_sync.h"
+#include "../world_sync/buildings/demolish_hook.h"
 #include "../determinism/sim_patches.h"
 #include "../game/present_hook.h"
 #include "../lockstep/brush_tools.h"
@@ -302,3 +306,7 @@ bool Test_V189DesyncAndCrashFixes();
 bool Test_ChaosPropertyFuzz();
 bool SubTest_V1817_SaveDeltaAndSteamP2PBulk();
 bool Test_V1817_ForkliftJoinHubAndSaveDelta();
+bool Test_Wave2_BuildingDemolitionFixes();
+bool Test_Wave2_F1DeterminismAndPickModes();
+bool Test_Wave2_SettingsSyncAndCoMoveIn();
+bool Test_Wave2_InviteAndWorkerRelocateGuards();

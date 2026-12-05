@@ -11,6 +11,7 @@
 #include "../ui/ui_log.h"
 #include "../ui/lang.h"
 #include "../core/diag_log.h"
+#include "../core/plugin_conflict.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include <stdio.h>
@@ -1465,6 +1466,50 @@ static void ScanWorkshopFolderIntoCatalogLocked(const std::filesystem::path& fol
     }
 }
 
+static INIT_ONCE g_blockedPluginLogLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_blockedPluginLogLock;
+static std::vector<std::string> g_loggedBlockedPluginEvents;
+static constexpr size_t kMaxLoggedBlockedPluginEvents = 32;
+
+static void ResetBlockedPluginLogCache()
+{
+    TsmScopedCsLock lock(&g_blockedPluginLogLockOnce, &g_blockedPluginLogLock);
+    g_loggedBlockedPluginEvents.clear();
+}
+
+static void LogBlockedModSyncPluginOnce(const char* stage, const char* id)
+{
+    if (!stage || !stage[0] || !id || !id[0]) return;
+    const std::string key = std::string(stage) + ":" + id;
+    bool shouldLog = false;
+    {
+        TsmScopedCsLock lock(&g_blockedPluginLogLockOnce, &g_blockedPluginLogLock);
+        if (g_loggedBlockedPluginEvents.size() < kMaxLoggedBlockedPluginEvents) {
+            bool seen = false;
+            for (const auto& existing : g_loggedBlockedPluginEvents) {
+                if (_stricmp(existing.c_str(), key.c_str()) == 0) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                g_loggedBlockedPluginEvents.push_back(key);
+                shouldLog = true;
+            }
+        }
+    }
+    if (shouldLog) {
+        DiagLog_Printf("MOD_SYNC", "Filtered conflicting plugin '%s' (stage=%s)", id, stage);
+    }
+}
+
+static void LogBlockedModSyncPluginList(const char* stage, const std::vector<std::string>& ids)
+{
+    for (const auto& id : ids) {
+        LogBlockedModSyncPluginOnce(stage, id.c_str());
+    }
+}
+
 static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
 {
     LockMods();
@@ -1547,6 +1592,7 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
 
     // 3. Refresh TesmioLoader plugins (for transparent ini sync if any are enabled in tesmioloader.ini)
     g_plugins.clear();
+    std::vector<std::string> filteredCatalogIds;
     if (!g_pluginMgr && g_host && g_host->consume) {
         g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
     }
@@ -1556,6 +1602,10 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
             InternalPluginEntry pe = {};
             int locEn = 0, effEn = 0;
             if (g_pluginMgr->getInfo(i, pe.id, sizeof(pe.id), pe.iniPath, sizeof(pe.iniPath), &locEn, &effEn)) {
+                if (PluginConflict_IsBlockedPluginId(pe.id)) {
+                    filteredCatalogIds.emplace_back(pe.id);
+                    continue;
+                }
                 pe.localEnabled = (locEn != 0);
                 g_plugins.push_back(pe);
             }
@@ -1565,6 +1615,7 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
     DiagLog_Printf("MOD_SYNC", "Catalog refreshed (engineAuth=%d, ugcOnline=%d): %zu mod(s), %zu used in latest save",
                    g_engineMgrSeen ? 1 : 0, ugcOnline ? 1 : 0, g_mods.size(), g_lastSaveUsedIds.size());
     UnlockMods();
+    LogBlockedModSyncPluginList("catalog", filteredCatalogIds);
 }
 
 void ModSync_RefreshCatalog()
@@ -1929,6 +1980,7 @@ static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, s
 
 void ModSync_ResetCatalogForTest()
 {
+    ResetBlockedPluginLogCache();
     LockMods();
     g_mods.clear();
     g_lastSaveUsedIds.clear();
@@ -2638,12 +2690,18 @@ struct PluginPayload {
     std::vector<BYTE>   data;
 };
 
-static void CollectPluginPayloads(std::string& outEnabledCsv, std::vector<PluginPayload>& outPayloads)
+static void CollectPluginPayloads(std::string& outEnabledCsv, std::vector<PluginPayload>& outPayloads,
+                                  std::vector<std::string>& outFilteredIds)
 {
     outEnabledCsv.clear();
     outPayloads.clear();
+    outFilteredIds.clear();
     for (const auto& pe : g_plugins) {
         if (!pe.localEnabled) continue;
+        if (PluginConflict_IsBlockedPluginId(pe.id)) {
+            outFilteredIds.emplace_back(pe.id);
+            continue;
+        }
         if (!outEnabledCsv.empty()) outEnabledCsv += ",";
         outEnabledCsv += pe.id;
 
@@ -2758,8 +2816,17 @@ static bool VerifyRequiredPluginsInstalled(const char* enabledCsv, char* missing
     const char* p = enabledCsv;
     for (;;) {
         const char* comma = strchr(p, ',');
-        const size_t tokLen = comma ? (size_t)(comma - p) : strlen(p);
-        std::string req(p, tokLen);
+        const char* tokStart = p;
+        const char* tokEnd = comma ? comma : (p + strlen(p));
+        while (tokStart < tokEnd && (*tokStart == ' ' || *tokStart == '\t')) ++tokStart;
+        while (tokEnd > tokStart && (tokEnd[-1] == ' ' || tokEnd[-1] == '\t')) --tokEnd;
+        std::string req(tokStart, static_cast<size_t>(tokEnd - tokStart));
+        if (PluginConflict_IsBlockedPluginId(req.c_str())) {
+            LogBlockedModSyncPluginOnce("required", req.c_str());
+            if (!comma) break;
+            p = comma + 1;
+            continue;
+        }
         bool found = false;
         for (const auto& inst : installedIds) {
             if (_stricmp(inst.c_str(), req.c_str()) == 0) {
@@ -2850,12 +2917,39 @@ static void ScheduleSessionWorkshopFilterLocked(const std::vector<uint64_t>& all
     UpdatePendingMainThreadWorkLocked();
 }
 
+static std::string FilterBlockedPluginsCsv(const std::string& csv, std::vector<std::string>* outFilteredIds)
+{
+    if (outFilteredIds) outFilteredIds->clear();
+    std::string out;
+    size_t start = 0;
+    while (start <= csv.size()) {
+        const size_t comma = csv.find(',', start);
+        size_t segStart = start;
+        size_t segEnd = (comma == std::string::npos) ? csv.size() : comma;
+        while (segStart < segEnd && (csv[segStart] == ' ' || csv[segStart] == '\t')) ++segStart;
+        while (segEnd > segStart && (csv[segEnd - 1] == ' ' || csv[segEnd - 1] == '\t')) --segEnd;
+        if (segEnd > segStart) {
+            const std::string tok = csv.substr(segStart, segEnd - segStart);
+            if (PluginConflict_IsBlockedPluginId(tok.c_str())) {
+                if (outFilteredIds) outFilteredIds->push_back(tok);
+            } else {
+                if (!out.empty()) out.push_back(',');
+                out.append(tok);
+            }
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
 static void ApplyPendingPluginOverrideOnMainThread()
 {
     bool doClear = false;
     bool doApply = false;
     std::string iniDir;
     std::string enabledCsv;
+    std::vector<std::string> filteredOverrideIds;
 
     LockMods();
     if (g_pendingPluginClear) {
@@ -2867,11 +2961,13 @@ static void ApplyPendingPluginOverrideOnMainThread()
     } else if (g_pendingPluginOverride && g_sessionFilterActive) {
         doApply = true;
         iniDir = g_pendingPluginIniDir;
-        enabledCsv = g_pendingPluginEnabledCsv;
+        enabledCsv = FilterBlockedPluginsCsv(g_pendingPluginEnabledCsv, &filteredOverrideIds);
         g_pendingPluginOverride = false;
     }
     UpdatePendingMainThreadWorkLocked();
     UnlockMods();
+
+    LogBlockedModSyncPluginList("override", filteredOverrideIds);
 
     if (!doClear && !doApply) return;
     if (!g_pluginMgr && g_host && g_host->consume) {
@@ -3127,9 +3223,11 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
 
     std::string enabledCsv;
     std::vector<PluginPayload> pluginPayloads;
-    CollectPluginPayloads(enabledCsv, pluginPayloads);
+    std::vector<std::string> filteredPayloadIds;
+    CollectPluginPayloads(enabledCsv, pluginPayloads, filteredPayloadIds);
     ModPackMode packMode = g_packMode;
     UnlockMods();
+    LogBlockedModSyncPluginList("payload", filteredPayloadIds);
 
     DiagLog_Printf("MOD_SYNC", "[HOST] Sending manifest: %zu host mod(s) (saveMods=%zu, packMode=%d), %zu plugin(s) [%s]",
                    hostWireMods.size(), saveIds.size(), (int)packMode, pluginPayloads.size(), enabledCsv.c_str());
@@ -3400,6 +3498,7 @@ void ModSync_EndSession()
         UpdatePendingMainThreadWorkLocked();
     }
     UnlockMods();
+    ResetBlockedPluginLogCache();
 
     if (!Determinism_WorldLoading()) {
         ModSync_RestoreSessionDlcMask(g_exeBase);

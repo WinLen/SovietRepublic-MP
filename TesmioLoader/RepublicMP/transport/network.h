@@ -56,7 +56,7 @@ static constexpr size_t NETWORK_ACK_DEFAULT_WINDOW_BYTES = (4u * 1024u * 1024u);
 bool NetworkSendFileAckPaced(SOCKET sock, const char* filePath,
                              NetworkProgressFn onProgress = nullptr, void* userData = nullptr,
                              volatile bool* cancelFlag = nullptr,
-                             size_t maxWindowBytes = NETWORK_ACK_DEFAULT_WINDOW_BYTES,
+                             size_t maxWindowBytes = 0,
                              DWORD ackTimeoutMs = 60000u);
 bool NetworkReceiveFileAckPaced(SOCKET sock, const char* outFilePath,
                                 NetworkProgressFn onProgress = nullptr, void* userData = nullptr,

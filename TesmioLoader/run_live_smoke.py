@@ -28,6 +28,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -535,6 +536,8 @@ PERFRND_VQ_RE = re.compile(r"PerfRnd:.*?\bVQ=(\d+)\(([\d.]+)ms\s+max=([\d.]+)\)"
 HELDFRAME_RE = re.compile(
     r"HeldFrame:.*?\bBeats=(\d+).*TickDebt=([\d.]+).*SubTickAlpha=([\d.]+).*Drawn=(\d+).*Fallbacks=(\d+)\s*\|\s*RestoreRefusals=(\d+)"
 )
+SOFTSYNC_IMM_RE = re.compile(r"SoftSync:.*?\bImmSweeps=(\d+)")
+CONFLICT_CLEAN_MARKER = "Plugin/DLL conflict check: clean (0 conflicts)"
 STATE_RE = re.compile(r"\bState=([A-Z0-9_]+)")
 SMOKE_DISC_RE = re.compile(r"\[SMOKE_DISCOVERY\]\s*(.*)")
 SMOKE_DISC_MODE_RE = re.compile(r"\bmode=(\d+)\b")
@@ -587,14 +590,18 @@ FORBIDDEN_PATTERNS = [
     ("NET_BULK_FAIL", re.compile(r"\[NET_BULK\].*\bok=0\b")),
     ("INVALID_ACK", re.compile(r"NETWORK:\s*invalid ACK")),
     ("PURCHASE_REFUSED", re.compile(r"PURCHASE:\s*refused")),
+    ("CONFLICT_DETECTED", re.compile(r"\[CONFLICT\]")),
+    ("WORLD_B32_SPAM", re.compile(r"SWITCH: world setting .* from \+0xB3[23]\b")),
 ]
 
 
-def scan_forbidden_lines(text: str, role: str) -> Optional[str]:
+def scan_forbidden_lines(text: str, role: str, allow_conflict: bool = False) -> Optional[str]:
     for line in text.splitlines():
         if "Desync='" in line and "Desync=''" not in line:
             return f"[{role}] Non-empty desync reported: {line.strip()}"
         for label, rx in FORBIDDEN_PATTERNS:
+            if allow_conflict and label == "CONFLICT_DETECTED":
+                continue
             if rx.search(line):
                 return f"[{role}] Forbidden {label} log line: {line.strip()}"
     return None
@@ -615,12 +622,17 @@ class RolePerfStats:
     alpha_pinned_samples: int = 0
     max_fallbacks: int = 0
     max_restore_refusals: int = 0
+    first_imm_sweeps: Optional[int] = None
+    last_imm_sweeps: Optional[int] = None
+    accum_imm_sweeps: int = 0
 
 
 @dataclass
 class SmokeState:
     host_in_game: bool = False
     client_in_game: bool = False
+    host_conflict_clean_seen: bool = False
+    client_conflict_clean_seen: bool = False
     join_elapsed_s: Optional[float] = None
     in_game_t0: Optional[float] = None
     start_tick: Optional[int] = None
@@ -840,8 +852,9 @@ def process_log_chunk(
     role: str,
     complete: str,
     strict_actions: bool,
+    allow_conflict: bool = False,
 ) -> Optional[str]:
-    bad = scan_forbidden_lines(complete, role)
+    bad = scan_forbidden_lines(complete, role, allow_conflict=allow_conflict)
     if bad:
         return bad
     if key not in ("HOST_DIAG", "CLI_DIAG", "HOST_LOAD"):
@@ -859,6 +872,11 @@ def process_log_chunk(
 
         if key not in ("HOST_DIAG", "CLI_DIAG"):
             continue
+        if CONFLICT_CLEAN_MARKER in line:
+            if key == "HOST_DIAG":
+                state.host_conflict_clean_seen = True
+            else:
+                state.client_conflict_clean_seen = True
         if UI_MIRROR_LINE_RE.search(line):
             continue
 
@@ -1067,6 +1085,16 @@ def _record_steady_perf_line(state: SmokeState, key: str, line: str) -> None:
         if restore_refusals > rp.max_restore_refusals:
             rp.max_restore_refusals = restore_refusals
 
+    m_imm = SOFTSYNC_IMM_RE.search(line)
+    if m_imm:
+        imm = int(m_imm.group(1))
+        if rp.first_imm_sweeps is None:
+            rp.first_imm_sweeps = imm
+        elif rp.last_imm_sweeps is not None and imm < rp.last_imm_sweeps:
+            rp.accum_imm_sweeps += max(0, rp.last_imm_sweeps - rp.first_imm_sweeps)
+            rp.first_imm_sweeps = imm
+        rp.last_imm_sweeps = imm
+
 
 def _role_held_deltas(rp: RolePerfStats) -> Tuple[float, int]:
     if (
@@ -1081,6 +1109,189 @@ def _role_held_deltas(rp: RolePerfStats) -> Tuple[float, int]:
     d_drawn = rp.accum_drawn + max(0, rp.last_drawn - rp.first_drawn)
     avg_fps = d_beats / (5.0 * max(1, rp.held_samples - 1))
     return avg_fps, d_drawn
+
+
+def _role_imm_sweeps_delta(rp: RolePerfStats) -> int:
+    if rp.first_imm_sweeps is None or rp.last_imm_sweeps is None:
+        return 0
+    return rp.accum_imm_sweeps + max(0, rp.last_imm_sweeps - rp.first_imm_sweeps)
+
+
+def evaluate_conflict_clean_gate(state: SmokeState, allow_client_conflict: bool = False) -> Optional[str]:
+    missing: List[str] = []
+    if not state.host_conflict_clean_seen:
+        missing.append("HOST")
+    if not allow_client_conflict and not state.client_conflict_clean_seen:
+        missing.append("CLIENT")
+    if missing:
+        return f"[CONFLICT_CHECK] Missing '{CONFLICT_CLEAN_MARKER}' in Diagnostics.log for: {', '.join(missing)}"
+    return None
+
+
+CONFLICT_PROBE_DUMMY_NAMES = ("multiplayer.dll", "RepublicMP_dup.dll")
+
+
+def cleanup_stale_conflict_probe_dlls(*plugin_dirs: Path) -> None:
+    for pdir in plugin_dirs:
+        for name in CONFLICT_PROBE_DUMMY_NAMES:
+            p = pdir / name
+            if p.exists():
+                p.unlink()
+
+
+@contextlib.contextmanager
+def stage_conflict_probe_dlls(plugin_dir: Path):
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    staged: List[Path] = []
+    try:
+        for name in CONFLICT_PROBE_DUMMY_NAMES:
+            p = plugin_dir / name
+            p.write_bytes(b"DUMMY_CONFLICT\r\n")
+            staged.append(p)
+        yield staged
+    finally:
+        errors: List[str] = []
+        for p in staged:
+            try:
+                if p.exists():
+                    p.unlink()
+                assert not p.exists(), f"Staged conflict DLL still exists after unlink: {p}"
+            except Exception as exc:
+                errors.append(f"{p}: {exc}")
+        if errors:
+            raise RuntimeError("Failed to clean up staged conflict DLLs: " + "; ".join(errors))
+
+
+def evaluate_conflict_probe_gate(host_diag: str, client_diag: str, client_tl: str) -> List[str]:
+    failures: List[str] = []
+    client_loader_checks = (
+        ("client_loader_blocked_multiplayer",
+         r'plugin\s+CONFLICT blocked "multiplayer\.dll" \(conflicting multiplayer plugin, ini_enabled=0\)'),
+        ("client_loader_blocked_dup",
+         r'plugin\s+CONFLICT blocked "RepublicMP_dup\.dll" \(duplicate RepublicMP DLL, ini_enabled=0\)'),
+        ("client_loader_1_loaded_2_blocked",
+         r'plugin\s+1 loaded \(2 conflict\(s\) blocked\)'),
+    )
+    for name, pat in client_loader_checks:
+        if not re.search(pat, client_tl, re.MULTILINE):
+            failures.append(f"CLIENT tesmioloader.log missing {name}")
+
+    client_diag_checks = (
+        ("client_diag_detected_2_blocked",
+         r'\[CONFLICT\]\s+Detected 2 conflicting DLL\(s\) \(loaded=0, blocked=2, disk=0\)'),
+        ("client_diag_banner_shown",
+         r'\[CONFLICT\]\s+Banner shown \(count=2, critical=0\)'),
+    )
+    for name, pat in client_diag_checks:
+        if not re.search(pat, client_diag, re.MULTILINE):
+            failures.append(f"CLIENT Diagnostics.log missing {name}")
+
+    if re.search(r'\[CONFLICT\].*\bloaded=[1-9]\d*', client_diag):
+        failures.append("CLIENT Diagnostics.log reported loaded > 0 in [CONFLICT]")
+    if re.search(r'(?i)\b(?:foreign_mp_loaded|duplicate_rmp_loaded)\b', client_diag):
+        failures.append("CLIENT Diagnostics.log reported loaded conflict kind")
+
+    if CONFLICT_CLEAN_MARKER not in host_diag:
+        failures.append(f"HOST Diagnostics.log missing '{CONFLICT_CLEAN_MARKER}'")
+    if re.search(r'\[CONFLICT\]', host_diag):
+        failures.append("HOST Diagnostics.log unexpectedly emitted [CONFLICT]")
+    if not re.search(r'\[MOD_SYNC\]\s+\[HOST\] Sending manifest: .* 0 plugin\(s\) \[\]', host_diag, re.MULTILINE):
+        failures.append("HOST Diagnostics.log missing ModSync 0 plugin(s) [] manifest")
+    if not re.search(r'\[MOD_SYNC\]\s+\[HOST\] Pre-save mod handshake complete', host_diag, re.MULTILINE):
+        failures.append("HOST Diagnostics.log missing Pre-save mod handshake complete")
+    return failures
+
+
+def evaluate_v1818_markers(
+    profile: str,
+    conflict_probe: bool,
+    host_diag: str,
+    client_diag: str,
+    client_tl: str = "",
+    require_state_hash: bool = True,
+    host_tl: str = "",
+) -> List[str]:
+    if conflict_probe:
+        return evaluate_conflict_probe_gate(host_diag, client_diag, client_tl)
+
+    failures: List[str] = []
+    if profile not in ("full", "one_state", "lifecycle"):
+        return failures
+
+    common_diag_checks = [
+        ("sim_patches_install_hooks",
+         r'SIM_PATCHES:\s+late hook 1, relays 1 \(stepCalls=40 incl\. 0x32C1DE, render world 0x4A8D15,.*tool stubs 1 \(187 calls incl\. 0x33337A\)'),
+        ("sim_patches_28_applied",
+         r'SIM_PATCHES:\s+28 applied \(.*farm speed gate 0x69BF35\)'),
+        ("sim_patches_vis_norm",
+         r'SIM_PATCHES:\s+normalized building visibility \(count=[1-9]\d*, reset=\d+\)'),
+    ]
+    if require_state_hash:
+        common_diag_checks.append((
+            "state_hash_util_filter",
+            r'\[STATE_HASH\]\s+Transient utility filter active \(utilSkipped=[1-9]\d*, realStorage=[-\d.]+, blds=[1-9]\d*\)',
+        ))
+
+    for role, text in (("HOST", host_diag), ("CLIENT", client_diag)):
+        for name, pat in common_diag_checks:
+            if not re.search(pat, text, re.MULTILINE):
+                failures.append(f"{role} Diagnostics.log missing {name}")
+
+    if profile in ("full", "one_state"):
+        host_gameplay_checks = (
+            ("road_sync_saved_drag_guard",
+             r'ROAD_SYNC:\s+saved drag guard \(dragActive=1, activeMgrs=1, rejectedMgrs=0, primary=PEDESTRIAN\)'),
+            ("road_sync_drag_guard_restored",
+             r'ROAD_SYNC:\s+drag guard restored \(restoredMgrs=1, invalidated=0, endNodeRejected=0, dragActiveAfter=1\)'),
+            ("soft_sync_immediate_sweep",
+             r'SOFT_SYNC:\s+immediate sweep start \(blds=\d+, vehs=\d+, batches=\d+, fast=[01]\)'),
+            ("soft_sync_veh_pos_drift",
+             r'SOFT_SYNC:\s+tick \d+ in-transit drift \([^\)]*\bvehPos=1\b'),
+            ("sim_patches_det_disasters_skip",
+             r'SIM_PATCHES:\s+DetDisasters skipped on held frame \(skips=\d+, timer=[-\d.]+\)'),
+            ("smoke_f1_grid_snap_preserved",
+             r'\[SMOKE_F1\]\s+driftFixes=\+[1-9]\d*\s+gridSnapAfterRoad=1\s+nearSnapAfterRoad=1\s+wireframe=1\s+origRestored=1'),
+            ("smoke_co_movein_verified",
+             r'\[SMOKE_CO_MOVEIN\]\s+type=\S+\s+b00=(?:65|265)\s+restrict=0\s+progress=1\.00\s+citizens=[1-9]\d*\b'),
+            ("smoke_constr_guards_verified",
+             r'\[SMOKE_CONSTR\]\s+passiveBorderClamp=1\s+b00After=270\s+blueprintCitizens=0\s+inviteSubmitted=1\s+relocateSubmitted=1'),
+            ("smoke_cancel_demol_verified",
+             r'\[SMOKE_CANCEL_DEMOL\]\s+hookUi=1\s+dedup=1\s+eb1Masked=1\s+eb0Cap=1\s+timer=[\d.]+\s+tickDelta=0\s+restored=1'),
+            ("demolish_immediate_drain",
+             r'\[DEMOLISH\]\s+immediate boundary drain bld=0x[0-9A-Fa-f]+ timer=[\d.]+ drained=1'),
+            ("demolish_cancel_drain",
+             r'\[DEMOLISH\]\s+cancel-demolish boundary drain bld=0x[0-9A-Fa-f]+ drained=1'),
+        )
+        for name, pat in host_gameplay_checks:
+            if not re.search(pat, host_diag, re.MULTILINE):
+                failures.append(f"HOST Diagnostics.log missing {name}")
+
+        cli_catchup_pat = (
+            r'SOFT_SYNC:\s+active-path catch-up id=\d+ '
+            r'dist=(?:[5-9]\d|\d{3,})\.\dm -> step=(?:1[5-9]|2\d|30)\.\dm \(blended=\d+\)'
+        )
+        if not re.search(cli_catchup_pat, client_diag, re.MULTILINE):
+            failures.append("CLIENT Diagnostics.log missing soft_sync_active_path_catchup (>=50m)")
+        for name, pat in (
+            ("demolish_immediate_drain",
+             r'\[DEMOLISH\]\s+immediate boundary drain bld=0x[0-9A-Fa-f]+ timer=[\d.]+ drained=1'),
+            ("demolish_cancel_drain",
+             r'\[DEMOLISH\]\s+cancel-demolish boundary drain bld=0x[0-9A-Fa-f]+ drained=1'),
+        ):
+            if not re.search(pat, client_diag, re.MULTILINE):
+                failures.append(f"CLIENT Diagnostics.log missing {name}")
+
+        tl_checks = (
+            ("invite_citizens_under_constr_skipped", r'GAME CALL:\s+invite_citizens skipped \(not ready: progress=0\.00\b'),
+            ("worker_relocate_under_constr_rejected", r'building under construction or demolishing'),
+            ("demolish_idempotent_skip", r'\[DEMOLISH\]\s+idempotent_skip\s+bld=0x[0-9A-Fa-f]+'),
+        )
+        for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
+            for name, pat in tl_checks:
+                if not re.search(pat, tl_text, re.MULTILINE):
+                    failures.append(f"{role} tesmioloader.log missing {name}")
+
+    return failures
 
 
 def evaluate_perf_gates(state: SmokeState, in_game_s: float = 0.0) -> Tuple[List[str], str]:
@@ -1102,6 +1313,11 @@ def evaluate_perf_gates(state: SmokeState, in_game_s: float = 0.0) -> Tuple[List
             failures.append(f"{rname} HeldFrame max_fallbacks={rp.max_fallbacks} > 0")
         if rp.max_restore_refusals > 0:
             failures.append(f"{rname} HeldFrame max_restore_refusals={rp.max_restore_refusals} > 0")
+        d_imm_sweeps = _role_imm_sweeps_delta(rp)
+        cum_ticks = state.cumulative_ticks()
+        max_imm = 40 if cum_ticks == 0 else max(6, min(40, int(0.45 * (cum_ticks / 60.0)) + 2))
+        if d_imm_sweeps > max_imm:
+            failures.append(f"{rname} SoftSync steady-state dImmSweeps={d_imm_sweeps} > {max_imm}")
 
         avg_fps, d_drawn = _role_held_deltas(rp)
         if rp.held_samples >= 4:
@@ -1119,7 +1335,7 @@ def evaluate_perf_gates(state: SmokeState, in_game_s: float = 0.0) -> Tuple[List
         role_summaries.append(
             f"{rname}({extra}VQ={rp.max_vq_count}/{rp.max_vq_ms:.2f}ms[n={rp.vq_samples}],"
             f"Held[n={rp.held_samples},fps={avg_fps:.1f},dDrawn={d_drawn},"
-            f"pin={rp.alpha_pinned_samples}/{rp.held_samples},fb={rp.max_fallbacks},rr={rp.max_restore_refusals}])"
+            f"pin={rp.alpha_pinned_samples}/{rp.held_samples},fb={rp.max_fallbacks},rr={rp.max_restore_refusals},imm={d_imm_sweeps}])"
         )
 
     if state.max_behind > 16:
@@ -1250,6 +1466,7 @@ def evaluate_shutdown_result(
     crash_log_roles: Sequence[str],
     drained_texts: Dict[str, str],
     timeout_s: float = 20.0,
+    allow_client_conflict: bool = False,
 ) -> Optional[str]:
     issues: List[str] = []
     for role in ("CLIENT", "HOST"):
@@ -1268,7 +1485,7 @@ def evaluate_shutdown_result(
         if not text:
             continue
         role = "HOST" if key.startswith("HOST") else "CLIENT"
-        bad = scan_forbidden_lines(text, role)
+        bad = scan_forbidden_lines(text, role, allow_conflict=(allow_client_conflict and role == "CLIENT"))
         if bad:
             issues.append(f"post-WM_CLOSE drain ({key}): {bad}")
     return "; ".join(issues) if issues else None
@@ -1416,6 +1633,17 @@ def required_steps_for_profile(
             ("CAPTURE_BLD_SWITCH", "HOST"),
             ("CAPTURE_VEH_SWITCH", "HOST"),
             ("CAPTURE_SETTING_DIFF", "HOST"),
+            ("UTILITY_TRANSIENT_HASH_INVARIANCE", "CLIENT"),
+            ("PED_CONCURRENT_DRAG_HOST", "HOST"),
+            ("PED_CONCURRENT_DRAG_PLACE", "CLIENT"),
+            ("SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT"),
+            ("DISASTER_HELD_FRAME_GUARD", "HOST"),
+            ("F1_WIREFRAME_GRID_SNAP_HOST", "HOST"),
+            ("CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST"),
+            ("CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST"),
+            ("CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST"),
+            ("PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST"),
+            ("PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST"),
         ])
     elif mode != 0:
         common.extend([
@@ -1451,6 +1679,18 @@ def required_steps_for_profile(
             ("TERRAIN_BRUSH_HOST", "HOST"),
             ("SAME_TICK_COLLISION_BURST", "HOST"),
             ("SAME_TICK_COLLISION_BURST", "CLIENT"),
+            ("UTILITY_TRANSIENT_HASH_INVARIANCE", "CLIENT"),
+            ("PED_CONCURRENT_DRAG_HOST", "HOST"),
+            ("PED_CONCURRENT_DRAG_PLACE", "CLIENT"),
+            ("SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT"),
+            ("MEASUREMENT_TOOL_ISOLATION", "HOST"),
+            ("DISASTER_HELD_FRAME_GUARD", "HOST"),
+            ("F1_WIREFRAME_GRID_SNAP_HOST", "HOST"),
+            ("CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST"),
+            ("CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST"),
+            ("CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST"),
+            ("PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST"),
+            ("PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST"),
         ])
         if mode != 0:
             common.extend([
@@ -1512,18 +1752,23 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
     if reconnect_enabled and not state.reconnect_done:
         return False
     effective_mode = state.runtime_mode if state.runtime_mode is not None else args.mode
+    req_steps = required_steps_for_profile(
+        args.profile, args.resync, args.lan_discovery, reconnect_enabled, effective_mode
+    )
     if actions_enabled:
         if any(st == "SUBMITTED" for st in state.act_states.values()):
             return False
-        if not any(st == "VERIFIED" for st in state.act_states.values()):
+        if req_steps and not any(st == "VERIFIED" for st in state.act_states.values()):
             return False
         if args.strict_actions:
-            for key in required_steps_for_profile(args.profile, args.resync, args.lan_discovery, reconnect_enabled, effective_mode):
+            for key in req_steps:
                 if state.act_states.get(key) != "VERIFIED":
                     return False
             for tag in required_parity_tags_for_profile(args.profile, args.resync, args.resync_count, reconnect_enabled):
                 if tag not in state.parity_verified_tags:
                     return False
+    if getattr(args, "conflict_probe", False) and "BASELINE" not in state.parity_verified_tags:
+        return False
     if args.resync:
         if state.resync_completed_count < args.resync_count:
             return False
@@ -1573,6 +1818,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-ram-drift-mb", type=float, default=512.0, help="Max PrivateUsage MB drift above 60s warmed baseline; 0 disables (default: 512.0)")
     parser.add_argument("--stall-timeout", type=float, default=45.0, help="Abort on unpaused Lockstep stall in seconds; 0 disables (default: 45.0)")
     parser.add_argument("--expect-autosave", action="store_true", help="Require COOP_META: saved and subsequent MatchedTick advancement with Desync=''")
+    parser.add_argument("--conflict-probe", action="store_true",
+                        help="Stage dummy conflicting DLLs in client/plugins to verify Loader & Conflict Guard E2E")
     return parser
 
 
@@ -1750,6 +1997,10 @@ def _self_test_forbidden_and_act() -> None:
         ("NET_BULK_FAIL", "[NET_BULK] dir=SEND transport=TCP bytes=100 ms=5 mbps=0.10 window=4194304 peakInFlight=100 winWaits=0(0ms) acks=0 chunks=1 ok=0 err=invalid_ack"),
         ("INVALID_ACK", "NETWORK: invalid ACK 99999 > sentTotal 1000"),
         ("PURCHASE_REFUSED", "PURCHASE: refused foreign depot"),
+        ("CONFLICT_DETECTED", "[2026-12-04] [CONFLICT] WARN [FOREIGN_MP_BLOCKED] file=multiplayer.dll"),
+        ("CONFLICT_DETECTED", "republicmp  [CONFLICT] WARN FOREIGN_MP_LOADED: multiplayer.dll"),
+        ("WORLD_B32_SPAM", "SWITCH: world setting (category 0x0), 1 word(s) from +0xB32: made"),
+        ("WORLD_B32_SPAM", "SWITCH: world setting (category 0x0), 1 byte(s) from +0xB33: made"),
     ]
     for expected_label, sample in positive_samples:
         hit = scan_forbidden_lines(sample, "HOST")
@@ -1757,6 +2008,7 @@ def _self_test_forbidden_and_act() -> None:
 
     clean_lines = "\n".join([
         "INIT:  Crash hooks installed: veh=1 uef=1 terminate=1 prevUef=00007FF0 tid=1234",
+        f"[2026-12-04] [INIT   ] {CONFLICT_CLEAN_MARKER}",
         "Lockstep: Tick=100 | MatchedTick=100 | Paused=0 | Speed=2 | Desync=''",
         "[NET_BULK] dir=SEND transport=TCP bytes=5000 ms=2 mbps=2.50 window=4194304 peakInFlight=5000 winWaits=0(0ms) acks=1 chunks=1 ok=1 err=none",
         "[SAVE_DELTA] manifest_recv role=HOST bytes=128 files=60 blocks=1000 blockSize=65536 parseOk=1 err=none ms=1",
@@ -1764,6 +2016,13 @@ def _self_test_forbidden_and_act() -> None:
     assert scan_forbidden_lines(clean_lines, "HOST") is None, "Clean boot/telemetry lines must not false-positive"
     desync_hit = scan_forbidden_lines("Lockstep: Tick=42 | MatchedTick=40 | Paused=0 | Speed=2 | Desync='tick 42 mismatch'", "HOST")
     assert desync_hit is not None and "desync" in desync_hit.lower()
+
+    st_clean = SmokeState()
+    assert evaluate_conflict_clean_gate(st_clean) is not None
+    assert process_log_chunk(st_clean, "HOST_DIAG", "HOST", f"[INIT   ] {CONFLICT_CLEAN_MARKER}\n", strict_actions=True) is None
+    assert evaluate_conflict_clean_gate(st_clean) is not None  # CLIENT still missing
+    assert process_log_chunk(st_clean, "CLI_DIAG", "CLIENT", f"[INIT   ] {CONFLICT_CLEAN_MARKER}\n", strict_actions=True) is None
+    assert evaluate_conflict_clean_gate(st_clean) is None
 
     st = SmokeState()
     err = process_log_chunk(
@@ -1969,6 +2228,30 @@ def _self_test_delta_perf_and_shutdown() -> None:
     pf_hf, _ = evaluate_perf_gates(st_hf, in_game_s=35.0)
     assert not pf_hf, f"Expected HeldFrame reset perf PASS, got {pf_hf}"
 
+    # SoftSync ImmSweeps steady-state regression gate (> 40 fails, <= 40 passes)
+    assert process_log_chunk(
+        st_hf, "HOST_DIAG", "HOST",
+        "SoftSync: Sent=10 | Applied=10 | ImmSweeps=2 | VehSynced=10 | Blended=0 | Snapped=0 | CargoFixed=0 | BldStorageFixed=0 | MaxDrift=0.10m (AllTime=0.10m)\n"
+        "SoftSync: Sent=80 | Applied=80 | ImmSweeps=65 | VehSynced=80 | Blended=0 | Snapped=0 | CargoFixed=0 | BldStorageFixed=0 | MaxDrift=0.10m (AllTime=0.10m)\n",
+        True,
+    ) is None
+    pf_imm, _ = evaluate_perf_gates(st_hf, in_game_s=35.0)
+    assert any("dImmSweeps=63 > 40" in f for f in pf_imm), f"Expected ImmSweeps regression FAIL, got {pf_imm}"
+
+    st_imm_short = SmokeState()
+    st_imm_short.host_in_game = True
+    st_imm_short.client_in_game = True
+    st_imm_short.start_tick = 100
+    st_imm_short.max_host_tick = 700
+    assert process_log_chunk(
+        st_imm_short, "HOST_DIAG", "HOST",
+        "SoftSync: Sent=10 | Applied=10 | ImmSweeps=1 | VehSynced=10 | Blended=0 | Snapped=0 | CargoFixed=0 | BldStorageFixed=0 | MaxDrift=0.10m (AllTime=0.10m)\n"
+        "SoftSync: Sent=20 | Applied=20 | ImmSweeps=10 | VehSynced=20 | Blended=0 | Snapped=0 | CargoFixed=0 | BldStorageFixed=0 | MaxDrift=0.10m (AllTime=0.10m)\n",
+        True,
+    ) is None
+    pf_imm_short, _ = evaluate_perf_gates(st_imm_short, in_game_s=35.0)
+    assert any("dImmSweeps=9 > 6" in f for f in pf_imm_short), f"Expected scaled short-run ImmSweeps FAIL, got {pf_imm_short}"
+
     # Shutdown evaluation
     assert evaluate_shutdown_result({"CLIENT": (0, False), "HOST": (0, False)}, [], {"HOST_DIAG": "clean\n"}) is None
     err_rc = evaluate_shutdown_result({"CLIENT": (0xC0000005, False), "HOST": (0, False)}, [], {})
@@ -1985,12 +2268,156 @@ def _self_test_delta_perf_and_shutdown() -> None:
     assert err_drain is not None and "CRASH_CATEGORY" in err_drain
 
 
+def _self_test_v1818_gates() -> None:
+    clean_host_diag = "\n".join([
+        f"[2026-12-04] [INIT   ] {CONFLICT_CLEAN_MARKER}",
+        "[MOD_SYNC] [HOST] Sending manifest: 0 host mod(s) (saveMods=0, packMode=0), 0 plugin(s) []",
+        "[MOD_SYNC] [HOST] Pre-save mod handshake complete: 0 active session mods enabled",
+    ])
+    good_cli_loader = "\n".join([
+        'plugin   CONFLICT blocked "multiplayer.dll" (conflicting multiplayer plugin, ini_enabled=0) at C:\\c\\multiplayer.dll',
+        'plugin   CONFLICT blocked "RepublicMP_dup.dll" (duplicate RepublicMP DLL, ini_enabled=0) at C:\\c\\RepublicMP_dup.dll',
+        "plugin   1 loaded (2 conflict(s) blocked)",
+    ])
+    good_cli_diag = "\n".join([
+        "[2026-12-04] [CONFLICT] Detected 2 conflicting DLL(s) (loaded=0, blocked=2, disk=0)",
+        "[2026-12-04] [CONFLICT] Banner shown (count=2, critical=0)",
+    ])
+
+    # 1. test_conflict_probe_gate_pass
+    assert evaluate_conflict_probe_gate(clean_host_diag, good_cli_diag, good_cli_loader) == []
+
+    # 2. test_conflict_probe_gate_rejects_loaded_nonzero
+    bad_loaded_diag = good_cli_diag.replace("loaded=0, blocked=2", "loaded=1, blocked=1")
+    fails_loaded = evaluate_conflict_probe_gate(clean_host_diag, bad_loaded_diag, good_cli_loader)
+    assert fails_loaded and any("loaded" in f for f in fails_loaded)
+
+    # 3. test_conflict_probe_gate_rejects_missing_dup_block
+    missing_dup_loader = "\n".join([
+        'plugin   CONFLICT blocked "multiplayer.dll" (conflicting multiplayer plugin, ini_enabled=0) at C:\\c\\multiplayer.dll',
+        "plugin   1 loaded (1 conflict(s) blocked)",
+    ])
+    fails_dup = evaluate_conflict_probe_gate(clean_host_diag, good_cli_diag, missing_dup_loader)
+    assert fails_dup and any("dup" in f or "2_blocked" in f for f in fails_dup)
+
+    # 4. test_conflict_probe_forbidden_keeps_crashes_active
+    assert scan_forbidden_lines("[CONFLICT] Detected 2 conflicting DLL(s)\n", "CLIENT", allow_conflict=True) is None
+    assert scan_forbidden_lines("[CONFLICT] Detected 1 conflicting DLL(s)\n", "HOST", allow_conflict=False) is not None
+    assert scan_forbidden_lines("[VEH] EXCEPTION 0xC0000005\n", "CLIENT", allow_conflict=True) is not None
+    assert scan_forbidden_lines("SEH fault 0xC0000005\n", "CLIENT", allow_conflict=True) is not None
+
+    # 5. test_conflict_probe_staging_cleanup_finally
+    with tempfile.TemporaryDirectory() as tmpd:
+        pdir = Path(tmpd) / "plugins"
+        raised = False
+        try:
+            with stage_conflict_probe_dlls(pdir):
+                assert (pdir / "multiplayer.dll").is_file()
+                assert (pdir / "RepublicMP_dup.dll").is_file()
+                raise RuntimeError("simulated_inner_failure")
+        except RuntimeError as exc:
+            assert "simulated_inner_failure" in str(exc)
+            raised = True
+        assert raised
+        assert not (pdir / "multiplayer.dll").exists()
+        assert not (pdir / "RepublicMP_dup.dll").exists()
+
+    # 6. test_v1818_markers_full_pass
+    full_host_diag = "\n".join([
+        "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
+        "SIM_PATCHES: 28 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35)",
+        "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
+        "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
+        "ROAD_SYNC: saved drag guard (dragActive=1, activeMgrs=1, rejectedMgrs=0, primary=PEDESTRIAN)",
+        "ROAD_SYNC: drag guard restored (restoredMgrs=1, invalidated=0, endNodeRejected=0, dragActiveAfter=1)",
+        "SOFT_SYNC: immediate sweep start (blds=84, vehs=45, batches=8, fast=0)",
+        "SOFT_SYNC: tick 480 in-transit drift (bldSoft=0 conSoft=0 vehLogic=0 vehPos=1 citSoft=0 money=0)",
+        "SIM_PATCHES: DetDisasters skipped on held frame (skips=1, timer=-0.001)",
+        "[SMOKE_F1] driftFixes=+1 gridSnapAfterRoad=1 nearSnapAfterRoad=1 wireframe=1 origRestored=1",
+        "[SMOKE_CO_MOVEIN] type=civ_dedina2a b00=65 restrict=0 progress=1.00 citizens=6 hasSoviet=1",
+        "[SMOKE_CONSTR] passiveBorderClamp=1 b00After=270 blueprintCitizens=0 inviteSubmitted=1 relocateSubmitted=1",
+        "[SMOKE_CANCEL_DEMOL] hookUi=1 dedup=1 eb1Masked=1 eb0Cap=1 timer=7.00 tickDelta=0 restored=1",
+        "[DEMOLISH] immediate boundary drain bld=0x12345678 timer=12.10 drained=1",
+        "[DEMOLISH] cancel-demolish boundary drain bld=0x12345678 drained=1",
+    ])
+    full_cli_diag = "\n".join([
+        "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
+        "SIM_PATCHES: 28 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35)",
+        "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
+        "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
+        "SOFT_SYNC: active-path catch-up id=7 dist=72.0m -> step=30.0m (blended=1)",
+        "[DEMOLISH] immediate boundary drain bld=0x87654321 timer=12.10 drained=1",
+        "[DEMOLISH] cancel-demolish boundary drain bld=0x87654321 drained=1",
+    ])
+    full_tl_lines = "\n".join([
+        "republicmp  GAME CALL: invite_citizens skipped (not ready: progress=0.00 demol=0)",
+        "republicmp  ROUTE: worker relocate (this PC): building under construction or demolishing",
+        "republicmp  [DEMOLISH] idempotent_skip bld=0x12345678 at (10.00,20.00,30.00) category=14 (+0xEA8=1)",
+    ])
+    assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines) == []
+
+    # 7. test_v1818_markers_rejects_missing_catchup_or_sub50m
+    sub50_cli = full_cli_diag.replace("dist=72.0m", "dist=32.0m")
+    fails_sub50 = evaluate_v1818_markers("full", False, full_host_diag, sub50_cli, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_sub50 and any("soft_sync_active_path_catchup" in f for f in fails_sub50)
+    no_catchup_cli = "\n".join(l for l in full_cli_diag.splitlines() if "active-path catch-up" not in l)
+    fails_no_cu = evaluate_v1818_markers("full", False, full_host_diag, no_catchup_cli, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_no_cu and any("soft_sync_active_path_catchup" in f for f in fails_no_cu)
+
+    # 8. test_v1818_markers_rejects_missing_vis_norm_or_disaster_skip
+    no_vis_host = "\n".join(l for l in full_host_diag.splitlines() if "normalized building visibility" not in l)
+    fails_vis = evaluate_v1818_markers("full", False, no_vis_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_vis and any("sim_patches_vis_norm" in f for f in fails_vis)
+    no_dis_host = "\n".join(l for l in full_host_diag.splitlines() if "DetDisasters skipped" not in l)
+    fails_dis = evaluate_v1818_markers("full", False, no_dis_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_dis and any("sim_patches_det_disasters_skip" in f for f in fails_dis)
+
+    # 8b. test_v1818_markers_rejects_missing_render_world_f1_or_demolish_drain_or_wave2
+    no_rw_host = full_host_diag.replace("render world 0x4A8D15, ", "")
+    fails_rw = evaluate_v1818_markers("full", False, no_rw_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_rw and any("sim_patches_install_hooks" in f for f in fails_rw)
+    bad_f1_host = full_host_diag.replace("driftFixes=+1", "driftFixes=+0")
+    fails_f1 = evaluate_v1818_markers("full", False, bad_f1_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_f1 and any("smoke_f1_grid_snap_preserved" in f for f in fails_f1)
+    bad_drain_cli = full_cli_diag.replace("timer=12.10 drained=1", "timer=12.10 drained=0")
+    fails_drain = evaluate_v1818_markers("full", False, full_host_diag, bad_drain_cli, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_drain and any("demolish_immediate_drain" in f for f in fails_drain)
+    no_idem_cli_tl = full_tl_lines.replace("idempotent_skip", "other")
+    fails_idem = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_idem_cli_tl, host_tl=full_tl_lines)
+    assert fails_idem and any("CLIENT tesmioloader.log missing demolish_idempotent_skip" in f for f in fails_idem)
+    no_cancel_host = full_host_diag.replace("cancel-demolish boundary drain", "other")
+    fails_cancel = evaluate_v1818_markers("full", False, no_cancel_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_cancel and any("demolish_cancel_drain" in f for f in fails_cancel)
+
+    # 9. test_required_steps_include_v1818_pillars
+    req_full = required_steps_for_profile("full", resync=False, mode=1)
+    req_one = required_steps_for_profile("one_state", resync=False, mode=0)
+    for step in (
+        ("UTILITY_TRANSIENT_HASH_INVARIANCE", "CLIENT"),
+        ("PED_CONCURRENT_DRAG_HOST", "HOST"),
+        ("PED_CONCURRENT_DRAG_PLACE", "CLIENT"),
+        ("SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT"),
+        ("DISASTER_HELD_FRAME_GUARD", "HOST"),
+        ("F1_WIREFRAME_GRID_SNAP_HOST", "HOST"),
+        ("CO_RESIDENTIAL_AUTO_MOVEIN_COMPLETE", "HOST"),
+        ("CO_RESIDENTIAL_GET_CITIZENS_B00", "HOST"),
+        ("CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST"),
+        ("PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST"),
+        ("PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST"),
+    ):
+        assert step in req_full, f"Missing {step} in full"
+        assert step in req_one, f"Missing {step} in one_state"
+    assert ("MEASUREMENT_TOOL_ISOLATION", "HOST") in req_full
+    assert ("MEASUREMENT_TOOL_ISOLATION", "HOST") not in req_one
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         _self_test_forbidden_and_act()
         _self_test_parity_and_profiles()
         _self_test_delta_perf_and_shutdown()
+        _self_test_v1818_gates()
     print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity & shutdown gate checks PASSED.", flush=True)
     return 0
 
@@ -2025,6 +2452,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     normalize_coop_save_bank(host_dir, clear_client_backup=False)
     normalize_coop_save_bank(client_dir, clear_client_backup=cold_first_join)
+
+    cleanup_stale_conflict_probe_dlls(host_dir / "plugins")
+    if not args.conflict_probe:
+        cleanup_stale_conflict_probe_dlls(client_dir / "plugins")
 
     if not args.no_sync:
         sync_testbed_binaries(repo_root, host_dir, client_dir)
@@ -2122,280 +2553,319 @@ def main(argv: Optional[List[str]] = None) -> int:
     failure_reason: Optional[str] = None
     dump_diag_tails = False
 
-    try:
-        host_pi = launch_game_process(host_dir / "SOVIET64.exe", host_dir, host_env)
-        time.sleep(1.5)
-        client_pi = launch_game_process(client_dir / "SOVIET64.exe", client_dir, client_env)
-        print(f"[PROC] Launched HOST pid={host_pi.dwProcessId} and CLIENT pid={client_pi.dwProcessId}", flush=True)
-        if input_driver is not None:
-            input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
-            input_driver.start()
-        deadline = t0 + float(args.timeout)
-        while time.monotonic() < deadline:
-            h_rc = get_process_exit_code(host_pi.hProcess)
-            c_rc = get_process_exit_code(client_pi.hProcess) if client_pi is not None else None
-            if h_rc is not None:
-                failure_reason = f"HOST exited prematurely with code {h_rc}"
-                break
-            if c_rc is not None and not state.reconnect_in_progress:
-                failure_reason = f"CLIENT exited prematurely with code {c_rc}"
-                break
-
-            for d, role in ((host_dir, "HOST"), (client_dir, "CLIENT")):
-                if (d / "RepublicMP_LastCrash.log").is_file():
-                    failure_reason = f"[{role}] RepublicMP_LastCrash.log appeared during smoke run!"
+    stage_ctx = stage_conflict_probe_dlls(client_dir / "plugins") if args.conflict_probe else contextlib.nullcontext()
+    with stage_ctx:
+        try:
+            host_pi = launch_game_process(host_dir / "SOVIET64.exe", host_dir, host_env)
+            time.sleep(1.5)
+            client_pi = launch_game_process(client_dir / "SOVIET64.exe", client_dir, client_env)
+            print(f"[PROC] Launched HOST pid={host_pi.dwProcessId} and CLIENT pid={client_pi.dwProcessId}", flush=True)
+            if input_driver is not None:
+                input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
+                input_driver.start()
+            deadline = t0 + float(args.timeout)
+            while time.monotonic() < deadline:
+                h_rc = get_process_exit_code(host_pi.hProcess)
+                c_rc = get_process_exit_code(client_pi.hProcess) if client_pi is not None else None
+                if h_rc is not None:
+                    failure_reason = f"HOST exited prematurely with code {h_rc}"
                     break
-            if failure_reason:
-                break
-
-            for key, path in logs.items():
-                chunk, offsets[key] = read_appended_text(path, offsets[key])
-                if not chunk:
-                    continue
-                combined = partials[key] + chunk
-                last_nl = combined.rfind("\n")
-                if last_nl < 0:
-                    partials[key] = combined
-                    continue
-                complete = combined[:last_nl + 1]
-                partials[key] = combined[last_nl + 1:]
-
-                role = "HOST" if key.startswith("HOST") else "CLIENT"
-                err = process_log_chunk(state, key, role, complete, args.strict_actions)
-                if err:
-                    failure_reason = err
+                if c_rc is not None and not state.reconnect_in_progress:
+                    failure_reason = f"CLIENT exited prematurely with code {c_rc}"
                     break
-            if failure_reason:
-                break
 
-            now_mono = time.monotonic()
-            if state.host_in_game and state.client_in_game and not state.base_stats_captured:
-                state.base_stats_captured = True
-                state.in_game_t0 = now_mono
-                state.join_elapsed_s = now_mono - t0
-                state.last_progress_time = now_mono
-                last_sample_time = now_mono
-                state.host_base = sample_process_stats(host_pi.hProcess)
-                state.client_base = sample_process_stats(client_pi.hProcess)
-                if state.start_tick is None:
-                    state.start_tick = state.max_host_tick
-                print(
-                    f"[JOIN] Both Host & Client IN_GAME in {state.join_elapsed_s:.1f}s "
-                    f"(startTick={state.start_tick}, hostHandles={_fmt_stat_int(state.host_base[0])}, "
-                    f"cliHandles={_fmt_stat_int(state.client_base[0])})",
-                    flush=True,
-                )
-                if csv_writer is not None and csv_file is not None:
-                    write_csv_sample(csv_writer, csv_file, state.join_elapsed_s, state, state.host_base, state.client_base)
-
-            if (
-                args.reconnect_at > 0
-                and state.base_stats_captured
-                and not state.reconnect_done
-                and not state.reconnect_in_progress
-                and not state.resync_in_progress
-                and state.cumulative_ticks() >= args.reconnect_at
-                and client_pi is not None
-            ):
-                print(f"[RECONNECT] Dropping CLIENT at cumTick={state.cumulative_ticks()} ...", flush=True)
-                state.reconnect_in_progress = True
-                state.client_in_game = False
-                if input_driver is not None:
-                    input_driver.set_pids(host_pi.dwProcessId, None)
-                new_cli_pi, reconn_err = perform_client_reconnect(client_dir, client_pi, client_env, logs, offsets, partials)
-                client_pi = new_cli_pi
-                if reconn_err or client_pi is None:
-                    failure_reason = reconn_err or "Reconnect failed to relaunch CLIENT"
-                    break
-                if input_driver is not None:
-                    input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
-                state.last_progress_time = time.monotonic()
-
-            if state.base_stats_captured and args.stall_timeout > 0.0:
-                if state.resync_in_progress or state.reconnect_in_progress or state.last_paused != 0:
-                    state.last_progress_time = now_mono
-                else:
-                    stalled_s = now_mono - state.last_progress_time
-                    if stalled_s > args.stall_timeout:
-                        failure_reason = (
-                            f"Lockstep stall: no tick progress for {stalled_s:.1f}s "
-                            f"(cumTicks={state.cumulative_ticks()}, hostTick={state.max_host_tick}, "
-                            f"matchedTick={state.max_matched_tick}, paused={state.last_paused}, speed={state.last_speed})"
-                        )
-                        dump_diag_tails = True
+                for d, role in ((host_dir, "HOST"), (client_dir, "CLIENT")):
+                    if (d / "RepublicMP_LastCrash.log").is_file():
+                        failure_reason = f"[{role}] RepublicMP_LastCrash.log appeared during smoke run!"
                         break
+                if failure_reason:
+                    break
 
-            just_warmed = False
-            if (
-                state.base_stats_captured
-                and not state.warmed_captured
-                and state.host_in_game
-                and state.client_in_game
-                and not state.resync_in_progress
-                and not state.reconnect_in_progress
-                and client_pi is not None
-                and state.in_game_t0 is not None
-                and (now_mono - state.in_game_t0) >= 60.0
-            ):
-                state.warmed_host = sample_process_stats(host_pi.hProcess)
-                state.warmed_client = sample_process_stats(client_pi.hProcess)
-                state.warmed_captured = True
-                just_warmed = True
-                print(
-                    f"[WARM] Warmed 60s baseline captured: "
-                    f"HOST(h={_fmt_stat_int(state.warmed_host[0])}, ws={_fmt_stat_float(state.warmed_host[1])}MB, "
-                    f"priv={_fmt_stat_float(state.warmed_host[2])}MB) | "
-                    f"CLIENT(h={_fmt_stat_int(state.warmed_client[0])}, ws={_fmt_stat_float(state.warmed_client[1])}MB, "
-                    f"priv={_fmt_stat_float(state.warmed_client[2])}MB)",
-                    flush=True,
-                )
+                for key, path in logs.items():
+                    chunk, offsets[key] = read_appended_text(path, offsets[key])
+                    if not chunk:
+                        continue
+                    combined = partials[key] + chunk
+                    last_nl = combined.rfind("\n")
+                    if last_nl < 0:
+                        partials[key] = combined
+                        continue
+                    complete = combined[:last_nl + 1]
+                    partials[key] = combined[last_nl + 1:]
 
-            if (
-                state.base_stats_captured
-                and state.host_in_game
-                and state.client_in_game
-                and not state.resync_in_progress
-                and not state.reconnect_in_progress
-                and client_pi is not None
-                and args.sample_interval > 0.0
-                and (now_mono - last_sample_time) >= args.sample_interval
-            ):
-                last_sample_time = now_mono
-                h_cur = state.warmed_host if just_warmed else sample_process_stats(host_pi.hProcess)
-                c_cur = state.warmed_client if just_warmed else sample_process_stats(client_pi.hProcess)
-                if csv_writer is not None and csv_file is not None:
-                    write_csv_sample(csv_writer, csv_file, now_mono - t0, state, h_cur, c_cur)
-                if state.warmed_captured and not just_warmed:
-                    leak = check_all_leaks(state, h_cur, c_cur, args.max_handle_drift, args.max_ram_drift_mb)
+                    role = "HOST" if key.startswith("HOST") else "CLIENT"
+                    err = process_log_chunk(
+                        state, key, role, complete, args.strict_actions,
+                        allow_conflict=(args.conflict_probe and role == "CLIENT"),
+                    )
+                    if err:
+                        failure_reason = err
+                        break
+                if failure_reason:
+                    break
+
+                now_mono = time.monotonic()
+                if state.host_in_game and state.client_in_game and not state.base_stats_captured:
+                    state.base_stats_captured = True
+                    state.in_game_t0 = now_mono
+                    state.join_elapsed_s = now_mono - t0
+                    state.last_progress_time = now_mono
+                    last_sample_time = now_mono
+                    state.host_base = sample_process_stats(host_pi.hProcess)
+                    state.client_base = sample_process_stats(client_pi.hProcess)
+                    if state.start_tick is None:
+                        state.start_tick = state.max_host_tick
+                    print(
+                        f"[JOIN] Both Host & Client IN_GAME in {state.join_elapsed_s:.1f}s "
+                        f"(startTick={state.start_tick}, hostHandles={_fmt_stat_int(state.host_base[0])}, "
+                        f"cliHandles={_fmt_stat_int(state.client_base[0])})",
+                        flush=True,
+                    )
+                    if csv_writer is not None and csv_file is not None:
+                        write_csv_sample(csv_writer, csv_file, state.join_elapsed_s, state, state.host_base, state.client_base)
+
+                if (
+                    args.reconnect_at > 0
+                    and state.base_stats_captured
+                    and not state.reconnect_done
+                    and not state.reconnect_in_progress
+                    and not state.resync_in_progress
+                    and state.cumulative_ticks() >= args.reconnect_at
+                    and client_pi is not None
+                ):
+                    print(f"[RECONNECT] Dropping CLIENT at cumTick={state.cumulative_ticks()} ...", flush=True)
+                    state.reconnect_in_progress = True
+                    state.client_in_game = False
+                    state.client_conflict_clean_seen = False
+                    if input_driver is not None:
+                        input_driver.set_pids(host_pi.dwProcessId, None)
+                    new_cli_pi, reconn_err = perform_client_reconnect(client_dir, client_pi, client_env, logs, offsets, partials)
+                    client_pi = new_cli_pi
+                    if reconn_err or client_pi is None:
+                        failure_reason = reconn_err or "Reconnect failed to relaunch CLIENT"
+                        break
+                    if input_driver is not None:
+                        input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
+                    state.last_progress_time = time.monotonic()
+
+                if state.base_stats_captured and args.stall_timeout > 0.0:
+                    if state.resync_in_progress or state.reconnect_in_progress or state.last_paused != 0:
+                        state.last_progress_time = now_mono
+                    else:
+                        stalled_s = now_mono - state.last_progress_time
+                        if stalled_s > args.stall_timeout:
+                            failure_reason = (
+                                f"Lockstep stall: no tick progress for {stalled_s:.1f}s "
+                                f"(cumTicks={state.cumulative_ticks()}, hostTick={state.max_host_tick}, "
+                                f"matchedTick={state.max_matched_tick}, paused={state.last_paused}, speed={state.last_speed})"
+                            )
+                            dump_diag_tails = True
+                            break
+
+                just_warmed = False
+                if (
+                    state.base_stats_captured
+                    and not state.warmed_captured
+                    and state.host_in_game
+                    and state.client_in_game
+                    and not state.resync_in_progress
+                    and not state.reconnect_in_progress
+                    and client_pi is not None
+                    and state.in_game_t0 is not None
+                    and (now_mono - state.in_game_t0) >= 60.0
+                ):
+                    state.warmed_host = sample_process_stats(host_pi.hProcess)
+                    state.warmed_client = sample_process_stats(client_pi.hProcess)
+                    state.warmed_captured = True
+                    just_warmed = True
+                    print(
+                        f"[WARM] Warmed 60s baseline captured: "
+                        f"HOST(h={_fmt_stat_int(state.warmed_host[0])}, ws={_fmt_stat_float(state.warmed_host[1])}MB, "
+                        f"priv={_fmt_stat_float(state.warmed_host[2])}MB) | "
+                        f"CLIENT(h={_fmt_stat_int(state.warmed_client[0])}, ws={_fmt_stat_float(state.warmed_client[1])}MB, "
+                        f"priv={_fmt_stat_float(state.warmed_client[2])}MB)",
+                        flush=True,
+                    )
+
+                if (
+                    state.base_stats_captured
+                    and state.host_in_game
+                    and state.client_in_game
+                    and not state.resync_in_progress
+                    and not state.reconnect_in_progress
+                    and client_pi is not None
+                    and args.sample_interval > 0.0
+                    and (now_mono - last_sample_time) >= args.sample_interval
+                ):
+                    last_sample_time = now_mono
+                    h_cur = state.warmed_host if just_warmed else sample_process_stats(host_pi.hProcess)
+                    c_cur = state.warmed_client if just_warmed else sample_process_stats(client_pi.hProcess)
+                    if csv_writer is not None and csv_file is not None:
+                        write_csv_sample(csv_writer, csv_file, now_mono - t0, state, h_cur, c_cur)
+                    if state.warmed_captured and not just_warmed:
+                        leak = check_all_leaks(state, h_cur, c_cur, args.max_handle_drift, args.max_ram_drift_mb)
+                        if leak:
+                            failure_reason = leak
+                            break
+
+                if all_completion_criteria_met(state, args, actions_enabled) and client_pi is not None:
+                    state.host_end = sample_process_stats(host_pi.hProcess)
+                    state.client_end = sample_process_stats(client_pi.hProcess)
+                    if csv_writer is not None and csv_file is not None:
+                        write_csv_sample(csv_writer, csv_file, now_mono - t0, state, state.host_end, state.client_end)
+                    leak = check_all_leaks(state, state.host_end, state.client_end, args.max_handle_drift, args.max_ram_drift_mb)
                     if leak:
                         failure_reason = leak
                         break
+                    in_game_s = (now_mono - state.in_game_t0) if state.in_game_t0 is not None else 0.0
+                    perf_failures, _perf_summary = evaluate_perf_gates(state, in_game_s=in_game_s)
+                    if args.strict_perf and perf_failures:
+                        failure_reason = "[PERF_GATES] " + "; ".join(perf_failures)
+                        dump_diag_tails = True
+                        break
+                    delta_failures, _delta_summary = evaluate_delta_gate(
+                        state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
+                    )
+                    if delta_failures:
+                        failure_reason = "[SAVE_DELTA_GATE] " + "; ".join(delta_failures)
+                        dump_diag_tails = True
+                        break
+                    conflict_err = evaluate_conflict_clean_gate(state, allow_client_conflict=args.conflict_probe)
+                    if conflict_err:
+                        failure_reason = conflict_err
+                        dump_diag_tails = True
+                        break
 
-            if all_completion_criteria_met(state, args, actions_enabled) and client_pi is not None:
-                state.host_end = sample_process_stats(host_pi.hProcess)
-                state.client_end = sample_process_stats(client_pi.hProcess)
-                if csv_writer is not None and csv_file is not None:
-                    write_csv_sample(csv_writer, csv_file, now_mono - t0, state, state.host_end, state.client_end)
-                leak = check_all_leaks(state, state.host_end, state.client_end, args.max_handle_drift, args.max_ram_drift_mb)
-                if leak:
-                    failure_reason = leak
-                    break
-                in_game_s = (now_mono - state.in_game_t0) if state.in_game_t0 is not None else 0.0
-                perf_failures, _perf_summary = evaluate_perf_gates(state, in_game_s=in_game_s)
-                if args.strict_perf and perf_failures:
-                    failure_reason = "[PERF_GATES] " + "; ".join(perf_failures)
-                    dump_diag_tails = True
-                    break
-                delta_failures, _delta_summary = evaluate_delta_gate(
-                    state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
-                )
-                if delta_failures:
-                    failure_reason = "[SAVE_DELTA_GATE] " + "; ".join(delta_failures)
-                    dump_diag_tails = True
-                    break
-                print(
-                    f"[PASS] Smoke target reached: cumTicks={state.cumulative_ticks()} "
-                    f"(phaseStart={state.start_tick} -> end={state.max_host_tick}, "
-                    f"matchedTick={state.max_matched_tick}, postResyncTicks={state.post_resync_ticks()}, "
-                    f"resyncs={state.resync_completed_count}, reconnected={int(state.reconnect_done)})",
-                    flush=True,
-                )
-                break
+                    def _read_diag_combined(p: Path) -> str:
+                        parts: List[str] = []
+                        pre = p.with_name(p.name + ".pre_reconnect")
+                        if pre.is_file():
+                            parts.append(pre.read_text(encoding="utf-8", errors="replace"))
+                        if p.is_file():
+                            parts.append(p.read_text(encoding="utf-8", errors="replace"))
+                        return "\n".join(parts)
 
-            time.sleep(0.4)
-        else:
-            pending_acts = [f"{s}({r})" for (s, r), st in sorted(state.act_states.items()) if st == "SUBMITTED"]
-            missing_acts = []
-            missing_parity = []
-            if actions_enabled and args.strict_actions:
-                eff_mode = state.runtime_mode if state.runtime_mode is not None else args.mode
-                req_steps = required_steps_for_profile(args.profile, args.resync, args.lan_discovery, args.reconnect_at > 0, eff_mode)
-                req_tags = required_parity_tags_for_profile(args.profile, args.resync, args.resync_count, args.reconnect_at > 0)
-                missing_acts = [f"{s}({r})" for s, r in req_steps if state.act_states.get((s, r)) != "VERIFIED"]
-                missing_parity = [t for t in req_tags if t not in state.parity_verified_tags]
-            failure_reason = (
-                f"Timed out after {args.timeout}s "
-                f"(hostInGame={state.host_in_game}, clientInGame={state.client_in_game}, "
-                f"mode={state.runtime_mode}, cumTicks={state.cumulative_ticks()}, startTick={state.start_tick}, "
-                f"maxHostTick={state.max_host_tick}, matchedTick={state.max_matched_tick}, "
-                f"resyncs={state.resync_completed_count}/{args.resync_count if args.resync else 0}, "
-                f"reconnDone={state.reconnect_done}, pendingActs={pending_acts}, "
-                f"missingActs={missing_acts}, missingParity={missing_parity})"
-            )
-            dump_diag_tails = True
-    finally:
-        if input_driver is not None:
-            input_driver.stop()
-        if csv_file is not None:
-            csv_file.close()
-        if client_pi is not None:
-            post_wm_close_to_pid(client_pi.dwProcessId)
-        if host_pi is not None:
-            post_wm_close_to_pid(host_pi.dwProcessId)
-        close_deadline = time.monotonic() + 20.0
-        shutdown_results: Dict[str, Tuple[Optional[int], bool]] = {}
-        for label, pi in (("CLIENT", client_pi), ("HOST", host_pi)):
-            if pi is None:
-                continue
-            rc_found: Optional[int] = None
-            timed_out = False
-            while time.monotonic() < close_deadline:
-                rc = get_process_exit_code(pi.hProcess)
-                if rc is not None:
-                    kernel32.WaitForSingleObject(pi.hProcess, 5000)
-                    rc_found = rc
-                    if rc == 0:
-                        print(f"[EXIT] {label} pid={pi.dwProcessId} closed cleanly (rc=0)", flush=True)
-                    else:
-                        print(f"[EXIT] {label} pid={pi.dwProcessId} exited with error (rc={rc}, 0x{rc & 0xFFFFFFFF:08X})", flush=True)
+                    host_diag_txt = _read_diag_combined(logs["HOST_DIAG"])
+                    cli_diag_txt = _read_diag_combined(logs["CLI_DIAG"])
+                    host_tl_txt = logs["HOST_LOAD"].read_text(encoding="utf-8", errors="replace") if logs["HOST_LOAD"].is_file() else ""
+                    cli_tl_txt = logs["CLI_LOAD"].read_text(encoding="utf-8", errors="replace") if logs["CLI_LOAD"].is_file() else ""
+                    marker_failures = evaluate_v1818_markers(
+                        args.profile,
+                        args.conflict_probe,
+                        host_diag_txt,
+                        cli_diag_txt,
+                        cli_tl_txt,
+                        require_state_hash=(args.ticks >= 60 or args.profile in ("full", "one_state")),
+                        host_tl=host_tl_txt,
+                    )
+                    if marker_failures:
+                        failure_reason = "[V1818_MARKERS] " + "; ".join(marker_failures)
+                        dump_diag_tails = True
+                        break
+                    print(
+                        f"[PASS] Smoke target reached: cumTicks={state.cumulative_ticks()} "
+                        f"(phaseStart={state.start_tick} -> end={state.max_host_tick}, "
+                        f"matchedTick={state.max_matched_tick}, postResyncTicks={state.post_resync_ticks()}, "
+                        f"resyncs={state.resync_completed_count}, reconnected={int(state.reconnect_done)})",
+                        flush=True,
+                    )
                     break
-                time.sleep(0.25)
+
+                time.sleep(0.4)
             else:
-                timed_out = True
-                kernel32.TerminateProcess(pi.hProcess, 1)
-                print(f"[WARN] {label} pid={pi.dwProcessId} did not exit cleanly within 20s after WM_CLOSE; terminated", flush=True)
-            shutdown_results[label] = (rc_found, timed_out)
-            kernel32.CloseHandle(pi.hProcess)
+                pending_acts = [f"{s}({r})" for (s, r), st in sorted(state.act_states.items()) if st == "SUBMITTED"]
+                missing_acts = []
+                missing_parity = []
+                if actions_enabled and args.strict_actions:
+                    eff_mode = state.runtime_mode if state.runtime_mode is not None else args.mode
+                    req_steps = required_steps_for_profile(args.profile, args.resync, args.lan_discovery, args.reconnect_at > 0, eff_mode)
+                    req_tags = required_parity_tags_for_profile(args.profile, args.resync, args.resync_count, args.reconnect_at > 0)
+                    missing_acts = [f"{s}({r})" for s, r in req_steps if state.act_states.get((s, r)) != "VERIFIED"]
+                    missing_parity = [t for t in req_tags if t not in state.parity_verified_tags]
+                failure_reason = (
+                    f"Timed out after {args.timeout}s "
+                    f"(hostInGame={state.host_in_game}, clientInGame={state.client_in_game}, "
+                    f"mode={state.runtime_mode}, cumTicks={state.cumulative_ticks()}, startTick={state.start_tick}, "
+                    f"maxHostTick={state.max_host_tick}, matchedTick={state.max_matched_tick}, "
+                    f"resyncs={state.resync_completed_count}/{args.resync_count if args.resync else 0}, "
+                    f"reconnDone={state.reconnect_done}, pendingActs={pending_acts}, "
+                    f"missingActs={missing_acts}, missingParity={missing_parity})"
+                )
+                dump_diag_tails = True
+        finally:
+            if input_driver is not None:
+                input_driver.stop()
+            if csv_file is not None:
+                csv_file.close()
+            if client_pi is not None:
+                post_wm_close_to_pid(client_pi.dwProcessId)
+            if host_pi is not None:
+                post_wm_close_to_pid(host_pi.dwProcessId)
+            close_deadline = time.monotonic() + 20.0
+            shutdown_results: Dict[str, Tuple[Optional[int], bool]] = {}
+            for label, pi in (("CLIENT", client_pi), ("HOST", host_pi)):
+                if pi is None:
+                    continue
+                rc_found: Optional[int] = None
+                timed_out = False
+                while time.monotonic() < close_deadline:
+                    rc = get_process_exit_code(pi.hProcess)
+                    if rc is not None:
+                        kernel32.WaitForSingleObject(pi.hProcess, 5000)
+                        rc_found = rc
+                        if rc == 0:
+                            print(f"[EXIT] {label} pid={pi.dwProcessId} closed cleanly (rc=0)", flush=True)
+                        else:
+                            print(f"[EXIT] {label} pid={pi.dwProcessId} exited with error (rc={rc}, 0x{rc & 0xFFFFFFFF:08X})", flush=True)
+                        break
+                    time.sleep(0.25)
+                else:
+                    timed_out = True
+                    kernel32.TerminateProcess(pi.hProcess, 1)
+                    print(f"[WARN] {label} pid={pi.dwProcessId} did not exit cleanly within 20s after WM_CLOSE; terminated", flush=True)
+                shutdown_results[label] = (rc_found, timed_out)
+                kernel32.CloseHandle(pi.hProcess)
 
-        drained_texts: Dict[str, str] = {}
-        for key, path in logs.items():
-            chunk, offsets[key] = read_appended_text(path, offsets[key])
-            drained_texts[key] = partials[key] + chunk
-            partials[key] = ""
-        post_exit_crash_roles = [
-            role for d, role in ((host_dir, "HOST"), (client_dir, "CLIENT"))
-            if (d / "RepublicMP_LastCrash.log").is_file()
-        ]
-        shutdown_err = evaluate_shutdown_result(
-            shutdown_results, post_exit_crash_roles, drained_texts, timeout_s=20.0
-        )
-        if shutdown_err:
+            drained_texts: Dict[str, str] = {}
+            for key, path in logs.items():
+                chunk, offsets[key] = read_appended_text(path, offsets[key])
+                drained_texts[key] = partials[key] + chunk
+                partials[key] = ""
+            post_exit_crash_roles = [
+                role for d, role in ((host_dir, "HOST"), (client_dir, "CLIENT"))
+                if (d / "RepublicMP_LastCrash.log").is_file()
+            ]
+            shutdown_err = evaluate_shutdown_result(
+                shutdown_results, post_exit_crash_roles, drained_texts, timeout_s=20.0,
+                allow_client_conflict=args.conflict_probe,
+            )
+            if shutdown_err:
+                if failure_reason:
+                    failure_reason = f"{failure_reason} | Shutdown: {shutdown_err}"
+                else:
+                    failure_reason = f"[SHUTDOWN] {shutdown_err}"
+
+            final_in_game_s = (time.monotonic() - state.in_game_t0) if state.in_game_t0 is not None else 0.0
+            _, perf_summary = evaluate_perf_gates(state, in_game_s=final_in_game_s)
+            _, delta_summary = evaluate_delta_gate(
+                state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
+            )
             if failure_reason:
-                failure_reason = f"{failure_reason} | Shutdown: {shutdown_err}"
-            else:
-                failure_reason = f"[SHUTDOWN] {shutdown_err}"
-
-        final_in_game_s = (time.monotonic() - state.in_game_t0) if state.in_game_t0 is not None else 0.0
-        _, perf_summary = evaluate_perf_gates(state, in_game_s=final_in_game_s)
-        _, delta_summary = evaluate_delta_gate(
-            state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
-        )
-        if failure_reason:
-            dump_diag_tails = True
-            archive_failure_bundle(
-                repo_root,
-                host_dir,
-                client_dir,
-                csv_path,
-                argv_list,
-                effective_seed,
-                failure_reason,
-                state=state,
-                perf_summary=perf_summary,
-                delta_summary=delta_summary,
-            )
-        if ephemeral_dir is not None and ephemeral_dir.exists():
-            shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                dump_diag_tails = True
+                archive_failure_bundle(
+                    repo_root,
+                    host_dir,
+                    client_dir,
+                    csv_path,
+                    argv_list,
+                    effective_seed,
+                    failure_reason,
+                    state=state,
+                    perf_summary=perf_summary,
+                    delta_summary=delta_summary,
+                )
+            if ephemeral_dir is not None and ephemeral_dir.exists():
+                shutil.rmtree(ephemeral_dir, ignore_errors=True)
 
     if dump_diag_tails:
         print_diag_tail(logs["HOST_DIAG"], "HOST_DIAG", 40)

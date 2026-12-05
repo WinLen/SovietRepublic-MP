@@ -6,6 +6,7 @@
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include "../world_sync/networks/road_sync.h"
+#include "../world_sync/vehicles/vehicle_soft_sync.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -368,7 +369,7 @@ bool SmokeProbe_FindBuildingTypeInMenu(const char* const* preferredNames, int na
     return false;
 }
 
-bool SmokeProbe_FindResidentialTypeInMenu(char* outName, size_t outCap)
+static bool FindResidentialTypeInMenuEx(bool pickSmallest, char* outName, size_t outCap)
 {
     if (!outName || outCap < 2u) return false;
     outName[0] = '\0';
@@ -377,8 +378,13 @@ bool SmokeProbe_FindResidentialTypeInMenu(char* outName, size_t outCap)
     if (!ReadMenuRange(&beg, &count)) return false;
 
     constexpr size_t kMenuStride = 0x2D0u;
-    float bestFlats = 1e9f;
-    char bestName[64] = {};
+    constexpr int kBldCatResidential = 2;
+    constexpr int kBldSubtypeDormHotel = 1;
+    const float minFlats = pickSmallest ? 2.0f : 6.0f;
+    float bestFlatsPreferred = 1e9f;
+    char bestNamePreferred[64] = {};
+    float bestFlatsFallback = 1e9f;
+    char bestNameFallback[64] = {};
     for (size_t i = 0; i < count; ++i) {
         const uintptr_t rec = beg + i * kMenuStride;
         char cand[64] = {};
@@ -386,22 +392,44 @@ bool SmokeProbe_FindResidentialTypeInMenu(char* outName, size_t outCap)
         cand[sizeof(cand) - 1u] = '\0';
         uintptr_t btype = 0;
         uintptr_t resSpec = 0;
+        int cat = -1;
+        int subtype = -1;
         float maxFlatsF = 0.0f;
         if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(rec + 0x48u), &btype) ||
             !IsPointerLikeX64(btype) ||
+            !SafeReadPod(reinterpret_cast<const int*>(btype + BLD_TYPE_CAT_OFF), &cat) ||
+            cat != kBldCatResidential ||
+            !SafeReadPod(reinterpret_cast<const int*>(btype + BLD_TYPE_SUBTYPE_OFF), &subtype) ||
+            subtype == kBldSubtypeDormHotel ||
             !SafeReadPod(reinterpret_cast<const uintptr_t*>(btype + BLD_TYPE_RES_SPEC_PTR_OFF), &resSpec) ||
             !IsPointerLikeX64(resSpec) ||
             !SafeReadPod(reinterpret_cast<const float*>(resSpec + RES_SPEC_MAX_FLATS_FLOAT_OFF), &maxFlatsF)) {
             continue;
         }
-        if (isfinite(maxFlatsF) && maxFlatsF >= 6.0f && maxFlatsF <= 250.0f && maxFlatsF < bestFlats) {
-            bestFlats = maxFlatsF;
-            strncpy_s(bestName, cand, _TRUNCATE);
+        if (!isfinite(maxFlatsF) || maxFlatsF < minFlats || maxFlatsF > 250.0f) continue;
+        if (!pickSmallest && maxFlatsF >= 14.0f && maxFlatsF < bestFlatsPreferred) {
+            bestFlatsPreferred = maxFlatsF;
+            strncpy_s(bestNamePreferred, cand, _TRUNCATE);
+        }
+        if (maxFlatsF < bestFlatsFallback) {
+            bestFlatsFallback = maxFlatsF;
+            strncpy_s(bestNameFallback, cand, _TRUNCATE);
         }
     }
-    if (!bestName[0]) return false;
-    strncpy_s(outName, outCap, bestName, _TRUNCATE);
+    const char* chosen = (!pickSmallest && bestNamePreferred[0]) ? bestNamePreferred : bestNameFallback;
+    if (!chosen[0]) return false;
+    strncpy_s(outName, outCap, chosen, _TRUNCATE);
     return true;
+}
+
+bool SmokeProbe_FindResidentialTypeInMenu(char* outName, size_t outCap)
+{
+    return FindResidentialTypeInMenuEx(false, outName, outCap);
+}
+
+bool SmokeProbe_FindSmallestResidentialTypeInMenu(char* outName, size_t outCap)
+{
+    return FindResidentialTypeInMenuEx(true, outName, outCap);
 }
 
 static bool IsPosClearInVec(const BYTE* vecAddr, float x, float z, float minClearSq)
@@ -643,12 +671,14 @@ bool SmokeProbe_FindOwnedBuildingForSetting(int stateOwner, float outPos[3], int
     return false;
 }
 
-static bool ReadBuildingFieldInVec(const BYTE* vecAddr, const float pos[3], int category,
-                                   unsigned offset, unsigned size, unsigned long long* outVal)
+static uintptr_t FindBuildingPtrInVec(const BYTE* vecAddr, const float pos[3], int category,
+                                      float maxDistXZ, float maxDistY)
 {
     uintptr_t beg = 0;
     size_t count = 0;
-    if (!ReadPtrVecSeh(vecAddr, &beg, &count)) return false;
+    if (!ReadPtrVecSeh(vecAddr, &beg, &count)) return 0;
+    uintptr_t best = 0;
+    float bestD2 = (maxDistXZ * maxDistXZ) * 2.0f + 1.0f;
     for (size_t i = 0; i < count; ++i) {
         uintptr_t bld = 0;
         float bpos[3] = {};
@@ -658,14 +688,58 @@ static bool ReadBuildingFieldInVec(const BYTE* vecAddr, const float pos[3], int 
             continue;
         }
         if (cat != category && category != -1) continue;
-        if (fabsf(bpos[0] - pos[0]) < 0.75f && fabsf(bpos[2] - pos[2]) < 0.75f) {
-            unsigned long long tmp = 0;
-            if (!SafeMemcpyPod(&tmp, reinterpret_cast<const void*>(bld + offset), size)) return false;
-            *outVal = tmp;
-            return true;
+        const float dx = fabsf(bpos[0] - pos[0]);
+        const float dz = fabsf(bpos[2] - pos[2]);
+        const float dy = fabsf(bpos[1] - pos[1]);
+        if (dx <= maxDistXZ && dz <= maxDistXZ && dy <= maxDistY) {
+            const float d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                best = bld;
+            }
         }
     }
-    return false;
+    return best;
+}
+
+unsigned long long SmokeProbe_FindBuildingPtrAtPos(const float pos[3], int category)
+{
+    if (!s_probeExeBase || !pos) return 0ULL;
+    uintptr_t bld = FindBuildingPtrInVec(s_probeExeBase + VEC_BUILDINGS_BEGIN_RVA, pos, category, 1.0f, 2.0f);
+    if (!bld) {
+        bld = FindBuildingPtrInVec(s_probeExeBase + VEC_CONSTRUCTIONS_BEGIN_RVA, pos, category, 1.0f, 2.0f);
+    }
+    return static_cast<unsigned long long>(bld);
+}
+
+bool SmokeProbe_ReadBuildingCitizenCount(unsigned long long bldPtr, int* outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!IsPointerLikeX64(static_cast<uintptr_t>(bldPtr))) return false;
+    uintptr_t cVec[2] = {};
+    if (!SafeMemcpyPod(cVec, reinterpret_cast<const void*>(static_cast<uintptr_t>(bldPtr) + BLD_CITIZENS_BEGIN_OFF),
+                       sizeof(cVec))) {
+        return false;
+    }
+    if (cVec[0] == 0 && cVec[1] == 0) return true;
+    if (!IsPointerLikeX64(cVec[0]) || cVec[1] < cVec[0] || ((cVec[1] - cVec[0]) % sizeof(uintptr_t)) != 0u) {
+        return false;
+    }
+    const size_t cnt = static_cast<size_t>((cVec[1] - cVec[0]) / sizeof(uintptr_t));
+    if (cnt > 4096u) return false;
+    if (outCount) *outCount = static_cast<int>(cnt);
+    return true;
+}
+
+static bool ReadBuildingFieldInVec(const BYTE* vecAddr, const float pos[3], int category,
+                                   unsigned offset, unsigned size, unsigned long long* outVal)
+{
+    const uintptr_t bld = FindBuildingPtrInVec(vecAddr, pos, category, 0.75f, 1e9f);
+    if (!bld) return false;
+    unsigned long long tmp = 0;
+    if (!SafeMemcpyPod(&tmp, reinterpret_cast<const void*>(bld + offset), size)) return false;
+    *outVal = tmp;
+    return true;
 }
 
 bool SmokeProbe_ReadBuildingFieldAtPos(const float pos[3], int category, unsigned offset,
@@ -785,4 +859,302 @@ bool SmokeProbe_ReadVehicleStopCount(unsigned long long vehPtr, unsigned* outCou
     if (n < 0) return false;
     *outCount = static_cast<unsigned>(n);
     return true;
+}
+
+static float ComputeMinBuildingDistXZ(uintptr_t bldBeg, size_t bldCount, float vx, float vz)
+{
+    if (bldCount == 0u) return 10000.0f;
+    float bestSq = 1e30f;
+    bool any = false;
+    for (size_t i = 0; i < bldCount; ++i) {
+        uintptr_t bld = 0;
+        float pos[3] = {};
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bldBeg + i * sizeof(uintptr_t)), &bld) ||
+            !IsPointerLikeX64(bld) ||
+            !SafeMemcpyPod(pos, reinterpret_cast<const void*>(bld + OBJ_POS_OFFSET), sizeof(pos)) ||
+            !isfinite(pos[0]) || !isfinite(pos[2])) {
+            continue;
+        }
+        const float dx = pos[0] - vx;
+        const float dz = pos[2] - vz;
+        const float d2 = dx * dx + dz * dz;
+        if (!any || d2 < bestSq) {
+            bestSq = d2;
+            any = true;
+        }
+    }
+    return any ? sqrtf(bestSq) : 10000.0f;
+}
+
+static bool IsMovingActivePathVehicleCandidate(const BYTE* world, uintptr_t vehPtr,
+                                               unsigned* outId, float outPos[3],
+                                               int* outCat, unsigned char* outRoadMode,
+                                               float* outSpeed)
+{
+    if (!world || !IsPointerLikeX64(vehPtr)) return false;
+    uintptr_t parentPtr = 0;
+    uintptr_t linkPtr = 0;
+    uintptr_t bayPtr = 0;
+    float speed = 0.0f;
+    unsigned vehId = 0u;
+    if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(vehPtr + VEH_PARENT_PTR_OFFSET), &parentPtr) ||
+        !SafeReadPod(reinterpret_cast<const uintptr_t*>(vehPtr + VEH_LINK_PTR_OFFSET), &linkPtr) ||
+        !SafeReadPod(reinterpret_cast<const uintptr_t*>(vehPtr + VEH_BAY_TARGET_BLD_OFFSET), &bayPtr) ||
+        !SafeReadPod(reinterpret_cast<const float*>(vehPtr + VEH_SPEED_OFFSET), &speed) ||
+        !SafeReadPod(reinterpret_cast<const unsigned*>(vehPtr + VEH_ID_OFFSET), &vehId) ||
+        !SafeMemcpyPod(outPos, reinterpret_cast<const void*>(vehPtr + VEH_POS_OFFSET), 12u)) {
+        return false;
+    }
+    if (parentPtr != 0u || linkPtr != 0u || bayPtr != 0u) return false;
+    if (!isfinite(speed) || speed <= 1.0f) return false;
+    if (!isfinite(outPos[0]) || !isfinite(outPos[2])) return false;
+
+    const BYTE* v = reinterpret_cast<const BYTE*>(vehPtr);
+    if (VehicleSoftSync_ResolveEffectiveBld(v) != nullptr) return false;
+    if (VehicleSoftSync_IsVehicleInSpaceFlightForTest(world, v)) return false;
+    if (VehicleSoftSync_IsRailSplinePositionManaged(v)) return false;
+    if (!VehicleSoftSync_HasActiveEnginePathForTest(v)) return false;
+
+    int cat = -1;
+    uintptr_t vehTypePtr = 0;
+    if (SafeReadPod(reinterpret_cast<const uintptr_t*>(vehPtr + VEH_TYPE_PTR_OFFSET), &vehTypePtr) &&
+        IsPointerLikeX64(vehTypePtr)) {
+        int readCat = -1;
+        if (SafeReadPod(reinterpret_cast<const int*>(vehTypePtr + VEH_TYPE_CATEGORY_OFFSET), &readCat)) {
+            cat = readCat;
+        }
+    }
+    unsigned char roadMode = 0u;
+    (void)SafeReadPod(reinterpret_cast<const unsigned char*>(vehPtr + VEH_IS_RAIL_FLAG_OFFSET), &roadMode);
+
+    if (outId) *outId = vehId;
+    if (outCat) *outCat = cat;
+    if (outRoadMode) *outRoadMode = roadMode;
+    if (outSpeed) *outSpeed = speed;
+    return true;
+}
+
+bool SmokeProbe_FindMovingActivePathVehicle(float minBldDistM, unsigned long long* outVehPtr,
+                                            unsigned* outVehId, float* outMinBldDist,
+                                            int* outCat, float* outSpeed)
+{
+    if (outVehPtr) *outVehPtr = 0ULL;
+    if (outVehId) *outVehId = 0u;
+    if (outMinBldDist) *outMinBldDist = 0.0f;
+    if (outCat) *outCat = -1;
+    if (outSpeed) *outSpeed = 0.0f;
+    if (!s_probeExeBase) return false;
+
+    uintptr_t vehBeg = 0;
+    size_t vehCount = 0;
+    if (!ReadPtrVecSeh(s_probeExeBase + VEC_VEHICLES_BEGIN_RVA, &vehBeg, &vehCount) || vehCount == 0u) {
+        return false;
+    }
+    uintptr_t bldBeg = 0;
+    size_t bldCount = 0;
+    if (!ReadPtrVecSeh(s_probeExeBase + VEC_BUILDINGS_BEGIN_RVA, &bldBeg, &bldCount)) {
+        bldBeg = 0;
+        bldCount = 0u;
+    }
+
+    const BYTE* world = s_probeExeBase + WORLD_RVA;
+    bool found = false;
+    bool bestIsRoad = false;
+    float bestMinDist = -1.0f;
+    uintptr_t bestPtr = 0;
+    unsigned bestId = 0u;
+    int bestCat = -1;
+    float bestSpeed = 0.0f;
+    for (size_t i = 0; i < vehCount; ++i) {
+        uintptr_t vehPtr = 0;
+        unsigned vehId = 0u;
+        float pos[3] = {};
+        int cat = -1;
+        unsigned char roadMode = 0u;
+        float speed = 0.0f;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(vehBeg + i * sizeof(uintptr_t)), &vehPtr) ||
+            !IsMovingActivePathVehicleCandidate(world, vehPtr, &vehId, pos, &cat, &roadMode, &speed)) {
+            continue;
+        }
+        const float minDist = ComputeMinBuildingDistXZ(bldBeg, bldCount, pos[0], pos[2]);
+        if (minDist <= minBldDistM) continue;
+        // Road movement (cat 1/2 or road-mode rail builders) keeps TranslateVehicleNodes across ticks;
+        // only fall back to other active-path vehicles (ship/air/heli) if no road vehicle qualifies.
+        const bool isRoad = (cat == 1 || cat == 2 || roadMode != 0u);
+        const bool isBetter = !found ||
+                              (isRoad && !bestIsRoad) ||
+                              ((isRoad == bestIsRoad) && (minDist > bestMinDist));
+        if (isBetter) {
+            found = true;
+            bestIsRoad = isRoad;
+            bestMinDist = minDist;
+            bestPtr = vehPtr;
+            bestId = vehId;
+            bestCat = cat;
+            bestSpeed = speed;
+        }
+    }
+    if (!found) return false;
+    if (outVehPtr) *outVehPtr = static_cast<unsigned long long>(bestPtr);
+    if (outVehId) *outVehId = bestId;
+    if (outMinBldDist) *outMinBldDist = bestMinDist;
+    if (outCat) *outCat = bestCat;
+    if (outSpeed) *outSpeed = bestSpeed;
+    return true;
+}
+
+static bool IsUtilityResourceName(const char* name)
+{
+    if (!name) return false;
+    return strcmp(name, "eletric") == 0 ||
+           strcmp(name, "water") == 0 ||
+           strcmp(name, "usagewater") == 0 ||
+           strcmp(name, "heat") == 0;
+}
+
+static bool FindUtilityAndCargoEntries(const BYTE* exeBase, float** outUtilAmtPtr, float** outCargoAmtPtr,
+                                       char* outUtilName, size_t outUtilCap,
+                                       char* outCargoName, size_t outCargoCap)
+{
+    *outUtilAmtPtr = nullptr;
+    *outCargoAmtPtr = nullptr;
+    uintptr_t bldBeg = 0;
+    size_t bldCount = 0;
+    if (!ReadPtrVecSeh(exeBase + VEC_BUILDINGS_BEGIN_RVA, &bldBeg, &bldCount) || bldCount == 0u) {
+        return false;
+    }
+    for (size_t bi = 0; bi < bldCount; ++bi) {
+        uintptr_t bld = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bldBeg + bi * sizeof(uintptr_t)), &bld) ||
+            !IsPointerLikeX64(bld)) {
+            continue;
+        }
+        uintptr_t slotRange[2] = {};
+        if (!SafeMemcpyPod(slotRange, reinterpret_cast<const void*>(bld + BLD_STORAGE_OFFSET), sizeof(slotRange)) ||
+            !IsPointerLikeX64(slotRange[0]) || slotRange[1] <= slotRange[0] ||
+            ((slotRange[1] - slotRange[0]) % BLD_STORAGE_SLOT_SIZE) != 0u) {
+            continue;
+        }
+        size_t slotCount = static_cast<size_t>((slotRange[1] - slotRange[0]) / BLD_STORAGE_SLOT_SIZE);
+        if (slotCount > 64u) slotCount = 64u;
+        for (size_t si = 0; si < slotCount; ++si) {
+            const uintptr_t slot = slotRange[0] + si * BLD_STORAGE_SLOT_SIZE;
+            uintptr_t entRange[2] = {};
+            if (!SafeMemcpyPod(entRange, reinterpret_cast<const void*>(slot), sizeof(entRange)) ||
+                !IsPointerLikeX64(entRange[0]) || entRange[1] <= entRange[0] ||
+                ((entRange[1] - entRange[0]) % 0x10u) != 0u) {
+                continue;
+            }
+            size_t entCount = static_cast<size_t>((entRange[1] - entRange[0]) / 0x10u);
+            if (entCount > 64u) entCount = 64u;
+            for (size_t ei = 0; ei < entCount; ++ei) {
+                const uintptr_t ent = entRange[0] + ei * 0x10u;
+                uintptr_t resPtr = 0;
+                float amount = 0.0f;
+                char resName[64] = {};
+                if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(ent), &resPtr) ||
+                    !SafeReadPod(reinterpret_cast<const float*>(ent + 0x08u), &amount) ||
+                    !isfinite(amount) || fabsf(amount) >= 1e6f ||
+                    !SafeReadStr(reinterpret_cast<const void*>(resPtr), resName, sizeof(resName))) {
+                    continue;
+                }
+                if (IsUtilityResourceName(resName)) {
+                    if (!*outUtilAmtPtr) {
+                        *outUtilAmtPtr = reinterpret_cast<float*>(ent + 0x08u);
+                        if (outUtilName && outUtilCap > 0u) strncpy_s(outUtilName, outUtilCap, resName, _TRUNCATE);
+                    }
+                } else if (!*outCargoAmtPtr) {
+                    *outCargoAmtPtr = reinterpret_cast<float*>(ent + 0x08u);
+                    if (outCargoName && outCargoCap > 0u) strncpy_s(outCargoName, outCargoCap, resName, _TRUNCATE);
+                }
+                if (*outUtilAmtPtr && *outCargoAmtPtr) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool RunUtilityHashMutationInner(float* utilAmtPtr, float* cargoAmtPtr,
+                                        StateSummary* s0, StateSummary* sUtil,
+                                        StateSummary* sCargo, StateSummary* sRestored)
+{
+    volatile uint32_t* uBits = reinterpret_cast<volatile uint32_t*>(utilAmtPtr);
+    volatile uint32_t* cBits = reinterpret_cast<volatile uint32_t*>(cargoAmtPtr);
+    uint32_t origUtilBits = 0;
+    uint32_t origCargoBits = 0;
+    bool utilMutated = false;
+    bool cargoMutated = false;
+    bool ok = false;
+    __try {
+        origUtilBits = *uBits;
+        origCargoBits = *cBits;
+        if (!StateHash_Compute(s0)) __leave;
+
+        float utilVal = 0.0f;
+        memcpy(&utilVal, &origUtilBits, sizeof(utilVal));
+        if (!isfinite(utilVal)) __leave;
+        const float utilMut = utilVal + 0.05f;
+        uint32_t utilMutBits = 0;
+        memcpy(&utilMutBits, &utilMut, sizeof(utilMutBits));
+        utilMutated = true;
+        *uBits = utilMutBits;
+        const bool okUtil = StateHash_Compute(sUtil);
+        *uBits = origUtilBits;
+        utilMutated = false;
+        if (!okUtil) __leave;
+
+        float cargoVal = 0.0f;
+        memcpy(&cargoVal, &origCargoBits, sizeof(cargoVal));
+        if (!isfinite(cargoVal)) __leave;
+        const float cargoMut = cargoVal + 1.0f;
+        uint32_t cargoMutBits = 0;
+        memcpy(&cargoMutBits, &cargoMut, sizeof(cargoMutBits));
+        cargoMutated = true;
+        *cBits = cargoMutBits;
+        const bool okCargo = StateHash_Compute(sCargo);
+        *cBits = origCargoBits;
+        cargoMutated = false;
+        if (!okCargo) __leave;
+
+        ok = StateHash_Compute(sRestored);
+    } __finally {
+        if (utilMutated) *uBits = origUtilBits;
+        if (cargoMutated) *cBits = origCargoBits;
+    }
+    return ok;
+}
+
+bool SmokeProbe_RunUtilityHashInvarianceCheck(char* outUtilName, size_t outUtilCap,
+                                              char* outCargoName, size_t outCargoCap)
+{
+    if (outUtilName && outUtilCap > 0u) outUtilName[0] = '\0';
+    if (outCargoName && outCargoCap > 0u) outCargoName[0] = '\0';
+    if (!s_probeExeBase) return false;
+
+    float* utilAmtPtr = nullptr;
+    float* cargoAmtPtr = nullptr;
+    if (!FindUtilityAndCargoEntries(s_probeExeBase, &utilAmtPtr, &cargoAmtPtr,
+                                     outUtilName, outUtilCap, outCargoName, outCargoCap)) {
+        return false;
+    }
+
+    StateSummary s0 = {};
+    StateSummary sUtil = {};
+    StateSummary sCargo = {};
+    StateSummary sRestored = {};
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        ok = RunUtilityHashMutationInner(utilAmtPtr, cargoAmtPtr, &s0, &sUtil, &sCargo, &sRestored);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (!ok) return false;
+
+    return sUtil.hashBuildings == s0.hashBuildings &&
+           fabs(sUtil.storageTotal - s0.storageTotal) < 1e-9 &&
+           StateHash_All(sUtil) == StateHash_All(s0) &&
+           sCargo.hashBuildings != s0.hashBuildings &&
+           StateHash_All(sRestored) == StateHash_All(s0);
 }

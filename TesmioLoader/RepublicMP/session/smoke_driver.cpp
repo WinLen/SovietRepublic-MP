@@ -12,10 +12,12 @@
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
 #include "../determinism/determinism.h"
+#include "../determinism/sim_patches.h"
 #include "../lockstep/commands.h"
 #include "../lockstep/game_calls.h"
 #include "../lockstep/purchase.h"
 #include "../lockstep/rename.h"
+#include "../world_sync/vehicles/vehicle_soft_sync.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -51,6 +53,24 @@ struct SmokeSpeedStep {
     bool observedPaused;
     ULONGLONG stageStartMs;
     unsigned long long resumeBaseTick;
+};
+
+struct SmokeSoftSyncStep {
+    int phase; // 0=pending, 1=submitted, 2=done
+    unsigned long long vehPtr;
+    unsigned vehId;
+    unsigned long long submitTick;
+    VehicleSoftSyncDiagStats before;
+};
+
+struct SmokeDisasterGuardState {
+    bool armed;
+    bool submittedLogged;
+    bool done;
+    bool failed;
+    float origD300;
+    unsigned long long skipsBefore;
+    int passedFrames;
 };
 
 struct SmokeParityMark {
@@ -111,6 +131,21 @@ struct SmokeSchedule {
     unsigned long long demolishClean;
     unsigned long long preResync;
     unsigned long long liveResync;
+    unsigned long long utilHashCheck;
+    unsigned long long pedDragCliPath;
+    unsigned long long pedDragHostSetup;
+    unsigned long long pedDragCliPlace;
+    unsigned long long pedDragHostVerify;
+    unsigned long long softSyncCatchup;
+    unsigned long long softSyncCatchupRetry;
+    unsigned long long softSyncVerifyOffset;
+    unsigned long long measToolArm;
+    unsigned long long measToolRestore;
+    unsigned long long f1Arm;
+    unsigned long long f1Restore;
+    unsigned long long coResComplete;
+    unsigned long long coResB00;
+    unsigned long long demolRulePrep;
 };
 
 struct SmokeDriverState {
@@ -154,6 +189,8 @@ struct SmokeDriverState {
     SmokeBasicStep hostBurst;
     SmokeBasicStep clientBurst;
     SmokeSpeedStep hostSpeed;
+    SmokeSoftSyncStep softSyncStep;
+    SmokeDisasterGuardState disasterGuard;
 };
 
 static INIT_ONCE s_envOnce = INIT_ONCE_STATIC_INIT;
@@ -250,6 +287,21 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.demolishClean = 940ULL;
         sc.preResync = 985ULL;
         sc.liveResync = 1010ULL;
+        sc.utilHashCheck = 62ULL;
+        sc.pedDragCliPath = 180ULL;
+        sc.pedDragHostSetup = 205ULL;
+        sc.pedDragCliPlace = 210ULL;
+        sc.pedDragHostVerify = 250ULL;
+        sc.softSyncCatchup = 59ULL;
+        sc.softSyncCatchupRetry = 539ULL;
+        sc.softSyncVerifyOffset = 65ULL;
+        sc.measToolArm = 837ULL;
+        sc.measToolRestore = 846ULL;
+        sc.f1Arm = 266ULL;
+        sc.f1Restore = 418ULL;
+        sc.coResComplete = 445ULL;
+        sc.coResB00 = 755ULL;
+        sc.demolRulePrep = 875ULL;
     } else if (sc.isOneState) {
         sc.afterBlock1 = 152ULL;
         sc.block2Offset = 115ULL; // runs Block 2 at ticks 155..300
@@ -272,6 +324,19 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.demolishClean = 590ULL;
         sc.preResync = 630ULL;
         sc.liveResync = 655ULL;
+        sc.utilHashCheck = 62ULL;
+        sc.pedDragCliPath = 102ULL;
+        sc.pedDragHostSetup = 118ULL;
+        sc.pedDragCliPlace = 122ULL;
+        sc.pedDragHostVerify = 149ULL;
+        sc.softSyncCatchup = 59ULL;
+        sc.softSyncCatchupRetry = 479ULL;
+        sc.softSyncVerifyOffset = 60ULL;
+        sc.f1Arm = 153ULL;
+        sc.f1Restore = 302ULL;
+        sc.coResComplete = 315ULL;
+        sc.coResB00 = 475ULL;
+        sc.demolRulePrep = 535ULL;
     } else if (!sc.isChaos && !sc.isLifecycle) {
         // quick profile
         sc.afterBlock1 = 155ULL;
@@ -330,6 +395,8 @@ static void ResetPerGenSteps(bool isHost, bool twoStates)
     memset(&s_state.hostBurst, 0, sizeof(s_state.hostBurst));
     memset(&s_state.clientBurst, 0, sizeof(s_state.clientBurst));
     memset(&s_state.hostSpeed, 0, sizeof(s_state.hostSpeed));
+    memset(&s_state.softSyncStep, 0, sizeof(s_state.softSyncStep));
+    memset(&s_state.disasterGuard, 0, sizeof(s_state.disasterGuard));
 }
 
 static void LogSmokeAct(unsigned long long tick, const char* step, const char* role,
@@ -1032,7 +1099,8 @@ static void StepCollisionBurst(bool isHost, bool twoStates, unsigned long long s
 }
 
 static void StepHostSpeedAndPauseLocked(unsigned long long submitTick, unsigned long long tick,
-                                        bool paused, int speed, SmokeSpeedStep* st, int* outSpeedReq)
+                                        bool paused, int speed, bool pausedDemoDone,
+                                        SmokeSpeedStep* st, int* outSpeedReq)
 {
     if (outSpeedReq) *outSpeedReq = -1;
     if (submitTick == 0 || st->stage == 5) return;
@@ -1047,7 +1115,7 @@ static void StepHostSpeedAndPauseLocked(unsigned long long submitTick, unsigned 
     const ULONGLONG elapsed = GetTickCount64() - st->stageStartMs;
     if (st->stage == 1) {
         if (paused) st->observedPaused = true;
-        if ((st->observedPaused && elapsed >= 800ULL) || elapsed >= 2500ULL) {
+        if ((st->observedPaused && elapsed >= 800ULL && pausedDemoDone) || elapsed >= 6500ULL) {
             if (outSpeedReq) *outSpeedReq = 1;
             st->stage = 2;
             st->stageStartMs = GetTickCount64();
@@ -1244,6 +1312,93 @@ static void TickHostGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates,
     if (sc.wantResync && sc.liveResync > 30ULL) {
         SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, sc.liveResync - 30ULL, tick);
     }
+    if (sc.measToolArm > 0ULL) {
+        SmokeWorld_TickMeasurementToolIsolation(&s_state.world, true, sc.measToolArm, sc.measToolRestore, tick);
+    }
+    if (sc.f1Arm > 0ULL) {
+        SmokeWorld_TickF1WireframeGridSnap(s_state.generation, true, sc.f1Arm, sc.f1Restore, tick);
+    }
+    if (sc.coResComplete > 0ULL) {
+        SmokeWorld_TickCoResidentialAutoMoveInComplete(s_state.generation, true, sc.coResComplete, tick);
+    }
+    if (sc.coResB00 > 0ULL) {
+        SmokeWorld_TickCoResidentialGetCitizens(s_state.generation, true, sc.coResB00, tick);
+        SmokeWorld_TickConstrGuards(s_state.generation, true, s_state.world.hasHostRes,
+                                    s_state.world.hostResPos, s_state.world.hostResCat, tick);
+    }
+    if (sc.demolRulePrep > 0ULL) {
+        SmokeWorld_TickRealisticDemolRulePrep(s_state.generation, true, sc.demolRulePrep, tick);
+    }
+}
+
+static void StepSoftSyncActivePathCatchup(unsigned long long submitTick, unsigned long long retryTick,
+                                          unsigned long long verifyOffset, unsigned long long tick,
+                                          SmokeSoftSyncStep* st)
+{
+    if (submitTick == 0ULL || verifyOffset == 0ULL || !st || st->phase == SMOKE_DONE) return;
+    if (st->phase == SMOKE_PENDING) {
+        if (tick < submitTick) return;
+        const bool inWindow = (retryTick == 0ULL)
+            ? (tick == submitTick)
+            : (((tick + 1ULL) % 60ULL == 0ULL) && tick >= submitTick && tick <= retryTick);
+        const bool lastChance = (retryTick == 0ULL) || (tick >= retryTick);
+        if (!inWindow) {
+            if (lastChance) {
+                st->phase = SMOKE_DONE;
+                LogSmokeAct(tick, "SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT", "FAILED", "no_moving_active_path_veh");
+            }
+            return;
+        }
+        const float minBldDist = (tick > submitTick) ? 15.0f : 40.0f;
+        unsigned long long vehPtr = 0ULL;
+        unsigned vehId = 0u;
+        float minDist = 0.0f;
+        int vehCat = -1;
+        float vehSpeed = 0.0f;
+        bool found = SmokeProbe_FindMovingActivePathVehicle(minBldDist, &vehPtr, &vehId, &minDist, &vehCat, &vehSpeed);
+        if (!found && retryTick == 0ULL) {
+            found = SmokeProbe_FindMovingActivePathVehicle(15.0f, &vehPtr, &vehId, &minDist, &vehCat, &vehSpeed);
+        }
+        if (!found) {
+            if (lastChance) {
+                st->phase = SMOKE_DONE;
+                LogSmokeAct(tick, "SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT", "FAILED", "no_moving_active_path_veh");
+            }
+            return;
+        }
+        VehicleSoftSync_GetDiagStats(&st->before);
+        VehicleSoftSync_TranslateWithChildrenForTest(
+            reinterpret_cast<BYTE*>(static_cast<uintptr_t>(vehPtr)), 72.0f, 0.0f, 0.0f, false);
+        st->vehPtr = vehPtr;
+        st->vehId = vehId;
+        st->submitTick = tick;
+        st->phase = SMOKE_SUBMITTED;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "vehId=%u,cat=%d,speed=%.1f,dx=72.0,minBld=%.1f",
+                    vehId, vehCat, static_cast<double>(vehSpeed), static_cast<double>(minDist));
+        LogSmokeAct(tick, "SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT", "SUBMITTED", det);
+        return;
+    }
+    if (st->phase == SMOKE_SUBMITTED && tick >= st->submitTick + verifyOffset) {
+        VehicleSoftSyncDiagStats after = {};
+        VehicleSoftSync_GetDiagStats(&after);
+        const unsigned long long dCatchups = (after.activePathCatchups >= st->before.activePathCatchups)
+            ? (after.activePathCatchups - st->before.activePathCatchups) : 0ULL;
+        const unsigned long long dBlended = (after.posBlended >= st->before.posBlended)
+            ? (after.posBlended - st->before.posBlended) : 0ULL;
+        const unsigned long long dSnapped = (after.posSnapped >= st->before.posSnapped)
+            ? (after.posSnapped - st->before.posSnapped) : 0ULL;
+        const bool ok = (dCatchups >= 1ULL) && (dBlended >= 2ULL) && (dSnapped == 0ULL) &&
+                        (after.allTimeMaxDriftM >= 50.0f) && (after.lastMaxDriftM < 5.0f);
+        st->phase = SMOKE_DONE;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "vehId=%u,catchups=+%llu,blended=+%llu,snapped=+%llu,peakM=%.1f,lastM=%.2f",
+                    st->vehId, dCatchups, dBlended, dSnapped,
+                    static_cast<double>(after.allTimeMaxDriftM),
+                    static_cast<double>(after.lastMaxDriftM));
+        LogSmokeAct(tick, "SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+    }
 }
 
 static void TickClientGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates, unsigned long long tick)
@@ -1259,6 +1414,8 @@ static void TickClientGen0ScenariosLocked(const SmokeSchedule& sc, bool twoState
         StepConcurrentResearch("CLIENT", "CONCURRENT_RESEARCH_CLIENT", 2,
                                sc.researchBoth, tick, &s_state.clientResearch);
     }
+    StepSoftSyncActivePathCatchup(sc.softSyncCatchup, sc.softSyncCatchupRetry,
+                                  sc.softSyncVerifyOffset, tick, &s_state.softSyncStep);
     if (sc.wantResync && sc.preResync > 0 && tick >= sc.preResync) {
         DivergeMidDayTimerBeforeResync(false);
     }
@@ -1282,7 +1439,15 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
             s_state.discoveryLogged = true;
             LogSmokeDiscovery(isHost ? "HOST" : "CLIENT");
         }
+        if (sc.utilHashCheck > 0ULL) {
+            SmokeWorld_TickUtilityHashInvariance(&s_state.world, isHost, sc.utilHashCheck, tick);
+        }
         SmokeWorld_TickBlock1(&s_state.world, isHost, twoStates, sc.isFull, tick);
+        if (sc.pedDragCliPath > 0ULL) {
+            SmokeWorld_TickPedConcurrentDrag(&s_state.world, isHost, twoStates,
+                                             sc.pedDragCliPath, sc.pedDragHostSetup,
+                                             sc.pedDragCliPlace, sc.pedDragHostVerify, tick);
+        }
         if (sc.wantRoads) {
             SmokeWorld_TickBlock2Roads(&s_state.world, isHost, twoStates, sc.block2Offset, tick);
             SmokeWorld_TickRoadJoinAndSigns(&s_state.world, isHost, twoStates,
@@ -1407,6 +1572,7 @@ void SmokeDriver_Tick(bool worldLoaded)
 
     int speedReq = -1;
     bool applyPoison = false;
+    bool skipInputPoison = false;
     uint64_t poisonSeed = 0ULL;
     const BYTE* exeBase = nullptr;
     {
@@ -1416,10 +1582,14 @@ void SmokeDriver_Tick(bool worldLoaded)
         const SmokeSchedule sc = BuildSchedule(twoStates);
         // Pause/speed transitions MUST stay on the DX11 Render thread so pause never deadlocks OnSimStep.
         if (isHost && !sc.isChaos && !sc.isLifecycle && s_state.generation == 0) {
-            StepHostSpeedAndPauseLocked(sc.speedPause, tick, paused, speed, &s_state.hostSpeed, &speedReq);
+            const bool pausedDemoDone = (!sc.isFull && !sc.isOneState) ||
+                (SmokeWorld_IsPausedBlueprintDemolishDone() && SmokeWorld_IsPausedCancelDemolishDone());
+            StepHostSpeedAndPauseLocked(sc.speedPause, tick, paused, speed, pausedDemoDone,
+                                        &s_state.hostSpeed, &speedReq);
         }
-        if (SmokePoison_IsEnabled()) {
+        if (SmokePoison_IsEnabled() && !(isHost && SmokeWorld_IsF1WireframeArmed())) {
             applyPoison = true;
+            skipInputPoison = (isHost && s_state.world.measToolArmed);
             poisonSeed = SmokePoison_GetSeed();
             exeBase = s_exeBase;
         }
@@ -1428,7 +1598,7 @@ void SmokeDriver_Tick(bool worldLoaded)
         Determinism_RequestSpeed(speedReq);
     }
     if (applyPoison) {
-        SmokePoison_ApplyFrameDivergence(exeBase, isHost, tick, poisonSeed);
+        SmokePoison_ApplyFrameDivergence(exeBase, isHost, tick, poisonSeed, skipInputPoison);
     }
 }
 
@@ -1481,5 +1651,90 @@ void SmokeDriver_OnSimStep(unsigned long long completedTick, bool isHost)
     }
     if (requestResync) {
         SaveSync_RequestResync();
+    }
+}
+
+void SmokeDriver_OnBeforeLate(bool isStepFrame, bool paused, unsigned long long tick, bool isHost)
+{
+    if (!SmokeDriver_IsEnabled() || !s_exeBase) return;
+    TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+    if (isHost && s_state.world.measToolArmed) {
+        SmokeWorld_PrepareMeasurementBeforeLate();
+    }
+    if (!isHost || !paused || isStepFrame || s_state.generation != 0) {
+        return;
+    }
+    const SmokeSchedule sc = BuildSchedule(TwoStates_IsActive());
+    if ((!sc.isFull && !sc.isOneState) || sc.speedPause == 0ULL || tick < sc.speedPause) {
+        return;
+    }
+    SmokeWorld_TickPausedBlueprintDemolish(s_state.generation, true, tick);
+    if (SmokeWorld_IsPausedBlueprintDemolishDone()) {
+        SmokeWorld_TickPausedCancelDemolish(s_state.generation, true, s_state.world.hasHostDepot,
+                                            s_state.world.hostDepotPos, s_state.world.hostDepotCat, tick);
+    }
+    if (s_state.disasterGuard.done || s_state.disasterGuard.failed) {
+        return;
+    }
+    BYTE* const world = const_cast<BYTE*>(s_exeBase) + WORLD_RVA;
+    uintptr_t disBeg = 0;
+    uintptr_t disEnd = 0;
+    if (!SafeReadPod(world + 0xD2E8u, &disBeg) || !SafeReadPod(world + 0xD2F0u, &disEnd) || disBeg != disEnd) {
+        s_state.disasterGuard.done = true;
+        s_state.disasterGuard.failed = true;
+        LogSmokeAct(tick, "DISASTER_HELD_FRAME_GUARD", "HOST", "FAILED", "active_disasters_nonzero");
+        return;
+    }
+    float origD300 = 0.0f;
+    if (!SafeReadPod(world + 0xD300u, &origD300)) return;
+    if (!SafeWritePod(world + 0xD300u, -0.001f)) return;
+    s_state.disasterGuard.armed = true;
+    s_state.disasterGuard.origD300 = origD300;
+    s_state.disasterGuard.skipsBefore = SimPatches_GetDisasterHeldSkips();
+    if (!s_state.disasterGuard.submittedLogged) {
+        s_state.disasterGuard.submittedLogged = true;
+        LogSmokeAct(tick, "DISASTER_HELD_FRAME_GUARD", "HOST", "SUBMITTED", "armed_paused_held_frame");
+    }
+}
+
+void SmokeDriver_OnAfterLate(bool isStepFrame, bool paused, unsigned long long tick, bool isHost)
+{
+    (void)isStepFrame;
+    (void)paused;
+    (void)isHost;
+    if (!SmokeDriver_IsEnabled() || !s_exeBase) return;
+    TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+    if (!s_state.disasterGuard.armed) return;
+    s_state.disasterGuard.armed = false;
+
+    BYTE* const world = const_cast<BYTE*>(s_exeBase) + WORLD_RVA;
+    float afterD300 = 0.0f;
+    const bool readOk = SafeReadPod(world + 0xD300u, &afterD300);
+    const unsigned long long skipsAfter = SimPatches_GetDisasterHeldSkips();
+    (void)SafeWritePod(world + 0xD300u, s_state.disasterGuard.origD300);
+
+    const bool skipOk = (skipsAfter == s_state.disasterGuard.skipsBefore + 1ULL);
+    const bool timerOk = readOk && (fabsf(afterD300 - (-0.001f)) < 1e-6f);
+    if (!skipOk || !timerOk) {
+        s_state.disasterGuard.done = true;
+        s_state.disasterGuard.failed = true;
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "frame=%d,skips=%llu->%llu,afterD300=%.4f",
+                    s_state.disasterGuard.passedFrames,
+                    s_state.disasterGuard.skipsBefore, skipsAfter,
+                    static_cast<double>(afterD300));
+        LogSmokeAct(tick, "DISASTER_HELD_FRAME_GUARD", "HOST", "FAILED", det);
+        return;
+    }
+
+    ++s_state.disasterGuard.passedFrames;
+    if (s_state.disasterGuard.passedFrames >= 5) {
+        s_state.disasterGuard.done = true;
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "heldFrames=%d,skips=%llu,timerUnchanged=1,restored=1",
+                    s_state.disasterGuard.passedFrames, skipsAfter);
+        LogSmokeAct(tick, "DISASTER_HELD_FRAME_GUARD", "HOST", "VERIFIED", det);
     }
 }

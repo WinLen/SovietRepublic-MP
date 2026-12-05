@@ -86,6 +86,14 @@ void SettingsSync_LockstepReset();
 void SettingsSync_LockstepBaseline();
 void SettingsSync_LockstepDetect();
 
+// True when ConstructionWin (SOVIET64.exe 0x7C3301..0x7C3399) passively clamped
+// BUILDING+0x11B8 ("Get citizens") on an under-construction residential building
+// solely because the map lacks a Soviet and/or NATO border.
+bool SettingsSync_IsPassiveGetCitizensBorderClamp(
+    int category, float progress,
+    unsigned char hasSovietBorder, unsigned char hasNatoBorder,
+    int oldVal, int newVal);
+
 // The words this sync carries itself on this building, with its follow-up
 // steps (lockstep/building_switches leaves them to it): a building word at
 // `offset`, and a storage slot's word (region 0 the slot's own bytes, 2 its

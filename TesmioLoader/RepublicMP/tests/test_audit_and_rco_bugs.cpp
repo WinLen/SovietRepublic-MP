@@ -5599,3 +5599,313 @@ bool Test_V1817_ForkliftJoinHubAndSaveDelta()
 
     return SubTest_V1817_SaveDeltaAndSteamP2PBulk();
 }
+
+// ---------------------------------------------------------------------------
+// Wave-2 InviteCitizens & ApplyWorkerRelocate Replay Guards Suite
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int g_w2InviteSpawnCalls = 0;
+unsigned long long g_w2InviteLastTarget = 0ULL;
+std::vector<BYTE> g_w2InviteCitStorage;
+std::vector<BYTE*> g_w2InviteCitVec;
+
+unsigned long long __fastcall Wave2MockSpawnCitizen(unsigned long long w, unsigned long long bld,
+                                                    unsigned char /*isChild*/, unsigned char /*isSoviet*/,
+                                                    unsigned char /*isThirdWorld*/, unsigned char /*unusedZero*/)
+{
+    ++g_w2InviteSpawnCalls;
+    g_w2InviteLastTarget = bld;
+    if (g_w2InviteCitStorage.size() < 0x750u) {
+        g_w2InviteCitStorage.assign(0x750u, 0u);
+    }
+    BYTE* cit = g_w2InviteCitStorage.data();
+    *reinterpret_cast<unsigned long long*>(cit + CIT_HOME_BUILDING_OFFSET) = bld;
+    g_w2InviteCitVec.push_back(cit);
+    *reinterpret_cast<BYTE***>(w + WORLD_CITIZENS_OFFSET) = g_w2InviteCitVec.data();
+    *reinterpret_cast<BYTE***>(w + WORLD_CITIZENS_OFFSET + 8u) = g_w2InviteCitVec.data() + g_w2InviteCitVec.size();
+    return reinterpret_cast<unsigned long long>(cit);
+}
+
+int Wave2MockInviteRand()
+{
+    return 1; // % 2 != 0 -> no extra child spawn to keep counts simple
+}
+
+float Wave2MockInviteRandFloat(float minVal, float maxVal)
+{
+    return 0.5f * (minVal + maxVal);
+}
+
+int g_w2RelocWorkerCalls = 0;
+
+unsigned char __fastcall Wave2MockRelocWorker(unsigned long long /*world*/, unsigned long long /*src*/,
+                                              unsigned long long /*dst*/, unsigned char /*testOnly*/,
+                                              unsigned char /*onlyEducated*/)
+{
+    ++g_w2RelocWorkerCalls;
+    return 1u;
+}
+
+} // namespace
+
+static bool SubTest_Wave2_InviteCitizensGuardsAndUnlimitedMoney()
+{
+    ResetMockWorldMemory();
+    GameCalls_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    g_w2InviteSpawnCalls = 0;
+    g_w2InviteCitVec.clear();
+    WriteAbsJmp12(g_mockExeBuffer + RVA_SPAWN_CITIZEN, reinterpret_cast<void*>(&Wave2MockSpawnCitizen));
+    *reinterpret_cast<int (**)()>(g_mockExeBuffer + RVA_IAT_RAND) = &Wave2MockInviteRand;
+    *reinterpret_cast<float (**)(float, float)>(g_mockExeBuffer + RVA_IAT_RAND_FLOAT) = &Wave2MockInviteRandFloat;
+    *reinterpret_cast<float*>(g_mockExeBuffer + RVA_INVITE_EXPERT_MULT_FLOAT) = 2.5f;
+    *reinterpret_cast<float*>(g_mockExeBuffer + RVA_INVITE_EXPERT_EDU_MIN_FLOAT) = 2.05f;
+    *reinterpret_cast<float*>(g_mockExeBuffer + RVA_INVITE_EXPERT_EDU_MAX_FLOAT) = 2.30f;
+
+    *reinterpret_cast<double*>(world + WORLD_RUB_OFFSET) = 50000.0;
+    *reinterpret_cast<float*>(world + WORLD_PRICE_IMMIGRANT_RUB_OFF) = 200.0f;
+    *reinterpret_cast<float*>(world + WORLD_IMMIGRANT_BASE_SPEND_RUB_OFF) = 200.0f;
+    *reinterpret_cast<float*>(world + WORLD_IMMIGRANT_RATE_MULT_RUB_OFF) = 1.0f;
+    *(world + WORLD_UNLIMITED_MONEY_OFFSET) = 0u;
+
+    std::vector<BYTE> resSpec(0x100, 0);
+    *reinterpret_cast<float*>(resSpec.data() + RES_SPEC_MAX_FLATS_FLOAT_OFF) = 5.0f;
+    std::vector<BYTE> bldType(0x400, 0);
+    *reinterpret_cast<int*>(bldType.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    *reinterpret_cast<BYTE**>(bldType.data() + BLD_TYPE_RES_SPEC_PTR_OFF) = resSpec.data();
+    std::vector<BYTE> resBld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(resBld.data()) = 301;
+    *reinterpret_cast<BYTE**>(resBld.data() + BLD_TYPE_OFFSET) = bldType.data();
+    *reinterpret_cast<float*>(resBld.data() + OBJ_POS_OFFSET) = 1200.0f; // East X
+    *reinterpret_cast<float*>(resBld.data() + OBJ_POS_OFFSET + 8u) = 100.0f;
+
+    // 1. Rejects progress < 1.0f
+    *reinterpret_cast<float*>(resBld.data() + BLD_PROGRESS_OFFSET) = 0.5f;
+    resBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+    GameCalls_InviteCitizensForTest(reinterpret_cast<unsigned long long>(world),
+                                    reinterpret_cast<unsigned long long>(resBld.data()), 2u);
+    TEST_CHECK(g_w2InviteSpawnCalls == 0);
+    TEST_CHECK_NEAR(*reinterpret_cast<double*>(world + WORLD_RUB_OFFSET), 50000.0, 1e-4);
+
+    // 2. Rejects +0xEA8 != 0 (demolishing)
+    *reinterpret_cast<float*>(resBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    resBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+    GameCalls_InviteCitizensForTest(reinterpret_cast<unsigned long long>(world),
+                                    reinterpret_cast<unsigned long long>(resBld.data()), 2u);
+    TEST_CHECK(g_w2InviteSpawnCalls == 0);
+    resBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+
+    // 3. Rejects cat != BLD_CAT_RESIDENTIAL (2)
+    *reinterpret_cast<int*>(bldType.data() + BLD_TYPE_CAT_OFF) = 0x0E;
+    GameCalls_InviteCitizensForTest(reinterpret_cast<unsigned long long>(world),
+                                    reinterpret_cast<unsigned long long>(resBld.data()), 2u);
+    TEST_CHECK(g_w2InviteSpawnCalls == 0);
+    *reinterpret_cast<int*>(bldType.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+
+    // 4. Rejects foreign TwoStates building; accepts owned building
+    double sRub[2] = { 50000.0, 50000.0 };
+    double sUsd[2] = { 10000.0, 10000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, sRub, sUsd);
+    TwoStates_RegisterBuildingOwner(301, 2);
+
+    TwoStates_BeginCommand(1);
+    GameCalls_InviteCitizensForTest(reinterpret_cast<unsigned long long>(world),
+                                    reinterpret_cast<unsigned long long>(resBld.data()), 2u);
+    TwoStates_EndCommand(1);
+    TEST_CHECK(g_w2InviteSpawnCalls == 0);
+
+    TwoStates_BeginCommand(2);
+    GameCalls_InviteCitizensForTest(reinterpret_cast<unsigned long long>(world),
+                                    reinterpret_cast<unsigned long long>(resBld.data()), 2u);
+    TwoStates_EndCommand(2);
+    TEST_CHECK(g_w2InviteSpawnCalls == 5);
+    TwoStates_OnSessionEnded();
+
+    // 5. WORLD_UNLIMITED_MONEY_OFFSET (0x5A0): low treasury rejected when 0, accepted without deduction when 1
+    g_w2InviteSpawnCalls = 0;
+    *reinterpret_cast<double*>(world + WORLD_RUB_OFFSET) = 50.0; // <= 200.0 price
+    *(world + WORLD_UNLIMITED_MONEY_OFFSET) = 0u;
+    GameCalls_InviteCitizensForTest(reinterpret_cast<unsigned long long>(world),
+                                    reinterpret_cast<unsigned long long>(resBld.data()), 2u);
+    TEST_CHECK(g_w2InviteSpawnCalls == 0);
+    TEST_CHECK_NEAR(*reinterpret_cast<double*>(world + WORLD_RUB_OFFSET), 50.0, 1e-4);
+
+    *(world + WORLD_UNLIMITED_MONEY_OFFSET) = 1u;
+    GameCalls_InviteCitizensForTest(reinterpret_cast<unsigned long long>(world),
+                                    reinterpret_cast<unsigned long long>(resBld.data()), 2u);
+    TEST_CHECK(g_w2InviteSpawnCalls == 5);
+    TEST_CHECK_NEAR(*reinterpret_cast<double*>(world + WORLD_RUB_OFFSET), 50.0, 1e-4);
+    *(world + WORLD_UNLIMITED_MONEY_OFFSET) = 0u;
+    g_w2InviteCitVec.clear();
+    return true;
+}
+
+static bool SubTest_Wave2_ApplyWorkerRelocateGuards()
+{
+    ResetMockWorldMemory();
+    RouteTools_Bind(&g_mockHost);
+    SeedRouteToolsRoutinesForTest();
+    TEST_CHECK(RouteTools_Ready());
+    TwoStates_OnSessionEnded();
+
+    WriteAbsJmp12(g_mockExeBuffer + 0x87DDD0u, reinterpret_cast<void*>(&Wave2MockRelocWorker));
+
+    std::vector<BYTE> dstSlot0(0xE0, 0);
+    *reinterpret_cast<float*>(dstSlot0.data() + 0x8Cu) = 20.0f;
+
+    std::vector<BYTE> srcBld(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> dstBld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(srcBld.data()) = 401;
+    *reinterpret_cast<int*>(dstBld.data()) = 402;
+    *reinterpret_cast<BYTE**>(dstBld.data() + 0x970u) = dstSlot0.data();
+
+    std::vector<BYTE*> bldVec = { srcBld.data(), dstBld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+
+    RouteRef srcRef = kNoRef;
+    RouteRef dstRef = kNoRef;
+    TEST_CHECK(Ref_Building(reinterpret_cast<U64>(srcBld.data()), srcRef));
+    TEST_CHECK(Ref_Building(reinterpret_cast<U64>(dstBld.data()), dstRef));
+
+    V1817RouteMsg m = {};
+    m.kind = 9u; // ROUTE_WORKER_RELOCATE
+    m.index = 0; // up to 10 workers
+    m.object = srcRef;
+    m.building = dstRef;
+    m.node = kNoRef;
+    m.vehicle = kNoRef;
+    m.subject = kNoRef;
+
+    // 1. Reject under-construction srcBld
+    *reinterpret_cast<float*>(srcBld.data() + BLD_PROGRESS_OFFSET) = 0.5f;
+    *reinterpret_cast<float*>(dstBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    g_w2RelocWorkerCalls = 0;
+    TEST_CHECK(!RouteTools_ApplyCommand(&m, sizeof(m)));
+    TEST_CHECK(g_w2RelocWorkerCalls == 0);
+
+    // 2. Reject under-construction dstBld
+    *reinterpret_cast<float*>(srcBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *reinterpret_cast<float*>(dstBld.data() + BLD_PROGRESS_OFFSET) = 0.99f;
+    TEST_CHECK(!RouteTools_ApplyCommand(&m, sizeof(m)));
+    TEST_CHECK(g_w2RelocWorkerCalls == 0);
+
+    // 3. Reject demolishing srcBld (+0xEA8 != 0)
+    *reinterpret_cast<float*>(dstBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    srcBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+    TEST_CHECK(!RouteTools_ApplyCommand(&m, sizeof(m)));
+    TEST_CHECK(g_w2RelocWorkerCalls == 0);
+    srcBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+
+    // 4. Reject demolishing dstBld (+0xEA8 != 0)
+    dstBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+    TEST_CHECK(!RouteTools_ApplyCommand(&m, sizeof(m)));
+    TEST_CHECK(g_w2RelocWorkerCalls == 0);
+    dstBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+
+    // 5. Accept when both srcBld and dstBld are completed (progress >= 1.0f) and active (+0xEA8 == 0)
+    TEST_CHECK(RouteTools_ApplyCommand(&m, sizeof(m)));
+    TEST_CHECK(g_w2RelocWorkerCalls == 10);
+    RouteTools_ResetReadyForTest();
+    return true;
+}
+
+static bool SubTest_Wave2_SmokeInviteTargetFiltering()
+{
+    ResetMockWorldMemory();
+    GameCalls_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    g_w2InviteSpawnCalls = 0;
+    g_w2InviteLastTarget = 0ULL;
+    g_w2InviteCitVec.clear();
+    WriteAbsJmp12(g_mockExeBuffer + RVA_SPAWN_CITIZEN, reinterpret_cast<void*>(&Wave2MockSpawnCitizen));
+    *reinterpret_cast<int (**)()>(g_mockExeBuffer + RVA_IAT_RAND) = &Wave2MockInviteRand;
+    *reinterpret_cast<float (**)(float, float)>(g_mockExeBuffer + RVA_IAT_RAND_FLOAT) = &Wave2MockInviteRandFloat;
+    *reinterpret_cast<float*>(g_mockExeBuffer + RVA_INVITE_EXPERT_MULT_FLOAT) = 2.5f;
+    *reinterpret_cast<float*>(g_mockExeBuffer + RVA_INVITE_EXPERT_EDU_MIN_FLOAT) = 2.05f;
+    *reinterpret_cast<float*>(g_mockExeBuffer + RVA_INVITE_EXPERT_EDU_MAX_FLOAT) = 2.30f;
+
+    *reinterpret_cast<double*>(world + WORLD_RUB_OFFSET) = 50000.0;
+    *reinterpret_cast<float*>(world + WORLD_PRICE_IMMIGRANT_RUB_OFF) = 200.0f;
+    *reinterpret_cast<float*>(world + WORLD_IMMIGRANT_BASE_SPEND_RUB_OFF) = 200.0f;
+    *reinterpret_cast<float*>(world + WORLD_IMMIGRANT_RATE_MULT_RUB_OFF) = 1.0f;
+    *reinterpret_cast<int*>(world + WORLD_UNLIMITED_MONEY_OFFSET) = 0;
+    *reinterpret_cast<__int64*>(world + WORLD_ROAD_MANAGER_OFFSET) = 1ll;
+    TEST_CHECK(SaveSync_IsWorldLoaded());
+
+    std::vector<BYTE> specNonRes(0x100, 0), specDemol(0x100, 0), specValid(0x100, 0);
+    *reinterpret_cast<float*>(specNonRes.data() + RES_SPEC_MAX_FLATS_FLOAT_OFF) = 18.0f;
+    *reinterpret_cast<float*>(specDemol.data() + RES_SPEC_MAX_FLATS_FLOAT_OFF) = 20.0f;
+    *reinterpret_cast<float*>(specValid.data() + RES_SPEC_MAX_FLATS_FLOAT_OFF) = 24.0f;
+
+    std::vector<BYTE> typeNonRes(0x400, 0), typeDemol(0x400, 0), typeValid(0x400, 0);
+    *reinterpret_cast<int*>(typeNonRes.data() + BLD_TYPE_CAT_OFF) = 0x0E; // non-residential with non-null resSpec
+    *reinterpret_cast<BYTE**>(typeNonRes.data() + BLD_TYPE_RES_SPEC_PTR_OFF) = specNonRes.data();
+    *reinterpret_cast<int*>(typeDemol.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    *reinterpret_cast<BYTE**>(typeDemol.data() + BLD_TYPE_RES_SPEC_PTR_OFF) = specDemol.data();
+    *reinterpret_cast<int*>(typeValid.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    *reinterpret_cast<BYTE**>(typeValid.data() + BLD_TYPE_RES_SPEC_PTR_OFF) = specValid.data();
+
+    std::vector<BYTE> nonResBld(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> demolResBld(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> validResBld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(nonResBld.data()) = 501;
+    *reinterpret_cast<BYTE**>(nonResBld.data() + BLD_TYPE_OFFSET) = typeNonRes.data();
+    *reinterpret_cast<float*>(nonResBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    nonResBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+
+    *reinterpret_cast<int*>(demolResBld.data()) = 502;
+    *reinterpret_cast<BYTE**>(demolResBld.data() + BLD_TYPE_OFFSET) = typeDemol.data();
+    *reinterpret_cast<float*>(demolResBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    demolResBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+
+    *reinterpret_cast<int*>(validResBld.data()) = 503;
+    *reinterpret_cast<BYTE**>(validResBld.data() + BLD_TYPE_OFFSET) = typeValid.data();
+    *reinterpret_cast<float*>(validResBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    validResBld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 1. Only non-residential (cat != 2, maxFlats=18) and demolishing residential (+0xEA8=1): must reject both
+    std::vector<BYTE*> invalidOnly = { nonResBld.data(), demolResBld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, invalidOnly);
+    int freeFlats = -1;
+    TEST_CHECK(!GameCalls_SubmitSmokeInviteCitizens(1, 2u, &freeFlats));
+    TEST_CHECK(freeFlats == 0);
+    TEST_CHECK(!Commands_Due(0));
+
+    // 2. Append valid completed non-demolishing residential (cat=2, +0xEA8=0, maxFlats=24): skips first two, picks #3
+    std::vector<BYTE*> withValid = { nonResBld.data(), demolResBld.data(), validResBld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, withValid);
+    TEST_CHECK(GameCalls_SubmitSmokeInviteCitizens(1, 2u, &freeFlats));
+    TEST_CHECK(freeFlats == 24);
+    TEST_CHECK(Commands_Due(0));
+
+    // 3. Replay submitted LS_CMD_GAME_CALL at boundary and verify citizens spawn into validResBld
+    Commands_Boundary(0);
+    TEST_CHECK(g_w2InviteSpawnCalls == 10);
+    TEST_CHECK(g_w2InviteLastTarget == reinterpret_cast<unsigned long long>(validResBld.data()));
+
+    Commands_SetSession(COMMANDS_OFF);
+    g_w2InviteCitVec.clear();
+    return true;
+}
+
+bool Test_Wave2_InviteAndWorkerRelocateGuards()
+{
+    printf("    [Reloc-1: InviteCitizensNow Guards & WORLD_UNLIMITED_MONEY_OFFSET] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_InviteCitizensGuardsAndUnlimitedMoney()) return false;
+
+    printf("    [Reloc-2: SmokeInviteCitizens Residential & Demolish Target Filter] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_SmokeInviteTargetFiltering()) return false;
+
+    printf("    [Reloc-3: ApplyWorkerRelocate Under-Construction & Demolishing Guards] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_ApplyWorkerRelocateGuards()) return false;
+
+    return true;
+}

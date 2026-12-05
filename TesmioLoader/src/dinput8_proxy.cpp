@@ -49,11 +49,10 @@ static void BootLogf(const char* gameDir, bool rotate, const char* fmt, ...)
         CopyFileA(logPath, prevPath, FALSE);
         DeleteFileA(logPath);
     }
-    HANDLE h = CreateFileA(logPath, FILE_APPEND_DATA | GENERIC_WRITE,
+    HANDLE h = CreateFileA(logPath, FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
-    SetFilePointer(h, 0, nullptr, FILE_END);
 
     char body[2048];
     va_list ap;
@@ -182,9 +181,20 @@ static void EnsureTesmioLoaderLoaded()
             }
 
             EnsureLoaderIni(candidateBuildDirs[i], exePath);
+            HMODULE hForeign = GetModuleHandleA("multiplayer.dll");
+            if (hForeign) {
+                char foreignPath[MAX_PATH] = {};
+                GetModuleFileNameA(hForeign, foreignPath, MAX_PATH);
+                BootLogf(gameDir, false, "dinput8.dll: WARN conflicting multiplayer.dll already loaded at %p (%s)",
+                         (void*)hForeign, foreignPath[0] ? foreignPath : "?");
+            }
+            BootLogf(gameDir, false, "dinput8.dll: Loading %s (preloaded_conflict=%d)",
+                     dllPath, hForeign ? 1 : 0);
             HMODULE hLoaded = LoadLibraryA(dllPath);
-            BootLogf(gameDir, false, "dinput8.dll: LoadLibraryA(%s) -> %p (err=%lu)",
-                     dllPath, (void*)hLoaded, (unsigned long)GetLastError());
+            if (!hLoaded) {
+                BootLogf(gameDir, false, "dinput8.dll: LoadLibraryA(%s) failed (err=%lu)",
+                         dllPath, (unsigned long)GetLastError());
+            }
             break;
         }
     }

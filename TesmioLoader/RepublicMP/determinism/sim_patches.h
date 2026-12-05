@@ -98,6 +98,10 @@ void SimPatches_TestHookedVehicleArrivalStep(void* vehicle);
 void SimPatches_TestBuildVehicleWaypoints(void* vehicle, unsigned char a2 = 0);
 unsigned char SimPatches_TestIsVehicleAtDepotOrStop(const void* bld, const void* veh, unsigned char a4 = 0);
 bool SimPatches_ShouldIncludeMeshlessStorageInVisible(bool nodeVisible, unsigned __int64 storageBegin, unsigned __int64 storageEnd, float cameraZDist);
+void SimPatches_TestNormalizeAllBuildingVisibility();
+unsigned long long SimPatches_GetDisasterHeldSkips();
+void SimPatches_TestDetDisastersHeldSkip(void* world);
+unsigned long long SimPatches_GetMeasurementToolCalls();
 
 // Crash A: validates a rail segment + signal block (+0xB8, +0x08/+0x14) or connected-node vector (+0x10/+0x18).
 bool SimPatches_IsSignalSegmentSafe(const void* segPtr);
@@ -111,3 +115,18 @@ bool SimPatches_AllToolCallSitesUniqueForTest();
 void SimPatches_DrainDeferredDeletesInCommand(BYTE* world, bool drainVeh, bool drainCity);
 void SimPatches_SetDeferredDeleteOverridesForTest(void (*vehFn)(BYTE*), void (*cityFn)(BYTE*));
 void SimPatches_InvokeDrainHooksForTest(BYTE* world, bool isStepFrame, bool isApplying);
+
+// F1/overlay wireframe pass (0x4A8D15 -> 0x0000D7B0) bit-exact terrain position restoration:
+// eliminates non-invertible float32 (y + 0.3f) - 0.3f 1-ULP drift on C3D_TERRAIN::position.
+bool SimPatches_TestRenderWorldTerrainPosRestore(
+    void* terrain,
+    float* (*getPosFn)(void*, float[3]),
+    void (*setPosFn)(void*, const float[3]),
+    void (*renderBody)(void*),
+    void* renderCtx);
+unsigned long long SimPatches_GetTerrainPosDriftFixes();
+
+// Drains WORLD+0x11EA8 demolished/cancelled buildings via RVA_REFRESH_SYNC_BUILDINGS (0x150420)
+// inside Commands_Boundary while preserving auxiliary queues WORLD+0x11EC0 / WORLD+0x11ED8.
+bool SimPatches_DrainDemolishedBuildingsInCommand(BYTE* world, __int64 bld);
+void SimPatches_SetDemolishDrainOverridesForTest(void (*pushFn)(void*, const void*), void (*refreshFn)(BYTE*));

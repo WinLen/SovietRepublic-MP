@@ -6,6 +6,7 @@
 #include "ui_common.h"
 #include "../core/version.h"
 #include "../core/diag_log.h"
+#include "../core/plugin_conflict.h"
 #include "../core/engine_rva.h"
 #include "../session/save_sync.h"
 #include "../session/smoke_driver.h"
@@ -121,6 +122,7 @@ static bool g_joinAddressInit = false;
 static bool g_showManualJoinModal = false;
 static bool g_overlayHovered = false;
 static bool g_escWasDown = false;
+static bool g_conflictBannerDismissed = false;
 
 static std::vector<SteamFriendEntry> g_cachedFriends;
 static ULONGLONG g_lastFriendsRefreshMs = 0;
@@ -2280,11 +2282,134 @@ static void DrawManualJoinModal(ImVec2 displaySize)
     ImGui::PopStyleColor(6);
 }
 
+struct ConflictBannerCache {
+    bool        valid;
+    bool        russian;
+    int         count;
+    bool        critical;
+    size_t      entryCount;
+    std::string title;
+    std::string body;
+    std::string clipText;
+};
+static ConflictBannerCache g_conflictBannerCache = {};
+static bool g_conflictBannerShownLogged = false;
+
+static void DrawPluginConflictBanner(ImVec2 displaySize)
+{
+    const int count = PluginConflict_GetCount();
+    if (count <= 0) return;
+
+    const bool russian = (Lang_Get() != MP_LANG_EN);
+    if (!g_conflictBannerCache.valid ||
+        g_conflictBannerCache.russian != russian ||
+        g_conflictBannerCache.count != count) {
+        const std::vector<PluginConflictEntry> entries = PluginConflict_GetEntries();
+        if (entries.empty()) {
+            g_conflictBannerCache.valid = false;
+            return;
+        }
+        g_conflictBannerCache.valid = true;
+        g_conflictBannerCache.russian = russian;
+        g_conflictBannerCache.count = count;
+        g_conflictBannerCache.critical = PluginConflict_HasLoadedConflict();
+        g_conflictBannerCache.entryCount = entries.size();
+        g_conflictBannerCache.title = PluginConflict_FormatBannerTitle(russian);
+        g_conflictBannerCache.body = PluginConflict_FormatBannerBody(russian, 3);
+        g_conflictBannerCache.clipText.clear();
+        const size_t copyCount = entries.size() < 3 ? entries.size() : 3;
+        for (size_t i = 0; i < copyCount; ++i) {
+            if (!g_conflictBannerCache.clipText.empty()) {
+                g_conflictBannerCache.clipText.append("\r\n");
+            }
+            g_conflictBannerCache.clipText.append(entries[i].fullPath[0] ? entries[i].fullPath : entries[i].fileName);
+        }
+    }
+
+    const bool critical = g_conflictBannerCache.critical;
+    const float maxW = (displaySize.x > 460.0f)
+        ? ((displaySize.x - 40.0f < 780.0f) ? (displaySize.x - 40.0f) : 780.0f)
+        : 420.0f;
+
+    ImGui::SetNextWindowPos(ImVec2(displaySize.x * 0.5f, 18.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f, 0.0f), ImVec2(maxW, 340.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, critical ? ImVec4(0.22f, 0.06f, 0.06f, 0.96f)
+                                                      : ImVec4(0.16f, 0.11f, 0.07f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_Border, critical ? ImVec4(0.95f, 0.25f, 0.22f, 0.98f)
+                                                    : ImVec4(0.95f, 0.72f, 0.22f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_Button, critical ? ImVec4(0.58f, 0.16f, 0.14f, 0.95f)
+                                                    : ImVec4(0.45f, 0.30f, 0.10f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, critical ? ImVec4(0.78f, 0.24f, 0.18f, 1.0f)
+                                                           : ImVec4(0.62f, 0.42f, 0.14f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                             ImGuiWindowFlags_NoNav;
+    if (ImGui::Begin("##RepublicMP_ConflictBanner", nullptr, flags)) {
+        if (!g_conflictBannerShownLogged) {
+            g_conflictBannerShownLogged = true;
+            DiagLog_Printf("CONFLICT", "Banner shown (count=%zu, critical=%d)",
+                           g_conflictBannerCache.entryCount, critical ? 1 : 0);
+        }
+        ImGui::TextColored(critical ? ImVec4(1.0f, 0.45f, 0.40f, 1.0f)
+                                    : ImVec4(0.98f, 0.82f, 0.35f, 1.0f),
+                           "%s", g_conflictBannerCache.title.c_str());
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + maxW - 28.0f);
+        ImGui::TextColored(ImVec4(0.92f, 0.89f, 0.84f, 1.0f), "%s", g_conflictBannerCache.body.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+
+        if (ImGui::SmallButton(Tr("Копировать путь", "Copy Path"))) {
+            const bool ok = UiCommon_CopyTextToClipboard(g_conflictBannerCache.clipText.c_str());
+            DiagLog_Printf("CONFLICT", "Banner action=copy_path count=%zu ok=%d",
+                           g_conflictBannerCache.entryCount, ok ? 1 : 0);
+            if (ok) {
+                TwoStates_AddToast(Tr("Путь скопирован в буфер обмена", "Path copied to clipboard"), 1);
+            } else {
+                TwoStates_AddToast(Tr("Не удалось открыть буфер обмена", "Failed to open clipboard"), 2);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Tr("Скрыть", "Dismiss"))) {
+            g_conflictBannerDismissed = true;
+            DiagLog_Printf("CONFLICT", "Banner action=dismiss count=%zu",
+                           g_conflictBannerCache.entryCount);
+        }
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            g_overlayHovered = true;
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(4);
+}
+
+static void ShowStartupConflictToastOnce()
+{
+    static bool s_conflictToastShown = false;
+    if (s_conflictToastShown || !PluginConflict_HasConflicts()) return;
+    s_conflictToastShown = true;
+    const bool russian = (Lang_Get() != MP_LANG_EN);
+    const int colorKind = PluginConflict_HasLoadedConflict() ? 3 : 2;
+    const std::string toast = PluginConflict_FormatToast(russian);
+    if (!toast.empty()) {
+        TwoStates_AddToast(toast.c_str(), colorKind);
+    }
+}
+
 void NativeMenu_DrawOverlay(void)
 {
     g_overlayHovered = false;
     bool worldLoaded = SaveSync_IsWorldLoaded();
     int screenId = NativeMenu_GetActiveScreenId();
+
+    if (!worldLoaded && screenId == 1) {
+        ShowStartupConflictToastOnce();
+    }
 
     if (g_exeBase && g_inGameCoopSubTab) {
         DiagLog_BeginSafeSeh();
@@ -2337,6 +2462,10 @@ void NativeMenu_DrawOverlay(void)
     bool onLaunchScreen = !worldLoaded && (screenId == 2 || screenId == 0x62 || screenId == 0x63 || screenId == 3);
     if (onLaunchScreen && (g_hostOnNextLoad || g_delegatedToLaunchScreen)) {
         DrawLaunchScreenCoopBadge(screenId, displaySize);
+    }
+
+    if (!worldLoaded && screenId == 1 && PluginConflict_HasConflicts() && !g_conflictBannerDismissed) {
+        DrawPluginConflictBanner(displaySize);
     }
 
     if (g_showManualJoinModal) {

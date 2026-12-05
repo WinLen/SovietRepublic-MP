@@ -68,6 +68,8 @@ bool GameCalls_InstallSpaceActionPatchesForTest(BYTE* testSpaceRelay);
 // Smoke testbed helper: finds an owned residential building with >= 2 free flats
 // and submits a lockstep CALL_INVITE_CITIZENS command for stateOwner.
 bool GameCalls_SubmitSmokeInviteCitizens(int stateOwner, unsigned mode, int* outFreeFlats);
+// Submits CALL_INVITE_CITIZENS targeting a specific building pointer (including under-construction negative probes).
+bool GameCalls_SubmitSmokeInviteCitizensToBuilding(unsigned long long bldPtr, unsigned mode);
 
 enum SmokeVehActionKind {
     SMOKE_VEH_NEXT_SKIN = 1,

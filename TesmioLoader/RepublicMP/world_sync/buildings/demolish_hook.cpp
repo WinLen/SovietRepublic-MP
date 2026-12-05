@@ -9,7 +9,9 @@
 #include "../../determinism/determinism.h"
 #include "../../session/two_states.h"
 #include "../../session/save_sync.h"
+#include "../../core/engine_rva.h"
 #include "../../ui/native_menu.h"
+#include "../../ui/sync_block.h"
 #include "../../ui/lang.h"
 #include <intrin.h>
 #pragma intrinsic(_ReturnAddress)
@@ -18,6 +20,26 @@
 #define OBJ_TYPE_OFFSET 0x318          // building type record
 #define TYPE_CATEGORY_OFFSET 0x368     // int category in the type record
 #define OBJ_DEMOLISH_FLAG_OFFSET 0xeb1 // zeroed by some player paths before the call, 1 in building window
+#ifndef BLD_IS_DEMOLITION_SITE_OFFSET
+#define BLD_IS_DEMOLITION_SITE_OFFSET 0xEA8u
+#endif
+
+static constexpr unsigned long long kCallerDialog424Rva    = 0x83DA62ull;
+static constexpr unsigned long long kDialog424SkipWriteRva = 0x83DAB1ull; // closes dialog + sound/shake
+static constexpr unsigned long long kDialog424SkipAllRva   = 0x83DB68ull; // skips +0x879/+0x630, shake & sounds
+static constexpr unsigned long long kCallerDemolOfficeReg  = 0x1F53A8ull;
+static constexpr unsigned long long kCallerDemolOfficeNet  = 0x1F592Eull;
+
+struct PendingDemolishEntry {
+    int       bldId;
+    ULONGLONG sentMs;
+    bool      used;
+};
+static constexpr int       kPendingDemolishCapacity = 8;
+static constexpr ULONGLONG kPendingDemolishTtlMs    = 350ull;
+static INIT_ONCE            g_pendingLockOnce       = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION     g_pendingLock;
+static PendingDemolishEntry g_pendingDemolish[kPendingDemolishCapacity] = {};
 
 // mov rax,rsp / mov [rax+20],r9b / mov [rax+18],r8b / mov [rax+10],rdx -
 // 15 bytes, none RIP-relative (SOVIET64.exe, 2026-09-07).
@@ -54,6 +76,57 @@ struct DemolishCapture {
 static DemolishCapture g_captures[MAX_DEMOLISH_CAPTURES];
 static int g_captureCount = 0;
 
+void DemolishHook_Reset()
+{
+    TsmScopedCsLock lock(&g_pendingLockOnce, &g_pendingLock);
+    memset(g_pendingDemolish, 0, sizeof(g_pendingDemolish));
+    g_captureCount = 0;
+}
+
+static bool CheckAndRecordPendingDemolish(int bldId, ULONGLONG nowMs)
+{
+    TsmScopedCsLock lock(&g_pendingLockOnce, &g_pendingLock);
+    int freeIdx = -1;
+    int oldestIdx = 0;
+    ULONGLONG oldestMs = (ULONGLONG)-1;
+    for (int i = 0; i < kPendingDemolishCapacity; ++i) {
+        PendingDemolishEntry& e = g_pendingDemolish[i];
+        if (e.used && (nowMs < e.sentMs || (nowMs - e.sentMs) >= kPendingDemolishTtlMs)) {
+            e.used = false;
+        }
+        if (e.used) {
+            if (e.bldId == bldId) {
+                return true;
+            }
+            if (e.sentMs < oldestMs) {
+                oldestMs = e.sentMs;
+                oldestIdx = i;
+            }
+        } else if (freeIdx < 0) {
+            freeIdx = i;
+        }
+    }
+    const int slot = (freeIdx >= 0) ? freeIdx : oldestIdx;
+    g_pendingDemolish[slot] = { bldId, nowMs, true };
+    return false;
+}
+
+bool DemolishHook_CheckAndRecordPendingForTest(int bldId, ULONGLONG nowMs)
+{
+    return CheckAndRecordPendingDemolish(bldId, nowMs);
+}
+
+static bool CanTakeDemolishCaller(unsigned long long callerRva)
+{
+    const bool fromUi = (callerRva == kCallerDialog424Rva);
+    return fromUi ? Commands_TakeUi() : Commands_TakeLocal();
+}
+
+bool DemolishHook_CanTakeCallerForTest(unsigned long long callerRva)
+{
+    return CanTakeDemolishCaller(callerRva);
+}
+
 static bool IsInBuildingsVector(__int64 building)
 {
     const unsigned int kBeginRvas[2] = { VEC_BUILDINGS_BEGIN_RVA, VEC_CONSTRUCTIONS_BEGIN_RVA };
@@ -85,11 +158,11 @@ static void PopulateDemolishMsg(__int64 thisPtr, __int64 building, const unsigne
     msg.demolishCategory = BuildingCategory(building);
     for (int k = 0; k < 5; k++) msg.demolishArgs[k] = args[k];
     msg.demolishEb1 = *(unsigned char*)(building + OBJ_DEMOLISH_FLAG_OFFSET);
-    msg.demolishShift = (*(int*)(g_exeBase + 0xA1FA40) != 0) ? 1 : 0;
-    msg.demolishCtrl  = (*(int*)(g_exeBase + 0xA1FA44) != 0) ? 1 : 0;
-    msg.fromDialog424 = (callerRva == 0x83DA62) ? 1 : 0;
+    msg.demolishShift = (msg.mode.rub != 0) ? 1 : 0;
+    msg.demolishCtrl  = (msg.mode.usd != 0) ? 1 : 0;
+    msg.fromDialog424 = (callerRva == kCallerDialog424Rva) ? 1 : 0;
     msg.autoSearchOffices = *(unsigned char*)(thisPtr + 0xC838);
-    msg.assignFromTool = (callerRva == 0x1F53A8 || callerRva == 0x1F592E) ? 1 : 0;
+    msg.assignFromTool = (callerRva == kCallerDemolOfficeReg || callerRva == kCallerDemolOfficeNet) ? 1 : 0;
     msg.assignPriority = (*(unsigned char*)(g_exeBase + 0xA9EC6D) != 0) ? 1 : 0;
     msg.assignIsDemolishOffice = 0;
     msg.sliderValue = 0;
@@ -103,10 +176,12 @@ static void PopulateDemolishMsg(__int64 thisPtr, __int64 building, const unsigne
     if (msg.assignFromTool) {
         U64 office = *(U64*)(thisPtr + 0xD338);
         if (office && Ref_Building(office, msg.assignOffice)) {
-            // Native 0x1DAFFD passes (office->cat == 0x1C [RCO]) ? 1 : 0 as 0x17A750's triggerImmediateScan.
-            msg.assignIsDemolishOffice = (BuildingCategory((__int64)office) == (int)BLD_CAT_RAIL_CO) ? 1 : 0;
+            // Native 0x1F53A8 (regular building) always passes 0;
+            // native 0x1F592E (network/rail) passes (office->cat == 0x1C [RCO]) ? 1 : 0.
+            msg.assignIsDemolishOffice =
+                (callerRva == kCallerDemolOfficeNet && BuildingCategory((__int64)office) == (int)BLD_CAT_RAIL_CO) ? 1 : 0;
         }
-        if (callerRva == 0x1F592E)
+        if (callerRva == kCallerDemolOfficeNet)
             msg.assignDist = *(float*)(thisPtr + 0xF660);
     }
 }
@@ -137,27 +212,35 @@ static void Capture(__int64 thisPtr, __int64 building, const unsigned long long 
     }
 }
 
+enum DemolishTakeResult {
+    DEMOLISH_TAKE_PASSTHROUGH = 0,
+    DEMOLISH_TAKE_SUBMITTED   = 1,
+    DEMOLISH_TAKE_REJECTED    = 2,
+};
+
 // Lockstep (lockstep/commands): a local demolition becomes a command and is
 // not made here; every PC demolishes the building at the next tick boundary
 // (BuildSync_ApplyDemolishCommand finds it by position and category, as the
-// replay does). True when it was taken.
-static bool DemolishAsCommand(__int64 thisPtr, __int64 building, const unsigned long long args[5],
-                              unsigned long long callerRva)
+// replay does).
+static DemolishTakeResult DemolishAsCommand(__int64 thisPtr, __int64 building, const unsigned long long args[5],
+                                            unsigned long long callerRva, bool fromUi)
 {
     BuildSyncMsg msg = {};
     int bldId = 0;
     __try {
         if (thisPtr != (__int64)(g_exeBase + WORLD_THIS_RVA) || !building || !IsInBuildingsVector(building))
-            return false;
+            return DEMOLISH_TAKE_PASSTHROUGH;
         bldId = *(int*)building;
         PopulateDemolishMsg(thisPtr, building, args, callerRva, msg);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return DEMOLISH_TAKE_PASSTHROUGH;
     }
     if (!TwoStates_CheckBuildingControlAllowed(bldId, msg.x, msg.z, Tr("снос здания", "building demolition")))
-        return true; // swallow demolition of another state's building
+        return DEMOLISH_TAKE_REJECTED; // swallow demolition of another state's building
+    if (!fromUi && !msg.assignFromTool && CheckAndRecordPendingDemolish(bldId, GetTickCount64()))
+        return DEMOLISH_TAKE_SUBMITTED; // suppress rapid Shift+LMB repeats while still swallowing 0x181190
     Commands_Submit(LS_CMD_DEMOLISH, &msg, sizeof(msg));
-    return true;
+    return DEMOLISH_TAKE_SUBMITTED;
 }
 
 static void HookedDemolish(__int64 thisPtr, __int64 building,
@@ -181,23 +264,29 @@ static void HookedDemolish(__int64 thisPtr, __int64 building,
     // side effect of one, or remote work being replayed.
     if (depth == 1 && !LocalBuilds_InBuildingPlacement() && !BuildSync_IsApplyingRemote() &&
         !RoadSync_IsApplyingSegment() && g_terrainApplyingRemote == 0) {
-        if (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_GetState() != SESSION_IDLE)) {
-            if (callerRva == 0x83DA62) {
-                *retSlot = g_exeBase + 0x83DAB1;
+        const bool fromUi = (callerRva == kCallerDialog424Rva);
+        if (SyncBlock_IsActive() || SaveSync_IsWaitingLobbyActive() ||
+            (NativeMenu_IsHostOnNextLoad() && SaveSync_GetState() != SESSION_IDLE)) {
+            if (fromUi) {
+                *retSlot = g_exeBase + kDialog424SkipAllRva;
             }
             SaveSync_NotifyWaitingLobbyActionBlocked();
             InterlockedDecrement(&g_depth);
             return;
         }
         unsigned long long args[5] = { p3, p4, p5, p6, p7 };
-        if (Commands_TakeLocal() && DemolishAsCommand(thisPtr, building, args, callerRva)) {
-            if (callerRva == 0x83DA62) {
-                // Skip post-call 0x7FD000..0x7FD04E on the UI pass so it does not write
-                // +0x879/+0x630 before 0x168730 runs at the Lockstep boundary.
-                *retSlot = g_exeBase + 0x83DAB1;
+        const bool canTake = CanTakeDemolishCaller(callerRva);
+        if (canTake) {
+            const DemolishTakeResult taken = DemolishAsCommand(thisPtr, building, args, callerRva, fromUi);
+            if (taken != DEMOLISH_TAKE_PASSTHROUGH) {
+                if (fromUi) {
+                    // Accepted: skip 0x83DA62..0x83DAB0 (+0x879/+0x630 writes) on UI thread while closing dialog.
+                    // Rejected (TwoStates): also skip 0x83DAB1..0x83DB67 (camera shake + demolish sounds).
+                    *retSlot = g_exeBase + (taken == DEMOLISH_TAKE_REJECTED ? kDialog424SkipAllRva : kDialog424SkipWriteRva);
+                }
+                InterlockedDecrement(&g_depth);
+                return;
             }
-            InterlockedDecrement(&g_depth);
-            return;
         }
         // The replay channels are not used with the determinism layer on.
         if (!Determinism_IsActive()) Capture(thisPtr, building, args, ret);
@@ -229,23 +318,41 @@ void DemolishHook_Tick()
     g_captureCount = 0;
 }
 
+static void AssignDemolishOfficeIfRequested(__int64 thisPtr, __int64 building, const BuildSyncMsg& msg)
+{
+    if (!msg.assignFromTool || *(unsigned char*)(building + BLD_IS_DEMOLITION_SITE_OFFSET) == 0)
+        return;
+    U64 office = Ref_BuildingAt(msg.assignOffice);
+    if (!office) return;
+    typedef void (*AssignOfficeFn)(__int64 world, __int64 office, __int64 target,
+                                   float dist, unsigned char p5, unsigned char isDemolishOffice);
+    ((AssignOfficeFn)(g_exeBase + 0x17A5E0))(thisPtr, (__int64)office, building,
+                                             msg.assignDist, 0, msg.assignIsDemolishOffice);
+    if (msg.assignPriority) {
+        typedef void (*SetPriorityFn)(__int64 world, __int64 target, unsigned char prio);
+        ((SetPriorityFn)(g_exeBase + 0x1B91B0))(thisPtr, building, 1);
+    }
+}
+
 bool DemolishHook_CallOriginal(__int64 thisPtr, __int64 building, const BuildSyncMsg& msg)
 {
     DemolishFn fn = g_origDemolish ? g_origDemolish : (DemolishFn)(g_exeBase + HOOK_DEMOLISH_RVA);
     __try {
-        BuildMode savedMode = BuildMode_Read();
-        int* shiftFlag = (int*)(g_exeBase + 0xA1FA40);
-        int* ctrlFlag  = (int*)(g_exeBase + 0xA1FA44);
-        unsigned long long* af8Ptr = (unsigned long long*)(thisPtr + 0xB20);
-        int savedShift = *shiftFlag;
-        int savedCtrl  = *ctrlFlag;
-        unsigned long long savedAf8 = *af8Ptr;
+        const bool alreadyDemolishing = (*(unsigned char*)(building + BLD_IS_DEMOLITION_SITE_OFFSET) != 0);
+        if (alreadyDemolishing) {
+            if (msg.assignFromTool && IsInBuildingsVector(building)) {
+                AssignDemolishOfficeIfRequested(thisPtr, building, msg);
+            }
+            return true;
+        }
 
-        BuildMode_Write(msg.mode);
-        *shiftFlag = msg.demolishShift ? 1 : 0;
-        *ctrlFlag  = msg.demolishCtrl ? 1 : 0;
-        if (msg.assignFromTool)
-            *af8Ptr = 0;
+        BuildMode savedMode = BuildMode_Read();
+        BuildMode applyMode = msg.mode;
+        if (msg.assignFromTool) {
+            applyMode.rub = 0;
+            applyMode.usd = 0;
+        }
+        BuildMode_Write(applyMode);
         *(unsigned char*)(building + OBJ_DEMOLISH_FLAG_OFFSET) = msg.demolishEb1;
 
         InterlockedIncrement(&g_depth);
@@ -254,9 +361,6 @@ bool DemolishHook_CallOriginal(__int64 thisPtr, __int64 building, const BuildSyn
                msg.demolishArgs[3], msg.demolishArgs[4]);
         } __finally {
             InterlockedDecrement(&g_depth);
-            *af8Ptr = savedAf8;
-            *ctrlFlag = savedCtrl;
-            *shiftFlag = savedShift;
             BuildMode_Write(savedMode);
         }
 
@@ -270,19 +374,7 @@ bool DemolishHook_CallOriginal(__int64 thisPtr, __int64 building, const BuildSyn
                 int maxW = *(int*)(building + 0x62C);
                 *(int*)(building + 0x630) = (msg.sliderValue < maxW) ? msg.sliderValue : maxW;
             }
-            if (msg.assignFromTool && *(unsigned char*)(building + 0xEA8) != 0) {
-                U64 office = Ref_BuildingAt(msg.assignOffice);
-                if (office) {
-                    typedef void (*AssignOfficeFn)(__int64 world, __int64 office, __int64 target,
-                                                   float dist, unsigned char p5, unsigned char isDemolishOffice);
-                    ((AssignOfficeFn)(g_exeBase + 0x17A5E0))(thisPtr, (__int64)office, building,
-                                                             msg.assignDist, 0, msg.assignIsDemolishOffice);
-                    if (msg.assignPriority) {
-                        typedef void (*SetPriorityFn)(__int64 world, __int64 target, unsigned char prio);
-                        ((SetPriorityFn)(g_exeBase + 0x1B91B0))(thisPtr, building, 1);
-                    }
-                }
-            }
+            AssignDemolishOfficeIfRequested(thisPtr, building, msg);
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {

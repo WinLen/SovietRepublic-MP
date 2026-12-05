@@ -3081,13 +3081,22 @@ static bool SubTest_Stress_M1_IndependentFinancingStress()
     TEST_CHECK_NEAR(TwoStates_GetDollars(1), 500000.0, 1e-4);
     TEST_CHECK_NEAR(TwoStates_GetDollars(2), 350000.0, 1e-4);
 
-    BuildMode bm = {};
-    bm.rub = 0;
-    bm.usd = 0;
-    bm.b00 = 1;
-    if (bm.rub == 0 && bm.usd == 0 && bm.b00 > 0)
-        bm.b00 = -bm.b00;
-    TEST_CHECK(bm.b00 < 0);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *(int*)(world + BUILD_MODE_RUB_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_USD_OFFSET) = 0;
+    *(int*)(world + BUILD_MODE_B00_OFFSET) = 280;
+    *(int*)(world + BUILD_MODE_B04_OFFSET) = 0;
+    *(world + WORLD_PICK_MODE_A_OFFSET) = 1u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 1u;
+    BuildMode bm = BuildMode_Read();
+    TEST_CHECK(bm.rub == 0 && bm.usd == 0 && bm.b00 == 280);
+    TEST_CHECK(bm.hasPickModes == 1u && bm.pickModes == 0x03u);
+    BuildMode writeZeroPick = bm;
+    writeZeroPick.pickModes = 0u;
+    BuildMode_Write(writeZeroPick);
+    TEST_CHECK(*(int*)(world + BUILD_MODE_B00_OFFSET) == 280);
+    TEST_CHECK(*(world + WORLD_PICK_MODE_A_OFFSET) == 1u);
+    TEST_CHECK(*(world + WORLD_PICK_MODE_B_OFFSET) == 1u);
 
     TEST_CHECK(!TwoStates_CanControlBuilding(101, -500.0f, 100.0f, 2));
     TEST_CHECK(TwoStates_CanControlBuilding(101, -500.0f, 100.0f, 1));

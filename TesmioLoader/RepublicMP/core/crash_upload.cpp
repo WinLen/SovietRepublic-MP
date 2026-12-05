@@ -2,6 +2,7 @@
 // See crash_upload.h.
 #include "crash_upload.h"
 #include "diag_log.h"
+#include "plugin_conflict.h"
 #include "version.h"
 #include "../session/save_sync.h"
 #include "../session/two_states.h"
@@ -70,35 +71,118 @@ void AppendJsonEscaped(std::string& dst, const char* s)
 
 std::string BuildReportInfoJson(const CrashUploadMeta& meta)
 {
-    char numBuf[128] = {};
-    std::string js;
-    js.reserve(512);
-    js.append("{\n  \"reason\": ");
-    AppendJsonEscaped(js, meta.reason[0] ? meta.reason : "OTHER");
-    js.append(",\n  \"role\": ");
-    AppendJsonEscaped(js, meta.role[0] ? meta.role : "UNKNOWN");
-    js.append(",\n  \"version\": ");
-    AppendJsonEscaped(js, meta.version[0] ? meta.version : REPUBLICMP_VERSION);
-    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "%llu", meta.tick);
-    js.append(",\n  \"tick\": ").append(numBuf);
-    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"%08X\"", meta.dllCrc);
-    js.append(",\n  \"dll_crc\": ").append(numBuf);
-    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%08X\"", meta.peStamp);
-    js.append(",\n  \"pe_stamp\": ").append(numBuf);
-    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%04X\"", meta.dlcHost);
-    js.append(",\n  \"dlc_host\": ").append(numBuf);
-    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%04X\"", meta.dlcClient);
-    js.append(",\n  \"dlc_client\": ").append(numBuf);
-    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%04X\"", meta.dlcCommon);
-    js.append(",\n  \"dlc_common\": ").append(numBuf);
-    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "%d", meta.twoStatesMode);
-    js.append(",\n  \"two_states_mode\": ").append(numBuf);
-    js.append(",\n  \"player_tag\": ");
-    AppendJsonEscaped(js, meta.playerTag);
-    js.append(",\n  \"desync_msg\": ");
-    AppendJsonEscaped(js, meta.desyncMsg);
-    js.append("\n}\n");
-    return js;
+    return CrashUpload_BuildReportInfoJson(meta);
+}
+
+const char* FindLastSubstring(const char* haystack, const char* needle)
+{
+    if (!haystack || !needle || !needle[0]) return nullptr;
+    const char* last = nullptr;
+    const size_t nlen = strlen(needle);
+    for (const char* p = strstr(haystack, needle); p != nullptr; p = strstr(p + nlen, needle)) {
+        last = p;
+    }
+    return last;
+}
+
+const char* FindLineEnd(const char* p)
+{
+    while (*p && *p != '\r' && *p != '\n') ++p;
+    return p;
+}
+
+const char* FindPlusHexInRange(const char* start, const char* end)
+{
+    for (const char* p = start; p < end; ++p) {
+        if (*p != '+') continue;
+        const char* q = p + 1;
+        while (q < end && (*q == ' ' || *q == '\t')) ++q;
+        if (q + 1 < end && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+bool CopyTrimmedBasename(const char* start, const char* end, char* outModule, size_t outCap)
+{
+    if (!outModule || outCap == 0) return false;
+    outModule[0] = '\0';
+    while (start < end && (*start == ' ' || *start == '\t')) ++start;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+    if (start >= end) return false;
+
+    const char* base = start;
+    for (const char* p = start; p < end; ++p) {
+        if (*p == '\\' || *p == '/') {
+            base = p + 1;
+        }
+    }
+    if (base >= end) return false;
+
+    size_t len = static_cast<size_t>(end - base);
+    if (len >= outCap) len = outCap - 1;
+    memcpy(outModule, base, len);
+    outModule[len] = '\0';
+    return outModule[0] != '\0';
+}
+
+bool TryExtractAfterTagAt(const char* text, const char* tag, char* outModule, size_t outCap)
+{
+    const char* hit = FindLastSubstring(text, tag);
+    if (!hit) return false;
+    const char* lineEnd = FindLineEnd(hit);
+    const char* atPos = strstr(hit, " at ");
+    if (!atPos || atPos >= lineEnd) return false;
+    const char* spanStart = atPos + 4;
+    const char* plusPos = FindPlusHexInRange(spanStart, lineEnd);
+    if (!plusPos) return false;
+    return CopyTrimmedBasename(spanStart, plusPos, outModule, outCap);
+}
+
+bool TryExtractPlusOffsetFromLine(const char* lineStart, const char* lineEnd,
+                                  char* outModule, size_t outCap)
+{
+    const char* plusPos = FindPlusHexInRange(lineStart, lineEnd);
+    if (!plusPos) return false;
+
+    const char* spanStart = lineStart;
+    const char* lastBracket = nullptr;
+    for (const char* p = lineStart; p < plusPos; ++p) {
+        if (*p == ']') lastBracket = p;
+    }
+    if (lastBracket && lastBracket + 1 < plusPos) {
+        spanStart = lastBracket + 1;
+    }
+    return CopyTrimmedBasename(spanStart, plusPos, outModule, outCap);
+}
+
+bool TryExtractNextLinePlusOffset(const char* hit, char* outModule, size_t outCap)
+{
+    const char* eol = FindLineEnd(hit);
+    while (*eol == '\r' || *eol == '\n') ++eol;
+    if (!*eol) return false;
+    return TryExtractPlusOffsetFromLine(eol, FindLineEnd(eol), outModule, outCap);
+}
+
+bool TryExtractLoaderCrashNextLine(const char* text, char* outModule, size_t outCap)
+{
+    const char* hit = FindLastSubstring(text, "=== CRASH:");
+    if (!hit) return false;
+    if (TryExtractNextLinePlusOffset(hit, outModule, outCap)) return true;
+    return TryExtractPlusOffsetFromLine(hit + 10, FindLineEnd(hit), outModule, outCap);
+}
+
+bool TryExtractFaultToken(const char* text, char* outModule, size_t outCap)
+{
+    const char* hit = FindLastSubstring(text, "FAULT ");
+    if (!hit) return false;
+    const char* lineEnd = FindLineEnd(hit);
+    const char* plusPos = FindPlusHexInRange(hit + 6, lineEnd);
+    if (plusPos) {
+        return CopyTrimmedBasename(hit + 6, plusPos, outModule, outCap);
+    }
+    return TryExtractNextLinePlusOffset(hit, outModule, outCap);
 }
 
 bool TryReadSpecTail(const char* gameDir, const char* baseDir, const LogSpec& spec,
@@ -112,6 +196,30 @@ bool TryReadSpecTail(const char* gameDir, const char* baseDir, const LogSpec& sp
         DiagLog_ReadFileTail(path, maxBytes, outBuf);
     }
     return !outBuf.empty();
+}
+
+void PopulateConflictAndFaultMeta(const char* gameDir, const char* baseDir, CrashUploadMeta& meta, bool readPrevFault)
+{
+    meta.conflictCount = PluginConflict_GetCount();
+    const std::string summary = PluginConflict_FormatSummary(3);
+    if (!summary.empty()) {
+        PluginConflict_CopyUtf8Truncated(meta.conflictSummary, sizeof(meta.conflictSummary), summary.c_str());
+    }
+    if (!readPrevFault || !gameDir || !gameDir[0]) return;
+
+    static const size_t kProbeIndices[] = { 0, 1, 3 }; // LastCrash, Diagnostics.prev, tesmioloader.prev
+    for (size_t idx : kProbeIndices) {
+        std::vector<unsigned char> buf;
+        if (!TryReadSpecTail(gameDir, baseDir, kLogSpecs[idx], 64u * 1024u, buf)) continue;
+        buf.push_back('\0');
+        char rawFault[sizeof(meta.faultModule)] = {};
+        if (CrashUpload_ExtractFaultModuleFromText(reinterpret_cast<const char*>(buf.data()),
+                                                   rawFault, sizeof(rawFault))) {
+            const std::string faultUtf8 = PluginConflict_ToValidUtf8(rawFault);
+            PluginConflict_CopyUtf8Truncated(meta.faultModule, sizeof(meta.faultModule), faultUtf8.c_str());
+            break;
+        }
+    }
 }
 
 bool TryBuildZipWithScale(const char* gameDir, const char* baseDir,
@@ -225,17 +333,6 @@ void FillPlayerTag(char* outTag, size_t outCap)
     strncpy_s(outTag, outCap, "Player", _TRUNCATE);
 }
 
-std::wstring ToWideUtf8(const char* s)
-{
-    if (!s || !s[0]) return L"";
-    int needed = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-    if (needed <= 0) return L"";
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, &out[0], needed);
-    if (!out.empty() && out.back() == L'\0') out.pop_back();
-    return out;
-}
-
 void BuildExtraHeaders(const char* ingestKey, const CrashUploadMeta& meta, std::wstring& outHdrs)
 {
     std::string raw;
@@ -247,7 +344,14 @@ void BuildExtraHeaders(const char* ingestKey, const CrashUploadMeta& meta, std::
     raw.append("X-RepublicMP-Reason: ").append(meta.reason[0] ? meta.reason : "OTHER").append("\r\n");
     raw.append("X-RepublicMP-Version: ").append(meta.version[0] ? meta.version : REPUBLICMP_VERSION).append("\r\n");
     raw.append("X-RepublicMP-Role: ").append(meta.role[0] ? meta.role : "UNKNOWN").append("\r\n");
-    outHdrs = ToWideUtf8(raw.c_str());
+    outHdrs = PluginConflict_Utf8ToWide(raw.c_str());
+}
+
+std::string FormatFaultModuleForLog(const CrashUploadMeta& meta)
+{
+    if (!meta.faultModule[0]) return "none";
+    const std::string utf8 = PluginConflict_ToValidUtf8(meta.faultModule);
+    return utf8.empty() ? std::string("none") : utf8;
 }
 
 struct UploadWorkerJob {
@@ -284,10 +388,13 @@ DWORD WINAPI CrashUploadWorkerProc(LPVOID param)
                     CrashUpload_MarkFingerprintUploaded(job->gameDir.c_str(), job->lastCrashOnlyFingerprint);
                 }
             }
-            DiagLog_Printf("CRASH_UP", "Upload %s (reason=%s, role=%s, zip=%u B, http=%lu)",
+            const std::string faultMod = FormatFaultModuleForLog(job->meta);
+            DiagLog_Printf("CRASH_UP",
+                           "Upload %s (reason=%s, role=%s, zip=%u B, http=%lu, fault_module=%s, conflict_count=%d)",
                            ok ? "succeeded" : "skipped/failed",
                            job->meta.reason, job->meta.role,
-                           static_cast<unsigned int>(zipData.size()), status);
+                           static_cast<unsigned int>(zipData.size()), status,
+                           faultMod.c_str(), job->meta.conflictCount);
         }
     }
 
@@ -312,6 +419,64 @@ bool SpawnWorkerJob(std::unique_ptr<UploadWorkerJob> job)
 
 } // namespace
 
+bool CrashUpload_ExtractFaultModuleFromText(const char* text, char* outModule, size_t outCap)
+{
+    if (!outModule || outCap == 0) return false;
+    outModule[0] = '\0';
+    if (!text || !text[0]) return false;
+
+    if (TryExtractAfterTagAt(text, "[UEF] EXCEPTION", outModule, outCap)) return true;
+    if (TryExtractAfterTagAt(text, "[VEH] EXCEPTION", outModule, outCap)) return true;
+    if (TryExtractLoaderCrashNextLine(text, outModule, outCap)) return true;
+    if (TryExtractFaultToken(text, outModule, outCap)) return true;
+    return false;
+}
+
+std::string CrashUpload_BuildReportInfoJson(const CrashUploadMeta& meta)
+{
+    char numBuf[128] = {};
+    std::string js;
+    js.reserve(640);
+    js.append("{\n  \"reason\": ");
+    AppendJsonEscaped(js, meta.reason[0] ? meta.reason : "OTHER");
+    js.append(",\n  \"role\": ");
+    AppendJsonEscaped(js, meta.role[0] ? meta.role : "UNKNOWN");
+    js.append(",\n  \"version\": ");
+    AppendJsonEscaped(js, meta.version[0] ? meta.version : REPUBLICMP_VERSION);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "%llu", meta.tick);
+    js.append(",\n  \"tick\": ").append(numBuf);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"%08X\"", meta.dllCrc);
+    js.append(",\n  \"dll_crc\": ").append(numBuf);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%08X\"", meta.peStamp);
+    js.append(",\n  \"pe_stamp\": ").append(numBuf);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%04X\"", meta.dlcHost);
+    js.append(",\n  \"dlc_host\": ").append(numBuf);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%04X\"", meta.dlcClient);
+    js.append(",\n  \"dlc_client\": ").append(numBuf);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "\"0x%04X\"", meta.dlcCommon);
+    js.append(",\n  \"dlc_common\": ").append(numBuf);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "%d", meta.twoStatesMode);
+    js.append(",\n  \"two_states_mode\": ").append(numBuf);
+    js.append(",\n  \"player_tag\": ");
+    AppendJsonEscaped(js, meta.playerTag);
+    js.append(",\n  \"desync_msg\": ");
+    AppendJsonEscaped(js, meta.desyncMsg);
+    const std::string faultUtf8 = PluginConflict_ToValidUtf8(meta.faultModule);
+    char faultSafe[sizeof(meta.faultModule)] = {};
+    PluginConflict_CopyUtf8Truncated(faultSafe, sizeof(faultSafe), faultUtf8.c_str());
+    js.append(",\n  \"fault_module\": ");
+    AppendJsonEscaped(js, faultSafe);
+    _snprintf_s(numBuf, sizeof(numBuf), _TRUNCATE, "%d", meta.conflictCount);
+    js.append(",\n  \"conflict_count\": ").append(numBuf);
+    const std::string summaryUtf8 = PluginConflict_ToValidUtf8(meta.conflictSummary);
+    char summarySafe[sizeof(meta.conflictSummary)] = {};
+    PluginConflict_CopyUtf8Truncated(summarySafe, sizeof(summarySafe), summaryUtf8.c_str());
+    js.append(",\n  \"conflicts\": ");
+    AppendJsonEscaped(js, summarySafe);
+    js.append("\n}\n");
+    return js;
+}
+
 bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
                                 const CrashUploadMeta& meta, std::vector<unsigned char>& outZip)
 {
@@ -325,6 +490,15 @@ bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
         }
         if (candidate.size() <= CRASH_UPLOAD_MAX_ZIP_BYTES) {
             outZip.swap(candidate);
+            const std::string faultMod = FormatFaultModuleForLog(meta);
+            DiagLog_Printf("CRASH_UP",
+                           "Built report zip (reason=%s, role=%s, zip=%u B, scale=%zu, fault_module=%s, conflict_count=%d)",
+                           meta.reason[0] ? meta.reason : "OTHER",
+                           meta.role[0] ? meta.role : "UNKNOWN",
+                           static_cast<unsigned int>(outZip.size()),
+                           scale,
+                           faultMod.c_str(),
+                           meta.conflictCount);
             return true;
         }
     }
@@ -437,7 +611,7 @@ bool CrashUpload_PostZipToUrl(const char* urlUtf8, const char* ingestKey,
         return false;
     }
 
-    std::wstring wUrl = ToWideUtf8(urlUtf8);
+    std::wstring wUrl = PluginConflict_Utf8ToWide(urlUtf8);
     if (wUrl.empty()) return false;
 
     URL_COMPONENTS uc = {};
@@ -535,6 +709,7 @@ void CrashUpload_InitAndCheckPrevCrashAsync(void)
     SaveSync_GetDlcMasks(&job->meta.dlcHost, &job->meta.dlcClient, &job->meta.dlcCommon);
     job->meta.twoStatesMode = static_cast<int>(TwoStates_GetMode());
     FillPlayerTag(job->meta.playerTag, sizeof(job->meta.playerTag));
+    PopulateConflictAndFaultMeta(gameDir, baseDir, job->meta, true);
 
     SpawnWorkerJob(std::move(job));
 }
@@ -572,6 +747,7 @@ void CrashUpload_NotifyDesyncAsync(const char* desyncMsg, unsigned long long tic
     SaveSync_GetDlcMasks(&job->meta.dlcHost, &job->meta.dlcClient, &job->meta.dlcCommon);
     job->meta.twoStatesMode = static_cast<int>(TwoStates_GetMode());
     FillPlayerTag(job->meta.playerTag, sizeof(job->meta.playerTag));
+    PopulateConflictAndFaultMeta(gameDir, baseDir, job->meta, false);
 
     SpawnWorkerJob(std::move(job));
 }

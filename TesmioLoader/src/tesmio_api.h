@@ -306,6 +306,21 @@ typedef struct TsmPluginManagerApi
     void (*clearSessionOverride)(void);
 } TsmPluginManagerApi;
 
+#define TSM_SERVICE_CONFLICTS "loader_conflicts"
+#define TSM_CONFLICTS_VERSION 1u
+
+#define TSM_CONFLICT_FOREIGN_MP      1
+#define TSM_CONFLICT_DUPLICATE_RMP   2
+#define TSM_CONFLICT_DUPLICATE_NAME  3
+#define TSM_CONFLICT_CRITICAL_LOADED 4
+
+typedef struct TsmConflictApi
+{
+    int (*count)(void);
+    int (*getInfo)(int index, int* kindOut, int* wasEnabledOut,
+                   char* fileOut, int fileMax, char* fullPathOut, int pathMax);
+} TsmConflictApi;
+
 #ifdef __cplusplus
 }
 #endif

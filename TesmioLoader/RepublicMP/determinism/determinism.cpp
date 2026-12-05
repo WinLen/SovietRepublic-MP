@@ -485,15 +485,48 @@ static inline void Determinism_InvalidateFillingEventCache()
     ReleaseSRWLockExclusive(&g_fillingCacheLock);
 }
 
+static bool SafeReadAlignedPtr(const void* addr, uintptr_t* out)
+{
+    if (!addr || !out) return false;
+    *out = 0;
+    if ((reinterpret_cast<uintptr_t>(addr) & 7u) != 0u) {
+        return SafeReadPod(addr, out);
+    }
+    uintptr_t val = 0;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        val = *reinterpret_cast<const volatile uintptr_t*>(addr);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (ok) {
+        *out = val;
+    } else {
+        static std::atomic<int> s_safeReadAlignedFaults{ 0 };
+        if (s_safeReadAlignedFaults.fetch_add(1, std::memory_order_relaxed) < 4) {
+            DiagLog_Printf("DET", "SafeReadAlignedPtr guarded invalid read addr=0x%llX",
+                           static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+        }
+    }
+    return ok;
+}
+
 static HANDLE ReadCurrentFillingStartEventSafe()
 {
     if (g_exeBase == nullptr) return nullptr;
-    uint64_t objAddr = 0;
-    if (!SafeReadPod(g_exeBase + FILLING_OBJ_RVA, &objAddr) || !IsPointerLikeX64(objAddr)) return nullptr;
-    BYTE* obj = reinterpret_cast<BYTE*>(static_cast<uintptr_t>(objAddr));
-    HANDLE ev = nullptr;
-    if (!SafeReadPod(obj + FILLING_START_EVENT_OFFSET, &ev)) return nullptr;
-    return ev;
+    uintptr_t objAddr = 0;
+    if (!SafeReadAlignedPtr(g_exeBase + FILLING_OBJ_RVA, &objAddr) ||
+        !IsPointerLikeX64(static_cast<uint64_t>(objAddr))) {
+        return nullptr;
+    }
+    BYTE* obj = reinterpret_cast<BYTE*>(objAddr);
+    uintptr_t evRaw = 0;
+    if (!SafeReadAlignedPtr(obj + FILLING_START_EVENT_OFFSET, &evRaw)) return nullptr;
+    return reinterpret_cast<HANDLE>(evRaw);
 }
 
 void Determinism_ClearFillingWorkQueues(unsigned char* exeBase)
@@ -577,17 +610,19 @@ static bool HandleSetEventFillingCheck(HANDLE h, bool* outMatchedFilling, bool* 
     const HANDLE staleEvent = g_fillingStaleEvent;
     ReleaseSRWLockExclusive(&g_fillingCacheLock);
 
-    uint64_t objAddr = 0;
-    if (!SafeReadPod(g_exeBase + FILLING_OBJ_RVA, &objAddr) || !IsPointerLikeX64(objAddr)) {
+    uintptr_t objAddr = 0;
+    if (!SafeReadAlignedPtr(g_exeBase + FILLING_OBJ_RVA, &objAddr) ||
+        !IsPointerLikeX64(static_cast<uint64_t>(objAddr))) {
         Determinism_InvalidateFillingEventCache();
         return false;
     }
-    BYTE* obj = reinterpret_cast<BYTE*>(static_cast<uintptr_t>(objAddr));
-    HANDLE startEvent = nullptr;
-    if (!SafeReadPod(obj + FILLING_START_EVENT_OFFSET, &startEvent) || startEvent == nullptr) {
+    BYTE* obj = reinterpret_cast<BYTE*>(objAddr);
+    uintptr_t startEventRaw = 0;
+    if (!SafeReadAlignedPtr(obj + FILLING_START_EVENT_OFFSET, &startEventRaw) || startEventRaw == 0u) {
         Determinism_InvalidateFillingEventCache();
         return false;
     }
+    HANDLE startEvent = reinterpret_cast<HANDLE>(startEventRaw);
     BYTE quitting = 0;
     if (!SafeReadPod(obj + FILLING_QUIT_OFFSET, &quitting)) {
         Determinism_InvalidateFillingEventCache();
@@ -2158,6 +2193,9 @@ void Determinism_BeforeLate()
         TwoStates_BeforeSubStep(g_exeBase + 0xA1EF20, false);
         DiagPerf_Record(DIAG_PERF_TS_STEP, DiagPerf_Now() - tsBeforeLateT0);
     }
+    if (g_sessionRunning) {
+        SmokeDriver_OnBeforeLate(g_frameStep && g_frameEarly, g_paused, g_stepCount, g_sessionHost);
+    }
 }
 
 void Determinism_AfterLate()
@@ -2209,6 +2247,9 @@ void Determinism_AfterLate()
     if (GetProbeState() == PROBE_RUNNING && (g_frameFault || g_runStep >= (unsigned long long)g_probeSteps))
         InterlockedExchange(&g_probeState, PROBE_RUN_DONE);
     g_afterLateEndQpc.store(DiagPerf_Now(), std::memory_order_relaxed);
+    if (g_sessionRunning) {
+        SmokeDriver_OnAfterLate(completedSimStep, g_paused, g_stepCount, g_sessionHost);
+    }
     if (completedSimStep && g_sessionRunning) {
         SmokeDriver_OnSimStep(g_stepCount, g_sessionHost);
     }

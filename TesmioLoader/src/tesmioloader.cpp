@@ -1221,6 +1221,126 @@ struct KnownPluginEntry
 static KnownPluginEntry g_knownPlugins[MAX_PLUGINS];
 static int              g_knownPluginCount = 0;
 
+#define MAX_PLUGIN_CONFLICTS 16
+struct BlockedPluginConflict
+{
+    int  kind;
+    int  wasEnabled;
+    char file[MAX_PATH];
+    char fullPath[MAX_PATH];
+};
+static BlockedPluginConflict g_blockedConflicts[MAX_PLUGIN_CONFLICTS];
+static int                   g_blockedConflictCount = 0;
+static bool                  g_republicMpActive = false;
+
+static int ClassifyConflictingPluginFile(const char* file)
+{
+    if (!file || !file[0]) return 0;
+    const char* dot = strrchr(file, '.');
+    if (!dot || _stricmp(dot, ".dll") != 0) return 0;
+
+    size_t stemLen = (size_t)(dot - file);
+    if (stemLen == 0) return 0;
+
+    if (stemLen < 128)
+    {
+        char stem[128] = {};
+        memcpy(stem, file, stemLen);
+        stem[stemLen] = '\0';
+
+        static const char* const kForeignStems[] = {
+            "multiplayer", "wrsr_mp", "wrsrmp", "wrsr_multiplayer", "soviet_mp", "sovietmp"
+        };
+        for (int i = 0; i < (int)(sizeof(kForeignStems) / sizeof(kForeignStems[0])); i++)
+        {
+            if (_stricmp(stem, kForeignStems[i]) == 0)
+                return TSM_CONFLICT_FOREIGN_MP;
+        }
+    }
+
+    if (_strnicmp(file, "RepublicMP", 10) == 0 && _stricmp(file, "RepublicMP.dll") != 0)
+        return TSM_CONFLICT_DUPLICATE_RMP;
+
+    return 0;
+}
+
+static void RecordPluginConflict(int kind, int wasEnabled, const char* file, const char* fullPath)
+{
+    if (!file || !file[0]) return;
+    for (int i = 0; i < g_blockedConflictCount; i++)
+    {
+        if (_stricmp(g_blockedConflicts[i].file, file) == 0)
+        {
+            if (kind == TSM_CONFLICT_CRITICAL_LOADED)
+                g_blockedConflicts[i].kind = kind;
+            return;
+        }
+    }
+    if (g_blockedConflictCount >= MAX_PLUGIN_CONFLICTS) return;
+    BlockedPluginConflict* c = &g_blockedConflicts[g_blockedConflictCount++];
+    memset(c, 0, sizeof(*c));
+    c->kind = kind;
+    c->wasEnabled = wasEnabled;
+    strncpy_s(c->file, sizeof(c->file), file, _TRUNCATE);
+    if (fullPath && fullPath[0])
+        strncpy_s(c->fullPath, sizeof(c->fullPath), fullPath, _TRUNCATE);
+}
+
+static bool IsBlockedConflictFile(const char* file)
+{
+    if (!file || !file[0]) return false;
+    for (int i = 0; i < g_blockedConflictCount; i++)
+    {
+        if (_stricmp(g_blockedConflicts[i].file, file) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool AlreadyLoadedPluginName(const char* name)
+{
+    if (!name || !name[0]) return false;
+    for (int i = 0; i < g_pluginCount; i++)
+    {
+        if (g_plugin[i].name && _stricmp(g_plugin[i].name, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+static int ClassifyConflictingInitName(const char* name)
+{
+    if (!name || !name[0]) return 0;
+    if (g_republicMpActive &&
+        (_stricmp(name, "multiplayer") == 0 || _stricmp(name, "coop") == 0))
+        return TSM_CONFLICT_FOREIGN_MP;
+    if (_stricmp(name, "republicmp") == 0 && AlreadyLoadedPluginName("republicmp"))
+        return TSM_CONFLICT_DUPLICATE_NAME;
+    return 0;
+}
+
+static int pc_Count(void)
+{
+    return g_blockedConflictCount;
+}
+
+static int pc_GetInfo(int index, int* kindOut, int* wasEnabledOut,
+                      char* fileOut, int fileMax, char* fullPathOut, int pathMax)
+{
+    if (index < 0 || index >= g_blockedConflictCount) return 0;
+    const BlockedPluginConflict* c = &g_blockedConflicts[index];
+    if (kindOut) *kindOut = c->kind;
+    if (wasEnabledOut) *wasEnabledOut = c->wasEnabled;
+    if (fileOut && fileMax > 0) strncpy_s(fileOut, (size_t)fileMax, c->file, _TRUNCATE);
+    if (fullPathOut && pathMax > 0) strncpy_s(fullPathOut, (size_t)pathMax, c->fullPath, _TRUNCATE);
+    return 1;
+}
+
+static const TsmConflictApi kConflictApi = {
+    pc_Count,
+    pc_GetInfo
+};
+
 // --- the host table -------------------------------------------------------
 //
 // Thin adapters rather than the internals directly: the internals use C++
@@ -1462,6 +1582,16 @@ static void LoadOnePlugin(const char* file)
         return;
     }
 
+    if (g_republicMpActive && _stricmp(file, "RepublicMP.dll") != 0 &&
+        GetProcAddress(mod, "DiagLog_IsInSafeSeh") != nullptr)
+    {
+        RecordPluginConflict(TSM_CONFLICT_DUPLICATE_RMP, 1, file, path);
+        Logf("plugin   CONFLICT blocked renamed \"%s\" (name=republicmp, action=unloaded) at %s",
+             file, path);
+        FreeLibrary(mod);
+        return;
+    }
+
     TsmPluginApiVersionFn ver =
         (TsmPluginApiVersionFn)GetProcAddress(mod, TSM_EXPORT_APIVERSION);
     TsmPluginInitFn init =
@@ -1512,6 +1642,9 @@ static void LoadOnePlugin(const char* file)
 
     TsmPluginInfo info;
     memset(&info, 0, sizeof(info));
+    const int inlineBefore = g_pluginInlineHookCount;
+    const int iatBefore    = g_pluginIatHookCount;
+    const int svcBefore    = g_serviceCount;
     int rc = 1;
     __try { rc = init(&g_host, &info); }
     __except (FaultFilter("plugin init", GetExceptionInformation())) { rc = 1; }
@@ -1528,6 +1661,18 @@ static void LoadOnePlugin(const char* file)
         // go too, which is why FreeLibrary only happens on this path.
         Logf("plugin   \"%s\" declined to install (%d)", file, rc);
         FreeLibrary(mod);
+        return;
+    }
+
+    int initConflict = ClassifyConflictingInitName(info.name);
+    if (initConflict != 0)
+    {
+        const int addedInline = g_pluginInlineHookCount - inlineBefore;
+        const int addedIat    = g_pluginIatHookCount - iatBefore;
+        const int addedSvc    = g_serviceCount - svcBefore;
+        RecordPluginConflict(TSM_CONFLICT_CRITICAL_LOADED, 1, file, path);
+        Logf("plugin   CONFLICT critical \"%s\" (name=%s, action=pinned, inline=%d, iat=%d, svc=%d) at %s",
+             file, info.name ? info.name : "?", addedInline, addedIat, addedSvc, path);
         return;
     }
 
@@ -1566,6 +1711,18 @@ static LoadedPlugin* FindLoadedPluginByFile(const char* file)
 
 static void SetPluginHooksActive(const char* file, bool wantActive)
 {
+    if (IsBlockedConflictFile(file) ||
+        (g_republicMpActive && ClassifyConflictingPluginFile(file) != 0))
+    {
+        static LONG s_blockedHookRefusals = 0;
+        if (InterlockedCompareExchange(&s_blockedHookRefusals, 0, 0) < 16 &&
+            InterlockedIncrement(&s_blockedHookRefusals) <= 16)
+        {
+            Logf("plugin   CONFLICT refused SetPluginHooksActive(\"%s\", wantActive=%d)",
+                 file ? file : "?", wantActive ? 1 : 0);
+        }
+        return;
+    }
     LoadedPlugin* lp = FindLoadedPluginByFile(file);
     if (!lp && wantActive)
     {
@@ -1740,7 +1897,29 @@ static void LoadPlugins()
     BuildHostTable();
     g_currentPlugin = "tesmioloader";
     api_Provide(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION, &kPluginMgrApi);
+    api_Provide(TSM_SERVICE_CONFLICTS, TSM_CONFLICTS_VERSION, &kConflictApi);
     g_currentPlugin = "?";
+
+    // Probe and load RepublicMP.dll FIRST so g_republicMpActive is known before
+    // any alphabetically earlier conflicting plugin (e.g. a_multiplayer.dll).
+    {
+        char rmpPath[MAX_PATH];
+        _snprintf_s(rmpPath, sizeof(rmpPath), _TRUNCATE, "%s\\RepublicMP.dll", g_pluginDir);
+        DWORD rmpAttr = GetFileAttributesA(rmpPath);
+        bool rmpExists = (rmpAttr != INVALID_FILE_ATTRIBUTES && !(rmpAttr & FILE_ATTRIBUTE_DIRECTORY));
+        bool rmpEnabled = rmpExists && PluginEnabled("RepublicMP.dll");
+        if (rmpEnabled)
+        {
+            g_republicMpActive = true;
+            LoadOnePlugin("RepublicMP.dll");
+            if (!FindLoadedPluginByFile("RepublicMP.dll"))
+                g_republicMpActive = false;
+        }
+        else if (rmpExists)
+        {
+            Logf("plugin   %-16s off in tesmioloader.ini [plugins]", "RepublicMP.dll");
+        }
+    }
 
     char pattern[MAX_PATH];
     _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*.dll", g_pluginDir);
@@ -1758,8 +1937,38 @@ static void LoadPlugins()
     do
     {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (_stricmp(fd.cFileName, "RepublicMP.dll") == 0) continue;
+
         bool en = PluginEnabled(fd.cFileName);
-        if (_stricmp(fd.cFileName, "RepublicMP.dll") != 0 && g_knownPluginCount < MAX_PLUGINS)
+        if (g_republicMpActive)
+        {
+            int ckind = ClassifyConflictingPluginFile(fd.cFileName);
+            if (ckind != 0)
+            {
+                char fullPath[MAX_PATH];
+                _snprintf_s(fullPath, sizeof(fullPath), _TRUNCATE, "%s\\%s", g_pluginDir, fd.cFileName);
+                const char* reason = (ckind == TSM_CONFLICT_DUPLICATE_RMP)
+                    ? "duplicate RepublicMP DLL"
+                    : "conflicting multiplayer plugin";
+                RecordPluginConflict(ckind, en ? 1 : 0, fd.cFileName, fullPath);
+                Logf("plugin   CONFLICT blocked \"%s\" (%s, ini_enabled=%d) at %s",
+                     fd.cFileName, reason, en ? 1 : 0, fullPath);
+                continue;
+            }
+        }
+
+        if (en)
+        {
+            LoadOnePlugin(fd.cFileName);
+            if (IsBlockedConflictFile(fd.cFileName))
+                continue;
+        }
+        else
+        {
+            Logf("plugin   %-16s off in tesmioloader.ini [plugins]", fd.cFileName);
+        }
+
+        if (g_knownPluginCount < MAX_PLUGINS)
         {
             KnownPluginEntry* kp = &g_knownPlugins[g_knownPluginCount++];
             strncpy_s(kp->file, sizeof(kp->file), fd.cFileName, _TRUNCATE);
@@ -1768,17 +1977,14 @@ static void LoadPlugins()
             kp->localEnabled = en;
             kp->effectiveEnabled = en;
         }
-        if (!en)
-        {
-            Logf("plugin   %-16s off in tesmioloader.ini [plugins]", fd.cFileName);
-            continue;
-        }
-        LoadOnePlugin(fd.cFileName);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 
     StartPlugins();
-    Logf("plugin   %d loaded", g_pluginCount);
+    if (g_blockedConflictCount > 0)
+        Logf("plugin   %d loaded (%d conflict(s) blocked)", g_pluginCount, g_blockedConflictCount);
+    else
+        Logf("plugin   %d loaded", g_pluginCount);
 }
 
 // ---------------------------------------------------------------- save manifest

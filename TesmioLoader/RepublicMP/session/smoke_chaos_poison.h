@@ -14,5 +14,6 @@ uint64_t SmokePoison_GetSeed();
 void     SmokePoison_InitForTest(bool enabled, uint64_t seed);
 
 void SmokePoison_ApplyFrameDivergence(const unsigned char* exeBase, bool isHost,
-                                      unsigned long long tick, unsigned long long seed);
+                                      unsigned long long tick, unsigned long long seed,
+                                      bool skipInputPoison = false);
 void SmokePoison_DivergePreResyncTimers(const unsigned char* exeBase, bool isHost);

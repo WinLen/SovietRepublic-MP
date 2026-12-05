@@ -237,12 +237,11 @@ static bool SubTest_M1_Challenger2_SnapshotManagerRouteMemorySafety()
     TEST_CHECK(*(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 1);
 
     // -----------------------------------------------------------------------
-    // Case 2.4: EMPIRICAL VULNERABILITY CONFIRMATION:
-    // Non-canonical pointer in manager route buffer: 0xCCCCCCCCCCCCCCCCULL
-    // In production SnapshotManagerRoute (road_sync.cpp:741), raw memcpy(pts, rBeg, bytes)
-    // is executed without SEH wrapper.
+    // Case 2.4: Non-canonical pointer in manager route buffer: 0xCCCCCCCCCCCCCCCCULL
+    // SnapshotManagerRoute now validates IsPointerLikeX64(rBeg) and IsPointerLikeX64(rEnd)
+    // before memcpy, returning nullptr safely without faulting or dropping active drag.
     // -----------------------------------------------------------------------
-    printf("      [Challenger2-2.2] Non-canonical route pointer vulnerability verification ...\n");
+    printf("      [Challenger2-2.2] Non-canonical route pointer safety verification ...\n");
     fflush(stdout);
 
     *(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) = 1;
@@ -251,24 +250,11 @@ static bool SubTest_M1_Challenger2_SnapshotManagerRouteMemorySafety()
     *(char**)(roadMgr.data() + 0x410) = (char*)0xCCCCCCCCCCCCCCCCULL;
     *(char**)(roadMgr.data() + 0x418) = (char*)(0xCCCCCCCCCCCCCCCCULL + sizeof(RoadSyncPoint));
 
-    // When RoadSync_ApplyCommandSegment runs with non-canonical rBeg:
-    // 1. SnapshotManagerRoute enters: bytes = 32, count = 1.
-    // 2. malloc(32) succeeds on CRT heap.
-    // 3. raw memcpy(pts, 0xCCCCCCCCCCCCCCCC, 32) raises EXCEPTION_ACCESS_VIOLATION (0xC0000005).
-    // 4. Because SnapshotManagerRoute has NO SEH guard, the exception escapes.
-    // 5. In ApplySegmentImplInner, line 830 (saved = true) is skipped!
-    // 6. In __finally, if (saved) is false, so preview meshes (0x5F8, 0x600) are NOT restored!
-    // 7. Outer __except catches the AV: drew = true, forcing TOOL_DRAG_ACTIVE_OFFSET = 0 (drag cancelled)!
-    // 8. The malloc'd buffer in SnapshotManagerRoute is permanently LEAKED!
     bool okNonCanonical = RoadSync_ApplyCommandSegment(remoteMsg);
-    TEST_CHECK(okNonCanonical == false); // Caught and returned false
-
-    // EMPIRICAL PROOF OF VULNERABILITY:
-    // Local player's active drag was wiped to 0 and preview pointers lost because SnapshotManagerRoute lacked SEH!
-    bool dragWasWiped = (*(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 0);
-    bool previewsLost = (*(void**)(roadMgr.data() + 0x5F8) == nullptr);
-    TEST_CHECK(dragWasWiped);
-    TEST_CHECK(previewsLost);
+    TEST_CHECK(okNonCanonical == true);
+    TEST_CHECK(*(unsigned char*)(world + TOOL_DRAG_ACTIVE_OFFSET) == 1);
+    TEST_CHECK(*(void**)(roadMgr.data() + 0x5F8) == (void*)0x1111ULL);
+    TEST_CHECK(*(void**)(roadMgr.data() + 0x600) == (void*)0x2222ULL);
 
     // -----------------------------------------------------------------------
     // Case 2.5: Verify SafeSnapshotManagerRouteOracle handles non-canonical safely

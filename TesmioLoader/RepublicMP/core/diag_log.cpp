@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See diag_log.h.
 #include "diag_log.h"
+#include "plugin_conflict.h"
 #include "safe_mem.h"
 #include "version.h"
 #include "../session/save_sync.h"
@@ -289,16 +290,29 @@ static void AppendDiagLine(std::string& batch, const char* category, const char*
     batch.append(line);
 }
 
-static void DiagLog_CrashPrintf(const char* fmt, ...)
+static void DiagLog_CrashPrintfCat(const char* category, const char* fmt, va_list ap)
 {
     // Small stack footprint (~1.2 KB) so crash lines stay safe on EXCEPTION_STACK_OVERFLOW.
     char body[512], line[640];
+    FormatDiagLineVa(body, sizeof(body), line, sizeof(line), category ? category : "CRASH", fmt, ap);
+    WriteRawBlock(line, strlen(line), true);
+    NotifyPrintfTestSink(category ? category : "CRASH", body);
+}
+
+static void DiagLog_CrashPrintf(const char* fmt, ...)
+{
     va_list ap;
     va_start(ap, fmt);
-    FormatDiagLineVa(body, sizeof(body), line, sizeof(line), "CRASH", fmt, ap);
+    DiagLog_CrashPrintfCat("CRASH", fmt, ap);
     va_end(ap);
-    WriteRawBlock(line, strlen(line), true);
-    NotifyPrintfTestSink("CRASH", body);
+}
+
+static void DiagLog_ConflictCrashPrintf(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    DiagLog_CrashPrintfCat("CONFLICT", fmt, ap);
+    va_end(ap);
 }
 
 void DiagLog_Printf(const char* category, const char* fmt, ...)
@@ -468,6 +482,25 @@ static __declspec(noinline) void LogCrashStackWalkGuarded(uintptr_t rsp)
     }
 }
 
+static void EmitConflictFaultTag(const EXCEPTION_RECORD* rec, bool useFileSink)
+{
+    if (!rec) return;
+    const bool faultInForeign = PluginConflict_IsAddressInForeignMpModule(rec->ExceptionAddress);
+    const int conflictCount = PluginConflict_GetCount();
+    if (!faultInForeign && conflictCount <= 0) return;
+
+    if (useFileSink) {
+        DiagLog_ConflictCrashPrintf("[CONFLICT] fault_in_foreign=%d conflicts=%d",
+                                    faultInForeign ? 1 : 0, conflictCount);
+    } else {
+        char tagBody[128] = {};
+        _snprintf_s(tagBody, sizeof(tagBody), _TRUNCATE,
+                    "[CONFLICT] fault_in_foreign=%d conflicts=%d",
+                    faultInForeign ? 1 : 0, conflictCount);
+        NotifyPrintfTestSink("CONFLICT", tagBody);
+    }
+}
+
 static __declspec(noinline) void LogExceptionBodyGuarded(PEXCEPTION_POINTERS ep, const char* sourceTag)
 {
     __try {
@@ -496,6 +529,7 @@ static __declspec(noinline) void LogExceptionBodyGuarded(PEXCEPTION_POINTERS ep,
         if (code != EXCEPTION_STACK_OVERFLOW) {
             LogCrashStackWalkGuarded((uintptr_t)c->Rsp);
         }
+        EmitConflictFaultTag(ep->ExceptionRecord, true);
         DiagLog_CrashPrintf("=================================================================");
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -505,6 +539,7 @@ static void LogExceptionRecordAndStack(PEXCEPTION_POINTERS ep, const char* sourc
 {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (g_crashTestSink) {
+        EmitConflictFaultTag(ep->ExceptionRecord, false);
         g_crashTestSink(sourceTag ? sourceTag : "VEH", (unsigned long)code,
                         (uintptr_t)ep->ExceptionRecord->ExceptionAddress, g_crashTestSinkCtx);
         return;
@@ -541,6 +576,39 @@ static thread_local DWORD t_vehLoggedCode = 0;
 static thread_local uintptr_t t_vehLoggedAddr = 0;
 static volatile LONG g_vehLogCount = 0;
 static volatile LONG g_fatalCrashLogged = 0;
+static volatile LONG g_foreignVehLogged = 0;
+
+static __declspec(noinline) void LogForeignVehWithSymbolGuarded(DWORD code, uintptr_t addr)
+{
+    __try {
+        char faultSym[256] = {};
+        FormatAddressModule(addr, faultSym, sizeof(faultSym));
+        DiagLog_ConflictCrashPrintf(
+            "First-chance exception 0x%08lX inside conflicting foreign MP module %s (VEH budget preserved)",
+            (unsigned long)code, faultSym);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static __declspec(noinline) void LogForeignVehOverflowGuarded(DWORD code, uintptr_t addr)
+{
+    __try {
+        DiagLog_ConflictCrashPrintf(
+            "First-chance exception 0x%08lX inside conflicting foreign MP module 0x%p (VEH budget preserved)",
+            (unsigned long)code, reinterpret_cast<void*>(addr));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void HandleForeignVehOnce(DWORD code, uintptr_t addr)
+{
+    CrashDumpGuard dumpGuard(t_inCrashDump);
+    if (code == EXCEPTION_STACK_OVERFLOW) {
+        LogForeignVehOverflowGuarded(code, addr);
+    } else {
+        LogForeignVehWithSymbolGuarded(code, addr);
+    }
+}
 
 static void ClearVehLoggedMarker()
 {
@@ -570,6 +638,12 @@ static LONG WINAPI DiagVectoredExceptionHandler(PEXCEPTION_POINTERS ep)
 
     if (t_safeSehDepth > 0)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (PluginConflict_IsAddressInForeignMpModule(ep->ExceptionRecord->ExceptionAddress)) {
+        if (InterlockedCompareExchange(&g_foreignVehLogged, 1, 0) == 0) {
+            HandleForeignVehOnce(code, reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress));
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (InterlockedCompareExchange(&g_fatalCrashLogged, 0, 0) != 0)
         return EXCEPTION_CONTINUE_SEARCH;
     if (InterlockedCompareExchange(&g_vehLogCount, 0, 0) >= 20 || InterlockedIncrement(&g_vehLogCount) > 20) {
@@ -655,8 +729,14 @@ void DiagLog_ResetCrashHandlersForTest(void)
     InterlockedExchange(&g_vehLogCount, 0);
     InterlockedExchange(&g_vehCapLogged, 0);
     InterlockedExchange(&g_fatalCrashLogged, 0);
+    InterlockedExchange(&g_foreignVehLogged, 0);
     InterlockedExchange(&g_crashNetSent, 0);
     InterlockedExchange(&g_frameThreadId, 0);
+}
+
+void DiagLog_ResetCrashStateForTest(void)
+{
+    DiagLog_ResetCrashHandlersForTest();
 }
 
 void DiagLog_SetCrashTestSinkForTest(DiagCrashTestSinkFn sink, void* ctx)
@@ -743,12 +823,9 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
         }
     }
 
-    g_hDiagFile = CreateFileA(g_diagFilePath, FILE_APPEND_DATA | GENERIC_WRITE,
+    g_hDiagFile = CreateFileA(g_diagFilePath, FILE_APPEND_DATA,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
-        SetFilePointer(g_hDiagFile, 0, nullptr, FILE_END);
-    }
 
     if (!g_vehHandle) {
         g_vehHandle = AddVectoredExceptionHandler(1, DiagVectoredExceptionHandler);

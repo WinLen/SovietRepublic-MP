@@ -33,6 +33,7 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size);
 
 // Resolves the building a vehicle (or its lead locomotive if a coupled wagon) is currently parked/stopped at.
 BYTE* VehicleSoftSync_ResolveEffectiveBld(const BYTE* v);
+bool VehicleSoftSync_IsRailSplinePositionManaged(const BYTE* v);
 bool VehicleSoftSync_HasActiveEnginePathForTest(const BYTE* v);
 bool VehicleSoftSync_IsVehicleInSpaceFlightForTest(const BYTE* w, const BYTE* v);
 void VehicleSoftSync_TranslateWithChildrenForTest(BYTE* v, float dx, float dy, float dz, bool smoothBlend);
@@ -48,6 +49,7 @@ struct VehicleSoftSyncDiagStats {
     unsigned long long vehiclesSynced;
     unsigned long long posSnapped;
     unsigned long long posBlended;
+    unsigned long long activePathCatchups;
     unsigned long long cargoUpdated;
     unsigned long long bldStorageUpdated;
     float lastMaxDriftM;

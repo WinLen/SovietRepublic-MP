@@ -1365,11 +1365,13 @@ bool Test_BuildingSwitches_Commands_SaveZip()
         std::vector<BYTE> resSpec(0x100, 0);
         *(float*)(resSpec.data() + RES_SPEC_MAX_FLATS_FLOAT_OFF) = 12.0f; // 12 flats max
         std::vector<BYTE> bldType(0x400, 0);
+        *(int*)(bldType.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
         *(BYTE**)(bldType.data() + BLD_TYPE_RES_SPEC_PTR_OFF) = resSpec.data();
         std::vector<BYTE> cityStat(STAT_RECORD_SIZE, 0);
         std::vector<BYTE> bldArea(0x200, 0);
         *(BYTE**)(bldArea.data() + AREA_CITY_STAT_PTR_OFF) = cityStat.data();
         std::vector<BYTE> resBld(0x1420, 0);
+        *(float*)(resBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
         *(BYTE**)(resBld.data() + BLD_TYPE_OFFSET)   = bldType.data();
         *(BYTE**)(resBld.data() + BLD_AREA_PTR_OFF)  = bldArea.data();
 
@@ -1924,8 +1926,8 @@ bool Test_SystemUiInterceptionAndNetworkTools_M9_1()
     TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(0xB2C)); // dword
     TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xB30));  // byte 0
     TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xB31));  // byte 1
-    TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xB32));  // byte 2
-    TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xB33));  // byte 3
+    TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(0xB32)); // FormatMoney scratch byte 2
+    TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(0xB33)); // FormatMoney scratch byte 3
     TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xC838)); // byte 0
     TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xC839)); // byte 1
     TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xC83A)); // byte 2
@@ -2214,8 +2216,11 @@ static bool SubTest_M9_1_BlindBytesAndSettingsSyncToastSuppression()
     for (unsigned off = 0xB18; off < 0xB30; off += 4) {
         TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(off));
     }
-    for (unsigned off = 0xB30; off <= 0xB33; ++off) {
+    for (unsigned off = 0xB30; off <= 0xB31; ++off) {
         TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(off));
+    }
+    for (unsigned off = 0xB32; off <= 0xB33; ++off) {
+        TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(off));
     }
     for (unsigned off = 0xB34; off <= 0xB40; off += 4) {
         TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(off));
@@ -2912,8 +2917,8 @@ static bool SubTest_V189_BuildCurvePickModesAndButtons()
     RoadSync_Bind(&g_mockHost);
 
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
-    std::vector<BYTE> roadMgr(0x100, 0);
-    std::vector<BYTE> pedMgr(0x100, 0);
+    std::vector<BYTE> roadMgr(0x800, 0);
+    std::vector<BYTE> pedMgr(0x800, 0);
     *reinterpret_cast<float*>(roadMgr.data() + NET_MGR_CURVE_OFFSET) = 45.0f;
     *reinterpret_cast<float*>(roadMgr.data() + NET_MGR_CURVE_AUX_OFFSET) = 9.0f;
     *reinterpret_cast<float*>(pedMgr.data() + NET_MGR_CURVE_OFFSET) = 12.0f;
@@ -3466,6 +3471,852 @@ static bool SubTest_V1814_DesyncDumpBldBucketsOver256()
     return true;
 }
 
+namespace {
+
+struct V1818PlacementGuardMock {
+    int calls;
+    int expectedCampaign;
+    bool throwSeh;
+    bool entryClean;
+    bool addPedLiveNodes;
+    bool addRoadLiveNodes;
+    bool setSecondRailNodes;
+    bool invalidatePedAnchor;
+    bool dirtyHoverGlobals;
+    bool appendNewBuilding;
+    BYTE* pedMgr;
+    BYTE* roadMgr;
+    BYTE* secondRailMgr;
+    BYTE* liveStart;
+    BYTE* liveNode;
+    BYTE* liveRoadStart;
+    BYTE* liveRoadNode;
+    std::vector<__int64>* pedNodesVec;
+    std::vector<void*>* bldsVec;
+    BYTE* newBldPtr;
+};
+
+static V1818PlacementGuardMock g_v1818Mock = {};
+
+static void V1818_MockUniversal(__int64 thisPtr, char* typeName, char p3, char p4,
+                                unsigned __int64 p5, unsigned int p6, char p7, char p8)
+{
+    (void)typeName; (void)p3; (void)p4; (void)p5; (void)p6; (void)p7; (void)p8;
+    ++g_v1818Mock.calls;
+    if (g_v1818Mock.pedMgr) {
+        const __int64 sn = *reinterpret_cast<const __int64*>(g_v1818Mock.pedMgr + 0x428u);
+        const __int64 en = *reinterpret_cast<const __int64*>(g_v1818Mock.pedMgr + 0x430u);
+        const unsigned char da = *reinterpret_cast<const unsigned char*>(thisPtr + TOOL_DRAG_ACTIVE_OFFSET);
+        const int pcm = *reinterpret_cast<const int*>(g_mockExeBuffer + 0xA32150u);
+        const float c0 = *reinterpret_cast<const float*>(g_v1818Mock.pedMgr + NET_MGR_CURVE_OFFSET);
+        const float c1 = *reinterpret_cast<const float*>(g_v1818Mock.pedMgr + NET_MGR_CURVE_AUX_OFFSET);
+        const float cy = *reinterpret_cast<const float*>(thisPtr + 0xFC0u);
+        const __int64 st = *reinterpret_cast<const __int64*>(thisPtr + 0xF778u);
+        const unsigned char sc = *reinterpret_cast<const unsigned char*>(g_v1818Mock.pedMgr + 0x5CBu);
+        const unsigned char sd = *reinterpret_cast<const unsigned char*>(g_v1818Mock.pedMgr + 0x5CCu);
+        const unsigned char tl = *reinterpret_cast<const unsigned char*>(g_v1818Mock.pedMgr + 0x312u);
+        const bool ok = (sn == 0 && en == 0 && da == 0 && pcm == g_v1818Mock.expectedCampaign &&
+                         fabsf(c0) < 1e-6f && fabsf(c1 - 2.0f) < 1e-6f &&
+                         fabsf(cy) < 1e-6f && st == 0 && sc == 0 && sd == 0 && tl == 0);
+        if (g_v1818Mock.calls == 1) {
+            g_v1818Mock.entryClean = ok;
+        }
+    }
+    if (g_v1818Mock.addPedLiveNodes && g_v1818Mock.pedMgr && g_v1818Mock.pedNodesVec) {
+        if (g_v1818Mock.pedNodesVec->empty()) {
+            g_v1818Mock.pedNodesVec->push_back(reinterpret_cast<__int64>(g_v1818Mock.liveStart));
+            g_v1818Mock.pedNodesVec->push_back(reinterpret_cast<__int64>(g_v1818Mock.liveNode));
+            WriteMockVectorHeader(g_v1818Mock.pedMgr + NET_NODES_OFFSET, *g_v1818Mock.pedNodesVec);
+        }
+        *reinterpret_cast<__int64*>(g_v1818Mock.pedMgr + 0x428u) = reinterpret_cast<__int64>(g_v1818Mock.liveStart);
+        *reinterpret_cast<__int64*>(g_v1818Mock.pedMgr + 0x430u) = reinterpret_cast<__int64>(g_v1818Mock.liveNode);
+    }
+    if (g_v1818Mock.invalidatePedAnchor && g_v1818Mock.pedMgr && g_v1818Mock.pedNodesVec) {
+        g_v1818Mock.pedNodesVec->clear();
+        WriteMockVectorHeader(g_v1818Mock.pedMgr + NET_NODES_OFFSET, *g_v1818Mock.pedNodesVec);
+    }
+    if (g_v1818Mock.addRoadLiveNodes && g_v1818Mock.roadMgr) {
+        *reinterpret_cast<__int64*>(g_v1818Mock.roadMgr + 0x428u) = reinterpret_cast<__int64>(g_v1818Mock.liveRoadStart);
+        *reinterpret_cast<__int64*>(g_v1818Mock.roadMgr + 0x430u) = reinterpret_cast<__int64>(g_v1818Mock.liveRoadNode);
+    }
+    if (g_v1818Mock.setSecondRailNodes && g_v1818Mock.secondRailMgr) {
+        *reinterpret_cast<__int64*>(g_v1818Mock.secondRailMgr + 0x428u) = reinterpret_cast<__int64>(g_v1818Mock.liveRoadStart);
+        *reinterpret_cast<__int64*>(g_v1818Mock.secondRailMgr + 0x430u) = reinterpret_cast<__int64>(g_v1818Mock.liveRoadNode);
+    }
+    if (g_v1818Mock.dirtyHoverGlobals) {
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E610u) = 0x111122223333ll;
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E640u) = 0x222233334444ll;
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E650u) = 0x333344445555ll;
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E660u) = 0x444455556666ll;
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E698u) = 0x555566667777ll; // world+0xF778
+        *(g_mockExeBuffer + 0xA2E618u) = 1u; // world+0xF6F8
+        *(g_mockExeBuffer + 0xA2E628u) = 1u; // world+0xF708
+        *(g_mockExeBuffer + 0xA2E658u) = 1u;
+    }
+    if (g_v1818Mock.appendNewBuilding && g_v1818Mock.bldsVec && g_v1818Mock.newBldPtr && g_v1818Mock.bldsVec->empty()) {
+        g_v1818Mock.bldsVec->push_back(g_v1818Mock.newBldPtr);
+        WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, *g_v1818Mock.bldsVec);
+    }
+    if (g_v1818Mock.throwSeh) {
+        RaiseException(0xE0000003u, 0, 0, nullptr);
+    }
+}
+
+struct ScopedV1818UniversalHook {
+    UniversalFn prev;
+    ScopedV1818UniversalHook() : prev(g_origUniversal) { g_origUniversal = &V1818_MockUniversal; }
+    ~ScopedV1818UniversalHook() { g_origUniversal = prev; }
+};
+
+static void SetMockNodePos(BYTE* node, float x, float y, float z)
+{
+    float p[3] = { x, y, z };
+    memcpy(node + 4, p, sizeof(p));
+}
+
+} // namespace
+
+static bool SubTest_PlacementGuard_ActivePedDragDoesNotTeleportCommittedNode()
+{
+    ResetMockWorldMemory();
+    BuildSync_Bind(&g_mockHost);
+    RoadSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x800, 0);
+    std::vector<BYTE> pedMgr(0x800, 0);
+    std::vector<BYTE> tempStart(0x100, 0);
+    std::vector<BYTE> tempEnd(0x100, 0);
+    std::vector<BYTE> liveStart(0x100, 0);
+    std::vector<BYTE> liveNode(0x100, 0);
+    std::vector<__int64> pedNodes;
+
+    SetMockNodePos(tempStart.data(), -4910.0f, 12.0f, 4610.0f);
+    SetMockNodePos(tempEnd.data(), -4920.0f, 12.0f, 4620.0f);
+    SetMockNodePos(liveNode.data(), -2482.09f, 12.42f, 5626.07f);
+
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_PED_MANAGER_OFFSET) = pedMgr.data();
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *(world + WORLD_PICK_MODE_B_OFFSET) = 1u; // Must survive __finally RoadSync_ClearHover()
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(tempStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(tempEnd.data());
+    *reinterpret_cast<float*>(pedMgr.data() + NET_MGR_CURVE_OFFSET) = 25.0f;
+    *reinterpret_cast<float*>(pedMgr.data() + NET_MGR_CURVE_AUX_OFFSET) = 4.0f;
+    *(pedMgr.data() + 0x5CBu) = 1u;
+    *(pedMgr.data() + 0x5CCu) = 1u;
+    *(pedMgr.data() + 0x312u) = 1u;
+    const float initStartDir[6] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
+    memcpy(pedMgr.data() + 0x328u, initStartDir, sizeof(initStartDir));
+    *reinterpret_cast<int*>(g_mockExeBuffer + 0xA32150u) = 2; // CAMPAIGN_RVA: must NEVER be mutated
+    *reinterpret_cast<float*>(world + 0xFC0u) = 3.5f;
+    *reinterpret_cast<__int64*>(world + 0xF778u) = 0x12340000ll;
+    *(world + 0xF6F8u) = 1u;
+    *(world + 0xF708u) = 2u;
+    BYTE initDragScratch[24] = {};
+    for (unsigned i = 0; i < 24u; ++i) {
+        initDragScratch[i] = static_cast<BYTE>(0xA0u + i);
+        *(world + 0xD350u + i) = initDragScratch[i];
+    }
+
+    g_v1818Mock = {};
+    g_v1818Mock.expectedCampaign = 2;
+    g_v1818Mock.addPedLiveNodes = true;
+    g_v1818Mock.dirtyHoverGlobals = true;
+    g_v1818Mock.pedMgr = pedMgr.data();
+    g_v1818Mock.liveStart = liveStart.data();
+    g_v1818Mock.liveNode = liveNode.data();
+    g_v1818Mock.pedNodesVec = &pedNodes;
+
+    BuildSyncMsg msg = {};
+    strncpy_s(msg.typeName, "parking_big", _TRUNCATE);
+    msg.cursorX = -2473.42f;
+    msg.cursorY = 11.66f;
+    msg.cursorZ = 5650.24f;
+    msg.pickModes = 1; // bit 1 = 0 during g_origUniversal, then restored to 1
+
+    ScopedV1818UniversalHook hook;
+    BuildSync_ApplyPlacementCommand(msg);
+
+    TEST_CHECK(g_v1818Mock.calls >= 1);
+    TEST_CHECK(g_v1818Mock.entryClean);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) == reinterpret_cast<__int64>(tempStart.data()));
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) == reinterpret_cast<__int64>(tempEnd.data()));
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 1u);
+    TEST_CHECK(*reinterpret_cast<int*>(g_mockExeBuffer + 0xA32150u) == 2); // CAMPAIGN_RVA untouched
+    TEST_CHECK_NEAR(*reinterpret_cast<float*>(world + 0xFC0u), 3.5f, 1e-6f);
+    TEST_CHECK(memcmp(world + 0xD350u, initDragScratch, sizeof(initDragScratch)) == 0);
+    // Hover globals cleared by RoadSync_ClearHover() must NOT be restored over it
+    TEST_CHECK(*reinterpret_cast<__int64*>(world + 0xF778u) == 0);
+    TEST_CHECK(*(world + 0xF6F8u) == 0u);
+    TEST_CHECK(*(world + 0xF708u) == 0u);
+    TEST_CHECK(*(pedMgr.data() + 0x5CBu) == 1u);
+    TEST_CHECK(*(pedMgr.data() + 0x5CCu) == 1u);
+    TEST_CHECK(*(pedMgr.data() + 0x312u) == 1u);
+    TEST_CHECK(memcmp(pedMgr.data() + 0x328u, initStartDir, sizeof(initStartDir)) == 0);
+    TEST_CHECK(*(world + WORLD_PICK_MODE_B_OFFSET) == 1u);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E610u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E640u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E650u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E660u) == 0);
+
+    // Simulate fcaf0 writing Host's remote cursor 2.5km away into [pedMgr+0x430]
+    BYTE* restoredEndNode = reinterpret_cast<BYTE*>(*reinterpret_cast<__int64*>(pedMgr.data() + 0x430u));
+    SetMockNodePos(restoredEndNode, -4900.0f, 12.04f, 4600.0f);
+    const float* livePos = reinterpret_cast<const float*>(liveNode.data() + 4);
+    TEST_CHECK_NEAR(livePos[0], -2482.09f, 1e-5f);
+    TEST_CHECK_NEAR(livePos[1], 12.42f, 1e-5f);
+    TEST_CHECK_NEAR(livePos[2], 5626.07f, 1e-5f);
+    return true;
+}
+
+static bool SubTest_PlacementGuard_IdleDetachesCommittedNodesAndHandlesSehAndInvalidAnchor()
+{
+    ResetMockWorldMemory();
+    BuildSync_Bind(&g_mockHost);
+    RoadSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x800, 0);
+    std::vector<BYTE> pedMgr(0x800, 0);
+    std::vector<BYTE> secondRailMgr(0x800, 0);
+    std::vector<BYTE> liveStart(0x100, 0);
+    std::vector<BYTE> liveNode(0x100, 0);
+    std::vector<BYTE> liveRoadStart(0x100, 0);
+    std::vector<BYTE> liveRoadNode(0x100, 0);
+    std::vector<BYTE> tempEnd(0x100, 0);
+    std::vector<__int64> pedNodes;
+
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_PED_MANAGER_OFFSET) = pedMgr.data();
+    *reinterpret_cast<BYTE**>(world + 0xF9B0u) = secondRailMgr.data();
+
+    BuildSyncMsg msg = {};
+    strncpy_s(msg.typeName, "parking_big", _TRUNCATE);
+    msg.cursorX = 100.0f;
+    msg.cursorY = 10.0f;
+    msg.cursorZ = 200.0f;
+
+    ScopedV1818UniversalHook hook;
+
+    // 1. Idle (TOOL_DRAG_ACTIVE_OFFSET == 0), normal return: must detach all managers + 0xF9B0
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 0u;
+    g_v1818Mock = {};
+    g_v1818Mock.addPedLiveNodes = true;
+    g_v1818Mock.addRoadLiveNodes = true;
+    g_v1818Mock.setSecondRailNodes = true;
+    g_v1818Mock.pedMgr = pedMgr.data();
+    g_v1818Mock.roadMgr = roadMgr.data();
+    g_v1818Mock.secondRailMgr = secondRailMgr.data();
+    g_v1818Mock.liveStart = liveStart.data();
+    g_v1818Mock.liveNode = liveNode.data();
+    g_v1818Mock.liveRoadStart = liveRoadStart.data();
+    g_v1818Mock.liveRoadNode = liveRoadNode.data();
+    g_v1818Mock.pedNodesVec = &pedNodes;
+
+    BuildSync_ApplyPlacementCommand(msg);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(secondRailMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(secondRailMgr.data() + 0x430u) == 0);
+
+    // 2. Idle, SEH throw inside g_origUniversal: __finally must still detach all managers
+    g_v1818Mock.throwSeh = true;
+    BuildSync_ApplyPlacementCommand(msg);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(secondRailMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(secondRailMgr.data() + 0x430u) == 0);
+
+    // 3. Invalidated anchor with non-dragging roadMgr present: TOOL_DRAG_ACTIVE must remain 0
+    pedNodes.clear();
+    pedNodes.push_back(reinterpret_cast<__int64>(liveStart.data()));
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(liveStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(tempEnd.data());
+
+    g_v1818Mock = {};
+    g_v1818Mock.invalidatePedAnchor = true;
+    g_v1818Mock.pedMgr = pedMgr.data();
+    g_v1818Mock.pedNodesVec = &pedNodes;
+    BuildSync_ApplyPlacementCommand(msg);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 0u);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) == 0);
+
+    // 4. SaveManagerDragState committed-node invariant: endNode already in NET_NODES must NEVER restore into +0x430,
+    // and when zero managers are restored, TOOL_DRAG_ACTIVE_OFFSET must drop to 0 (no 0x5235F8 NULL-deref in fcaf0).
+    pedNodes.clear();
+    pedNodes.push_back(reinterpret_cast<__int64>(liveNode.data()));
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(tempEnd.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(liveNode.data());
+
+    RoadSyncAllDragGuard guard = {};
+    RoadSync_SaveAllManagersDragState(&guard);
+    TEST_CHECK(guard.active);
+    TEST_CHECK(!guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].managerHadDrag);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].endNodeRejected);
+    RoadSync_RestoreAllManagersDragState(&guard);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) == 0);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 0u);
+
+    // 5. Dual-manager case: active ROAD drag survives even when PEDESTRIAN had a stale committed endNode
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) = reinterpret_cast<__int64>(liveRoadStart.data());
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) = reinterpret_cast<__int64>(liveRoadNode.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(tempEnd.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(liveNode.data());
+
+    RoadSyncAllDragGuard dualGuard = {};
+    RoadSync_SaveAllManagersDragState(&dualGuard);
+    TEST_CHECK(dualGuard.active);
+    TEST_CHECK(dualGuard.managers[ROAD_SYNC_CATEGORY_ROAD].managerHadDrag);
+    TEST_CHECK(!dualGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].managerHadDrag);
+    TEST_CHECK(dualGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].endNodeRejected);
+    RoadSync_RestoreAllManagersDragState(&dualGuard);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 1u);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) == reinterpret_cast<__int64>(liveRoadStart.data()));
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) == reinterpret_cast<__int64>(liveRoadNode.data()));
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) == 0);
+    return true;
+}
+
+static bool SubTest_WorldB32MoneyFormatScratchIgnored()
+{
+    ResetMockWorldMemory();
+    BuildingSwitches_Bind(&g_mockHost);
+    Commands_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+    BuildingSwitches_Reset();
+    Commands_SetSession(COMMANDS_HOST);
+
+    TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xB30));
+    TEST_CHECK(BuildingSwitches_IsOneByteWorldSettingForTest(0xB31));
+    TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(0xB32));
+    TEST_CHECK(!BuildingSwitches_IsOneByteWorldSettingForTest(0xB33));
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    world[0xB30] = 1u;
+    world[0xB31] = 0u;
+    world[0xB32] = '1';
+    world[0xB33] = '2';
+
+    // Baseline frame
+    g_mockExeBuffer[0xA9EF51] = 0u;
+    BuildingSwitches_Before(false);
+    BuildingSwitches_After(false);
+
+    // FormatMoney scratch writes to 0xB32..0xB33 while clicking must produce ZERO commands and NOT be reverted
+    g_mockExeBuffer[0xA9EF51] = 1u;
+    BuildingSwitches_Before(false);
+    world[0xB32] = '9';
+    world[0xB33] = '8';
+    BuildingSwitches_After(false);
+    g_mockExeBuffer[0xA9EF51] = 0u;
+    TEST_CHECK(!Commands_Due(10));
+    TEST_CHECK(world[0xB32] == '9');
+    TEST_CHECK(world[0xB33] == '8');
+
+    // Legitimate 1-byte setting at 0xB31 still produces a lockstep command
+    g_mockExeBuffer[0xA9EF51] = 1u;
+    BuildingSwitches_Before(false);
+    world[0xB31] = 1u;
+    BuildingSwitches_After(false);
+    g_mockExeBuffer[0xA9EF51] = 0u;
+    TEST_CHECK(Commands_Due(11));
+    Commands_Boundary(11);
+
+    Commands_SetSession(COMMANDS_OFF);
+    BuildingSwitches_Reset();
+    return true;
+}
+
+static bool SubTest_DescribeNewObjectsLogsWorkdays()
+{
+    ResetMockWorldMemory();
+    BuildSync_Bind(&g_mockHost);
+    RoadSync_Bind(&g_mockHost);
+
+    std::vector<BYTE> mockBld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<float*>(mockBld.data() + OBJ_POS_OFFSET) = 125.0f;
+    *reinterpret_cast<float*>(mockBld.data() + OBJ_POS_OFFSET + 4) = 10.0f;
+    *reinterpret_cast<float*>(mockBld.data() + OBJ_POS_OFFSET + 8) = 237.0f;
+    *reinterpret_cast<float*>(mockBld.data() + BLD_PROGRESS_OFFSET) = 0.375f;
+    *reinterpret_cast<int*>(mockBld.data() + BLD_WORKDAYS_OFFSET) = 42;
+
+    std::vector<void*> blds;
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, blds);
+
+    g_v1818Mock = {};
+    g_v1818Mock.appendNewBuilding = true;
+    g_v1818Mock.bldsVec = &blds;
+    g_v1818Mock.newBldPtr = mockBld.data();
+
+    BuildSyncMsg msg = {};
+    strncpy_s(msg.typeName, "substation", _TRUNCATE);
+    msg.cursorX = 120.0f;
+    msg.cursorY = 10.0f;
+    msg.cursorZ = 240.0f;
+
+    ScopedV1818UniversalHook hook;
+    ScopedV186LogCapture logCap;
+    const bool ok = BuildSync_ApplyPlacementCommand(msg);
+
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA) = nullptr;
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + VEC_BUILDINGS_END_RVA) = nullptr;
+
+    TEST_CHECK(ok);
+    TEST_CHECK(g_v186CapturedLog.find("progress 0.375 workdays 42]") != std::string::npos);
+    return true;
+}
+
+namespace {
+
+struct ScopedTwoPageAlloc {
+    BYTE* base = nullptr;
+    ScopedTwoPageAlloc()
+    {
+        base = static_cast<BYTE*>(VirtualAlloc(nullptr, 8192u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    }
+    ~ScopedTwoPageAlloc()
+    {
+        if (base) {
+            DWORD oldProt = 0;
+            VirtualProtect(base, 8192u, PAGE_READWRITE, &oldProt);
+            VirtualFree(base, 0, MEM_RELEASE);
+            base = nullptr;
+            SafeMem_InvalidatePointerCache();
+        }
+    }
+    void SetFirstPageNoAccess() const
+    {
+        if (base) {
+            DWORD oldProt = 0;
+            VirtualProtect(base, 4096u, PAGE_NOACCESS, &oldProt);
+            SafeMem_InvalidatePointerCache();
+        }
+    }
+    void SetSecondPageNoAccess() const
+    {
+        if (base) {
+            DWORD oldProt = 0;
+            VirtualProtect(base + 4096u, 4096u, PAGE_NOACCESS, &oldProt);
+            SafeMem_InvalidatePointerCache();
+        }
+    }
+    ScopedTwoPageAlloc(const ScopedTwoPageAlloc&) = delete;
+    ScopedTwoPageAlloc& operator=(const ScopedTwoPageAlloc&) = delete;
+};
+
+static std::vector<std::pair<__int64, void*>> g_v1818DeletedMeshes;
+
+static void __fastcall V1818_MockQueueDeleteMesh(__int64 mgr, void* mesh)
+{
+    g_v1818DeletedMeshes.emplace_back(mgr, mesh);
+}
+
+struct ScopedV1818QueueDeleteMeshHook {
+    ScopedV1818QueueDeleteMeshHook()
+    {
+        g_v1818DeletedMeshes.clear();
+        WriteAbsJmp12(g_mockExeBuffer + 0x568DC0u, reinterpret_cast<void*>(&V1818_MockQueueDeleteMesh));
+        FlushInstructionCache(GetCurrentProcess(), g_mockExeBuffer + 0x568DC0u, 12);
+    }
+    ~ScopedV1818QueueDeleteMeshHook()
+    {
+        g_mockExeBuffer[0x568DC0u] = 0xC3u;
+        FlushInstructionCache(GetCurrentProcess(), g_mockExeBuffer + 0x568DC0u, 12);
+        g_v1818DeletedMeshes.clear();
+    }
+    ScopedV1818QueueDeleteMeshHook(const ScopedV1818QueueDeleteMeshHook&) = delete;
+    ScopedV1818QueueDeleteMeshHook& operator=(const ScopedV1818QueueDeleteMeshHook&) = delete;
+};
+
+static bool V1818_WasMeshDeleted(__int64 mgr, void* mesh)
+{
+    for (const auto& entry : g_v1818DeletedMeshes) {
+        if (entry.first == mgr && entry.second == mesh) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+static bool SubTest_V1818_PageBoundaryEndInPointerListAndSnapshotRoute()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+
+    ScopedTwoPageAlloc pageAlloc;
+    TEST_CHECK(pageAlloc.base != nullptr);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> pedMgr(0x800, 0);
+    std::vector<BYTE> tempStart(0x100, 0);
+    std::vector<BYTE> liveNode(0x100, 0);
+    *reinterpret_cast<BYTE**>(world + WORLD_PED_MANAGER_OFFSET) = pedMgr.data();
+
+    // Place 3-element NET_NODES array flush against page1 (page1 will become PAGE_NOACCESS).
+    __int64* nodePtrs = reinterpret_cast<__int64*>(pageAlloc.base + 4096u - 3u * sizeof(__int64));
+    nodePtrs[0] = 0x11110000ll;
+    nodePtrs[1] = 0x22220000ll;
+    nodePtrs[2] = reinterpret_cast<__int64>(liveNode.data());
+
+    BYTE* listAddr = pedMgr.data() + NET_NODES_OFFSET;
+    *reinterpret_cast<BYTE**>(listAddr + 0x00u) = reinterpret_cast<BYTE*>(nodePtrs);
+    *reinterpret_cast<BYTE**>(listAddr + 0x08u) = pageAlloc.base + 4096u;
+    *reinterpret_cast<BYTE**>(listAddr + 0x10u) = pageAlloc.base + 4096u;
+
+    pageAlloc.SetSecondPageNoAccess();
+
+    TEST_CHECK(RoadSync_InPointerListForTest(reinterpret_cast<__int64>(listAddr),
+                                             reinterpret_cast<__int64>(liveNode.data())));
+    TEST_CHECK(RoadSync_InPointerListForTest(reinterpret_cast<__int64>(listAddr), 0x11110000ll));
+    TEST_CHECK(!RoadSync_InPointerListForTest(reinterpret_cast<__int64>(listAddr), 0x99990000ll));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+
+    // SaveManagerDragState committed endNode check must detect liveNode at page boundary.
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(tempStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(liveNode.data());
+    RoadSyncAllDragGuard guard = {};
+    RoadSync_SaveAllManagersDragState(&guard);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].endNodeRejected);
+    TEST_CHECK(!guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].managerHadDrag);
+    RoadSync_RestoreAllManagersDragState(&guard);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 0u);
+
+    // Misaligned / oversized / empty begin == end cases must return false cleanly.
+    *reinterpret_cast<BYTE**>(listAddr + 0x08u) = reinterpret_cast<BYTE*>(nodePtrs) + 4u;
+    TEST_CHECK(!RoadSync_InPointerListForTest(reinterpret_cast<__int64>(listAddr), 0x11110000ll));
+    *reinterpret_cast<BYTE**>(listAddr + 0x08u) = reinterpret_cast<BYTE*>(nodePtrs + 2000000u);
+    TEST_CHECK(!RoadSync_InPointerListForTest(reinterpret_cast<__int64>(listAddr), 0x11110000ll));
+    *reinterpret_cast<BYTE**>(listAddr + 0x00u) = pageAlloc.base + 4096u;
+    *reinterpret_cast<BYTE**>(listAddr + 0x08u) = pageAlloc.base + 4096u;
+    TEST_CHECK(!RoadSync_InPointerListForTest(reinterpret_cast<__int64>(listAddr), 0x11110000ll));
+
+    // Reset NET_NODES to empty and test SnapshotManagerRoute with 2-point route flush against PAGE_NOACCESS.
+    *reinterpret_cast<BYTE**>(listAddr + 0x00u) = nullptr;
+    *reinterpret_cast<BYTE**>(listAddr + 0x08u) = nullptr;
+
+    ScopedTwoPageAlloc routeAlloc;
+    TEST_CHECK(routeAlloc.base != nullptr);
+    RoadSyncPoint* rPts = reinterpret_cast<RoadSyncPoint*>(routeAlloc.base + 4096u - 2u * sizeof(RoadSyncPoint));
+    memset(rPts, 0, 2u * sizeof(RoadSyncPoint));
+    rPts[0].pos[0] = 12.5f;
+    rPts[1].pos[0] = 77.5f;
+    *reinterpret_cast<BYTE**>(pedMgr.data() + 0x410u) = reinterpret_cast<BYTE*>(rPts);
+    *reinterpret_cast<BYTE**>(pedMgr.data() + 0x418u) = routeAlloc.base + 4096u;
+    *reinterpret_cast<BYTE**>(pedMgr.data() + 0x420u) = routeAlloc.base + 4096u;
+    routeAlloc.SetSecondPageNoAccess();
+
+    std::vector<BYTE> tempEnd(0x100, 0);
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(tempStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(tempEnd.data());
+
+    RoadSyncAllDragGuard routeGuard = {};
+    RoadSync_SaveAllManagersDragState(&routeGuard);
+    TEST_CHECK(routeGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].managerHadDrag);
+    TEST_CHECK(routeGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].routeCount == 2);
+    TEST_CHECK(routeGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].routePts != nullptr);
+    TEST_CHECK_NEAR(routeGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].routePts[1].pos[0], 77.5f, 1e-5f);
+    RoadSync_RestoreAllManagersDragState(&routeGuard);
+    TEST_CHECK(routeGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].routePts == nullptr);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    return true;
+}
+
+static bool SubTest_V1818_MidSaveSehCleansPreviewsAndRoutePts()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+
+    ScopedTwoPageAlloc pedAlloc;
+    TEST_CHECK(pedAlloc.base != nullptr);
+    // Offset +0xC80 puts +0x000..+0x37F (incl. +0x312) on page0 and +0x380..+0x7FF (incl. +0x410..+0x763) on page1.
+    BYTE* pedMgr = pedAlloc.base + 0xC80u;
+    memset(pedMgr, 0, 0x800u);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x800, 0);
+    std::vector<BYTE> roadStart(0x100, 0);
+    std::vector<BYTE> roadEnd(0x100, 0);
+    std::vector<BYTE> pedStart(0x100, 0);
+    std::vector<BYTE> pedEnd(0x100, 0);
+    std::vector<RoadSyncPoint> roadPts(2);
+    std::vector<RoadSyncPoint> pedPts(2);
+    roadPts[0].pos[0] = 10.0f;
+    roadPts[1].pos[0] = 20.0f;
+    pedPts[0].pos[0] = 30.0f;
+    pedPts[1].pos[0] = 40.0f;
+
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_PED_MANAGER_OFFSET) = pedMgr;
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+
+    *reinterpret_cast<void**>(roadMgr.data() + 0x5F8u) = reinterpret_cast<void*>(0x30300003ull);
+    *reinterpret_cast<void**>(roadMgr.data() + 0x600u) = reinterpret_cast<void*>(0x40400004ull);
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) = reinterpret_cast<__int64>(roadStart.data());
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) = reinterpret_cast<__int64>(roadEnd.data());
+    WriteMockVectorHeader(roadMgr.data() + 0x410u, roadPts);
+
+    *reinterpret_cast<void**>(pedMgr + 0x5F8u) = reinterpret_cast<void*>(0x10100001ull);
+    *reinterpret_cast<void**>(pedMgr + 0x600u) = reinterpret_cast<void*>(0x20200002ull);
+    *reinterpret_cast<__int64*>(pedMgr + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+    WriteMockVectorHeader(pedMgr + 0x410u, pedPts);
+
+    // Fault mid-save in SaveManagerDragState when reading pedMgr+0x312 AFTER SnapshotManagerRoute allocates routePts.
+    pedAlloc.SetFirstPageNoAccess();
+
+    ScopedV1818QueueDeleteMeshHook qdelHook;
+    RoadSyncAllDragGuard guard = {};
+    RoadSync_SaveAllManagersDragState(&guard);
+
+    TEST_CHECK(guard.active);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_ROAD].managerHadDrag);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_ROAD].routePts != nullptr);
+    TEST_CHECK(!guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].managerHadDrag);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].saveFaulted);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].routePts == nullptr);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].previewA == nullptr);
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].previewB == nullptr);
+    TEST_CHECK(V1818_WasMeshDeleted(reinterpret_cast<__int64>(pedMgr), reinterpret_cast<void*>(0x10100001ull)));
+    TEST_CHECK(V1818_WasMeshDeleted(reinterpret_cast<__int64>(pedMgr), reinterpret_cast<void*>(0x20200002ull)));
+    TEST_CHECK(!V1818_WasMeshDeleted(reinterpret_cast<__int64>(roadMgr.data()), reinterpret_cast<void*>(0x30300003ull)));
+
+    RoadSync_RestoreAllManagersDragState(&guard);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 1u);
+    TEST_CHECK(*reinterpret_cast<void**>(roadMgr.data() + 0x5F8u) == reinterpret_cast<void*>(0x30300003ull));
+    TEST_CHECK(*reinterpret_cast<void**>(roadMgr.data() + 0x600u) == reinterpret_cast<void*>(0x40400004ull));
+    TEST_CHECK(guard.managers[ROAD_SYNC_CATEGORY_ROAD].routePts == nullptr);
+    TEST_CHECK(!guard.active);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+
+    // When only PEDESTRIAN was dragging and faults mid-save, restore must drop TOOL_DRAG_ACTIVE_OFFSET to 0.
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = nullptr;
+    DWORD oldProt = 0;
+    VirtualProtect(pedAlloc.base, 4096u, PAGE_READWRITE, &oldProt);
+    SafeMem_InvalidatePointerCache();
+    *reinterpret_cast<void**>(pedMgr + 0x5F8u) = reinterpret_cast<void*>(0x50500005ull);
+    *reinterpret_cast<__int64*>(pedMgr + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+    WriteMockVectorHeader(pedMgr + 0x410u, pedPts);
+    pedAlloc.SetFirstPageNoAccess();
+
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    RoadSyncAllDragGuard singleGuard = {};
+    RoadSync_SaveAllManagersDragState(&singleGuard);
+    TEST_CHECK(singleGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].saveFaulted);
+    TEST_CHECK(singleGuard.managers[ROAD_SYNC_CATEGORY_PEDESTRIAN].routePts == nullptr);
+    RoadSync_RestoreAllManagersDragState(&singleGuard);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 0u);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    return true;
+}
+
+static bool SubTest_V1818_PartialMultiManagerInvalidationCleansPreviews()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x800, 0);
+    std::vector<BYTE> pedMgr(0x800, 0);
+    std::vector<BYTE> roadStart(0x100, 0);
+    std::vector<BYTE> roadEnd(0x100, 0);
+    std::vector<BYTE> pedStart(0x100, 0);
+    std::vector<BYTE> pedEnd(0x100, 0);
+    std::vector<__int64> pedNodes;
+    pedNodes.push_back(reinterpret_cast<__int64>(pedStart.data()));
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_PED_MANAGER_OFFSET) = pedMgr.data();
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+
+    *reinterpret_cast<void**>(roadMgr.data() + 0x5F8u) = reinterpret_cast<void*>(0x1111ull);
+    *reinterpret_cast<void**>(roadMgr.data() + 0x600u) = reinterpret_cast<void*>(0x2222ull);
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) = reinterpret_cast<__int64>(roadStart.data());
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) = reinterpret_cast<__int64>(roadEnd.data());
+
+    *reinterpret_cast<void**>(pedMgr.data() + 0x5F8u) = reinterpret_cast<void*>(0x3333ull);
+    *reinterpret_cast<void**>(pedMgr.data() + 0x600u) = reinterpret_cast<void*>(0x4444ull);
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+
+    ScopedV1818QueueDeleteMeshHook qdelHook;
+    RoadSyncAllDragGuard guard = {};
+    RoadSync_SaveAllManagersDragState(&guard);
+
+    // Invalidate PEDESTRIAN anchor while ROAD remains valid; restoring must clean ROAD's previews too.
+    pedNodes.clear();
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    g_v1818DeletedMeshes.clear();
+
+    RoadSync_RestoreAllManagersDragState(&guard);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 0u);
+    TEST_CHECK(*reinterpret_cast<void**>(roadMgr.data() + 0x5F8u) == nullptr);
+    TEST_CHECK(*reinterpret_cast<void**>(roadMgr.data() + 0x600u) == nullptr);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) == 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) == 0);
+    TEST_CHECK(V1818_WasMeshDeleted(reinterpret_cast<__int64>(roadMgr.data()), reinterpret_cast<void*>(0x1111ull)));
+    TEST_CHECK(V1818_WasMeshDeleted(reinterpret_cast<__int64>(roadMgr.data()), reinterpret_cast<void*>(0x2222ull)));
+    TEST_CHECK(V1818_WasMeshDeleted(reinterpret_cast<__int64>(pedMgr.data()), reinterpret_cast<void*>(0x3333ull)));
+    TEST_CHECK(V1818_WasMeshDeleted(reinterpret_cast<__int64>(pedMgr.data()), reinterpret_cast<void*>(0x4444ull)));
+
+    // Single-manager RestoreManagerDragState (writeDragActive=true): rejected endNode in PEDESTRIAN
+    // must keep TOOL_DRAG_ACTIVE_OFFSET=1 when ROAD still owns a live drag, and drop to 0 when ROAD is idle.
+    pedNodes.push_back(reinterpret_cast<__int64>(pedEnd.data()));
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) = reinterpret_cast<__int64>(roadStart.data());
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) = reinterpret_cast<__int64>(roadEnd.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+
+    RoadSyncUpgradeMsg upg = {};
+    upg.category = ROAD_SYNC_CATEGORY_PEDESTRIAN;
+    upg.pieceCount = 1;
+    RoadSync_ApplyCommandUpgrade(upg);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 1u);
+
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) = 0;
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) = 0;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+    RoadSync_ApplyCommandUpgrade(upg);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 0u);
+    return true;
+}
+
+static bool SubTest_V1818_CanonicalDragGuardLogsAndSmokeHelpers()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x800, 0);
+    std::vector<BYTE> pedMgr(0x800, 0);
+    std::vector<BYTE> pedStart(0x100, 0);
+    std::vector<BYTE> pedEnd(0x100, 0);
+    std::vector<BYTE> roadStart(0x100, 0);
+    std::vector<BYTE> roadEnd(0x100, 0);
+    std::vector<__int64> pedNodes;
+
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_PED_MANAGER_OFFSET) = pedMgr.data();
+
+    ScopedV186LogCapture logCap;
+
+    // 1. Idle (dragActive == 0): must emit 0 drag-guard log lines.
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 0u;
+    RoadSyncAllDragGuard idleGuard = {};
+    RoadSync_SaveAllManagersDragState(&idleGuard);
+    RoadSync_RestoreAllManagersDragState(&idleGuard);
+    TEST_CHECK(g_v186CapturedLog.find("ROAD_SYNC:") == std::string::npos);
+
+    // 2. Active PEDESTRIAN drag restored cleanly.
+    g_v186CapturedLog.clear();
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+    RoadSyncAllDragGuard okGuard = {};
+    RoadSync_SaveAllManagersDragState(&okGuard);
+    RoadSync_RestoreAllManagersDragState(&okGuard);
+    TEST_CHECK(g_v186CapturedLog.find(
+                   "ROAD_SYNC: saved drag guard (dragActive=1, activeMgrs=1, rejectedMgrs=0, primary=PEDESTRIAN)") !=
+               std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find(
+                   "ROAD_SYNC: drag guard restored (restoredMgrs=1, invalidated=0, endNodeRejected=0, dragActiveAfter=1)") !=
+               std::string::npos);
+
+    // 3. Committed endNode rejected in PEDESTRIAN.
+    g_v186CapturedLog.clear();
+    pedNodes.push_back(reinterpret_cast<__int64>(pedEnd.data()));
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+    RoadSyncAllDragGuard rejGuard = {};
+    RoadSync_SaveAllManagersDragState(&rejGuard);
+    RoadSync_RestoreAllManagersDragState(&rejGuard);
+    TEST_CHECK(g_v186CapturedLog.find("ROAD_SYNC: rejected committed endNode in PEDESTRIAN (endNode=0x") !=
+               std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find(
+                   "ROAD_SYNC: saved drag guard (dragActive=1, activeMgrs=0, rejectedMgrs=1, primary=PEDESTRIAN)") !=
+               std::string::npos);
+    TEST_CHECK(g_v186CapturedLog.find(
+                   "ROAD_SYNC: drag guard cancelled (restoredMgrs=0, invalidated=1, endNodeRejected=1, dragActiveAfter=0)") !=
+               std::string::npos);
+
+    // 4. Multi-manager invalidation cancelled log.
+    g_v186CapturedLog.clear();
+    pedNodes.clear();
+    pedNodes.push_back(reinterpret_cast<__int64>(pedStart.data()));
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) = reinterpret_cast<__int64>(roadStart.data());
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) = reinterpret_cast<__int64>(roadEnd.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+    RoadSyncAllDragGuard invGuard = {};
+    RoadSync_SaveAllManagersDragState(&invGuard);
+    pedNodes.clear();
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    RoadSync_RestoreAllManagersDragState(&invGuard);
+    TEST_CHECK(g_v186CapturedLog.find(
+                   "ROAD_SYNC: drag guard cancelled (restoredMgrs=0, invalidated=1, endNodeRejected=0, dragActiveAfter=0)") !=
+               std::string::npos);
+
+    // 5. Smoke pedestrian drag helpers (clean failure on mock exe without operator new + verify/cancel check).
+    const float pA[3] = { -4900.0f, 10.0f, 4600.0f };
+    const float pB[3] = { -4910.0f, 10.0f, 4610.0f };
+    SmokePedDragSnapshot smokeSnap = {};
+    TEST_CHECK(!RoadSync_SetupSmokePedestrianDrag(pA, pB, &smokeSnap));
+
+    std::vector<BYTE> committedNode(0x100, 0);
+    SetMockNodePos(committedNode.data(), 100.0f, 5.0f, 200.0f);
+    pedNodes.clear();
+    pedNodes.push_back(reinterpret_cast<__int64>(committedNode.data()));
+    WriteMockVectorHeader(pedMgr.data() + NET_NODES_OFFSET, pedNodes);
+    *(world + TOOL_DRAG_ACTIVE_OFFSET) = 1u;
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x428u) = reinterpret_cast<__int64>(pedStart.data());
+    *reinterpret_cast<__int64*>(pedMgr.data() + 0x430u) = reinterpret_cast<__int64>(pedEnd.data());
+
+    smokeSnap.valid = true;
+    smokeSnap.startNode = reinterpret_cast<__int64>(pedStart.data());
+    smokeSnap.endNode = reinterpret_cast<__int64>(pedEnd.data());
+    smokeSnap.committedNodeCount = 1;
+    smokeSnap.committedNodes = static_cast<SmokePedCommittedNodeSnap*>(malloc(sizeof(SmokePedCommittedNodeSnap)));
+    TEST_CHECK(smokeSnap.committedNodes != nullptr);
+    smokeSnap.committedNodes[0].nodePtr = reinterpret_cast<__int64>(committedNode.data());
+    smokeSnap.committedNodes[0].pos[0] = 100.0f;
+    smokeSnap.committedNodes[0].pos[1] = 5.0f;
+    smokeSnap.committedNodes[0].pos[2] = 200.0f;
+
+    SmokePedDragCheck chk = {};
+    TEST_CHECK(RoadSync_VerifyAndCancelSmokePedestrianDrag(&smokeSnap, &chk));
+    TEST_CHECK(chk.valid);
+    TEST_CHECK(!chk.endNodeInNetNodes);
+    TEST_CHECK(chk.nodesPreserved);
+    TEST_CHECK(chk.dragActiveBeforeCancel == 1u);
+    TEST_CHECK(chk.dragActiveAfterCancel == 0u);
+    TEST_CHECK_NEAR(chk.maxCommittedNodeDelta, 0.0f, 1e-6f);
+    TEST_CHECK(*(world + TOOL_DRAG_ACTIVE_OFFSET) == 0u);
+    TEST_CHECK(smokeSnap.committedNodes == nullptr && !smokeSnap.valid);
+    return true;
+}
+
 bool Test_V189DesyncAndCrashFixes()
 {
     printf("    [V189-1: BuildSync curve/aux normalization, pickModes[1] order & 0x320 HUD buttons] ...\n"); fflush(stdout);
@@ -3488,6 +4339,30 @@ bool Test_V189DesyncAndCrashFixes()
 
     printf("    [V1814-3: DESYNC_DUMP[bld_bucket] >256 full-map coverage & storage overflow] ...\n"); fflush(stdout);
     if (!SubTest_V1814_DesyncDumpBldBucketsOver256()) return false;
+
+    printf("    [V1818-1: Placement guard preserves active PED drag without teleporting live node] ...\n"); fflush(stdout);
+    if (!SubTest_PlacementGuard_ActivePedDragDoesNotTeleportCommittedNode()) return false;
+
+    printf("    [V1818-2: Placement guard idle detach, SEH safety, invalid anchor & committed endNode] ...\n"); fflush(stdout);
+    if (!SubTest_PlacementGuard_IdleDetachesCommittedNodesAndHandlesSehAndInvalidAnchor()) return false;
+
+    printf("    [V1818-3: World 0xB32..0xB33 FormatMoney scratch ignored while 0xB31 syncs] ...\n"); fflush(stdout);
+    if (!SubTest_WorldB32MoneyFormatScratchIgnored()) return false;
+
+    printf("    [V1818-4: DescribeNewObjects logs BLD_WORKDAYS_OFFSET (0x628)] ...\n"); fflush(stdout);
+    if (!SubTest_DescribeNewObjectsLogsWorkdays()) return false;
+
+    printf("    [V1818-5: Page-boundary end in InPointerList & SnapshotManagerRoute] ...\n"); fflush(stdout);
+    if (!SubTest_V1818_PageBoundaryEndInPointerListAndSnapshotRoute()) return false;
+
+    printf("    [V1818-6: Mid-save SEH cleans previews & routePts without leaks] ...\n"); fflush(stdout);
+    if (!SubTest_V1818_MidSaveSehCleansPreviewsAndRoutePts()) return false;
+
+    printf("    [V1818-7: Partial multi-manager invalidation & P2-13b single-manager drag] ...\n"); fflush(stdout);
+    if (!SubTest_V1818_PartialMultiManagerInvalidationCleansPreviews()) return false;
+
+    printf("    [V1818-8: Canonical ROAD_SYNC drag guard logs & SmokePedDrag helpers] ...\n"); fflush(stdout);
+    if (!SubTest_V1818_CanonicalDragGuardLogsAndSmokeHelpers()) return false;
 
     return true;
 }
@@ -3822,6 +4697,418 @@ bool Test_PacingAndHeldFrameSmoothness()
 
     printf("    [Pacing-4: Client immediate Commands_Submit flush & zero double-send] ...\n"); fflush(stdout);
     if (!SubTest_ClientImmediateFlushAndNoDoubleSend()) return false;
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Wave-2 Building Demolition Regression Suite
+// ---------------------------------------------------------------------------
+
+namespace {
+
+#pragma pack(push, 1)
+struct Wave2SwitchWord {
+    unsigned offset;
+    unsigned oldVal;
+    unsigned nowVal;
+};
+
+struct Wave2SwitchMsg {
+    RouteRef building;
+    unsigned kind;
+    unsigned shape;
+    unsigned count;
+    Wave2SwitchWord words[60];
+};
+#pragma pack(pop)
+
+struct Wave2DrainMockState {
+    int pushCalls;
+    int refreshCalls;
+    bool aux1EmptyDuringRefresh;
+    bool aux2EmptyDuringRefresh;
+    bool bldPresentDuringRefresh;
+    bool faultInRefresh;
+    __int64 expectedBld;
+    std::vector<__int64> demolStorage;
+};
+
+Wave2DrainMockState g_w2Drain = {};
+
+void __fastcall Wave2MockDrainPush(void* vec, const void* elemPtr)
+{
+    ++g_w2Drain.pushCalls;
+    if (!vec || !elemPtr) return;
+    __int64 elem = 0;
+    memcpy(&elem, elemPtr, sizeof(elem));
+    g_w2Drain.demolStorage.push_back(elem);
+    WriteMockVectorHeader(reinterpret_cast<BYTE*>(vec), g_w2Drain.demolStorage);
+}
+
+void __fastcall Wave2MockDrainRefresh(BYTE* world)
+{
+    ++g_w2Drain.refreshCalls;
+    if (world) {
+        const uint64_t a1Beg = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF);
+        const uint64_t a1End = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF + 8u);
+        const uint64_t a2Beg = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF);
+        const uint64_t a2End = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF + 8u);
+        g_w2Drain.aux1EmptyDuringRefresh = (a1Beg == a1End);
+        g_w2Drain.aux2EmptyDuringRefresh = (a2Beg == a2End);
+        const auto* dBeg = *reinterpret_cast<const __int64* const*>(world + WORLD_SYNC_BLD_DEMOLISH_VEC_OFF);
+        const auto* dEnd = *reinterpret_cast<const __int64* const*>(world + WORLD_SYNC_BLD_DEMOLISH_VEC_OFF + 8u);
+        g_w2Drain.bldPresentDuringRefresh = false;
+        for (const __int64* it = dBeg; it && it < dEnd; ++it) {
+            if (*it == g_w2Drain.expectedBld) {
+                g_w2Drain.bldPresentDuringRefresh = true;
+                break;
+            }
+        }
+    }
+    if (g_w2Drain.faultInRefresh) {
+        RaiseException(0xC0000005u, 0, 0, nullptr);
+    }
+}
+
+struct ScopedWave2DrainOverrides {
+    ScopedWave2DrainOverrides() {
+        SimPatches_SetDemolishDrainOverridesForTest(&Wave2MockDrainPush, &Wave2MockDrainRefresh);
+    }
+    ~ScopedWave2DrainOverrides() {
+        SimPatches_SetDemolishDrainOverridesForTest(nullptr, nullptr);
+    }
+};
+
+struct Wave2DemolishOrigMockState {
+    int calls;
+    unsigned char setCollapse;
+    float setTimer;
+};
+
+Wave2DemolishOrigMockState g_w2Demol = {};
+
+void __fastcall Wave2MockOrigDemolish(__int64 /*thisPtr*/, __int64 building,
+                                      unsigned long long /*p3*/, unsigned long long /*p4*/,
+                                      unsigned long long /*p5*/, unsigned long long /*p6*/,
+                                      unsigned long long /*p7*/)
+{
+    ++g_w2Demol.calls;
+    if (building) {
+        BYTE* b = reinterpret_cast<BYTE*>(building);
+        b[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+        b[BLD_COLLAPSE_ACTIVE_OFFSET] = g_w2Demol.setCollapse;
+        *reinterpret_cast<float*>(b + BLD_DEMOLISH_TIMER_OFFSET) = g_w2Demol.setTimer;
+    }
+}
+
+} // namespace
+
+static bool SubTest_Wave2_DemolishCallerGating()
+{
+    ResetMockWorldMemory();
+    DemolishHook_Bind(&g_mockHost);
+    DemolishHook_Reset();
+
+    Commands_SetSession(COMMANDS_OFF);
+    TEST_CHECK(!DemolishHook_CanTakeCallerForTest(0x83DA62ull));
+    TEST_CHECK(!DemolishHook_CanTakeCallerForTest(0x3E7B50ull));
+
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+    g_mockExeBuffer[0xA1EEF0u + 13u] = 0u;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + WORLD_RVA + 0xD4C8u) = 0;
+
+    // Drive real g_frameStep == true via ProbeAdmission (Determinism_SetActiveForTest seeds tickDebt=16)
+    Determinism_BeforePrepare();
+
+    TEST_CHECK(Determinism_InStepFrame());
+    TEST_CHECK(!Commands_TakeLocal());
+    TEST_CHECK(Commands_TakeUi());
+    TEST_CHECK(DemolishHook_CanTakeCallerForTest(0x83DA62ull));
+    TEST_CHECK(!DemolishHook_CanTakeCallerForTest(0x3E7B50ull));
+    TEST_CHECK(!DemolishHook_CanTakeCallerForTest(0x1F53A8ull));
+
+    // After tick finishes (g_frameStep == false), both UI and local world tools are accepted
+    Determinism_AfterLate();
+    TEST_CHECK(!Determinism_InStepFrame());
+    TEST_CHECK(Commands_TakeLocal());
+    TEST_CHECK(DemolishHook_CanTakeCallerForTest(0x83DA62ull));
+    TEST_CHECK(DemolishHook_CanTakeCallerForTest(0x3E7B50ull));
+    TEST_CHECK(DemolishHook_CanTakeCallerForTest(0x1F53A8ull));
+
+    Commands_SetSession(COMMANDS_OFF);
+    Determinism_SetActiveForTest(false);
+    return true;
+}
+
+static bool SubTest_Wave2_BuildingSwitchesDemolishMaskAndCancel()
+{
+    ResetMockWorldMemory();
+    BuildingSwitches_Bind(&g_mockHost);
+    BuildingSwitches_Reset();
+    TwoStates_OnSessionEnded();
+
+    // 1. Excluded view/collapse/demolition ranges [0x760..0x847] and [0xEA8..0xEAF]; 0xEB0 stays watched
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0x760u));
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0x761u));
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0x764u));
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0x830u));
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0x838u));
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0x844u));
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0xEA8u));
+    TEST_CHECK(BuildingSwitches_IsExcludedBuildingOffset(0xEACu));
+    TEST_CHECK(!BuildingSwitches_IsExcludedBuildingOffset(BLD_CANCEL_DEMOLISH_OFFSET));
+
+    // 2. Setup building in VEC_BUILDINGS for capture & apply tests
+    std::vector<BYTE> btype(0x400, 0);
+    *reinterpret_cast<int*>(btype.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(bld.data()) = 505;
+    *reinterpret_cast<BYTE**>(bld.data() + BLD_TYPE_OFFSET) = btype.data();
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET) = 150.0f;
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET + 8u) = 250.0f;
+    std::vector<BYTE*> bldVec = { bld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+
+    Commands_SetSession(COMMANDS_HOST);
+    g_mockExeBuffer[0xA9EF50u] = 1u; // LMB held (click active)
+
+    // Pure byte +0xEB1 mutation must be ignored by BuildingSwitches
+    BuildingSwitches_Before(false);
+    bld[0xEB1u] = 1u;
+    BuildingSwitches_After(false);
+    TEST_CHECK(!Commands_Due(0));
+
+    // Byte +0xEB0 (Cancel Demolition) mutation must be detected, reverted locally, and queued
+    BuildingSwitches_Before(false);
+    bld[BLD_CANCEL_DEMOLISH_OFFSET] = 1u;
+    BuildingSwitches_After(false);
+    TEST_CHECK(bld[BLD_CANCEL_DEMOLISH_OFFSET] == 0u);
+    TEST_CHECK(Commands_Due(0));
+    Commands_SetSession(COMMANDS_OFF);
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+
+    // 3. ApplyCommand at 0xEB0 preserves local +0xEB1 and records cancel target only when +0xEA8 != 0
+    RouteRef ref = kNoRef;
+    TEST_CHECK(Ref_Building(reinterpret_cast<U64>(bld.data()), ref));
+
+    Wave2SwitchMsg msg = {};
+    msg.building = ref;
+    msg.kind = 0u; // KIND_BUILDING
+    msg.count = 1u;
+    msg.words[0] = { BLD_CANCEL_DEMOLISH_OFFSET, 0x00000000u, 0x00009901u };
+
+    // Case A: +0xEA8 == 1 (active demolition site) -> preserves local +0xEB1 (0x5A) and records cancel target
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+    bld[BLD_CANCEL_DEMOLISH_OFFSET] = 0u;
+    bld[0xEB1u] = 0x5Au;
+    TEST_CHECK(BuildingSwitches_ApplyCommand(&msg, sizeof(msg)));
+    TEST_CHECK(bld[BLD_CANCEL_DEMOLISH_OFFSET] == 1u);
+    TEST_CHECK(bld[0xEB1u] == 0x5Au);
+    TEST_CHECK(BuildingSwitches_TakeLastCancelDemolishTarget() == reinterpret_cast<__int64>(bld.data()));
+    TEST_CHECK(BuildingSwitches_TakeLastCancelDemolishTarget() == 0); // reset on read
+
+    // Case B: +0xEA8 == 0 (not a demolition site) -> applies +0xEB0 while preserving +0xEB1, target stays 0
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+    bld[BLD_CANCEL_DEMOLISH_OFFSET] = 0u;
+    bld[0xEB1u] = 0x3Cu;
+    TEST_CHECK(BuildingSwitches_ApplyCommand(&msg, sizeof(msg)));
+    TEST_CHECK(bld[BLD_CANCEL_DEMOLISH_OFFSET] == 1u);
+    TEST_CHECK(bld[0xEB1u] == 0x3Cu);
+    TEST_CHECK(BuildingSwitches_TakeLastCancelDemolishTarget() == 0);
+
+    BuildingSwitches_Reset();
+    return true;
+}
+
+static bool SubTest_Wave2_DemolishDrainInCommandAndSelection()
+{
+    ResetMockWorldMemory();
+    BuildSync_Bind(&g_mockHost);
+    DemolishHook_Bind(&g_mockHost);
+    BuildingSwitches_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> btype(0x400, 0);
+    *reinterpret_cast<int*>(btype.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(bld.data()) = 606;
+    *reinterpret_cast<BYTE**>(bld.data() + BLD_TYPE_OFFSET) = btype.data();
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET) = 320.0f;
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET + 4u) = 12.0f;
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET + 8u) = 420.0f;
+    std::vector<BYTE*> bldVec = { bld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+
+    std::vector<__int64> aux1 = { 0x11110000ll, 0x11120000ll };
+    std::vector<__int64> aux2 = { 0x22210000ll };
+    WriteMockVectorHeader(world + WORLD_SYNC_BLD_AUX1_VEC_OFF, aux1);
+    WriteMockVectorHeader(world + WORLD_SYNC_BLD_AUX2_VEC_OFF, aux2);
+    const uint64_t aux1BegOrig = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF);
+    const uint64_t aux1EndOrig = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF + 8u);
+    const uint64_t aux2BegOrig = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF);
+    const uint64_t aux2EndOrig = *reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF + 8u);
+
+    g_w2Drain = {};
+    g_w2Drain.expectedBld = reinterpret_cast<__int64>(bld.data());
+    ScopedWave2DrainOverrides drainGuard;
+
+    // 1. First drain pushes bld into WORLD+0x11EA8, empties aux1/aux2 during refresh, restores them after
+    TEST_CHECK(SimPatches_DrainDemolishedBuildingsInCommand(world, g_w2Drain.expectedBld));
+    TEST_CHECK(g_w2Drain.pushCalls == 1 && g_w2Drain.refreshCalls == 1);
+    TEST_CHECK(g_w2Drain.aux1EmptyDuringRefresh && g_w2Drain.aux2EmptyDuringRefresh);
+    TEST_CHECK(g_w2Drain.bldPresentDuringRefresh);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF) == aux1BegOrig);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF + 8u) == aux1EndOrig);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF) == aux2BegOrig);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF + 8u) == aux2EndOrig);
+
+    // 2. Second drain with bld already in WORLD+0x11EA8 deduplicates pushFn while still refreshing safely
+    TEST_CHECK(SimPatches_DrainDemolishedBuildingsInCommand(world, g_w2Drain.expectedBld));
+    TEST_CHECK(g_w2Drain.pushCalls == 1 && g_w2Drain.refreshCalls == 2);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF + 8u) == aux1EndOrig);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF + 8u) == aux2EndOrig);
+
+    // 3. SEH fault inside refreshFn returns false and STILL restores aux1/aux2 via __finally
+    g_w2Drain.faultInRefresh = true;
+    TEST_CHECK(!SimPatches_DrainDemolishedBuildingsInCommand(world, g_w2Drain.expectedBld));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX1_VEC_OFF + 8u) == aux1EndOrig);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(world + WORLD_SYNC_BLD_AUX2_VEC_OFF + 8u) == aux2EndOrig);
+    g_w2Drain.faultInRefresh = false;
+
+    // 4. Selection rules inside Commands_Boundary (DrainCommandDemolishAndCancel)
+    WriteAbsJmp12(g_mockExeBuffer + HOOK_DEMOLISH_RVA, reinterpret_cast<void*>(&Wave2MockOrigDemolish));
+    Commands_SetSession(COMMANDS_HOST);
+
+    BuildSyncMsg dmsg = {};
+    dmsg.kind = BUILD_SYNC_KIND_DEMOLISH;
+    dmsg.x = 320.0f;
+    dmsg.y = 12.0f;
+    dmsg.z = 420.0f;
+    dmsg.demolishCategory = BLD_CAT_RESIDENTIAL;
+
+    // 4a. Active collapse (+0x761 == 1) -> must NOT immediate-drain
+    g_w2Drain.demolStorage.clear();
+    WriteMockVectorHeader(world + WORLD_SYNC_BLD_DEMOLISH_VEC_OFF, g_w2Drain.demolStorage);
+    g_w2Drain.refreshCalls = 0;
+    g_w2Demol = { 0, 1u, 12.5f };
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+    Commands_Submit(LS_CMD_DEMOLISH, &dmsg, sizeof(dmsg));
+    Commands_Boundary(1);
+    TEST_CHECK(g_w2Demol.calls == 1 && g_w2Drain.refreshCalls == 0);
+
+    // 4b. Realistic demolish site (+0x761 == 0, timer <= 12.0f) -> must NOT immediate-drain
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+    g_w2Demol = { 0, 0u, 7.0f };
+    Commands_Submit(LS_CMD_DEMOLISH, &dmsg, sizeof(dmsg));
+    Commands_Boundary(2);
+    TEST_CHECK(g_w2Demol.calls == 1 && g_w2Drain.refreshCalls == 0);
+
+    // 4c. Blueprint / immediate-delete (+0xEA8 != 0 && +0x761 == 0 && +0xEAC > 12.0f) -> MUST drain
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+    g_w2Demol = { 0, 0u, 12.1f };
+    Commands_Submit(LS_CMD_DEMOLISH, &dmsg, sizeof(dmsg));
+    Commands_Boundary(3);
+    TEST_CHECK(g_w2Demol.calls == 1 && g_w2Drain.refreshCalls == 1);
+
+    // 4d. Cancel Demolition (+0xEA8 != 0 && +0xEB0 != 0) via LS_CMD_BUILDING_SWITCH -> MUST drain
+    RouteRef ref = kNoRef;
+    TEST_CHECK(Ref_Building(reinterpret_cast<U64>(bld.data()), ref));
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+    bld[BLD_CANCEL_DEMOLISH_OFFSET] = 0u;
+    Wave2SwitchMsg cancelMsg = {};
+    cancelMsg.building = ref;
+    cancelMsg.kind = 0u;
+    cancelMsg.count = 1u;
+    cancelMsg.words[0] = { BLD_CANCEL_DEMOLISH_OFFSET, 0u, 1u };
+    Commands_Submit(LS_CMD_BUILDING_SWITCH, &cancelMsg, sizeof(cancelMsg));
+    Commands_Boundary(4);
+    TEST_CHECK(g_w2Drain.refreshCalls == 2);
+
+    Commands_SetSession(COMMANDS_OFF);
+    g_w2Drain.demolStorage.clear();
+    return true;
+}
+
+static bool SubTest_Wave2_DemolishDedupCacheAndIdempotency()
+{
+    ResetMockWorldMemory();
+    BuildSync_Bind(&g_mockHost);
+    DemolishHook_Bind(&g_mockHost);
+    DemolishHook_Reset();
+
+    // 1. Pending-demolish dedup cache (8 entries, 350ms TTL)
+    TEST_CHECK(!DemolishHook_CheckAndRecordPendingForTest(42, 1000ull)); // first -> allowed
+    TEST_CHECK(DemolishHook_CheckAndRecordPendingForTest(42, 1200ull));  // < 350ms -> suppressed
+    TEST_CHECK(DemolishHook_CheckAndRecordPendingForTest(42, 1349ull));  // 349ms -> suppressed
+    TEST_CHECK(!DemolishHook_CheckAndRecordPendingForTest(42, 1350ull)); // >= 350ms -> expired, re-recorded
+    TEST_CHECK(DemolishHook_CheckAndRecordPendingForTest(42, 1400ull));  // suppressed again
+    DemolishHook_Reset();
+    TEST_CHECK(!DemolishHook_CheckAndRecordPendingForTest(42, 1400ull)); // reset clears cache
+
+    // Capacity eviction: 8 entries -> 9th evicts oldest
+    DemolishHook_Reset();
+    for (int id = 1; id <= 8; ++id) {
+        TEST_CHECK(!DemolishHook_CheckAndRecordPendingForTest(id, 2000ull + static_cast<ULONGLONG>(id)));
+    }
+    TEST_CHECK(!DemolishHook_CheckAndRecordPendingForTest(9, 2009ull)); // evicts id=1
+    TEST_CHECK(DemolishHook_CheckAndRecordPendingForTest(2, 2010ull));  // id=2 still cached
+    TEST_CHECK(!DemolishHook_CheckAndRecordPendingForTest(1, 2011ull)); // id=1 was evicted
+
+    // 2. ApplyOneRemoteDemolish / BuildSync_GetLastDemolishedBuilding idempotency when +0xEA8 != 0
+    std::vector<BYTE> btype(0x400, 0);
+    *reinterpret_cast<int*>(btype.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+    *reinterpret_cast<int*>(bld.data()) = 707;
+    *reinterpret_cast<BYTE**>(bld.data() + BLD_TYPE_OFFSET) = btype.data();
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET) = 180.0f;
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET + 4u) = 10.0f;
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET + 8u) = 280.0f;
+    std::vector<BYTE*> bldVec = { bld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+
+    WriteAbsJmp12(g_mockExeBuffer + HOOK_DEMOLISH_RVA, reinterpret_cast<void*>(&Wave2MockOrigDemolish));
+    g_w2Demol = { 0, 0u, 12.1f };
+
+    BuildSyncMsg msg = {};
+    msg.kind = BUILD_SYNC_KIND_DEMOLISH;
+    msg.x = 180.0f;
+    msg.y = 10.0f;
+    msg.z = 280.0f;
+    msg.demolishCategory = BLD_CAT_RESIDENTIAL;
+
+    TEST_CHECK(BuildSync_ApplyDemolishCommand(msg));
+    TEST_CHECK(g_w2Demol.calls == 1);
+    TEST_CHECK(BuildSync_GetLastDemolishedBuilding() == reinterpret_cast<__int64>(bld.data()));
+
+    // Second apply while +0xEA8 != 0 and !assignFromTool -> idempotent skip, 0x181190 NOT re-called
+    TEST_CHECK(BuildSync_ApplyDemolishCommand(msg));
+    TEST_CHECK(g_w2Demol.calls == 1);
+    TEST_CHECK(BuildSync_GetLastDemolishedBuilding() == 0);
+
+    BuildSync_ClearLastDemolishedBuilding();
+    TEST_CHECK(BuildSync_GetLastDemolishedBuilding() == 0);
+    DemolishHook_Reset();
+    return true;
+}
+
+bool Test_Wave2_BuildingDemolitionFixes()
+{
+    printf("    [Demol-1: Dialog 0x424 UI vs World Tool Caller Gating] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_DemolishCallerGating()) return false;
+
+    printf("    [Demol-2: BuildingSwitches Collapse/Demol Exclusions, +0xEB1 Mask & Cancel] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_BuildingSwitchesDemolishMaskAndCancel()) return false;
+
+    printf("    [Demol-3: SimPatches Demolish Drain & Command Boundary Selection Rules] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_DemolishDrainInCommandAndSelection()) return false;
+
+    printf("    [Demol-4: Demolish Dedup Cache (350ms/8-cap) & +0xEA8 Idempotency] ...\n"); fflush(stdout);
+    if (!SubTest_Wave2_DemolishDedupCacheAndIdempotency()) return false;
 
     return true;
 }

@@ -27,6 +27,7 @@
 #include <vector>
 #include <algorithm>
 #include <functional>
+#include <atomic>
 
 #define WORLD_RVA 0xA1EF20
 
@@ -83,6 +84,7 @@ static const DetPatch kPatches[] = {
     { 0x12411, 2, { 0x74, 0x5a }, { 0xeb, 0x5a }, "render: debug calendar keys" },
     { 0x1b1e03, 2, { 0x74, 0x13 }, { 0xeb, 0x13 }, "building consume: LCtrl+Numpad5 debug 5x" },
     { 0x155559, 2, { 0x74, 0x1a }, { 0xeb, 0x1a }, "building pass: selected tool" },
+    { 0x69BF35, 2, { 0x74, 0x27 }, { 0xEB, 0x27 }, "farm vehicle camera-distance speed gate" },
 };
 #define PATCH_COUNT (sizeof(kPatches) / sizeof(kPatches[0]))
 
@@ -443,6 +445,50 @@ static void SanitizeWorldVisibleVector()
     g_tlsSortedStill.clear();
 }
 
+static void NormalizeAllBuildingVisibility()
+{
+    if (!g_exeBase) return;
+    BYTE** ptrs[2] = { nullptr, nullptr };
+    if (!SafeMemcpyPod(ptrs, g_exeBase + BUILDINGS_BEGIN_RVA, sizeof(ptrs))) return;
+    BYTE** begin = ptrs[0];
+    BYTE** end = ptrs[1];
+    if (!begin || !end || end <= begin) return;
+    const uintptr_t byteSpan = (uintptr_t)end - (uintptr_t)begin;
+    if ((byteSpan % sizeof(BYTE*)) != 0) return;
+    const size_t count = (size_t)(byteSpan / sizeof(BYTE*));
+    if (count == 0u || count >= 200000u) return;
+    if (!IsPointerLikeX64((uintptr_t)begin) || !IsPointerLikeX64((uintptr_t)(end - 1))) {
+        return;
+    }
+
+    int scanned = 0;
+    int resetCount = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (BYTE** it = begin; it < end; ++it) {
+            BYTE* b = *it;
+            if (!b || !IsValidVisibleBuilding(b)) continue;
+            ++scanned;
+            if (b[0x115A] != 0 || *(float*)(b + 0x115C) != 100000.0f) {
+                ++resetCount;
+            }
+            b[0x115A] = 0;
+            *(float*)(b + 0x115C) = 100000.0f;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    if (scanned > 0 && H && H->log) {
+        Logf("republicmp  SIM_PATCHES: normalized building visibility (count=%d, reset=%d)",
+             scanned, resetCount);
+    }
+}
+
+void SimPatches_TestNormalizeAllBuildingVisibility()
+{
+    NormalizeAllBuildingVisibility();
+}
+
 bool SimPatches_ShouldIncludeMeshlessStorageInVisible(bool nodeVisible, unsigned __int64 storageBegin,
                                                       unsigned __int64 storageEnd, float cameraZDist)
 {
@@ -541,13 +587,13 @@ static void VisibleOut(bool swapped)
     // this PC only - the probe found it, and the sessions split on it.
     BuildSortedWorldBuildings(g_tlsSortedStill);
     // What the simulation's own building pass writes with no building on the
-    // camera (13ce61/13ce6d; a construction site keeps its distance, 13d963):
+    // camera (13ce61/13ce6d; untyped construction sites are also normalized to
+    // 100000.0f so post-load / local preview camera distances never leak):
     // the same on every PC, whatever this phase or an earlier one left.
     for (const VisibleKept& k : g_visibleKept) {
         if (!ContainsSortedPtr(g_tlsSortedStill, k.building) || !IsValidVisibleBuilding(k.building)) continue;
-        bool typed = *(void**)(k.building + 0x318) != nullptr;
         k.building[0x115A] = 0;
-        *(float*)(k.building + 0x115C) = typed ? 100000.0f : k.distance;
+        *(float*)(k.building + 0x115C) = 100000.0f;
     }
     g_visibleKept.clear();
     // Prune both the private and shared visible vectors against `still` so a building
@@ -764,7 +810,7 @@ static const unsigned kToolCalls[][2] = {
     { 0x33314B, 0x3E7610 }, { 0x33316E, 0x3E7610 }, { 0x333191, 0x3EB000 }, { 0x3331B4, 0x3EB000 },
     { 0x3331D9, 0x3E8190 }, { 0x3331FF, 0x3E8190 }, { 0x333224, 0x3E8190 }, { 0x33324A, 0x3E8190 },
     { 0x333270, 0x3E8190 }, { 0x333290, 0x2D36D0 }, { 0x3332B0, 0x2D4050 }, { 0x3332D0, 0x2D5060 },
-    { 0x3332F0, 0x2317D0 }, { 0x333310, 0x2319C0 }, { 0x333334, 0x6168F0 }, { 0x333397, 0x3E95C0 },
+    { 0x3332F0, 0x2317D0 }, { 0x333310, 0x2319C0 }, { 0x333334, 0x6168F0 }, { 0x33337A, 0x61F3D0 }, { 0x333397, 0x3E95C0 },
     { 0x3333B4, 0x3EA130 }, { 0x3333C5, 0x22F580 }, { 0x3333CF, 0x22E8C0 },
 };
 #define TOOL_CALL_COUNT (sizeof(kToolCalls) / sizeof(kToolCalls[0]))
@@ -782,6 +828,8 @@ static void SimPatches_BuildingPlacementTool(__int64 param_1, char* param_2, cha
                                              unsigned __int64 param_5, unsigned int param_6,
                                              char param_7, char param_8);
 
+static std::atomic<unsigned long long> g_measurementToolCalls{ 0 };
+
 static void ToolEnter()
 {
     if (g_toolTarget != (unsigned __int64)&SimPatches_BuildingPlacementTool) {
@@ -789,10 +837,18 @@ static void ToolEnter()
     }
     g_toolActed = g_on && Determinism_IsStepFrame();
     if (!g_toolActed) return;
+    if (g_exeBase && g_toolTarget == (unsigned __int64)(g_exeBase + 0x61F3D0)) {
+        g_measurementToolCalls.fetch_add(1, std::memory_order_relaxed);
+    }
     Determinism_ToolScopeBegin();
     PrivateViewIn(g_toolKept);
     Commands_RecordMoney(); // the tick's own charges are not the tool's
     Commands_LateBegin();
+}
+
+unsigned long long SimPatches_GetMeasurementToolCalls()
+{
+    return g_measurementToolCalls.load(std::memory_order_relaxed);
 }
 
 static void ToolLeave()
@@ -1229,6 +1285,7 @@ void SimPatches_ResetSearches()
     // but no pointer to a search result from the previous city. (by SoylentGreed)
     for (BYTE* workspace : { g_privateSearch, g_privateToolSearch })
         for (int i = 0; i < 3; i++) memcpy(workspace + i * 24 + 8, workspace + i * 24, 8);
+    NormalizeAllBuildingVisibility();
 }
 
 static __int64 DetUiRoutine(void* world)
@@ -1421,6 +1478,39 @@ static void DetGroundPaint(void* world)
     if (!Determinism_IsActive() || Determinism_IsStepFrame())
         ((void (*)(void*))(g_exeBase + 0x432D00))(world);
 }
+static std::atomic<unsigned long long> g_disasterHeldSkips{ 0 };
+
+static void RecordDisasterHeldSkip(void* world)
+{
+    const unsigned long long skips = g_disasterHeldSkips.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+    if ((skips == 1ULL || (skips % 10000ULL) == 0ULL) && H && H->log) {
+        float timer = 0.0f;
+        if (world && IsPointerLikeX64((uintptr_t)world)) {
+            (void)SafeReadPod((const BYTE*)world + 0xD300, &timer);
+        }
+        Logf("republicmp  SIM_PATCHES: DetDisasters skipped on held frame (skips=%llu, timer=%.3f)",
+             skips, (double)timer);
+    }
+}
+
+static void DetDisasters(void* world)
+{
+    if (!Determinism_IsActive() || Determinism_IsStepFrame()) {
+        ((void (*)(void*))(g_exeBase + 0x4AB230))(world);
+        return;
+    }
+    RecordDisasterHeldSkip(world);
+}
+
+unsigned long long SimPatches_GetDisasterHeldSkips()
+{
+    return g_disasterHeldSkips.load(std::memory_order_relaxed);
+}
+
+void SimPatches_TestDetDisastersHeldSkip(void* world)
+{
+    RecordDisasterHeldSkip(world);
+}
 // The building windows (6f8cc0, 7fc880) show a construction cost every frame
 // through 1a48c0, whose 1a0570 starts with building +0x600 = +0x604 (1a0612).
 // The simulation reads +0x600 (15e18e, 168900), so an open window changed
@@ -1597,13 +1687,13 @@ static void DetHoverPick(__int64 world)
     PrivateViewOut(kept);
 }
 
-#define STEP_CALL_COUNT 39
-static const unsigned kStepCalls[STEP_CALL_COUNT] = { 0x32CBEC, 0x32CBF8, 0x32CC04, 0x32C1F0, 0x32C1FA, 0x32BED8, 0x32BEE0, 0x334034, 0x72F2F9, 0x72F3E8, 0x72F52E, 0x730769, 0x7307BD, 0x83D4A6, 0x83D59C, 0x83D6C0, 0x2CE220, 0x2D05E3, 0x2D0B3C, 0x2CF20E, 0x2D366A, 0x2D5B43, 0x2CDB72, 0x2CFF3F, 0x2D00AB, 0x2D04BF, 0x1F37D6, 0x1F3AB8, CHEAT_KEYS_CALL_RVA, 0x274715, 0x43043F, 0x430458, 0x430CC6, 0x430CDD, 0x4318D3, 0x4318EB, 0x432499, 0x4324AE, 0x11D9C9 };
-static const unsigned kStepTargets[STEP_CALL_COUNT] = { 0x56E3D0, 0x56E3D0, 0x56E3D0, 0x3527F0, 0x5F7970, 0x148600, 0x1474C0, 0x432D00, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x2D0C00, 0x2D0C00, 0x430D40, 0x42FC30, 0x430D40, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, CHEAT_KEYS_STEP_RVA, 0x41BCE0, 0x6A22E0, 0x69FDE0, 0x6A22E0, 0x69FDE0, 0x6A22E0, 0x69FDE0, 0x6A22E0, 0x69FDE0, HOVER_PICK_RVA };
+#define STEP_CALL_COUNT 40
+static const unsigned kStepCalls[STEP_CALL_COUNT] = { 0x32CBEC, 0x32CBF8, 0x32CC04, 0x32C1F0, 0x32C1FA, 0x32BED8, 0x32BEE0, 0x334034, 0x72F2F9, 0x72F3E8, 0x72F52E, 0x730769, 0x7307BD, 0x83D4A6, 0x83D59C, 0x83D6C0, 0x2CE220, 0x2D05E3, 0x2D0B3C, 0x2CF20E, 0x2D366A, 0x2D5B43, 0x2CDB72, 0x2CFF3F, 0x2D00AB, 0x2D04BF, 0x1F37D6, 0x1F3AB8, CHEAT_KEYS_CALL_RVA, 0x274715, 0x43043F, 0x430458, 0x430CC6, 0x430CDD, 0x4318D3, 0x4318EB, 0x432499, 0x4324AE, 0x11D9C9, 0x32C1DE };
+static const unsigned kStepTargets[STEP_CALL_COUNT] = { 0x56E3D0, 0x56E3D0, 0x56E3D0, 0x3527F0, 0x5F7970, 0x148600, 0x1474C0, 0x432D00, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x1BD5A0, 0x2D0C00, 0x2D0C00, 0x430D40, 0x42FC30, 0x430D40, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, 0x42FC30, CHEAT_KEYS_STEP_RVA, 0x41BCE0, 0x6A22E0, 0x69FDE0, 0x6A22E0, 0x69FDE0, 0x6A22E0, 0x69FDE0, 0x6A22E0, 0x69FDE0, HOVER_PICK_RVA, 0x4AB230 };
 static const int kStepSlots[STEP_CALL_COUNT] = { 6, 6, 6, 7, 8, 9, 10, 11, 12, 12, 12, 12, 12, 12, 12, 12, 15, 16, 17, 18,
                                                  17, 18, 18, 18, 18, 18, 18, 18, 20, 21,
                                                  22, 23, 22, 23, 22, 23, 22, 23,
-                                                 24 }; // relay slot of each site
+                                                 24, 25 }; // relay slot of each site
 static bool VerifyStepCalls()
 {
     for (int i = 0; i < STEP_CALL_COUNT; i++) {
@@ -1621,7 +1711,136 @@ static bool VerifyStepCalls()
 
 // A relay page near the exe: one `jmp [rip+0]` per target, 16 bytes apart.
 static BYTE* g_relay = nullptr;
-#define RELAY_SLOTS 25
+#define RELAY_SLOTS 27
+
+// ---------------------------------------------------------------------------
+// RenderWorld (0x4A8D15 -> 0x0000D7B0): bit-exact terrain position restore
+// ---------------------------------------------------------------------------
+// The F1 wireframe pass ([ENGINE+0x1C] != 0) and overlay passes (+0x23..+0x28)
+// shift C3D_TERRAIN::position.y by +0.3f before rendering and -0.3f afterward.
+// Because IEEE-754 fl(fl(y + 0.3f) - 0.3f) != y (~1.3% of floats), F1 causes a
+// permanent 1-ULP shift on terrain+0x888/+0x894/+0x40C on the F1 peer only.
+// Snapshot GetPosition before 0x0000D7B0 and restore bit-exact if drifted.
+static const unsigned char kRenderWorldCallOriginal[5] = { 0xE8, 0x96, 0x4A, 0xB6, 0xFF };
+typedef float* (__fastcall* TerrainGetPosFn)(void* terrain, float out[3]);
+typedef void (__fastcall* TerrainSetPosFn)(void* terrain, const float pos[3]);
+typedef void (__fastcall* RenderWorldFn)(__int64 a, __int64 b, __int64 c, __int64 d);
+static std::atomic<unsigned long long> g_terrainPosDriftFixes{ 0 };
+static volatile LONG g_terrainPosDriftLogged = 0;
+
+static bool ReadTerrainPosSafe(void* terrain, TerrainGetPosFn getPos, float out[3])
+{
+    if (!terrain || !getPos || !out) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        float tmp[3] = { 0.0f, 0.0f, 0.0f };
+        float* res = getPos(terrain, tmp);
+        if (res && res != tmp) {
+            memcpy(out, res, sizeof(float) * 3u);
+        } else {
+            memcpy(out, tmp, sizeof(float) * 3u);
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool WriteTerrainPosSafe(void* terrain, TerrainSetPosFn setPos, const float pos[3])
+{
+    if (!terrain || !setPos || !pos) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        float copy[3] = { pos[0], pos[1], pos[2] };
+        setPos(terrain, copy);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool RestoreTerrainPosAroundRender(
+    void* terrain, TerrainGetPosFn getPos, TerrainSetPosFn setPos,
+    void (*renderBody)(void*), void* renderCtx)
+{
+    float savedPos[3] = { 0.0f, 0.0f, 0.0f };
+    const bool haveSaved = ReadTerrainPosSafe(terrain, getPos, savedPos);
+    if (renderBody) {
+        renderBody(renderCtx);
+    }
+    if (!haveSaved || !setPos) return false;
+
+    float afterPos[3] = { 0.0f, 0.0f, 0.0f };
+    if (!ReadTerrainPosSafe(terrain, getPos, afterPos)) return false;
+    if (memcmp(afterPos, savedPos, sizeof(savedPos)) == 0) return false;
+
+    if (!WriteTerrainPosSafe(terrain, setPos, savedPos)) return false;
+    const unsigned long long fixes = g_terrainPosDriftFixes.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+    if (InterlockedCompareExchange(&g_terrainPosDriftLogged, 1, 0) == 0 && H && H->log) {
+        Logf("republicmp  SIM_PATCHES: F1/overlay terrain pos drift restored (before=(%.9g,%.9g,%.9g) after=(%.9g,%.9g,%.9g) fixes=%llu)",
+             (double)savedPos[0], (double)savedPos[1], (double)savedPos[2],
+             (double)afterPos[0], (double)afterPos[1], (double)afterPos[2],
+             fixes);
+    }
+    return true;
+}
+
+struct RenderWorldCallCtx {
+    RenderWorldFn original;
+    __int64 a;
+    __int64 b;
+    __int64 c;
+    __int64 d;
+};
+
+static void InvokeRenderWorldOriginal(void* ctx)
+{
+    const RenderWorldCallCtx* c = (const RenderWorldCallCtx*)ctx;
+    if (c && c->original) c->original(c->a, c->b, c->c, c->d);
+}
+
+static void __fastcall DetRenderWorld(__int64 a, __int64 b, __int64 c, __int64 d)
+{
+    RenderWorldFn original = (RenderWorldFn)(g_exeBase + RENDER_WORLD_FN_RVA);
+    if ((!g_on && !Determinism_SessionRunning()) || Determinism_WorldLoading()) {
+        original(a, b, c, d);
+        return;
+    }
+    BYTE* engine = nullptr;
+    void* terrain = nullptr;
+    TerrainGetPosFn getPos = nullptr;
+    TerrainSetPosFn setPos = nullptr;
+    if (SafeReadPod(g_exeBase + SAPLING_ENGINE_RVA, &engine) &&
+        IsPointerLikeX64((uintptr_t)engine) &&
+        SafeReadPod(engine + ENGINE_TERRAIN_OFFSET, &terrain) &&
+        IsPointerLikeX64((uintptr_t)terrain)) {
+        (void)SafeReadPod(g_exeBase + IMPORT_TERRAIN_GET_POS_RVA, &getPos);
+        (void)SafeReadPod(g_exeBase + IMPORT_TERRAIN_SET_POS_RVA, &setPos);
+    }
+    RenderWorldCallCtx ctx = { original, a, b, c, d };
+    (void)RestoreTerrainPosAroundRender(terrain, getPos, setPos, InvokeRenderWorldOriginal, &ctx);
+}
+
+bool SimPatches_TestRenderWorldTerrainPosRestore(
+    void* terrain,
+    float* (*getPosFn)(void*, float[3]),
+    void (*setPosFn)(void*, const float[3]),
+    void (*renderBody)(void*),
+    void* renderCtx)
+{
+    return RestoreTerrainPosAroundRender(terrain, getPosFn, setPosFn, renderBody, renderCtx);
+}
+
+unsigned long long SimPatches_GetTerrainPosDriftFixes()
+{
+    return g_terrainPosDriftFixes.load(std::memory_order_relaxed);
+}
 
 static bool CallTo(unsigned int site, BYTE* target, unsigned char out[5])
 {
@@ -2352,6 +2571,111 @@ void SimPatches_InvokeDrainHooksForTest(BYTE* world, bool isStepFrame, bool isAp
     HookedDrainQueueImpl(world, isStepFrame, isApplying, g_testDrainCityOverride, o_drainCityDeleteQueue);
 }
 
+typedef void (__fastcall* VecPtrPushBackFn)(void* vec, const void* elemPtr);
+static VecPtrPushBackFn g_testDemolishPushOverride = nullptr;
+static DrainDeleteQueueFn g_testDemolishRefreshOverride = nullptr;
+
+static bool PtrVecContainsU64(const BYTE* vecHeader, U64 target)
+{
+    U64 bounds[2] = { 0, 0 };
+    if (!SafeMemcpyPod(bounds, vecHeader, sizeof(bounds))) return false;
+    const U64 beg = bounds[0];
+    const U64 end = bounds[1];
+    if (!beg || end <= beg || ((end - beg) % sizeof(U64)) != 0u) return false;
+    const U64 count = (end - beg) / sizeof(U64);
+    if (count > 200000ULL || !IsPointerLikeX64(beg) || !IsPointerLikeX64(end - sizeof(U64))) return false;
+    const U64* it = (const U64*)(uintptr_t)beg;
+    for (U64 i = 0; i < count; ++i) {
+        U64 v = 0;
+        if (!SafeReadPod(it + i, &v)) return false;
+        if (v == target) return true;
+    }
+    return false;
+}
+
+static void PrunePtrFromVecSafe(BYTE* vecHeader, U64 target)
+{
+    U64 bounds[2] = { 0, 0 };
+    if (!SafeMemcpyPod(bounds, vecHeader, sizeof(bounds))) return;
+    const U64 beg = bounds[0];
+    const U64 end = bounds[1];
+    if (!beg || end <= beg || ((end - beg) % sizeof(U64)) != 0u) return;
+    const U64 count = (end - beg) / sizeof(U64);
+    if (count > 200000ULL || !IsPointerLikeX64(beg) || !IsPointerLikeX64(end - sizeof(U64))) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        U64* base = (U64*)(uintptr_t)beg;
+        U64* writeIt = base;
+        for (U64 i = 0; i < count; ++i) {
+            if (base[i] != target) {
+                *writeIt++ = base[i];
+            }
+        }
+        *(U64*)(vecHeader + 8) = (U64)(uintptr_t)writeIt;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static bool DrainDemolishedBuildingsInner(
+    BYTE* world, __int64 bld,
+    VecPtrPushBackFn pushFn, DrainDeleteQueueFn refreshFn,
+    bool pruneDeletedFromAux)
+{
+    const U64 target = (U64)bld;
+    const bool wasInBuildings = pruneDeletedFromAux && PtrVecContainsU64(world + WORLD_BUILDINGS_OFFSET, target);
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE* demolVec = world + WORLD_SYNC_BLD_DEMOLISH_VEC_OFF;
+        if (!PtrVecContainsU64(demolVec, target)) {
+            pushFn(demolVec, &bld);
+        }
+        U64 aux1Saved[2] = { 0, 0 };
+        U64 aux2Saved[2] = { 0, 0 };
+        BYTE* aux1Vec = world + WORLD_SYNC_BLD_AUX1_VEC_OFF;
+        BYTE* aux2Vec = world + WORLD_SYNC_BLD_AUX2_VEC_OFF;
+        memcpy(aux1Saved, aux1Vec, sizeof(aux1Saved));
+        memcpy(aux2Saved, aux2Vec, sizeof(aux2Saved));
+        *(U64*)(aux1Vec + 8) = aux1Saved[0];
+        *(U64*)(aux2Vec + 8) = aux2Saved[0];
+        __try {
+            refreshFn(world);
+            ok = true;
+        } __finally {
+            memcpy(aux1Vec, aux1Saved, sizeof(aux1Saved));
+            memcpy(aux2Vec, aux2Saved, sizeof(aux2Saved));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (ok && wasInBuildings && !PtrVecContainsU64(world + WORLD_BUILDINGS_OFFSET, target)) {
+        PrunePtrFromVecSafe(world + WORLD_SYNC_BLD_AUX1_VEC_OFF, target);
+        PrunePtrFromVecSafe(world + WORLD_SYNC_BLD_AUX2_VEC_OFF, target);
+    }
+    return ok;
+}
+
+bool SimPatches_DrainDemolishedBuildingsInCommand(BYTE* world, __int64 bld)
+{
+    if (!world || !bld) return false;
+    VecPtrPushBackFn pushFn = g_testDemolishPushOverride
+        ? g_testDemolishPushOverride
+        : (g_exeBase ? (VecPtrPushBackFn)(g_exeBase + RVA_VEC_PTR_PUSH_BACK) : nullptr);
+    DrainDeleteQueueFn refreshFn = g_testDemolishRefreshOverride
+        ? g_testDemolishRefreshOverride
+        : (g_exeBase ? (DrainDeleteQueueFn)(g_exeBase + RVA_REFRESH_SYNC_BUILDINGS) : nullptr);
+    if (!pushFn || !refreshFn) return false;
+    return DrainDemolishedBuildingsInner(world, bld, pushFn, refreshFn, g_testDemolishRefreshOverride == nullptr);
+}
+
+void SimPatches_SetDemolishDrainOverridesForTest(void (*pushFn)(void*, const void*), void (*refreshFn)(BYTE*))
+{
+    g_testDemolishPushOverride = pushFn;
+    g_testDemolishRefreshOverride = refreshFn;
+}
+
 void SimPatches_TestBuildVehicleWaypoints(void* vehicle, unsigned char a2)
 {
     // Native SOVIET64.exe 0x683240 early-exits at 0x6832EB when veh[0x67D] != 0 && veh[0xD39] != 0.
@@ -2391,6 +2715,7 @@ bool SimPatches_Install()
                    memcmp(g_exeBase + PREPARE_CALL, kPrepareCallOriginal, 5) == 0 &&
                    memcmp(g_exeBase + PLACE_PRESS_SITE, kPlacePressOriginal, 6) == 0 &&
                    memcmp(g_exeBase + BUY_PRESS_SITE, kBuyPressOriginal, 6) == 0 &&
+                   memcmp(g_exeBase + RENDER_WORLD_CALL_RVA, kRenderWorldCallOriginal, 5) == 0 &&
                    PickRaySitesAre() && VerifyStepCalls();
     bool relays = false;
     if (sitesOk) g_relay = AllocNear(g_exeBase, 4096);
@@ -2403,7 +2728,7 @@ bool SimPatches_Install()
                               (void*)&DetPlacePress, (void*)&DetBuyPress, (void*)&DetStopPickVehicle, (void*)&DetStopPickLine,
                               (void*)&DetLineMark, (void*)&DetDepotMark, (void*)&DetPickRay, (void*)&DetCheatKeys,
                               (void*)&HeldFrame_DrawStepVehicles, (void*)&DetVehHighlightMain, (void*)&DetVehHighlightExtra,
-                              (void*)&DetHoverPick };
+                              (void*)&DetHoverPick, (void*)&DetDisasters, (void*)&DetRenderWorld };
         for (int i = 0; i < RELAY_SLOTS; i++) {
             BYTE* r = g_relay + i * 16;
             r[0] = 0xff; r[1] = 0x25; r[2] = r[3] = r[4] = r[5] = 0;
@@ -2412,7 +2737,7 @@ bool SimPatches_Install()
         VirtualProtect(g_relay, RELAY_SLOTS * 16, PAGE_EXECUTE_READ, &old);
         FlushInstructionCache(GetCurrentProcess(), g_relay, RELAY_SLOTS * 16);
         unsigned char getNode[6], render[5], lateCall[5], frameLock[6], uiCall[5], prepareCall[5], placePress[6], buyPress[6],
-            pickRay[PICK_RAY_SITES][6];
+            renderWorldCall[5], pickRay[PICK_RAY_SITES][6];
         getNode[0] = 0x90;
         bool pickRayOk = true;
         for (int i = 0; i < PICK_RAY_SITES; i++) {
@@ -2426,7 +2751,8 @@ bool SimPatches_Install()
             CallTo(SAPLING_LATE_CALL, g_relay + 32, lateCall) && CallTo(FRAME_LOCK_SITE + 1, g_relay + 48, frameLock + 1) &&
             CallTo(UI_ROUTINE_CALL, g_relay + 64, uiCall) && CallTo(PREPARE_CALL, g_relay + 80, prepareCall) &&
             CallTo(PLACE_PRESS_SITE + 1, g_relay + 13 * 16, placePress + 1) &&
-            CallTo(BUY_PRESS_SITE + 1, g_relay + 14 * 16, buyPress + 1) && pickRayOk) {
+            CallTo(BUY_PRESS_SITE + 1, g_relay + 14 * 16, buyPress + 1) &&
+            CallTo(RENDER_WORLD_CALL_RVA, g_relay + 26 * 16, renderWorldCall) && pickRayOk) {
             Write(g_exeBase + GETNODE_SITE, getNode, 6);
             Write(g_exeBase + SAPLING_RENDER_CALL, render, 5);
             Write(g_exeBase + SAPLING_LATE_CALL, lateCall, 5);
@@ -2435,6 +2761,7 @@ bool SimPatches_Install()
             Write(g_exeBase + PREPARE_CALL, prepareCall, 5);
             Write(g_exeBase + PLACE_PRESS_SITE, placePress, 6);
             Write(g_exeBase + BUY_PRESS_SITE, buyPress, 6);
+            Write(g_exeBase + RENDER_WORLD_CALL_RVA, renderWorldCall, 5);
             for (int i = 0; i < PICK_RAY_SITES; i++) Write(g_exeBase + kPickRaySites[i], pickRay[i], 6);
             relays = true;
             for (int i = 0; i < STEP_CALL_COUNT; i++) {
@@ -2458,8 +2785,8 @@ bool SimPatches_Install()
     PatchIat(g_exe, DLL_ENGINE, "?Render@C3D_MESH@@QEAAXH_N0HHPEAVC3DAPI_SHADERS@@0PEAVC3DAPI_BUFFER@@II2IIM@Z",
              (void*)&H_C3dMeshRender, (void**)&o_c3dMeshRender, "c3d mesh render");
 
-    Logf("republicmp  SIM_PATCHES: late hook %d, relays %d (building visibility, saplings, render before Early, interface searches, Prepare at speed 0, window cost display, placing press, buy press, route tools, pick ray), tool stubs %d (%d calls)%s",
-         late, relays, tools, (int)TOOL_CALL_COUNT, sitesOk ? "" : " - unexpected bytes at a relay site");
+    Logf("republicmp  SIM_PATCHES: late hook %d, relays %d (stepCalls=%d incl. 0x32C1DE, render world 0x4A8D15, building visibility, saplings, render before Early, interface searches, Prepare at speed 0, window cost display, placing press, buy press, route tools, pick ray), tool stubs %d (%d calls incl. 0x33337A)%s",
+         late, relays, (int)STEP_CALL_COUNT, tools, (int)TOOL_CALL_COUNT, sitesOk ? "" : " - unexpected bytes at a relay site");
     return late && relays && tools;
 }
 
@@ -2481,9 +2808,14 @@ bool SimPatches_Apply()
     g_lastPopulation = -1;
     memset(g_privateSearch, 0, sizeof(g_privateSearch)); // each run's interface starts with empty vectors (the old ones leak)
     g_uiEnclosed = 0;
+    g_disasterHeldSkips.store(0, std::memory_order_relaxed);
+    g_measurementToolCalls.store(0, std::memory_order_relaxed);
+    g_terrainPosDriftFixes.store(0, std::memory_order_relaxed);
+    InterlockedExchange(&g_terrainPosDriftLogged, 0);
     g_on = true;
+    NormalizeAllBuildingVisibility();
     Logf("republicmp  SIM_PATCHES: %d applied (vehicle visibility and placement, sign zones, follow camera, "
-         "debug keys) + probe building visibility, saplings, population count, autosave hold", (int)PATCH_COUNT);
+         "debug keys, farm speed gate 0x69BF35) + probe building visibility, saplings, population count, autosave hold", (int)PATCH_COUNT);
     return true;
 }
 
@@ -2491,6 +2823,7 @@ void SimPatches_Tick()
 {
     if (!g_on || Determinism_IsActive()) return;
     g_on = false;
+    InterlockedExchange(&g_terrainPosDriftLogged, 0);
     for (size_t i = 0; i < PATCH_COUNT; i++)
         if (BytesAre(kPatches[i], kPatches[i].patch)) Write(g_exeBase + kPatches[i].rva, kPatches[i].original, kPatches[i].size);
     AcquireSRWLockExclusive(&g_saplingLock);
