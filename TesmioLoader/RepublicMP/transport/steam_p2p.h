@@ -46,6 +46,11 @@ bool SteamP2P_ConsumeHostProbeDirty();
 // Resets cached P2P friend host probe replies so fresh pings are sent cleanly.
 void SteamP2P_ResetHostProbes();
 
+// Pure decision helper: true only when Rich Presence indicates the friend is hosting,
+// the per-peer probe interval has elapsed, and no recent legacy error=4 cooldown is active.
+bool SteamP2P_ShouldProbeFriendHost(bool rpHosting, ULONGLONG nowMs,
+                                    ULONGLONG lastPingSentMs, ULONGLONG lastFailMs);
+
 // Pure decision helper combining Steam Rich Presence with recent P2P probe PONG replies.
 bool SteamP2P_ResolveFriendHostingState(bool rpHosting, bool hasPong, bool pongIsOpen,
                                         ULONGLONG pongAgeMs, ULONGLONG pingSentTick,
@@ -132,3 +137,6 @@ void SteamP2P_SetMockGnsForTest(void* socketsIface, void* utilsIface);
 SOCKET SteamP2P_CreateTestGnsSocketForTest(uint64_t remoteSteamId, unsigned short port,
                                            uint32_t gnsConn, DWORD ioTimeoutMs, bool connected);
 void SteamP2P_InvokeGnsStatusCbForTest(const void* statusChangedCb);
+void SteamP2P_InvokeLegacyConnectFailForTest(uint64_t remoteSteamId, uint8_t errCode,
+                                             bool* outHasActiveSlot, bool* outClosedSession,
+                                             unsigned long* outCooldownMs);

@@ -10,10 +10,12 @@
 #include "../../session/two_states.h"
 #include "../../session/save_sync.h"
 #include "../../core/engine_rva.h"
+#include "../../core/safe_mem.h"
 #include "../../ui/native_menu.h"
 #include "../../ui/sync_block.h"
 #include "../../ui/lang.h"
 #include <intrin.h>
+#include <vector>
 #pragma intrinsic(_ReturnAddress)
 #pragma intrinsic(_AddressOfReturnAddress)
 
@@ -55,6 +57,7 @@ typedef void (*DemolishFn)(__int64 thisPtr, __int64 building,
 static DemolishFn g_origDemolish = nullptr;
 
 static volatile long g_depth = 0;
+static volatile LONG64 g_scrubbedCits = 0;
 
 void DemolishHook_Bind(const TsmHost* host)
 {
@@ -64,6 +67,11 @@ void DemolishHook_Bind(const TsmHost* host)
 bool DemolishHook_InDemolish()
 {
     return g_depth > 0;
+}
+
+unsigned long long DemolishHook_GetScrubbedCitsCount()
+{
+    return static_cast<unsigned long long>(InterlockedCompareExchange64(&g_scrubbedCits, 0, 0));
 }
 
 // Captured in the hook, sent from DemolishHook_Tick (game thread, after the
@@ -81,6 +89,7 @@ void DemolishHook_Reset()
     TsmScopedCsLock lock(&g_pendingLockOnce, &g_pendingLock);
     memset(g_pendingDemolish, 0, sizeof(g_pendingDemolish));
     g_captureCount = 0;
+    InterlockedExchange64(&g_scrubbedCits, 0);
 }
 
 static bool CheckAndRecordPendingDemolish(int bldId, ULONGLONG nowMs)
@@ -296,11 +305,247 @@ static void HookedDemolish(__int64 thisPtr, __int64 building,
     InterlockedDecrement(&g_depth);
 }
 
+typedef void (*DestroyBuildingFn)(void* world, BYTE* bld, unsigned char flag);
+typedef void (*BuildingDtorFn)(BYTE* bld);
+typedef void (*UnlinkBldCitizensFn)(void* world, BYTE* bld);
+typedef void (*CitLeaveBldFn)(void* world, BYTE* cit, unsigned char a3, unsigned char forceIgnorePending, unsigned char a5);
+
+static DestroyBuildingFn o_destroyBuilding = nullptr;
+static BuildingDtorFn o_buildingDtor = nullptr;
+static thread_local void* t_destroyingWorld = nullptr;
+static thread_local BYTE* t_destroyingBld = nullptr;
+
+static bool ReadBuildingCitizenVecRange(const BYTE* bld, unsigned vecOff, uintptr_t* outBegin, uintptr_t* outEnd)
+{
+    uintptr_t begin = 0, end = 0;
+    if (!SafeReadPod(bld + vecOff, &begin) || !SafeReadPod(bld + vecOff + 8u, &end)) return false;
+    if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0) return false;
+    const size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+    if (count == 0 || count > 65536u) return false;
+    if (!IsPointerLikeX64(static_cast<uint64_t>(begin)) ||
+        !IsPointerLikeX64(static_cast<uint64_t>(end - sizeof(uintptr_t)))) {
+        return false;
+    }
+    *outBegin = begin;
+    *outEnd = end;
+    return true;
+}
+
+static bool BuildingHasAnyLinkedCitizens(const BYTE* bld)
+{
+    static const unsigned kVecOffs[5] = {
+        BLD_WORKERS_OFFSET, BLD_VISITORS_OFFSET, BLD_STUDENTS_OFFSET,
+        BLD_PASSENGERS_OFFSET, BLD_RESIDENTS_OFFSET
+    };
+    for (unsigned off : kVecOffs) {
+        uintptr_t b = 0, e = 0;
+        if (ReadBuildingCitizenVecRange(bld, off, &b, &e)) return true;
+    }
+    return false;
+}
+
+static void CollectRemainingBuildingCitizens(const BYTE* bld, std::vector<BYTE*>& outCits)
+{
+    outCits.clear();
+    static const unsigned kVecOffs[5] = {
+        BLD_WORKERS_OFFSET, BLD_VISITORS_OFFSET, BLD_STUDENTS_OFFSET,
+        BLD_PASSENGERS_OFFSET, BLD_RESIDENTS_OFFSET
+    };
+    for (unsigned off : kVecOffs) {
+        uintptr_t begin = 0, end = 0;
+        if (!ReadBuildingCitizenVecRange(bld, off, &begin, &end)) continue;
+        size_t count = (size_t)((end - begin) / sizeof(uintptr_t));
+        if (count > 65536u) count = 65536u;
+        for (size_t i = 0; i < count; ++i) {
+            uintptr_t citAddr = 0;
+            if (!SafeReadPod((const void*)(begin + i * sizeof(uintptr_t)), &citAddr)) break;
+            if (!citAddr || !IsPointerLikeX64((uint64_t)citAddr)) continue;
+            BYTE* cit = (BYTE*)citAddr;
+            uintptr_t citProbe = 0;
+            if (!SafeReadPod(cit, &citProbe) || !SafeReadPod(cit + CIT_DEST_BLD_OFFSET, &citProbe)) continue;
+            bool dup = false;
+            for (BYTE* existing : outCits) {
+                if (existing == cit) { dup = true; break; }
+            }
+            if (!dup) outCits.push_back(cit);
+        }
+    }
+}
+
+static int ClearStaleCitizenBackRefs(BYTE* cit, const BYTE* bld)
+{
+    static const unsigned kBackRefOffs[6] = {
+        CIT_HOME_BUILDING_OFFSET, CIT_CUR_BLD_OFFSET, CIT_WORK_BLD_OFFSET,
+        CIT_SERVICE_BLD1_OFFSET, CIT_SERVICE_BLD2_OFFSET, CIT_DEST_BLD_OFFSET
+    };
+    const uintptr_t bldVal = (uintptr_t)bld;
+    const uintptr_t zero = 0;
+    int cleared = 0;
+    for (unsigned off : kBackRefOffs) {
+        uintptr_t cur = 0;
+        if (SafeReadPod(cit + off, &cur) && cur == bldVal) {
+            if (SafeWritePod(cit + off, zero)) {
+                ++cleared;
+            }
+        }
+    }
+    return cleared;
+}
+
+static int FindBuildingIndexInWorld(const BYTE* bld)
+{
+    if (!g_exeBase || !bld) return -1;
+    static const unsigned int kBeginRvas[2] = { VEC_BUILDINGS_BEGIN_RVA, VEC_CONSTRUCTIONS_BEGIN_RVA };
+    static const unsigned int kEndRvas[2]   = { VEC_BUILDINGS_END_RVA,   VEC_CONSTRUCTIONS_END_RVA };
+    for (int v = 0; v < 2; ++v) {
+        uintptr_t begin = 0, end = 0;
+        if (!SafeReadPod(g_exeBase + kBeginRvas[v], &begin) ||
+            !SafeReadPod(g_exeBase + kEndRvas[v], &end)) {
+            continue;
+        }
+        if (!begin || end <= begin || !IsPointerLikeX64((uint64_t)begin) || ((end - begin) % sizeof(uintptr_t)) != 0) {
+            continue;
+        }
+        size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+        if (count > 262144u) count = 262144u;
+        for (size_t i = 0; i < count; ++i) {
+            uintptr_t ptr = 0;
+            if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &ptr)) break;
+            if (ptr == reinterpret_cast<uintptr_t>(bld)) return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+static void SafeReadBuildingIdAndCat(const BYTE* bld, int* outId, int* outCat)
+{
+    *outId = -1;
+    *outCat = -1;
+    if (!bld) return;
+    (void)SafeReadPod(bld, outId);
+    uintptr_t typePtr = 0;
+    if (SafeReadPod(bld + OBJ_TYPE_OFFSET, &typePtr) && typePtr && IsPointerLikeX64((uint64_t)typePtr)) {
+        (void)SafeReadPod(reinterpret_cast<const void*>(typePtr + TYPE_CATEGORY_OFFSET), outCat);
+    }
+}
+
+static bool SafeCallUnlinkBldCitizensPod(void* world, BYTE* bld)
+{
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        ((UnlinkBldCitizensFn)(g_exeBase + RVA_UNLINK_BLD_CITIZENS))(world, bld);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool SafeCallForceLeaveBldPod(void* world, BYTE* cit)
+{
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        ((CitLeaveBldFn)(g_exeBase + RVA_FOREIGN_LABOR_STEP))(world, cit, 0, 1, 0);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+// Before 0x17D500 (~BUILDING) frees the building's 5 citizen vectors and 0x17D4BA frees
+// the 0x1420-byte BUILDING, ensure no live citizen retains a dangling back-pointer to `bld`
+// (caused when DestroyBuilding 0x17D0DE skips 0x179D70 on unbuilt sites or when 0x17FE30
+// calls 0x871F40(..., r9b=0) and [cit+0x660]!=0 early-returns). Prevents UAF at 0x864933.
+static void ScrubBuildingCitizensBeforeDtor(void* world, BYTE* bld)
+{
+    if (!world || !bld || !g_exeBase || !BuildingHasAnyLinkedCitizens(bld)) return;
+    std::vector<BYTE*> beforeCits;
+    CollectRemainingBuildingCitizens(bld, beforeCits);
+    (void)SafeCallUnlinkBldCitizensPod(world, bld);
+    std::vector<BYTE*> remaining;
+    CollectRemainingBuildingCitizens(bld, remaining);
+    const size_t via17FE30 = (beforeCits.size() > remaining.size()) ? (beforeCits.size() - remaining.size()) : 0u;
+    int scrubbedRefs = 0;
+    for (BYTE* cit : remaining) {
+        uintptr_t probe = 0;
+        if (!SafeReadPod(cit, &probe) || !SafeReadPod(cit + CIT_DEST_BLD_OFFSET, &probe)) continue;
+        (void)SafeCallForceLeaveBldPod(world, cit);
+        scrubbedRefs += ClearStaleCitizenBackRefs(cit, bld);
+    }
+    const size_t totalCaught = via17FE30 + remaining.size();
+    if (totalCaught > 0u) {
+        InterlockedAdd64(&g_scrubbedCits, static_cast<LONG64>(totalCaught));
+        int bldId = -1;
+        int cat = -1;
+        SafeReadBuildingIdAndCat(bld, &bldId, &cat);
+        const int bldIdx = FindBuildingIndexInWorld(bld);
+        Logf("republicmp  [DEMOLISH] dtor_scrub bldIdx=%d bldId=%d cat=%d via17FE30=%zu forcedPending=%zu scrubbedRefs=%d",
+             bldIdx, bldId, cat, via17FE30, remaining.size(), scrubbedRefs);
+    }
+}
+
+static thread_local bool t_scrubbingBld = false;
+
+static void HookedBuildingDtor(BYTE* bld)
+{
+    if (!t_scrubbingBld && t_destroyingWorld && t_destroyingBld == bld && g_exeBase &&
+        t_destroyingWorld == (void*)(g_exeBase + WORLD_RVA) &&
+        SafeIsWorldLoaded(g_exeBase) && !SaveSync_IsWorldLoadInProgress() &&
+        !SaveSync_IsShuttingDown()) {
+        struct ScopedScrubGuard {
+            bool& flag;
+            explicit ScopedScrubGuard(bool& f) : flag(f) { flag = true; }
+            ~ScopedScrubGuard() { flag = false; }
+            ScopedScrubGuard(const ScopedScrubGuard&) = delete;
+            ScopedScrubGuard& operator=(const ScopedScrubGuard&) = delete;
+        } scrubGuard(t_scrubbingBld);
+        ScrubBuildingCitizensBeforeDtor(t_destroyingWorld, bld);
+    }
+    if (o_buildingDtor) o_buildingDtor(bld);
+}
+
+static void HookedDestroyBuilding(void* world, BYTE* bld, unsigned char flag)
+{
+    struct ScopedDestroyCtx {
+        void* prevWorld;
+        BYTE* prevBld;
+        ScopedDestroyCtx(void* w, BYTE* b) : prevWorld(t_destroyingWorld), prevBld(t_destroyingBld)
+        {
+            t_destroyingWorld = w;
+            t_destroyingBld = b;
+        }
+        ~ScopedDestroyCtx()
+        {
+            t_destroyingWorld = prevWorld;
+            t_destroyingBld = prevBld;
+        }
+    } ctx(world, bld);
+    if (o_destroyBuilding) o_destroyBuilding(world, bld, flag);
+}
+
 bool InstallDemolishHook()
 {
-    return InstallInlineHook(g_exeBase + HOOK_DEMOLISH_RVA, (void*)HookedDemolish,
-                             (void**)&g_origDemolish, kDemolishExpect, sizeof(kDemolishExpect),
-                             "republicmp demolish");
+    static const BYTE kDestroyBuildingExpect[15] = {
+        0x48, 0x8B, 0xC4, 0x44, 0x88, 0x40, 0x18, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x56, 0x57
+    };
+    static const BYTE kBuildingDtorExpect[15] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20
+    };
+    bool okDemolish = InstallInlineHook(g_exeBase + HOOK_DEMOLISH_RVA, (void*)HookedDemolish,
+                                        (void**)&g_origDemolish, kDemolishExpect, sizeof(kDemolishExpect),
+                                        "republicmp demolish");
+    bool okDestroyBld = InstallInlineHook(g_exeBase + RVA_DESTROY_BUILDING, (void*)&HookedDestroyBuilding,
+                                          (void**)&o_destroyBuilding, kDestroyBuildingExpect,
+                                          sizeof(kDestroyBuildingExpect), "republicmp destroy building");
+    bool okBldDtor = InstallInlineHook(g_exeBase + RVA_BUILDING_DTOR, (void*)&HookedBuildingDtor,
+                                       (void**)&o_buildingDtor, kBuildingDtorExpect,
+                                       sizeof(kBuildingDtorExpect), "republicmp building dtor");
+    return okDemolish && okDestroyBld && okBldDtor;
 }
 
 void DemolishHook_Tick()

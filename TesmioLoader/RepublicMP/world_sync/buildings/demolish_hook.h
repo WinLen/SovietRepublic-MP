@@ -32,6 +32,7 @@ bool InstallDemolishHook();
 
 // Clears pending-demolish dedup cache and legacy capture buffer on session reset.
 void DemolishHook_Reset();
+unsigned long long DemolishHook_GetScrubbedCitsCount();
 
 // Testable dedup cache probe: returns true if bldId is already pending within 350ms
 // (duplicate -> caller suppresses resubmit); otherwise records (bldId, nowMs) in the

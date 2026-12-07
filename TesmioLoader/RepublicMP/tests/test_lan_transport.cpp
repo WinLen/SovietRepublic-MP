@@ -241,27 +241,37 @@ static bool TestTcpNoDelayOnLoopback()
     TEST_CHECK(directAccepted.s != INVALID_SOCKET);
 
     // Part 2: NetworkHostAcceptOne + NetworkConnect -> TCP_NODELAY on BOTH sockets.
-    const unsigned short hostPort = ReserveEphemeralLoopbackPort();
-    TEST_CHECK(hostPort != 0);
-
-    volatile bool cancelAccept = false;
     ScopedWinSocket acceptedSock;
-    std::thread acceptThread([&]() {
-        acceptedSock.s = NetworkHostAcceptOne(hostPort, 3000, 2000, &cancelAccept);
-    });
-
     ScopedWinSocket clientSock;
-    const ULONGLONG deadline = GetTickCount64() + 2500ULL;
-    while (clientSock.s == INVALID_SOCKET && GetTickCount64() < deadline) {
-        clientSock.s = NetworkConnect("127.0.0.1", hostPort, 250, 2000);
-        if (clientSock.s == INVALID_SOCKET) {
-            Sleep(15);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const unsigned short hostPort = ReserveEphemeralLoopbackPort();
+        TEST_CHECK(hostPort != 0);
+
+        volatile bool cancelAccept = false;
+        acceptedSock.s = INVALID_SOCKET;
+        clientSock.s = INVALID_SOCKET;
+        std::thread acceptThread([&]() {
+            acceptedSock.s = NetworkHostAcceptOne(hostPort, 3000, 2000, &cancelAccept);
+        });
+
+        const ULONGLONG deadline = GetTickCount64() + 1500ULL;
+        while (clientSock.s == INVALID_SOCKET && GetTickCount64() < deadline) {
+            clientSock.s = NetworkConnect("127.0.0.1", hostPort, 250, 2000);
+            if (clientSock.s == INVALID_SOCKET) {
+                Sleep(15);
+            }
         }
+        if (clientSock.s == INVALID_SOCKET) {
+            cancelAccept = true;
+        }
+        acceptThread.join();
+        if (clientSock.s != INVALID_SOCKET && acceptedSock.s != INVALID_SOCKET) {
+            break;
+        }
+        if (clientSock.s != INVALID_SOCKET) { closesocket(clientSock.s); clientSock.s = INVALID_SOCKET; }
+        if (acceptedSock.s != INVALID_SOCKET) { closesocket(acceptedSock.s); acceptedSock.s = INVALID_SOCKET; }
+        Sleep(15);
     }
-    if (clientSock.s == INVALID_SOCKET) {
-        cancelAccept = true;
-    }
-    acceptThread.join();
 
     TEST_CHECK(clientSock.s != INVALID_SOCKET);
     TEST_CHECK(acceptedSock.s != INVALID_SOCKET);
@@ -594,21 +604,30 @@ namespace {
 
 uint16_t ReserveEphemeralTcpPort()
 {
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return 0;
-    sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    NetworkInit();
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) {
+            Sleep(5);
+            continue;
+        }
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            closesocket(s);
+            Sleep(5);
+            continue;
+        }
+        int len = static_cast<int>(sizeof(addr));
+        const uint16_t port = (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+            ? ntohs(addr.sin_port) : 0u;
         closesocket(s);
-        return 0;
+        if (port != 0u) return port;
+        Sleep(5);
     }
-    int len = static_cast<int>(sizeof(addr));
-    const uint16_t port = (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
-        ? ntohs(addr.sin_port) : 0u;
-    closesocket(s);
-    return port;
+    return 0;
 }
 
 bool OpenLoopbackTcpPair(SOCKET* outSrv, SOCKET* outCli)
@@ -3895,7 +3914,7 @@ static bool RunGnsSdrPenaltyTimeoutAndSocketDiagCase()
 {
     static_assert(steam_gns::kDefaultSdrPenaltyMs == 15, "kDefaultSdrPenaltyMs must be 15");
     TEST_CHECK(steam_gns::kDefaultSdrPenaltyMs == 15);
-    TEST_CHECK(SaveSync_ComputeLockstepSilenceTimeoutMs(false) == 10000ULL);
+    TEST_CHECK(SaveSync_ComputeLockstepSilenceTimeoutMs(false) == 20000ULL);
     TEST_CHECK(SaveSync_ComputeLockstepSilenceTimeoutMs(true) == 20000ULL);
     TEST_CHECK(!LockstepNet_IsSteamP2P());
 
@@ -3950,6 +3969,239 @@ static bool RunGnsSdrPenaltyTimeoutAndSocketDiagCase()
         TEST_CHECK(NetworkFormatSocketDiag(tcpCli.s, netDiagBuf, sizeof(netDiagBuf)));
         TEST_CHECK(strstr(netDiagBuf, "mode=tcp peer=127.0.0.1 soErr=0") != nullptr);
     }
+    return true;
+}
+
+static std::mutex g_v1822NetLogMutex;
+static std::string g_v1822NetLogBuf;
+
+static void V1822NetLogSink(const char* fmt, ...)
+{
+    char buf[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+    g_v1822NetLogBuf += buf;
+    g_v1822NetLogBuf += '\n';
+}
+
+struct ScopedNetLogSink {
+    void (*prev)(const char*, ...);
+    explicit ScopedNetLogSink(void (*next)(const char*, ...)) : prev(g_mockHost.log)
+    {
+        std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+        g_v1822NetLogBuf.clear();
+        g_mockHost.log = next;
+    }
+    ~ScopedNetLogSink()
+    {
+        g_mockHost.log = prev;
+        std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+        g_v1822NetLogBuf.clear();
+    }
+    ScopedNetLogSink(const ScopedNetLogSink&) = delete;
+    ScopedNetLogSink& operator=(const ScopedNetLogSink&) = delete;
+};
+
+static bool RunV1822_NetStabilityFixesCase()
+{
+    SaveSync_ResetDisconnectForTest();
+    ScopedNetLogSink logSink(&V1822NetLogSink);
+    SaveSync_Bind(&g_mockHost);
+    Network_Bind(&g_mockHost);
+    SteamP2P_Bind(&g_mockHost);
+    static_assert(LOCKSTEP_SILENCE_TCP_MS == 20000ULL, "TCP silence timeout must match 20s");
+    static_assert(LOCKSTEP_SILENCE_STEAM_MS == 20000ULL, "Steam silence timeout must be 20s");
+    TEST_CHECK(SaveSync_ComputeLockstepSilenceTimeoutMs(false) == 20000ULL);
+    TEST_CHECK(SaveSync_ComputeLockstepSilenceTimeoutMs(true) == 20000ULL);
+
+    // 1. SteamP2P legacy probe gating: never probe non-hosting friends, respect 5s interval & 60s error=4 cooldown
+    TEST_CHECK(!SteamP2P_ShouldProbeFriendHost(false, 100000ULL, 0ULL, 0ULL));
+    TEST_CHECK(SteamP2P_ShouldProbeFriendHost(true, 100000ULL, 0ULL, 0ULL));
+    TEST_CHECK(!SteamP2P_ShouldProbeFriendHost(true, 104999ULL, 100000ULL, 0ULL));
+    TEST_CHECK(SteamP2P_ShouldProbeFriendHost(true, 105000ULL, 100000ULL, 0ULL));
+    TEST_CHECK(!SteamP2P_ShouldProbeFriendHost(true, 159999ULL, 0ULL, 100000ULL));
+    TEST_CHECK(SteamP2P_ShouldProbeFriendHost(true, 160000ULL, 0ULL, 100000ULL));
+
+    // 2. Step 7 Lockstep readiness handshake over control socket before connecting on lockstep port
+    {
+        bool step2Ok = false;
+        for (int attempt = 0; attempt < 4 && !step2Ok; ++attempt) {
+            ScopedWinSocket ctrlHost, ctrlCli;
+            TEST_CHECK(OpenLoopbackTcpPair(&ctrlHost.s, &ctrlCli.s));
+            const uint16_t lockstepPort = ReserveEphemeralTcpPort();
+            TEST_CHECK(lockstepPort != 0);
+
+            bool hostOk = false;
+            uintptr_t acceptedHandle = static_cast<uintptr_t>(INVALID_SOCKET);
+            std::thread hostTh([&]() {
+                Sleep(35);
+                hostOk = SaveSync_HostSignalLockstepReadyOnListenForTest(
+                    static_cast<uintptr_t>(ctrlHost.s), lockstepPort, 1500u, &acceptedHandle);
+            });
+
+            const bool cliReady = SaveSync_ClientWaitHostLockstepReadyForTest(
+                static_cast<uintptr_t>(ctrlCli.s), 1500u);
+            ScopedWinSocket lsCli;
+            if (cliReady) {
+                lsCli.s = NetworkConnect("127.0.0.1", lockstepPort, 3000u);
+            }
+            if (hostTh.joinable()) {
+                hostTh.join();
+            }
+            ScopedWinSocket lsSrv;
+            lsSrv.s = static_cast<SOCKET>(acceptedHandle);
+            if (cliReady && hostOk && lsCli.s != INVALID_SOCKET && lsSrv.s != INVALID_SOCKET) {
+                step2Ok = true;
+            } else {
+                Sleep(15);
+            }
+        }
+        TEST_CHECK(step2Ok);
+    }
+
+    // 3. Negative readiness test: dropped control socket fails cleanly without hanging
+    {
+        ScopedWinSocket ctrlHost, ctrlCli;
+        TEST_CHECK(OpenLoopbackTcpPair(&ctrlHost.s, &ctrlCli.s));
+        closesocket(ctrlHost.s);
+        ctrlHost.s = INVALID_SOCKET;
+        TEST_CHECK(!SaveSync_ClientWaitHostLockstepReadyForTest(static_cast<uintptr_t>(ctrlCli.s), 1000u));
+    }
+
+    // 4. Verify Step 7 readiness telemetry from (2)
+    {
+        std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+        TEST_CHECK(g_v1822NetLogBuf.find("[SAVE_SYNC] step7_listen_ready port=") != std::string::npos);
+        TEST_CHECK(g_v1822NetLogBuf.find("[SAVE_SYNC] step7_ready_wait ") != std::string::npos);
+        TEST_CHECK(g_v1822NetLogBuf.find("signaled=1") != std::string::npos);
+    }
+
+    // 5. P1 #6: Host Step 7 closed control socket MUST abort cleanly without hanging 8000ms,
+    //    and NetworkSetNextListenReadyCallback is strictly thread_local across concurrent threads.
+    {
+        ScopedWinSocket ctrlHost, ctrlCli;
+        TEST_CHECK(OpenLoopbackTcpPair(&ctrlHost.s, &ctrlCli.s));
+        const uint16_t deadPort = ReserveEphemeralTcpPort();
+        TEST_CHECK(deadPort != 0);
+        closesocket(ctrlCli.s);
+        ctrlCli.s = INVALID_SOCKET;
+
+        const ULONGLONG t0 = GetTickCount64();
+        const bool okClosed = SaveSync_HostSignalLockstepReadyOnListenForTest(
+            static_cast<uintptr_t>(ctrlHost.s), deadPort, 8000u, nullptr);
+        const ULONGLONG elapsed = GetTickCount64() - t0;
+        TEST_CHECK(!okClosed);
+        TEST_CHECK(elapsed < 2000ULL);
+    }
+    {
+        struct ReadyProbeCtx {
+            std::atomic<int> calls{0};
+            std::atomic<DWORD> callerTid{0};
+            bool sawTcpBound{false};
+        } probeCtx;
+        ULONGLONG elapsed = 0;
+        SOCKET sockA = INVALID_SOCKET;
+        SOCKET sockB = INVALID_SOCKET;
+        std::atomic<DWORD> tidA{0};
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint16_t portA = ReserveEphemeralTcpPort();
+            const uint16_t portB = ReserveEphemeralTcpPort();
+            TEST_CHECK(portA != 0 && portB != 0 && portA != portB);
+
+            probeCtx.calls.store(0);
+            probeCtx.callerTid.store(0);
+            probeCtx.sawTcpBound = false;
+            tidA.store(0);
+            sockA = INVALID_SOCKET;
+            sockB = INVALID_SOCKET;
+
+            const ULONGLONG t0 = GetTickCount64();
+            std::thread thB([&]() {
+                sockB = NetworkHostAcceptOne(portB, 180u, 200u, nullptr);
+            });
+            std::thread thA([&]() {
+                tidA.store(GetCurrentThreadId());
+                NetworkSetNextListenReadyCallback(portA, [](void* ud) {
+                    auto* p = static_cast<ReadyProbeCtx*>(ud);
+                    p->calls.fetch_add(1);
+                    p->callerTid.store(GetCurrentThreadId());
+                    p->sawTcpBound = NetworkIsCurrentListenTcpBound();
+                    NetworkAbortCurrentListenWait();
+                }, &probeCtx);
+                sockA = NetworkHostAcceptOne(portA, 5000u, 200u, nullptr);
+            });
+            thA.join();
+            thB.join();
+            elapsed = GetTickCount64() - t0;
+            if (probeCtx.calls.load() > 0 || sockA != INVALID_SOCKET) {
+                break;
+            }
+            if (sockB != INVALID_SOCKET) {
+                NetworkCloseSocket(sockB);
+                sockB = INVALID_SOCKET;
+            }
+            Sleep(15);
+        }
+        TEST_CHECK(sockA == INVALID_SOCKET && sockB == INVALID_SOCKET);
+        TEST_CHECK(probeCtx.calls.load() == 1);
+        TEST_CHECK(probeCtx.callerTid.load() == tidA.load());
+        TEST_CHECK(probeCtx.sawTcpBound);
+        TEST_CHECK(elapsed < 2000ULL);
+    }
+
+    // 6. P1 #5: SteamP2P_InvokeLegacyConnectFailForTest + [STEAM_P2P] connect_fail / connect_result telemetry
+    {
+        const uint64_t steamId = 76561198000018205ULL;
+        {
+            std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+            g_v1822NetLogBuf.clear();
+        }
+        ScopedSteamTestSocket activeLegacy;
+        activeLegacy.s = SteamP2P_CreateTestSocketForTest(steamId, SAVE_SYNC_PORT, 960u, 500u, true);
+        TEST_CHECK(activeLegacy.s != INVALID_SOCKET);
+
+        bool hasActive = false, closedSession = true;
+        unsigned long cooldownMs = 999u;
+        SteamP2P_InvokeLegacyConnectFailForTest(steamId, 4u, &hasActive, &closedSession, &cooldownMs);
+        TEST_CHECK(hasActive);
+        TEST_CHECK(!closedSession);
+        TEST_CHECK(cooldownMs == 0u);
+        {
+            std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+            TEST_CHECK(g_v1822NetLogBuf.find("[STEAM_P2P] connect_fail ") != std::string::npos);
+            TEST_CHECK(g_v1822NetLogBuf.find("err=4 activeSlot=1 cooldownMs=0 closedSession=0") != std::string::npos);
+            g_v1822NetLogBuf.clear();
+        }
+
+        SteamP2P_CloseSocket(activeLegacy.s);
+        activeLegacy.s = INVALID_SOCKET;
+        SteamP2P_InvokeLegacyConnectFailForTest(steamId, 4u, &hasActive, &closedSession, &cooldownMs);
+        TEST_CHECK(!hasActive);
+        TEST_CHECK(!closedSession);
+        TEST_CHECK(cooldownMs == 60000u);
+        {
+            std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+            TEST_CHECK(g_v1822NetLogBuf.find("[STEAM_P2P] connect_fail ") != std::string::npos);
+            TEST_CHECK(g_v1822NetLogBuf.find("err=4 activeSlot=0 cooldownMs=60000 closedSession=0") != std::string::npos);
+            g_v1822NetLogBuf.clear();
+        }
+
+        ScopedMockGnsEnv env(0u, 1024u * 1024u);
+        env.hub.simulateConnectFail = true;
+        TEST_CHECK(SteamP2P_Connect(76561198000018206ULL, SAVE_SYNC_PORT, 150u, 500u, nullptr) == INVALID_SOCKET);
+        {
+            std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+            TEST_CHECK(g_v1822NetLogBuf.find("[STEAM_P2P] connect_result ") != std::string::npos);
+            TEST_CHECK(g_v1822NetLogBuf.find("ok=0") != std::string::npos);
+        }
+    }
+
+    SaveSync_Bind(&g_mockHost);
+    Network_Bind(&g_mockHost);
+    SteamP2P_Bind(&g_mockHost);
     return true;
 }
 
@@ -4046,6 +4298,9 @@ bool Test_V1818_SteamGnsSaveTransferE2E()
 
     // Case 9: GNS SDR penalty == 15, Lockstep silence timeouts, and GNS/legacy/TCP/INVALID socket diag
     TEST_CHECK(RunGnsSdrPenaltyTimeoutAndSocketDiagCase());
+
+    // Case 10: v1.8.22 TCP 20s timeout, Steam P2P error=4 probe/cooldown guard, Step 7 readiness handshake
+    TEST_CHECK(RunV1822_NetStabilityFixesCase());
 
     return true;
 }

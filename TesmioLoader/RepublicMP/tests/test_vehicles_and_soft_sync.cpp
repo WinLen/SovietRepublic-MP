@@ -1769,33 +1769,64 @@ static bool CaptureImmediateSoftSyncPacketsOverLoopback(unsigned long long start
     outPackets.clear();
     if (outHostStats) memset(outHostStats, 0, sizeof(*outHostStats));
 
-    uint16_t lsPort = 0u;
-    {
-        SOCKET probeSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        TEST_CHECK(probeSock != INVALID_SOCKET);
-        sockaddr_in addr = {};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        int addrLen = static_cast<int>(sizeof(addr));
-        const bool bound = (bind(probeSock, reinterpret_cast<const sockaddr*>(&addr), addrLen) == 0 &&
-                            getsockname(probeSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
-        if (bound) lsPort = ntohs(addr.sin_port);
-        closesocket(probeSock);
-        TEST_CHECK(bound && lsPort != 0u);
-    }
-    LockstepNet_SetPortForTest(lsPort);
+    NetworkInit();
+    Network_SetLoopbackOnlyForTest(true);
 
     volatile bool cancelHost = false;
+    bool hosted = false;
     SOCKET peerSock = INVALID_SOCKET;
-    std::thread connectTh([&]() {
-        Sleep(15);
-        for (int i = 0; i < 60 && peerSock == INVALID_SOCKET; ++i) {
-            peerSock = NetworkConnect("127.0.0.1", lsPort, 200u, 1000u, &cancelHost);
-            if (peerSock == INVALID_SOCKET) Sleep(15);
+    std::vector<SOCKET> heldSocks;
+    for (int attempt = 0; attempt < 5 && (!hosted || peerSock == INVALID_SOCKET); ++attempt) {
+        uint16_t lsPort = 0u;
+        SOCKET probeSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (probeSock != INVALID_SOCKET) {
+            sockaddr_in addr = {};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            int addrLen = static_cast<int>(sizeof(addr));
+            if (bind(probeSock, reinterpret_cast<const sockaddr*>(&addr), addrLen) == 0 &&
+                getsockname(probeSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0) {
+                lsPort = ntohs(addr.sin_port);
+            }
+            heldSocks.push_back(probeSock);
         }
-    });
-    const bool hosted = LockstepNet_Host(5000u, &cancelHost);
-    connectTh.join();
+        if (lsPort == 0u) { Sleep(5); continue; }
+        // Release just this candidate port (previous failed ports remain held so OS gives a distinct port)
+        closesocket(heldSocks.back());
+        heldSocks.pop_back();
+        LockstepNet_SetPortForTest(lsPort);
+
+        cancelHost = false;
+        peerSock = INVALID_SOCKET;
+        std::thread connectTh([&]() {
+            Sleep(15);
+            for (int i = 0; i < 60 && peerSock == INVALID_SOCKET; ++i) {
+                peerSock = NetworkConnect("127.0.0.1", lsPort, 200u, 1000u, &cancelHost);
+                if (peerSock == INVALID_SOCKET) Sleep(15);
+            }
+        });
+        hosted = LockstepNet_Host(5000u, &cancelHost);
+        connectTh.join();
+        if (!hosted || peerSock == INVALID_SOCKET) {
+            if (peerSock != INVALID_SOCKET) { NetworkCloseSocket(peerSock); peerSock = INVALID_SOCKET; }
+            LockstepNet_Close();
+            LockstepNet_SetPortForTest(0u);
+            // Hold a dummy socket briefly if needed or just let next iteration allocate a fresh port
+            SOCKET skipSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (skipSock != INVALID_SOCKET) {
+                sockaddr_in saddr = {};
+                saddr.sin_family = AF_INET;
+                saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                saddr.sin_port = htons(lsPort);
+                if (bind(skipSock, reinterpret_cast<const sockaddr*>(&saddr), sizeof(saddr)) == 0) {
+                    heldSocks.push_back(skipSock);
+                } else {
+                    closesocket(skipSock);
+                }
+            }
+        }
+    }
+    for (SOCKET hs : heldSocks) closesocket(hs);
     if (!hosted || peerSock == INVALID_SOCKET) {
         if (peerSock != INVALID_SOCKET) NetworkCloseSocket(peerSock);
         LockstepNet_Close();
@@ -1906,12 +1937,12 @@ static bool SubTest_LargeMapImmediateBuildingSweep1087Blds()
     VehicleSoftSyncDiagStats hostStats = {};
     TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 80ULL, packets, &hostStats));
     TEST_CHECK(hostStats.immediateSweeps == 1ULL);
-    TEST_CHECK(packets.size() == 78u);
+    TEST_CHECK(packets.size() == 70u);
     for (const auto& pkt : packets) {
         TEST_CHECK(!pkt.empty() && pkt.size() <= LS_MAX_PAYLOAD);
     }
 
-    // Drift index 950 gas station fuel by 0.001 and replay the captured 78 packets on Client
+    // Drift index 950 gas station fuel by 0.001 and replay the captured 70 packets on Client
     VehicleSoftSync_Reset();
     entriesPool[950].amt = 53.276f;
     for (const auto& pkt : packets) {
@@ -1929,7 +1960,7 @@ static bool SubTest_LargeMapImmediateBuildingSweep1087Blds()
     *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET + 8) = nullptr;
     std::vector<std::vector<BYTE>> smallPackets;
     TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 16ULL, smallPackets, nullptr));
-    TEST_CHECK(smallPackets.size() == 8u);
+    TEST_CHECK(smallPackets.size() == 1u);
 
     // Normal idle periodic sweep every 180 ticks still runs cleanly without RequestImmediate()
     std::vector<std::vector<BYTE>> idlePackets;
@@ -3478,7 +3509,7 @@ static bool SubTest_SoftSyncConBatchesAndCanonicalLogs()
     VehicleSoftSyncDiagStats conStats = {};
     TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 40ULL, conPackets, &conStats, true));
     TEST_CHECK(conStats.immediateSweeps == 1ULL);
-    TEST_CHECK(conPackets.size() == 20u);
+    TEST_CHECK(conPackets.size() == 4u);
     TEST_CHECK(g_desyncDiagLogBuf.find("SOFT_SYNC: immediate sweep start (blds=20, vehs=0, batches=20, fast=0)") != std::string::npos);
 
     // 2. fast=1 immediate sweep log when totalBld > 256
@@ -3678,6 +3709,201 @@ bool Test_RcoRefuelHeldFrameAndSoftSyncFixes()
 
     printf("    [T63-8: Rail-spline SoftSync position-translation guard] ...\n"); fflush(stdout);
     if (!SubTest_RailSplinePositionManagedSoftSync()) return false;
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash()
+{
+    printf("    [V1822-2a: 1665-bld large-map SoftSync immediate sweep convergence (<60 ticks, >80 batches)] ...\n");
+    fflush(stdout);
+
+    struct MockHostLogRestoreGuard {
+        void (*prev)(const char*, ...);
+        explicit MockHostLogRestoreGuard(void (*next)(const char*, ...)) : prev(g_mockHost.log)
+        {
+            g_mockHost.log = next;
+        }
+        ~MockHostLogRestoreGuard()
+        {
+            g_mockHost.log = prev;
+            g_desyncDiagLogBuf.clear();
+        }
+        MockHostLogRestoreGuard(const MockHostLogRestoreGuard&) = delete;
+        MockHostLogRestoreGuard& operator=(const MockHostLogRestoreGuard&) = delete;
+    };
+
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    const size_t kBldsLarge = 1665u;
+    std::vector<BYTE> largePool(kBldsLarge * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> largePtrs(kBldsLarge, nullptr);
+    for (size_t i = 0; i < kBldsLarge; ++i) {
+        BYTE* b = largePool.data() + i * BUILDING_STRUCT_BYTES;
+        *(int*)b = static_cast<int>(5000u + i);
+        *(float*)(b + BLD_PRODUCED_OFFSET) = 1.0f;
+        *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        largePtrs[i] = b;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, largePtrs);
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET) = nullptr;
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET + 8) = nullptr;
+
+    MockHostLogRestoreGuard logGuard(&DesyncDiagLogSink);
+    g_desyncDiagLogBuf.clear();
+
+    std::vector<std::vector<BYTE>> largePackets;
+    VehicleSoftSyncDiagStats largeStats = {};
+    // 1665 / 16 = 105 batches (> old 80 cap); pacing = ceil((105+39)/40) = 3/tick -> finishes in 35 ticks (< 40).
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 40ULL, largePackets, &largeStats, true));
+    TEST_CHECK(largeStats.immediateSweeps == 1ULL);
+    TEST_CHECK(largeStats.batchesSent == 105ULL);
+    TEST_CHECK(largePackets.size() == 105u);
+    TEST_CHECK(g_desyncDiagLogBuf.find("SOFT_SYNC: immediate sweep start (blds=1665, vehs=0, batches=105, fast=1)") != std::string::npos);
+
+    printf("    [V1822-2b: Building storage/progress/produced 0.01t quantization vs vehicle 0.0001t sensitivity] ...\n");
+    fflush(stdout);
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE * 2, 0);
+    const char* resGravel = (const char*)(resTable.data() + 0 * WORLD_RESOURCE_STRIDE);
+    strcpy_s((char*)resGravel, 32, "gravel");
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
+
+    struct CargoSlot { const char* res; float amt; float pad; };
+    std::vector<BYTE> b0(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> b0Slot(BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<CargoSlot> b0Entries = { { resGravel, 10.0000f, 0.0f } };
+    *(int*)b0.data() = 101;
+    *(float*)(b0.data() + BLD_PROGRESS_OFFSET) = 0.65001f;
+    *(float*)(b0.data() + BLD_PRODUCED_OFFSET) = 1.0001f;
+    *(BYTE**)(b0Slot.data() + 0x00) = (BYTE*)b0Entries.data();
+    *(BYTE**)(b0Slot.data() + 0x08) = (BYTE*)(b0Entries.data() + b0Entries.size());
+    *(BYTE**)(b0.data() + BLD_STORAGE_OFFSET) = b0Slot.data();
+    *(BYTE**)(b0.data() + BLD_STORAGE_OFFSET + 8) = b0Slot.data() + BLD_STORAGE_SLOT_SIZE;
+    std::vector<BYTE*> b0List = { b0.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, b0List);
+
+    StateSummary sBase = {}, sNoise = {}, sReal = {};
+    TEST_CHECK(StateHash_Compute(&sBase));
+
+    // Sub-0.01t storage/progress/produced rounding differences must NOT trigger bld-storage desync
+    b0Entries[0].amt = 10.0004f;
+    *(float*)(b0.data() + BLD_PROGRESS_OFFSET) = 0.65004f;
+    *(float*)(b0.data() + BLD_PRODUCED_OFFSET) = 1.0004f;
+    TEST_CHECK(StateHash_Compute(&sNoise));
+    TEST_CHECK(sBase.hashBuildings == sNoise.hashBuildings);
+
+    // >= 0.01t real storage diff MUST change hashBuildings
+    b0Entries[0].amt = 10.0200f;
+    TEST_CHECK(StateHash_Compute(&sReal));
+    TEST_CHECK(sBase.hashBuildings != sReal.hashBuildings);
+
+    // >= 1.0f completion boundary on BLD_PROGRESS_OFFSET MUST change hashBuildings even near 1.0f
+    b0Entries[0].amt = 10.0000f;
+    *(float*)(b0.data() + BLD_PROGRESS_OFFSET) = 0.9999f;
+    *(float*)(b0.data() + BLD_PRODUCED_OFFSET) = 1.0000f;
+    TEST_CHECK(StateHash_Compute(&sBase));
+    *(float*)(b0.data() + BLD_PROGRESS_OFFSET) = 1.0000f;
+    TEST_CHECK(StateHash_Compute(&sReal));
+    TEST_CHECK(sBase.hashBuildings != sReal.hashBuildings);
+
+    printf("    [V1822-2c: Sparse-active 1665-bld sweep (no duplicate flood) + sweep_done & capped bld_heal logs] ...\n");
+    fflush(stdout);
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    std::vector<BYTE> sparsePool(kBldsLarge * BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> sparsePtrs(kBldsLarge, nullptr);
+    for (size_t i = 0; i < kBldsLarge; ++i) {
+        BYTE* b = sparsePool.data() + i * BUILDING_STRUCT_BYTES;
+        *(int*)b = static_cast<int>(7000u + i);
+        *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        *(float*)(b + BLD_PRODUCED_OFFSET) = (i < 40u) ? (5.0f + static_cast<float>(i)) : 0.0f;
+        sparsePtrs[i] = b;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, sparsePtrs);
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET) = nullptr;
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET + 8) = nullptr;
+
+    g_desyncDiagLogBuf.clear();
+    std::vector<std::vector<BYTE>> sparsePackets;
+    VehicleSoftSyncDiagStats sparseStats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 40ULL, sparsePackets, &sparseStats, true));
+    TEST_CHECK(sparseStats.sweepsCompleted >= 1ULL);
+    TEST_CHECK(!sparseStats.lastSweepHitCap);
+    TEST_CHECK(sparseStats.batchesSent >= 1ULL && sparsePackets.size() <= 4u);
+    TEST_CHECK(g_desyncDiagLogBuf.find("[SOFT_SYNC] sweep_done blds=1665 vehs=0") != std::string::npos);
+
+    // Verify no duplicate building sync flood & bld_heal diagnostic log capped at 5 on Client
+    VehicleSoftSync_Reset();
+    g_desyncDiagLogBuf.clear();
+    for (size_t i = 0; i < 8u; ++i) {
+        *(float*)(sparsePtrs[i] + BLD_PRODUCED_OFFSET) = 0.0f;
+    }
+    for (const auto& pkt : sparsePackets) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+    }
+    for (size_t i = 0; i < 8u; ++i) {
+        TEST_CHECK_NEAR(*(float*)(sparsePtrs[i] + BLD_PRODUCED_OFFSET), 5.0f + static_cast<float>(i), 1e-4f);
+    }
+    VehicleSoftSyncDiagStats sparseCliStats = {};
+    VehicleSoftSync_GetDiagStats(&sparseCliStats);
+    TEST_CHECK(sparseCliStats.bldUpdated == 8ULL);
+    size_t bldHealLogs = 0u;
+    size_t pos = 0u;
+    while ((pos = g_desyncDiagLogBuf.find("[SOFT_SYNC] bld_heal ", pos)) != std::string::npos) {
+        ++bldHealLogs;
+        pos += 10u;
+    }
+    TEST_CHECK(bldHealLogs == 5u);
+
+    printf("    [V1822-2d: >20 stationary parked vehicles sweep reaches vehicle #44 via g_parkedRollingCursor] ...\n");
+    fflush(stdout);
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    std::vector<BYTE> parkedHome(BUILDING_STRUCT_BYTES, 0);
+    *(int*)parkedHome.data() = 9901;
+    *(float*)(parkedHome.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+
+    const size_t kParkedVehs = 45u;
+    std::vector<BYTE> parkedPool(kParkedVehs * VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE*> parkedPtrs(kParkedVehs, nullptr);
+    for (size_t i = 0; i < kParkedVehs; ++i) {
+        BYTE* v = parkedPool.data() + i * VEHICLE_STRUCT_BYTES;
+        *(unsigned*)(v + VEH_ID_OFFSET) = static_cast<unsigned>(8000u + i);
+        *(BYTE**)(v + VEH_CUR_BLD_OFFSET) = parkedHome.data();
+        *(float*)(v + VEH_SPEED_OFFSET) = 0.0f;
+        *(float*)(v + VEH_FUEL_OFFSET) = 12.5f + static_cast<float>(i) * 0.25f;
+        *(unsigned char*)(v + VEH_WORKER_SIM_FLAG_OFFSET) = 0u;
+        InitVssMockVehicleNodes(v, 100.0f + static_cast<float>(i), 0.0f, 100.0f);
+        parkedPtrs[i] = v;
+    }
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, parkedPtrs);
+
+    g_desyncDiagLogBuf.clear();
+    std::vector<std::vector<BYTE>> parkedPackets;
+    VehicleSoftSyncDiagStats parkedHostStats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 10ULL, parkedPackets, &parkedHostStats, true));
+    TEST_CHECK(parkedHostStats.sweepsCompleted >= 1ULL);
+    TEST_CHECK(!parkedPackets.empty());
+    TEST_CHECK(g_desyncDiagLogBuf.find("[SOFT_SYNC] sweep_done blds=0 vehs=45") != std::string::npos);
+
+    VehicleSoftSync_Reset();
+    *(float*)(parkedPtrs[44] + VEH_FUEL_OFFSET) = 0.0f;
+    for (const auto& pkt : parkedPackets) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+    }
+    TEST_CHECK_NEAR(*(float*)(parkedPtrs[44] + VEH_FUEL_OFFSET), 12.5f + 44.0f * 0.25f, 1e-3f);
+    VehicleSoftSyncDiagStats parkedCliStats = {};
+    VehicleSoftSync_GetDiagStats(&parkedCliStats);
+    TEST_CHECK(parkedCliStats.vehiclesSynced >= kParkedVehs);
+    TEST_CHECK(parkedCliStats.vehUpdated >= 1ULL);
 
     ResetMockWorldMemory();
     return true;

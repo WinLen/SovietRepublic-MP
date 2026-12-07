@@ -3190,6 +3190,66 @@ static_assert(WORLD_TOOLCO_OFFSET == 0xD4E8u &&
               TOOLCO_GROUP_BLDS_END_OFF == TOOLCO_GROUP_BLDS_BEGIN_OFF + 8u,
               "ToolCO quick-groups RVAs/offsets must match SOVIET64.exe v1.2.0.9");
 
+// ---------------------------------------------------------------------------
+// Crash A (0x6F09F0 during Filling/HeldFrame) & Crash B (0x17B600/0x17D500 citizen scrub)
+// Verified against SOVIET64.exe v1.2.0.9 (0x6B05A574)
+// ---------------------------------------------------------------------------
+
+#ifndef RVA_VEH_CLEAR_AND_PARK
+#define RVA_VEH_CLEAR_AND_PARK              0x6F09F0u // void __fastcall(VEHICLE* veh, uint8_t a2, uint8_t a3) — clears stops/waypoints/workers & parks
+#endif
+#ifndef VEH_STOP_TIMER_CLEAR_FLAG_OFFSET
+#define VEH_STOP_TIMER_CLEAR_FLAG_OFFSET    0xD7Fu    // uint8_t checked in Filling (0x274684) before calling RVA_VEH_CLEAR_AND_PARK
+#endif
+#ifndef RVA_DESTROY_BUILDING
+#define RVA_DESTROY_BUILDING                0x17B600u // void __fastcall(void* world, BUILDING* bld, uint8_t a3) — frees 0x1420B BUILDING via 0x17D500
+#endif
+#ifndef RVA_BUILDING_DTOR
+#define RVA_BUILDING_DTOR                   0x17D500u // void __fastcall(BUILDING* bld) — BUILDING::~BUILDING freeing member vectors
+#endif
+#ifndef RVA_UNLINK_BLD_CITIZENS
+#define RVA_UNLINK_BLD_CITIZENS             0x17FE30u // void __fastcall(void* world, BUILDING* bld) — unlinks 5 citizen vectors
+#endif
+#ifndef BLD_VISITORS_OFFSET
+#define BLD_VISITORS_OFFSET                 0xBD8u    // std::vector<CITIZEN*> visitors/seekers (0x17FEC4, 0x864900)
+#endif
+#ifndef BLD_STUDENTS_OFFSET
+#define BLD_STUDENTS_OFFSET                 0xBF0u    // std::vector<CITIZEN*> students/patients (0x17FF04)
+#endif
+#ifndef BLD_PASSENGERS_OFFSET
+#define BLD_PASSENGERS_OFFSET               0xC08u    // std::vector<CITIZEN*> waiting/dest (0x17FF44, [cit+0x690])
+#endif
+#ifndef BLD_RESIDENTS_OFFSET
+#define BLD_RESIDENTS_OFFSET                0xC20u    // std::vector<CITIZEN*> residents (0x17FE84)
+#endif
+#ifndef CIT_WORK_BLD_OFFSET
+#define CIT_WORK_BLD_OFFSET                 0x78u     // BUILDING* workplace/service target unlinked by 0x864900 against BLD_VISITORS_OFFSET
+#endif
+#ifndef CIT_SERVICE_BLD1_OFFSET
+#define CIT_SERVICE_BLD1_OFFSET             0x80u     // BUILDING* secondary link 1 unlinked by 0x8646E0
+#endif
+#ifndef CIT_SERVICE_BLD2_OFFSET
+#define CIT_SERVICE_BLD2_OFFSET             0x88u     // BUILDING* secondary link 2 unlinked by 0x8646E0
+#endif
+#ifndef CIT_PENDING_TASK_OFFSET
+#define CIT_PENDING_TASK_OFFSET             0x660u    // void* non-null skips RVA_FOREIGN_LABOR_STEP (0x871F40) when r9b == 0
+#endif
+
+static_assert(RVA_VEH_CLEAR_AND_PARK == 0x6F09F0u &&
+              VEH_STOP_TIMER_CLEAR_FLAG_OFFSET == 0xD7Fu &&
+              RVA_DESTROY_BUILDING == 0x17B600u &&
+              RVA_BUILDING_DTOR == 0x17D500u &&
+              RVA_UNLINK_BLD_CITIZENS == 0x17FE30u &&
+              BLD_VISITORS_OFFSET == BLD_WORKERS_OFFSET + 0x18u &&
+              BLD_STUDENTS_OFFSET == BLD_VISITORS_OFFSET + 0x18u &&
+              BLD_PASSENGERS_OFFSET == BLD_STUDENTS_OFFSET + 0x18u &&
+              BLD_RESIDENTS_OFFSET == BLD_PASSENGERS_OFFSET + 0x18u &&
+              CIT_WORK_BLD_OFFSET == 0x78u &&
+              CIT_SERVICE_BLD1_OFFSET == 0x80u &&
+              CIT_SERVICE_BLD2_OFFSET == 0x88u &&
+              CIT_PENDING_TASK_OFFSET == 0x660u,
+              "Crash A/B hook RVAs & building/citizen link offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

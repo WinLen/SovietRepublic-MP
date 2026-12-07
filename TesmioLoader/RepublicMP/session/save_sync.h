@@ -95,6 +95,7 @@ void SaveSync_RequestDisconnect();
 // Process-exit teardown: sets shutdown gate, requests disconnect, and waits for
 // any active Host/Client session thread to exit cleanly before Winsock teardown.
 void SaveSync_Shutdown(DWORD waitMs = 2000);
+bool SaveSync_IsShuttingDown();
 
 // Formats a normalized display target string ("host:effectivePort" or "steam:<id>")
 // and indicates whether the target is a SteamID.
@@ -180,7 +181,7 @@ bool SaveSync_IsHostRole(); // role of the current/last session
 ULONGLONG SaveSync_GetSessionAgeMs();
 #define SAVE_SYNC_STOP_BUTTON_DELAY_MS 2000
 
-static constexpr ULONGLONG LOCKSTEP_SILENCE_TCP_MS = 10000ULL;
+static constexpr ULONGLONG LOCKSTEP_SILENCE_TCP_MS = 20000ULL;
 static constexpr ULONGLONG LOCKSTEP_SILENCE_STEAM_MS = 20000ULL;
 static constexpr ULONGLONG LOCKSTEP_SILENCE_WARN_MS = 4000ULL;
 
@@ -297,6 +298,9 @@ bool SaveSync_GetSkipDeltaManifestOnceForTest();
 bool SaveSync_ClientApplyZipForTest(const char* zipPath, const char* backupDir,
                                     const char* destDir, SaveDeltaStats* outStats = nullptr);
 void SaveSync_LogHostDeltaStatsForTest(const SaveDeltaStats& stats);
+bool SaveSync_HostSignalLockstepReadyOnListenForTest(uintptr_t controlSock, unsigned short lockstepPort,
+                                                    DWORD timeoutMs, uintptr_t* outAcceptedSock = nullptr);
+bool SaveSync_ClientWaitHostLockstepReadyForTest(uintptr_t controlSock, DWORD timeoutMs);
 
 // True when running in dual-window automation (REPUBLICMP_ROLE, CLI flags, or test-host/test-client).
 bool SaveSync_IsDualTestbed();

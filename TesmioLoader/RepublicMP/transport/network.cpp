@@ -61,14 +61,15 @@ static bool NetworkSetSocketTimeouts(SOCKET sock, DWORD timeoutMs)
 
 // TCP keepalive: the join connection sits in a blocking recv for minutes with
 // nothing to read (host saving, client loading), so a silently dead link (VPN
-// drop, crashed peer machine) would never be noticed. Probes after 5s idle,
-// every 1s; Windows gives up after 10 unanswered ones -> ~15s to an error.
+// drop, crashed peer machine) would never be noticed. Probes after 10s idle,
+// every 1s; Windows gives up after 10 unanswered ones -> ~20s to an error,
+// matching LOCKSTEP_SILENCE_TCP_MS (20000 ms).
 static void NetworkEnableKeepalive(SOCKET sock)
 {
     if (SteamP2P_IsSteamSocket(sock)) return;
     tcp_keepalive ka = {};
     ka.onoff = 1;
-    ka.keepalivetime = 5000;
+    ka.keepalivetime = 10000;
     ka.keepaliveinterval = 1000;
     DWORD returned = 0;
     if (WSAIoctl(sock, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &returned, nullptr, nullptr) == SOCKET_ERROR)
@@ -84,6 +85,55 @@ void NetworkEnableNoDelay(SOCKET sock)
                    reinterpret_cast<const char*>(&noDelay), sizeof(noDelay)) == SOCKET_ERROR) {
         Logf("republicmp  NETWORK: setsockopt(TCP_NODELAY) failed, WSAGetLastError=%d", WSAGetLastError());
     }
+}
+
+namespace {
+struct ListenReadyHook {
+    unsigned short port;
+    void (*cb)(void* ctx);
+    void* ctx;
+};
+thread_local ListenReadyHook g_listenReadyHook = {};
+thread_local bool g_listenReadyTcpBound = false;
+thread_local bool g_listenReadyHookAbort = false;
+
+void FireAndClearListenReadyHook(unsigned short port)
+{
+    void (*cb)(void*) = nullptr;
+    void* ctx = nullptr;
+    if (g_listenReadyHook.cb != nullptr &&
+        (g_listenReadyHook.port == 0 || g_listenReadyHook.port == port)) {
+        cb = g_listenReadyHook.cb;
+        ctx = g_listenReadyHook.ctx;
+        g_listenReadyHook = {};
+    }
+    if (cb != nullptr) {
+        cb(ctx);
+    }
+}
+} // namespace
+
+void NetworkSetNextListenReadyCallback(unsigned short port, void (*cb)(void* ctx), void* ctx)
+{
+    if (cb == nullptr) {
+        if (port == 0 || g_listenReadyHook.port == port) {
+            g_listenReadyHook = {};
+        }
+    } else {
+        g_listenReadyHook.port = port;
+        g_listenReadyHook.cb = cb;
+        g_listenReadyHook.ctx = ctx;
+    }
+}
+
+bool NetworkIsCurrentListenTcpBound()
+{
+    return g_listenReadyTcpBound;
+}
+
+void NetworkAbortCurrentListenWait()
+{
+    g_listenReadyHookAbort = true;
 }
 
 SOCKET NetworkHostAcceptOne(unsigned short port, DWORD acceptTimeoutMs, DWORD ioTimeoutMs, volatile bool* cancelFlag)
@@ -108,6 +158,17 @@ SOCKET NetworkHostAcceptOne(unsigned short port, DWORD acceptTimeoutMs, DWORD io
     }
 
     if (listenSock == INVALID_SOCKET && !SteamP2P_IsAvailable()) {
+        NetworkSetNextListenReadyCallback(port, nullptr, nullptr);
+        return INVALID_SOCKET;
+    }
+
+    g_listenReadyTcpBound = (listenSock != INVALID_SOCKET);
+    g_listenReadyHookAbort = false;
+    FireAndClearListenReadyHook(port);
+    g_listenReadyTcpBound = false;
+    if (g_listenReadyHookAbort) {
+        g_listenReadyHookAbort = false;
+        if (listenSock != INVALID_SOCKET) closesocket(listenSock);
         return INVALID_SOCKET;
     }
 

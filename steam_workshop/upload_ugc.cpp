@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fix 1-way->2-way road toggle under Demolition Offices, Client loading screen cycle, simultaneous placement crash (0x5235F8), idle ModSync/HostLost modal input, decorative pavements & trees in co-op, and Client CO menu (toolco.bin) preservation.",
+                "v%s (Protocol %d) - Fix HeldFrame (0x6F09F0) & DestroyBuilding citizen UAF (0x864933) crashes, large-map SoftSync/bld-storage & cat==6 DIK_LSHIFT desyncs, base POWER_HIGH / DLC rollback, Step 7 (:5560) / Steam P2P / WaitForLoadToFinish stability, and structured crash/desync/net diagnostic logging.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

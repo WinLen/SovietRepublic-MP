@@ -470,19 +470,17 @@ static bool Adversarial_R5_DlcRoadFilteringStress()
     SaveSync_SetDlcCheck(true);
     TEST_CHECK(SaveSync_GetDlcCheck() == true);
 
-    // 1. Boundary tests for DLC2 vs Base (19, 20, 21, 22)
-    printf("      [R5 Stress] Boundary check: DLC2 vs Base (19, 20, 21, 22) ...\n"); fflush(stdout);
+    // 1. Base-game IDs (20, 21, 30, 31) and "mud" substring MUST remain allowed even when DLCs are unshared
+    printf("      [R5 Stress] Base-game IDs (19..32) & mud-road allowance ...\n"); fflush(stdout);
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 19, nullptr));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr)); // Blocked (DLC2)
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 21, nullptr)); // Blocked (DLC2)
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 21, nullptr));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 22, nullptr));
-
-    // 2. Boundary tests for DLC3 vs Base (29, 30, 31, 32)
-    printf("      [R5 Stress] Boundary check: DLC3 vs Base (29, 30, 31, 32) ...\n"); fflush(stdout);
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 29, nullptr));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr)); // Blocked (DLC3)
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 31, nullptr)); // Blocked (DLC3)
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 31, nullptr));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 32, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "road_mud_01"));
 
     // 3. Boundary tests for ranges (199, 200..299, 300..399, 400..499, 500..599, 600)
     printf("      [R5 Stress] Boundary check: Ranges 200s, 300s, 400s, 500s, 600 ...\n"); fflush(stdout);
@@ -511,12 +509,12 @@ static bool Adversarial_R5_DlcRoadFilteringStress()
     SaveSync_SetDlcCheck(false);
     TEST_CHECK(SaveSync_GetDlcCheck() == false);
 
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 21, nullptr));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 31, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 201, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 300, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 301, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 500, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "media_soviet/dlc2/roads/mud_path.ini"));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "media_soviet/dlc3/roads/cobblestone.ini"));
@@ -527,8 +525,8 @@ static bool Adversarial_R5_DlcRoadFilteringStress()
     printf("      [R5 Stress] Restoring SaveSync_SetDlcCheck(true) ...\n"); fflush(stdout);
     SaveSync_SetDlcCheck(true);
     TEST_CHECK(SaveSync_GetDlcCheck() == true);
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 300, nullptr));
 
@@ -536,7 +534,7 @@ static bool Adversarial_R5_DlcRoadFilteringStress()
     auto segMsgPtr = std::make_unique<RoadSyncMsg>();
     RoadSyncMsg& segMsg = *segMsgPtr;
     segMsg.seg.category = ROAD_SYNC_CATEGORY_ROAD;
-    segMsg.seg.typeId = 30; // DLC3 blocked
+    segMsg.seg.typeId = 300; // DLC3 blocked
     SaveSync_SetDlcCheck(true);
     TEST_CHECK(!RoadSync_ApplyCommandSegment(segMsg));
 

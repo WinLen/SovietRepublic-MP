@@ -27,6 +27,14 @@ void NetworkEnableNoDelay(SOCKET sock);
 bool NetworkNormalizeTargetAddress(const char* rawInput, char* outHost, size_t hostCap,
                                    uint16_t* outPort = nullptr);
 
+// Registers a one-shot callback invoked on the calling thread inside
+// NetworkHostAcceptOne right after SteamP2P_PrepareAccept and TCP listen()
+// succeed (before entering the accept wait loop). Pass port=0 to match any port
+// on the current thread, or cb=nullptr to clear any pending callback.
+void NetworkSetNextListenReadyCallback(unsigned short port, void (*cb)(void* ctx), void* ctx);
+bool NetworkIsCurrentListenTcpBound();
+void NetworkAbortCurrentListenWait();
+
 // Listens on port and accepts one client. acceptTimeoutMs bounds the wait
 // (0 = no limit); ioTimeoutMs is the send/recv timeout of the connection.
 // The wait is polled in ~200ms steps and returns INVALID_SOCKET early when

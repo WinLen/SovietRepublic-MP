@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.21 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.22 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.21 (Protocol 70):[/b] Fixed switching one-way roads back to two-way under Demolition Offices, guaranteed genuine game loading-screen cycle on Client join, prevented Host simultaneous-placement crash (`0x5235F8`), made idle ModSync download & Host-Lost recovery modals clickable, fixed decorative pavements (incl. gravel/stone) & tree placement in co-op, and preserved Client's Construction Offices quick-groups (`toolco.bin`) & `autoSearchOffices` across resyncs/reconnects.
+[b]What's new in v1.8.22 (Protocol 70):[/b] Fixed `HeldFrame` (`0x6F09F0`) heap corruption and building-demolition citizen UAF (`DestroyBuilding`/`0x864933`) crashes; resolved large-map `bld-storage` `SoftSync` desyncs, `cat==6 DIK_LSHIFT` drift, and base `POWER_HIGH`/DLC rollback issues; hardened Step 7 `:5560`, `SteamP2P`, and `WaitForLoadToFinish` connection reliability; and added structured crash/desync/network diagnostic logging.
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.21[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.22[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).

@@ -33,6 +33,9 @@ struct TestCase {
 bool Test_PacingAndHeldFrameSmoothness();
 bool Test_V1818_ConflictDeterminismAndDesyncDumps();
 bool Test_V1818_SteamGnsSaveTransferE2E();
+bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash();
+bool Test_V1822_DlcRoadRollbackAndBaseAllowance();
+bool Test_V1822_CrashFixes();
 
 int main()
 {
@@ -152,6 +155,9 @@ int main()
         { "V1820_Bug2And4_SaveLoadAndModalUi (LoadGenVerify, Rearm/Timeout, WndProcOverlay, SyncBlockDimmer)", &Test_V1820_Bug2And4_SaveLoadAndModalUi },
         { "V1820_Bug5_DecorPavementsAndTrees (SecondRoadCarried/0xF6CC, TreeTimer/StepPress/MultiBatchSaplings)", &Test_V1820_Bug5_DecorPavementsAndTrees },
         { "V1820_Bug6_ClientToolcoAndAutoSearchPreservation (ToolCOLive0xD4E8/0xD0, FingerprintCache, AutoSearch0xC838)", &Test_V1820_Bug6_ClientToolcoAndAutoSearchPreservation },
+        { "V1822_DesyncAndDlcFixes (1665-Bld SoftSync Sweep, 0.01t BldStorage Hash, BaseEletricUhigh & DLC Rollback)", &Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash },
+        { "V1822_DlcRoadRollbackAndBaseAllowance (eletric_uhigh0 typeId=20, HookedRoadCommit & Drag Abort)", &Test_V1822_DlcRoadRollbackAndBaseAllowance },
+        { "V1822_CrashFixes (0x6F09F0 HeldFrame Bypass + VectorGuard & DestroyBuilding/Dtor Citizen Scrub)", &Test_V1822_CrashFixes },
     };
 
     for (const auto& tc : kTests) {

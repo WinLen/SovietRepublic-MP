@@ -388,7 +388,8 @@ static LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     ImGuiIO& io = ImGui::GetIO();
     const OverlayInputFlags f = ComputeOverlayInputFlags(io);
-    io.MouseDrawCursor = f.showOurCursor;
+    const bool iconic = (IsIconic(hwnd) != FALSE);
+    io.MouseDrawCursor = !iconic && f.showOurCursor;
 
     if (f.syncBlocking && hwnd == GetForegroundWindow() &&
         (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
@@ -469,7 +470,9 @@ static void ApplyTestbedWindowPatches()
 
 static void ConfigureTestbedWindowAndDxgi(HWND hwnd)
 {
-    if (!IsCurrentThreadWindowOwner(hwnd)) return;
+    static HWND s_dxgiConfiguredHwnd = nullptr;
+    if (s_dxgiConfiguredHwnd == hwnd || !IsCurrentThreadWindowOwner(hwnd)) return;
+    s_dxgiConfiguredHwnd = hwnd;
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const LONG_PTR wantBits = (WS_MINIMIZEBOX | WS_SYSMENU);
     if ((style & wantBits) != wantBits || (style & WS_CAPTION) != 0) {
@@ -507,7 +510,6 @@ static void ConfigureTestbedWindowAndDxgi(HWND hwnd)
 static void DetectAndArrangeTestbedWindow(HWND hwnd)
 {
     if (g_testbedWindowArranged || !IsCurrentThreadWindowOwner(hwnd)) return;
-    g_testbedWindowArranged = true;
 
     char roleEnv[32] = {};
     const char* cmdLine = GetCommandLineA();
@@ -527,6 +529,10 @@ static void DetectAndArrangeTestbedWindow(HWND hwnd)
     if (g_testbedRole != 0) {
         ApplyTestbedWindowPatches();
         ConfigureTestbedWindowAndDxgi(hwnd);
+        if (IsIconic(hwnd)) {
+            return; // Defer SetWindowPos until restored so we don't position a 160x28 iconic stub.
+        }
+        g_testbedWindowArranged = true;
         RECT workArea = { 0, 0, 2560, 1400 };
         SystemParametersInfoA(SPI_GETWORKAREA, 0, &workArea, 0);
         int workW = workArea.right - workArea.left;
@@ -547,6 +553,8 @@ static void DetectAndArrangeTestbedWindow(HWND hwnd)
         Logf("republicmp  IMGUI: arranged Dual-Window Testbed [%s] (%dx%d) at (%d, %d)",
              g_testbedRole == 1 ? "HOST" : "CLIENT",
              wndW, (int)(wndRect.bottom - wndRect.top), targetX, targetY);
+    } else {
+        g_testbedWindowArranged = true;
     }
 }
 
@@ -787,14 +795,13 @@ void ImGuiHook_NewFrameAndRender()
     if (!g_initialized)
         return;
 
+    const bool iconic = (g_hwnd && IsIconic(g_hwnd));
     if (IsDualTestbedActive()) {
         if (g_exeBase) {
             *(BYTE*)(g_exeBase + DEVICE_RESTORED_BYTE_RVA) = 1;
         }
-        if (g_hwnd && IsIconic(g_hwnd)) {
+        if (iconic) {
             g_windowBarHovered = false;
-            Sleep(10);
-            return;
         }
     }
 
@@ -802,7 +809,7 @@ void ImGuiHook_NewFrameAndRender()
 
     ImGuiIO& io = ImGui::GetIO();
     const OverlayInputFlags f = ComputeOverlayInputFlags(io);
-    io.MouseDrawCursor = f.showOurCursor;
+    io.MouseDrawCursor = !iconic && f.showOurCursor;
     if (f.syncBlocking && g_hwnd && GetForegroundWindow() == g_hwnd) {
         ClipCursor(nullptr);
     }
@@ -816,6 +823,14 @@ void ImGuiHook_NewFrameAndRender()
     TwoStates_DrawOverlay();
     NativeMenu_DrawOverlay();
     SyncBlock_Draw();
+    if (iconic) {
+        // Keep automation/lobby/smoke ticks alive while minimized without submitting DX11 draw calls.
+        ImGui::EndFrame();
+        if (IsDualTestbedActive()) {
+            Sleep(10);
+        }
+        return;
+    }
     DrawWindowControlPill();
 
     ImGui::Render();

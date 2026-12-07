@@ -40,11 +40,16 @@ static bool IsHeapPtrCandidate(unsigned long long v)
     return v >= (1ull << 32) && v < 0x800000000000ull && (v & 7) == 0;
 }
 
-static bool HeapPointer(unsigned long long v)
+static bool IsAnyPtrCandidate(unsigned long long v)
 {
-    if (!IsHeapPtrCandidate(v)) return false;
+    return v >= 0x00100000ULL && v < 0x800000000000ULL && (v & 7ULL) == 0ULL;
+}
+
+static bool IsCommittedHeapPtrSeh(unsigned long long v)
+{
+    if (!IsPointerLikeX64(v)) return false;
     unsigned long long probe = 0;
-    return Read((const void*)v, &probe, sizeof(probe));
+    return Read(reinterpret_cast<const void*>(v), &probe, sizeof(probe));
 }
 
 struct FlatPtrSet {
@@ -190,6 +195,9 @@ struct LiveVehicleVisualBackup {
 static std::unordered_map<BYTE*, VehicleInterpRecord> g_vehicleInterp;
 static unsigned long long g_interpTick = 0;
 static HeldFrameDiagStats g_hfDiag = {};
+static volatile LONG64 g_clearParkSkipped = 0;
+static unsigned g_refusalLogCount = 0;
+static ULONGLONG g_lastRefusalLogMs = 0;
 static std::vector<LiveVehicleVisualBackup> g_camPrepModified;
 static BYTE g_savedCamMgr[CAM_MGR_STRUCT_BYTES] = {};
 static BYTE g_savedCameraNode[C3D_NODE_BYTE_SIZE] = {};
@@ -263,6 +271,9 @@ void HeldFrame_Reset()
     g_tickVisitedScratch.Clear();
     g_interpTick = 0;
     memset(&g_hfDiag, 0, sizeof(g_hfDiag));
+    InterlockedExchange64(&g_clearParkSkipped, 0);
+    g_refusalLogCount = 0;
+    g_lastRefusalLogMs = 0;
     g_camPrepModified.clear();
     g_deferredPrepHighlights.clear();
     memset(g_savedCamMgr, 0, sizeof(g_savedCamMgr));
@@ -282,6 +293,7 @@ void HeldFrame_GetDiagStats(HeldFrameDiagStats* out)
 {
     if (!out) return;
     *out = g_hfDiag;
+    out->clearParkSkipped = static_cast<unsigned long long>(InterlockedCompareExchange64(&g_clearParkSkipped, 0, 0));
 }
 
 static void NormalizeVec3(float v[3], const float fallback[3])
@@ -1207,34 +1219,173 @@ static void WriteWorkerFlagsBatchPod(const std::pair<BYTE*, BYTE>* flags, size_t
     DiagLog_EndSafeSeh();
 }
 
+typedef void (*VehClearAndParkFn)(BYTE* veh, unsigned char a2, unsigned char a3);
+static VehClearAndParkFn o_vehClearAndPark = nullptr;
+static volatile LONG g_vehGuardActive = 0;
+
+static void HookedVehClearAndPark(BYTE* veh, unsigned char a2, unsigned char a3)
+{
+    // HeldFrame_Draw wakes the Filling worker (0x274530) with exe+0xA317E8 populated so
+    // VehicleGuard can restore visual nodes. If Filling fires 0x6F09F0 (when [veh+0xD7F]!=0
+    // && [veh+0xD44]<0), it frees STOPS_LIST/workers/waypoints concurrently on a held frame
+    // and VehicleGuard would later restore freed/shrunk vector pointers (0xC0000374).
+    // Skipping 0x6F09F0 during active VehicleGuard preserves [veh+0xD7F] for the next step.
+    if (InterlockedCompareExchange(&g_vehGuardActive, 0, 0) > 0) {
+        InterlockedIncrement64(&g_clearParkSkipped);
+        return;
+    }
+    if (o_vehClearAndPark) o_vehClearAndPark(veh, a2, a3);
+}
+
+void HeldFrame_TestClearParkBypass(bool guardActive)
+{
+    if (guardActive) InterlockedIncrement(&g_vehGuardActive);
+    HookedVehClearAndPark(nullptr, 0, 0);
+    if (guardActive) InterlockedDecrement(&g_vehGuardActive);
+}
+
+static bool IsVehNodeOffset(size_t o)
+{
+    return (o >= 0xD98 && o < 0x1088) || (o >= 0x10B8 && o < 0x1178) ||
+           (o >= 0x1350 && o < 0x1410) || (o >= 0x14C0 && o < 0x1730);
+}
+
+static bool IsClearedVectorTriple(unsigned long long bBefore, unsigned long long eBefore, unsigned long long cBefore,
+                                  unsigned long long bNow, unsigned long long eNow, unsigned long long cNow,
+                                  unsigned long long maxSpan)
+{
+    if (bNow != 0 || eNow != 0 || cNow != 0) return false;
+    if (!IsAnyPtrCandidate(bBefore)) return false;
+    return bBefore <= eBefore && eBefore <= cBefore && (cBefore - bBefore) > 0 && (cBefore - bBefore) <= maxSpan;
+}
+
+// Detects changed interior end/capacity pointers of an MSVC std::vector {begin, end, cap}
+// header on VEHICLE even when `begin` did not move, used <4GB addresses, cleared to zero,
+// or changed simultaneously with `end`/`cap`.
+// Caller MUST invoke inside an active __try block.
+static bool IsVectorHeaderBoundChangeSeh(const BYTE* curBuf, const BYTE* beforeCopy, size_t o,
+                                        unsigned long long before, unsigned long long now)
+{
+    if (!IsAnyPtrCandidate(before) && !IsAnyPtrCandidate(now)) return false;
+    constexpr unsigned long long kMaxSpan = 64ull * 1024ull * 1024ull;
+    const size_t candBases[3] = {
+        o,
+        (o >= 8) ? (o - 8) : SIZE_MAX,
+        (o >= 16) ? (o - 16) : SIZE_MAX
+    };
+    for (size_t bOff : candBases) {
+        if (bOff == SIZE_MAX || IsVehNodeOffset(bOff) || bOff + 24 > 0x1C30) continue;
+        unsigned long long bBefore = 0, eBefore = 0, cBefore = 0;
+        unsigned long long bNow = 0, eNow = 0, cNow = 0;
+        memcpy(&bBefore, beforeCopy + bOff, 8);
+        memcpy(&eBefore, beforeCopy + bOff + 8, 8);
+        memcpy(&cBefore, beforeCopy + bOff + 16, 8);
+        memcpy(&bNow, curBuf + bOff, 8);
+        memcpy(&eNow, curBuf + bOff + 8, 8);
+        memcpy(&cNow, curBuf + bOff + 16, 8);
+        if (IsClearedVectorTriple(bBefore, eBefore, cBefore, bNow, eNow, cNow, kMaxSpan)) {
+            return true;
+        }
+        if (!bNow || !IsCommittedHeapPtrSeh(bNow)) continue;
+        if (bNow > eNow || eNow > cNow || (cNow - bNow) == 0 || (cNow - bNow) > kMaxSpan) continue;
+        const bool beforeInRange = (before == 0) || (bBefore && before >= bBefore && before - bBefore <= kMaxSpan);
+        const bool nowInRange = (now == 0) || (now >= bNow && now <= cNow);
+        if (beforeInRange && nowInRange) return true;
+    }
+    return false;
+}
+
+static const char* ClassifyVehQwordRefusalReasonSeh(const BYTE* curBuf, const BYTE* beforeCopy, size_t o,
+                                                   unsigned long long before, unsigned long long now)
+{
+    if (IsVehNodeOffset(o)) return nullptr;
+    if (IsVectorHeaderBoundChangeSeh(curBuf, beforeCopy, o, before, now)) {
+        return "vec_bound";
+    }
+    const bool beforeLive = IsCommittedHeapPtrSeh(before);
+    const bool nowLive = IsCommittedHeapPtrSeh(now);
+    const bool beforeDecommittedHigh = IsHeapPtrCandidate(before) && now == 0;
+    if (beforeLive || nowLive || beforeDecommittedHigh) {
+        if ((beforeLive || beforeDecommittedHigh) && now == 0) return "ptr_to_null";
+        if (before == 0 && nowLive) return "null_to_ptr";
+        return "heap_ptr";
+    }
+    return nullptr;
+}
+
+const char* HeldFrame_ClassifyQwordRefusalForTest(const BYTE* curBuf, const BYTE* beforeCopy, size_t off)
+{
+    if (!curBuf || !beforeCopy || off + 8 > 0x1C30) return nullptr;
+    const char* reason = nullptr;
+    DiagLog_BeginSafeSeh();
+    __try {
+        unsigned long long before = 0, now = 0;
+        memcpy(&before, beforeCopy + off, 8);
+        memcpy(&now, curBuf + off, 8);
+        if (now != before) {
+            reason = ClassifyVehQwordRefusalReasonSeh(curBuf, beforeCopy, off, before, now);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        reason = nullptr;
+    }
+    DiagLog_EndSafeSeh();
+    return reason;
+}
+
+static void MaybeLogRestoreRefused(unsigned vehId, size_t refusalOff, const char* reason, unsigned long long total)
+{
+    const ULONGLONG nowMs = GetTickCount64();
+    if (g_refusalLogCount < 8u || (nowMs - g_lastRefusalLogMs) >= 10000ULL) {
+        g_refusalLogCount++;
+        g_lastRefusalLogMs = nowMs;
+        if (H && H->log) {
+            Logf("republicmp  [HELD_FRAME] restore_refused veh=%u off=0x%zX reason=%s total=%llu",
+                 vehId, refusalOff, reason ? reason : "heap_ptr", total);
+        }
+    }
+}
+
 static bool RestoreVehicleCopySeh(BYTE* p, const BYTE* beforeCopy, size_t bytes, BYTE* curBuf, uint64_t* ioRefusals)
 {
     bool ok = false;
     bool refused = false;
     size_t refusalOff = 0;
+    const char* refusalReason = nullptr;
+    unsigned vehId = 0;
     DiagLog_BeginSafeSeh();
     __try {
         memcpy(curBuf, p, bytes);
+        memcpy(&vehId, beforeCopy + VEH_ID_OFFSET, sizeof(vehId));
         if (memcmp(curBuf, beforeCopy, bytes) == 0) {
             ok = true;
         } else {
-            ok = true;
+            // Pass 1: inspect every changed qword before mutating `p` so a refused vehicle stays 100% untouched.
             for (size_t o = 0; o + 8 <= bytes; o += 8) {
                 unsigned long long before = 0, now = 0;
                 memcpy(&before, beforeCopy + o, 8);
                 memcpy(&now, curBuf + o, 8);
                 if (now == before) continue;
-                bool inNodes = (o >= 0xD98 && o < 0x1088) || (o >= 0x10B8 && o < 0x1178) ||
-                               (o >= 0x1350 && o < 0x1410) || (o >= 0x14C0 && o < 0x1730);
-                if (!inNodes && IsHeapPtrCandidate(before) && IsHeapPtrCandidate(now) &&
-                    HeapPointer(before) && HeapPointer(now)) {
+                const char* reason = ClassifyVehQwordRefusalReasonSeh(curBuf, beforeCopy, o, before, now);
+                if (reason) {
+                    if (!refused) {
+                        refusalOff = o;
+                        refusalReason = reason;
+                    }
                     refused = true;
-                    refusalOff = o;
-                    ok = false;
                     if (ioRefusals) (*ioRefusals)++;
-                } else {
-                    *(unsigned long long*)(p + o) = before;
                 }
+            }
+            if (!refused) {
+                // Pass 2: safe to restore all changed qwords atomically without leaving partial mutations.
+                for (size_t o = 0; o + 8 <= bytes; o += 8) {
+                    unsigned long long before = 0, now = 0;
+                    memcpy(&before, beforeCopy + o, 8);
+                    memcpy(&now, curBuf + o, 8);
+                    if (now != before) {
+                        *(unsigned long long*)(p + o) = before;
+                    }
+                }
+                ok = true;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1242,7 +1393,8 @@ static bool RestoreVehicleCopySeh(BYTE* p, const BYTE* beforeCopy, size_t bytes,
     }
     DiagLog_EndSafeSeh();
     if (refused) {
-        Logf("republicmp  HELD FRAME: vehicle pointer changed at +0x%zX - probe refused", refusalOff);
+        const unsigned long long total = ioRefusals ? static_cast<unsigned long long>(*ioRefusals) : g_hfDiag.restoreRefusals;
+        MaybeLogRestoreRefused(vehId, refusalOff, refusalReason, total);
     }
     return ok;
 }
@@ -1320,20 +1472,27 @@ static void RestoreVehicleCopiesBatchPod(BYTE* const* targets, const BYTE* befor
             const BYTE* beforeCopy = beforeCopies + idx * bytes;
             if (memcmp(p, beforeCopy, bytes) == 0) continue;
             memcpy(curBuf, p, bytes);
+            // Pass 1: check for any pointer-candidate change before writing a single byte to `p`.
             for (size_t o = 0; o + 8 <= bytes; o += 8) {
                 unsigned long long before = 0, now = 0;
                 memcpy(&before, beforeCopy + o, 8);
                 memcpy(&now, curBuf + o, 8);
                 if (now == before) continue;
-                bool inNodes = (o >= 0xD98 && o < 0x1088) || (o >= 0x10B8 && o < 0x1178) ||
-                               (o >= 0x1350 && o < 0x1410) || (o >= 0x14C0 && o < 0x1730);
-                if (!inNodes && IsHeapPtrCandidate(before) && IsHeapPtrCandidate(now)) {
+                if (!IsVehNodeOffset(o) && (IsAnyPtrCandidate(before) || IsAnyPtrCandidate(now))) {
                     *outHeapCheckIdx = idx;
                     *ioIdx = idx + 1u;
                     DiagLog_EndSafeSeh();
                     return;
                 }
-                *(unsigned long long*)(p + o) = before;
+            }
+            // Pass 2: no pointer candidates changed, safe to restore all changed qwords.
+            for (size_t o = 0; o + 8 <= bytes; o += 8) {
+                unsigned long long before = 0, now = 0;
+                memcpy(&before, beforeCopy + o, 8);
+                memcpy(&now, curBuf + o, 8);
+                if (now != before) {
+                    *(unsigned long long*)(p + o) = before;
+                }
             }
         }
         *ioIdx = idx;
@@ -1359,6 +1518,7 @@ class VehicleGuard {
     std::vector<BYTE>  vehBufScratch_;
     FlatPtrSet seenScratch_;
     FlatPtrSet flagSeenScratch_;
+    bool active_ = false;
 
     void SnapshotCopies()
     {
@@ -1411,6 +1571,14 @@ class VehicleGuard {
     }
 
 public:
+    ~VehicleGuard()
+    {
+        if (active_) {
+            active_ = false;
+            InterlockedDecrement(&g_vehGuardActive);
+        }
+    }
+
     bool Begin(BYTE* listAt, float alpha)
     {
         targets_.clear(); flags_.clear(); visualBackups_.clear();
@@ -1450,11 +1618,17 @@ public:
             visualBackups_.resize(interpCount);
         }
         g_hfDiag.lastInterpolatedCount = (unsigned)interpCount;
+        active_ = true;
+        InterlockedIncrement(&g_vehGuardActive);
         return true;
     }
 
     bool End()
     {
+        if (active_) {
+            active_ = false;
+            InterlockedDecrement(&g_vehGuardActive);
+        }
         SafeWriteWorkerFlags(flags_.data(), flags_.size(), false);
         flags_.clear();
         RestoreAllLiveVehicleVisuals(visualBackups_);
@@ -1789,6 +1963,17 @@ bool HeldFrame_Verify()
             Logf("republicmp  HELD FRAME: unexpected bytes at exe+0x%X", s.rva);
             return false;
         }
+    }
+    static const BYTE kVehClearAndParkExpect[19] = {
+        0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0xAB, 0xA8, 0xFB, 0xFF, 0xFF,
+        0x48, 0x81, 0xEC, 0x48, 0x05, 0x00, 0x00
+    };
+    if (!o_vehClearAndPark &&
+        !InstallInlineHook(g_exeBase + RVA_VEH_CLEAR_AND_PARK, (void*)&HookedVehClearAndPark,
+                           (void**)&o_vehClearAndPark, kVehClearAndParkExpect,
+                           sizeof(kVehClearAndParkExpect), "held frame veh clear and park")) {
+        Logf("republicmp  HELD FRAME: failed to hook RVA_VEH_CLEAR_AND_PARK (0x%X)", RVA_VEH_CLEAR_AND_PARK);
+        return false;
     }
     return true;
 }

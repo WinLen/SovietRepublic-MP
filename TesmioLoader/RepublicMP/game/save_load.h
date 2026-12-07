@@ -33,6 +33,7 @@ enum SaveLoadWaitAction {
 struct SaveLoadWaitInput {
     bool     triggerNonZero;
     bool     worldLoading;
+    bool     inLoadWorldCall;     // true strictly while HookedLoadWorld/InitGameWorld is executing
     uint64_t loadStartedBefore;
     uint64_t loadCompletedBefore;
     uint64_t loadStartedNow;
@@ -40,15 +41,31 @@ struct SaveLoadWaitInput {
     DWORD    stepMs;
     DWORD    totalWaitedMs;
     DWORD    timeoutMs;           // 0 = no total cap once LoadWorld has started
+    DWORD    abortTimeoutMs;      // finite cap when aborted && timeoutMs == 0 (0 = disabled)
     DWORD    notStartedGraceMs;   // time elapsed since trigger/rearm with loadStartedNow == loadStartedBefore
     DWORD    graceBeforeRearmMs;  // e.g. 1500 ms
-    DWORD    startTimeoutMs;      // e.g. 12000 ms
+    DWORD    startTimeoutMs;      // e.g. 12000 ms (45000 ms when timeoutMs == 0)
     int      rearmCount;
     int      maxRearms;           // e.g. 2
     bool     aborted;
 };
 
 SaveLoadWaitAction SaveLoad_EvaluateWaitStep(const SaveLoadWaitInput& in, DWORD* outNextNotStartedGraceMs);
+
+struct SaveLoadPhaseTracker {
+    bool worldLoadingEntered;
+    bool loadWorldEntered;
+};
+
+struct SaveLoadPhaseTransitions {
+    bool enteredWorldLoading;
+    bool enteredLoadWorld;
+};
+
+// Records one-shot transitions into world-loading and LoadWorld phases.
+SaveLoadPhaseTransitions SaveLoad_UpdatePhaseTracker(SaveLoadPhaseTracker* tracker,
+                                                       bool worldLoading,
+                                                       bool loadStarted);
 
 void SaveLoad_Bind(const TsmHost* host);
 

@@ -85,6 +85,7 @@ static const DetPatch kPatches[] = {
     { 0x1b1e03, 2, { 0x74, 0x13 }, { 0xeb, 0x13 }, "building consume: LCtrl+Numpad5 debug 5x" },
     { 0x155559, 2, { 0x74, 0x1a }, { 0xeb, 0x1a }, "building pass: selected tool" },
     { 0x69BF35, 2, { 0x74, 0x27 }, { 0xEB, 0x27 }, "farm vehicle camera-distance speed gate" },
+    { 0x1EC822, 2, { 0x74, 0x13 }, { 0xEB, 0x13 }, "building cat 6 (1ec7b0): LShift debug skip" },
 };
 #define PATCH_COUNT (sizeof(kPatches) / sizeof(kPatches[0]))
 
@@ -2846,7 +2847,7 @@ bool SimPatches_Apply()
     g_on = true;
     NormalizeAllBuildingVisibility();
     Logf("republicmp  SIM_PATCHES: %d applied (vehicle visibility and placement, sign zones, follow camera, "
-         "debug keys, farm speed gate 0x69BF35) + probe building visibility, saplings, population count, autosave hold", (int)PATCH_COUNT);
+         "debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822) + probe building visibility, saplings, population count, autosave hold", (int)PATCH_COUNT);
     return true;
 }
 

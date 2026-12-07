@@ -63,8 +63,9 @@ SaveLoadWaitAction SaveLoad_EvaluateWaitStep(const SaveLoadWaitInput& in, DWORD*
 {
     const bool loadStarted = (in.loadStartedNow > in.loadStartedBefore);
     const bool loadCompleted = (in.loadCompletedNow > in.loadCompletedBefore);
+    const bool activeWorldLoad = in.inLoadWorldCall || in.worldLoading;
 
-    if (loadCompleted && !in.triggerNonZero && !in.worldLoading) {
+    if (loadCompleted && !in.triggerNonZero && !activeWorldLoad) {
         if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = 0;
         return in.aborted ? SAVE_LOAD_WAIT_FAILED : SAVE_LOAD_WAIT_DONE;
     }
@@ -74,12 +75,17 @@ SaveLoadWaitAction SaveLoad_EvaluateWaitStep(const SaveLoadWaitInput& in, DWORD*
         return SAVE_LOAD_WAIT_FAILED;
     }
 
-    if (loadStarted) {
+    if (in.aborted && in.timeoutMs == 0 && in.abortTimeoutMs > 0 && in.totalWaitedMs >= in.abortTimeoutMs) {
+        if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = in.notStartedGraceMs;
+        return SAVE_LOAD_WAIT_FAILED;
+    }
+
+    if (loadStarted || activeWorldLoad) {
         if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = 0;
         return SAVE_LOAD_WAIT_CONTINUE;
     }
 
-    if (in.aborted && !in.triggerNonZero && !in.worldLoading) {
+    if (in.aborted && !in.triggerNonZero && !activeWorldLoad) {
         if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = in.notStartedGraceMs;
         return SAVE_LOAD_WAIT_FAILED;
     }
@@ -102,6 +108,23 @@ SaveLoadWaitAction SaveLoad_EvaluateWaitStep(const SaveLoadWaitInput& in, DWORD*
     return SAVE_LOAD_WAIT_CONTINUE;
 }
 
+SaveLoadPhaseTransitions SaveLoad_UpdatePhaseTracker(SaveLoadPhaseTracker* tracker,
+                                                       bool worldLoading,
+                                                       bool loadStarted)
+{
+    SaveLoadPhaseTransitions out = {};
+    if (!tracker) return out;
+    if (worldLoading && !tracker->worldLoadingEntered) {
+        tracker->worldLoadingEntered = true;
+        out.enteredWorldLoading = true;
+    }
+    if (loadStarted && !tracker->loadWorldEntered) {
+        tracker->loadWorldEntered = true;
+        out.enteredLoadWorld = true;
+    }
+    return out;
+}
+
 bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abortCheck)(void*), void* abortCtx)
 {
     volatile char* trigger = GetLoadTriggerPtr();
@@ -117,23 +140,30 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
 
     const DWORD stepMs = 50;
     const DWORD graceBeforeRearmMs = 1500;
-    const DWORD startTimeoutMs = (timeoutMs > 0 && timeoutMs < 12000) ? timeoutMs : 12000;
+    const DWORD startTimeoutMs = (timeoutMs > 0)
+        ? ((timeoutMs < 12000u) ? timeoutMs : 12000u)
+        : 45000u;
     const int maxRearms = 2;
 
     DWORD totalWaitedMs = 0;
     DWORD notStartedGraceMs = 0;
+    DWORD abortedAtMs = 0;
     int rearmCount = 0;
     bool aborted = false;
+    SaveLoadPhaseTracker phaseTracker = {};
 
     for (;;) {
         if (!aborted && ((cancelFlag && *cancelFlag) || (abortCheck && abortCheck(abortCtx)))) {
             Logf("republicmp  SAVE_LOAD: WaitForLoadToFinish aborted/cancelled; waiting for engine load cycle to safely complete...");
             aborted = true;
+            abortedAtMs = totalWaitedMs;
         }
 
+        const bool inLoadCall = Determinism_InLoadWorldCall();
         SaveLoadWaitInput in = {};
         in.triggerNonZero = (*trigger != 0);
-        in.worldLoading = Determinism_WorldLoading();
+        in.inLoadWorldCall = inLoadCall;
+        in.worldLoading = inLoadCall;
         in.loadStartedBefore = loadStartedBefore;
         in.loadCompletedBefore = loadCompletedBefore;
         in.loadStartedNow = Determinism_GetLoadStartedCount();
@@ -141,6 +171,11 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
         in.stepMs = stepMs;
         in.totalWaitedMs = totalWaitedMs;
         in.timeoutMs = timeoutMs;
+        const bool loadStartedNow = (in.loadStartedNow > in.loadStartedBefore);
+        if (aborted && timeoutMs == 0) {
+            const DWORD abortWindowMs = (loadStartedNow || inLoadCall) ? 15000u : 1500u;
+            in.abortTimeoutMs = abortedAtMs + abortWindowMs;
+        }
         in.notStartedGraceMs = notStartedGraceMs;
         in.graceBeforeRearmMs = graceBeforeRearmMs;
         in.startTimeoutMs = startTimeoutMs;
@@ -148,13 +183,33 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
         in.maxRearms = maxRearms;
         in.aborted = aborted;
 
+        const SaveLoadPhaseTransitions phaseEvents =
+            SaveLoad_UpdatePhaseTracker(&phaseTracker, in.inLoadWorldCall, loadStartedNow);
+        if (phaseEvents.enteredWorldLoading) {
+            Logf("republicmp  [SAVE_LOAD] phase=world_loading_entered waitedMs=%lu",
+                 static_cast<unsigned long>(totalWaitedMs));
+        }
+        if (phaseEvents.enteredLoadWorld) {
+            Logf("republicmp  [SAVE_LOAD] phase=load_world_entered waitedMs=%lu",
+                 static_cast<unsigned long>(totalWaitedMs));
+        }
+
         const SaveLoadWaitAction act = SaveLoad_EvaluateWaitStep(in, &notStartedGraceMs);
         if (act == SAVE_LOAD_WAIT_DONE) {
+            Logf("republicmp  [SAVE_LOAD] phase=completed totalMs=%lu rearms=%d",
+                 static_cast<unsigned long>(totalWaitedMs), rearmCount);
             Logf("republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=%lu ms, rearms=%d)",
                  static_cast<unsigned long>(totalWaitedMs), rearmCount);
             return true;
         }
         if (act == SAVE_LOAD_WAIT_FAILED) {
+            Logf("republicmp  [SAVE_LOAD] phase=failed waitedMs=%lu worldLoading=%d loadStarted=%d rearms=%d aborted=%d trig=%d",
+                 static_cast<unsigned long>(totalWaitedMs),
+                 in.inLoadWorldCall ? 1 : 0,
+                 loadStartedNow ? 1 : 0,
+                 rearmCount,
+                 aborted ? 1 : 0,
+                 in.triggerNonZero ? 1 : 0);
             Logf("republicmp  SAVE_LOAD: WaitForLoadToFinish failed (waited=%lu ms, started=%llu/%llu, completed=%llu/%llu, trig=%d, worldLoading=%d, aborted=%d, rearms=%d)",
                  static_cast<unsigned long>(totalWaitedMs),
                  static_cast<unsigned long long>(in.loadStartedNow),
@@ -162,7 +217,7 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
                  static_cast<unsigned long long>(in.loadCompletedNow),
                  static_cast<unsigned long long>(loadCompletedBefore),
                  in.triggerNonZero ? 1 : 0,
-                 in.worldLoading ? 1 : 0,
+                 in.inLoadWorldCall ? 1 : 0,
                  aborted ? 1 : 0,
                  rearmCount);
             return false;

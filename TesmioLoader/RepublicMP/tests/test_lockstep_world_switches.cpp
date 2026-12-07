@@ -5464,3 +5464,103 @@ bool Test_V1820_Bug1And3_RoadCrashAndOneWayTwoWay()
 
     return true;
 }
+
+bool Test_V1822_DlcRoadRollbackAndBaseAllowance()
+{
+    printf("    [V1822-2c: Base eletric_uhigh0 (typeId=20) allowed & blocked DLC road commit/drag rollback] ...\n");
+    fflush(stdout);
+
+    ResetMockWorldMemory();
+    ScopedV186LogCapture logCap;
+    RoadSync_Bind(&g_mockHost);
+    LocalBuilds_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> mockBld(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> loadedBldVec = { mockBld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, loadedBldVec);
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    SaveSync_SetTestDlcLists("dlc2", ""); // Host has DLC2, Client lacks DLC2 -> commonMask == 0
+
+    // 1. Base-game typeId=20 ("eletric_uhigh0") & "road_mud_01" remain allowed; genuine DLC2 typeId=200 blocked
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "road_mud_01"));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 200, "eletric_uhigh_dlc2"));
+
+    // 2. Wire mock engine hooks and place a DLC2-blocked manager at POWER_HIGH managerOffset
+    const RoadSyncCategoryInfo* pwrInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_POWER_HIGH);
+    TEST_CHECK(pwrInfo != nullptr);
+    std::vector<BYTE> pwrMgr(0x1000, 0);
+    *reinterpret_cast<BYTE**>(world + pwrInfo->managerOffset) = pwrMgr.data();
+    *reinterpret_cast<int*>(pwrMgr.data() + 0x528u /* MGR_TYPE_OFFSET */) = 5; // < TOOL_TYPE_DEMOLISH_MIN(100); DLC matched via toolName
+    char blockedTool[] = "eletric_uhigh_dlc2";
+    *reinterpret_cast<char**>(world + 0xD4C8u /* ACTIVE_TOOL_OFFSET */) = blockedTool;
+
+    std::vector<BYTE> dummyNode(0xE8u, 0u);
+    *reinterpret_cast<int*>(dummyNode.data()) = 55;
+    *reinterpret_cast<__int64*>(pwrMgr.data() + 0x428u) = reinterpret_cast<__int64>(dummyNode.data());
+    *reinterpret_cast<__int64*>(pwrMgr.data() + 0x430u) = reinterpret_cast<__int64>(dummyNode.data());
+
+    g_v1820RoadMock = {};
+    WriteAbsJmp12(g_mockExeBuffer + 0x568EF0u, reinterpret_cast<void*>(&V1820MockMgrReset));
+    WriteAbsJmp12(g_mockExeBuffer + 0x53F070u, reinterpret_cast<void*>(&V1820MockRoadCommit));
+    WriteCallStubInMockExe(g_mockExeBuffer + 0x3EF150u, reinterpret_cast<void*>(&HookedRoadCommit));
+
+    ScopedDragNodeAllocator allocGuard(&V1820MockAllocDragNode);
+    ScopedV1820RoadCommitOrig origCommitGuard(&V1820MockRoadCommit);
+
+    Determinism_SetActiveForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    typedef void(__fastcall* WrapperStubFn)(__int64, unsigned __int64, unsigned __int64,
+                                            unsigned __int64, unsigned int, unsigned __int64, unsigned __int64);
+    auto callFromWrapper = reinterpret_cast<WrapperStubFn>(g_mockExeBuffer + 0x3EF150u);
+    callFromWrapper(reinterpret_cast<__int64>(pwrMgr.data()), 0ULL, 0ULL, 0ULL, 0u, 0ULL, 0ULL);
+
+    // HookedRoadCommit MUST reject before g_origRoadCommit and before queuing any Lockstep command,
+    // and clear preview (+0x428/+0x430 restored to non-NULL placeholder nodes).
+    TEST_CHECK(g_v1820RoadMock.commitCalls == 0);
+    TEST_CHECK(!Commands_Due(0));
+    TEST_CHECK(!RoadSync_ManagerHasLiveDragFieldsForTest(reinterpret_cast<__int64>(pwrMgr.data())));
+    TEST_CHECK(*reinterpret_cast<__int64*>(pwrMgr.data() + 0x428u) != 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(pwrMgr.data() + 0x430u) != 0);
+    {
+        std::lock_guard<std::mutex> lk(g_v186LogMutex);
+        TEST_CHECK(g_v186CapturedLog.find("[LOCAL_BUILDS] dlc_block ") != std::string::npos);
+        TEST_CHECK(g_v186CapturedLog.find("typeId=5 tool=eletric_uhigh_dlc2 common=0x00 req=0x02 rolledBack=1") != std::string::npos);
+    }
+
+    // 3. LocalBuilds_Tick aborts an active DLC-blocked road/power drag immediately
+    *reinterpret_cast<__int64*>(pwrMgr.data() + 0x428u) = reinterpret_cast<__int64>(dummyNode.data());
+    *reinterpret_cast<__int64*>(pwrMgr.data() + 0x430u) = reinterpret_cast<__int64>(dummyNode.data());
+    world[TOOL_DRAG_ACTIVE_OFFSET] = 1u;
+    LocalBuilds_Tick();
+    TEST_CHECK(!LocalBuilds_IsToolDragActive());
+    TEST_CHECK(!RoadSync_ManagerHasLiveDragFieldsForTest(reinterpret_cast<__int64>(pwrMgr.data())));
+
+    // 4. typeId >= 200 (200..599) MUST NOT be misclassified as demolish by IsDemolishTypeId (#353)
+    *reinterpret_cast<int*>(pwrMgr.data() + 0x528u) = 200;
+    char neutralTool[] = "eletric_uhigh_custom";
+    *reinterpret_cast<char**>(world + 0xD4C8u) = neutralTool;
+    *reinterpret_cast<__int64*>(pwrMgr.data() + 0x428u) = reinterpret_cast<__int64>(dummyNode.data());
+    *reinterpret_cast<__int64*>(pwrMgr.data() + 0x430u) = reinterpret_cast<__int64>(dummyNode.data());
+    callFromWrapper(reinterpret_cast<__int64>(pwrMgr.data()), 0ULL, 0ULL, 0ULL, 0u, 0ULL, 0ULL);
+    TEST_CHECK(g_v1820RoadMock.commitCalls == 0);
+    TEST_CHECK(!Commands_Due(0));
+    TEST_CHECK(!RoadSync_ManagerHasLiveDragFieldsForTest(reinterpret_cast<__int64>(pwrMgr.data())));
+
+    // 5. P2 #9: Non-fromToolWrapper simulation commit (p2 == 0 outside 0x3CB060..0x3F70D0)
+    //    MUST NOT be blocked by HookedRoadCommit DLC guard and MUST reach g_origRoadCommit.
+    WriteCallStubInMockExe(g_mockExeBuffer + 0x450000u, reinterpret_cast<void*>(&HookedRoadCommit));
+    Determinism_SetActiveForTest(true);
+    auto callFromSim = reinterpret_cast<WrapperStubFn>(g_mockExeBuffer + 0x450000u);
+    callFromSim(reinterpret_cast<__int64>(pwrMgr.data()), 0ULL, 0ULL, 0ULL, 0u, 0ULL, 0ULL);
+    TEST_CHECK(g_v1820RoadMock.commitCalls == 1);
+    Determinism_SetActiveForTest(false);
+
+    Commands_SetSession(COMMANDS_OFF);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    ResetMockWorldMemory();
+    return true;
+}

@@ -432,7 +432,7 @@ static bool SendMsg(SOCKET sock, int code, int step, int percent, const char* te
 
 static bool RecvMsg(SOCKET sock, SessionMsg* m)
 {
-    if (!NetworkRecvExact(sock, m, sizeof(*m))) return false;
+    if (!NetworkRecvExact(sock, m, sizeof(*m), &g_disconnectRequested)) return false;
     m->text[sizeof(m->text) - 1] = 0;
     return true;
 }
@@ -537,6 +537,7 @@ static const char* MonitorLockstep(bool client)
     const ULONGLONG silenceLimitMs = SaveSync_ComputeLockstepSilenceTimeoutMs(LockstepNet_IsSteamP2P());
     bool silenceWarned = false;
     const char* const role = client ? "client" : "host";
+    LogLockstepTransportDiag("session_start", role, nullptr, 0ULL, silenceLimitMs);
     while (LockstepNet_IsConnected()) {
         if (g_disconnectRequested) return nullptr;
         ULONGLONG now = GetTickCount64();
@@ -1390,13 +1391,37 @@ static void SendJoinDiagLogBundleIfEnabled(SOCKET sock, const char* reason)
     }
 }
 
-static bool WaitForJoinControlMsg(SOCKET sock, int targetCode, bool isHost,
-                                  const char* disconnectErr, const char* abortFmt, const char* stepFmt)
+static bool WaitForReadableMsgWithTimeout(SOCKET sock, ULONGLONG deadlineTick)
 {
     for (;;) {
+        if (g_disconnectRequested) return false;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadlineTick) return false;
+        const ULONGLONG rem = deadlineTick - now;
+        const DWORD stepMs = (rem > 200ULL) ? 200u : static_cast<DWORD>(rem);
+        const int pr = NetworkPollReadableBytes(sock, stepMs, sizeof(SessionMsg));
+        if (pr > 0) return true;
+        if (pr < 0) return false;
+    }
+}
+
+static bool WaitForJoinControlMsg(SOCKET sock, int targetCode, bool isHost,
+                                  const char* disconnectErr, const char* abortFmt, const char* stepFmt,
+                                  DWORD timeoutMs = 0)
+{
+    const ULONGLONG deadlineTick = (timeoutMs > 0) ? (GetTickCount64() + static_cast<ULONGLONG>(timeoutMs)) : 0ULL;
+    for (;;) {
+        if (timeoutMs > 0 && !WaitForReadableMsgWithTimeout(sock, deadlineTick)) {
+            if (!g_disconnectRequested) {
+                SetSessionError("%s", disconnectErr);
+            }
+            return false;
+        }
         SessionMsg m;
         if (!RecvMsg(sock, &m)) {
-            SetSessionError("%s", disconnectErr);
+            if (!g_disconnectRequested) {
+                SetSessionError("%s", disconnectErr);
+            }
             return false;
         }
         if (m.code == targetCode) return true;
@@ -1416,6 +1441,48 @@ static bool WaitForJoinControlMsg(SOCKET sock, int targetCode, bool isHost,
             else SyncBlock_SetStep(isHost ? 5 : m.step, JOIN_STEPS, text, m.percent);
         }
     }
+}
+
+struct Step7ListenReadyCtx {
+    SOCKET controlSock;
+    unsigned short port;
+};
+
+static void NotifyClientLockstepListening(void* ctx)
+{
+    if (!ctx) return;
+    const Step7ListenReadyCtx* readyCtx = static_cast<const Step7ListenReadyCtx*>(ctx);
+    const unsigned short port = (readyCtx->port != 0)
+        ? readyCtx->port
+        : static_cast<unsigned short>(LOCKSTEP_PORT);
+    const bool isSteamControl = (readyCtx->controlSock != INVALID_SOCKET) &&
+                                SteamP2P_IsSteamSocket(readyCtx->controlSock);
+    if (!isSteamControl && !NetworkIsCurrentListenTcpBound()) {
+        Logf("republicmp  [SAVE_SYNC] step7_listen_abort reason=tcp_bind_failed port=%u",
+             static_cast<unsigned>(port));
+        NetworkAbortCurrentListenWait();
+        return;
+    }
+    Logf("republicmp  [SAVE_SYNC] step7_listen_ready port=%u", static_cast<unsigned>(port));
+    if (readyCtx->controlSock != INVALID_SOCKET &&
+        !SendMsg(readyCtx->controlSock, MSG_READY, 7, -1, "lockstep listening")) {
+        Logf("republicmp  [SAVE_SYNC] step7_listen_abort reason=control_send_failed port=%u",
+             static_cast<unsigned>(port));
+        NetworkAbortCurrentListenWait();
+    }
+}
+
+static bool WaitForStep7HostReady(SOCKET sock, const char* disconnectErr,
+                                  const char* abortFmt, const char* stepFmt,
+                                  DWORD timeoutMs)
+{
+    const ULONGLONG waitStart = GetTickCount64();
+    const bool signaled = WaitForJoinControlMsg(
+        sock, MSG_READY, false, disconnectErr, abortFmt, stepFmt, timeoutMs);
+    const ULONGLONG waitedMs = GetTickCount64() - waitStart;
+    Logf("republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=%llu signaled=%d",
+         static_cast<unsigned long long>(waitedMs), signaled ? 1 : 0);
+    return signaled;
 }
 
 static void LogSaveSyncTransferDone(const char* role, bool rejoin, bool usedDelta,
@@ -1687,7 +1754,6 @@ static bool HostLoadSharedWorld(const SessionHello& mine, const char* liveSaveNa
     if (rejoin) {
         TwoStates_CapturePreResyncCamera();
     }
-    SteamP2P_PrepareAccept(LOCKSTEP_PORT);
     TriggerLoadSave(liveSaveName);
     if (!WaitForLoadToFinish(0, &g_disconnectRequested) || !Determinism_SessionRunning()) {
         if (!g_disconnectRequested) {
@@ -1748,6 +1814,7 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
                                   madeSaveDir, sizeof(madeSaveDir), madeZip, sizeof(madeZip), &usedDelta)) break;
         if (!HostSendWorldZip(sock, madeZip, rejoin, usedDelta)) break;
         if (!HostLoadSharedWorld(mine, liveSaveName, rejoin)) {
+            SendMsg(sock, MSG_ABORT, 0, -1, "host world load failed");
             fatalHostError = true;
             break;
         }
@@ -1757,7 +1824,8 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
             sock, MSG_READY, true,
             Tr("Второй игрок отключился во время загрузки мира", "the player dropped while loading"),
             Tr("Второй игрок отменил подключение: %s", "the player gave up: %s"),
-            Tr("Ожидание игрока — %s", "Waiting for the player - %s"));
+            Tr("Ожидание игрока — %s", "Waiting for the player - %s"),
+            LOCKSTEP_CONNECT_TIMEOUT_MS);
         if (!ready) {
             if (!g_disconnectRequested) {
                 SetState(SESSION_HOST_LISTENING);
@@ -1770,7 +1838,11 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
         }
 
         HostStep(sock, 7, Tr("Запуск синхронной симуляции Lockstep...", "Waiting for the player's lockstep connection"));
-        if (!LockstepNet_Host(LOCKSTEP_CONNECT_TIMEOUT_MS, &g_disconnectRequested)) {
+        Step7ListenReadyCtx readyCtx = { sock, static_cast<unsigned short>(LOCKSTEP_PORT) };
+        NetworkSetNextListenReadyCallback(0, &NotifyClientLockstepListening, &readyCtx);
+        const bool lockstepHosted = LockstepNet_Host(LOCKSTEP_CONNECT_TIMEOUT_MS, &g_disconnectRequested);
+        NetworkSetNextListenReadyCallback(0, nullptr, nullptr);
+        if (!lockstepHosted) {
             if (!g_disconnectRequested) {
                 SetSessionError(Tr("Соединение Lockstep от игрока не пришло — порт TCP %d должен быть открыт у хоста",
                                    "the player's lockstep connection didn't arrive - TCP port %d must reach the host"),
@@ -2679,7 +2751,11 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
     }
     TriggerLoadSave(receivedSaveName);
     bool loadFinished = WaitForLoadToFinish(0, &g_disconnectRequested, JoinHostGone, &sock);
-    WaitForWorldLoadToClear();
+    if (loadFinished) {
+        WaitForWorldLoadToClear();
+    } else if (g_lockstep) {
+        Determinism_EndSession();
+    }
 
     const bool sessionReady = (!g_lockstep || Determinism_SessionRunning());
     if (loadFinished && sessionReady) {
@@ -2725,9 +2801,25 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
 static bool ClientConnectLockstep(SOCKET sock)
 {
     ClientStep(7, Tr("Ожидание загрузки мира у хоста...", "Waiting for the host to load the shared world"));
-    SendMsg(sock, MSG_READY, 7, -1, "");
+    if (!SendMsg(sock, MSG_READY, 7, -1, "")) {
+        if (!g_disconnectRequested) {
+            SetSessionError(Tr("Хост отключился во время загрузки общего мира", "the host dropped while loading the shared world"));
+        }
+        TwoStates_OnSessionEnded();
+        return false;
+    }
     if (!Determinism_SessionRunning()) {
         SetSessionError(Tr("Ошибка загрузки общего мира", "loading the shared world failed"));
+        TwoStates_OnSessionEnded();
+        return false;
+    }
+
+    if (!WaitForStep7HostReady(
+            sock,
+            Tr("Хост отключился во время загрузки общего мира", "the host dropped while loading the shared world"),
+            Tr("Хост прервал загрузку: %s", "the host gave up: %s"),
+            Tr("Ожидание хоста — %s", "Waiting for the host - %s"),
+            LOCKSTEP_CONNECT_TIMEOUT_MS)) {
         TwoStates_OnSessionEnded();
         return false;
     }
@@ -3136,6 +3228,11 @@ void SaveSync_Shutdown(DWORD waitMs)
     g_processShuttingDown.store(true);
     SaveSync_RequestDisconnect();
     JoinAndCloseSessionThread(waitMs);
+}
+
+bool SaveSync_IsShuttingDown()
+{
+    return g_processShuttingDown.load(std::memory_order_acquire);
 }
 
 void SaveSync_RequestResync()
@@ -3689,4 +3786,33 @@ bool SaveSync_ClientApplyZipForTest(const char* zipPath, const char* backupDir,
 void SaveSync_LogHostDeltaStatsForTest(const SaveDeltaStats& stats)
 {
     HostLogDeltaPackStats(stats);
+}
+
+bool SaveSync_HostSignalLockstepReadyOnListenForTest(uintptr_t controlSockHandle, unsigned short lockstepPort,
+                                                    DWORD timeoutMs, uintptr_t* outAcceptedSock)
+{
+    if (outAcceptedSock) *outAcceptedSock = static_cast<uintptr_t>(INVALID_SOCKET);
+    SOCKET controlSock = static_cast<SOCKET>(controlSockHandle);
+    if (controlSock == INVALID_SOCKET || lockstepPort == 0) return false;
+    if (!WaitForJoinControlMsg(controlSock, MSG_READY, true, "client dropped", "client aborted: %s",
+                               "waiting: %s", timeoutMs)) {
+        return false;
+    }
+    Step7ListenReadyCtx readyCtx = { controlSock, lockstepPort };
+    NetworkSetNextListenReadyCallback(lockstepPort, &NotifyClientLockstepListening, &readyCtx);
+    const SOCKET accepted = NetworkHostAcceptOne(lockstepPort, timeoutMs, 5000u, &g_disconnectRequested);
+    NetworkSetNextListenReadyCallback(lockstepPort, nullptr, nullptr);
+    if (accepted == INVALID_SOCKET) return false;
+    if (outAcceptedSock) *outAcceptedSock = static_cast<uintptr_t>(accepted);
+    else NetworkCloseSocket(accepted);
+    return true;
+}
+
+bool SaveSync_ClientWaitHostLockstepReadyForTest(uintptr_t controlSockHandle, DWORD timeoutMs)
+{
+    SOCKET controlSock = static_cast<SOCKET>(controlSockHandle);
+    if (controlSock == INVALID_SOCKET) return false;
+    if (!SendMsg(controlSock, MSG_READY, 7, -1, "")) return false;
+    return WaitForStep7HostReady(controlSock, "host dropped", "host aborted: %s",
+                                 "waiting: %s", timeoutMs);
 }

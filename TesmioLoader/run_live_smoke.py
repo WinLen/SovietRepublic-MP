@@ -45,6 +45,7 @@ psapi = ctypes.WinDLL("psapi", use_last_error=True)
 
 STARTF_USESHOWWINDOW = 0x00000001
 SW_SHOWNOACTIVATE = 4
+SW_SHOWMINNOACTIVE = 7
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 STILL_ACTIVE = 259
@@ -77,6 +78,8 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindowAsync.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 
@@ -189,12 +192,21 @@ def build_unicode_env_block(env_map: Dict[str, str]) -> ctypes.Array:
     return ctypes.create_unicode_buffer(block)
 
 
-def launch_game_process(exe_path: Path, work_dir: Path, extra_env: Dict[str, str]) -> PROCESS_INFORMATION:
+def window_show_command(minimize: bool) -> int:
+    return SW_SHOWMINNOACTIVE if minimize else SW_SHOWNOACTIVATE
+
+
+def launch_game_process(
+    exe_path: Path,
+    work_dir: Path,
+    extra_env: Dict[str, str],
+    show_cmd: int = SW_SHOWNOACTIVATE,
+) -> PROCESS_INFORMATION:
     si = STARTUPINFOW()
     si.cb = ctypes.sizeof(STARTUPINFOW)
     si.lpDesktop = "WinSta0\\Default"
     si.dwFlags = STARTF_USESHOWWINDOW
-    si.wShowWindow = SW_SHOWNOACTIVATE
+    si.wShowWindow = show_cmd
 
     pi = PROCESS_INFORMATION()
     env = dict(os.environ)
@@ -279,6 +291,53 @@ def post_wm_close_to_pid(pid: int) -> int:
     for hwnd in hwnds:
         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
     return len(hwnds)
+
+
+def minimize_process_windows(pid: int) -> int:
+    minimized = 0
+    for hwnd in find_hwnds_for_pid(pid):
+        if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            if user32.ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE):
+                minimized += 1
+    return minimized
+
+
+class MinimizedWindowWatcher:
+    def __init__(self, poll_interval_s: float = 0.2) -> None:
+        self._poll_s = poll_interval_s
+        self._lock = threading.Lock()
+        self._pids: List[Optional[int]] = [None, None]
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def set_pids(self, host_pid: Optional[int], client_pid: Optional[int]) -> None:
+        with self._lock:
+            self._pids[0] = host_pid
+            self._pids[1] = client_pid
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+    def _run(self) -> None:
+        h_desk = user32.OpenDesktopW("Default", 0, False, DESKTOP_WM_CLOSE_ACCESS)
+        if h_desk:
+            user32.SetThreadDesktop(h_desk)
+        try:
+            while not self._stop.wait(self._poll_s):
+                with self._lock:
+                    pids = (self._pids[0], self._pids[1])
+                for pid in pids:
+                    if pid:
+                        minimize_process_windows(pid)
+        finally:
+            if h_desk:
+                user32.CloseDesktop(h_desk)
 
 
 def _send_bg_input_pulse(hwnd: int, is_host: bool, rng: random.Random) -> None:
@@ -1266,6 +1325,12 @@ def evaluate_conflict_probe_gate(host_diag: str, client_diag: str, client_tl: st
     return failures
 
 
+def _strip_ui_mirror_lines(text: str) -> str:
+    if not text:
+        return ""
+    return "\n".join(line for line in text.splitlines() if not UI_MIRROR_LINE_RE.search(line))
+
+
 def evaluate_v1818_markers(
     profile: str,
     conflict_probe: bool,
@@ -1277,6 +1342,10 @@ def evaluate_v1818_markers(
     resync: bool = False,
     reconnect_enabled: bool = False,
 ) -> List[str]:
+    host_diag = _strip_ui_mirror_lines(host_diag)
+    client_diag = _strip_ui_mirror_lines(client_diag)
+    host_tl = _strip_ui_mirror_lines(host_tl)
+    client_tl = _strip_ui_mirror_lines(client_tl)
     if conflict_probe:
         return evaluate_conflict_probe_gate(host_diag, client_diag, client_tl)
 
@@ -1287,8 +1356,8 @@ def evaluate_v1818_markers(
     common_diag_checks = [
         ("sim_patches_install_hooks",
          r'SIM_PATCHES:\s+late hook 1, relays 1 \(stepCalls=40 incl\. 0x32C1DE, render world 0x4A8D15,.*tool stubs 1 \(187 calls incl\. 0x33337A\)'),
-        ("sim_patches_28_applied",
-         r'SIM_PATCHES:\s+28 applied \(.*farm speed gate 0x69BF35\)'),
+        ("sim_patches_29_applied",
+         r'SIM_PATCHES:\s+29 applied \(.*farm speed gate 0x69BF35, cat6 LShift 0x1EC822\)'),
         ("sim_patches_vis_norm",
          r'SIM_PATCHES:\s+normalized building visibility \(count=[1-9]\d*, reset=\d+\)'),
     ]
@@ -1329,6 +1398,14 @@ def evaluate_v1818_markers(
              r'\[DEMOLISH\]\s+immediate boundary drain bld=0x[0-9A-Fa-f]+ timer=[\d.]+ drained=1'),
             ("demolish_cancel_drain",
              r'\[DEMOLISH\]\s+cancel-demolish boundary drain bld=0x[0-9A-Fa-f]+ drained=1'),
+            ("smoke_heldframe_veh_verified",
+             r'\[SMOKE_HELDFRAME\]\s+vehId=-?\d+\s+cat=\d+\s+stops=\d+->\d+\s+drawn=\+\d+\s+clearPark=\+[1-9]\d*\s+refusals=0\s+fallbacks=0'),
+            ("smoke_bld_scrub_verified",
+             r'\[SMOKE_BLD_SCRUB\]\s+resCitBefore=[1-9]\d*\s+unfinProg=0\.[0-9]+\s+bothGone=1\s+scrubbedTotal=\d+'),
+            ("smoke_dlc_power_verified",
+             r'\[SMOKE_DLC_PWR\]\s+baseType20=1\s+blockedType200=1\s+segs=\d+->\d+->\d+\s+netHashInv=1'),
+            ("smoke_cat6_lshift_verified",
+             r'\[SMOKE_CAT6_LSHIFT\]\s+role=HOST\s+cat6Blds=[1-9]\d*\s+patchApplied=1\s+lshift=0x80\s+ticks=\d+->\d+\s+restored=1'),
         )
         for name, pat in host_gameplay_checks:
             if not re.search(pat, host_diag, re.MULTILINE):
@@ -1354,11 +1431,16 @@ def evaluate_v1818_markers(
             ("worker_relocate_under_constr_rejected", r'building under construction or demolishing'),
             ("demolish_idempotent_skip", r'\[DEMOLISH\]\s+idempotent_skip\s+bld=0x[0-9A-Fa-f]+'),
             ("save_load_verified_completed", r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b'),
+            ("save_load_phase_completed", r'\[SAVE_LOAD\]\s+phase=completed\b'),
         )
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
             for name, pat in tl_checks:
                 if not re.search(pat, tl_text, re.MULTILINE):
                     failures.append(f"{role} tesmioloader.log missing {name}")
+        if not re.search(r'\[SAVE_SYNC\]\s+step7_listen_ready\s+port=\d+', host_tl, re.MULTILINE):
+            failures.append("HOST tesmioloader.log missing save_sync_step7_listen_ready")
+        if not re.search(r'\[SAVE_SYNC\]\s+step7_ready_wait\s+waitedMs=\d+\s+signaled=1\b', client_tl, re.MULTILINE):
+            failures.append("CLIENT tesmioloader.log missing save_sync_step7_ready_wait")
         if profile == "full" and resync:
             if not re.search(
                 r'\[SMOKE_TOOLCO\]\s+role=CLIENT\s+phase=resync\b.*\bautoSearch=1->1\b.*\bok=1\b',
@@ -1382,6 +1464,12 @@ def evaluate_v1818_markers(
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
             if tl_text and not re.search(r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b', tl_text, re.MULTILINE):
                 failures.append(f"{role} tesmioloader.log missing save_load_verified_completed")
+            if tl_text and not re.search(r'\[SAVE_LOAD\]\s+phase=completed\b', tl_text, re.MULTILINE):
+                failures.append(f"{role} tesmioloader.log missing save_load_phase_completed")
+        if host_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_listen_ready\s+port=\d+', host_tl, re.MULTILINE):
+            failures.append("HOST tesmioloader.log missing save_sync_step7_listen_ready")
+        if client_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_ready_wait\s+waitedMs=\d+\s+signaled=1\b', client_tl, re.MULTILINE):
+            failures.append("CLIENT tesmioloader.log missing save_sync_step7_ready_wait")
         if reconnect_enabled:
             if not re.search(
                 r'\[SMOKE_TOOLCO\]\s+role=CLIENT\s+phase=reconnect\b.*\bok=1\b',
@@ -1631,7 +1719,7 @@ def evaluate_lockstep_net_gate(state: SmokeState, expect_disconnect: bool) -> Tu
                 f"(silenceMs={e['silence_ms']}, limitMs={e['limit_ms']}, mode={e['mode'] or 'unknown'})"
             )
     else:
-        expected_limit_for_mode = {"tcp": 10000, "gns": 20000, "legacy": 20000}
+        expected_limit_for_mode = {"tcp": 20000, "gns": 20000, "legacy": 20000}
         valid_diags = [
             e for e in diags
             if e["mode"] in expected_limit_for_mode and e["limit_ms"] == expected_limit_for_mode[e["mode"]]
@@ -1645,7 +1733,7 @@ def evaluate_lockstep_net_gate(state: SmokeState, expect_disconnect: bool) -> Tu
             )
             failures.append(
                 f"no [LOCKSTEP_NET] disconnect_diag with valid mode/limitMs "
-                f"(tcp->10000, gns|legacy->20000); observed=[{observed}]"
+                f"(tcp|gns|legacy->20000); observed=[{observed}]"
             )
 
     modes = sorted({e["mode"] for e in diags if e["mode"]}) or ["none"]
@@ -1868,6 +1956,10 @@ def required_steps_for_profile(
             ("CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST"),
             ("PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST"),
             ("PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST"),
+            ("HELDFRAME_VEH_CARGO_STOP_HOST", "HOST"),
+            ("ACTIVE_BLD_DEMOLISH_SCRUB_HOST", "HOST"),
+            ("DLC_POWER_HIGH_AND_BLOCK_HOST", "HOST"),
+            ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
         ])
     elif mode != 0:
         common.extend([
@@ -1917,6 +2009,10 @@ def required_steps_for_profile(
             ("CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST"),
             ("PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST"),
             ("PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST"),
+            ("HELDFRAME_VEH_CARGO_STOP_HOST", "HOST"),
+            ("ACTIVE_BLD_DEMOLISH_SCRUB_HOST", "HOST"),
+            ("DLC_POWER_HIGH_AND_BLOCK_HOST", "HOST"),
+            ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
         ])
         if mode != 0:
             common.extend([
@@ -2036,6 +2132,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lan-discovery", action="store_true", help="Connect CLIENT via real UDP LAN auto-discovery (REPUBLICMP_AUTO_JOIN=LAN)")
     parser.add_argument("--real-input", action="store_true", help="Send non-focus-stealing background Win32 PostMessageW input pulses")
     parser.add_argument("--foreground-ui", action="store_true", help="Opt-in: use SetForegroundWindow + SendInput (steals focus)")
+    parser.add_argument("--minimize", dest="minimize", action="store_true",
+                        help="Launch Host/Client minimized (SW_SHOWMINNOACTIVE) and suppress popups (default: ON)")
+    parser.add_argument("--no-minimize", "--foreground", dest="minimize", action="store_false",
+                        help="Opt-out of minimized launch (use SW_SHOWNOACTIVATE)")
+    parser.set_defaults(minimize=True)
     parser.add_argument("--strict-actions", action="store_true",
                         help="Fail on any SKIPPED step, missing required profile step, or missing [SMOKE_PARITY]")
     parser.add_argument("--strict-perf", action="store_true",
@@ -2165,6 +2266,7 @@ def perform_client_reconnect(
     logs: Dict[str, Path],
     offsets: Dict[str, int],
     partials: Dict[str, str],
+    minimize: bool = False,
 ) -> Tuple[Optional[PROCESS_INFORMATION], Optional[str]]:
     print("[RECONNECT] Closing CLIENT cleanly via WM_CLOSE ...", flush=True)
     post_wm_close_to_pid(client_pi.dwProcessId)
@@ -2208,7 +2310,12 @@ def perform_client_reconnect(
     time.sleep(4.0)
     reconn_env = dict(client_env)
     reconn_env["REPUBLICMP_SMOKE_RECONNECT_PHASE"] = "1"
-    new_pi = launch_game_process(client_dir / "SOVIET64.exe", client_dir, reconn_env)
+    new_pi = launch_game_process(
+        client_dir / "SOVIET64.exe", client_dir, reconn_env,
+        show_cmd=window_show_command(minimize),
+    )
+    if minimize:
+        minimize_process_windows(new_pi.dwProcessId)
     print(f"[RECONNECT] Relaunched CLIENT pid={new_pi.dwProcessId} (awaiting rejoin)...", flush=True)
     return new_pi, None
 
@@ -2609,7 +2716,7 @@ def _self_test_v1818_gates() -> None:
     # 6. test_v1818_markers_full_pass
     full_host_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 28 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35)",
+        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "ROAD_SYNC: saved drag guard (dragActive=1, activeMgrs=1, rejectedMgrs=0, primary=PEDESTRIAN)",
@@ -2624,61 +2731,108 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_ONEWAY] segType=1 dir=0->1->0 roads=14==14 autoSearch=1 demol=0",
         "[DEMOLISH] immediate boundary drain bld=0x12345678 timer=12.10 drained=1",
         "[DEMOLISH] cancel-demolish boundary drain bld=0x12345678 drained=1",
+        "[SMOKE_HELDFRAME] vehId=12 cat=1 stops=1->0 drawn=+4 clearPark=+2 refusals=0 fallbacks=0",
+        "[SMOKE_BLD_SCRUB] resCitBefore=8 unfinProg=0.25 bothGone=1 scrubbedTotal=3",
+        "[SMOKE_DLC_PWR] baseType20=1 blockedType200=1 segs=2->3->2 netHashInv=1",
+        "[SMOKE_CAT6_LSHIFT] role=HOST cat6Blds=4 patchApplied=1 lshift=0x80 ticks=675->685 restored=1",
     ])
     full_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 28 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35)",
+        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "SOFT_SYNC: active-path catch-up id=7 dist=72.0m -> step=30.0m (blended=1)",
         "[DEMOLISH] immediate boundary drain bld=0x87654321 timer=12.10 drained=1",
         "[DEMOLISH] cancel-demolish boundary drain bld=0x87654321 drained=1",
     ])
-    full_tl_lines = "\n".join([
+    common_tl_lines = [
         "republicmp  GAME CALL: invite_citizens skipped (not ready: progress=0.00 demol=0)",
         "republicmp  ROUTE: worker relocate (this PC): building under construction or demolishing",
         "republicmp  [DEMOLISH] idempotent_skip bld=0x12345678 at (10.00,20.00,30.00) category=14 (+0xEA8=1)",
         "republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=2100 ms, rearms=0)",
-    ])
-    assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines) == []
+        "republicmp  [SAVE_LOAD] phase=completed totalMs=2100 rearms=0",
+    ]
+    full_host_tl = "\n".join(common_tl_lines + ["republicmp  [SAVE_SYNC] step7_listen_ready port=5556"])
+    full_cli_tl = "\n".join(common_tl_lines + ["republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=42 signaled=1"])
+    assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl) == []
+
+    # 6b. UI_MIRROR_LINE_RE filtering blocks spoofed [UI     ] markers (SIM_PATCHES: 29 applied, step7, phase=completed)
+    spoof_host_diag = full_host_diag.replace(
+        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+    )
+    fails_spoof = evaluate_v1818_markers("full", False, spoof_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert fails_spoof and any("sim_patches_29_applied" in f for f in fails_spoof)
+
+    spoof_step7_host_tl = full_host_tl.replace(
+        "republicmp  [SAVE_SYNC] step7_listen_ready port=5556",
+        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] [SAVE_SYNC] step7_listen_ready port=5556",
+    )
+    fails_step7_h = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=spoof_step7_host_tl)
+    assert fails_step7_h and any("save_sync_step7_listen_ready" in f for f in fails_step7_h)
+
+    spoof_phase_cli_tl = full_cli_tl.replace(
+        "republicmp  [SAVE_LOAD] phase=completed totalMs=2100 rearms=0",
+        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] [SAVE_LOAD] phase=completed totalMs=2100 rearms=0",
+    )
+    fails_phase_c = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=spoof_phase_cli_tl, host_tl=full_host_tl)
+    assert fails_phase_c and any("save_load_phase_completed" in f for f in fails_phase_c)
+
+    no_step7_cli_tl = full_cli_tl.replace("signaled=1", "signaled=0")
+    fails_step7_c = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_step7_cli_tl, host_tl=full_host_tl)
+    assert fails_step7_c and any("save_sync_step7_ready_wait" in f for f in fails_step7_c)
+
+    # 6c. New v1.8.22 scenario diagnostic markers allow minimized drawn=+0 and reject missing/bad values
+    min_hf_host_diag = full_host_diag.replace("drawn=+4", "drawn=+0")
+    assert evaluate_v1818_markers("full", False, min_hf_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl) == []
+    for marker_sub, expected_key in (
+        ("clearPark=+2", "clearPark=+0"),
+        ("refusals=0", "refusals=1"),
+        ("bothGone=1", "bothGone=0"),
+        ("netHashInv=1", "netHashInv=0"),
+        ("patchApplied=1", "patchApplied=0"),
+    ):
+        bad_diag = full_host_diag.replace(marker_sub, expected_key)
+        fails_m = evaluate_v1818_markers("full", False, bad_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
+        assert fails_m, f"Expected failure when {marker_sub}->{expected_key}"
 
     # 7. test_v1818_markers_rejects_missing_catchup_or_sub50m
     sub50_cli = full_cli_diag.replace("dist=72.0m", "dist=32.0m")
-    fails_sub50 = evaluate_v1818_markers("full", False, full_host_diag, sub50_cli, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_sub50 = evaluate_v1818_markers("full", False, full_host_diag, sub50_cli, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_sub50 and any("soft_sync_active_path_catchup" in f for f in fails_sub50)
     no_catchup_cli = "\n".join(l for l in full_cli_diag.splitlines() if "active-path catch-up" not in l)
-    fails_no_cu = evaluate_v1818_markers("full", False, full_host_diag, no_catchup_cli, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_no_cu = evaluate_v1818_markers("full", False, full_host_diag, no_catchup_cli, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_no_cu and any("soft_sync_active_path_catchup" in f for f in fails_no_cu)
 
     # 8. test_v1818_markers_rejects_missing_vis_norm_or_disaster_skip
     no_vis_host = "\n".join(l for l in full_host_diag.splitlines() if "normalized building visibility" not in l)
-    fails_vis = evaluate_v1818_markers("full", False, no_vis_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_vis = evaluate_v1818_markers("full", False, no_vis_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_vis and any("sim_patches_vis_norm" in f for f in fails_vis)
     no_dis_host = "\n".join(l for l in full_host_diag.splitlines() if "DetDisasters skipped" not in l)
-    fails_dis = evaluate_v1818_markers("full", False, no_dis_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_dis = evaluate_v1818_markers("full", False, no_dis_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_dis and any("sim_patches_det_disasters_skip" in f for f in fails_dis)
 
     # 8b. test_v1818_markers_rejects_missing_render_world_f1_or_demolish_drain_or_wave2
     no_rw_host = full_host_diag.replace("render world 0x4A8D15, ", "")
-    fails_rw = evaluate_v1818_markers("full", False, no_rw_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_rw = evaluate_v1818_markers("full", False, no_rw_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_rw and any("sim_patches_install_hooks" in f for f in fails_rw)
     bad_f1_host = full_host_diag.replace("driftFixes=+1", "driftFixes=+0")
-    fails_f1 = evaluate_v1818_markers("full", False, bad_f1_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_f1 = evaluate_v1818_markers("full", False, bad_f1_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_f1 and any("smoke_f1_grid_snap_preserved" in f for f in fails_f1)
     bad_ow_host = full_host_diag.replace("demol=0", "demol=1")
-    fails_ow = evaluate_v1818_markers("full", False, bad_ow_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_ow = evaluate_v1818_markers("full", False, bad_ow_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_ow and any("smoke_oneway_twoway_verified" in f for f in fails_ow)
-    no_sl_tl = "\n".join(l for l in full_tl_lines.splitlines() if "WaitForLoadToFinish" not in l)
-    fails_sl = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_sl_tl, host_tl=full_tl_lines)
+    no_sl_tl = "\n".join(l for l in full_cli_tl.splitlines() if "WaitForLoadToFinish" not in l)
+    fails_sl = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_sl_tl, host_tl=full_host_tl)
     assert fails_sl and any("CLIENT tesmioloader.log missing save_load_verified_completed" in f for f in fails_sl)
     bad_drain_cli = full_cli_diag.replace("timer=12.10 drained=1", "timer=12.10 drained=0")
-    fails_drain = evaluate_v1818_markers("full", False, full_host_diag, bad_drain_cli, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_drain = evaluate_v1818_markers("full", False, full_host_diag, bad_drain_cli, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_drain and any("demolish_immediate_drain" in f for f in fails_drain)
-    no_idem_cli_tl = full_tl_lines.replace("idempotent_skip", "other")
-    fails_idem = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_idem_cli_tl, host_tl=full_tl_lines)
+    no_idem_cli_tl = full_cli_tl.replace("idempotent_skip", "other")
+    fails_idem = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_idem_cli_tl, host_tl=full_host_tl)
     assert fails_idem and any("CLIENT tesmioloader.log missing demolish_idempotent_skip" in f for f in fails_idem)
     no_cancel_host = full_host_diag.replace("cancel-demolish boundary drain", "other")
-    fails_cancel = evaluate_v1818_markers("full", False, no_cancel_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    fails_cancel = evaluate_v1818_markers("full", False, no_cancel_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_cancel and any("demolish_cancel_drain" in f for f in fails_cancel)
 
     # 9. test_required_steps_include_v1818_pillars
@@ -2697,6 +2851,10 @@ def _self_test_v1818_gates() -> None:
         ("PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST"),
         ("PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST"),
         ("ROAD_ONEWAY_TWOWAY_HOST", "HOST"),
+        ("HELDFRAME_VEH_CARGO_STOP_HOST", "HOST"),
+        ("ACTIVE_BLD_DEMOLISH_SCRUB_HOST", "HOST"),
+        ("DLC_POWER_HIGH_AND_BLOCK_HOST", "HOST"),
+        ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
     ):
         assert step in req_full, f"Missing {step} in full"
         assert step in req_one, f"Missing {step} in one_state"
@@ -2710,44 +2868,51 @@ def _self_test_v1818_gates() -> None:
     assert ("CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT") in req_full_resync
     assert ("CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT") in req_life_reconn
     resync_cli_diag = full_cli_diag + "\n[SMOKE_TOOLCO] role=CLIENT phase=resync gen=1 groups=10 offices=2 bytes=49 autoSearch=1->1 ok=1"
-    resync_cli_tl = full_tl_lines + "\n".join([
-        "",
+    resync_cli_tl = full_cli_tl + "\n" + "\n".join([
         "republicmp  CLIENT_SETTINGS: captured live client toolco.bin (groups=10 offices=2 bytes=49 fp=0123456789abcdef)",
         "republicmp  CLIENT_SETTINGS: restored client BuildMode, autoPopulate=0 & autoSearchOffices=1 after resync",
     ])
     assert evaluate_v1818_markers(
         "full", False, full_host_diag, resync_cli_diag,
-        client_tl=resync_cli_tl, host_tl=full_tl_lines, resync=True,
+        client_tl=resync_cli_tl, host_tl=full_host_tl, resync=True,
     ) == []
     bad_as_tl = resync_cli_tl.replace("autoSearchOffices=1 after resync", "autoSearchOffices=0 after resync")
     fails_as = evaluate_v1818_markers(
         "full", False, full_host_diag, resync_cli_diag,
-        client_tl=bad_as_tl, host_tl=full_tl_lines, resync=True,
+        client_tl=bad_as_tl, host_tl=full_host_tl, resync=True,
     )
     assert fails_as and any("client_settings_autosearch_restored" in f for f in fails_as)
 
     life_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 28 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35)",
+        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "[SMOKE_TOOLCO] role=CLIENT phase=reconnect gen=0 groups=10 offices=0 bytes=41 ok=1",
     ])
     life_cli_tl = "\n".join([
         "republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=2000 ms, rearms=0)",
+        "republicmp  [SAVE_LOAD] phase=completed totalMs=2000 rearms=0",
+        "republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=25 signaled=1",
         "republicmp  CLIENT_SETTINGS: captured live client toolco.bin (groups=10 offices=0 bytes=41 fp=0123456789abcdef)",
         "republicmp  CLIENT_SETTINGS: restored client toolco.bin from world cache on join (fp=0123456789abcdef)",
     ])
     assert evaluate_v1818_markers(
         "lifecycle", False, full_host_diag, life_cli_diag,
-        client_tl=life_cli_tl, host_tl=full_tl_lines, reconnect_enabled=True,
+        client_tl=life_cli_tl, host_tl=full_host_tl, reconnect_enabled=True,
     ) == []
     bad_cache_tl = life_cli_tl.replace("restored client toolco.bin from world cache on join", "removed host toolco.bin from incoming initial save")
     fails_cache = evaluate_v1818_markers(
         "lifecycle", False, full_host_diag, life_cli_diag,
-        client_tl=bad_cache_tl, host_tl=full_tl_lines, reconnect_enabled=True,
+        client_tl=bad_cache_tl, host_tl=full_host_tl, reconnect_enabled=True,
     )
     assert fails_cache and any("client_settings_toolco_cache_restored" in f for f in fails_cache)
+
+    # 11. HeldFrame heartbeat regex parses extended ClearParkSkipped field
+    m_hf_ext = HELDFRAME_RE.search(
+        "HeldFrame: InHeldDraw=0 | Beats=240 | TickDebt=0.050 | SubTickAlpha=0.400 | Drawn=180 | Fallbacks=0 | RestoreRefusals=0 | ClearParkSkipped=7"
+    )
+    assert m_hf_ext and int(m_hf_ext.group(4)) == 180 and int(m_hf_ext.group(5)) == 0 and int(m_hf_ext.group(6)) == 0
 
 
 def _self_test_lockstep_net_and_prev_crash_gates() -> None:
@@ -2777,8 +2942,8 @@ def _self_test_lockstep_net_and_prev_crash_gates() -> None:
     f_to, _ = evaluate_lockstep_net_gate(st_to, expect_disconnect=False)
     assert f_to and any("silence_timeout" in f for f in f_to), f"Expected silence_timeout FAIL, got {f_to}"
 
-    # 3. Reconnect pass: mode=gns limitMs=20000 -> PASS; mode=legacy limitMs=20000 -> PASS; mode=tcp limitMs=10000 -> PASS
-    for mode_str, lim in (("gns", 20000), ("legacy", 20000), ("tcp", 10000)):
+    # 3. Reconnect pass: mode=gns/legacy/tcp with limitMs=20000 -> PASS
+    for mode_str, lim in (("gns", 20000), ("legacy", 20000), ("tcp", 20000)):
         st_rec = SmokeState()
         rec_line = (
             f"[PLUGIN ] republicmp  [LOCKSTEP_NET] disconnect_diag role=HOST reason=conn_closed "
@@ -2788,24 +2953,25 @@ def _self_test_lockstep_net_and_prev_crash_gates() -> None:
         f_rec, s_rec = evaluate_lockstep_net_gate(st_rec, expect_disconnect=True)
         assert not f_rec and "Status=PASS" in s_rec, f"Expected reconnect PASS for {mode_str}/{lim}, got {f_rec}"
 
-    # 4. Reconnect pass: missing disconnect_diag -> FAIL; mismatched mode/limitMs -> FAIL
+    # 4. Reconnect pass: missing disconnect_diag -> FAIL; mismatched mode/limitMs (gns/10000 & tcp/10000) -> FAIL
     st_missing = SmokeState()
     assert process_log_chunk(
         st_missing, "HOST_DIAG", "HOST",
-        "[LOCKSTEP_NET] silence_warn role=HOST silenceMs=4000 limitMs=10000 mode=tcp peer=127.0.0.1:5555 soErr=0\n",
+        "[LOCKSTEP_NET] silence_warn role=HOST silenceMs=4000 limitMs=20000 mode=tcp peer=127.0.0.1:5555 soErr=0\n",
         True,
     ) is None
     f_miss, _ = evaluate_lockstep_net_gate(st_missing, expect_disconnect=True)
     assert f_miss and any("missing [LOCKSTEP_NET] disconnect_diag" in f for f in f_miss)
 
-    st_bad_lim = SmokeState()
-    assert process_log_chunk(
-        st_bad_lim, "HOST_DIAG", "HOST",
-        "[LOCKSTEP_NET] disconnect_diag role=HOST reason=conn_closed silenceMs=100 limitMs=10000 mode=gns ch=5555\n",
-        True,
-    ) is None
-    f_bl, _ = evaluate_lockstep_net_gate(st_bad_lim, expect_disconnect=True)
-    assert f_bl and any("valid mode/limitMs" in f for f in f_bl)
+    for bad_mode, bad_lim in (("gns", 10000), ("tcp", 10000)):
+        st_bad_lim = SmokeState()
+        assert process_log_chunk(
+            st_bad_lim, "HOST_DIAG", "HOST",
+            f"[LOCKSTEP_NET] disconnect_diag role=HOST reason=conn_closed silenceMs=100 limitMs={bad_lim} mode={bad_mode} ch=5555\n",
+            True,
+        ) is None
+        f_bl, _ = evaluate_lockstep_net_gate(st_bad_lim, expect_disconnect=True)
+        assert f_bl and any("valid mode/limitMs" in f for f in f_bl)
 
     # 5. Spurious PREV_CRASH / HOST_PREV_CRASH rejection (ignoring UI mirrors)
     for reason_txt in (
@@ -2831,6 +2997,38 @@ def _self_test_lockstep_net_and_prev_crash_gates() -> None:
                 assert not (d / fname).exists(), f"Expected stale marker removed: {d / fname}"
 
 
+def _self_test_minimized_mode() -> None:
+    assert SW_SHOWNOACTIVATE == 4
+    assert SW_SHOWMINNOACTIVE == 7
+    assert window_show_command(True) == SW_SHOWMINNOACTIVE
+    assert window_show_command(False) == SW_SHOWNOACTIVATE
+
+    parser = build_parser()
+    assert parser.parse_args([]).minimize is True
+    assert parser.parse_args(["--minimize"]).minimize is True
+    assert parser.parse_args(["--no-minimize"]).minimize is False
+    assert parser.parse_args(["--foreground"]).minimize is False
+    assert parser.parse_args(["--minimize", "--foreground"]).minimize is False
+
+    orig_find = globals()["find_hwnds_for_pid"]
+    orig_vis = user32.IsWindowVisible
+    orig_iconic = user32.IsIconic
+    orig_show_async = user32.ShowWindowAsync
+    calls: List[Tuple[int, int]] = []
+    try:
+        globals()["find_hwnds_for_pid"] = lambda _pid: [101, 102, 103]
+        user32.IsWindowVisible = lambda hwnd: hwnd in (101, 102)
+        user32.IsIconic = lambda hwnd: hwnd == 102
+        user32.ShowWindowAsync = lambda hwnd, cmd: calls.append((hwnd, cmd)) or 1
+        assert minimize_process_windows(9999) == 1
+        assert calls == [(101, SW_SHOWMINNOACTIVE)]
+    finally:
+        globals()["find_hwnds_for_pid"] = orig_find
+        user32.IsWindowVisible = orig_vis
+        user32.IsIconic = orig_iconic
+        user32.ShowWindowAsync = orig_show_async
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -2839,7 +3037,8 @@ def run_self_test() -> int:
         _self_test_delta_perf_and_shutdown()
         _self_test_v1818_gates()
         _self_test_lockstep_net_and_prev_crash_gates()
-    print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash & shutdown gate checks PASSED.", flush=True)
+        _self_test_minimized_mode()
+    print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash, minimized & shutdown gate checks PASSED.", flush=True)
     return 0
 
 
@@ -2855,6 +3054,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_self_test()
 
     actions_enabled = bool(args.actions or args.resync or args.profile != "quick")
+    minimize_windows = bool(args.minimize and not args.foreground_ui)
     effective_seed = args.seed if args.seed > 0 else (int(time.time()) & 0x7FFFFFFF)
     if args.resync_count > 1 and not args.resync:
         args.resync = True
@@ -2892,6 +3092,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"[INFO] Selected save: [{src_save_name}] (launch={launch_save_name}) | Profile={args.profile} | "
         f"Mode={args.mode if args.mode is not None else 'save'} | Seed={effective_seed} | "
         f"Poison={int(args.poison)} | RealInput={int(args.real_input)} | FgUI={int(args.foreground_ui)} | "
+        f"Minimize={int(minimize_windows)} | "
         f"LAN={int(args.lan_discovery)} | ReconnectAt={args.reconnect_at} | "
         f"Resync={int(args.resync)}x{args.resync_count if args.resync else 0} | Target=+{args.ticks} | Timeout={args.timeout}s",
         flush=True,
@@ -2967,6 +3168,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     input_driver: Optional[RealInputDriver] = None
     if args.real_input or args.foreground_ui:
         input_driver = RealInputDriver(state, effective_seed, args.foreground_ui)
+    min_watcher: Optional[MinimizedWindowWatcher] = None
+    if minimize_windows:
+        min_watcher = MinimizedWindowWatcher()
+        min_watcher.start()
     last_sample_time = t0
     failure_reason: Optional[str] = None
     dump_diag_tails = False
@@ -2974,10 +3179,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     stage_ctx = stage_conflict_probe_dlls(client_dir / "plugins") if args.conflict_probe else contextlib.nullcontext()
     with stage_ctx:
         try:
-            host_pi = launch_game_process(host_dir / "SOVIET64.exe", host_dir, host_env)
+            show_cmd = window_show_command(minimize_windows)
+            host_pi = launch_game_process(host_dir / "SOVIET64.exe", host_dir, host_env, show_cmd=show_cmd)
+            if min_watcher is not None:
+                min_watcher.set_pids(host_pi.dwProcessId, None)
             time.sleep(1.5)
-            client_pi = launch_game_process(client_dir / "SOVIET64.exe", client_dir, client_env)
+            client_pi = launch_game_process(client_dir / "SOVIET64.exe", client_dir, client_env, show_cmd=show_cmd)
             print(f"[PROC] Launched HOST pid={host_pi.dwProcessId} and CLIENT pid={client_pi.dwProcessId}", flush=True)
+            if min_watcher is not None:
+                min_watcher.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
             if input_driver is not None:
                 input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
                 input_driver.start()
@@ -3057,11 +3267,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     state.client_conflict_clean_seen = False
                     if input_driver is not None:
                         input_driver.set_pids(host_pi.dwProcessId, None)
-                    new_cli_pi, reconn_err = perform_client_reconnect(client_dir, client_pi, client_env, logs, offsets, partials)
+                    if min_watcher is not None:
+                        min_watcher.set_pids(host_pi.dwProcessId, None)
+                    new_cli_pi, reconn_err = perform_client_reconnect(
+                        client_dir, client_pi, client_env, logs, offsets, partials, minimize=minimize_windows
+                    )
                     client_pi = new_cli_pi
                     if reconn_err or client_pi is None:
                         failure_reason = reconn_err or "Reconnect failed to relaunch CLIENT"
                         break
+                    if min_watcher is not None:
+                        min_watcher.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
                     if input_driver is not None:
                         input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
                     state.last_progress_time = time.monotonic()
@@ -3232,6 +3448,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 dump_diag_tails = True
         finally:
+            if min_watcher is not None:
+                min_watcher.stop()
             if input_driver is not None:
                 input_driver.stop()
             if csv_file is not None:

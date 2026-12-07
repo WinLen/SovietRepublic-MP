@@ -31,11 +31,14 @@ void HeldFrame_StepBuildingAnimations(float fps);
 // Unit test harness for VehicleGuard Begin / End lifecycle
 bool HeldFrame_RunVehicleGuardForTest(BYTE* listAt, float alpha, void (*modifyFn)(void* ud) = nullptr, void* ud = nullptr);
 void HeldFrame_GetViewCacheSizesForTest(size_t* outView, size_t* outNear, size_t* outKept);
+void HeldFrame_TestClearParkBypass(bool guardActive);
+const char* HeldFrame_ClassifyQwordRefusalForTest(const BYTE* curBuf, const BYTE* beforeCopy, size_t off);
 
 struct HeldFrameDiagStats {
     unsigned long long heldFramesDrawn;
     unsigned long long guardFallbacks;
     unsigned long long restoreRefusals;
+    unsigned long long clearParkSkipped;
     unsigned trackedVehicles;
     unsigned lastTargetsCount;
     unsigned lastInterpolatedCount;

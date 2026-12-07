@@ -3735,8 +3735,58 @@ void RoadSync_CancelLocalDrag()
     }
 }
 
-bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName)
+static uint32_t ComputeRoadDlcRequiredMask(int typeId, const char* toolName, char* outDlcBuf, size_t outCap)
 {
+    uint32_t requiredDlcMask = 0;
+    if (outDlcBuf && outCap > 0) outDlcBuf[0] = '\0';
+
+    if (toolName && toolName[0]) {
+        char tok[16] = {};
+        if (SaveSync_ExtractDlcToken(toolName, tok, sizeof(tok))) {
+            requiredDlcMask = SaveSync_GetDlcMask(tok);
+            if (outDlcBuf) strncpy_s(outDlcBuf, outCap, tok, _TRUNCATE);
+        } else if (strstr(toolName, "dlc2") || strstr(toolName, "biome")) {
+            requiredDlcMask = (1u << 1);
+            if (outDlcBuf) strncpy_s(outDlcBuf, outCap, "DLC2", _TRUNCATE);
+        } else if (strstr(toolName, "dlc3") || strstr(toolName, "cobble") || strstr(toolName, "early")) {
+            requiredDlcMask = (1u << 2);
+            if (outDlcBuf) strncpy_s(outDlcBuf, outCap, "DLC3", _TRUNCATE);
+        } else if (strstr(toolName, "dlc4") || strstr(toolName, "world_map")) {
+            requiredDlcMask = (1u << 3);
+            if (outDlcBuf) strncpy_s(outDlcBuf, outCap, "DLC4", _TRUNCATE);
+        } else if (strstr(toolName, "dlc5") || strstr(toolName, "space_")) {
+            requiredDlcMask = (1u << 4);
+            if (outDlcBuf) strncpy_s(outDlcBuf, outCap, "DLC5", _TRUNCATE);
+        }
+    }
+
+    struct TypeRange {
+        int lo, hi;
+        uint32_t bit;
+        const char* label;
+    };
+    static const TypeRange kRanges[] = {
+        { 200, 300, (1u << 1), "DLC2" },
+        { 300, 400, (1u << 2), "DLC3" },
+        { 400, 500, (1u << 3), "DLC4" },
+        { 500, 600, (1u << 4), "DLC5" },
+    };
+    for (const TypeRange& r : kRanges) {
+        if (typeId >= r.lo && typeId < r.hi) {
+            requiredDlcMask |= r.bit;
+            if (outDlcBuf && !outDlcBuf[0]) strncpy_s(outDlcBuf, outCap, r.label, _TRUNCATE);
+            break;
+        }
+    }
+    return requiredDlcMask;
+}
+
+bool SaveSync_CheckRoadDlcAllowedEx(int category, int typeId, const char* toolName,
+                                    uint32_t* outCommonMask, uint32_t* outRequiredMask)
+{
+    if (outCommonMask) *outCommonMask = 0;
+    if (outRequiredMask) *outRequiredMask = 0;
+
     SessionState st = SaveSync_GetState();
     if (st == SESSION_IDLE && !Determinism_SessionRunning() && !IsDualTestbed())
         return true;
@@ -3746,48 +3796,10 @@ bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName
     if (hostMask == 0 && clientMask == 0 && !IsDualTestbed())
         return true;
 
-    uint32_t requiredDlcMask = 0;
     char dlcBuf[32] = {};
-
-    if (toolName && toolName[0]) {
-        char tok[16] = {};
-        if (SaveSync_ExtractDlcToken(toolName, tok, sizeof(tok))) {
-            requiredDlcMask = SaveSync_GetDlcMask(tok);
-            strncpy_s(dlcBuf, tok, _TRUNCATE);
-        } else if (strstr(toolName, "dlc2") || strstr(toolName, "mud") || strstr(toolName, "biome")) {
-            requiredDlcMask = (1u << 1);
-            strncpy_s(dlcBuf, "DLC2", _TRUNCATE);
-        } else if (strstr(toolName, "dlc3") || strstr(toolName, "cobble") || strstr(toolName, "early")) {
-            requiredDlcMask = (1u << 2);
-            strncpy_s(dlcBuf, "DLC3", _TRUNCATE);
-        } else if (strstr(toolName, "dlc4") || strstr(toolName, "world_map")) {
-            requiredDlcMask = (1u << 3);
-            strncpy_s(dlcBuf, "DLC4", _TRUNCATE);
-        } else if (strstr(toolName, "dlc5") || strstr(toolName, "space_")) {
-            requiredDlcMask = (1u << 4);
-            strncpy_s(dlcBuf, "DLC5", _TRUNCATE);
-        }
-    }
-
-    if (typeId >= 200 && typeId < 300) {
-        requiredDlcMask |= (1u << 1);
-        if (!dlcBuf[0]) strncpy_s(dlcBuf, "DLC2", _TRUNCATE);
-    } else if (typeId >= 300 && typeId < 400) {
-        requiredDlcMask |= (1u << 2);
-        if (!dlcBuf[0]) strncpy_s(dlcBuf, "DLC3", _TRUNCATE);
-    } else if (typeId >= 400 && typeId < 500) {
-        requiredDlcMask |= (1u << 3);
-        if (!dlcBuf[0]) strncpy_s(dlcBuf, "DLC4", _TRUNCATE);
-    } else if (typeId >= 500 && typeId < 600) {
-        requiredDlcMask |= (1u << 4);
-        if (!dlcBuf[0]) strncpy_s(dlcBuf, "DLC5", _TRUNCATE);
-    } else if (typeId == 20 || typeId == 21) {
-        requiredDlcMask |= (1u << 1);
-        if (!dlcBuf[0]) strncpy_s(dlcBuf, "DLC2", _TRUNCATE);
-    } else if (typeId == 30 || typeId == 31) {
-        requiredDlcMask |= (1u << 2);
-        if (!dlcBuf[0]) strncpy_s(dlcBuf, "DLC3", _TRUNCATE);
-    }
+    const uint32_t requiredDlcMask = ComputeRoadDlcRequiredMask(typeId, toolName, dlcBuf, sizeof(dlcBuf));
+    if (outCommonMask) *outCommonMask = commonMask;
+    if (outRequiredMask) *outRequiredMask = requiredDlcMask;
 
     if (requiredDlcMask != 0 && (commonMask & requiredDlcMask) != requiredDlcMask) {
         static ULONGLONG s_lastRoadDlcToast = 0;
@@ -3806,6 +3818,11 @@ bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName
         return false;
     }
     return true;
+}
+
+bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName)
+{
+    return SaveSync_CheckRoadDlcAllowedEx(category, typeId, toolName, nullptr, nullptr);
 }
 
 bool RoadSync_ApplyCommandSegment(const RoadSyncMsg& msg)

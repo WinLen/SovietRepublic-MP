@@ -1552,6 +1552,11 @@ bool Determinism_WorldLoading()
     return g_inLoadWorldCall || g_sessionLoadPending || GetProbeState() == PROBE_WAIT_LOAD;
 }
 
+bool Determinism_InLoadWorldCall(void)
+{
+    return g_inLoadWorldCall;
+}
+
 uint64_t Determinism_GetLoadStartedCount()
 {
     return g_loadStartedCount.load(std::memory_order_acquire);

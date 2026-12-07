@@ -54,5 +54,12 @@ struct VehicleSoftSyncDiagStats {
     unsigned long long bldStorageUpdated;
     float lastMaxDriftM;
     float allTimeMaxDriftM;
+    unsigned long long bldUpdated;
+    unsigned long long vehUpdated;
+    unsigned long long sweepsCompleted;
+    int lastSweepBatches;
+    int lastSweepPerTick;
+    int lastSweepTicks;
+    bool lastSweepHitCap;
 };
 void VehicleSoftSync_GetDiagStats(VehicleSoftSyncDiagStats* out);

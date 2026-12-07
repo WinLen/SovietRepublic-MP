@@ -22,7 +22,8 @@
 #include <string.h>
 #include <math.h>
 
-bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName = nullptr);
+bool SaveSync_CheckRoadDlcAllowedEx(int category, int typeId, const char* toolName,
+                                    uint32_t* outCommonMask, uint32_t* outRequiredMask);
 
 #pragma comment(lib, "User32.lib")
 
@@ -121,8 +122,14 @@ RoadCommitFn g_origRoadCommit = nullptr;
 #define MGR_SEGMENTS_END_OFFSET 0x2b8
 #endif
 
-// Demolish/cancel tools use type ids >= 100 (e.g. road_destroy).
+// Demolish/cancel tools use type ids in [100..199] (e.g. road_destroy=100) or -20; 200..599 are DLC build types.
 #define TOOL_TYPE_DEMOLISH_MIN 100
+#define TOOL_TYPE_DEMOLISH_MAX 199
+
+static bool IsDemolishTypeId(int typeId)
+{
+    return (typeId >= TOOL_TYPE_DEMOLISH_MIN && typeId <= TOOL_TYPE_DEMOLISH_MAX) || typeId == -20;
+}
 
 static __int64 GetPlacementManagerThisPtr()
 {
@@ -336,7 +343,7 @@ bool LocalBuilds_FillUpgrade(__int64 manager, int category, RoadSyncUpgradeMsg& 
     m.newType = *(int*)(manager + MGR_TYPE_OFFSET);
     m.newVariant = *(int*)(manager + MGR_VARIANT_OFFSET);
     m.flag5c4 = *(int*)(manager + MGR_FLAG_5C4_OFFSET);
-    if (m.newType >= TOOL_TYPE_DEMOLISH_MIN) return false;
+    if (IsDemolishTypeId(m.newType)) return false;
     int dirFlag = *(int*)(manager + MGR_UPG_DIR_OFFSET);
 
     if (*(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) == 0) {
@@ -419,7 +426,7 @@ static bool FillSegment(__int64 manager, int category, RoadSyncSegment& seg)
         g_commitSkip.attached[1] = *(unsigned char*)(manager + 0x749);
         return false;
     }
-    if (type >= TOOL_TYPE_DEMOLISH_MIN) {
+    if (IsDemolishTypeId(type)) {
         NoteCommitSkip(category, "demolish tool (not synced)", count, valid, type);
         return false;
     }
@@ -496,6 +503,50 @@ bool LocalBuilds_IsDemolishToolName(const char* toolName)
            strstr(toolName, "_destroy") != nullptr || strncmp(toolName, "erase_", 6) == 0;
 }
 
+static bool ReadActiveToolName(__int64 thisPtr, char* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return false;
+    outBuf[0] = '\0';
+    void* ptr = nullptr;
+    if (!thisPtr || !SafeReadPod((const void*)(thisPtr + ACTIVE_TOOL_OFFSET), &ptr) || !ptr)
+        return false;
+    return SafeReadStr(ptr, outBuf, outCap);
+}
+
+static int CategoryFromToolName(const char* tool)
+{
+    if (!tool || !tool[0]) return -1;
+    static const struct {
+        const char* prefix;
+        int category;
+    } kPrefixes[] = {
+        { "second_road_", ROAD_SYNC_CATEGORY_SECOND_ROAD },
+        { "road_", ROAD_SYNC_CATEGORY_ROAD },
+        { "bridge_", ROAD_SYNC_CATEGORY_ROAD },
+        { "tunnel_", ROAD_SYNC_CATEGORY_ROAD },
+        { "pipe_", ROAD_SYNC_CATEGORY_PIPE },
+        { "waterpipe_", ROAD_SYNC_CATEGORY_WATERPIPE },
+        { "sewage", ROAD_SYNC_CATEGORY_WATERPIPE },
+        { "heating_pipe", ROAD_SYNC_CATEGORY_HEATPIPE },
+        { "rail_", ROAD_SYNC_CATEGORY_RAIL },
+        { "pedestrian", ROAD_SYNC_CATEGORY_PEDESTRIAN },
+        { "fence_", ROAD_SYNC_CATEGORY_FENCE },
+        { "eletric_high", ROAD_SYNC_CATEGORY_POWER_HIGH },
+        { "eletric_uhigh", ROAD_SYNC_CATEGORY_POWER_HIGH },
+        { "eletric_low", ROAD_SYNC_CATEGORY_POWER_LOW },
+        { "eletric_ulow", ROAD_SYNC_CATEGORY_POWER_LOW },
+        { "conveyor", ROAD_SYNC_CATEGORY_CONVEYOR },
+        { "create_cableway", ROAD_SYNC_CATEGORY_CABLEWAY },
+        { "create_airroad", ROAD_SYNC_CATEGORY_AIRROAD },
+        { "factoryconnection", ROAD_SYNC_CATEGORY_FACTORYCONN },
+    };
+    for (const auto& entry : kPrefixes) {
+        if (strncmp(tool, entry.prefix, strlen(entry.prefix)) == 0)
+            return entry.category;
+    }
+    return -1;
+}
+
 // terrain_demolish and category *_cancel tools work through the path managers'
 // upgrade/demolish branch (manager+0x528 >= 100 or == -20); they are recognised
 // by the manager type or active tool and sent as RoadSyncDemolishMsg.
@@ -504,14 +555,45 @@ static bool IsDemolishToolActive(__int64 manager = 0)
     __try {
         if (manager) {
             int mtype = *(int*)(manager + MGR_TYPE_OFFSET);
-            if (mtype >= TOOL_TYPE_DEMOLISH_MIN || mtype == -20) return true;
+            if (IsDemolishTypeId(mtype)) return true;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     char tool[64];
-    if (!SafeReadStr(*(void**)(GetPlacementManagerThisPtr() + ACTIVE_TOOL_OFFSET), tool, sizeof(tool)))
+    if (!ReadActiveToolName(GetPlacementManagerThisPtr(), tool, sizeof(tool)))
         return false;
     return LocalBuilds_IsDemolishToolName(tool);
+}
+
+static bool CheckAndLogRoadDlcBlocked(int category, int typeId, const char* toolName)
+{
+    uint32_t commonMask = 0, reqMask = 0;
+    if (SaveSync_CheckRoadDlcAllowedEx(category, typeId, toolName, &commonMask, &reqMask)) {
+        return false;
+    }
+    static ULONGLONG s_lastDlcLogMs = 0;
+    static int s_lastDlcLogCat = -1;
+    static int s_lastDlcLogType = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastDlcLogMs == 0 || s_lastDlcLogCat != category || s_lastDlcLogType != typeId ||
+        (now - s_lastDlcLogMs) >= 1000ULL) {
+        s_lastDlcLogMs = now;
+        s_lastDlcLogCat = category;
+        s_lastDlcLogType = typeId;
+        Logf("republicmp  [LOCAL_BUILDS] dlc_block cat=%d typeId=%d tool=%s common=0x%02X req=0x%02X rolledBack=1",
+             category, typeId, (toolName && toolName[0]) ? toolName : "-", commonMask, reqMask);
+    }
+    return true;
+}
+
+static bool ShouldBlockRoadCommitByDlc(__int64 manager, int category)
+{
+    if (category < 0 || !manager || IsDemolishToolActive(manager)) return false;
+    int typeId = 0;
+    if (!SafeReadPod((const void*)(manager + MGR_TYPE_OFFSET), &typeId)) return false;
+    char tool[128];
+    ReadActiveToolName(GetPlacementManagerThisPtr(), tool, sizeof(tool));
+    return CheckAndLogRoadDlcBlocked(category, typeId, tool[0] ? tool : nullptr);
 }
 
 static int g_demolishCategory = -1;
@@ -862,8 +944,9 @@ static void SubmitUpgradeCommandChunks(__int64 manager, int category)
     int totalPieces = 0;
     RoadSyncUpgradeMsg m = {};
     if (!LocalBuilds_FillUpgrade(manager, category, m, 0, &totalPieces)) return;
-    const char* tool = *(const char**)(GetPlacementManagerThisPtr() + ACTIVE_TOOL_OFFSET);
-    if (!SaveSync_CheckRoadDlcAllowed(m.category, m.newType, tool)) return;
+    char tool[128];
+    ReadActiveToolName(GetPlacementManagerThisPtr(), tool, sizeof(tool));
+    if (CheckAndLogRoadDlcBlocked(m.category, m.newType, tool[0] ? tool : nullptr)) return;
     const char* upgDesc = Tr("модернизация дороги/сети", "road/network upgrade");
     if (!TwoStates_CheckBuildAllowed(m.pieces[0].segStart[0], m.pieces[0].segStart[2], upgDesc) ||
         !TwoStates_CheckBuildAllowed(m.pieces[0].segEnd[0], m.pieces[0].segEnd[2], upgDesc))
@@ -965,8 +1048,9 @@ static bool TakeCommitAsCommand(__int64 manager, int category)
         }
         memset(&g_commandSegment, 0, sizeof(g_commandSegment));
         if (FillSegment(manager, category, g_commandSegment.seg)) {
-            const char* tool = *(const char**)(GetPlacementManagerThisPtr() + ACTIVE_TOOL_OFFSET);
-            if (!SaveSync_CheckRoadDlcAllowed(g_commandSegment.seg.category, g_commandSegment.seg.typeId, tool)) {
+            char tool[128];
+            ReadActiveToolName(GetPlacementManagerThisPtr(), tool, sizeof(tool));
+            if (CheckAndLogRoadDlcBlocked(g_commandSegment.seg.category, g_commandSegment.seg.typeId, tool[0] ? tool : nullptr)) {
                 RoadSync_ClearCategoryPreview(category);
                 return true;
             }
@@ -1010,6 +1094,12 @@ void HookedRoadCommit(__int64 manager,
     }
     uintptr_t retRva = (uintptr_t)_ReturnAddress() - (uintptr_t)g_exeBase;
     bool fromToolWrapper = (retRva >= 0x3CB060 && retRva < 0x3F70D0);
+    if (category >= 0 && p2 == 0 && fromToolWrapper && !RoadSync_IsApplyingSegment() &&
+        !DemolishHook_InDemolish() && InterlockedCompareExchange(&g_buildingPlacementDepth, 0, 0) == 0 &&
+        ShouldBlockRoadCommitByDlc(manager, category)) {
+        RoadSync_ClearCategoryPreview(category);
+        return;
+    }
     if (category >= 0 && p2 == 0 && p3 == 0 && fromToolWrapper && Commands_TakeUi() && !RoadSync_IsApplyingSegment() &&
         !DemolishHook_InDemolish() && InterlockedCompareExchange(&g_buildingPlacementDepth, 0, 0) == 0) {
         if (Determinism_InStepFrame()) {
@@ -1050,10 +1140,11 @@ void HookedRoadCommit(__int64 manager,
                     float cx = *(float*)(thisPtr + CURSOR_X_OFFSET);
                     float cz = *(float*)(thisPtr + CURSOR_Z_OFFSET);
                     int typeId = *(int*)(manager + MGR_TYPE_OFFSET);
-                    const char* tool = *(const char**)(thisPtr + ACTIVE_TOOL_OFFSET);
+                    char tool[128];
+                    ReadActiveToolName(thisPtr, tool, sizeof(tool));
                     if (IsDemolishToolActive(manager)) {
                         allowed = TwoStates_CheckDemolishAllowed(cx, cz, Tr("снос инфраструктуры", "infrastructure demolition"));
-                    } else if (!SaveSync_CheckRoadDlcAllowed(category, typeId, tool)) {
+                    } else if (CheckAndLogRoadDlcBlocked(category, typeId, tool[0] ? tool : nullptr)) {
                         allowed = false;
                     } else {
                         allowed = TwoStates_CheckBuildAllowed(cx, cz, Tr("строительство дороги/сети", "road/network construction"));
@@ -1217,6 +1308,23 @@ void LocalBuilds_Tick()
         g_toolDragActive = *(char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_toolDragActive = false;
+    }
+
+    if (g_toolDragActive && !RoadSync_IsApplyingSegment() &&
+        (SaveSync_GetState() != SESSION_IDLE || Determinism_SessionRunning() || IsDualTestbed())) {
+        char tool[128];
+        if (ReadActiveToolName(thisPtr, tool, sizeof(tool)) && !LocalBuilds_IsDemolishToolName(tool)) {
+            int activeCat = CategoryFromToolName(tool);
+            if (activeCat >= 0) {
+                const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(activeCat);
+                __int64 manager = 0;
+                if (info && SafeReadPod((const void*)(thisPtr + info->managerOffset), &manager) &&
+                    IsPointerLikeX64((uint64_t)manager) && ShouldBlockRoadCommitByDlc(manager, activeCat)) {
+                    RoadSync_ClearCategoryPreview(activeCat);
+                    g_toolDragActive = false;
+                }
+            }
+        }
     }
 
     FlushCommitCaptures();

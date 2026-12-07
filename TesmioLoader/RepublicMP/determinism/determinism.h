@@ -145,6 +145,8 @@ bool Determinism_BeginSession(bool host);
 bool Determinism_SessionRunning();
 // A world load for the layer is pending (a session's or the probe's).
 bool Determinism_WorldLoading();
+// True strictly while HookedLoadWorld / InitGameWorld is actively executing on the game thread.
+bool Determinism_InLoadWorldCall(void);
 // Monotonic atomic counters incremented on entry and completion of HookedLoadWorld.
 uint64_t Determinism_GetLoadStartedCount();
 uint64_t Determinism_GetLoadCompletedCount();

@@ -112,7 +112,8 @@ static bool IsTransientUtilityResource(const char* name)
 // Resource entries {Resource*, amount, x} of one vector: order-independent,
 // zero-slot-invariant, quantized names and amounts (eliminates -0.0f / 1 ULP noise).
 static int MixEntries(unsigned long long& h, BYTE* vec, double& total,
-                      bool skipTransientUtilities = false, int* outUtilSkipped = nullptr)
+                      bool skipTransientUtilities = false, int* outUtilSkipped = nullptr,
+                      double quantScale = 10000.0, float deadband = 1e-4f)
 {
     long long n = Count(vec, ENTRY_SIZE);
     if (n > MAX_ENTRIES) n = MAX_ENTRIES;
@@ -129,8 +130,8 @@ static int MixEntries(unsigned long long& h, BYTE* vec, double& total,
         float amount = *(float*)(e + ENTRY_AMOUNT_OFFSET);
         if (!isfinite(amount)) continue;
         total += amount;
-        if (fabsf(amount) <= 1e-4f) continue;
-        double scaled = (double)amount * 10000.0;
+        if (fabsf(amount) <= deadband) continue;
+        double scaled = (double)amount * quantScale;
         if (scaled > 9.0e15) scaled = 9.0e15;
         else if (scaled < -9.0e15) scaled = -9.0e15;
         long long qAmt = llround(scaled);
@@ -149,6 +150,12 @@ static int MixEntries(unsigned long long& h, BYTE* vec, double& total,
     return activeCount;
 }
 
+static void MixBuildingProgress(unsigned long long& h, float prog)
+{
+    MixInt(h, (isfinite(prog) && prog >= 1.0f) ? 1 : 0);
+    MixQuantizedFloatScale(h, prog, 100.0, 1e-4f);
+}
+
 static void HashConstructions(BYTE* w, StateSummary* out)
 {
     long long nc = Count(w + WORLD_CONSTRUCTIONS_OFFSET, 8);
@@ -161,7 +168,7 @@ static void HashConstructions(BYTE* w, StateSummary* out)
         BYTE* b = cl[i];
         if (!b) { MixInt(out->hashConstructions, -1); continue; }
         MixInt(out->hashConstructions, *(int*)(b + BLD_INDEX_OFFSET));
-        MixFloat(out->hashConstructions, *(float*)(b + BLD_PROGRESS_OFFSET));
+        MixBuildingProgress(out->hashConstructions, *(float*)(b + BLD_PROGRESS_OFFSET));
         MixInt(out->hashConstructions, (int)Count(b + BLD_WORKERS_OFFSET, 8));
         BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
         long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
@@ -507,19 +514,19 @@ bool StateHash_Compute(StateSummary* out)
                 BYTE* b = bl[i];
                 if (!b) { MixInt(out->hashBuildings, -1); continue; }
                 MixInt(out->hashBuildings, *(int*)(b + BLD_INDEX_OFFSET));
-                MixFloat(out->hashBuildings, *(float*)(b + BLD_PROGRESS_OFFSET));
+                MixBuildingProgress(out->hashBuildings, *(float*)(b + BLD_PROGRESS_OFFSET));
                 MixInt(out->hashBuildings, (int)(*(const unsigned char*)(b + BLD_IS_DEMOLITION_SITE_OFFSET)));
                 MixInt(out->hashBuildings, *(const int*)(b + BLD_GET_CITIZENS_OFFSET));
                 Mix(out->hashBuildings, b + BLD_MOVEIN_RESTRICTIONS_OFFSET, 8u);
                 float produced = *(float*)(b + BLD_PRODUCED_OFFSET);
-                MixFloat(out->hashBuildings, produced);
+                MixQuantizedFloatScale(out->hashBuildings, produced, 100.0, 1e-4f);
                 out->productionTotal += produced;
                 MixInt(out->hashBuildings, (int)Count(b + BLD_WORKERS_OFFSET, 8));
                 BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
                 long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
                 if (ns > 64) ns = 64;
                 for (long long s = 0; s < ns; s++)
-                    MixEntries(out->hashBuildings, slots + s * BLD_STORAGE_SLOT_SIZE, out->storageTotal, true, &utilSkipped);
+                    MixEntries(out->hashBuildings, slots + s * BLD_STORAGE_SLOT_SIZE, out->storageTotal, true, &utilSkipped, 100.0, 1e-3f);
             }
 
             HashConstructions(w, out);
@@ -875,11 +882,13 @@ static bool ReadDesyncBldRow(BYTE* w, int listOff, long long idx, DesyncBldInfo*
             size_t storPos = 0;
             int storShown = 0;
             if (slots && IsPointerLikeX64((uint64_t)(uintptr_t)slots)) {
-                const bool skipTransient = (listOff == WORLD_BUILDINGS_OFFSET);
+                const bool isLiveBldList = (listOff == WORLD_BUILDINGS_OFFSET);
+                const double storScale = isLiveBldList ? 100.0 : 10000.0;
+                const float storDeadband = isLiveBldList ? 1e-3f : 1e-4f;
                 for (long long s = 0; s < ns; s++) {
                     BYTE* slotVec = slots + s * BLD_STORAGE_SLOT_SIZE;
                     out->hashedStorageCount += MixEntries(out->storageHash, slotVec, out->storageSum,
-                                                          skipTransient, &out->utilSkipped);
+                                                          isLiveBldList, &out->utilSkipped, storScale, storDeadband);
                     AppendStorageEntries(slotVec, out->storDetail, sizeof(out->storDetail),
                                          storPos, storShown, 8, true);
                 }
@@ -984,6 +993,23 @@ struct DesyncBldBucketAcc {
     long long startIdx;
     int count;
     int active;
+    long long wrkSum;
+    int inProgressCnt;
+    double prodSum;
+    int omittedInBucket;
+    unsigned long long storH;
+    unsigned long long progH;
+    double storSum;
+};
+
+struct DesyncBldTailBucket {
+    long long startIdx;
+    long long endIdx;
+    int omitted;
+    int active;
+    long long wrkSum;
+    int inProgressCnt;
+    double prodSum;
     unsigned long long storH;
     unsigned long long progH;
     double storSum;
@@ -995,7 +1021,8 @@ static bool IsInertDesyncBld(const DesyncBldInfo& info)
            info.progress >= 0.9999f && info.produced == 0.0f && info.workers == 0;
 }
 
-static void MixDesyncBldBucket(DesyncBldBucketAcc* acc, long long idx, bool valid, const DesyncBldInfo& info)
+static void MixDesyncBldBucket(DesyncBldBucketAcc* acc, long long idx, bool valid,
+                               const DesyncBldInfo& info, bool isLiveBldList)
 {
     MixInt(acc->storH, static_cast<int>(idx));
     MixInt(acc->progH, static_cast<int>(idx));
@@ -1005,6 +1032,13 @@ static void MixDesyncBldBucket(DesyncBldBucketAcc* acc, long long idx, bool vali
         return;
     }
     ++acc->count;
+    acc->wrkSum += info.workers;
+    if (isfinite(info.progress) && info.progress < 0.9999f) {
+        ++acc->inProgressCnt;
+    }
+    if (isfinite(info.produced)) {
+        acc->prodSum += static_cast<double>(info.produced);
+    }
     MixInt(acc->storH, info.id);
     Mix(acc->storH, &info.storageHash, sizeof(info.storageHash));
     if (isfinite(info.storageSum)) {
@@ -1012,9 +1046,32 @@ static void MixDesyncBldBucket(DesyncBldBucketAcc* acc, long long idx, bool vali
     }
     MixInt(acc->progH, info.id);
     MixInt(acc->progH, info.category);
-    MixQuantizedFloat(acc->progH, info.progress);
-    MixQuantizedFloat(acc->progH, info.produced);
+    if (isLiveBldList) {
+        MixBuildingProgress(acc->progH, info.progress);
+        MixQuantizedFloatScale(acc->progH, info.produced, 100.0, 1e-4f);
+    } else {
+        MixQuantizedFloat(acc->progH, info.progress);
+        MixQuantizedFloat(acc->progH, info.produced);
+    }
     MixInt(acc->progH, static_cast<int>(info.workers));
+}
+
+static void EmitDesyncBldTailBuckets(const char* tag, unsigned long long tick,
+                                     const DesyncBldTailBucket* tails, int tailCount,
+                                     int tailTotal, int omittedActive)
+{
+    if (omittedActive <= 0 || tailCount <= 0) return;
+    for (int tb = 0; tb < tailCount; ++tb) {
+        const DesyncBldTailBucket& t = tails[tb];
+        Logf("republicmp  DESYNC_DUMP[%s_tail] t=%llu range=%lld..%lld omitted=%d active=%d wrkSum=%lld inProgressCnt=%d prodSum=%.2f storH=%016llX progH=%016llX storSum=%.3f",
+             tag, tick, t.startIdx, t.endIdx, t.omitted, t.active,
+             t.wrkSum, t.inProgressCnt, t.prodSum,
+             t.storH, t.progH, t.storSum);
+    }
+    if (tailTotal > tailCount) {
+        Logf("republicmp  DESYNC_DUMP[%s_tail_sum] t=%llu shown=%d totalBuckets=%d omittedActive=%d",
+             tag, tick, tailCount, tailTotal, omittedActive);
+    }
 }
 
 static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* tag,
@@ -1024,6 +1081,7 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
     if (n <= 0) return;
     static constexpr long long kBucketSize = 128;
     static constexpr int kStorageOverflowCap = 128;
+    static constexpr int kTailBucketCap = 24;
     const unsigned long long seed = 0xcbf29ce484222325ull;
     const bool allowSkipInert = onlyActive && (n > kBucketSize);
     const bool emitBuckets = (n > kBucketSize);
@@ -1033,13 +1091,16 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
     int inertSkipped = 0;
     int utilSkipped = 0;
     unsigned long long inertH = seed;
-    DesyncBldBucketAcc bucket = { 0, 0, 0, seed, seed, 0.0 };
+    DesyncBldBucketAcc bucket = { 0, 0, 0, 0, 0, 0.0, 0, seed, seed, 0.0 };
+    DesyncBldTailBucket tailBuckets[kTailBucketCap] = {};
+    int tailCount = 0;
+    int tailTotal = 0;
 
     for (long long i = 0; i < n; i++) {
         DesyncBldInfo info = {};
         const bool valid = ReadDesyncBldRow(w, listOff, i, &info);
         if (emitBuckets) {
-            MixDesyncBldBucket(&bucket, i, valid, info);
+            MixDesyncBldBucket(&bucket, i, valid, info, listOff == WORLD_BUILDINGS_OFFSET);
         }
         if (valid) {
             utilSkipped += info.utilSkipped;
@@ -1061,18 +1122,31 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
                     if (priorityStorage) ++storageOverflow;
                 } else {
                     ++omittedActive;
+                    ++bucket.omittedInBucket;
                 }
             }
         }
         if (emitBuckets && (i == n - 1 || (i - bucket.startIdx + 1) >= kBucketSize)) {
-            Logf("republicmp  DESYNC_DUMP[%s_bucket] t=%llu range=%lld..%lld n=%d active=%d storH=%016llX progH=%016llX storSum=%.3f",
+            Logf("republicmp  DESYNC_DUMP[%s_bucket] t=%llu range=%lld..%lld n=%d active=%d wrkSum=%lld inProgressCnt=%d prodSum=%.2f storH=%016llX progH=%016llX storSum=%.3f",
                  tag, tick, bucket.startIdx, i, bucket.count, bucket.active,
+                 bucket.wrkSum, bucket.inProgressCnt, bucket.prodSum,
                  bucket.storH, bucket.progH, bucket.storSum);
-            bucket = { i + 1, 0, 0, seed, seed, 0.0 };
+            if (bucket.omittedInBucket > 0) {
+                ++tailTotal;
+                if (tailCount < kTailBucketCap) {
+                    tailBuckets[tailCount++] = {
+                        bucket.startIdx, i, bucket.omittedInBucket, bucket.active,
+                        bucket.wrkSum, bucket.inProgressCnt, bucket.prodSum,
+                        bucket.storH, bucket.progH, bucket.storSum
+                    };
+                }
+            }
+            bucket = { i + 1, 0, 0, 0, 0, 0.0, 0, seed, seed, 0.0 };
         }
     }
     Logf("republicmp  DESYNC_DUMP[%s_sum] t=%llu total=%lld dumped=%d inertSkipped=%d inertH=%016llX omittedActive=%d liveTick=%llu utilSkipped=%d",
          tag, tick, n, dumped, inertSkipped, inertH, omittedActive, Determinism_StepCount(), utilSkipped);
+    EmitDesyncBldTailBuckets(tag, tick, tailBuckets, tailCount, tailTotal, omittedActive);
 }
 
 static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
@@ -1318,6 +1392,99 @@ static void LogDesyncSpace(BYTE* w, unsigned long long tick)
     }
 }
 
+static void MixNetworkEndpointPos(const BYTE* seg, unsigned nodeOff, unsigned long long& h)
+{
+    const BYTE* node = nullptr;
+    if (!SafeReadPod(seg + nodeOff, &node) || !node || !IsPointerLikeX64((uint64_t)(uintptr_t)node)) {
+        MixInt(h, -1);
+        return;
+    }
+    float pos[3] = {};
+    if (!SafeMemcpyPod(pos, node + 4, sizeof(pos))) {
+        MixInt(h, -1);
+        return;
+    }
+    MixQuantizedCoord01(h, pos[0]);
+    MixQuantizedCoord01(h, pos[1]);
+    MixQuantizedCoord01(h, pos[2]);
+}
+
+static void HashNetworkMgrSegRange(BYTE** segList, long long start, long long end, unsigned long long& h)
+{
+    for (long long s = start; s < end; ++s) {
+        MixInt(h, static_cast<int>(s));
+        BYTE* seg = nullptr;
+        if (!SafeReadPod(segList + s, &seg) || !seg ||
+            !IsPointerLikeX64((uint64_t)(uintptr_t)seg)) {
+            MixInt(h, -1);
+            continue;
+        }
+        int segType = -1;
+        int segDir = -1;
+        (void)SafeReadPod(seg + SEG_TYPE_OFFSET, &segType);
+        (void)SafeReadPod(seg + SEG_DIRECTION_OFFSET, &segDir);
+        MixInt(h, segType);
+        MixInt(h, segDir);
+        MixNetworkEndpointPos(seg, 0x20u, h);
+        MixNetworkEndpointPos(seg, 0x28u, h);
+    }
+}
+
+static bool ReadNetworkBucketHash(BYTE* mgr, bool isSeg, long long start, long long end,
+                                  unsigned long long* outH, int* outCount)
+{
+    if (!mgr || !outH || !outCount || start < 0 || end <= start) return false;
+    *outH = 0xcbf29ce484222325ull;
+    *outCount = static_cast<int>(end - start);
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const unsigned vecOff = isSeg ? MGR_SEGMENTS_BEGIN_OFFSET : NET_NODES_OFFSET;
+        BYTE** list = nullptr;
+        if (SafeReadPod(mgr + vecOff, &list) && list && IsPointerLikeX64((uint64_t)(uintptr_t)list)) {
+            if (isSeg) {
+                HashNetworkMgrSegRange(list, start, end, *outH);
+            } else {
+                HashNetworkMgrNodeRange(list, start, end, *outH);
+            }
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void EmitNetworkKindBuckets(BYTE* mgr, const char* netName, bool isSeg, long long total,
+                                   unsigned long long tick)
+{
+    if (!mgr || total <= 0) return;
+    static constexpr long long kNetBucketSize = 64;
+    static constexpr long long kMaxBucketsPerKind = 16;
+    const long long totalBuckets = (total + kNetBucketSize - 1) / kNetBucketSize;
+    const char* kind = isSeg ? "seg" : "node";
+
+    for (long long b = 0; b < totalBuckets; ++b) {
+        if (totalBuckets > kMaxBucketsPerKind && b >= 8 && b < totalBuckets - 8) {
+            if (b == 8) {
+                Logf("republicmp  DESYNC_DUMP[net_bucket_skip] t=%llu net=%s kind=%s skippedBuckets=%lld total=%lld",
+                     tick, netName, kind, totalBuckets - kMaxBucketsPerKind, total);
+            }
+            continue;
+        }
+        const long long start = b * kNetBucketSize;
+        long long end = start + kNetBucketSize;
+        if (end > total) end = total;
+        unsigned long long h = 0;
+        int n = 0;
+        if (ReadNetworkBucketHash(mgr, isSeg, start, end, &h, &n)) {
+            Logf("republicmp  DESYNC_DUMP[net_bucket] t=%llu net=%s kind=%s range=%lld..%lld n=%d h=%016llX",
+                 tick, netName, kind, start, end - 1, n, h);
+        }
+    }
+}
+
 static void LogDesyncNetworks(BYTE* w, unsigned long long tick)
 {
     for (int i = 0; i < (int)(sizeof(kNetworkDescs) / sizeof(kNetworkDescs[0])); ++i) {
@@ -1326,9 +1493,10 @@ static void LogDesyncNetworks(BYTE* w, unsigned long long tick)
         long long nodes = -1, segs = -1;
         int lastType = -1, lastDir = -1;
         bool ok = false;
+        BYTE* mgr = nullptr;
         DiagLog_BeginSafeSeh();
         __try {
-            BYTE* mgr = *(BYTE**)(w + desc.worldOff);
+            mgr = *(BYTE**)(w + desc.worldOff);
             if (!mgr || IsPointerLikeX64((uint64_t)(uintptr_t)mgr)) {
                 HashSingleNetworkMgr(mgr, netH, nodes, segs, lastType, lastDir);
                 ok = true;
@@ -1340,6 +1508,10 @@ static void LogDesyncNetworks(BYTE* w, unsigned long long tick)
         if (ok) {
             Logf("republicmp  DESYNC_DUMP[net] t=%llu i=%d off=0x%X name=%s nodes=%lld segs=%lld h=%016llX last=(%d,%d)",
                  tick, i, desc.worldOff, desc.name, nodes, segs, netH, lastType, lastDir);
+            if (mgr) {
+                EmitNetworkKindBuckets(mgr, desc.name, false, nodes, tick);
+                EmitNetworkKindBuckets(mgr, desc.name, true, segs, tick);
+            }
         } else {
             Logf("republicmp  DESYNC_DUMP[net] t=%llu i=%d off=0x%X name=%s fault=1",
                  tick, i, desc.worldOff, desc.name);

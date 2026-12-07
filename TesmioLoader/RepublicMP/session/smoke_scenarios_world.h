@@ -173,6 +173,52 @@ struct SmokeWorldScenarios {
     bool measToolArmed;
     unsigned long long measSavedToolPtr;
     unsigned long long measCallsBefore;
+
+    // v1.8.22 expanded E2E scenarios
+    int hfVehPhase; // 0=pending, 1=wait_seed, 2=wait_set, 3=wait_clear, 4=wait_delete, 5=done
+    unsigned long long hfVehPtr;
+    int hfVehId;
+    int hfVehCat;
+    unsigned hfStopIdx;
+    unsigned hfSeededStops;
+    bool hfAddedTempStop;
+    unsigned long long hfWaitTick;
+    unsigned long long hfDrawnBefore;
+    unsigned long long hfClearParkBefore;
+
+    int bldScrubPhase; // 0=pending, 1=wait_place, 2=wait_cits, 3=wait_demolish, 4=done
+    int bldScrubBefore;
+    int bldScrubResCitBefore;
+    float bldScrubResCand[3];
+    float bldScrubUnfinCand[3];
+    float bldScrubResPos[3];
+    int bldScrubResCat;
+    float bldScrubUnfinPos[3];
+    int bldScrubUnfinCat;
+    float bldScrubUnfinProg;
+    bool bldScrubRuleMod;
+    int bldScrubOrigRule;
+    unsigned long long bldScrubWaitTick;
+
+    int dlcPwrPhase; // 0=pending, 1=wait_blocked, 2=wait_base_build, 3=wait_base_demol, 4=done
+    bool dlcPwrArmed;
+    unsigned int dlcOrigHostMask;
+    unsigned int dlcOrigCliMask;
+    int dlcPwrBefore;
+    int dlcPwrBuilt;
+    bool dlcPwrHadPreSeg;
+    float dlcPwrMid[3];
+    unsigned long long dlcPwrWaitTick;
+
+    int cat6Phase; // 0=pending, 1=wait_place, 2=hold_ticks, 3=done
+    bool cat6Armed;
+    unsigned long long cat6StartTick;
+    unsigned long long cat6WaitTick;
+    int cat6Count;
+    bool cat6TempPlaced;
+    float cat6TempCand[3];
+    float cat6TempPos[3];
+    int cat6TempCat;
 };
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase);
@@ -213,6 +259,15 @@ void SmokeWorld_TickMeasurementToolIsolation(SmokeWorldScenarios* s, bool isHost
                                              unsigned long long armTick, unsigned long long restoreTick,
                                              unsigned long long tick);
 void SmokeWorld_PrepareMeasurementBeforeLate(void);
+void SmokeWorld_TickHeldFrameVehCargoStop(SmokeWorldScenarios* s, bool isHost, int excludeVehIdx,
+                                          unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickActiveBldDemolishScrub(SmokeWorldScenarios* s, bool isHost,
+                                          unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickDlcPowerHighAndBlock(SmokeWorldScenarios* s, bool isHost,
+                                         unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickCat6LshiftProbe(SmokeWorldScenarios* s, bool isHost,
+                                    unsigned long long startTick, unsigned long long tick);
+bool SmokeWorld_IsCat6LshiftArmed(void);
 
 bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng);
 bool SmokeWorld_SubmitChaosNetSegment(int category, int stateOwner, unsigned long long* rng);

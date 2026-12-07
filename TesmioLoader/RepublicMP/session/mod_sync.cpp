@@ -748,14 +748,24 @@ static bool IsIdInArray(uint64_t id, const uint64_t* ids, int count)
     return false;
 }
 
+struct WorkshopFilterCounts {
+    int total;
+    int kept;
+    int skippedSelf;
+    int skippedZero;
+    int skippedMissing;
+};
+
 // Partitions and sorts the SOVIET_WORKSHOP_MANAGER vector in-place so only
 // allowedIds (plus pure text localization items, WORKSHOP_ITEMTYPE_TEXT == 0)
 // remain in [begin .. begin + kept) in ascending ID order, excluding disabled
 // and DLC-incompatible items, while excluded items are preserved in [kept .. total).
 static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedIds, int allowedCount,
                                           int* ioHiddenTail, BYTE* exeBase,
-                                          uint32_t commonDlcMask, bool dlcMaskActive)
+                                          uint32_t commonDlcMask, bool dlcMaskActive,
+                                          WorkshopFilterCounts* outCounts = nullptr)
 {
+    if (outCounts) *outCounts = {};
     if (!mgrPtr) return 0;
     SafeRestoreWorkshopMgr(mgrPtr, ioHiddenTail);
 
@@ -768,12 +778,22 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
             int total = (int)(end - begin);
             if (total > 0 && total <= 16384) {
                 int kept = 0;
+                int skippedSelf = 0;
+                int skippedZero = 0;
                 for (int i = 0; i < total; ++i) {
                     BYTE* item = begin[i];
                     if (!item) continue;
                     if (SafeGetRawItemDisabled(item)) continue;
 
                     const uint64_t id = SafeGetRawItemId(item);
+                    if (id == 0) {
+                        ++skippedZero;
+                        continue;
+                    }
+                    if (IsRepublicMpSelfId(id)) {
+                        ++skippedSelf;
+                        continue;
+                    }
                     if (!SafeIsWorkshopItemAllowedByCommonDlc(exeBase, id, commonDlcMask, dlcMaskActive)) {
                         continue;
                     }
@@ -805,6 +825,12 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
 
                 *(BYTE***)((BYTE*)mgrPtr + WORKSHOP_MGR_ITEMS_END_OFF) = begin + kept;
                 if (ioHiddenTail) *ioHiddenTail = total - kept;
+                if (outCounts) {
+                    outCounts->total = total;
+                    outCounts->kept = kept;
+                    outCounts->skippedSelf = skippedSelf;
+                    outCounts->skippedZero = skippedZero;
+                }
                 result = kept;
             }
         }
@@ -816,10 +842,12 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
     return result;
 }
 
-static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds, int allowedCount, int* ioHiddenTail)
+static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds, int allowedCount,
+                                        int* ioHiddenTail, WorkshopFilterCounts* outCounts = nullptr)
 {
     return SafeFilterAndSortWorkshopMgrEx(mgrPtr, allowedIds, allowedCount, ioHiddenTail,
-                                          g_exeBase, g_lastAppliedDlcCommonMask, g_sessionDlcMaskApplied);
+                                          g_exeBase, g_lastAppliedDlcCommonMask, g_sessionDlcMaskApplied,
+                                          outCounts);
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,7 +1192,8 @@ static int SafeReadHiddenTailItems(void* mgrPtr, int kept, int hiddenTail, Hidde
     return logged;
 }
 
-static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, int hiddenTail)
+static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, int hiddenTail,
+                                          const WorkshopFilterCounts& counts)
 {
     if (kept < 0) {
         Logf("republicmp  MOD_SYNC: ERROR SafeFilterAndSortWorkshopMgr failed with SEH exception (before=%d, allowed=%zu)",
@@ -1174,10 +1203,11 @@ static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, in
         return;
     }
 
-    Logf("republicmp  MOD_SYNC: filtered SOVIET_WORKSHOP_MANAGER for Co-op session (%d -> %d items, hidden=%d, allowed=%zu)",
-         before, kept, hiddenTail, g_sessionAllowedIds.size());
-
-    if (!mgrPtr) return;
+    if (!mgrPtr) {
+        Logf("republicmp  [MOD_SYNC] workshop_filter total=%d kept=%d skippedSelf=%d skippedZero=%d skippedMissing=%d",
+             before, kept, counts.skippedSelf, counts.skippedZero, 0);
+        return;
+    }
 
     // Collect kept IDs to detect any allowed IDs missing from engine manager.
     std::vector<uint64_t> keptIds;
@@ -1189,9 +1219,9 @@ static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, in
         }
     }
 
+    int missingCnt = 0;
+    std::string missingStr;
     if (!g_sessionAllowedIds.empty()) {
-        std::string missingStr;
-        int missingCnt = 0;
         for (uint64_t reqId : g_sessionAllowedIds) {
             if (std::find(keptIds.begin(), keptIds.end(), reqId) == keptIds.end()) {
                 if (missingCnt < 10) {
@@ -1203,11 +1233,38 @@ static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, in
                 ++missingCnt;
             }
         }
-        if (missingCnt > 0) {
-            Logf("republicmp  MOD_SYNC: WARNING engine SOVIET_WORKSHOP_MANAGER missing %d/%zu allowed mod(s): [%s%s]",
-                 missingCnt, g_sessionAllowedIds.size(), missingStr.c_str(), missingCnt > 10 ? ",..." : "");
-            DiagLog_Printf("MOD_SYNC", "WARNING engine manager missing %d/%zu allowed mod(s): [%s%s]",
-                           missingCnt, g_sessionAllowedIds.size(), missingStr.c_str(), missingCnt > 10 ? ",..." : "");
+    }
+
+    const int effectiveTotal = (counts.total > 0) ? counts.total : before;
+    Logf("republicmp  [MOD_SYNC] workshop_filter total=%d kept=%d skippedSelf=%d skippedZero=%d skippedMissing=%d",
+         effectiveTotal, kept, counts.skippedSelf, counts.skippedZero, missingCnt);
+    Logf("republicmp  MOD_SYNC: filtered SOVIET_WORKSHOP_MANAGER for Co-op session (%d -> %d items, hidden=%d, allowed=%zu)",
+         before, kept, hiddenTail, g_sessionAllowedIds.size());
+
+    if (missingCnt > 0) {
+        Logf("republicmp  MOD_SYNC: WARNING engine SOVIET_WORKSHOP_MANAGER missing %d/%zu allowed mod(s): [%s%s]",
+             missingCnt, g_sessionAllowedIds.size(), missingStr.c_str(), missingCnt > 10 ? ",..." : "");
+        DiagLog_Printf("MOD_SYNC", "WARNING engine manager missing %d/%zu allowed mod(s): [%s%s]",
+                       missingCnt, g_sessionAllowedIds.size(), missingStr.c_str(), missingCnt > 10 ? ",..." : "");
+    }
+
+    if (kept > 0) {
+        std::string keptStr;
+        const int logCap = (kept < 10) ? kept : 10;
+        for (int i = 0; i < logCap; ++i) {
+            uint64_t kid = 0;
+            bool kWip = false, kDis = false;
+            int kType = WORKSHOP_ITEMTYPE_UNKNOWN;
+            if (!SafeReadWorkshopMgrItem(mgrPtr, i, &kid, &kWip, &kDis, &kType, nullptr, 0)) continue;
+            char tok[56] = {};
+            _snprintf_s(tok, sizeof(tok), _TRUNCATE, "%llu(t=%d,dis=%d,wip=%d)",
+                        (unsigned long long)kid, kType, kDis ? 1 : 0, kWip ? 1 : 0);
+            if (!keptStr.empty()) keptStr += ",";
+            keptStr += tok;
+        }
+        if (!keptStr.empty()) {
+            DiagLog_Printf("MOD_SYNC", "Kept %d item(s) (first %d): [%s%s]",
+                           kept, logCap, keptStr.c_str(), kept > 10 ? ",..." : "");
         }
     }
 
@@ -1228,6 +1285,20 @@ static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, in
                            hiddenTail, logged, hiddenStr.c_str(), hiddenTail > 10 ? ",..." : "");
         }
     }
+}
+
+static void ApplySessionWorkshopFilterAndLogLocked(void* mgrPtr)
+{
+    if (!mgrPtr) return;
+    const int before = SafeGetWorkshopMgrCount(mgrPtr) + g_hiddenTailCount;
+    WorkshopFilterCounts counts = {};
+    const int kept = SafeFilterAndSortWorkshopMgr(
+        mgrPtr,
+        g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
+        (int)g_sessionAllowedIds.size(),
+        &g_hiddenTailCount,
+        &counts);
+    LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount, counts);
 }
 
 static void CatalogFromEngineManagerLocked(void* mgrPtr, bool fromRefreshHook)
@@ -1358,13 +1429,7 @@ static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip
     }
 
     if (g_sessionFilterActive) {
-        int before = SafeGetWorkshopMgrCount(thisPtr);
-        int kept = SafeFilterAndSortWorkshopMgr(
-            thisPtr,
-            g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
-            (int)g_sessionAllowedIds.size(),
-            &g_hiddenTailCount);
-        LogWorkshopFilterResultLocked(thisPtr, before, kept, g_hiddenTailCount);
+        ApplySessionWorkshopFilterAndLogLocked(thisPtr);
     }
     UnlockMods();
 }
@@ -1551,13 +1616,7 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
             SafeRestoreWorkshopMgr(mgrPtr, &g_hiddenTailCount);
             CatalogFromEngineManagerLocked(mgrPtr, false);
             if (g_sessionFilterActive) {
-                int before = SafeGetWorkshopMgrCount(mgrPtr);
-                int kept = SafeFilterAndSortWorkshopMgr(
-                    mgrPtr,
-                    g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
-                    (int)g_sessionAllowedIds.size(),
-                    &g_hiddenTailCount);
-                LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
+                ApplySessionWorkshopFilterAndLogLocked(mgrPtr);
             }
             g_pendingMgrAction = MGR_ACTION_NONE;
             UpdatePendingMainThreadWorkLocked();
@@ -3004,13 +3063,7 @@ void ModSync_TickMainThread()
             if (action == MGR_ACTION_RESTORE || !g_sessionFilterActive) {
                 SafeRestoreWorkshopMgr(mgrPtr, &g_hiddenTailCount);
             } else if (action == MGR_ACTION_APPLY && g_sessionFilterActive) {
-                int before = SafeGetWorkshopMgrCount(mgrPtr) + g_hiddenTailCount;
-                int kept = SafeFilterAndSortWorkshopMgr(
-                    mgrPtr,
-                    g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
-                    (int)g_sessionAllowedIds.size(),
-                    &g_hiddenTailCount);
-                LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
+                ApplySessionWorkshopFilterAndLogLocked(mgrPtr);
             }
         }
         restoreDlc = (action == MGR_ACTION_RESTORE || !g_sessionFilterActive);
@@ -3112,15 +3165,9 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
             g_pendingHostSaveIds = saveIds;
             g_rebuildHostActiveOnRefresh = true;
         } else if (void* mgrPtr = SafeGetEngineWorkshopMgr()) {
-            int before = SafeGetWorkshopMgrCount(mgrPtr) + g_hiddenTailCount;
-            int kept = SafeFilterAndSortWorkshopMgr(
-                mgrPtr,
-                g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
-                (int)g_sessionAllowedIds.size(),
-                &g_hiddenTailCount);
+            ApplySessionWorkshopFilterAndLogLocked(mgrPtr);
             g_pendingMgrAction = MGR_ACTION_NONE;
             UpdatePendingMainThreadWorkLocked();
-            LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
         }
         UnlockMods();
         return;
@@ -3134,13 +3181,7 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
     if (mgrPtr) {
         LockMods();
         if (g_sessionFilterActive) {
-            int before = SafeGetWorkshopMgrCount(mgrPtr) + g_hiddenTailCount;
-            int kept = SafeFilterAndSortWorkshopMgr(
-                mgrPtr,
-                g_sessionAllowedIds.empty() ? nullptr : g_sessionAllowedIds.data(),
-                (int)g_sessionAllowedIds.size(),
-                &g_hiddenTailCount);
-            LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount);
+            ApplySessionWorkshopFilterAndLogLocked(mgrPtr);
         } else if (g_hiddenTailCount > 0) {
             SafeRestoreWorkshopMgr(mgrPtr, &g_hiddenTailCount);
         }

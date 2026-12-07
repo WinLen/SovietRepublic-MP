@@ -19,6 +19,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 
 // ---------------------------------------------------------------------------
 // Test 6: ModSync header.bin Binary Parser (Invariant #9), Workshop Layout/Enum,
@@ -229,6 +230,22 @@ static bool SubTest_ModSync_WorkshopLayoutEnumAndDlcFilter()
     activeEnd = *(BYTE***)(mgrHeader + WORKSHOP_MGR_ITEMS_END_OFF);
     TEST_CHECK(hiddenTail == 0);
     TEST_CHECK((activeEnd - activeBegin) == 6);
+
+    // Self Workshop IDs (3823543010 / 3834234182) are ALWAYS excluded even if itemType == WORKSHOP_ITEMTYPE_TEXT (0)
+    {
+        auto itemSelfMain = MakeV1209WorkshopItem(3823543010ULL, WORKSHOP_ITEMTYPE_TEXT, true, false, L"RepublicMP", 0);
+        auto itemSelfMirror = MakeV1209WorkshopItem(3834234182ULL, WORKSHOP_ITEMTYPE_TEXT, true, false, L"RepublicMP Mirror", 0);
+        std::vector<BYTE*> selfMgrItems = { itemSelfMain.data(), itemSelfMirror.data(), itemText.data() };
+        BYTE selfMgrHdr[0xE8] = {};
+        WriteMockVectorHeader(selfMgrHdr + WORKSHOP_MGR_ITEMS_BEGIN_OFF, selfMgrItems);
+        WriteMockVectorHeader(selfMgrHdr + WORKSHOP_MGR_UIFILTER_BEGIN_OFF, uiItems);
+        int selfHidden = 0;
+        const uint64_t allowSelf[2] = { 3823543010ULL, 3834234182ULL };
+        TEST_CHECK(ModSync_FilterAndSortWorkshopMgrForTest(selfMgrHdr, allowSelf, 2, &selfHidden) == 1);
+        TEST_CHECK(selfHidden == 2);
+        BYTE** sb = *(BYTE***)(selfMgrHdr + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+        TEST_CHECK(sb[0] == itemText.data());
+    }
 
     // 3. DLC consistency helper
     const uint32_t reqBiomes[1] = { 2499360u }; // dlc2 (bit 1)
@@ -4284,9 +4301,42 @@ bool Test_Wave2_SettingsSyncAndCoMoveIn()
 //          & Bug #4 (ImGuiHook WndProc Routing + SyncBlock Modals/Dimmer)
 // ---------------------------------------------------------------------------
 
+static std::mutex g_v1822SessLogMutex;
+static std::string g_v1822SessLogBuf;
+
+static void V1822SessLogSink(const char* fmt, ...)
+{
+    char buf[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(g_v1822SessLogMutex);
+    g_v1822SessLogBuf += buf;
+    g_v1822SessLogBuf += '\n';
+}
+
+struct ScopedSessLogSink {
+    void (*prev)(const char*, ...);
+    explicit ScopedSessLogSink(void (*next)(const char*, ...)) : prev(g_mockHost.log)
+    {
+        std::lock_guard<std::mutex> lk(g_v1822SessLogMutex);
+        g_v1822SessLogBuf.clear();
+        g_mockHost.log = next;
+    }
+    ~ScopedSessLogSink()
+    {
+        g_mockHost.log = prev;
+        std::lock_guard<std::mutex> lk(g_v1822SessLogMutex);
+        g_v1822SessLogBuf.clear();
+    }
+    ScopedSessLogSink(const ScopedSessLogSink&) = delete;
+    ScopedSessLogSink& operator=(const ScopedSessLogSink&) = delete;
+};
+
 static void MockEngineLoadWorldBody()
 {
-    Sleep(40);
+    Sleep(130);
     if (g_mockExeBuffer) {
         *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
         *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E760u) = 0x12345678LL;
@@ -4355,12 +4405,75 @@ static bool SubTest_V1820_Bug2_SaveLoadGenerationVerification()
     stuckIn.triggerNonZero = true;
     TEST_CHECK(SaveLoad_EvaluateWaitStep(stuckIn, &nextGrace) == SAVE_LOAD_WAIT_FAILED);
 
-    // 2. Mock WaitForLoadToFinish rejects instant-cleared trigger when LoadWorld never executes
+    // 1h. Active InitGameWorld teardown / WorkshopRefresh (worldLoading=true before HookedLoadWorld increments loadStartedNow)
+    //     must clear notStartedGraceMs and CONTINUE past startTimeoutMs (12000ms) instead of aborting a live load
+    SaveLoadWaitInput teardownIn = stuckIn;
+    teardownIn.worldLoading = true;
+    teardownIn.totalWaitedMs = 15000;
+    teardownIn.notStartedGraceMs = 500;
+    nextGrace = 999;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(teardownIn, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
+    TEST_CHECK(nextGrace == 0);
+
+    // 1i. SaveLoad P0 #1: inLoadWorldCall vs aborted timeout & finite abortTimeoutMs cap
+    SaveLoadWaitInput abortIn = {};
+    abortIn.loadStartedBefore = 5;
+    abortIn.loadCompletedBefore = 5;
+    abortIn.loadStartedNow = 5;
+    abortIn.loadCompletedNow = 5;
+    abortIn.stepMs = 50;
+    abortIn.timeoutMs = 0;
+    abortIn.abortTimeoutMs = 5000;
+    abortIn.totalWaitedMs = 4950;
+    abortIn.worldLoading = true;
+    abortIn.inLoadWorldCall = true;
+    abortIn.aborted = true;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(abortIn, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
+    abortIn.totalWaitedMs = 5000;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(abortIn, &nextGrace) == SAVE_LOAD_WAIT_FAILED);
+
+    SaveLoadWaitInput pendingOnlyAbort = abortIn;
+    pendingOnlyAbort.totalWaitedMs = 100;
+    pendingOnlyAbort.inLoadWorldCall = false;
+    pendingOnlyAbort.worldLoading = false;
+    pendingOnlyAbort.triggerNonZero = false;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(pendingOnlyAbort, &nextGrace) == SAVE_LOAD_WAIT_FAILED);
+
+    // 1j. SaveLoad_UpdatePhaseTracker one-shot transitions
+    SaveLoadPhaseTracker tracker = {};
+    SaveLoadPhaseTransitions tr1 = SaveLoad_UpdatePhaseTracker(&tracker, true, false);
+    TEST_CHECK(tr1.enteredWorldLoading && !tr1.enteredLoadWorld);
+    SaveLoadPhaseTransitions tr2 = SaveLoad_UpdatePhaseTracker(&tracker, true, true);
+    TEST_CHECK(!tr2.enteredWorldLoading && tr2.enteredLoadWorld);
+    SaveLoadPhaseTransitions tr3 = SaveLoad_UpdatePhaseTracker(&tracker, true, true);
+    TEST_CHECK(!tr3.enteredWorldLoading && !tr3.enteredLoadWorld);
+
+    // 2. Mock WaitForLoadToFinish rejects instant-cleared trigger & logs phase=failed
+    ScopedSessLogSink logSink(&V1822SessLogSink);
+    SaveLoad_Bind(&g_mockHost);
     TriggerLoadSave("bug2_stuck_test");
     *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0; // simulate engine clearing early
     TEST_CHECK(!WaitForLoadToFinish(150));
+    {
+        std::lock_guard<std::mutex> lk(g_v1822SessLogMutex);
+        TEST_CHECK(g_v1822SessLogBuf.find("[SAVE_LOAD] phase=failed ") != std::string::npos);
+    }
 
-    // 3. Mock WaitForLoadToFinish succeeds only after HookedLoadWorld advances started/completed counters
+    // 2b. P0 #1: timeoutMs==0 with g_sessionLoadPending=true (WorldLoading()==true && InLoadWorldCall()==false)
+    //     MUST exit WaitForLoadToFinish cleanly when cancelFlag=true without hanging!
+    Determinism_SetSessionLoadPendingForTest(true);
+    TEST_CHECK(Determinism_WorldLoading());
+    TEST_CHECK(!Determinism_InLoadWorldCall());
+    *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    volatile bool cancelPendingLoad = true;
+    TEST_CHECK(!WaitForLoadToFinish(0, &cancelPendingLoad));
+    Determinism_SetSessionLoadPendingForTest(false);
+
+    // 3. Mock WaitForLoadToFinish succeeds only after HookedLoadWorld advances started/completed counters + phase logs
+    {
+        std::lock_guard<std::mutex> lk(g_v1822SessLogMutex);
+        g_v1822SessLogBuf.clear();
+    }
     const uint64_t startedBefore = Determinism_GetLoadStartedCount();
     const uint64_t completedBefore = Determinism_GetLoadCompletedCount();
     TriggerLoadSave("bug2_valid_test");
@@ -4372,6 +4485,13 @@ static bool SubTest_V1820_Bug2_SaveLoadGenerationVerification()
     TEST_CHECK(okWait);
     TEST_CHECK(Determinism_GetLoadStartedCount() == startedBefore + 1);
     TEST_CHECK(Determinism_GetLoadCompletedCount() == completedBefore + 1);
+    {
+        std::lock_guard<std::mutex> lk(g_v1822SessLogMutex);
+        TEST_CHECK(g_v1822SessLogBuf.find("[SAVE_LOAD] phase=world_loading_entered ") != std::string::npos);
+        TEST_CHECK(g_v1822SessLogBuf.find("[SAVE_LOAD] phase=load_world_entered ") != std::string::npos);
+        TEST_CHECK(g_v1822SessLogBuf.find("[SAVE_LOAD] phase=completed ") != std::string::npos);
+    }
+    SaveLoad_Bind(&g_mockHost);
 
     TwoStates_OnSessionEnded();
     return true;
@@ -4430,6 +4550,36 @@ static bool SubTest_V1820_Bug4_ImGuiWndProcAndSyncBlockModals()
     return true;
 }
 
+static bool SubTest_V1822_ModSyncWorkshopFilterLog()
+{
+    ResetMockWorldMemory();
+    ScopedSessLogSink logSink(&V1822SessLogSink);
+    ModSync_Bind(&g_mockHost);
+
+    auto itemSelf = MakeV1209WorkshopItem(3823543010ULL, WORKSHOP_ITEMTYPE_BUILDING, true, false, L"RepublicMP");
+    auto itemZero = MakeV1209WorkshopItem(0ULL, WORKSHOP_ITEMTYPE_BUILDING, true, false, L"ZeroId");
+    auto itemOk   = MakeV1209WorkshopItem(1111111111ULL, WORKSHOP_ITEMTYPE_BUILDING, true, false, L"AllowedBuilding");
+    std::vector<BYTE*> mgrPtrs = { itemSelf.data(), itemZero.data(), itemOk.data() };
+    BYTE mgrHdr[0xE8] = {};
+    WriteMockVectorHeader(mgrHdr + WORKSHOP_MGR_ITEMS_BEGIN_OFF, mgrPtrs);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = mgrHdr;
+
+    const uint64_t allowedIds[2] = { 1111111111ULL, 2222222222ULL };
+    ModSync_SetTestSessionFilter(true, allowedIds, 2);
+    ModSync_InvokeWorkshopRefreshForTest(mgrHdr, [](void*, bool, bool, bool) {});
+
+    {
+        std::lock_guard<std::mutex> lk(g_v1822SessLogMutex);
+        TEST_CHECK(g_v1822SessLogBuf.find("[MOD_SYNC] workshop_filter total=3 kept=1 skippedSelf=1 skippedZero=1 skippedMissing=1") != std::string::npos);
+    }
+
+    ModSync_EndSession();
+    ModSync_TickMainThread();
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = nullptr;
+    ModSync_Bind(&g_mockHost);
+    return true;
+}
+
 bool Test_V1820_Bug2And4_SaveLoadAndModalUi()
 {
     printf("    [Bug #2: SaveLoad_EvaluateWaitStep & WaitForLoadToFinish Load-Generation Gate] ...\n"); fflush(stdout);
@@ -4437,6 +4587,9 @@ bool Test_V1820_Bug2And4_SaveLoadAndModalUi()
 
     printf("    [Bug #4: ImGuiHook_ShouldProcessWndProc & SyncBlock Mod/HostLost Modal Input] ...\n"); fflush(stdout);
     if (!SubTest_V1820_Bug4_ImGuiWndProcAndSyncBlockModals()) return false;
+
+    printf("    [V1822-ModSync: [MOD_SYNC] workshop_filter Telemetry] ...\n"); fflush(stdout);
+    if (!SubTest_V1822_ModSyncWorkshopFilterLog()) return false;
 
     return true;
 }

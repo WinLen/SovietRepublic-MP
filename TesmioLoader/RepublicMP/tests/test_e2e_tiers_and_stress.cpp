@@ -160,7 +160,7 @@ static uint16_t E2eReserveTcpPort()
     if (s == INVALID_SOCKET) return 0u;
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = 0;
     uint16_t port = 0u;
     if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
@@ -419,19 +419,20 @@ static bool SubTest_T1_R5_DlcRoadFiltering()
     uint32_t hm = 0, cm = 0, comm = 0;
     SaveSync_GetDlcMasks(&hm, &cm, &comm);
     TEST_CHECK((comm & (1u << 1)) != 0);
-    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 205, nullptr));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "media_soviet/dlc2/roads/mud_path.ini"));
 
     // 2. DLC3 blocked when Client lacks it
     TEST_CHECK((comm & (1u << 2)) == 0);
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 305, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "media_soviet/dlc3/roads/cobblestone.ini"));
 
-    // 3. DLC2 blocked when Host lacks it
+    // 3. DLC2 blocked when Host lacks it; base-game typeId=20 ("eletric_uhigh0") remains allowed
     SaveSync_SetTestDlcLists("", "dlc2");
     SaveSync_GetDlcMasks(&hm, &cm, &comm);
     TEST_CHECK((comm & (1u << 1)) == 0);
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 205, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
 
     // 4. Base game road always allowed (no DLC prefix)
     char token[32] = {};
@@ -1421,13 +1422,15 @@ static bool SubTest_T2_R5_DlcRoadFiltering_Boundaries()
     ResetMockWorldMemory();
     SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME);
 
-    // 1. Unshared DLC road blocked when Client lacks it, vanilla allowed
+    // 1. Unshared DLC road blocked when Client lacks it, vanilla & base typeId=20/mud allowed
     SaveSync_SetTestDlcLists("dlc2", "");
     uint32_t hm = 0, cm = 0, comm = 0;
     SaveSync_GetDlcMasks(&hm, &cm, &comm);
     TEST_CHECK(comm == 0);
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "road_asphalt_main"));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "road_mud_01"));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 205, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "media_soviet/dlc2/roads/mud_path.ini"));
 
@@ -1435,8 +1438,8 @@ static bool SubTest_T2_R5_DlcRoadFiltering_Boundaries()
     SaveSync_SetTestDlcLists("dlc1,dlc2,dlc3,dlc4", "dlc1,dlc2,dlc3,dlc4");
     SaveSync_GetDlcMasks(&hm, &cm, &comm);
     TEST_CHECK((comm & 0xFu) == 0xFu);
-    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
-    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 300, nullptr));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 205, nullptr));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 350, nullptr));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 401, nullptr));
@@ -1446,7 +1449,7 @@ static bool SubTest_T2_R5_DlcRoadFiltering_Boundaries()
     auto unsharedMsgPtr = std::make_unique<RoadSyncMsg>();
     RoadSyncMsg& unsharedMsg = *unsharedMsgPtr;
     unsharedMsg.seg.category = ROAD_SYNC_CATEGORY_ROAD;
-    unsharedMsg.seg.typeId = 20;
+    unsharedMsg.seg.typeId = 200;
     TEST_CHECK(!RoadSync_ApplyCommandSegment(unsharedMsg));
 
     // 4. Category checks across multiple networks and out-of-range IDs
@@ -1459,11 +1462,11 @@ static bool SubTest_T2_R5_DlcRoadFiltering_Boundaries()
     // 5. Road DLC filtering remains symmetric even when dlc_check join-refusal checkbox is disabled
     SaveSync_SetDlcCheck(false);
     TEST_CHECK(!SaveSync_GetDlcCheck());
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 505, nullptr)); // dlc5 unshared
     SaveSync_SetDlcCheck(true);
     TEST_CHECK(SaveSync_GetDlcCheck());
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 505, nullptr));
 
     SaveSync_SetTestSessionState(SESSION_IDLE);
@@ -2772,19 +2775,33 @@ static bool SubTest_T4_Scenario_5_LobbyRecoveryAndModdedSession()
     *(BYTE***)(world + WORLD_VEHICLES_OFFSET + 8) = vehList + 1;
 
     VehicleSoftSync_Reset();
-    const uint16_t lsPort = E2eReserveTcpPort();
-    TEST_CHECK(lsPort != 0u);
-    LockstepNet_SetPortForTest(lsPort);
     volatile bool cancelHost = false;
     SOCKET peerSock = INVALID_SOCKET;
-    std::thread peerTh([&]() {
-        for (int i = 0; i < 40 && peerSock == INVALID_SOCKET; ++i) {
-            peerSock = NetworkConnect("127.0.0.1", lsPort, 200u, 1000u, &cancelHost);
-            if (peerSock == INVALID_SOCKET) Sleep(10);
+    bool hosted = false;
+    for (int attempt = 0; attempt < 4 && !hosted; ++attempt) {
+        const uint16_t lsPort = E2eReserveTcpPort();
+        TEST_CHECK(lsPort != 0u);
+        LockstepNet_SetPortForTest(lsPort);
+        cancelHost = false;
+        std::thread peerTh([&]() {
+            for (int i = 0; i < 40 && !cancelHost && peerSock == INVALID_SOCKET; ++i) {
+                peerSock = NetworkConnect("127.0.0.1", lsPort, 200u, 1000u, &cancelHost);
+                if (peerSock == INVALID_SOCKET && !cancelHost) Sleep(10);
+            }
+        });
+        hosted = LockstepNet_Host(2000u, &cancelHost);
+        if (!hosted) {
+            cancelHost = true;
         }
-    });
-    const bool hosted = LockstepNet_Host(2000u, &cancelHost);
-    peerTh.join();
+        peerTh.join();
+        if (!hosted) {
+            LockstepNet_Close();
+            if (peerSock != INVALID_SOCKET) {
+                NetworkCloseSocket(peerSock);
+                peerSock = INVALID_SOCKET;
+            }
+        }
+    }
     TEST_CHECK(hosted);
     Commands_SetSession(COMMANDS_HOST);
     VehicleSoftSync_HostTick(0ULL);
@@ -3003,13 +3020,13 @@ static bool SubTest_Stress_M1_DlcRoadFilteringStress()
     TEST_CHECK((comm & (1u << 2)) == 0);
     TEST_CHECK((comm & (1u << 3)) != 0);
 
-    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 20, nullptr));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 205, nullptr));
     TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "media_soviet/dlc2/roads/mud_path.ini"));
 
-    // DLC3 blocked because client lacks it
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 31, nullptr));
+    // DLC3 blocked because client lacks it (genuine DLC3 range 300..399)
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 300, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 301, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 350, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 1, "media_soviet/dlc3/roads/cobblestone.ini"));
 
@@ -3023,7 +3040,7 @@ static bool SubTest_Stress_M1_DlcRoadFilteringStress()
 
     // 2. Client has DLC3, Host lacks DLC3 -> BLOCKED
     SaveSync_SetTestDlcLists("dlc2", "dlc2,dlc3");
-    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, nullptr));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 300, nullptr));
     TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 305, nullptr));
 
     // 3. Boundary & adversarial checks
@@ -3037,7 +3054,7 @@ static bool SubTest_Stress_M1_DlcRoadFilteringStress()
     // 4. Rate-limiter stress: 10,000 calls
     int blockedCount = 0;
     for (int i = 0; i < 10000; ++i) {
-        if (!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 30, "dlc3_road"))
+        if (!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 300, "dlc3_road"))
             blockedCount++;
     }
     TEST_CHECK(blockedCount == 10000);
@@ -3046,12 +3063,12 @@ static bool SubTest_Stress_M1_DlcRoadFilteringStress()
     auto segMsgPtr = std::make_unique<RoadSyncMsg>();
     RoadSyncMsg& segMsg = *segMsgPtr;
     segMsg.seg.category = ROAD_SYNC_CATEGORY_ROAD;
-    segMsg.seg.typeId = 30;
+    segMsg.seg.typeId = 300;
     TEST_CHECK(!RoadSync_ApplyCommandSegment(segMsg));
 
     RoadSyncUpgradeMsg upgMsg = {};
     upgMsg.category = ROAD_SYNC_CATEGORY_ROAD;
-    upgMsg.newType = 30;
+    upgMsg.newType = 300;
     upgMsg.pieceCount = 1;
     TEST_CHECK(!RoadSync_ApplyCommandUpgrade(upgMsg));
 

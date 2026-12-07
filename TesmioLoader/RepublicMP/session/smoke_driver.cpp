@@ -148,6 +148,10 @@ struct SmokeSchedule {
     unsigned long long coResComplete;
     unsigned long long coResB00;
     unsigned long long demolRulePrep;
+    unsigned long long heldFrameVeh;
+    unsigned long long cat6Lshift;
+    unsigned long long dlcPowerHigh;
+    unsigned long long activeBldScrub;
 };
 
 struct SmokeDriverState {
@@ -312,6 +316,10 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.coResComplete = 445ULL;
         sc.coResB00 = 755ULL;
         sc.demolRulePrep = 875ULL;
+        sc.heldFrameVeh = 485ULL;
+        sc.cat6Lshift = 675ULL;
+        sc.dlcPowerHigh = 690ULL;
+        sc.activeBldScrub = 785ULL;
     } else if (sc.isOneState) {
         sc.afterBlock1 = 152ULL;
         sc.block2Offset = 115ULL; // runs Block 2 at ticks 155..300
@@ -348,6 +356,10 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.coResComplete = 315ULL;
         sc.coResB00 = 475ULL;
         sc.demolRulePrep = 535ULL;
+        sc.heldFrameVeh = 375ULL;
+        sc.cat6Lshift = 425ULL;
+        sc.dlcPowerHigh = 452ULL;
+        sc.activeBldScrub = 504ULL;
     } else if (!sc.isChaos && !sc.isLifecycle) {
         // quick profile
         sc.afterBlock1 = 155ULL;
@@ -1551,6 +1563,18 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
         if (sc.isFull) {
             SmokeWorld_TickMultiNetworks(&s_state.world, isHost, sc.netPower, sc.netPipe, sc.netRail, tick, sc.netSecondRoad);
         }
+        if (sc.heldFrameVeh > 0ULL) {
+            SmokeWorld_TickHeldFrameVehCargoStop(&s_state.world, isHost, -1, sc.heldFrameVeh, tick);
+        }
+        if (sc.cat6Lshift > 0ULL) {
+            SmokeWorld_TickCat6LshiftProbe(&s_state.world, isHost, sc.cat6Lshift, tick);
+        }
+        if (sc.dlcPowerHigh > 0ULL) {
+            SmokeWorld_TickDlcPowerHighAndBlock(&s_state.world, isHost, sc.dlcPowerHigh, tick);
+        }
+        if (sc.activeBldScrub > 0ULL) {
+            SmokeWorld_TickActiveBldDemolishScrub(&s_state.world, isHost, sc.activeBldScrub, tick);
+        }
         const float* hostLinkSrc = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
         const float* hostLinkDst = s_state.world.hasHostRes ? s_state.world.hostResPos : nullptr;
         SmokeCapture_TickAll(&s_state.capture, s_exeBase, isHost, twoStates, tick,
@@ -1681,7 +1705,7 @@ void SmokeDriver_Tick(bool worldLoaded)
         }
         if (SmokePoison_IsEnabled() && !(isHost && SmokeWorld_IsF1WireframeArmed())) {
             applyPoison = true;
-            skipInputPoison = (isHost && s_state.world.measToolArmed);
+            skipInputPoison = (isHost && s_state.world.measToolArmed) || SmokeWorld_IsCat6LshiftArmed();
             poisonSeed = SmokePoison_GetSeed();
             exeBase = s_exeBase;
         }

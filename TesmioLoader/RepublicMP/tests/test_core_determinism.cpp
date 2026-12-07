@@ -7512,3 +7512,592 @@ bool Test_Wave2_F1DeterminismAndPickModes()
 
     return true;
 }
+
+namespace {
+
+struct V1822CrashMockState {
+    int vehClearCalls = 0;
+    int demolishCalls = 0;
+    int destroyCalls = 0;
+    int dtorCalls = 0;
+    int unlinkCalls = 0;
+    int leaveForceCalls = 0;
+    int leaveNonForceCalls = 0;
+    BYTE* worldPtr = nullptr;
+    BYTE* bldPtr = nullptr;
+    BYTE* leaveWithoutUnlinkCit = nullptr;
+};
+
+static V1822CrashMockState g_v1822CrashMock = {};
+
+static void V1822MockVehClearOrig(BYTE*, unsigned char, unsigned char)
+{
+    ++g_v1822CrashMock.vehClearCalls;
+}
+
+static void V1822MockDemolishOrig(__int64, __int64, unsigned long long, unsigned long long,
+                                  unsigned long long, unsigned long long, unsigned long long)
+{
+    ++g_v1822CrashMock.demolishCalls;
+}
+
+static void V1822MockUnlinkBldCitizens(void*, BYTE* bld)
+{
+    ++g_v1822CrashMock.unlinkCalls;
+    // Simulate engine 0x17FE30 skipping citizens that have [cit+0x660] != 0 (0x871F53):
+    // leave existing entries in BLD_VISITORS_OFFSET untouched so ScrubBuildingCitizensBeforeDtor
+    // must drain them via RVA_FOREIGN_LABOR_STEP (r9b=1) and ClearStaleCitizenBackRefs.
+    (void)bld;
+}
+
+static void V1822MockCitLeaveBld(void*, BYTE* cit, unsigned char, unsigned char forceIgnorePending, unsigned char)
+{
+    if (forceIgnorePending) {
+        ++g_v1822CrashMock.leaveForceCalls;
+    } else {
+        ++g_v1822CrashMock.leaveNonForceCalls;
+    }
+    if (!forceIgnorePending || !cit || cit == g_v1822CrashMock.leaveWithoutUnlinkCit) {
+        return;
+    }
+    uintptr_t zero = 0;
+    *reinterpret_cast<uintptr_t*>(cit + CIT_WORK_BLD_OFFSET) = zero;
+    *reinterpret_cast<uintptr_t*>(cit + CIT_SERVICE_BLD1_OFFSET) = zero;
+}
+
+static void V1822MockBuildingDtorOrig(BYTE*)
+{
+    ++g_v1822CrashMock.dtorCalls;
+}
+
+static void V1822MockDestroyBuildingOrig(void*, BYTE* bld, unsigned char)
+{
+    ++g_v1822CrashMock.destroyCalls;
+    typedef void (*DtorFn)(BYTE*);
+    reinterpret_cast<DtorFn>(g_mockExeBuffer + RVA_BUILDING_DTOR)(bld);
+}
+
+static int V1822MockInstallInlineHook(void* target, void* detour, void** outOrig,
+                                      const unsigned char* expect, size_t expectLen, const char*)
+{
+    if (!target || !detour || !outOrig || !expect || expectLen == 0) return 0;
+    if (memcmp(target, expect, expectLen) != 0) return 0;
+    const uintptr_t rva = reinterpret_cast<const BYTE*>(target) - g_mockExeBuffer;
+    if (rva == RVA_VEH_CLEAR_AND_PARK) {
+        *outOrig = reinterpret_cast<void*>(&V1822MockVehClearOrig);
+    } else if (rva == 0x181190u) { // HOOK_DEMOLISH_RVA
+        *outOrig = reinterpret_cast<void*>(&V1822MockDemolishOrig);
+    } else if (rva == RVA_DESTROY_BUILDING) {
+        *outOrig = reinterpret_cast<void*>(&V1822MockDestroyBuildingOrig);
+    } else if (rva == RVA_BUILDING_DTOR) {
+        *outOrig = reinterpret_cast<void*>(&V1822MockBuildingDtorOrig);
+    } else {
+        return 0;
+    }
+    WriteAbsJmp12(reinterpret_cast<BYTE*>(target), detour);
+    return 1;
+}
+
+struct ScopedExeRegionBackup {
+    struct Slice { unsigned rva; std::vector<BYTE> orig; };
+    std::vector<Slice> slices;
+    void Save(unsigned rva, size_t len)
+    {
+        Slice s;
+        s.rva = rva;
+        s.orig.assign(g_mockExeBuffer + rva, g_mockExeBuffer + rva + len);
+        slices.push_back(std::move(s));
+    }
+    ~ScopedExeRegionBackup()
+    {
+        for (const auto& s : slices) {
+            memcpy(g_mockExeBuffer + s.rva, s.orig.data(), s.orig.size());
+        }
+    }
+};
+
+static std::string g_v1822CoreLogBuf;
+
+static void V1822CoreLogSink(const char* fmt, ...)
+{
+    char buf[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    g_v1822CoreLogBuf += buf;
+    g_v1822CoreLogBuf += '\n';
+}
+
+struct ScopedCoreLogSink {
+    void (*prev)(const char*, ...);
+    explicit ScopedCoreLogSink(void (*next)(const char*, ...)) : prev(g_mockHost.log)
+    {
+        g_v1822CoreLogBuf.clear();
+        g_mockHost.log = next;
+    }
+    ~ScopedCoreLogSink()
+    {
+        g_mockHost.log = prev;
+        g_v1822CoreLogBuf.clear();
+    }
+    ScopedCoreLogSink(const ScopedCoreLogSink&) = delete;
+    ScopedCoreLogSink& operator=(const ScopedCoreLogSink&) = delete;
+};
+
+} // namespace
+
+static bool SubTest_V1822_CrashA_VehClearAndParkAndVectorGuard()
+{
+    ResetMockWorldMemory();
+    HeldFrame_Reset();
+
+    std::vector<BYTE> veh(0x1C30u, 0);
+    *(unsigned*)(veh.data() + 0x04) = 991u;
+    *(int32_t*)(veh.data() + VEH_SIXTH_NODE_ACTIVE_OFFSET) = -1;
+    veh[VEH_RENDER_VISIBLE_OFFSET] = 1u;
+    veh[VEH_WORKER_SIM_FLAG_OFFSET] = 1u;
+    std::vector<BYTE*> vehList = { veh.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + 0xA317E8u, vehList);
+    HeldFrame_OnSimTick(1);
+
+    // 1. RestoreVehicleCopySeh refuses HeapPointer(before)->0, 0->HeapPointer(now),
+    //    and shrunk std::vector {begin, end, cap} interior end change (STOPS_LIST +0x638..+0x648).
+    std::vector<BYTE> heapA(64, 0x11);
+    std::vector<BYTE> heapB(64, 0x22);
+    std::vector<BYTE> stopsBuf(64, 0x33);
+
+    // 1a. HeapPointer(before) -> 0 must refuse and NOT restore freed pointer
+    *(BYTE**)(veh.data() + 0x4F0u) = heapA.data();
+    HeldFrameDiagStats stBefore = {}, stAfter = {};
+    HeldFrame_GetDiagStats(&stBefore);
+    bool cleanA = HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+        BYTE* v = reinterpret_cast<BYTE*>(ud);
+        *(BYTE**)(v + 0x4F0u) = nullptr;
+    }, veh.data());
+    HeldFrame_GetDiagStats(&stAfter);
+    TEST_CHECK(!cleanA);
+    TEST_CHECK(stAfter.restoreRefusals == stBefore.restoreRefusals + 1);
+    TEST_CHECK(*(BYTE**)(veh.data() + 0x4F0u) == nullptr);
+
+    // 1b. 0 -> HeapPointer(now) must refuse and NOT clobber newly allocated pointer
+    *(BYTE**)(veh.data() + 0x528u) = nullptr;
+    stBefore = stAfter;
+    struct ZeroToHeapCtx { BYTE* v; BYTE* ptr; } zCtx = { veh.data(), heapB.data() };
+    bool cleanB = HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+        auto* c = reinterpret_cast<ZeroToHeapCtx*>(ud);
+        *(BYTE**)(c->v + 0x528u) = c->ptr;
+    }, &zCtx);
+    HeldFrame_GetDiagStats(&stAfter);
+    TEST_CHECK(!cleanB);
+    TEST_CHECK(stAfter.restoreRefusals == stBefore.restoreRefusals + 1);
+    TEST_CHECK(*(BYTE**)(veh.data() + 0x528u) == heapB.data());
+
+    // 1c. Shrunk std::vector interior end pointer (+0x638 begin, +0x640 end, +0x648 cap) must refuse
+    *(BYTE**)(veh.data() + 0x638u) = stopsBuf.data();
+    *(BYTE**)(veh.data() + 0x640u) = stopsBuf.data() + 24;
+    *(BYTE**)(veh.data() + 0x648u) = stopsBuf.data() + 64;
+    stBefore = stAfter;
+    struct VecShrinkCtx { BYTE* v; BYTE* buf; } vsCtx = { veh.data(), stopsBuf.data() };
+    bool cleanC = HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+        auto* c = reinterpret_cast<VecShrinkCtx*>(ud);
+        *(BYTE**)(c->v + 0x640u) = c->buf; // shrink end to begin
+    }, &vsCtx);
+    HeldFrame_GetDiagStats(&stAfter);
+    TEST_CHECK(!cleanC);
+    TEST_CHECK(stAfter.restoreRefusals == stBefore.restoreRefusals + 1);
+    TEST_CHECK(*(BYTE**)(veh.data() + 0x640u) == stopsBuf.data());
+
+    // 2. RVA_VEH_CLEAR_AND_PARK (0x6F09F0) hook bypasses ONLY while VehicleGuard is active
+    struct VerifySiteBytes { unsigned rva; unsigned char bytes[24]; size_t size; };
+    static const VerifySiteBytes kSites[] = {
+        { 0x87E5D0, { 0x48, 0x8b, 0xc4, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0x98, 0xfc, 0xff, 0xff }, 22 },
+        { 0x27470E, { 0x48, 0x8d, 0x0d, 0x0b, 0xa8, 0x7a, 0x00, 0xe8 }, 8 },
+        { 0x41BD8D, { 0x48, 0x8b, 0x85, 0xd0, 0x28, 0x01, 0x00, 0x48, 0x2b, 0x85, 0xc8, 0x28, 0x01, 0x00 }, 14 },
+        { 0x41BEB9, { 0x41, 0x0f, 0xb6, 0xd7, 0xe8, 0x1e, 0x64, 0x28, 0x00 }, 9 },
+        { 0x6A238E, { 0x80, 0xb9, 0x18, 0x14, 0x00, 0x00, 0x00 }, 7 },
+        { 0x6A239B, { 0x48, 0x8b, 0x89, 0x98, 0x03, 0x00, 0x00 }, 7 },
+        { 0x6A2403, { 0x48, 0x8b, 0x9e, 0xa8, 0x03, 0x00, 0x00, 0x48, 0x2b, 0x9e, 0xa0 }, 11 },
+        { 0x69FE09, { 0x80, 0xb9, 0x18, 0x14, 0x00, 0x00, 0x00 }, 7 },
+        { 0x6AE79E, { 0x48, 0x8b, 0xb1, 0xa0, 0x04, 0x00, 0x00, 0x49, 0x8b, 0xd8, 0x44, 0x0f, 0xb6, 0xe2, 0x4c, 0x8b, 0xf1, 0x80, 0xbe, 0x18, 0x14, 0x00, 0x00, 0x00 }, 24 },
+        { RVA_VEH_CLEAR_AND_PARK, { 0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0xAB, 0xA8, 0xFB, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x48, 0x05, 0x00, 0x00 }, 19 },
+    };
+    ScopedExeRegionBackup exeBackup;
+    for (const auto& s : kSites) {
+        exeBackup.Save(s.rva, s.size);
+        memcpy(g_mockExeBuffer + s.rva, s.bytes, s.size);
+    }
+
+    TsmHost hookHost = g_mockHost;
+    hookHost.installInlineHook = &V1822MockInstallInlineHook;
+    HeldFrame_Bind(&hookHost);
+    g_v1822CrashMock = {};
+
+    TEST_CHECK(HeldFrame_Verify());
+    typedef void (*VehClearFn)(BYTE*, unsigned char, unsigned char);
+    auto clearFn = reinterpret_cast<VehClearFn>(g_mockExeBuffer + RVA_VEH_CLEAR_AND_PARK);
+
+    // Outside VehicleGuard -> runs original
+    clearFn(veh.data(), 1, 0);
+    TEST_CHECK(g_v1822CrashMock.vehClearCalls == 1);
+
+    // Inside VehicleGuard -> bypassed (prevents 0x6F09F0 -> 0x124C10 heap corruption on held frame)
+    TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+        BYTE* v = reinterpret_cast<BYTE*>(ud);
+        reinterpret_cast<VehClearFn>(g_mockExeBuffer + RVA_VEH_CLEAR_AND_PARK)(v, 1, 0);
+    }, veh.data()));
+    TEST_CHECK(g_v1822CrashMock.vehClearCalls == 1);
+
+    // Outside again -> runs original
+    clearFn(veh.data(), 1, 0);
+    TEST_CHECK(g_v1822CrashMock.vehClearCalls == 2);
+
+    HeldFrame_Bind(&g_mockHost);
+    HeldFrame_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1822_CrashB_DestroyBuildingCitizenScrub()
+{
+    ResetMockWorldMemory();
+    SaveSync_SetTestWorldLoadInProgress(false);
+
+    static const unsigned char kDemolishExp[15] = {
+        0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x44, 0x88, 0x40, 0x18, 0x48, 0x89, 0x50, 0x10
+    };
+    static const unsigned char kDestroyBldExp[15] = {
+        0x48, 0x8B, 0xC4, 0x44, 0x88, 0x40, 0x18, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x56, 0x57
+    };
+    static const unsigned char kBldDtorExp[15] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20
+    };
+    ScopedExeRegionBackup exeBackup;
+    exeBackup.Save(0x181190u, 15);
+    exeBackup.Save(RVA_DESTROY_BUILDING, 15);
+    exeBackup.Save(RVA_BUILDING_DTOR, 15);
+    exeBackup.Save(RVA_UNLINK_BLD_CITIZENS, 12);
+    exeBackup.Save(RVA_FOREIGN_LABOR_STEP, 12);
+
+    memcpy(g_mockExeBuffer + 0x181190u, kDemolishExp, 15);
+    memcpy(g_mockExeBuffer + RVA_DESTROY_BUILDING, kDestroyBldExp, 15);
+    memcpy(g_mockExeBuffer + RVA_BUILDING_DTOR, kBldDtorExp, 15);
+    WriteAbsJmp12(g_mockExeBuffer + RVA_UNLINK_BLD_CITIZENS, reinterpret_cast<void*>(&V1822MockUnlinkBldCitizens));
+    WriteAbsJmp12(g_mockExeBuffer + RVA_FOREIGN_LABOR_STEP, reinterpret_cast<void*>(&V1822MockCitLeaveBld));
+
+    TsmHost hookHost = g_mockHost;
+    hookHost.installInlineHook = &V1822MockInstallInlineHook;
+    DemolishHook_Bind(&hookHost);
+    TEST_CHECK(InstallDemolishHook());
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE*> worldBlds = { bld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, worldBlds);
+
+    std::vector<BYTE> cit1(0x700u, 0);
+    std::vector<BYTE> cit2(0x700u, 0);
+    *reinterpret_cast<uintptr_t*>(cit1.data() + CIT_PENDING_TASK_OFFSET) = 0x1234ull;
+    *reinterpret_cast<BYTE**>(cit1.data() + CIT_WORK_BLD_OFFSET) = bld.data();
+    *reinterpret_cast<BYTE**>(cit1.data() + CIT_SERVICE_BLD1_OFFSET) = bld.data();
+
+    *reinterpret_cast<uintptr_t*>(cit2.data() + CIT_PENDING_TASK_OFFSET) = 0x5678ull;
+    *reinterpret_cast<BYTE**>(cit2.data() + CIT_CUR_BLD_OFFSET) = bld.data();
+    *reinterpret_cast<BYTE**>(cit2.data() + CIT_SERVICE_BLD2_OFFSET) = bld.data();
+    *reinterpret_cast<BYTE**>(cit2.data() + CIT_DEST_BLD_OFFSET) = bld.data();
+
+    std::vector<BYTE*> bldWorkers = { cit1.data() };
+    std::vector<BYTE*> bldVisitors = { cit2.data() };
+    WriteMockVectorHeader(bld.data() + BLD_WORKERS_OFFSET, bldWorkers);
+    WriteMockVectorHeader(bld.data() + BLD_VISITORS_OFFSET, bldVisitors);
+
+    // 1. Live runtime DestroyBuilding -> HookedBuildingDtor scrubs both citizens (r9b=1 + ClearStaleCitizenBackRefs)
+    g_v1822CrashMock = {};
+    g_v1822CrashMock.leaveWithoutUnlinkCit = cit2.data();
+    typedef void (*DestroyFn)(void*, BYTE*, unsigned char);
+    typedef void (*DtorFn)(BYTE*);
+    reinterpret_cast<DestroyFn>(g_mockExeBuffer + RVA_DESTROY_BUILDING)(world, bld.data(), 1);
+    TEST_CHECK(g_v1822CrashMock.destroyCalls == 1);
+    TEST_CHECK(g_v1822CrashMock.dtorCalls == 1);
+    TEST_CHECK(g_v1822CrashMock.unlinkCalls == 1);
+    TEST_CHECK(g_v1822CrashMock.leaveForceCalls == 2);
+    TEST_CHECK(g_v1822CrashMock.leaveNonForceCalls == 0);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(cit1.data() + CIT_WORK_BLD_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(cit1.data() + CIT_SERVICE_BLD1_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(cit2.data() + CIT_CUR_BLD_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(cit2.data() + CIT_SERVICE_BLD2_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(cit2.data() + CIT_DEST_BLD_OFFSET) == 0);
+
+    // 2. Direct BuildingDtor outside DestroyBuilding (e.g., 0x2B102A world unload) MUST skip citizen scrub
+    *reinterpret_cast<BYTE**>(cit1.data() + CIT_WORK_BLD_OFFSET) = bld.data();
+    g_v1822CrashMock = {};
+    reinterpret_cast<DtorFn>(g_mockExeBuffer + RVA_BUILDING_DTOR)(bld.data());
+    TEST_CHECK(g_v1822CrashMock.dtorCalls == 1);
+    TEST_CHECK(g_v1822CrashMock.unlinkCalls == 0);
+    TEST_CHECK(g_v1822CrashMock.leaveForceCalls == 0);
+    TEST_CHECK(*reinterpret_cast<BYTE**>(cit1.data() + CIT_WORK_BLD_OFFSET) == bld.data());
+
+    // 3. DestroyBuilding while SaveSync_IsWorldLoadInProgress() or !SafeIsWorldLoaded MUST skip scrub
+    SaveSync_SetTestWorldLoadInProgress(true);
+    g_v1822CrashMock = {};
+    reinterpret_cast<DestroyFn>(g_mockExeBuffer + RVA_DESTROY_BUILDING)(world, bld.data(), 1);
+    TEST_CHECK(g_v1822CrashMock.dtorCalls == 1);
+    TEST_CHECK(g_v1822CrashMock.unlinkCalls == 0);
+    TEST_CHECK(g_v1822CrashMock.leaveForceCalls == 0);
+    TEST_CHECK(*reinterpret_cast<BYTE**>(cit1.data() + CIT_WORK_BLD_OFFSET) == bld.data());
+    SaveSync_SetTestWorldLoadInProgress(false);
+
+    *(uintptr_t*)(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA) = 0;
+    *(uintptr_t*)(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA + 8) = 0;
+    g_v1822CrashMock = {};
+    reinterpret_cast<DestroyFn>(g_mockExeBuffer + RVA_DESTROY_BUILDING)(world, bld.data(), 1);
+    TEST_CHECK(g_v1822CrashMock.dtorCalls == 1);
+    TEST_CHECK(g_v1822CrashMock.unlinkCalls == 0);
+    TEST_CHECK(g_v1822CrashMock.leaveForceCalls == 0);
+
+    DemolishHook_Bind(&g_mockHost);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1822_AuditCrashAndDesyncDiagnostics()
+{
+    ResetMockWorldMemory();
+    HeldFrame_Reset();
+
+    // 1. HeldFrame P0 #2: sub-4GB/decommitted ptr classification, two-pass atomic refusal,
+    //    restore_refused log (0 logs when clean, logged when >0), and ClearParkSkipped test helper.
+    {
+        std::vector<BYTE> veh(0x1C30u, 0);
+        *(unsigned*)(veh.data() + 0x04) = 991u;
+        *(int32_t*)(veh.data() + VEH_SIXTH_NODE_ACTIVE_OFFSET) = -1;
+        veh[VEH_RENDER_VISIBLE_OFFSET] = 1u;
+        veh[VEH_WORKER_SIM_FLAG_OFFSET] = 1u;
+        std::vector<BYTE*> vehList = { veh.data() };
+        WriteMockVectorHeader(g_mockExeBuffer + 0xA317E8u, vehList);
+        HeldFrame_OnSimTick(1);
+
+        // 1a. Sub-4GB VirtualAlloc pointer (hint scan) + decommitted VirtualFree pointer
+        void* lowPtr = nullptr;
+        for (uintptr_t hint = 0x40000000ull; hint <= 0x7E000000ull; hint += 0x01000000ull) {
+            lowPtr = VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (lowPtr && reinterpret_cast<uintptr_t>(lowPtr) <= 0xFFFFFFFFull) break;
+            if (lowPtr) { VirtualFree(lowPtr, 0, MEM_RELEASE); lowPtr = nullptr; }
+        }
+        void* freedPtr = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        TEST_CHECK(freedPtr != nullptr);
+        const uintptr_t freedAddr = reinterpret_cast<uintptr_t>(freedPtr);
+        if (freedPtr) {
+            *reinterpret_cast<uint64_t*>(freedPtr) = 0xDEADBEEFull;
+            VirtualFree(freedPtr, 0, MEM_RELEASE);
+        }
+
+        std::vector<BYTE> beforeBuf(0x1C30u, 0), curBuf(0x1C30u, 0);
+        *reinterpret_cast<uintptr_t*>(beforeBuf.data() + 0x4F0u) = freedAddr;
+        *reinterpret_cast<uintptr_t*>(curBuf.data() + 0x4F0u) = 0u;
+        const char* freedReason = HeldFrame_ClassifyQwordRefusalForTest(curBuf.data(), beforeBuf.data(), 0x4F0u);
+        TEST_CHECK(freedReason != nullptr && strcmp(freedReason, "ptr_to_null") == 0);
+        if (lowPtr) {
+            *reinterpret_cast<void**>(beforeBuf.data() + 0x528u) = nullptr;
+            *reinterpret_cast<void**>(curBuf.data() + 0x528u) = lowPtr;
+            const char* lowReason = HeldFrame_ClassifyQwordRefusalForTest(curBuf.data(), beforeBuf.data(), 0x528u);
+            TEST_CHECK(lowReason != nullptr && strcmp(lowReason, "null_to_ptr") == 0);
+            VirtualFree(lowPtr, 0, MEM_RELEASE);
+        }
+
+        // 1b. Clean restore emits 0 restore_refused logs
+        ScopedCoreLogSink logSink(&V1822CoreLogSink);
+        HeldFrame_Bind(&g_mockHost);
+        *(uint64_t*)(veh.data() + 0x100u) = 0x1122334455667788ull;
+        TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+            BYTE* v = reinterpret_cast<BYTE*>(ud);
+            *(uint64_t*)(v + 0x100u) = 0x2233445566778899ull;
+        }, veh.data()));
+        TEST_CHECK(*(uint64_t*)(veh.data() + 0x100u) == 0x1122334455667788ull);
+        TEST_CHECK(g_v1822CoreLogBuf.find("[HELD_FRAME] restore_refused") == std::string::npos);
+
+        // 1c. Two-pass atomic refusal: freedAddr->0 refusal leaves concurrent scalar change untouched
+        *reinterpret_cast<uintptr_t*>(veh.data() + 0x4F0u) = freedAddr;
+        *(uint64_t*)(veh.data() + 0x100u) = 0x1122334455667788ull;
+        TEST_CHECK(!HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+            BYTE* v = reinterpret_cast<BYTE*>(ud);
+            *(uint64_t*)(v + 0x100u) = 0xAABBCCDDEEFF0011ull;
+            *(void**)(v + 0x4F0u) = nullptr;
+        }, veh.data()));
+        TEST_CHECK(*(uint64_t*)(veh.data() + 0x100u) == 0xAABBCCDDEEFF0011ull);
+        TEST_CHECK(g_v1822CoreLogBuf.find("[HELD_FRAME] restore_refused veh=991 off=0x4F0") != std::string::npos);
+
+        // 1d. HeldFrame_TestClearParkBypass toggles ClearParkSkipped counter
+        HeldFrameDiagStats hf0 = {}, hf1 = {}, hf2 = {};
+        HeldFrame_GetDiagStats(&hf0);
+        HeldFrame_TestClearParkBypass(true);
+        HeldFrame_GetDiagStats(&hf1);
+        HeldFrame_TestClearParkBypass(false);
+        HeldFrame_GetDiagStats(&hf2);
+        TEST_CHECK(hf1.clearParkSkipped == hf0.clearParkSkipped + 1ULL);
+        TEST_CHECK(hf2.clearParkSkipped == hf1.clearParkSkipped);
+    }
+
+    // 2. DemolishHook P1 #4: CIT_HOME_BUILDING_OFFSET scrub, page-boundary vec end, unreadable cit, dtor_scrub log
+    {
+        static const unsigned char kDemolishExp[15] = {
+            0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x44, 0x88, 0x40, 0x18, 0x48, 0x89, 0x50, 0x10
+        };
+        static const unsigned char kDestroyBldExp[15] = {
+            0x48, 0x8B, 0xC4, 0x44, 0x88, 0x40, 0x18, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x56, 0x57
+        };
+        static const unsigned char kBldDtorExp[15] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20
+        };
+        ScopedExeRegionBackup exeBackup;
+        exeBackup.Save(0x181190u, 15);
+        exeBackup.Save(RVA_DESTROY_BUILDING, 15);
+        exeBackup.Save(RVA_BUILDING_DTOR, 15);
+        exeBackup.Save(RVA_UNLINK_BLD_CITIZENS, 12);
+        exeBackup.Save(RVA_FOREIGN_LABOR_STEP, 12);
+        memcpy(g_mockExeBuffer + 0x181190u, kDemolishExp, 15);
+        memcpy(g_mockExeBuffer + RVA_DESTROY_BUILDING, kDestroyBldExp, 15);
+        memcpy(g_mockExeBuffer + RVA_BUILDING_DTOR, kBldDtorExp, 15);
+        WriteAbsJmp12(g_mockExeBuffer + RVA_UNLINK_BLD_CITIZENS, reinterpret_cast<void*>(&V1822MockUnlinkBldCitizens));
+        WriteAbsJmp12(g_mockExeBuffer + RVA_FOREIGN_LABOR_STEP, reinterpret_cast<void*>(&V1822MockCitLeaveBld));
+
+        ScopedCoreLogSink logSink(&V1822CoreLogSink);
+        TsmHost hookHost = g_mockHost;
+        hookHost.installInlineHook = &V1822MockInstallInlineHook;
+        DemolishHook_Bind(&hookHost);
+        TEST_CHECK(InstallDemolishHook());
+
+        BYTE* world = g_mockExeBuffer + WORLD_RVA;
+        std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
+        *reinterpret_cast<int*>(bld.data()) = 4242;
+        std::vector<BYTE*> worldBlds = { bld.data() };
+        WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, worldBlds);
+
+        // Two-page region where page 2 is PAGE_NOACCESS; vec straddles boundary
+        BYTE* twoPages = reinterpret_cast<BYTE*>(VirtualAlloc(nullptr, 2u * 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        BYTE* badCitPage = reinterpret_cast<BYTE*>(VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        TEST_CHECK(twoPages != nullptr && badCitPage != nullptr);
+        DWORD oldProt = 0;
+        if (twoPages) {
+            TEST_CHECK(VirtualProtect(twoPages + 4096u, 4096u, PAGE_NOACCESS, &oldProt) != FALSE);
+        }
+        if (badCitPage) {
+            TEST_CHECK(VirtualProtect(badCitPage, 4096u, PAGE_NOACCESS, &oldProt) != FALSE);
+        }
+        std::vector<BYTE> citGood(0x700u, 0);
+        *reinterpret_cast<uintptr_t*>(citGood.data() + CIT_PENDING_TASK_OFFSET) = 0x7777ull;
+        *reinterpret_cast<BYTE**>(citGood.data() + CIT_HOME_BUILDING_OFFSET) = bld.data();
+        *reinterpret_cast<BYTE**>(citGood.data() + CIT_DEST_BLD_OFFSET) = bld.data();
+
+        BYTE** vecStart = reinterpret_cast<BYTE**>(twoPages + 4096u - 16u);
+        vecStart[0] = citGood.data();
+        vecStart[1] = badCitPage;
+        *reinterpret_cast<BYTE***>(bld.data() + BLD_RESIDENTS_OFFSET) = vecStart;
+        *reinterpret_cast<BYTE***>(bld.data() + BLD_RESIDENTS_OFFSET + 8) = vecStart + 4; // ends inside PAGE_NOACCESS
+
+        const unsigned long long scrubBefore = DemolishHook_GetScrubbedCitsCount();
+        g_v1822CrashMock = {};
+        g_v1822CrashMock.leaveWithoutUnlinkCit = citGood.data();
+        typedef void (*DestroyFn)(void*, BYTE*, unsigned char);
+        reinterpret_cast<DestroyFn>(g_mockExeBuffer + RVA_DESTROY_BUILDING)(world, bld.data(), 1);
+
+        TEST_CHECK(*reinterpret_cast<uintptr_t*>(citGood.data() + CIT_HOME_BUILDING_OFFSET) == 0);
+        TEST_CHECK(*reinterpret_cast<uintptr_t*>(citGood.data() + CIT_DEST_BLD_OFFSET) == 0);
+        TEST_CHECK(DemolishHook_GetScrubbedCitsCount() == scrubBefore + 1ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("[DEMOLISH] dtor_scrub bldIdx=0 bldId=4242") != std::string::npos);
+
+        if (twoPages) VirtualFree(twoPages, 0, MEM_RELEASE);
+        if (badCitPage) VirtualFree(badCitPage, 0, MEM_RELEASE);
+        DemolishHook_Bind(&g_mockHost);
+    }
+
+    // 3. StateHash P2 #8 & DESYNC_DUMP[bld_bucket/bld_tail/net_bucket/net_bucket_skip] + 100.0 quantization parity
+    {
+        ResetMockWorldMemory();
+        BYTE* world = g_mockExeBuffer + WORLD_RVA;
+        const size_t kLargeBlds = 1665u;
+        std::vector<BYTE> bldsPool(kLargeBlds * BUILDING_STRUCT_BYTES, 0);
+        std::vector<BYTE*> bldPtrs(kLargeBlds, nullptr);
+        std::vector<BYTE> wrkStub(0x64u, 0);
+        std::vector<BYTE*> twoWorkers = { wrkStub.data(), wrkStub.data() };
+        for (size_t i = 0; i < kLargeBlds; ++i) {
+            BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
+            *(int*)b = static_cast<int>(1000u + i);
+            *(float*)(b + BLD_PROGRESS_OFFSET) = ((i % 4u) == 0u) ? 0.5f : 1.0f;
+            *(float*)(b + BLD_PRODUCED_OFFSET) = 2.5004f;
+            WriteMockVectorHeader(b + BLD_WORKERS_OFFSET, twoWorkers);
+            bldPtrs[i] = b;
+        }
+        WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+
+        // 1100 ROAD nodes & 1100 ROAD segments (> 16 buckets of 64 -> triggers net_bucket_skip)
+        const size_t kNetItems = 1100u;
+        std::vector<BYTE> nodePool(kNetItems * 32u, 0);
+        std::vector<BYTE*> nodePtrs(kNetItems, nullptr);
+        std::vector<BYTE> segPool(kNetItems * 0x200u, 0);
+        std::vector<BYTE*> segPtrs(kNetItems, nullptr);
+        for (size_t i = 0; i < kNetItems; ++i) {
+            BYTE* np = nodePool.data() + i * 32u;
+            *(float*)(np + 4) = 10.0f + static_cast<float>(i);
+            nodePtrs[i] = np;
+            BYTE* sp = segPool.data() + i * 0x200u;
+            sp[SEG_TYPE_OFFSET] = 1;
+            *(short*)(sp + SEG_DIRECTION_OFFSET) = 0;
+            *(BYTE**)(sp + 0x20u) = np;
+            *(BYTE**)(sp + 0x28u) = np;
+            segPtrs[i] = sp;
+        }
+        std::vector<BYTE> roadMgr(0x400u, 0);
+        WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, nodePtrs);
+        WriteMockVectorHeader(roadMgr.data() + MGR_SEGMENTS_BEGIN_OFFSET, segPtrs);
+        *(BYTE**)(world + 0xF840u) = roadMgr.data();
+
+        ScopedCoreLogSink logSink(&V1822CoreLogSink);
+        StateHash_Bind(&g_mockHost);
+        StateHash_LogDesyncBreakdown("bld networks", 42ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[bld_bucket] t=42 range=0..127 n=128 active=128 wrkSum=256 inProgressCnt=32 prodSum=") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[bld_tail] t=42") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[net] t=42 i=0 off=0xF840 name=ROAD nodes=1100 segs=1100") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[net_bucket] t=42 net=ROAD kind=node range=0..63 n=64") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[net_bucket_skip] t=42 net=ROAD kind=node skippedBuckets=2 total=1100") != std::string::npos);
+
+        // Extract first bld_bucket progH for 2.5004f and verify identical progH for 2.5000f (100.0 quantization)
+        const size_t p1 = g_v1822CoreLogBuf.find("DESYNC_DUMP[bld_bucket] t=42 range=0..127");
+        TEST_CHECK(p1 != std::string::npos);
+        const size_t ph1 = g_v1822CoreLogBuf.find("progH=", p1);
+        TEST_CHECK(ph1 != std::string::npos);
+        const std::string progHashA = g_v1822CoreLogBuf.substr(ph1, 22);
+
+        for (size_t i = 0; i < kLargeBlds; ++i) {
+            *(float*)(bldPtrs[i] + BLD_PRODUCED_OFFSET) = 2.5000f;
+        }
+        g_v1822CoreLogBuf.clear();
+        StateHash_LogDesyncBreakdown("bld networks", 43ULL);
+        const size_t p2 = g_v1822CoreLogBuf.find("DESYNC_DUMP[bld_bucket] t=43 range=0..127");
+        TEST_CHECK(p2 != std::string::npos);
+        const size_t ph2 = g_v1822CoreLogBuf.find("progH=", p2);
+        TEST_CHECK(ph2 != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.substr(ph2, 22) == progHashA);
+    }
+
+    ResetMockWorldMemory();
+    HeldFrame_Reset();
+    return true;
+}
+
+bool Test_V1822_CrashFixes()
+{
+    printf("    [V1822-1a: Crash A (0x6F09F0 HeldFrame bypass & RestoreVehicleCopySeh pointer/vector guards)] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1822_CrashA_VehClearAndParkAndVectorGuard()) return false;
+
+    printf("    [V1822-1b: Crash B (DestroyBuilding 0x17B600 / BuildingDtor 0x17D500 citizen scrub & unload guard)] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1822_CrashB_DestroyBuildingCitizenScrub()) return false;
+
+    printf("    [V1822-1c: Audit #2/#4/#8 HeldFrame two-pass/sub-4GB/ClearParkSkipped, DemolishHook page-bound/CIT_HOME, DESYNC_DUMP buckets] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1822_AuditCrashAndDesyncDiagnostics()) return false;
+
+    return true;
+}

@@ -339,9 +339,26 @@ static void HookedHostLogf(const char* fmt, ...)
     }
 }
 
-// Formats an address as "ModuleName+0xRVA (0xAddress)"
-static void FormatAddressModule(uintptr_t addr, char* out, size_t outSize)
+static unsigned ReadPeTimeDateStamp(HMODULE hMod)
 {
+    if (!hMod) return 0u;
+    IMAGE_DOS_HEADER dos = {};
+    if (!SafeMemcpyPod(&dos, hMod, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
+        return 0u;
+    }
+    IMAGE_NT_HEADERS nt = {};
+    if (!SafeMemcpyPod(&nt, reinterpret_cast<const BYTE*>(hMod) + dos.e_lfanew, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE) {
+        return 0u;
+    }
+    return nt.FileHeader.TimeDateStamp;
+}
+
+static void ResolveFaultModuleAndRva(uintptr_t addr, char* outMod, size_t outModCap, uintptr_t* outRva)
+{
+    if (outMod && outModCap > 0) strncpy_s(outMod, outModCap, "unknown", _TRUNCATE);
+    if (outRva) *outRva = 0;
+    if (!addr) return;
     HMODULE hMod = nullptr;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            (LPCSTR)addr, &hMod) && hMod) {
@@ -351,12 +368,41 @@ static void FormatAddressModule(uintptr_t addr, char* out, size_t outSize)
         const char* s2 = strrchr(modPath, '/');
         const char* lastSep = (!s1) ? s2 : (!s2 ? s1 : (s1 > s2 ? s1 : s2));
         const char* baseName = lastSep ? (lastSep + 1) : modPath;
-        uintptr_t rva = addr - (uintptr_t)hMod;
+        if (outMod && outModCap > 0 && baseName && baseName[0]) {
+            strncpy_s(outMod, outModCap, baseName, _TRUNCATE);
+        }
+        if (outRva) *outRva = addr - (uintptr_t)hMod;
+    }
+}
+
+// Formats an address as "ModuleName+0xRVA (0xAddress)"
+static void FormatAddressModule(uintptr_t addr, char* out, size_t outSize)
+{
+    char baseName[128] = {};
+    uintptr_t rva = 0;
+    ResolveFaultModuleAndRva(addr, baseName, sizeof(baseName), &rva);
+    if (strcmp(baseName, "unknown") != 0) {
         _snprintf_s(out, outSize, _TRUNCATE, "%s+0x%llX (0x%p)",
                     baseName, (unsigned long long)rva, (void*)addr);
     } else {
         _snprintf_s(out, outSize, _TRUNCATE, "0x%p", (void*)addr);
     }
+}
+
+static void LogCrashHeaderMeta(uintptr_t addr)
+{
+    char faultMod[128] = {};
+    uintptr_t faultRva = 0;
+    ResolveFaultModuleAndRva(addr, faultMod, sizeof(faultMod), &faultRva);
+    HMODULE hRmp = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCSTR)&DiagLog_LogStartupSummary, &hRmp);
+    HMODULE hExe = GetModuleHandleA(nullptr);
+    const unsigned dllTs = ReadPeTimeDateStamp(hRmp);
+    const unsigned exeTs = ReadPeTimeDateStamp(hExe);
+    DiagLog_CrashPrintf("[CRASH] version=%s crc32=%08X dll_ts=0x%08X exe_ts=0x%08X fault_mod=%s fault_rva=0x%llX",
+                        REPUBLICMP_VERSION, SaveSync_GetLocalDllCrc(), dllTs, exeTs,
+                        faultMod, (unsigned long long)faultRva);
 }
 
 static const char* FramePhaseName(int phase)
@@ -435,9 +481,9 @@ static void LogCrashFrameContext()
     DiagLog_CrashPrintf("FrameContext: SimTick=%llu | Beats=%llu | Phase=%d(%s) | StepFrame=%d | TickDebt=%.3f | SubTickAlpha=%.3f",
                         Determinism_StepCount(), dinfo.frameBeats, dinfo.framePhase, FramePhaseName(dinfo.framePhase),
                         (int)dinfo.isStepFrame, dinfo.tickDebt, dinfo.subTickAlpha);
-    DiagLog_CrashPrintf("HeldFrameCtx: InHeldDraw=%d | Drawn=%llu | TrackedVeh=%u | LastTargets=%u | LastInterp=%u | LastAlpha=%.3f | Fallbacks=%llu | RestoreRefusals=%llu",
+    DiagLog_CrashPrintf("HeldFrameCtx: InHeldDraw=%d | Drawn=%llu | TrackedVeh=%u | LastTargets=%u | LastInterp=%u | LastAlpha=%.3f | Fallbacks=%llu | RestoreRefusals=%llu | ClearParkSkipped=%llu",
                         (int)hf.inHeldDraw, hf.heldFramesDrawn, hf.trackedVehicles, hf.lastTargetsCount,
-                        hf.lastInterpolatedCount, hf.lastAlpha, hf.guardFallbacks, hf.restoreRefusals);
+                        hf.lastInterpolatedCount, hf.lastAlpha, hf.guardFallbacks, hf.restoreRefusals, hf.clearParkSkipped);
     DiagLog_CrashPrintf("SoftSyncCtx : Sent=%llu | Applied=%llu | ImmSweeps=%llu | VehSynced=%llu | Blended=%llu | Snapped=%llu | CargoFixed=%llu | BldStorageFixed=%llu | MaxDrift=%.2fm/%.2fm",
                         vss.batchesSent, vss.batchesApplied, vss.immediateSweeps, vss.vehiclesSynced,
                         vss.posBlended, vss.posSnapped, vss.cargoUpdated, vss.bldStorageUpdated, vss.lastMaxDriftM, vss.allTimeMaxDriftM);
@@ -511,6 +557,7 @@ static __declspec(noinline) void LogExceptionBodyGuarded(PEXCEPTION_POINTERS ep,
         const CONTEXT* c = ep->ContextRecord;
         DiagLog_CrashPrintf("=================================================================");
         DiagLog_CrashPrintf("[%s] EXCEPTION 0x%08lX at %s", sourceTag ? sourceTag : "VEH", (unsigned long)code, faultSym);
+        LogCrashHeaderMeta((uintptr_t)ep->ExceptionRecord->ExceptionAddress);
         if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
             const char* op = (ep->ExceptionRecord->ExceptionInformation[0] == 0) ? "READ" :
                              (ep->ExceptionRecord->ExceptionInformation[0] == 1) ? "WRITE" : "EXEC";
@@ -696,9 +743,10 @@ static void RunTerminateDumpBody() noexcept
         }
         DiagLog_CrashPrintf("=================================================================");
         DiagLog_CrashPrintf("[TERMINATE] std::terminate invoked (uncaught C++ exception or noexcept violation)");
-        LogCrashFrameContext();
         void* frames[20] = {};
         const USHORT nFrames = RtlCaptureStackBackTrace(0, 20, frames, nullptr);
+        LogCrashHeaderMeta(nFrames > 0 ? (uintptr_t)frames[0] : 0);
+        LogCrashFrameContext();
         for (USHORT i = 0; i < nFrames; ++i) {
             char sym[256] = {};
             FormatAddressModule((uintptr_t)frames[i], sym, sizeof(sym));
@@ -905,16 +953,7 @@ void DiagLog_LogStartupSummary(void)
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        (LPCSTR)&DiagLog_LogStartupSummary, &hRmp);
 
-    unsigned peStamp = 0;
-    if (hExe) {
-        IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)hExe;
-        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
-            IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)((BYTE*)hExe + dos->e_lfanew);
-            if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                peStamp = nt->FileHeader.TimeDateStamp;
-            }
-        }
-    }
+    const unsigned peStamp = ReadPeTimeDateStamp(hExe);
 
     char rmpPath[MAX_PATH] = {};
     if (hRmp) GetModuleFileNameA(hRmp, rmpPath, MAX_PATH);
@@ -1084,10 +1123,10 @@ static void DumpLiveSnapshot(const char* tag)
         HeldFrame_GetDiagStats(&hf);
         VehicleSoftSyncDiagStats vss = {};
         VehicleSoftSync_GetDiagStats(&vss);
-        AppendDiagLine(batch, tag, "HeldFrame: Beats=%llu | Phase=%d(%s) | TickDebt=%.3f | SubTickAlpha=%.3f | Drawn=%llu | TrackedVeh=%u | LastTargets=%u | LastInterp=%u | Fallbacks=%llu | RestoreRefusals=%llu",
+        AppendDiagLine(batch, tag, "HeldFrame: Beats=%llu | Phase=%d(%s) | TickDebt=%.3f | SubTickAlpha=%.3f | Drawn=%llu | TrackedVeh=%u | LastTargets=%u | LastInterp=%u | Fallbacks=%llu | RestoreRefusals=%llu | ClearParkSkipped=%llu",
                        dinfo.frameBeats, dinfo.framePhase, FramePhaseName(dinfo.framePhase), dinfo.tickDebt, dinfo.subTickAlpha,
                        hf.heldFramesDrawn, hf.trackedVehicles, hf.lastTargetsCount, hf.lastInterpolatedCount,
-                       hf.guardFallbacks, hf.restoreRefusals);
+                       hf.guardFallbacks, hf.restoreRefusals, hf.clearParkSkipped);
         AppendDiagLine(batch, tag, "SoftSync: Sent=%llu | Applied=%llu | ImmSweeps=%llu | VehSynced=%llu | Blended=%llu | Snapped=%llu | CargoFixed=%llu | BldStorageFixed=%llu | MaxDrift=%.2fm (AllTime=%.2fm)",
                        vss.batchesSent, vss.batchesApplied, vss.immediateSweeps, vss.vehiclesSynced,
                        vss.posBlended, vss.posSnapped, vss.cargoUpdated, vss.bldStorageUpdated, vss.lastMaxDriftM, vss.allTimeMaxDriftM);
