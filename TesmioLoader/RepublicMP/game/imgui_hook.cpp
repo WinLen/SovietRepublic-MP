@@ -103,13 +103,42 @@ static bool IsDualTestbedActive()
     return IsDualTestbed();
 }
 
+bool ImGuiHook_ShouldProcessWndProc(bool inSession, bool nativeMenuWantsInput, bool waitingLobby,
+                                    bool syncActive, bool syncBlocksWorldInput, bool dualTestbed)
+{
+    return inSession || nativeMenuWantsInput || waitingLobby || syncActive ||
+           syncBlocksWorldInput || dualTestbed;
+}
+
 static bool IsInCoopOrOverlay()
 {
-    return (SaveSync_GetState() != SESSION_IDLE) ||
-           NativeMenu_WantsInput() ||
-           SaveSync_IsWaitingLobbyActive() ||
-           SyncBlock_IsActive() ||
-           IsDualTestbedActive();
+    return ImGuiHook_ShouldProcessWndProc(
+        SaveSync_GetState() != SESSION_IDLE,
+        NativeMenu_WantsInput(),
+        SaveSync_IsWaitingLobbyActive(),
+        SyncBlock_IsActive(),
+        SyncBlock_BlocksWorldInput(),
+        IsDualTestbedActive());
+}
+
+struct OverlayInputFlags {
+    bool lobbyOrSyncVisible;
+    bool syncBlocking;
+    bool overlayActive;
+    bool effectiveVisible;
+    bool showOurCursor;
+};
+
+static OverlayInputFlags ComputeOverlayInputFlags(const ImGuiIO& io)
+{
+    OverlayInputFlags f = {};
+    f.lobbyOrSyncVisible = SyncBlock_IsActive() || SaveSync_IsWaitingLobbyActive() ||
+                           (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded());
+    f.syncBlocking = SyncBlock_BlocksWorldInput();
+    f.overlayActive = NativeMenu_WantsInput() || f.lobbyOrSyncVisible || g_windowBarHovered;
+    f.effectiveVisible = f.syncBlocking || f.overlayActive;
+    f.showOurCursor = f.syncBlocking || (f.overlayActive && io.WantCaptureMouse);
+    return f;
 }
 
 static bool HandleTabInspectToggle(UINT msg, WPARAM wParam, LPARAM lParam)
@@ -136,7 +165,7 @@ static bool ShouldSwallowInputMessage(UINT msg, bool overlayActive, bool imguiWa
         case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_MOUSEMOVE:
         case WM_KEYDOWN: case WM_KEYUP:
         case WM_CHAR: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
-            if (!io.WantCaptureKeyboard && overlayActive &&
+            if (!syncBlocking && !io.WantCaptureKeyboard && overlayActive &&
                 (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP))
                 return false; // let keyboard hotkeys reach the game when only hovering the top bar
             return true;
@@ -357,28 +386,28 @@ static LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return TRUE;
     }
 
-    bool lobbyOrSyncVisible = SyncBlock_IsActive() || SaveSync_IsWaitingLobbyActive() ||
-                              (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded());
-    bool syncBlocking = SyncBlock_BlocksWorldInput();
-    bool overlayActive = NativeMenu_WantsInput() || lobbyOrSyncVisible || g_windowBarHovered;
-    bool effectiveVisible = syncBlocking || overlayActive;
-
     ImGuiIO& io = ImGui::GetIO();
-    bool showOurCursor = syncBlocking || (overlayActive && io.WantCaptureMouse);
-    io.MouseDrawCursor = showOurCursor;
+    const OverlayInputFlags f = ComputeOverlayInputFlags(io);
+    io.MouseDrawCursor = f.showOurCursor;
+
+    if (f.syncBlocking && hwnd == GetForegroundWindow() &&
+        (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+         msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP)) {
+        ClipCursor(nullptr);
+    }
 
     // Always let ImGui track mouse position so top bar hover works seamlessly.
-    if (effectiveVisible || msg == WM_MOUSEMOVE)
+    if (f.effectiveVisible || msg == WM_MOUSEMOVE)
         ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
 
-    bool imguiWantsInput = overlayActive && (io.WantCaptureMouse || io.WantCaptureKeyboard);
+    bool imguiWantsInput = f.overlayActive && (io.WantCaptureMouse || io.WantCaptureKeyboard);
 
-    if (ShouldSwallowInputMessage(msg, overlayActive, imguiWantsInput, syncBlocking, lobbyOrSyncVisible, io))
+    if (ShouldSwallowInputMessage(msg, f.overlayActive, imguiWantsInput, f.syncBlocking, f.lobbyOrSyncVisible, io))
     {
         return TRUE;
     }
 
-    if (showOurCursor && msg == WM_SETCURSOR)
+    if (f.showOurCursor && msg == WM_SETCURSOR)
         return TRUE;
 
     return CallWindowProc(g_originalWndProc, hwnd, msg, wParam, lParam);
@@ -771,13 +800,12 @@ void ImGuiHook_NewFrameAndRender()
 
     UpdateWindowTitlePeriodic(g_hwnd);
 
-    bool lobbyOrSyncVisible = SyncBlock_IsActive() || SaveSync_IsWaitingLobbyActive() ||
-                              (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded());
-    bool syncBlocking = SyncBlock_BlocksWorldInput();
-    bool overlayActive = NativeMenu_WantsInput() || lobbyOrSyncVisible || g_windowBarHovered;
-
     ImGuiIO& io = ImGui::GetIO();
-    io.MouseDrawCursor = syncBlocking || (overlayActive && io.WantCaptureMouse);
+    const OverlayInputFlags f = ComputeOverlayInputFlags(io);
+    io.MouseDrawCursor = f.showOurCursor;
+    if (f.syncBlocking && g_hwnd && GetForegroundWindow() == g_hwnd) {
+        ClipCursor(nullptr);
+    }
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();

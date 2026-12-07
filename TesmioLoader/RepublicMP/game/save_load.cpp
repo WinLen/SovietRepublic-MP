@@ -3,7 +3,12 @@
 #include "save_load.h"
 #include "../determinism/determinism.h"
 #include "../session/two_states.h"
+#include <atomic>
 #include <string.h>
+
+static std::atomic<uint64_t> g_triggerLoadStartedBefore{0};
+static std::atomic<uint64_t> g_triggerLoadCompletedBefore{0};
+static std::atomic<bool>     g_hasTriggerSnapshot{false};
 
 void SaveLoad_Bind(const TsmHost* host)
 {
@@ -41,37 +46,139 @@ void TriggerLoadSave(const char* saveName)
     *GetTerrainFlagPtr() = 0;  // must be 0, otherwise the name above gets overwritten with a hardcoded terrain
     *GetReturnMenuPtr() = 0;
 
-    Logf("republicmp  SAVE_LOAD: triggering load of [%s]", fullName);
+    const uint64_t startedBefore = Determinism_GetLoadStartedCount();
+    const uint64_t completedBefore = Determinism_GetLoadCompletedCount();
+    g_triggerLoadStartedBefore.store(startedBefore, std::memory_order_release);
+    g_triggerLoadCompletedBefore.store(completedBefore, std::memory_order_release);
+    g_hasTriggerSnapshot.store(true, std::memory_order_release);
+
+    Logf("republicmp  SAVE_LOAD: triggering load of [%s] (started=%llu completed=%llu)",
+         fullName,
+         static_cast<unsigned long long>(startedBefore),
+         static_cast<unsigned long long>(completedBefore));
     *GetLoadTriggerPtr() = 1;
+}
+
+SaveLoadWaitAction SaveLoad_EvaluateWaitStep(const SaveLoadWaitInput& in, DWORD* outNextNotStartedGraceMs)
+{
+    const bool loadStarted = (in.loadStartedNow > in.loadStartedBefore);
+    const bool loadCompleted = (in.loadCompletedNow > in.loadCompletedBefore);
+
+    if (loadCompleted && !in.triggerNonZero && !in.worldLoading) {
+        if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = 0;
+        return in.aborted ? SAVE_LOAD_WAIT_FAILED : SAVE_LOAD_WAIT_DONE;
+    }
+
+    if (in.timeoutMs > 0 && in.totalWaitedMs >= in.timeoutMs) {
+        if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = in.notStartedGraceMs;
+        return SAVE_LOAD_WAIT_FAILED;
+    }
+
+    if (loadStarted) {
+        if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = 0;
+        return SAVE_LOAD_WAIT_CONTINUE;
+    }
+
+    if (in.aborted && !in.triggerNonZero && !in.worldLoading) {
+        if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = in.notStartedGraceMs;
+        return SAVE_LOAD_WAIT_FAILED;
+    }
+
+    const DWORD step = (in.stepMs > 0) ? in.stepMs : 1;
+    const DWORD nextGrace = in.notStartedGraceMs + step;
+    if (in.startTimeoutMs > 0 && (in.totalWaitedMs + step) >= in.startTimeoutMs) {
+        if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = nextGrace;
+        return SAVE_LOAD_WAIT_FAILED;
+    }
+
+    if (!in.aborted && !in.triggerNonZero &&
+        in.graceBeforeRearmMs > 0 && nextGrace >= in.graceBeforeRearmMs &&
+        in.rearmCount < in.maxRearms) {
+        if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = 0;
+        return SAVE_LOAD_WAIT_REARM;
+    }
+
+    if (outNextNotStartedGraceMs) *outNextNotStartedGraceMs = nextGrace;
+    return SAVE_LOAD_WAIT_CONTINUE;
 }
 
 bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abortCheck)(void*), void* abortCtx)
 {
     volatile char* trigger = GetLoadTriggerPtr();
-    const DWORD stepMs = 50;
-    bool aborted = false;
-
-    if (timeoutMs == 0) {
-        // No cap - wait until load completes or abort check triggered and engine load finishes.
-        for (;;) {
-            if (*trigger == 0 && !Determinism_WorldLoading()) return !aborted;
-            if (!aborted && ((cancelFlag && *cancelFlag) || (abortCheck && abortCheck(abortCtx)))) {
-                Logf("republicmp  SAVE_LOAD: WaitForLoadToFinish aborted/cancelled; waiting for engine load cycle to safely complete...");
-                aborted = true;
-            }
-            Sleep(stepMs);
-        }
+    uint64_t loadStartedBefore = 0;
+    uint64_t loadCompletedBefore = 0;
+    if (g_hasTriggerSnapshot.exchange(false, std::memory_order_acq_rel)) {
+        loadStartedBefore = g_triggerLoadStartedBefore.load(std::memory_order_acquire);
+        loadCompletedBefore = g_triggerLoadCompletedBefore.load(std::memory_order_acquire);
+    } else {
+        loadStartedBefore = Determinism_GetLoadStartedCount();
+        loadCompletedBefore = Determinism_GetLoadCompletedCount();
     }
 
-    for (DWORD waited = 0; waited < timeoutMs; waited += stepMs) {
-        if (*trigger == 0 && !Determinism_WorldLoading()) return !aborted;
+    const DWORD stepMs = 50;
+    const DWORD graceBeforeRearmMs = 1500;
+    const DWORD startTimeoutMs = (timeoutMs > 0 && timeoutMs < 12000) ? timeoutMs : 12000;
+    const int maxRearms = 2;
+
+    DWORD totalWaitedMs = 0;
+    DWORD notStartedGraceMs = 0;
+    int rearmCount = 0;
+    bool aborted = false;
+
+    for (;;) {
         if (!aborted && ((cancelFlag && *cancelFlag) || (abortCheck && abortCheck(abortCtx)))) {
             Logf("republicmp  SAVE_LOAD: WaitForLoadToFinish aborted/cancelled; waiting for engine load cycle to safely complete...");
             aborted = true;
         }
+
+        SaveLoadWaitInput in = {};
+        in.triggerNonZero = (*trigger != 0);
+        in.worldLoading = Determinism_WorldLoading();
+        in.loadStartedBefore = loadStartedBefore;
+        in.loadCompletedBefore = loadCompletedBefore;
+        in.loadStartedNow = Determinism_GetLoadStartedCount();
+        in.loadCompletedNow = Determinism_GetLoadCompletedCount();
+        in.stepMs = stepMs;
+        in.totalWaitedMs = totalWaitedMs;
+        in.timeoutMs = timeoutMs;
+        in.notStartedGraceMs = notStartedGraceMs;
+        in.graceBeforeRearmMs = graceBeforeRearmMs;
+        in.startTimeoutMs = startTimeoutMs;
+        in.rearmCount = rearmCount;
+        in.maxRearms = maxRearms;
+        in.aborted = aborted;
+
+        const SaveLoadWaitAction act = SaveLoad_EvaluateWaitStep(in, &notStartedGraceMs);
+        if (act == SAVE_LOAD_WAIT_DONE) {
+            Logf("republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=%lu ms, rearms=%d)",
+                 static_cast<unsigned long>(totalWaitedMs), rearmCount);
+            return true;
+        }
+        if (act == SAVE_LOAD_WAIT_FAILED) {
+            Logf("republicmp  SAVE_LOAD: WaitForLoadToFinish failed (waited=%lu ms, started=%llu/%llu, completed=%llu/%llu, trig=%d, worldLoading=%d, aborted=%d, rearms=%d)",
+                 static_cast<unsigned long>(totalWaitedMs),
+                 static_cast<unsigned long long>(in.loadStartedNow),
+                 static_cast<unsigned long long>(loadStartedBefore),
+                 static_cast<unsigned long long>(in.loadCompletedNow),
+                 static_cast<unsigned long long>(loadCompletedBefore),
+                 in.triggerNonZero ? 1 : 0,
+                 in.worldLoading ? 1 : 0,
+                 aborted ? 1 : 0,
+                 rearmCount);
+            return false;
+        }
+        if (act == SAVE_LOAD_WAIT_REARM) {
+            ++rearmCount;
+            *GetTerrainFlagPtr() = 0;
+            *GetReturnMenuPtr() = 0;
+            *trigger = 1;
+            Logf("republicmp  [SAVE_LOAD] LoadWorld did not start and trigger=0 after %lu ms -> re-armed LOAD_TRIGGER=1 (attempt %d/%d)",
+                 static_cast<unsigned long>(totalWaitedMs), rearmCount, maxRearms);
+        }
+
         Sleep(stepMs);
+        totalWaitedMs += stepMs;
     }
-    return false;
 }
 
 static char* GetWorldStatePtr()

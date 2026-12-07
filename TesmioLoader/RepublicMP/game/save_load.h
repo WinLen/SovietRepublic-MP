@@ -12,6 +12,7 @@
 
 #include "tesmio_plugin.h"
 #include "../core/engine_rva.h"
+#include <stdint.h>
 
 // Load side (plain globals).
 #define RETURN_MENU_DAT_RVA   0x9DDC74  // cleared together with the trigger
@@ -21,6 +22,33 @@
 // Save side (fields of the world object at WORLD_THIS_RVA).
 #define SAVE_DELAY_COUNTER_OFFSET   0x14DF0   // float: frames to wait - forced to 0
 #define SAVE_NAME_FIELD_PREFIX      "save/"
+
+enum SaveLoadWaitAction {
+    SAVE_LOAD_WAIT_CONTINUE = 0, // Keep polling
+    SAVE_LOAD_WAIT_REARM    = 1, // Re-arm LOAD_TRIGGER_DAT_RVA = 1 if LoadWorld has not started
+    SAVE_LOAD_WAIT_DONE     = 2, // Load cycle verified started & completed
+    SAVE_LOAD_WAIT_FAILED   = 3, // LoadWorld failed to start, timed out, or aborted
+};
+
+struct SaveLoadWaitInput {
+    bool     triggerNonZero;
+    bool     worldLoading;
+    uint64_t loadStartedBefore;
+    uint64_t loadCompletedBefore;
+    uint64_t loadStartedNow;
+    uint64_t loadCompletedNow;
+    DWORD    stepMs;
+    DWORD    totalWaitedMs;
+    DWORD    timeoutMs;           // 0 = no total cap once LoadWorld has started
+    DWORD    notStartedGraceMs;   // time elapsed since trigger/rearm with loadStartedNow == loadStartedBefore
+    DWORD    graceBeforeRearmMs;  // e.g. 1500 ms
+    DWORD    startTimeoutMs;      // e.g. 12000 ms
+    int      rearmCount;
+    int      maxRearms;           // e.g. 2
+    bool     aborted;
+};
+
+SaveLoadWaitAction SaveLoad_EvaluateWaitStep(const SaveLoadWaitInput& in, DWORD* outNextNotStartedGraceMs);
 
 void SaveLoad_Bind(const TsmHost* host);
 

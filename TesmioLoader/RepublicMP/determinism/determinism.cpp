@@ -1136,6 +1136,8 @@ static void EmptySearchPool()
 }
 
 static volatile bool g_inLoadWorldCall = false;
+static std::atomic<uint64_t> g_loadStartedCount{0};
+static std::atomic<uint64_t> g_loadCompletedCount{0};
 
 // Verified against SOVIET64.exe v1.2.0.9 (0x2AA161, 0x2AAA23, 0x2AAAD8, 0x88258E, 0x8829BF)
 // and C3DDLL64.dll C3D_CONFIGURATOR::GetValueInteger (0x56D30):
@@ -1349,6 +1351,7 @@ static void SafeCallLoadWorld()
 
 static void HookedLoadWorld(void)
 {
+    g_loadStartedCount.fetch_add(1, std::memory_order_acq_rel);
     // A probe run starts its generator epoch exactly at the load, so the
     // random numbers the load itself draws are the same in both runs.
     bool session = g_sessionLoadPending;
@@ -1370,6 +1373,7 @@ static void HookedLoadWorld(void)
             Determinism_InvalidateFillingEventCache();
             TwoStates_OnAnyWorldLoaded(false);
             g_inLoadWorldCall = false;
+            g_loadCompletedCount.fetch_add(1, std::memory_order_acq_rel);
             return;
         }
         g_simThread = GetCurrentThreadId();
@@ -1399,6 +1403,7 @@ static void HookedLoadWorld(void)
         g_sessionRunning = true;
         g_sessionLoadPending = false;
         g_inLoadWorldCall = false;
+        g_loadCompletedCount.fetch_add(1, std::memory_order_acq_rel);
         Logf("republicmp  LOCKSTEP: shared simulation starts at this load (%s)", g_sessionHost ? "host" : "player");
         return;
     }
@@ -1423,6 +1428,7 @@ static void HookedLoadWorld(void)
         Commands_ProbeRun(g_probeRun, g_probeRecord);
         InterlockedExchange(&g_probeState, PROBE_RUNNING);
     }
+    g_loadCompletedCount.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void Determinism_RunHookedLoadWorldForTest(void (*mockLoadWorld)(void))
@@ -1544,6 +1550,16 @@ bool Determinism_BeginSession(bool host)
 bool Determinism_WorldLoading()
 {
     return g_inLoadWorldCall || g_sessionLoadPending || GetProbeState() == PROBE_WAIT_LOAD;
+}
+
+uint64_t Determinism_GetLoadStartedCount()
+{
+    return g_loadStartedCount.load(std::memory_order_acquire);
+}
+
+uint64_t Determinism_GetLoadCompletedCount()
+{
+    return g_loadCompletedCount.load(std::memory_order_acquire);
 }
 
 bool Determinism_SessionRunning()

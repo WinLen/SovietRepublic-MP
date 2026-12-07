@@ -2133,6 +2133,9 @@ static void ModSync_QueueDownloadConsent(const std::vector<WireModEntry>& missin
     UnlockMods();
 }
 
+static bool ClearDownloadModalStateLocked(bool clearPendingMods, bool resetLastTick);
+static void FinalizeHostModalAbandon(bool wasForHost);
+
 static void ModSync_StartBatchDownload(const std::vector<WireModEntry>& missingMods)
 {
     LockMods();
@@ -2142,14 +2145,14 @@ static void ModSync_StartBatchDownload(const std::vector<WireModEntry>& missingM
     g_downloadHasFailures = false;
     g_lastDownloadTickMs = 0;
     if (missingMods.empty() || !ModSync_IsSteamUgcOnline() || !VerifySteamUgcActiveLocked() || !pUGC_DownloadItem) {
-        g_downloadActive = false;
-        g_downloadAllCompleted = false;
+        const bool wasForHost = ClearDownloadModalStateLocked(true, false);
         if (!missingMods.empty()) {
             SetOfflineWarningLocked("Steam Workshop offline: batch mod download skipped");
             DiagLog_Printf("MOD_SYNC", "StartBatchDownload skipped (%zu mod(s)): Steam Workshop offline",
                            missingMods.size());
         }
         UnlockMods();
+        FinalizeHostModalAbandon(wasForHost);
         return;
     }
 

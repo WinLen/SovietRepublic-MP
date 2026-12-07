@@ -589,6 +589,7 @@ UI_MIRROR_LINE_RE = re.compile(
     r"^(?:\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\]\s+\[TID:\d+\]\s+)?\[UI\s*\]\s"
 )
 FORBIDDEN_PATTERNS = [
+    ("SAVE_LOAD_FAILED", re.compile(r"SAVE_LOAD:\s+WaitForLoadToFinish failed\b")),
     ("CRASH_CATEGORY", re.compile(r"\[CRASH\s*\]")),
     ("VEH_UEF_EXCEPTION", re.compile(r"\[(VEH|UEF)\]\s+EXCEPTION\s+0x[0-9A-Fa-f]+")),
     ("TERMINATE", re.compile(r"\[TERMINATE\]\s+std::terminate")),
@@ -1273,6 +1274,8 @@ def evaluate_v1818_markers(
     client_tl: str = "",
     require_state_hash: bool = True,
     host_tl: str = "",
+    resync: bool = False,
+    reconnect_enabled: bool = False,
 ) -> List[str]:
     if conflict_probe:
         return evaluate_conflict_probe_gate(host_diag, client_diag, client_tl)
@@ -1320,6 +1323,8 @@ def evaluate_v1818_markers(
              r'\[SMOKE_CONSTR\]\s+passiveBorderClamp=1\s+b00After=270\s+blueprintCitizens=0\s+inviteSubmitted=1\s+relocateSubmitted=1'),
             ("smoke_cancel_demol_verified",
              r'\[SMOKE_CANCEL_DEMOL\]\s+hookUi=1\s+dedup=1\s+eb1Masked=1\s+eb0Cap=1\s+timer=[\d.]+\s+tickDelta=0\s+restored=1'),
+            ("smoke_oneway_twoway_verified",
+             r'\[SMOKE_ONEWAY\]\s+segType=\d+\s+dir=0->1->0\s+roads=\d+==\d+\s+autoSearch=1\s+demol=0'),
             ("demolish_immediate_drain",
              r'\[DEMOLISH\]\s+immediate boundary drain bld=0x[0-9A-Fa-f]+ timer=[\d.]+ drained=1'),
             ("demolish_cancel_drain",
@@ -1348,11 +1353,54 @@ def evaluate_v1818_markers(
             ("invite_citizens_under_constr_skipped", r'GAME CALL:\s+invite_citizens skipped \(not ready: progress=0\.00\b'),
             ("worker_relocate_under_constr_rejected", r'building under construction or demolishing'),
             ("demolish_idempotent_skip", r'\[DEMOLISH\]\s+idempotent_skip\s+bld=0x[0-9A-Fa-f]+'),
+            ("save_load_verified_completed", r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b'),
         )
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
             for name, pat in tl_checks:
                 if not re.search(pat, tl_text, re.MULTILINE):
                     failures.append(f"{role} tesmioloader.log missing {name}")
+        if profile == "full" and resync:
+            if not re.search(
+                r'\[SMOKE_TOOLCO\]\s+role=CLIENT\s+phase=resync\b.*\bautoSearch=1->1\b.*\bok=1\b',
+                client_diag,
+                re.MULTILINE,
+            ):
+                failures.append("CLIENT Diagnostics.log missing smoke_toolco_resync_verified")
+            if not re.search(
+                r'CLIENT_SETTINGS:\s+captured live client toolco\.bin\s+\(groups=[1-9]\d*\s+offices=\d+\s+bytes=[1-9]\d*\s+fp=[0-9a-fA-F]{16}\)',
+                client_tl,
+                re.MULTILINE,
+            ):
+                failures.append("CLIENT tesmioloader.log missing client_settings_toolco_captured")
+            if not re.search(
+                r'CLIENT_SETTINGS:\s+restored client BuildMode, autoPopulate=\d+\s+&\s+autoSearchOffices=1 after resync',
+                client_tl,
+                re.MULTILINE,
+            ):
+                failures.append("CLIENT tesmioloader.log missing client_settings_autosearch_restored")
+    elif profile == "lifecycle":
+        for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
+            if tl_text and not re.search(r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b', tl_text, re.MULTILINE):
+                failures.append(f"{role} tesmioloader.log missing save_load_verified_completed")
+        if reconnect_enabled:
+            if not re.search(
+                r'\[SMOKE_TOOLCO\]\s+role=CLIENT\s+phase=reconnect\b.*\bok=1\b',
+                client_diag,
+                re.MULTILINE,
+            ):
+                failures.append("CLIENT Diagnostics.log missing smoke_toolco_reconnect_verified")
+            if client_tl and not re.search(
+                r'CLIENT_SETTINGS:\s+captured live client toolco\.bin\s+\(groups=[1-9]\d*\s+offices=\d+\s+bytes=[1-9]\d*\s+fp=[0-9a-fA-F]{16}\)',
+                client_tl,
+                re.MULTILINE,
+            ):
+                failures.append("CLIENT tesmioloader.log missing client_settings_toolco_captured")
+            if client_tl and not re.search(
+                r'CLIENT_SETTINGS:\s+restored client toolco\.bin from world cache on join\s+\(fp=[0-9a-fA-F]{16}\)',
+                client_tl,
+                re.MULTILINE,
+            ):
+                failures.append("CLIENT tesmioloader.log missing client_settings_toolco_cache_restored")
 
     return failures
 
@@ -1764,6 +1812,7 @@ def required_steps_for_profile(
             steps.append(("LAN_DISCOVERY_JOIN", "CLIENT"))
         if reconnect_enabled:
             steps.append(("RESYNC_TIMER_RESET", "CLIENT"))
+            steps.append(("CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT"))
         return tuple(steps)
     if profile == "chaos":
         steps = [
@@ -1800,6 +1849,7 @@ def required_steps_for_profile(
             ("ROAD_BUILD_HOST", "HOST"),
             ("FOOTPATH_JOIN_ROAD", "HOST"),
             ("ROAD_UPGRADE_HOST", "HOST"),
+            ("ROAD_ONEWAY_TWOWAY_HOST", "HOST"),
             ("ROAD_DEMOLISH_CLEANUP", "HOST"),
             ("ROAD_JOIN_HUB_HOST", "HOST"),
             ("ROAD_SIGN_PLACE_TOGGLE_HOST", "HOST"),
@@ -1832,6 +1882,7 @@ def required_steps_for_profile(
             ("ROAD_BUILD_HOST", "HOST"),
             ("FOOTPATH_JOIN_ROAD", "HOST"),
             ("ROAD_UPGRADE_HOST", "HOST"),
+            ("ROAD_ONEWAY_TWOWAY_HOST", "HOST"),
             ("ROAD_DEMOLISH_CLEANUP", "HOST"),
             ("ROAD_JOIN_HUB_HOST", "HOST"),
             ("ROAD_SIGN_PLACE_TOGGLE_HOST", "HOST"),
@@ -1842,6 +1893,7 @@ def required_steps_for_profile(
             ("NET_POWER_BUILD_DEMOLISH", "HOST"),
             ("NET_PIPE_BUILD_DEMOLISH", "HOST"),
             ("NET_RAIL_BUILD_DEMOLISH", "HOST"),
+            ("NET_SECOND_ROAD_BUILD_DEMOLISH", "HOST"),
             ("CAPTURE_BLD_SWITCH", "HOST"),
             ("CAPTURE_VEH_SWITCH", "HOST"),
             ("CAPTURE_SETTING_DIFF", "HOST"),
@@ -1879,6 +1931,8 @@ def required_steps_for_profile(
         common.append(("LIVE_RESYNC", "HOST"))
         common.append(("RESYNC_TIMER_RESET", "HOST"))
         common.append(("RESYNC_TIMER_RESET", "CLIENT"))
+        if profile == "full":
+            common.append(("CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT"))
     if lan_discovery:
         common.append(("LAN_DISCOVERY_JOIN", "CLIENT"))
     return tuple(common)
@@ -2567,6 +2621,7 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_CO_MOVEIN] type=civ_dedina2a b00=65 restrict=0 progress=1.00 citizens=6 hasSoviet=1",
         "[SMOKE_CONSTR] passiveBorderClamp=1 b00After=270 blueprintCitizens=0 inviteSubmitted=1 relocateSubmitted=1",
         "[SMOKE_CANCEL_DEMOL] hookUi=1 dedup=1 eb1Masked=1 eb0Cap=1 timer=7.00 tickDelta=0 restored=1",
+        "[SMOKE_ONEWAY] segType=1 dir=0->1->0 roads=14==14 autoSearch=1 demol=0",
         "[DEMOLISH] immediate boundary drain bld=0x12345678 timer=12.10 drained=1",
         "[DEMOLISH] cancel-demolish boundary drain bld=0x12345678 drained=1",
     ])
@@ -2583,6 +2638,7 @@ def _self_test_v1818_gates() -> None:
         "republicmp  GAME CALL: invite_citizens skipped (not ready: progress=0.00 demol=0)",
         "republicmp  ROUTE: worker relocate (this PC): building under construction or demolishing",
         "republicmp  [DEMOLISH] idempotent_skip bld=0x12345678 at (10.00,20.00,30.00) category=14 (+0xEA8=1)",
+        "republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=2100 ms, rearms=0)",
     ])
     assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines) == []
 
@@ -2609,6 +2665,12 @@ def _self_test_v1818_gates() -> None:
     bad_f1_host = full_host_diag.replace("driftFixes=+1", "driftFixes=+0")
     fails_f1 = evaluate_v1818_markers("full", False, bad_f1_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
     assert fails_f1 and any("smoke_f1_grid_snap_preserved" in f for f in fails_f1)
+    bad_ow_host = full_host_diag.replace("demol=0", "demol=1")
+    fails_ow = evaluate_v1818_markers("full", False, bad_ow_host, full_cli_diag, client_tl=full_tl_lines, host_tl=full_tl_lines)
+    assert fails_ow and any("smoke_oneway_twoway_verified" in f for f in fails_ow)
+    no_sl_tl = "\n".join(l for l in full_tl_lines.splitlines() if "WaitForLoadToFinish" not in l)
+    fails_sl = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_sl_tl, host_tl=full_tl_lines)
+    assert fails_sl and any("CLIENT tesmioloader.log missing save_load_verified_completed" in f for f in fails_sl)
     bad_drain_cli = full_cli_diag.replace("timer=12.10 drained=1", "timer=12.10 drained=0")
     fails_drain = evaluate_v1818_markers("full", False, full_host_diag, bad_drain_cli, client_tl=full_tl_lines, host_tl=full_tl_lines)
     assert fails_drain and any("demolish_immediate_drain" in f for f in fails_drain)
@@ -2634,11 +2696,58 @@ def _self_test_v1818_gates() -> None:
         ("CONSTR_GUARDS_CLAMP_INVITE_RELOCATE", "HOST"),
         ("PAUSED_BLUEPRINT_DEMOLISH_DRAIN", "HOST"),
         ("PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST"),
+        ("ROAD_ONEWAY_TWOWAY_HOST", "HOST"),
     ):
         assert step in req_full, f"Missing {step} in full"
         assert step in req_one, f"Missing {step} in one_state"
+    assert ("NET_SECOND_ROAD_BUILD_DEMOLISH", "HOST") in req_full
     assert ("MEASUREMENT_TOOL_ISOLATION", "HOST") in req_full
     assert ("MEASUREMENT_TOOL_ISOLATION", "HOST") not in req_one
+
+    # 10. test_v1820_bug6_toolco_and_autosearch_gates (full+resync and lifecycle+reconnect)
+    req_full_resync = required_steps_for_profile("full", resync=True, mode=1)
+    req_life_reconn = required_steps_for_profile("lifecycle", resync=False, reconnect_enabled=True)
+    assert ("CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT") in req_full_resync
+    assert ("CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT") in req_life_reconn
+    resync_cli_diag = full_cli_diag + "\n[SMOKE_TOOLCO] role=CLIENT phase=resync gen=1 groups=10 offices=2 bytes=49 autoSearch=1->1 ok=1"
+    resync_cli_tl = full_tl_lines + "\n".join([
+        "",
+        "republicmp  CLIENT_SETTINGS: captured live client toolco.bin (groups=10 offices=2 bytes=49 fp=0123456789abcdef)",
+        "republicmp  CLIENT_SETTINGS: restored client BuildMode, autoPopulate=0 & autoSearchOffices=1 after resync",
+    ])
+    assert evaluate_v1818_markers(
+        "full", False, full_host_diag, resync_cli_diag,
+        client_tl=resync_cli_tl, host_tl=full_tl_lines, resync=True,
+    ) == []
+    bad_as_tl = resync_cli_tl.replace("autoSearchOffices=1 after resync", "autoSearchOffices=0 after resync")
+    fails_as = evaluate_v1818_markers(
+        "full", False, full_host_diag, resync_cli_diag,
+        client_tl=bad_as_tl, host_tl=full_tl_lines, resync=True,
+    )
+    assert fails_as and any("client_settings_autosearch_restored" in f for f in fails_as)
+
+    life_cli_diag = "\n".join([
+        "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
+        "SIM_PATCHES: 28 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35)",
+        "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
+        "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
+        "[SMOKE_TOOLCO] role=CLIENT phase=reconnect gen=0 groups=10 offices=0 bytes=41 ok=1",
+    ])
+    life_cli_tl = "\n".join([
+        "republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=2000 ms, rearms=0)",
+        "republicmp  CLIENT_SETTINGS: captured live client toolco.bin (groups=10 offices=0 bytes=41 fp=0123456789abcdef)",
+        "republicmp  CLIENT_SETTINGS: restored client toolco.bin from world cache on join (fp=0123456789abcdef)",
+    ])
+    assert evaluate_v1818_markers(
+        "lifecycle", False, full_host_diag, life_cli_diag,
+        client_tl=life_cli_tl, host_tl=full_tl_lines, reconnect_enabled=True,
+    ) == []
+    bad_cache_tl = life_cli_tl.replace("restored client toolco.bin from world cache on join", "removed host toolco.bin from incoming initial save")
+    fails_cache = evaluate_v1818_markers(
+        "lifecycle", False, full_host_diag, life_cli_diag,
+        client_tl=bad_cache_tl, host_tl=full_tl_lines, reconnect_enabled=True,
+    )
+    assert fails_cache and any("client_settings_toolco_cache_restored" in f for f in fails_cache)
 
 
 def _self_test_lockstep_net_and_prev_crash_gates() -> None:
@@ -3076,7 +3185,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     host_diag_txt = _read_diag_combined(logs["HOST_DIAG"])
                     cli_diag_txt = _read_diag_combined(logs["CLI_DIAG"])
                     host_tl_txt = logs["HOST_LOAD"].read_text(encoding="utf-8", errors="replace") if logs["HOST_LOAD"].is_file() else ""
-                    cli_tl_txt = logs["CLI_LOAD"].read_text(encoding="utf-8", errors="replace") if logs["CLI_LOAD"].is_file() else ""
+                    cli_tl_txt = _read_diag_combined(logs["CLI_LOAD"])
                     marker_failures = evaluate_v1818_markers(
                         args.profile,
                         args.conflict_probe,
@@ -3085,6 +3194,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         cli_tl_txt,
                         require_state_hash=(args.ticks >= 60 or args.profile in ("full", "one_state")),
                         host_tl=host_tl_txt,
+                        resync=args.resync,
+                        reconnect_enabled=(args.reconnect_at > 0),
                     )
                     if marker_failures:
                         failure_reason = "[V1818_MARKERS] " + "; ".join(marker_failures)

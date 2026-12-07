@@ -127,6 +127,16 @@ struct SmokeWorldScenarios {
     SmokeMultiNetStep powerStep;
     SmokeMultiNetStep pipeStep;
     SmokeMultiNetStep railStep;
+    SmokeMultiNetStep secondRoadStep;
+    int oneWayPhase; // 0=pending, 1=wait_build, 2=wait_oneway, 3=wait_twoway, 4=wait_cleanup, 5=done
+    int oneWayRoadsBefore;
+    int oneWayRoadsBuilt;
+    int oneWaySegType;
+    int oneWaySegVar;
+    bool oneWayRuleModified;
+    int oneWayOrigRule;
+    float oneWayMidPos[3];
+    unsigned long long oneWayStageTick;
     SmokeRoadJoinSignStep hostJoinSign;
     SmokeRoadJoinSignStep clientJoinSign;
     SmokeRoadJoinSignStep constrJoinBmod;
@@ -182,7 +192,10 @@ void SmokeWorld_TickRoadJoinConstrBmod(SmokeWorldScenarios* s, bool isHost,
                                        unsigned long long tick);
 void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
                                   unsigned long long powerTick, unsigned long long pipeTick,
-                                  unsigned long long railTick, unsigned long long tick);
+                                  unsigned long long railTick, unsigned long long tick,
+                                  unsigned long long secondRoadTick = 0ULL);
+void SmokeWorld_TickOneWayTwoWay(SmokeWorldScenarios* s, bool isHost,
+                                 unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost,
                                  unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost,

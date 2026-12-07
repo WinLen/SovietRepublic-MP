@@ -3147,6 +3147,49 @@ static_assert(RENDER_WORLD_CALL_RVA == 0x4A8D15u &&
               BLD_MOVEIN_RESTRICTIONS_OFFSET + 8u <= BUILDING_STRUCT_BYTES,
               "F1 render world, paused demolish drain, border availability, and citizen move-in RVAs/offsets must match SOVIET64.exe v1.2.0.9");
 
+// ---------------------------------------------------------------------------
+// ToolCO (Construction Office Quick Groups Ctrl+1..4) — verified v1.2.0.9 (0x453098, 0x61A520, 0x615730)
+// ---------------------------------------------------------------------------
+
+#ifndef WORLD_TOOLCO_OFFSET
+#define WORLD_TOOLCO_OFFSET                 0xD4E8u   // ToolCO* at WORLD + 0xD4E8 (0x453098)
+#endif
+#ifndef TOOLCO_ACTIVE_LIST_BEGIN_OFF
+#define TOOLCO_ACTIVE_LIST_BEGIN_OFF        0xD0u     // std::vector<BUILDING*>::_Myfirst (active edit list, 0x615749)
+#endif
+#ifndef TOOLCO_ACTIVE_LIST_END_OFF
+#define TOOLCO_ACTIVE_LIST_END_OFF          0xD8u     // std::vector<BUILDING*>::_Mylast (0x615749)
+#endif
+#ifndef TOOLCO_ACTIVE_GROUP_PTR_OFF
+#define TOOLCO_ACTIVE_GROUP_PTR_OFF         0x178u    // COGroup* currently open/edited in ToolCO (0x61A52F)
+#endif
+#ifndef TOOLCO_GROUPS_BEGIN_OFF
+#define TOOLCO_GROUPS_BEGIN_OFF             0x180u    // std::vector<COGroup>::_Myfirst (0x61A546)
+#endif
+#ifndef TOOLCO_GROUPS_END_OFF
+#define TOOLCO_GROUPS_END_OFF               0x188u    // std::vector<COGroup>::_Mylast (0x61A53B)
+#endif
+#ifndef TOOLCO_GROUP_STRIDE
+#define TOOLCO_GROUP_STRIDE                 0x20u     // sizeof(COGroup) (0x61A66B)
+#endif
+#ifndef TOOLCO_GROUP_BLDS_BEGIN_OFF
+#define TOOLCO_GROUP_BLDS_BEGIN_OFF         0x08u     // COGroup::buildings std::vector<BUILDING*>::_Myfirst (0x61A5BF)
+#endif
+#ifndef TOOLCO_GROUP_BLDS_END_OFF
+#define TOOLCO_GROUP_BLDS_END_OFF           0x10u     // COGroup::buildings std::vector<BUILDING*>::_Mylast (0x61A5B7)
+#endif
+
+static_assert(WORLD_TOOLCO_OFFSET == 0xD4E8u &&
+              TOOLCO_ACTIVE_LIST_BEGIN_OFF == 0xD0u &&
+              TOOLCO_ACTIVE_LIST_END_OFF == TOOLCO_ACTIVE_LIST_BEGIN_OFF + 8u &&
+              TOOLCO_ACTIVE_GROUP_PTR_OFF == 0x178u &&
+              TOOLCO_GROUPS_BEGIN_OFF == 0x180u &&
+              TOOLCO_GROUPS_END_OFF == TOOLCO_GROUPS_BEGIN_OFF + 8u &&
+              TOOLCO_GROUP_STRIDE == 0x20u &&
+              TOOLCO_GROUP_BLDS_BEGIN_OFF == 0x08u &&
+              TOOLCO_GROUP_BLDS_END_OFF == TOOLCO_GROUP_BLDS_BEGIN_OFF + 8u,
+              "ToolCO quick-groups RVAs/offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

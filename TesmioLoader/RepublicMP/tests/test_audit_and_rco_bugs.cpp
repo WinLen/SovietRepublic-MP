@@ -5909,3 +5909,322 @@ bool Test_Wave2_InviteAndWorkerRelocateGuards()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Test 91: v1.8.20 Bug #5 (Decorative Pavements second_road_* + Trees Brush/Saplings)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct V1820DecorTreeMockState {
+    int secondRoadCalls;
+    int secondRoadCancelCalls;
+    unsigned char lastDownInSecondRoad;
+    unsigned long long lastTypeInSecondRoad;
+    float lastEndPosInSecondRoad[3];
+    int treeBrushCalls;
+    unsigned char treeSeenDown;
+    unsigned char treeSeenPress;
+    unsigned char treeSeenMenus[3];
+    float treeSeenTimerFps0;
+    float treeSeenTimerFps1;
+    unsigned treeSeenTimerWord2;
+    unsigned treeSeenTimerWord3;
+    int forestAddCalls;
+};
+
+static V1820DecorTreeMockState g_v1820DecorMock = {};
+
+static unsigned __int64 __fastcall V1820MockSecondRoadTool(unsigned __int64 world, unsigned __int64 type, unsigned __int64 /*square*/)
+{
+    ++g_v1820DecorMock.secondRoadCalls;
+    g_v1820DecorMock.lastTypeInSecondRoad = type;
+    if (g_mockExeBuffer) {
+        g_v1820DecorMock.lastDownInSecondRoad = g_mockExeBuffer[0xA9EF50u];
+    }
+    if (world) {
+        memcpy(g_v1820DecorMock.lastEndPosInSecondRoad,
+               reinterpret_cast<const void*>(world + RouteTools_GetSecondRoadEndPosOffsetForTest()), 12);
+    }
+    return 1ULL;
+}
+
+static void __fastcall V1820MockSecondRoadCancel(unsigned __int64 /*mgr*/, unsigned __int64 /*seg*/, int /*a3*/, int /*a4*/, unsigned char /*a5*/)
+{
+    ++g_v1820DecorMock.secondRoadCancelCalls;
+}
+
+static unsigned __int64 __fastcall V1820MockTreeBrush(unsigned __int64 world, unsigned __int64 /*a2*/)
+{
+    ++g_v1820DecorMock.treeBrushCalls;
+    if (g_mockExeBuffer) {
+        g_v1820DecorMock.treeSeenDown = g_mockExeBuffer[0xA9EF50u];
+        g_v1820DecorMock.treeSeenPress = g_mockExeBuffer[0xA9EF51u];
+        const BYTE* tm = g_mockExeBuffer + 0xA1EEF0u;
+        memcpy(&g_v1820DecorMock.treeSeenTimerFps0, tm + 0, 4);
+        memcpy(&g_v1820DecorMock.treeSeenTimerFps1, tm + 4, 4);
+        memcpy(&g_v1820DecorMock.treeSeenTimerWord2, tm + 8, 4);
+        memcpy(&g_v1820DecorMock.treeSeenTimerWord3, tm + 12, 4);
+    }
+    if (world) {
+        const BYTE* w = reinterpret_cast<const BYTE*>(world);
+        g_v1820DecorMock.treeSeenMenus[0] = w[0xFECu];
+        g_v1820DecorMock.treeSeenMenus[1] = w[0xFEEu];
+        g_v1820DecorMock.treeSeenMenus[2] = w[0xFF3u];
+    }
+    return 1ULL;
+}
+
+static void V1820MockAddToForest(const char* name, const float pos[3])
+{
+    (void)name;
+    (void)pos;
+    ++g_v1820DecorMock.forestAddCalls;
+}
+
+} // namespace
+
+static bool SubTest_V1820_Bug5_DecorPavementsAndSecondRoadTool()
+{
+    ResetMockWorldMemory();
+    RouteTools_Bind(&g_mockHost);
+    Commands_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    // 1. All 11 second_road_* tools (incl. rail ballast _l3/_l4, _square, _cancel) + water_square are carried
+    static const char* const kCarriedDecor[] = {
+        "water_square",
+        "second_road_airplane", "second_road_airplane_square",
+        "second_road_basicroad", "second_road_basicroad_square",
+        "second_road_l2", "second_road_l2_square",
+        "second_road_l3", "second_road_l3_square",
+        "second_road_l4", "second_road_l4_square",
+        "second_road_cancel"
+    };
+    for (const char* name : kCarriedDecor) {
+        TEST_CHECK(Commands_IsToolCarriedForTest(name));
+    }
+    TEST_CHECK(!Commands_IsToolCarriedForTest("second_road"));
+    TEST_CHECK(!Commands_IsToolCarriedForTest("paint_grass"));
+
+    // 2. Verified 0xF6CC end-pos offset and square validation bounds
+    TEST_CHECK(RouteTools_GetSecondRoadEndPosOffsetForTest() == 0xF6CCu);
+    const float okA[3] = { 10.0f, 5.0f, 20.0f };
+    const float okB[3] = { 30.0f, 5.0f, 40.0f };
+    const float badNan[3] = { std::numeric_limits<float>::quiet_NaN(), 5.0f, 40.0f };
+    TEST_CHECK(RouteTools_IsSquareRoadValidForTest(0x1000ULL, 0x1018ULL, okA, okB));
+    TEST_CHECK(!RouteTools_IsSquareRoadValidForTest(0ULL, 0x1018ULL, okA, okB));
+    TEST_CHECK(!RouteTools_IsSquareRoadValidForTest(0x1018ULL, 0x1018ULL, okA, okB));
+    TEST_CHECK(!RouteTools_IsSquareRoadValidForTest(0x1018ULL, 0x1010ULL, okA, okB));
+    TEST_CHECK(!RouteTools_IsSquareRoadValidForTest(0x1000ULL, 0x1004ULL, okA, okB));
+    TEST_CHECK(!RouteTools_IsSquareRoadValidForTest(0x1000ULL, 0x1000ULL + 4097ULL * 8ULL, okA, okB));
+    TEST_CHECK(!RouteTools_IsSquareRoadValidForTest(0x1000ULL, 0x1018ULL, okA, badNan));
+
+    // 3. Mock SecondRoadTool capture (with step-frame release guard) + ApplySquareRoad replay
+    SeedRouteToolsRoutinesForTest();
+    TEST_CHECK(RouteTools_Ready());
+    WriteAbsJmp12(g_mockExeBuffer + 0x3EE750u, reinterpret_cast<void*>(&V1820MockSecondRoadTool));
+    WriteAbsJmp12(g_mockExeBuffer + 0x569980u, reinterpret_cast<void*>(&V1820MockSecondRoadCancel));
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> secondMgr(0x400u, 0u);
+    *reinterpret_cast<BYTE**>(world + 0xF848u) = secondMgr.data();
+    std::vector<unsigned __int64> sqPreview = { 0x44440000ULL, 0x44441000ULL };
+    WriteMockVectorHeader(world + 0xF6A8u, sqPreview);
+    *reinterpret_cast<float*>(world + 0xF6C0u) = 110.0f;
+    *reinterpret_cast<float*>(world + 0xF6C4u) = 12.0f;
+    *reinterpret_cast<float*>(world + 0xF6C8u) = 130.0f;
+    *reinterpret_cast<float*>(world + 0xF6CCu) = 220.0f;
+    *reinterpret_cast<float*>(world + 0xF6D0u) = 12.0f;
+    *reinterpret_cast<float*>(world + 0xF6D4u) = 340.0f;
+    *reinterpret_cast<int*>(world + 0xF6DCu) = -1; // must NEVER be corrupted by 1-byte write
+    *reinterpret_cast<int*>(world + 0x11AB0u) = 5; // stale building error must NOT block SecondRoadTool
+
+    g_v1820DecorMock = {};
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 3a. Step-frame mouse-up (!Commands_TakeLocal()) keeps down=1 preview-only and submits nothing
+    Determinism_BeforePrepare();
+    TEST_CHECK(!Commands_TakeLocal());
+    world[0xD34Cu] = 1u;
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    RouteTools_SecondRoadTool(reinterpret_cast<unsigned __int64>(world), 3ULL, 1ULL);
+    TEST_CHECK(g_v1820DecorMock.secondRoadCalls == 1);
+    TEST_CHECK(g_v1820DecorMock.lastDownInSecondRoad == 1u);
+    TEST_CHECK(g_mockExeBuffer[0xA9EF50u] == 0u);
+    TEST_CHECK(!Commands_Due(0));
+    TEST_CHECK(*reinterpret_cast<const int*>(world + 0xF6DCu) == -1);
+
+    // 3b. Next UI frame (Commands_TakeLocal() == true) captures ROUTE_SQUARE_ROAD and cancels preview
+    Determinism_AfterLate();
+    TEST_CHECK(Commands_TakeLocal());
+    RouteTools_SecondRoadTool(reinterpret_cast<unsigned __int64>(world), 3ULL, 1ULL);
+    TEST_CHECK(g_v1820DecorMock.secondRoadCalls == 2);
+    TEST_CHECK(g_v1820DecorMock.secondRoadCancelCalls == 2);
+    TEST_CHECK(world[0xD34Cu] == 0u);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + 0xF6DCu) == -1);
+    TEST_CHECK(Commands_Due(0));
+
+    // 3c. Replay at boundary writes 0xF6CC = (220, 12, 340), restores local 0xF6CC & 0xF6DC == -1
+    const float staleEnd[3] = { 9.0f, 9.0f, 9.0f };
+    memcpy(world + 0xF6CCu, staleEnd, 12);
+    Commands_Boundary(0);
+    TEST_CHECK(g_v1820DecorMock.secondRoadCalls == 3);
+    TEST_CHECK(g_v1820DecorMock.lastTypeInSecondRoad == 3ULL);
+    TEST_CHECK_NEAR(g_v1820DecorMock.lastEndPosInSecondRoad[0], 220.0f, 1e-4);
+    TEST_CHECK_NEAR(g_v1820DecorMock.lastEndPosInSecondRoad[2], 340.0f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(world + 0xF6CCu), 9.0f, 1e-4);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + 0xF6DCu) == -1);
+
+    Commands_SetSession(COMMANDS_OFF);
+    Determinism_SetActiveForTest(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    RouteTools_ResetReadyForTest();
+    return true;
+}
+
+static bool SubTest_V1820_Bug5_TreeToolsFixedTimerAndSaplings()
+{
+    ResetMockWorldMemory();
+    BrushTools_Bind(&g_mockHost);
+    BrushTools_ResetStepPressForTest();
+    BrushTools_SetTestTimeMs(0);
+    Commands_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    // 1. All 8 tree tool prefixes recognized
+    static const char* const kTrees[] = {
+        "tree_birch", "palma_01", "jungle_02", "fjord_pine",
+        "afgan_cedar", "afghan_oak", "tallkriak", "leafkriak"
+    };
+    for (const char* t : kTrees) {
+        TEST_CHECK(Commands_IsTreeToolForTest(t));
+    }
+    TEST_CHECK(!Commands_IsTreeToolForTest("terrain_level"));
+    TEST_CHECK(!Commands_IsTreeToolForTest("second_road_l3"));
+    TEST_CHECK(!Commands_IsTreeToolForTest(nullptr));
+
+    // 2. BrushTools_FillFixedTimer sets 30.0f in [0] and [1], 30 in [2], 1 in [3]
+    unsigned char timerBytes[16] = {};
+    BrushTools_FillFixedTimer(timerBytes, 30.0f);
+    float fps0 = 0.0f, fps1 = 0.0f;
+    unsigned w2 = 0u, w3 = 0u;
+    memcpy(&fps0, timerBytes + 0, 4);
+    memcpy(&fps1, timerBytes + 4, 4);
+    memcpy(&w2, timerBytes + 8, 4);
+    memcpy(&w3, timerBytes + 12, 4);
+    TEST_CHECK_NEAR(fps0, 30.0f, 1e-6);
+    TEST_CHECK_NEAR(fps1, 30.0f, 1e-6);
+    TEST_CHECK(w2 == 30u);
+    TEST_CHECK(w3 == 1u);
+
+    // 3. Seed 0x317A50 prologue so BrushTools_Ready(3) caches 1, then install mock tree brush
+    static const unsigned char kTreeExpect[16] = {
+        0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x57, 0x41,
+        0x56, 0x48, 0x8d, 0xa8, 0xd8, 0xfe, 0xff, 0xff
+    };
+    memcpy(g_mockExeBuffer + 0x317A50u, kTreeExpect, 16);
+    TEST_CHECK(BrushTools_Ready(3));
+    WriteAbsJmp12(g_mockExeBuffer + 0x317A50u, reinterpret_cast<void*>(&V1820MockTreeBrush));
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> menuBuf(0x2D0u, 0u);
+    strncpy_s(reinterpret_cast<char*>(menuBuf.data()), 32, "tree_birch", _TRUNCATE);
+    *reinterpret_cast<BYTE**>(world + 0xD320u) = menuBuf.data();
+    *reinterpret_cast<BYTE**>(world + 0xD328u) = menuBuf.data() + menuBuf.size();
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data();
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 150.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 10.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 250.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 12.0f;
+
+    g_v1820DecorMock = {};
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 3a. Click lands on a step frame -> masked to 0 and latched in g_deferredStepPress
+    // Clear SELECTED_OFFSET during ProbeAdmission so toolHold does not suppress g_frameStep,
+    // simulating a Co-op session step frame where tools do not pause ticks.
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = nullptr;
+    Determinism_BeforePrepare();
+    TEST_CHECK(Determinism_InStepFrame());
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data();
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(g_v1820DecorMock.treeBrushCalls == 1);
+    TEST_CHECK(g_v1820DecorMock.treeSeenPress == 0u);
+    TEST_CHECK(!Commands_Due(0));
+
+    // 3b. Next UI frame consumes deferred press even though hardware press byte is now 0
+    Determinism_AfterLate();
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(g_v1820DecorMock.treeBrushCalls == 2);
+    TEST_CHECK(Commands_Due(0));
+
+    // 3c. Boundary replay clears kMenus[0..2], forces fixed 30.0f timer & press=1, and restores menus + timer
+    world[0xFECu] = 1u;
+    world[0xFEEu] = 1u;
+    world[0xFF3u] = 1u;
+    const float badUiFps = 144.0f;
+    memcpy(g_mockExeBuffer + 0xA1EEF0u + 4u, &badUiFps, 4);
+    Commands_Boundary(0);
+    TEST_CHECK(g_v1820DecorMock.treeBrushCalls == 3);
+    TEST_CHECK(g_v1820DecorMock.treeSeenDown == 1u);
+    TEST_CHECK(g_v1820DecorMock.treeSeenPress == 1u);
+    TEST_CHECK(g_v1820DecorMock.treeSeenMenus[0] == 0u &&
+               g_v1820DecorMock.treeSeenMenus[1] == 0u &&
+               g_v1820DecorMock.treeSeenMenus[2] == 0u);
+    TEST_CHECK_NEAR(g_v1820DecorMock.treeSeenTimerFps0, 30.0f, 1e-6);
+    TEST_CHECK_NEAR(g_v1820DecorMock.treeSeenTimerFps1, 30.0f, 1e-6);
+    TEST_CHECK(g_v1820DecorMock.treeSeenTimerWord2 == 30u);
+    TEST_CHECK(g_v1820DecorMock.treeSeenTimerWord3 == 1u);
+    TEST_CHECK(world[0xFECu] == 1u && world[0xFEEu] == 1u && world[0xFF3u] == 1u);
+    float restoredFps1 = 0.0f;
+    memcpy(&restoredFps1, g_mockExeBuffer + 0xA1EEF0u + 4u, 4);
+    TEST_CHECK_NEAR(restoredFps1, 144.0f, 1e-6);
+
+    // 4. Multi-batch sapling drain (>64 SAPLING_BATCH) while paused (timer == 0.0f)
+    static constexpr int kSaplingCount = 70;
+    std::vector<BYTE> saplings(static_cast<size_t>(kSaplingCount) * 0x34u, 0u);
+    for (int i = 0; i < kSaplingCount; ++i) {
+        BYTE* e = saplings.data() + static_cast<size_t>(i) * 0x34u;
+        strncpy_s(reinterpret_cast<char*>(e), 32, "tree_birch", _TRUNCATE);
+        *reinterpret_cast<float*>(e + 0x20u) = 0.0f; // timer == 0.0f
+        *reinterpret_cast<float*>(e + 0x28u) = static_cast<float>(i);
+    }
+    *reinterpret_cast<BYTE**>(world + 0x117E0u) = saplings.data();
+    *reinterpret_cast<BYTE**>(world + 0x117E8u) = saplings.data() + saplings.size();
+
+    TEST_CHECK(!SimPatches_TestDrainNewSaplings(world, &V1820MockAddToForest, false));
+    TEST_CHECK(g_v1820DecorMock.forestAddCalls == 0);
+    TEST_CHECK(SimPatches_TestDrainNewSaplings(world, &V1820MockAddToForest, true));
+    TEST_CHECK(g_v1820DecorMock.forestAddCalls == kSaplingCount);
+    for (int i = 0; i < kSaplingCount; ++i) {
+        const BYTE* e = saplings.data() + static_cast<size_t>(i) * 0x34u;
+        TEST_CHECK(*reinterpret_cast<const unsigned int*>(e + 0x20u) == 0x3A83126Fu);
+    }
+
+    Commands_SetSession(COMMANDS_OFF);
+    Determinism_SetActiveForTest(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    BrushTools_ResetStepPressForTest();
+    return true;
+}
+
+bool Test_V1820_Bug5_DecorPavementsAndTrees()
+{
+    printf("    [Bug #5a: Decorative Pavements second_road_* Carried List, 0xF6CC & Square Capture/Replay] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug5_DecorPavementsAndSecondRoadTool()) return false;
+
+    printf("    [Bug #5b: Tree Tools Prefix List, Fixed Timer, Step-Press Latch & Multi-Batch Saplings] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug5_TreeToolsFixedTimerAndSaplings()) return false;
+
+    return true;
+}

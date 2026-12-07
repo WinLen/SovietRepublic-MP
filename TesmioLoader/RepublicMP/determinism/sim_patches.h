@@ -130,3 +130,8 @@ unsigned long long SimPatches_GetTerrainPosDriftFixes();
 // inside Commands_Boundary while preserving auxiliary queues WORLD+0x11EC0 / WORLD+0x11ED8.
 bool SimPatches_DrainDemolishedBuildingsInCommand(BYTE* world, __int64 bld);
 void SimPatches_SetDemolishDrainOverridesForTest(void (*pushFn)(void*, const void*), void (*refreshFn)(BYTE*));
+
+// Starts any newly planted saplings (timer == 0.0f at WORLD+0x117E0) into the render forest queue
+// deterministically at tick boundary (including while simulation is paused).
+bool SimPatches_StartQueuedSaplings(__int64 world);
+bool SimPatches_TestDrainNewSaplings(BYTE* world, void (*addToForestFn)(const char*, const float[3]), bool treesLoaded);

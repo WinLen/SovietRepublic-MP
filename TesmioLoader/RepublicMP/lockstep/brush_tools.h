@@ -50,3 +50,7 @@ void BrushTools_SetTestTimeMs(unsigned long long t);
 // Smoke testbed helper: submits a deterministic single-sample terrain level brush stroke.
 bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3]);
 
+// Populates the 16-byte GAME_TIMER_RVA payload with deterministic fixed FPS (used by PowerTime).
+void BrushTools_FillFixedTimer(unsigned char timerBytes[16], float fixedFps);
+void BrushTools_ResetStepPressForTest();
+

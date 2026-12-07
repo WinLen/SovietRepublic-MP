@@ -558,3 +558,12 @@ bool RoadSync_VerifyAndCancelSmokePedestrianDrag(SmokePedDragSnapshot* snap, Smo
 // Formats the applied-count tail for plan-start / group-tool log messages without false (DIFFERENT) in Lockstep.
 void RoadSync_FormatStartedSummary(const char* noun, bool ok, int started, int senderStarted,
                                    bool fromLockstep, char* outBuf, size_t outCap);
+
+// Bug #1/#3 pure & boundary helpers exposed for unit tests.
+void RoadSync_SetDragNodeAllocatorForTest(__int64 (*allocFn)());
+bool RoadSync_ResetManagerDragStateForTest(__int64 manager);
+bool RoadSync_ManagerHasLiveDragFieldsForTest(__int64 manager);
+bool RoadSync_ResolveUpgradeTargetForTest(int pieceOldType, int pieceOldVariant,
+                                          int msgNewType, int msgNewVariant,
+                                          int segType, int segVariant, int dirFlag,
+                                          int* outType394, int* outVar398);

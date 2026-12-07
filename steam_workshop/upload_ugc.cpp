@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Steam GNS Lockstep stability & diagnostics (SDR penalty 15ms, 20s GNS / 10s TCP failover silence timeout, [LOCKSTEP_NET] socket diag), stale PREV_CRASH upload/peer deduplication with newest fault_module selection, plus unit & E2E gates.",
+                "v%s (Protocol %d) - Fix 1-way->2-way road toggle under Demolition Offices, Client loading screen cycle, simultaneous placement crash (0x5235F8), idle ModSync/HostLost modal input, decorative pavements & trees in co-op, and Client CO menu (toolco.bin) preservation.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

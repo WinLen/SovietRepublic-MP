@@ -71,5 +71,8 @@ bool RouteTools_SubmitSmokeJoinHub(const float nodePos[3]);
 bool RouteTools_SubmitSmokeGoThere(unsigned long long veh, const float targetPos[3]);
 bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned long long dstBldPtr, int mode);
 unsigned __int64 RouteTools_FindNetworkNodeByPosForTest(unsigned __int64 world, const float pos[3], unsigned __int64* outNet);
+bool RouteTools_IsSquareRoadValidForTest(unsigned __int64 sqBegin, unsigned __int64 sqEnd,
+                                         const float startPos[3], const float endPos[3]);
+unsigned int RouteTools_GetSecondRoadEndPosOffsetForTest();
 void RouteTools_ResetReadyForTest();
 

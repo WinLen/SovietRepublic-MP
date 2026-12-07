@@ -43,6 +43,7 @@
 static std::atomic<bool> g_inSaveTransfer{false};
 static std::atomic<bool> g_testWorldLoadInProgress{false};
 static std::atomic<bool> g_skipDeltaManifestOnce{false};
+static std::atomic<uint64_t> g_activeClientWorldFingerprint{0};
 
 struct SaveTransferGuard {
     SaveTransferGuard() { g_inSaveTransfer.store(true, std::memory_order_relaxed); }
@@ -2038,46 +2039,335 @@ static void WaitForWorldLoadToClear(DWORD timeoutMs = 30000)
     }
 }
 
-// Feature 34: Client settings isolation
-static void SaveSync_IsolateClientSettings(const char* destDir, bool rejoin)
+static constexpr size_t kToolcoMaxGroups = 64u;
+static constexpr size_t kToolcoMaxOfficesPerGroup = 4096u;
+static constexpr int32_t kToolcoMaxBldIndex = 1000000;
+static constexpr uint64_t kFnv1aOffset64 = 14695981039346656037ULL;
+static constexpr uint64_t kFnv1aPrime64 = 1099511628211ULL;
+
+static void AppendInt32Le(std::vector<uint8_t>* dst, int32_t val)
+{
+    const uint32_t u = static_cast<uint32_t>(val);
+    dst->push_back(static_cast<uint8_t>(u & 0xFFu));
+    dst->push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+    dst->push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
+    dst->push_back(static_cast<uint8_t>((u >> 24) & 0xFFu));
+}
+
+static bool ReadToolcoBuildingPtrs(uint64_t vecBegin, uint64_t vecEnd, std::vector<int32_t>* outIds)
+{
+    outIds->clear();
+    if (vecBegin > vecEnd) return false;
+    const uint64_t byteSpan = vecEnd - vecBegin;
+    if ((byteSpan % sizeof(uint64_t)) != 0u) return false;
+    const size_t count = static_cast<size_t>(byteSpan / sizeof(uint64_t));
+    if (count == 0u) return true;
+    if (count > kToolcoMaxOfficesPerGroup) return false;
+    if (!IsPointerLikeX64(vecBegin) || !IsPointerLikeX64(vecEnd - sizeof(uint64_t))) return false;
+
+    outIds->reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t bldPtr = 0;
+        const BYTE* slotAddr = reinterpret_cast<const BYTE*>(static_cast<uintptr_t>(vecBegin + i * sizeof(uint64_t)));
+        if (!SafeReadPod(slotAddr, &bldPtr) || !IsPointerLikeX64(bldPtr)) return false;
+        int32_t bldIdx = -1;
+        if (!SafeReadPod(reinterpret_cast<const BYTE*>(static_cast<uintptr_t>(bldPtr)), &bldIdx)) return false;
+        if (bldIdx < 0 || bldIdx >= kToolcoMaxBldIndex) return false;
+        outIds->push_back(bldIdx);
+    }
+    return true;
+}
+
+bool SaveSync_SerializeLiveToolco(const BYTE* exeBase, std::vector<uint8_t>* outBytes, size_t* outTotalOffices)
+{
+    if (outTotalOffices) *outTotalOffices = 0;
+    if (!outBytes) return false;
+    outBytes->clear();
+    if (!exeBase) return false;
+
+    uint64_t toolcoPtr = 0;
+    if (!SafeReadPod(exeBase + WORLD_RVA + WORLD_TOOLCO_OFFSET, &toolcoPtr) || !IsPointerLikeX64(toolcoPtr)) {
+        return false;
+    }
+
+    const BYTE* toolcoBase = reinterpret_cast<const BYTE*>(static_cast<uintptr_t>(toolcoPtr));
+    uint64_t activeGroupPtr = 0, groupsBegin = 0, groupsEnd = 0;
+    uint64_t activeListBegin = 0, activeListEnd = 0;
+    if (!SafeReadPod(toolcoBase + TOOLCO_ACTIVE_GROUP_PTR_OFF, &activeGroupPtr) ||
+        !SafeReadPod(toolcoBase + TOOLCO_GROUPS_BEGIN_OFF, &groupsBegin) ||
+        !SafeReadPod(toolcoBase + TOOLCO_GROUPS_END_OFF, &groupsEnd) ||
+        !SafeReadPod(toolcoBase + TOOLCO_ACTIVE_LIST_BEGIN_OFF, &activeListBegin) ||
+        !SafeReadPod(toolcoBase + TOOLCO_ACTIVE_LIST_END_OFF, &activeListEnd)) {
+        return false;
+    }
+
+    if (groupsBegin > groupsEnd || !IsPointerLikeX64(groupsBegin) || !IsPointerLikeX64(groupsEnd)) {
+        return false;
+    }
+    const uint64_t groupsSpan = groupsEnd - groupsBegin;
+    if ((groupsSpan % TOOLCO_GROUP_STRIDE) != 0u) return false;
+    const size_t numGroups = static_cast<size_t>(groupsSpan / TOOLCO_GROUP_STRIDE);
+    if (numGroups == 0u || numGroups > kToolcoMaxGroups) return false;
+
+    std::vector<uint8_t> buf;
+    buf.reserve(1u + numGroups * 16u);
+    buf.push_back(static_cast<uint8_t>(numGroups));
+
+    size_t totalOffices = 0;
+    std::vector<int32_t> groupIds;
+    for (size_t g = 0; g < numGroups; ++g) {
+        const uint64_t groupAddr = groupsBegin + static_cast<uint64_t>(g) * TOOLCO_GROUP_STRIDE;
+        uint64_t bldsBegin = activeListBegin;
+        uint64_t bldsEnd = activeListEnd;
+        if (groupAddr != activeGroupPtr) {
+            const BYTE* groupBase = reinterpret_cast<const BYTE*>(static_cast<uintptr_t>(groupAddr));
+            if (!SafeReadPod(groupBase + TOOLCO_GROUP_BLDS_BEGIN_OFF, &bldsBegin) ||
+                !SafeReadPod(groupBase + TOOLCO_GROUP_BLDS_END_OFF, &bldsEnd)) {
+                return false;
+            }
+        }
+        if (!ReadToolcoBuildingPtrs(bldsBegin, bldsEnd, &groupIds)) {
+            return false;
+        }
+        AppendInt32Le(&buf, static_cast<int32_t>(groupIds.size()));
+        for (int32_t idx : groupIds) {
+            AppendInt32Le(&buf, idx);
+        }
+        totalOffices += groupIds.size();
+    }
+
+    *outBytes = std::move(buf);
+    if (outTotalOffices) *outTotalOffices = totalOffices;
+    return true;
+}
+
+static uint64_t Fnv1aMixBytes(uint64_t h, const void* data, size_t len)
+{
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= kFnv1aPrime64;
+    }
+    return h;
+}
+
+uint64_t SaveSync_ComputeSaveWorldFingerprint(const char* saveDir)
+{
+    if (!saveDir || !saveDir[0]) return 0;
+    static const char* const kMapFiles[4] = {
+        "resourcemap.dds",
+        "resourcemap2.dds",
+        "quadtree.dta",
+        "city_names.txt",
+    };
+
+    const std::filesystem::path dir(saveDir);
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec) return 0;
+
+    uint64_t h = kFnv1aOffset64;
+    bool anyFound = false;
+    uint8_t headerBuf[4096] = {};
+
+    for (const char* name : kMapFiles) {
+        const std::filesystem::path filePath = dir / name;
+        if (!std::filesystem::is_regular_file(filePath, ec) || ec) {
+            ec.clear();
+            continue;
+        }
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, filePath.wstring().c_str(), L"rb") != 0 || !fp) continue;
+        const uint64_t sz = static_cast<uint64_t>(std::filesystem::file_size(filePath, ec));
+        const size_t nRead = fread(headerBuf, 1, sizeof(headerBuf), fp);
+        fclose(fp);
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        h = Fnv1aMixBytes(h, name, strlen(name) + 1u);
+        h = Fnv1aMixBytes(h, &sz, sizeof(sz));
+        if (nRead > 0u) {
+            h = Fnv1aMixBytes(h, headerBuf, nRead);
+        }
+        anyFound = true;
+    }
+
+    if (!anyFound) return 0;
+    return (h != 0) ? h : 1ULL;
+}
+
+static bool WriteBytesAtomically(const std::filesystem::path& dstPath, const void* data, size_t size)
+{
+    if (!data || size == 0) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(dstPath.parent_path(), ec);
+    ec.clear();
+
+    std::filesystem::path tmpPath = dstPath;
+    tmpPath += L".tmp";
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, tmpPath.wstring().c_str(), L"wb") != 0 || !fp) return false;
+    const size_t written = fwrite(data, 1, size, fp);
+    const int flushRc = fflush(fp);
+    const int closeRc = fclose(fp);
+    if (written != size || flushRc != 0 || closeRc != 0) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.wstring().c_str(), dstPath.wstring().c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(dstPath, ec);
+        ec.clear();
+        std::filesystem::rename(tmpPath, dstPath, ec);
+        if (ec) {
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::filesystem::path GetToolcoCacheFilePath(uint64_t fp)
+{
+    if (fp == 0) return std::filesystem::path();
+    char cacheDir[MAX_PATH] = {};
+    if (!GetGameSaveDir(cacheDir, sizeof(cacheDir), "coop_client_toolco_cache")) {
+        return std::filesystem::path();
+    }
+    char nameBuf[32] = {};
+    _snprintf_s(nameBuf, sizeof(nameBuf), _TRUNCATE, "%016llx.bin", static_cast<unsigned long long>(fp));
+    return std::filesystem::path(cacheDir) / nameBuf;
+}
+
+static bool PersistToolcoBytesToBackupAndCache(const std::vector<uint8_t>& bytes, uint64_t fp, size_t totalOffices)
+{
+    if (bytes.empty()) return false;
+    bool anyWritten = false;
+    char backupDir[MAX_PATH] = {};
+    if (GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup")) {
+        if (WriteBytesAtomically(std::filesystem::path(backupDir) / "toolco.bin", bytes.data(), bytes.size())) {
+            anyWritten = true;
+        }
+    }
+    if (fp != 0) {
+        const std::filesystem::path cacheFile = GetToolcoCacheFilePath(fp);
+        if (!cacheFile.empty() && WriteBytesAtomically(cacheFile, bytes.data(), bytes.size())) {
+            anyWritten = true;
+        }
+    }
+    if (H && H->log && anyWritten) {
+        Logf("republicmp  CLIENT_SETTINGS: captured live client toolco.bin (groups=%u offices=%zu bytes=%zu fp=%016llx)",
+             static_cast<unsigned>(bytes[0]), totalOffices, bytes.size(), static_cast<unsigned long long>(fp));
+    }
+    return anyWritten;
+}
+
+bool SaveSync_PersistClientToolcoSnapshot(const BYTE* exeBase, const char* worldDirForFingerprint)
+{
+    std::vector<uint8_t> bytes;
+    size_t totalOffices = 0;
+    if (!SaveSync_SerializeLiveToolco(exeBase, &bytes, &totalOffices)) return false;
+
+    uint64_t fp = 0;
+    if (worldDirForFingerprint && worldDirForFingerprint[0]) {
+        fp = SaveSync_ComputeSaveWorldFingerprint(worldDirForFingerprint);
+        if (fp != 0) {
+            g_activeClientWorldFingerprint.store(fp, std::memory_order_release);
+        }
+    } else {
+        fp = g_activeClientWorldFingerprint.load(std::memory_order_acquire);
+    }
+    return PersistToolcoBytesToBackupAndCache(bytes, fp, totalOffices);
+}
+
+void SaveSync_SetActiveClientWorldFingerprintForTest(uint64_t fp)
+{
+    g_activeClientWorldFingerprint.store(fp, std::memory_order_release);
+}
+
+uint64_t SaveSync_GetActiveClientWorldFingerprintForTest()
+{
+    return g_activeClientWorldFingerprint.load(std::memory_order_acquire);
+}
+
+static bool CopyToolcoIfExists(const std::filesystem::path& src, const std::filesystem::path& dst)
+{
+    if (src.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(src, ec) || ec) return false;
+    std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+    return !ec;
+}
+
+// Feature 34 + Bug #6: Client settings & ToolCO quick-groups isolation
+static void SaveSync_IsolateClientSettings(const char* destDir, bool rejoin,
+                                         bool fromHostLostReconnect = false,
+                                         const BYTE* exeBaseOverride = nullptr)
 {
     if (!destDir || !destDir[0]) return;
     std::error_code ec;
-    std::filesystem::path dir(destDir);
+    const std::filesystem::path dir(destDir);
 
     // 1. Always delete Host's windows.bin on Client so Host's open windows never appear.
-    std::filesystem::path winBin = dir / "windows.bin";
+    const std::filesystem::path winBin = dir / "windows.bin";
     if (std::filesystem::exists(winBin, ec)) {
         std::filesystem::remove(winBin, ec);
         if (H && H->log) {
-            Logf("republicmp  CLIENT_SETTINGS: removed host windows.bin from incoming save (rejoin=%d)", rejoin ? 1 : 0);
+            Logf("republicmp  CLIENT_SETTINGS: removed host windows.bin from incoming save (rejoin=%d reconnect=%d)",
+                 rejoin ? 1 : 0, fromHostLostReconnect ? 1 : 0);
         }
     }
 
-    // 2. Manage toolco.bin (Construction Office quick groups Ctrl+1..4)
-    std::filesystem::path toolcoBin = dir / "toolco.bin";
-    if (!rejoin) {
-        // Initial join: delete host toolco.bin so client starts with clean empty presets
-        if (std::filesystem::exists(toolcoBin, ec)) {
-            std::filesystem::remove(toolcoBin, ec);
-            if (H && H->log) {
-                Logf("republicmp  CLIENT_SETTINGS: removed host toolco.bin from incoming initial save");
-            }
+    // 2. Compute incoming world fingerprint and ALWAYS delete Host's toolco.bin first.
+    const uint64_t incomingFp = SaveSync_ComputeSaveWorldFingerprint(destDir);
+    if (incomingFp != 0) {
+        g_activeClientWorldFingerprint.store(incomingFp, std::memory_order_release);
+    }
+    const uint64_t effectiveFp = (incomingFp != 0)
+        ? incomingFp
+        : g_activeClientWorldFingerprint.load(std::memory_order_acquire);
+
+    const std::filesystem::path toolcoBin = dir / "toolco.bin";
+    ec.clear();
+    if (std::filesystem::exists(toolcoBin, ec)) {
+        std::filesystem::remove(toolcoBin, ec);
+    }
+
+    const std::filesystem::path worldCacheFile = GetToolcoCacheFilePath(incomingFp);
+    if (rejoin || fromHostLostReconnect) {
+        const BYTE* liveExe = exeBaseOverride
+            ? exeBaseOverride
+            : ((g_exeBase && SaveSync_IsWorldLoaded()) ? g_exeBase : nullptr);
+        std::vector<uint8_t> liveBytes;
+        size_t totalOffices = 0;
+        if (liveExe && SaveSync_SerializeLiveToolco(liveExe, &liveBytes, &totalOffices) &&
+            WriteBytesAtomically(toolcoBin, liveBytes.data(), liveBytes.size())) {
+            PersistToolcoBytesToBackupAndCache(liveBytes, effectiveFp, totalOffices);
+            return;
         }
-    } else {
-        // Re-sync: restore client's existing toolco.bin if backed up
         char backupDir[MAX_PATH] = {};
-        if (GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup")) {
-            std::filesystem::path clientToolco = std::filesystem::path(backupDir) / "toolco.bin";
-            if (std::filesystem::exists(clientToolco, ec)) {
-                std::filesystem::copy_file(clientToolco, toolcoBin, std::filesystem::copy_options::overwrite_existing, ec);
-                if (H && H->log) {
-                    Logf("republicmp  CLIENT_SETTINGS: restored client toolco.bin from backup on resync");
-                }
-            } else if (std::filesystem::exists(toolcoBin, ec)) {
-                std::filesystem::remove(toolcoBin, ec);
+        if (GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup") &&
+            CopyToolcoIfExists(std::filesystem::path(backupDir) / "toolco.bin", toolcoBin)) {
+            if (H && H->log) {
+                Logf("republicmp  CLIENT_SETTINGS: restored client toolco.bin from backup on %s",
+                     rejoin ? "resync" : "reconnect");
             }
+            return;
         }
+        if (CopyToolcoIfExists(worldCacheFile, toolcoBin) && H && H->log) {
+            Logf("republicmp  CLIENT_SETTINGS: restored client toolco.bin from world cache on %s (fp=%016llx)",
+                 rejoin ? "resync" : "reconnect", static_cast<unsigned long long>(incomingFp));
+        }
+        return;
+    }
+
+    if (CopyToolcoIfExists(worldCacheFile, toolcoBin)) {
+        if (H && H->log) {
+            Logf("republicmp  CLIENT_SETTINGS: restored client toolco.bin from world cache on join (fp=%016llx)",
+                 static_cast<unsigned long long>(incomingFp));
+        }
+    } else if (H && H->log) {
+        Logf("republicmp  CLIENT_SETTINGS: removed host toolco.bin from incoming initial save");
     }
 }
 
@@ -2171,7 +2461,13 @@ static bool SaveSync_PreserveClientBackup(const char* destDir, bool moveDir = fa
 
 void SaveSync_IsolateClientSettingsForTest(const char* destDir, bool rejoin)
 {
-    SaveSync_IsolateClientSettings(destDir, rejoin);
+    SaveSync_IsolateClientSettings(destDir, rejoin, false, nullptr);
+}
+
+void SaveSync_IsolateClientSettingsForTestEx(const char* destDir, bool rejoin, bool fromHostLostReconnect,
+                                             const BYTE* exeBase)
+{
+    SaveSync_IsolateClientSettings(destDir, rejoin, fromHostLostReconnect, exeBase);
 }
 
 bool SaveSync_PreserveClientBackupForTest(const char* destDir, bool moveDir)
@@ -2345,18 +2641,23 @@ static bool ClientReceiveAndUnpackWorld(SOCKET sock, const char* zipPath, const 
     return true;
 }
 
-static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, const char* destDir, bool rejoin)
+static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, const char* destDir,
+                                      bool rejoin, bool fromHostLostReconnect = false)
 {
-    SaveSync_IsolateClientSettings(destDir, rejoin);
+    const bool preserveClientUi = rejoin || (fromHostLostReconnect && SaveSync_IsWorldLoaded());
+    SaveSync_IsolateClientSettings(destDir, rejoin, fromHostLostReconnect && SaveSync_IsWorldLoaded());
     RoadSync_ClearPlannedSegments();
 
     BuildMode preResyncBuildMode = {};
     BYTE preResyncAutoPopulate = 0;
-    if (rejoin) {
+    BYTE preResyncAutoSearchOffices = 0;
+    if (preserveClientUi) {
         TwoStates_CapturePreResyncCamera();
         preResyncBuildMode = BuildMode_Read();
-        BYTE* w = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
-        if (w) preResyncAutoPopulate = *(w + 0xB30);
+        if (g_exeBase) {
+            (void)SafeReadPod(g_exeBase + WORLD_RVA + 0xB30u, &preResyncAutoPopulate);
+            (void)SafeReadPod(g_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, &preResyncAutoSearchOffices);
+        }
     }
 
     const char* logReason = rejoin ? "RESYNC" : (DiagLog_HasPrevCrashOrDesyncLog() ? "PREV_CRASH" : "CLIENT_JOIN");
@@ -2380,12 +2681,18 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
     bool loadFinished = WaitForLoadToFinish(0, &g_disconnectRequested, JoinHostGone, &sock);
     WaitForWorldLoadToClear();
 
-    if (loadFinished) {
-        BYTE* w = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
-        if (rejoin) {
+    const bool sessionReady = (!g_lockstep || Determinism_SessionRunning());
+    if (loadFinished && sessionReady) {
+        if (preserveClientUi) {
             BuildMode_Write(preResyncBuildMode);
-            if (w) *(w + 0xB30) = preResyncAutoPopulate;
-            Logf("republicmp  CLIENT_SETTINGS: restored client BuildMode & autoPopulate after resync");
+            if (g_exeBase) {
+                (void)SafeWritePod(g_exeBase + WORLD_RVA + 0xB30u, preResyncAutoPopulate);
+                (void)SafeWritePod(g_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, preResyncAutoSearchOffices);
+            }
+            Logf("republicmp  CLIENT_SETTINGS: restored client BuildMode, autoPopulate=%u & autoSearchOffices=%u after %s",
+                 static_cast<unsigned>(preResyncAutoPopulate),
+                 static_cast<unsigned>(preResyncAutoSearchOffices),
+                 rejoin ? "resync" : "reconnect");
         } else {
             BuildMode defMode = { 0, 0, 0, 0 };
             BuildMode_Write(defMode);
@@ -2397,10 +2704,19 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
         std::error_code rmEc;
         std::filesystem::remove_all(destDir, rmEc);
     }
-    if (!loadFinished) {
-        if (g_disconnectRequested) SendMsg(sock, MSG_ABORT, 0, -1, "the player cancelled while loading");
-        else SetSessionError(Tr("Хост отключился во время загрузки мира", "the host dropped while the world was loading"));
-        if (g_lockstep) TwoStates_OnSessionEnded();
+    if (!loadFinished || !sessionReady) {
+        if (g_disconnectRequested) {
+            SendMsg(sock, MSG_ABORT, 0, -1, "the player cancelled while loading");
+        } else if (JoinHostGone(&sock)) {
+            SetSessionError(Tr("Хост отключился во время загрузки мира", "the host dropped while the world was loading"));
+        } else {
+            SendMsg(sock, MSG_ABORT, 0, -1, "client world load failed");
+            SetSessionError(Tr("Не удалось загрузить общий мир", "loading the shared world failed"));
+        }
+        if (g_lockstep) {
+            Determinism_EndSession();
+            TwoStates_OnSessionEnded();
+        }
         return false;
     }
     return true;
@@ -2447,7 +2763,7 @@ static bool ClientConnectLockstep(SOCKET sock)
 // Returns true when the player is in the host's game with all channels up.
 // rejoin: coming back for a re-sync - the host may need a moment to listen
 // again, so refused connects are retried.
-static bool RunClientJoin(bool rejoin, bool holdPauseOnFailure = false)
+static bool RunClientJoin(bool rejoin, bool holdPauseOnFailure = false, bool fromHostLostReconnect = false)
 {
     g_resyncAnnounced = false;
     SyncBlock_SetActive(true, rejoin
@@ -2489,7 +2805,7 @@ static bool RunClientJoin(bool rejoin, bool holdPauseOnFailure = false)
         }
 
         if (!ClientReceiveAndUnpackWorld(sock, zipPath, destDir, rejoin)) break;
-        if (!ClientPrepareAndLoadWorld(sock, theirs, destDir, rejoin)) break;
+        if (!ClientPrepareAndLoadWorld(sock, theirs, destDir, rejoin, fromHostLostReconnect)) break;
         if (!ClientConnectLockstep(sock)) break;
         joined = true;
     } while (false);
@@ -2512,7 +2828,7 @@ static void RunClientSession()
         SetState(SESSION_CLIENT_JOINING);
         const bool holdPauseOnFail = SaveSync_ShouldRestoreClientHostLostOnJoinFailure(
             fromHostLost, SaveSync_IsWorldLoaded(), g_processShuttingDown.load());
-        bool joined = RunClientJoin(rejoin, holdPauseOnFail);
+        bool joined = RunClientJoin(rejoin, holdPauseOnFail, fromHostLost);
         g_resyncing = false;
         if (!joined) {
             TwoStates_OnSessionEnded();
@@ -2541,6 +2857,9 @@ static void RunClientSession()
             SaveSync_FormatDisplayTarget(targetCopy, EffectiveSaveSyncPort(), hostLabel, sizeof(hostLabel), nullptr);
         }
         ResetChannels();
+        if (SaveSync_IsWorldLoaded()) {
+            (void)SaveSync_PersistClientToolcoSnapshot(g_exeBase, nullptr);
+        }
         if (why == kResyncReason) {
             rejoin = true;
             SaveStatus("[CLIENT] the host is re-syncing the world - reconnecting");

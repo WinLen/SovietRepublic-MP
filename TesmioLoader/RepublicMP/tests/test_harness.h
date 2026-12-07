@@ -310,3 +310,7 @@ bool Test_Wave2_BuildingDemolitionFixes();
 bool Test_Wave2_F1DeterminismAndPickModes();
 bool Test_Wave2_SettingsSyncAndCoMoveIn();
 bool Test_Wave2_InviteAndWorkerRelocateGuards();
+bool Test_V1820_Bug1And3_RoadCrashAndOneWayTwoWay();
+bool Test_V1820_Bug2And4_SaveLoadAndModalUi();
+bool Test_V1820_Bug5_DecorPavementsAndTrees();
+bool Test_V1820_Bug6_ClientToolcoAndAutoSearchPreservation();

@@ -783,6 +783,8 @@ struct PlacementReplayContext {
     float savedCopy[3];
     float savedYaw;
     unsigned char savedMirror;
+    unsigned char savedMirrorEffective;
+    int savedResult[3];
     __int64 savedSelected;
     unsigned char savedPickModes[2];
     BuildMode savedMode;
@@ -817,6 +819,8 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
     memcpy(ctx->savedCopy, cursorCopy, sizeof(ctx->savedCopy));
     ctx->savedYaw = *yaw;
     ctx->savedMirror = *mirror;
+    ctx->savedMirrorEffective = *(unsigned char*)(thisPtr + 0x11e69);
+    memcpy(ctx->savedResult, (const void*)(thisPtr + PLACEMENT_RESULT_OFFSET), sizeof(ctx->savedResult));
     ctx->savedSelected = *selected;
     ctx->savedPickModes[0] = *pickA;
     ctx->savedPickModes[1] = *pickB;
@@ -866,6 +870,8 @@ static void EndPlacementReplayContext(PlacementReplayContext* ctx)
     memcpy((void*)(thisPtr + CURSOR_COPY_OFFSET), ctx->savedCopy, sizeof(ctx->savedCopy));
     *(float*)(thisPtr + CURSOR_YAW_OFFSET) = ctx->savedYaw;
     *(unsigned char*)(thisPtr + MIRROR_TOGGLE_OFFSET) = ctx->savedMirror;
+    *(unsigned char*)(thisPtr + 0x11e69) = ctx->savedMirrorEffective;
+    memcpy((void*)(thisPtr + PLACEMENT_RESULT_OFFSET), ctx->savedResult, sizeof(ctx->savedResult));
     *(__int64*)(thisPtr + SELECTED_ENTRY_OFFSET) = ctx->savedSelected;
     if (ctx->saveMouseButtons) {
         *(unsigned char*)(exeBase + LMB_HELD_RVA) = ctx->savedHeld;

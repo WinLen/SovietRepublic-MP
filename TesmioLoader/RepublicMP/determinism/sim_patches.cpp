@@ -213,14 +213,45 @@ static int CollectSaplings(__int64 world, QueuedSapling* out, int cap)
     return n;
 }
 
-static void StartSaplings(__int64 world)
+static int StartSaplings(__int64 world)
 {
+    int total = 0;
     QueuedSapling found[SAPLING_BATCH];
-    int n = CollectSaplings(world, found, SAPLING_BATCH); // more start on the next tick
-    if (!n) return;
-    AcquireSRWLockExclusive(&g_saplingLock);
-    g_saplingQueue.insert(g_saplingQueue.end(), found, found + n);
-    ReleaseSRWLockExclusive(&g_saplingLock);
+    for (int pass = 0; pass < 64; ++pass) {
+        int n = CollectSaplings(world, found, SAPLING_BATCH);
+        if (!n) break;
+        AcquireSRWLockExclusive(&g_saplingLock);
+        g_saplingQueue.insert(g_saplingQueue.end(), found, found + n);
+        ReleaseSRWLockExclusive(&g_saplingLock);
+        total += n;
+        if (n < SAPLING_BATCH) break;
+    }
+    return total;
+}
+
+bool SimPatches_StartQueuedSaplings(__int64 world)
+{
+    if (!g_on || !world || !TreesLoaded()) return false;
+    return StartSaplings(world) > 0;
+}
+
+bool SimPatches_TestDrainNewSaplings(BYTE* world, void (*addToForestFn)(const char*, const float[3]), bool treesLoaded)
+{
+    if (!world || !treesLoaded) return false;
+    QueuedSapling found[SAPLING_BATCH];
+    bool any = false;
+    for (int pass = 0; pass < 64; ++pass) {
+        int n = CollectSaplings((__int64)world, found, SAPLING_BATCH);
+        if (!n) break;
+        any = true;
+        if (addToForestFn) {
+            for (int i = 0; i < n; ++i) {
+                addToForestFn(found[i].name, found[i].position);
+            }
+        }
+        if (n < SAPLING_BATCH) break;
+    }
+    return any;
 }
 
 static void AddToForest(const QueuedSapling* q, size_t n)
@@ -242,7 +273,7 @@ static void AddToForest(const QueuedSapling* q, size_t n)
 static void DetSaplingLate(__int64 world)
 {
     if (g_on && Determinism_IsActive() && !Determinism_IsStepFrame()) return;
-    if (g_on && GetCurrentThreadId() == g_simThread && TreesLoaded()) StartSaplings(world);
+    if (g_on && GetCurrentThreadId() == g_simThread && TreesLoaded()) (void)StartSaplings(world);
     ((SaplingGrowthFn)(g_exeBase + SAPLING_GROWTH_RVA))(world);
 }
 

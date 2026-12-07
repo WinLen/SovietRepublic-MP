@@ -80,3 +80,6 @@ void LocalBuilds_DemolishMade(const RoadSyncDemolishMsg& m, const RoadSyncDemoli
 
 struct RoadSyncUpgradeMsg;
 bool LocalBuilds_FillUpgrade(__int64 manager, int category, RoadSyncUpgradeMsg& m, int startPiece = 0, int* outTotalPieces = nullptr);
+
+// Pure tool classification helper (Bug #1: distinguishes road_oneway_cancel from *_cancel demolish tools).
+bool LocalBuilds_IsDemolishToolName(const char* toolName);

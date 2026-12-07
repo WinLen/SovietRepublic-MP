@@ -255,6 +255,13 @@ void SaveSync_SetTestSessionState(SessionState state, bool hadPartnerInSession =
                                   const char* lastPartnerPeer = nullptr);
 void SaveSync_SetTestDlcLists(const char* hostList, const char* clientList);
 void SaveSync_IsolateClientSettingsForTest(const char* destDir, bool rejoin);
+void SaveSync_IsolateClientSettingsForTestEx(const char* destDir, bool rejoin, bool fromHostLostReconnect,
+                                             const BYTE* exeBase = nullptr);
+bool SaveSync_SerializeLiveToolco(const BYTE* exeBase, std::vector<uint8_t>* outBytes, size_t* outTotalOffices = nullptr);
+uint64_t SaveSync_ComputeSaveWorldFingerprint(const char* saveDir);
+bool SaveSync_PersistClientToolcoSnapshot(const BYTE* exeBase, const char* worldDirForFingerprint);
+void SaveSync_SetActiveClientWorldFingerprintForTest(uint64_t fp);
+uint64_t SaveSync_GetActiveClientWorldFingerprintForTest();
 bool SaveSync_PreserveClientBackupForTest(const char* destDir, bool moveDir = false);
 bool SaveSync_GetGameSaveDirForTest(char* outPath, size_t outSize, const char* saveName);
 bool SaveSync_ResolveGameSaveDir(HMODULE exeMod, const char* fallbackBaseDir,

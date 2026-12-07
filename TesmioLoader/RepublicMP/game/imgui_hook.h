@@ -21,3 +21,5 @@ void ImGuiHook_NewFrameAndRender();
 void ImGuiHook_UpdateWindowTitleForTest(HWND hwnd);
 void ImGuiHook_ResetTitleTrackingForTest();
 bool ImGuiHook_ShouldFastExitOnDestroyDuringLoad(bool worldLoadPrepared, bool determinismLoading);
+bool ImGuiHook_ShouldProcessWndProc(bool inSession, bool nativeMenuWantsInput, bool waitingLobby,
+                                    bool syncActive, bool syncBlocksWorldInput, bool dualTestbed);

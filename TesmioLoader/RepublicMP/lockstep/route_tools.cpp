@@ -27,7 +27,19 @@
 #define LINE_WINDOW_COPY 0x270    // a line window's working copy
 #define LINES_OFFSET 0x128B8      // the lines manager: +0 and +18 line vectors
 #define PRESS_RVA 0xA9EF51        // the left press, as the tools read it
+#define DOWN_RVA 0xA9EF50         // the left button held, as the tools read it
+#define RPRESS_RVA 0xA9ED5F       // the right press, as the tools read it
 #define CTRL_RVA 0xA9EC6D         // the left Ctrl key
+#define CURSOR_POS_OFFSET 0xF9C   // world cursor (x, y, z)
+#define SECOND_ROAD_TOOL_RVA 0x3EE750
+#define SECOND_ROAD_MGR_OFFSET 0xF848
+#define SECOND_ROAD_SQ_DRAG_ACTIVE_OFFSET 0xD34C
+#define SECOND_ROAD_SQ_PREVIEW_BEGIN 0xF6A8
+#define SECOND_ROAD_SQ_PREVIEW_END 0xF6B0
+#define SECOND_ROAD_SQ_START_OFFSET 0xF6C0
+#define SECOND_ROAD_SQ_END_OFFSET 0xF6CC // verified in SOVIET64.exe (0x3EEF60, 0x3ED8D1, 0x3ED920)
+#define SECOND_ROAD_SQ_YAW_RVA 0xA33DE0
+#define SECOND_ROAD_CANCEL_SEG_RVA 0x569980
 #define STAND_IN_BYTES 0x400
 
 static const unsigned kStopTools[2] = { 0x2CE180, 0x2D0530 };
@@ -501,38 +513,72 @@ U64 RouteTools_DepotTool(U64 world, U64 batch)
     return r;
 }
 
+static void CancelSecondRoadPreviewSegments(U64 world)
+{
+    U64 secondRoadMgr = Q(world + SECOND_ROAD_MGR_OFFSET);
+    U64* sqBegin = (U64*)Q(world + SECOND_ROAD_SQ_PREVIEW_BEGIN);
+    U64* sqEnd = (U64*)Q(world + SECOND_ROAD_SQ_PREVIEW_END);
+    if (secondRoadMgr && sqBegin && sqEnd > sqBegin && (sqEnd - sqBegin) <= 4096) {
+        typedef void (*CancelSegFn)(U64, U64, int, int, BYTE);
+        CancelSegFn cancelSeg = (CancelSegFn)(g_exeBase + SECOND_ROAD_CANCEL_SEG_RVA);
+        for (U64* it = sqBegin; it < sqEnd; ++it) {
+            if (*it) cancelSeg(secondRoadMgr, *it, 0, -1, 0);
+        }
+    }
+    *(U64*)(world + SECOND_ROAD_SQ_PREVIEW_END) = *(U64*)(world + SECOND_ROAD_SQ_PREVIEW_BEGIN);
+}
+
+bool RouteTools_IsSquareRoadValidForTest(U64 sqBegin, U64 sqEnd, const float startPos[3], const float endPos[3])
+{
+    if (!sqBegin || sqEnd <= sqBegin) return false;
+    const U64 diff = sqEnd - sqBegin;
+    if ((diff & 7u) != 0u || (diff >> 3) > 4096u) return false;
+    if (!startPos || !endPos) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!isfinite(startPos[i]) || !isfinite(endPos[i])) return false;
+    }
+    return true;
+}
+
+unsigned int RouteTools_GetSecondRoadEndPosOffsetForTest()
+{
+    return SECOND_ROAD_SQ_END_OFFSET;
+}
+
 U64 RouteTools_SecondRoadTool(U64 world, U64 type, U64 square)
 {
     typedef U64 (*SecondRoadFn)(U64, U64, U64);
-    SecondRoadFn tool = (SecondRoadFn)(g_exeBase + 0x3EE750);
+    SecondRoadFn tool = (SecondRoadFn)(g_exeBase + SECOND_ROAD_TOOL_RVA);
     if ((square & 0xff) == 0) return tool(world, type, square);
-    BYTE* down = g_exeBase + 0xA9EF50;
-    if (*down || !*(BYTE*)(world + 0xD34C) || !Commands_TakeLocal()) return tool(world, type, square);
-    // On mouse release while dragging a square: keep down = 1 during the call so 3cf6f0
-    // updates the preview and checks validity (+11a10) without committing locally.
+    BYTE* down = g_exeBase + DOWN_RVA;
+    if (*down || !*(BYTE*)(world + SECOND_ROAD_SQ_DRAG_ACTIVE_OFFSET)) return tool(world, type, square);
+    if (!Commands_TakeLocal()) {
+        // If mouse release lands on a simulation step frame, force preview-only so
+        // 0x3EE750 does not commit locally outside lockstep; the next UI frame captures it.
+        if (Commands_Capturing() && !Commands_IsApplying()) {
+            *down = 1;
+            U64 stepPreview = tool(world, type, square);
+            *down = 0;
+            return stepPreview;
+        }
+        return tool(world, type, square);
+    }
+    // On mouse release while dragging a square: keep down = 1 during the call so 0x3ED720
+    // updates the preview segments (+0xF6A8..+0xF6B0) without committing locally.
     *down = 1;
     U64 r = tool(world, type, square);
     *down = 0;
     DWORD faultCode = 0;
     DiagLog_BeginSafeSeh();
     __try {
-        bool valid = *(int*)(world + 0x11AB0) == -1 && Q(world + 0xF6B0) != Q(world + 0xF6A8);
         float start[3], end[3];
-        memcpy(start, (const void*)(world + 0xF6C0), 12);
-        memcpy(end, (const void*)(world + 0xF9CC), 12);
-        float squareYaw = *(float*)(g_exeBase + 0xA33DE0);
-        U64 secondRoadMgr = Q(world + 0xF848);
-        U64* sqBegin = (U64*)Q(world + 0xF6A8);
-        U64* sqEnd = (U64*)Q(world + 0xF6B0);
-        if (secondRoadMgr && sqBegin && sqEnd > sqBegin && (sqEnd - sqBegin) <= 4096) {
-            typedef void (*CancelSegFn)(U64, U64, int, int, BYTE);
-            CancelSegFn cancelSeg = (CancelSegFn)(g_exeBase + 0x569980);
-            for (U64* it = sqBegin; it < sqEnd; ++it) {
-                if (*it) cancelSeg(secondRoadMgr, *it, 0, -1, 0);
-            }
-        }
-        *(U64*)(world + 0xF6B0) = *(U64*)(world + 0xF6A8);
-        *(BYTE*)(world + 0xD34C) = 0;
+        memcpy(start, (const void*)(world + SECOND_ROAD_SQ_START_OFFSET), 12);
+        memcpy(end, (const void*)(world + SECOND_ROAD_SQ_END_OFFSET), 12);
+        const bool valid = RouteTools_IsSquareRoadValidForTest(
+            Q(world + SECOND_ROAD_SQ_PREVIEW_BEGIN), Q(world + SECOND_ROAD_SQ_PREVIEW_END), start, end);
+        float squareYaw = *(float*)(g_exeBase + SECOND_ROAD_SQ_YAW_RVA);
+        CancelSecondRoadPreviewSegments(world);
+        *(BYTE*)(world + SECOND_ROAD_SQ_DRAG_ACTIVE_OFFSET) = 0;
         if (!valid) __leave;
         const char* sqDesc = Tr("строительство площади/водоёма", "square/water area construction");
         if (!TwoStates_CheckBuildAllowed(start[0], start[2], sqDesc) ||
@@ -547,7 +593,6 @@ U64 RouteTools_SecondRoadTool(U64 world, U64 type, U64 square)
         m.object.list = 1;
         memcpy(&m.object.check, &squareYaw, sizeof(float));
         PackRouteBuildMode(m, world, true);
-        m.ctrl = *(BYTE*)(world + 0xF6DC);
         memcpy(m.posA, start, 12);
         memcpy(m.posB, end, 12);
         Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
@@ -1153,7 +1198,7 @@ static DWORD ApplySquareRoadGuarded(U64 world, int index)
     DiagLog_BeginSafeSeh();
     __try {
         typedef U64 (*SecondRoadFn)(U64, U64, U64);
-        ((SecondRoadFn)(g_exeBase + 0x3EE750))(world, (U64)(unsigned)index, 1);
+        ((SecondRoadFn)(g_exeBase + SECOND_ROAD_TOOL_RVA))(world, (U64)(unsigned)index, 1);
     } __except (faultCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
@@ -1167,38 +1212,26 @@ static const char* ApplySquareRoad(const RouteMsg& m)
 {
     U64 world = (U64)World();
     static const unsigned kMenus[3] = MENU_OFFSETS;
-    BYTE* down = g_exeBase + 0xA9EF50;
+    BYTE* down = g_exeBase + DOWN_RVA;
     BYTE* press = g_exeBase + PRESS_RVA;
-    BYTE* rpress = g_exeBase + 0xA9ED5F;
+    BYTE* rpress = g_exeBase + RPRESS_RVA;
     float keptStart[3], keptEnd[3], keptCur[3];
-    memcpy(keptStart, (const void*)(world + 0xF6C0), 12);
-    memcpy(keptEnd, (const void*)(world + 0xF9CC), 12);
-    memcpy(keptCur, (const void*)(world + 0xF9C), 12);
-    float* groupYaw = (float*)(g_exeBase + 0xA33DE0);
+    memcpy(keptStart, (const void*)(world + SECOND_ROAD_SQ_START_OFFSET), 12);
+    memcpy(keptEnd, (const void*)(world + SECOND_ROAD_SQ_END_OFFSET), 12);
+    memcpy(keptCur, (const void*)(world + CURSOR_POS_OFFSET), 12);
+    float* groupYaw = (float*)(g_exeBase + SECOND_ROAD_SQ_YAW_RVA);
     float keptYaw = *groupYaw;
-    BYTE keptPlan = *(BYTE*)(world + 0xF6DC);
     BYTE keptDown = *down, keptPress = *press, keptRPress = *rpress;
     U64 own428 = Q(world + SELECTED_OFFSET);
     BYTE menus[3];
     for (int i = 0; i < 3; i++) menus[i] = *(BYTE*)(world + kMenus[i]);
-    U64 secondRoadMgr = Q(world + 0xF848);
-    U64* sqBegin = (U64*)Q(world + 0xF6A8);
-    U64* sqEnd = (U64*)Q(world + 0xF6B0);
-    if (secondRoadMgr && sqBegin && sqEnd > sqBegin && (sqEnd - sqBegin) <= 4096) {
-        typedef void (*CancelSegFn)(U64, U64, int, int, BYTE);
-        CancelSegFn cancelSeg = (CancelSegFn)(g_exeBase + 0x569980);
-        for (U64* it = sqBegin; it < sqEnd; ++it) {
-            if (*it) cancelSeg(secondRoadMgr, *it, 0, -1, 0);
-        }
-        *(U64*)(world + 0xF6B0) = (U64)sqBegin;
-    }
+    CancelSecondRoadPreviewSegments(world);
     memset(g_standInTool, 0, sizeof(g_standInTool));
-    memcpy((void*)(world + 0xF6C0), m.posA, 12);
-    memcpy((void*)(world + 0xF9CC), m.posB, 12);
-    memcpy((void*)(world + 0xF9C), m.posB, 12);
+    memcpy((void*)(world + SECOND_ROAD_SQ_START_OFFSET), m.posA, 12);
+    memcpy((void*)(world + SECOND_ROAD_SQ_END_OFFSET), m.posB, 12);
+    memcpy((void*)(world + CURSOR_POS_OFFSET), m.posB, 12);
     if (m.object.list == 1) memcpy(groupYaw, &m.object.check, sizeof(float));
-    *(BYTE*)(world + 0xD34C) = 1;
-    *(BYTE*)(world + 0xF6DC) = m.ctrl;
+    *(BYTE*)(world + SECOND_ROAD_SQ_DRAG_ACTIVE_OFFSET) = 1;
     *down = 0;
     *press = 0;
     *rpress = 0;
@@ -1210,11 +1243,10 @@ static const char* ApplySquareRoad(const RouteMsg& m)
         faultCode = ApplySquareRoadGuarded(world, m.index);
     }
     *groupYaw = keptYaw;
-    memcpy((void*)(world + 0xF6C0), keptStart, 12);
-    memcpy((void*)(world + 0xF9CC), keptEnd, 12);
-    memcpy((void*)(world + 0xF9C), keptCur, 12);
-    *(BYTE*)(world + 0xD34C) = 0;
-    *(BYTE*)(world + 0xF6DC) = keptPlan;
+    memcpy((void*)(world + SECOND_ROAD_SQ_START_OFFSET), keptStart, 12);
+    memcpy((void*)(world + SECOND_ROAD_SQ_END_OFFSET), keptEnd, 12);
+    memcpy((void*)(world + CURSOR_POS_OFFSET), keptCur, 12);
+    *(BYTE*)(world + SECOND_ROAD_SQ_DRAG_ACTIVE_OFFSET) = 0;
     *down = keptDown;
     *press = keptPress;
     *rpress = keptRPress;

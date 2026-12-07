@@ -104,6 +104,8 @@ struct SmokeSchedule {
     unsigned long long netPower;
     unsigned long long netPipe;
     unsigned long long netRail;
+    unsigned long long netSecondRoad;
+    unsigned long long roadOneWay;
     unsigned long long roadJoinSignHost;
     unsigned long long roadJoinSignClient;
     unsigned long long roadJoinConstrHost;
@@ -191,6 +193,12 @@ struct SmokeDriverState {
     SmokeSpeedStep hostSpeed;
     SmokeSoftSyncStep softSyncStep;
     SmokeDisasterGuardState disasterGuard;
+    bool clientToolcoArmed;
+    bool clientToolcoVerified;
+    BYTE clientAutoSearchOrig;
+    size_t clientToolcoBytesLen;
+    size_t clientToolcoOfficesBefore;
+    unsigned char clientToolcoBytes[512];
 };
 
 static INIT_ONCE s_envOnce = INIT_ONCE_STATIC_INIT;
@@ -259,6 +267,8 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.capVehSw = 515ULL;
         sc.cargoStopClient = 520ULL;
         sc.netRail = 580ULL;
+        sc.netSecondRoad = 595ULL;
+        sc.roadOneWay = 815ULL;
         sc.capSetting = 610ULL;
         sc.capRules = 625ULL;
         sc.roadJoinSignClient = 650ULL;
@@ -308,6 +318,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBlock2 = 305ULL;
         sc.capBldSw = 320ULL;
         sc.roadJoinSignHost = 325ULL;
+        sc.roadOneWay = 435ULL;
         sc.capVehSw = 330ULL;
         sc.cargoLinkHost = 345ULL;
         sc.capSetting = 495ULL;
@@ -1283,6 +1294,83 @@ static void TickLifecycleScenario(bool isHost, unsigned long long tick)
     }
 }
 
+static void StepClientToolcoAndAutoSearch(const SmokeSchedule& sc, bool isHost, unsigned long long tick)
+{
+    if (isHost || !s_exeBase) return;
+    const BYTE* autoSearchPtr = s_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET;
+    BYTE* autoSearchMutPtr = const_cast<BYTE*>(autoSearchPtr);
+
+    if (sc.isFull && sc.wantResync) {
+        if (s_state.generation == 0 && !s_state.clientToolcoArmed && tick >= 900ULL) {
+            s_state.clientToolcoArmed = true;
+            (void)SafeReadPod(autoSearchPtr, &s_state.clientAutoSearchOrig);
+            const BYTE one = 1u;
+            (void)SafeWritePod(autoSearchMutPtr, one);
+            std::vector<uint8_t> liveBytes;
+            size_t offices = 0;
+            if (SaveSync_SerializeLiveToolco(s_exeBase, &liveBytes, &offices) &&
+                !liveBytes.empty() && liveBytes.size() <= sizeof(s_state.clientToolcoBytes)) {
+                memcpy(s_state.clientToolcoBytes, liveBytes.data(), liveBytes.size());
+                s_state.clientToolcoBytesLen = liveBytes.size();
+                s_state.clientToolcoOfficesBefore = offices;
+            }
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_TOOLCO] role=CLIENT phase=arm gen=0 groups=%u offices=%zu bytes=%zu autoSearch=%u->1",
+                           s_state.clientToolcoBytesLen > 0u ? static_cast<unsigned>(s_state.clientToolcoBytes[0]) : 0u,
+                           s_state.clientToolcoOfficesBefore, s_state.clientToolcoBytesLen,
+                           static_cast<unsigned>(s_state.clientAutoSearchOrig));
+        } else if (s_state.generation >= 1 && s_state.clientToolcoArmed && !s_state.clientToolcoVerified && tick >= 20ULL) {
+            s_state.clientToolcoVerified = true;
+            BYTE autoSearchAfter = 0u;
+            (void)SafeReadPod(autoSearchPtr, &autoSearchAfter);
+            std::vector<uint8_t> afterBytes;
+            size_t afterOffices = 0;
+            const bool serOk = SaveSync_SerializeLiveToolco(s_exeBase, &afterBytes, &afterOffices);
+            const bool bytesMatch = serOk && (s_state.clientToolcoBytesLen > 0u) &&
+                                    (afterBytes.size() == s_state.clientToolcoBytesLen) &&
+                                    (memcmp(afterBytes.data(), s_state.clientToolcoBytes, afterBytes.size()) == 0);
+            const bool ok = (autoSearchAfter == 1u) && bytesMatch && !afterBytes.empty() && (afterBytes[0] >= 1u);
+            const unsigned groups = !afterBytes.empty() ? static_cast<unsigned>(afterBytes[0]) : 0u;
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_TOOLCO] role=CLIENT phase=resync gen=%d groups=%u offices=%zu bytes=%zu autoSearch=1->%u ok=%d",
+                           s_state.generation, groups, afterOffices, afterBytes.size(),
+                           static_cast<unsigned>(autoSearchAfter), ok ? 1 : 0);
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "phase=resync,groups=%u,offices=%zu,bytes=%zu,autoSearch=%u",
+                        groups, afterOffices, afterBytes.size(), static_cast<unsigned>(autoSearchAfter));
+            LogSmokeAct(tick, "CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+        }
+        return;
+    }
+
+    if (sc.isLifecycle) {
+        if (s_state.generation == 0 && !s_reconnectPhaseClient && !s_state.clientToolcoArmed && tick >= 120ULL) {
+            s_state.clientToolcoArmed = true;
+            std::vector<uint8_t> liveBytes;
+            size_t offices = 0;
+            const bool serOk = SaveSync_SerializeLiveToolco(s_exeBase, &liveBytes, &offices);
+            const unsigned groups = (serOk && !liveBytes.empty()) ? static_cast<unsigned>(liveBytes[0]) : 0u;
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_TOOLCO] role=CLIENT phase=pre_reconnect gen=0 groups=%u offices=%zu bytes=%zu ok=%d",
+                           groups, offices, liveBytes.size(), (serOk && groups >= 1u) ? 1 : 0);
+        } else if (s_reconnectPhaseClient && !s_state.clientToolcoVerified && tick >= 20ULL) {
+            s_state.clientToolcoVerified = true;
+            std::vector<uint8_t> afterBytes;
+            size_t afterOffices = 0;
+            const bool serOk = SaveSync_SerializeLiveToolco(s_exeBase, &afterBytes, &afterOffices);
+            const unsigned groups = (serOk && !afterBytes.empty()) ? static_cast<unsigned>(afterBytes[0]) : 0u;
+            const bool ok = serOk && (groups >= 1u) && (afterBytes.size() >= 5u);
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_TOOLCO] role=CLIENT phase=reconnect gen=%d groups=%u offices=%zu bytes=%zu ok=%d",
+                           s_state.generation, groups, afterOffices, afterBytes.size(), ok ? 1 : 0);
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "phase=reconnect,groups=%u,offices=%zu,bytes=%zu",
+                        groups, afterOffices, afterBytes.size());
+            LogSmokeAct(tick, "CLIENT_TOOLCO_AND_AUTOSEARCH", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+        }
+    }
+}
+
 static void TickHostGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates, unsigned long long tick)
 {
     const float* hostDep = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
@@ -1427,6 +1515,7 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
     if (outRequestResync) *outRequestResync = false;
     s_state.world.generation = s_state.generation;
     s_state.capture.generation = s_state.generation;
+    StepClientToolcoAndAutoSearch(sc, isHost, tick);
     if (sc.isLifecycle) {
         TickLifecycleScenario(isHost, tick);
         return;
@@ -1455,9 +1544,12 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
             if (sc.roadJoinConstrHost > 0ULL) {
                 SmokeWorld_TickRoadJoinConstrBmod(&s_state.world, isHost, sc.roadJoinConstrHost, tick);
             }
+            if (sc.roadOneWay > 0ULL) {
+                SmokeWorld_TickOneWayTwoWay(&s_state.world, isHost, sc.roadOneWay, tick);
+            }
         }
         if (sc.isFull) {
-            SmokeWorld_TickMultiNetworks(&s_state.world, isHost, sc.netPower, sc.netPipe, sc.netRail, tick);
+            SmokeWorld_TickMultiNetworks(&s_state.world, isHost, sc.netPower, sc.netPipe, sc.netRail, tick, sc.netSecondRoad);
         }
         const float* hostLinkSrc = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
         const float* hostLinkDst = s_state.world.hasHostRes ? s_state.world.hostResPos : nullptr;

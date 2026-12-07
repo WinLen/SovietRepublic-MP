@@ -667,6 +667,15 @@ static void DrawLobbyActionButtons(SessionState st, bool syncActive, bool isReco
     }
 }
 
+int SyncBlock_GetDimmerWindowFlags()
+{
+    return ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+           ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+           ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoFocusOnAppearing |
+           ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs;
+}
+
 static void DrawFullscreenDimmer(const ImGuiIO& io, const char* windowId)
 {
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
@@ -674,11 +683,7 @@ static void DrawFullscreenDimmer(const ImGuiIO& io, const char* windowId)
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.04f, 0.03f, 0.74f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGuiWindowFlags dimFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-                                ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
-                                ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav |
-                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs;
+    const ImGuiWindowFlags dimFlags = static_cast<ImGuiWindowFlags>(SyncBlock_GetDimmerWindowFlags());
     if (ImGui::Begin(windowId, nullptr, dimFlags)) {
     }
     ImGui::End();

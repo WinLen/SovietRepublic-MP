@@ -657,11 +657,13 @@ static bool SubmitDemolishSegment(int category, const RoadSyncRoadLink& link, bo
     return true;
 }
 
-static bool SubmitSmokeRoadUpgradePiece(const RoadSyncRoadLink& link, int newType)
+static bool SubmitSmokeRoadUpgradePiece(const RoadSyncRoadLink& link, int newType,
+                                          int dirFlag = -1, int oldType = -1, int oldVar = 0,
+                                          int autoSearchOverride = -1)
 {
     if (!Commands_Capturing()) return false;
     RoadSyncUpgradeMsg u = {};
-    u.mode = MakeSmokeBuildMode(true);
+    u.mode = MakeSmokeBuildMode(true, autoSearchOverride);
     u.category = ROAD_SYNC_CATEGORY_ROAD;
     u.newType = newType;
     u.newVariant = 0;
@@ -671,9 +673,9 @@ static bool SubmitSmokeRoadUpgradePiece(const RoadSyncRoadLink& link, int newTyp
     u.pieces[0].segPointCount = link.edgePoints;
     u.pieces[0].rangeStart = -1;
     u.pieces[0].rangeEnd = link.edgePoints;
-    u.pieces[0].oldType = -1;
-    u.pieces[0].oldVariant = 0;
-    u.pieces[0].flag39c = -1;
+    u.pieces[0].oldType = oldType;
+    u.pieces[0].oldVariant = oldVar;
+    u.pieces[0].flag39c = dirFlag;
     Commands_Submit(LS_CMD_UPGRADE, &u, sizeof(u));
     return true;
 }
@@ -1675,7 +1677,8 @@ static void StepMultiNetBuildAndDemolish(SmokeMultiNetStep* st, int gen, int pri
 
 void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
                                   unsigned long long powerTick, unsigned long long pipeTick,
-                                  unsigned long long railTick, unsigned long long tick)
+                                  unsigned long long railTick, unsigned long long tick,
+                                  unsigned long long secondRoadTick)
 {
     if (!s || !isHost) return;
     StepMultiNetBuildAndDemolish(&s->powerStep, s->generation, ROAD_SYNC_CATEGORY_POWER_HIGH,
@@ -1686,6 +1689,213 @@ void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
                                  "NET_PIPE_BUILD_DEMOLISH");
     StepMultiNetBuildAndDemolish(&s->railStep, s->generation, ROAD_SYNC_CATEGORY_RAIL, -1,
                                  3, 28.0f, false, railTick, tick, "NET_RAIL_BUILD_DEMOLISH");
+    StepMultiNetBuildAndDemolish(&s->secondRoadStep, s->generation, ROAD_SYNC_CATEGORY_SECOND_ROAD, -1,
+                                 2, 20.0f, false, secondRoadTick, tick, "NET_SECOND_ROAD_BUILD_DEMOLISH");
+}
+
+static bool ReadRoadSegDirAndTypeNearPos(const float nearPos[3], float maxDistXZ,
+                                         int* outType, int* outDir)
+{
+    if (!s_worldExeBase || !nearPos || !outType || !outDir) return false;
+    uintptr_t mgr = 0;
+    if (!SafeReadPod(s_worldExeBase + WORLD_RVA + WORLD_ROAD_MANAGER_OFFSET, &mgr) ||
+        !IsPointerLikeX64(mgr)) {
+        return false;
+    }
+    uintptr_t beg = 0;
+    uintptr_t end = 0;
+    if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(mgr + 0x2B0u), &beg) ||
+        !SafeReadPod(reinterpret_cast<const uintptr_t*>(mgr + 0x2B8u), &end) ||
+        !IsPointerLikeX64(beg) || end < beg || ((end - beg) % sizeof(uintptr_t)) != 0u) {
+        return false;
+    }
+    const size_t count = static_cast<size_t>((end - beg) / sizeof(uintptr_t));
+    if (count > 262144u) return false;
+    float bestSq = maxDistXZ * maxDistXZ;
+    bool found = false;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t seg = 0;
+        uintptr_t n0 = 0;
+        uintptr_t n1 = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &seg) ||
+            !IsPointerLikeX64(seg) ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(seg + 0x20u), &n0) ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(seg + 0x28u), &n1) ||
+            !IsPointerLikeX64(n0) || !IsPointerLikeX64(n1)) {
+            continue;
+        }
+        float p0[3] = {};
+        float p1[3] = {};
+        if (!SafeReadPod(reinterpret_cast<const float(*)[3]>(n0 + 4u), &p0) ||
+            !SafeReadPod(reinterpret_cast<const float(*)[3]>(n1 + 4u), &p1)) {
+            continue;
+        }
+        const float mx = (p0[0] + p1[0]) * 0.5f;
+        const float mz = (p0[2] + p1[2]) * 0.5f;
+        const float dx = mx - nearPos[0];
+        const float dz = mz - nearPos[2];
+        const float distSq = dx * dx + dz * dz;
+        if (distSq <= bestSq) {
+            int segType = 0;
+            int segDir = 0;
+            if (SafeReadPod(reinterpret_cast<const int*>(seg + SEG_TYPE_OFFSET), &segType) &&
+                SafeReadPod(reinterpret_cast<const int*>(seg + SEG_DIRECTION_OFFSET), &segDir)) {
+                bestSq = distSq;
+                *outType = segType;
+                *outDir = segDir;
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+static void FinishOneWayScenario(SmokeWorldScenarios* s, unsigned long long tick,
+                                 bool ok, const char* detail)
+{
+    if (s->oneWayRuleModified) {
+        s->oneWayRuleModified = false;
+        (void)Commands_SubmitSmokeDemolitionModeRule(s->oneWayOrigRule, nullptr);
+    }
+    s->oneWayPhase = 5;
+    LogWorldAct(s->generation, tick, "ROAD_ONEWAY_TWOWAY_HOST", "HOST", ok ? "VERIFIED" : "FAILED", detail);
+}
+
+void SmokeWorld_TickOneWayTwoWay(SmokeWorldScenarios* s, bool isHost,
+                                 unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !isHost || !s_worldExeBase || startTick == 0ULL || s->oneWayPhase >= 5) return;
+
+    if (s->oneWayPhase == 0) {
+        if (tick < startTick) return;
+        float cands[4][3] = {};
+        const int nCand = SmokeProbe_FindClearBuildSites(1, false, 36.0f, cands, nullptr, 4);
+        if (nCand <= 0) {
+            FinishOneWayScenario(s, tick, false, "no_clear_site");
+            return;
+        }
+        const float* base = cands[(nCand > 1) ? 1 : 0];
+        const float zOff = (nCand > 1) ? 0.0f : 18.0f;
+        const float p0[3] = { base[0] - 12.0f, base[1], base[2] + zOff };
+        const float p1[3] = { base[0] + 12.0f, base[1], base[2] + zOff };
+        s->oneWayMidPos[0] = base[0];
+        s->oneWayMidPos[1] = base[1];
+        s->oneWayMidPos[2] = base[2] + zOff;
+        s->oneWayRoadsBefore = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        s->oneWayStageTick = tick;
+        s->oneWayPhase = 1;
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_ROAD, p0, p1, 1, 0, nullptr);
+        LogWorldAct(s->generation, tick, "ROAD_ONEWAY_TWOWAY_HOST", "HOST", "SUBMITTED", "build_then_toggle_oneway");
+        return;
+    }
+
+    if (s->oneWayPhase == 1) {
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        RoadSyncRoadLink link = {};
+        int curType = -1;
+        int curVar = 0;
+        int segType = -1;
+        int segDir = -1;
+        const bool ready = (nowRoads > s->oneWayRoadsBefore) &&
+                           RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->oneWayMidPos,
+                                                            16.0f, &link, &curType, &curVar) &&
+                           ReadRoadSegDirAndTypeNearPos(s->oneWayMidPos, 16.0f, &segType, &segDir);
+        if (!ready) {
+            if (tick >= s->oneWayStageTick + 25ULL) {
+                FinishOneWayScenario(s, tick, false, "road_build_timeout");
+            }
+            return;
+        }
+        s->oneWayRoadsBuilt = nowRoads;
+        s->oneWaySegType = segType;
+        s->oneWaySegVar = curVar;
+        int curRule = 0;
+        if (SafeReadPod(reinterpret_cast<const int*>(s_worldExeBase + WORLD_RVA + 0x5E0u), &curRule) &&
+            curRule <= 1 && Commands_SubmitSmokeDemolitionModeRule(2, &s->oneWayOrigRule)) {
+            s->oneWayRuleModified = true;
+        }
+        (void)SubmitSmokeRoadUpgradePiece(link, 0, 1, segType, curVar, 1);
+        s->oneWayStageTick = tick;
+        s->oneWayPhase = 2;
+        return;
+    }
+
+    if (s->oneWayPhase == 2) {
+        if (tick < s->oneWayStageTick + 6ULL) return;
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        RoadSyncRoadLink link = {};
+        int segType = -1;
+        int segDir = -1;
+        const bool okOneWay = (nowRoads == s->oneWayRoadsBuilt) &&
+                              RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->oneWayMidPos,
+                                                               16.0f, &link, nullptr, nullptr) &&
+                              ReadRoadSegDirAndTypeNearPos(s->oneWayMidPos, 16.0f, &segType, &segDir) &&
+                              (segDir == 1 && segType == s->oneWaySegType);
+        if (!okOneWay) {
+            if (tick >= s->oneWayStageTick + 24ULL) {
+                FinishOneWayScenario(s, tick, false, "oneway_toggle_timeout_or_demolished");
+            }
+            return;
+        }
+        // Toggle back to Two-Way via the road_oneway_cancel (oldType=-1, dir=0) path with autoSearch=1.
+        (void)SubmitSmokeRoadUpgradePiece(link, 0, 0, -1, 0, 1);
+        s->oneWayStageTick = tick;
+        s->oneWayPhase = 3;
+        return;
+    }
+
+    if (s->oneWayPhase == 3) {
+        if (tick < s->oneWayStageTick + 6ULL) return;
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        RoadSyncRoadLink link = {};
+        int segType = -1;
+        int segDir = -1;
+        const bool okTwoWay = (nowRoads == s->oneWayRoadsBuilt) &&
+                              RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->oneWayMidPos,
+                                                               16.0f, &link, nullptr, nullptr) &&
+                              ReadRoadSegDirAndTypeNearPos(s->oneWayMidPos, 16.0f, &segType, &segDir) &&
+                              (segDir == 0 && segType == s->oneWaySegType);
+        if (!okTwoWay) {
+            if (tick >= s->oneWayStageTick + 24ULL) {
+                if (nowRoads < s->oneWayRoadsBuilt) {
+                    FinishOneWayScenario(s, tick, false, "unintended_demolition_on_twoway");
+                } else {
+                    if (s->oneWayRuleModified) {
+                        s->oneWayRuleModified = false;
+                        (void)Commands_SubmitSmokeDemolitionModeRule(s->oneWayOrigRule, nullptr);
+                    }
+                    if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s->oneWayMidPos,
+                                                         16.0f, &link, nullptr, nullptr)) {
+                        (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, link, false);
+                    }
+                    FinishOneWayScenario(s, tick, false, "twoway_toggle_timeout");
+                }
+            }
+            return;
+        }
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_ONEWAY] segType=%d dir=0->1->0 roads=%d==%d autoSearch=1 demol=0",
+                       segType, s->oneWayRoadsBuilt, nowRoads);
+        // Restore non-realistic demolition rule BEFORE cleanup demolish so the test road deletes immediately.
+        if (s->oneWayRuleModified) {
+            s->oneWayRuleModified = false;
+            (void)Commands_SubmitSmokeDemolitionModeRule(s->oneWayOrigRule, nullptr);
+        }
+        (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, link, false);
+        s->oneWayStageTick = tick;
+        s->oneWayPhase = 4;
+        return;
+    }
+
+    if (s->oneWayPhase == 4) {
+        const int nowRoads = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        if (nowRoads < s->oneWayRoadsBuilt || tick >= s->oneWayStageTick + 24ULL) {
+            char det[96] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "segType=%d,roads=%d->%d->%d,demol=0",
+                        s->oneWaySegType, s->oneWayRoadsBefore, s->oneWayRoadsBuilt, nowRoads);
+            FinishOneWayScenario(s, tick, (nowRoads < s->oneWayRoadsBuilt), det);
+        }
+    }
 }
 
 bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng)

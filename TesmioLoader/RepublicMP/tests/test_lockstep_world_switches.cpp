@@ -5112,3 +5112,355 @@ bool Test_Wave2_BuildingDemolitionFixes()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Test 89: v1.8.20 Bug #1 (One-Way -> Two-Way Upgrade vs Demolition) &
+//          Bug #3 (Drag Node +0x428/+0x430 Preservation & Concurrent Placement)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct V1820RoadUpgradeMockState {
+    int commitCalls;
+    int demolishCalls;
+    int lastUpgType394;
+    int lastUpgVar398;
+    int lastUpgDir39c;
+    int lastNewType528;
+    int lastFlag5c4;
+    unsigned char lastUpgGate390;
+    unsigned char lastAutoSearch;
+};
+
+static V1820RoadUpgradeMockState g_v1820RoadMock = {};
+
+static void __fastcall V1820MockRoadCommit(__int64 manager,
+                                           unsigned __int64 /*p2*/, unsigned __int64 /*p3*/,
+                                           unsigned __int64 /*p4*/, unsigned int /*p5*/,
+                                           unsigned __int64 /*p6*/, unsigned __int64 /*p7*/)
+{
+    ++g_v1820RoadMock.commitCalls;
+    if (manager) {
+        g_v1820RoadMock.lastUpgGate390 = *reinterpret_cast<const unsigned char*>(manager + 0x390u);
+        g_v1820RoadMock.lastUpgType394 = *reinterpret_cast<const int*>(manager + 0x394u);
+        g_v1820RoadMock.lastUpgVar398 = *reinterpret_cast<const int*>(manager + 0x398u);
+        g_v1820RoadMock.lastUpgDir39c = *reinterpret_cast<const int*>(manager + 0x39Cu);
+        g_v1820RoadMock.lastNewType528 = *reinterpret_cast<const int*>(manager + 0x528u);
+        g_v1820RoadMock.lastFlag5c4 = *reinterpret_cast<const int*>(manager + 0x5C4u);
+    }
+    if (g_mockExeBuffer) {
+        g_v1820RoadMock.lastAutoSearch = g_mockExeBuffer[WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET];
+    }
+}
+
+static void __fastcall V1820MockCancelSeg(__int64 /*mgr*/, __int64 /*seg*/, int /*a3*/, int /*a4*/, unsigned char /*a5*/)
+{
+    ++g_v1820RoadMock.demolishCalls;
+}
+
+static void __fastcall V1820MockNoopFc040(__int64 /*mgr*/, float* /*start*/, unsigned __int64 /*p3*/,
+                                          char /*fuzzy*/, int /*p5*/, unsigned __int64 /*existing*/, float* /*dir*/)
+{
+}
+
+static __int64* __fastcall V1820MockVecAssign(__int64* dst, const void* srcHeader)
+{
+    if (dst && srcHeader) memcpy(dst, srcHeader, 24);
+    return dst;
+}
+
+static void __fastcall V1820MockMgrReset(__int64 manager, __int64 /*state*/)
+{
+    if (!manager) return;
+    *reinterpret_cast<__int64*>(manager + 0x428u) = 0;
+    *reinterpret_cast<__int64*>(manager + 0x430u) = 0;
+}
+
+static std::vector<std::vector<BYTE>> g_v1820AllocNodes;
+
+static __int64 V1820MockAllocDragNode()
+{
+    g_v1820AllocNodes.emplace_back(0xE8u, 0u);
+    BYTE* node = g_v1820AllocNodes.back().data();
+    *reinterpret_cast<int*>(node) = -1;
+    return reinterpret_cast<__int64>(node);
+}
+
+struct ScopedDragNodeAllocator {
+    explicit ScopedDragNodeAllocator(__int64 (*fn)()) {
+        g_v1820AllocNodes.clear();
+        RoadSync_SetDragNodeAllocatorForTest(fn);
+    }
+    ~ScopedDragNodeAllocator() {
+        RoadSync_SetDragNodeAllocatorForTest(nullptr);
+        g_v1820AllocNodes.clear();
+    }
+};
+
+static void WriteCallStubInMockExe(BYTE* stubAddr, void* targetFn)
+{
+    // sub rsp, 0x28; mov rax, targetFn; call rax; add rsp, 0x28; ret
+    stubAddr[0] = 0x48; stubAddr[1] = 0x83; stubAddr[2] = 0xEC; stubAddr[3] = 0x28;
+    stubAddr[4] = 0x48; stubAddr[5] = 0xB8;
+    memcpy(stubAddr + 6, &targetFn, 8);
+    stubAddr[14] = 0xFF; stubAddr[15] = 0xD0;
+    stubAddr[16] = 0x48; stubAddr[17] = 0x83; stubAddr[18] = 0xC4; stubAddr[19] = 0x28;
+    stubAddr[20] = 0xC3;
+    FlushInstructionCache(GetCurrentProcess(), stubAddr, 21);
+}
+
+struct V1820ConcurrentPlaceMock {
+    int calls;
+    bool sawApplyingRemote;
+    bool pressBlockedDuringRemote;
+    BYTE* world;
+};
+
+static V1820ConcurrentPlaceMock g_v1820PlaceMock = {};
+
+static void __fastcall V1820MockUniversalRefused(__int64 thisPtr, char* /*name*/, char /*p3*/, char /*p4*/,
+                                                 unsigned __int64 /*p5*/, unsigned int /*p6*/,
+                                                 char /*p7*/, char /*p8*/)
+{
+    ++g_v1820PlaceMock.calls;
+    g_v1820PlaceMock.sawApplyingRemote = BuildSync_IsApplyingRemote();
+    g_v1820PlaceMock.pressBlockedDuringRemote = !LocalBuilds_PlacementPress();
+    if (thisPtr) {
+        BYTE* w = reinterpret_cast<BYTE*>(thisPtr);
+        w[0x11E69u] = 0u; // MIRROR_EFFECTIVE_OFFSET clobbered by overlapping failed placement
+        int* res = reinterpret_cast<int*>(w + 0x11AB0u);
+        res[0] = -1; res[1] = -2; res[2] = -3;
+    }
+}
+
+struct ScopedV1820Universal {
+    UniversalFn prev;
+    explicit ScopedV1820Universal(UniversalFn fn) : prev(g_origUniversal) { g_origUniversal = fn; }
+    ~ScopedV1820Universal() { g_origUniversal = prev; }
+};
+
+struct ScopedV1820RoadCommitOrig {
+    RoadCommitFn prev;
+    explicit ScopedV1820RoadCommitOrig(RoadCommitFn fn) : prev(g_origRoadCommit) { g_origRoadCommit = fn; }
+    ~ScopedV1820RoadCommitOrig() { g_origRoadCommit = prev; }
+};
+
+} // namespace
+
+static bool SubTest_V1820_Bug1_OneWayTwoWayUpgradeWithDemolOffices()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    LocalBuilds_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    // 1. Tool classification: road_oneway_cancel (0x33) is NOT a demolish tool; true *_cancel tools ARE.
+    TEST_CHECK(!LocalBuilds_IsDemolishToolName("road_oneway_cancel"));
+    TEST_CHECK(!LocalBuilds_IsDemolishToolName("road_oneway"));
+    TEST_CHECK(!LocalBuilds_IsDemolishToolName(nullptr));
+    TEST_CHECK(!LocalBuilds_IsDemolishToolName(""));
+    TEST_CHECK(LocalBuilds_IsDemolishToolName("road_cancel"));
+    TEST_CHECK(LocalBuilds_IsDemolishToolName("pedestrian_cancel"));
+    TEST_CHECK(LocalBuilds_IsDemolishToolName("rail_cancel"));
+    TEST_CHECK(LocalBuilds_IsDemolishToolName("second_road_cancel"));
+    TEST_CHECK(LocalBuilds_IsDemolishToolName("terrain_demolish"));
+
+    // 2. Pure target resolution for One-Way <-> Two-Way direction toggles (dirFlag >= 0, pieceOldType < 0)
+    int t394 = -1, v398 = -1;
+    TEST_CHECK(RoadSync_ResolveUpgradeTargetForTest(-1, 0, 0, 0, 5, 2, 0, &t394, &v398));
+    TEST_CHECK(t394 == 5 && v398 == 2);
+    TEST_CHECK(RoadSync_ResolveUpgradeTargetForTest(-1, 0, 0, 0, 7, 1, 1, &t394, &v398));
+    TEST_CHECK(t394 == 7 && v398 == 1);
+    TEST_CHECK(RoadSync_ResolveUpgradeTargetForTest(3, 1, 4, 2, 5, 0, 0, &t394, &v398));
+    TEST_CHECK(t394 == 3 && v398 == 1);
+    TEST_CHECK(!RoadSync_ResolveUpgradeTargetForTest(-1, 0, -1, 0, 5, 0, 0, &t394, &v398));
+
+    // 3. Mock end-to-end capture & replay with Demolition Offices + autoSearchOffices enabled
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x1000, 0);
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    world[WORLD_AUTO_SEARCH_OFFICES_OFFSET] = 1u;
+    *reinterpret_cast<int*>(world + 0x5E0u) = 2; // Demolition mode rule = realistic
+
+    std::vector<BYTE> node0(0xE8u, 0u);
+    std::vector<BYTE> node1(0xE8u, 0u);
+    *reinterpret_cast<float*>(node0.data() + 4u) = 100.0f;
+    *reinterpret_cast<float*>(node0.data() + 12u) = 200.0f;
+    *reinterpret_cast<float*>(node1.data() + 4u) = 160.0f;
+    *reinterpret_cast<float*>(node1.data() + 12u) = 200.0f;
+
+    std::vector<RoadSyncPoint> segPts(2);
+    segPts[0].pos[0] = 120.0f; segPts[0].pos[2] = 200.0f;
+    segPts[1].pos[0] = 140.0f; segPts[1].pos[2] = 200.0f;
+
+    std::vector<BYTE> seg(0x200u, 0u);
+    *reinterpret_cast<const RoadSyncPoint**>(seg.data() + 0x08u) = segPts.data();
+    *reinterpret_cast<const RoadSyncPoint**>(seg.data() + 0x10u) = segPts.data() + segPts.size();
+    *reinterpret_cast<BYTE**>(seg.data() + 0x20u) = node0.data();
+    *reinterpret_cast<BYTE**>(seg.data() + 0x28u) = node1.data();
+    *reinterpret_cast<int*>(seg.data() + SEG_TYPE_OFFSET) = 5;
+    *reinterpret_cast<int*>(seg.data() + 0x124u) = 2;
+    *reinterpret_cast<int*>(seg.data() + SEG_DIRECTION_OFFSET) = 1; // currently One-Way
+
+    std::vector<__int64> segList = { reinterpret_cast<__int64>(seg.data()) };
+    *reinterpret_cast<__int64**>(roadMgr.data() + 0x2B0u) = segList.data();
+    *reinterpret_cast<__int64**>(roadMgr.data() + 0x2B8u) = segList.data() + segList.size();
+
+    char toolName[] = "road_oneway_cancel";
+    *reinterpret_cast<char**>(world + 0xD4C8u) = toolName;
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x380u) = reinterpret_cast<__int64>(seg.data());
+    *reinterpret_cast<int*>(roadMgr.data() + 0x388u) = -1;
+    *reinterpret_cast<int*>(roadMgr.data() + 0x38Cu) = 2;
+    roadMgr[0x390u] = 1u;
+    *reinterpret_cast<int*>(roadMgr.data() + 0x394u) = -1; // engine clears +0x394 during 0x33 toggle
+    *reinterpret_cast<int*>(roadMgr.data() + 0x398u) = 0;
+    *reinterpret_cast<int*>(roadMgr.data() + 0x39Cu) = 0;  // dirFlag = 0 (Two-Way)
+    *reinterpret_cast<int*>(roadMgr.data() + 0x528u) = 0;
+    *reinterpret_cast<int*>(roadMgr.data() + 0x52Cu) = 0;
+    *reinterpret_cast<int*>(roadMgr.data() + 0x5C4u) = 0;
+
+    // Verify LocalBuilds_FillUpgrade reads segment surface type/variant (5, 2) instead of 0/-1
+    RoadSyncUpgradeMsg filled = {};
+    TEST_CHECK(LocalBuilds_FillUpgrade(reinterpret_cast<__int64>(roadMgr.data()), ROAD_SYNC_CATEGORY_ROAD, filled));
+    TEST_CHECK(filled.pieceCount == 1);
+    TEST_CHECK(filled.pieces[0].oldType == 5);
+    TEST_CHECK(filled.pieces[0].oldVariant == 2);
+    TEST_CHECK(filled.pieces[0].flag39c == 0);
+
+    // Wire mock engine hooks + wrapper stub at 0x3EF150 (in [0x3CB060..0x3F70D0))
+    g_v1820RoadMock = {};
+    g_mockExeBuffer[0x568DC0u] = 0xC3u;
+    WriteAbsJmp12(g_mockExeBuffer + 0x568EF0u, reinterpret_cast<void*>(&V1820MockMgrReset));
+    WriteAbsJmp12(g_mockExeBuffer + 0x238310u, reinterpret_cast<void*>(&V1820MockVecAssign));
+    WriteAbsJmp12(g_mockExeBuffer + 0x522630u, reinterpret_cast<void*>(&V1820MockNoopFc040));
+    WriteAbsJmp12(g_mockExeBuffer + 0x53F070u, reinterpret_cast<void*>(&V1820MockRoadCommit));
+    WriteAbsJmp12(g_mockExeBuffer + 0x569980u, reinterpret_cast<void*>(&V1820MockCancelSeg));
+    WriteCallStubInMockExe(g_mockExeBuffer + 0x3EF150u, reinterpret_cast<void*>(&HookedRoadCommit));
+
+    ScopedDragNodeAllocator allocGuard(&V1820MockAllocDragNode);
+    ScopedV1820RoadCommitOrig origCommitGuard(&V1820MockRoadCommit);
+
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    typedef void(__fastcall* WrapperStubFn)(__int64, unsigned __int64, unsigned __int64,
+                                            unsigned __int64, unsigned int, unsigned __int64, unsigned __int64);
+    auto callFromWrapper = reinterpret_cast<WrapperStubFn>(g_mockExeBuffer + 0x3EF150u);
+    callFromWrapper(reinterpret_cast<__int64>(roadMgr.data()), 0ULL, 0ULL, 0ULL, 0u, 0ULL, 0ULL);
+
+    // Captured into LS_CMD_UPGRADE, NOT executed locally, and queued for boundary
+    TEST_CHECK(g_v1820RoadMock.commitCalls == 0);
+    TEST_CHECK(g_v1820RoadMock.demolishCalls == 0);
+    TEST_CHECK(Commands_Due(0));
+
+    // Boundary replay executes upgrade (with +0x394=5, +0x39C=0) and NEVER calls CANCEL_SEG_RVA (0x569980)
+    Commands_Boundary(0);
+    TEST_CHECK(g_v1820RoadMock.commitCalls == 1);
+    TEST_CHECK(g_v1820RoadMock.demolishCalls == 0);
+    TEST_CHECK(g_v1820RoadMock.lastUpgGate390 == 1u);
+    TEST_CHECK(g_v1820RoadMock.lastUpgType394 == 5);
+    TEST_CHECK(g_v1820RoadMock.lastUpgVar398 == 2);
+    TEST_CHECK(g_v1820RoadMock.lastUpgDir39c == 0);
+    TEST_CHECK(g_v1820RoadMock.lastAutoSearch == 1u);
+
+    Commands_SetSession(COMMANDS_OFF);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    return true;
+}
+
+static bool SubTest_V1820_Bug3_DragNodePreservationAndConcurrentPlacement()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    BuildSync_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x1000, 0);
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = roadMgr.data();
+    WriteAbsJmp12(g_mockExeBuffer + 0x568EF0u, reinterpret_cast<void*>(&V1820MockMgrReset));
+
+    ScopedDragNodeAllocator allocGuard(&V1820MockAllocDragNode);
+
+    // 1. ResetManagerDragState preserves non-NULL +0x428 and +0x430 placeholder nodes (id=-1, pos=0)
+    //    so SOVIET64.exe+0x5235ED never dereferences RCX=0, while ManagerHasLiveDragFields stays false.
+    TEST_CHECK(RoadSync_ResetManagerDragStateForTest(reinterpret_cast<__int64>(roadMgr.data())));
+    const __int64 resetStart = *reinterpret_cast<const __int64*>(roadMgr.data() + 0x428u);
+    const __int64 resetEnd = *reinterpret_cast<const __int64*>(roadMgr.data() + 0x430u);
+    TEST_CHECK(resetStart != 0);
+    TEST_CHECK(resetEnd != 0);
+    TEST_CHECK(resetStart != resetEnd);
+    TEST_CHECK(*reinterpret_cast<const int*>(resetStart) == -1);
+    TEST_CHECK(*reinterpret_cast<const int*>(resetEnd) == -1);
+    TEST_CHECK(!RoadSync_ManagerHasLiveDragFieldsForTest(reinterpret_cast<__int64>(roadMgr.data())));
+
+    // 2. Anchor-invalidation cancel via RoadSync_RestoreAllManagersDragState clears TOOL_DRAG_ACTIVE
+    //    AND keeps +0x428/+0x430 non-NULL afterwards.
+    std::vector<BYTE> liveStart(0xE8u, 0u);
+    std::vector<BYTE> liveEnd(0xE8u, 0u);
+    *reinterpret_cast<int*>(liveStart.data()) = 101;
+    *reinterpret_cast<float*>(liveStart.data() + 4u) = 400.0f;
+    *reinterpret_cast<int*>(liveEnd.data()) = 102;
+    *reinterpret_cast<float*>(liveEnd.data() + 4u) = 450.0f;
+    std::vector<__int64> netNodes = { reinterpret_cast<__int64>(liveStart.data()) };
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, netNodes);
+
+    world[TOOL_DRAG_ACTIVE_OFFSET] = 1u;
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) = reinterpret_cast<__int64>(liveStart.data());
+    *reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) = reinterpret_cast<__int64>(liveEnd.data());
+    TEST_CHECK(RoadSync_ManagerHasLiveDragFieldsForTest(reinterpret_cast<__int64>(roadMgr.data())));
+
+    RoadSyncAllDragGuard guard = {};
+    RoadSync_SaveAllManagersDragState(&guard);
+
+    // Clear NET_NODES after saving -> restore invalidates the local drag anchor
+    netNodes.clear();
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, netNodes);
+    RoadSync_RestoreAllManagersDragState(&guard);
+
+    TEST_CHECK(world[TOOL_DRAG_ACTIVE_OFFSET] == 0u);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x428u) != 0);
+    TEST_CHECK(*reinterpret_cast<__int64*>(roadMgr.data() + 0x430u) != 0);
+    TEST_CHECK(!RoadSync_ManagerHasLiveDragFieldsForTest(reinterpret_cast<__int64>(roadMgr.data())));
+
+    // 3. Simultaneous building placement state safety: overlapping refused remote BuildSync_ApplyPlacementCommand
+    //    must preserve MIRROR_EFFECTIVE_OFFSET (0x11E69) and PLACEMENT_RESULT_OFFSET (0x11AB0[0..2])
+    //    and suppress LocalBuilds_PlacementPress while BuildSync_IsApplyingRemote() is true.
+    world[0x11E69u] = 1u;
+    int* placeRes = reinterpret_cast<int*>(world + 0x11AB0u);
+    placeRes[0] = 7; placeRes[1] = 8; placeRes[2] = 9;
+    std::vector<BYTE*> bldVec;
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+
+    g_v1820PlaceMock = {};
+    g_v1820PlaceMock.world = world;
+    ScopedV1820Universal univGuard(&V1820MockUniversalRefused);
+
+    BuildSyncMsg pmsg = {};
+    pmsg.kind = BUILD_SYNC_KIND_PLACE;
+    strncpy_s(pmsg.typeName, "residental_brick_1", _TRUNCATE);
+    pmsg.cursorX = pmsg.x = 500.0f;
+    pmsg.cursorY = pmsg.y = 10.0f;
+    pmsg.cursorZ = pmsg.z = 500.0f;
+    pmsg.mirrored = 0;
+
+    TEST_CHECK(!BuildSync_ApplyPlacementCommand(pmsg));
+    TEST_CHECK(g_v1820PlaceMock.calls >= 1);
+    TEST_CHECK(g_v1820PlaceMock.sawApplyingRemote);
+    TEST_CHECK(g_v1820PlaceMock.pressBlockedDuringRemote);
+    TEST_CHECK(world[0x11E69u] == 1u);
+    TEST_CHECK(placeRes[0] == 7 && placeRes[1] == 8 && placeRes[2] == 9);
+    return true;
+}
+
+bool Test_V1820_Bug1And3_RoadCrashAndOneWayTwoWay()
+{
+    printf("    [Bug #1: One-Way <-> Two-Way Toggle Upgrade vs Demolition Offices] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug1_OneWayTwoWayUpgradeWithDemolOffices()) return false;
+
+    printf("    [Bug #3: Drag Node (+0x428/+0x430) Preservation & Concurrent Placement Safety] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug3_DragNodePreservationAndConcurrentPlacement()) return false;
+
+    return true;
+}

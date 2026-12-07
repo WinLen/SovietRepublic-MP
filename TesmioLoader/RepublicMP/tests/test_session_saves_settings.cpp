@@ -10,6 +10,7 @@
 #include <ws2tcpip.h>
 
 #include "test_harness.h"
+#include "../game/save_load.h"
 #include "../session/smoke_world_probe.h"
 #include "../session/smoke_scenarios_world.h"
 #include "../session/smoke_driver.h"
@@ -4274,6 +4275,431 @@ bool Test_Wave2_SettingsSyncAndCoMoveIn()
 
     printf("    [MoveIn-4: StateHash Buildings Sensitivity (+0xEA8, +0x11B8, +0x1414..+0x141B)] ...\n"); fflush(stdout);
     if (!SubTest_Wave2_StateHashBuildingsDemolishAndMoveIn()) return false;
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Test 90: v1.8.20 Bug #2 (Load-Generation Verification in WaitForLoadToFinish)
+//          & Bug #4 (ImGuiHook WndProc Routing + SyncBlock Modals/Dimmer)
+// ---------------------------------------------------------------------------
+
+static void MockEngineLoadWorldBody()
+{
+    Sleep(40);
+    if (g_mockExeBuffer) {
+        *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+        *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E760u) = 0x12345678LL;
+    }
+}
+
+static bool SubTest_V1820_Bug2_SaveLoadGenerationVerification()
+{
+    ResetMockWorldMemory();
+    SaveLoad_Bind(&g_mockHost);
+    Determinism_Bind(&g_mockHost);
+    Determinism_SetSessionLoadPendingForTest(false);
+    Determinism_SetActiveForTest(false);
+    TwoStates_OnSessionEnded();
+
+    // 1. Pure SaveLoad_EvaluateWaitStep state machine tests
+    SaveLoadWaitInput in = {};
+    in.loadStartedBefore = 5;
+    in.loadCompletedBefore = 5;
+    in.loadStartedNow = 5;
+    in.loadCompletedNow = 5;
+    in.stepMs = 50;
+    in.graceBeforeRearmMs = 1500;
+    in.startTimeoutMs = 12000;
+    in.maxRearms = 2;
+
+    // 1a. *trigger == 0 and !worldLoading BEFORE LoadWorld runs -> MUST NOT return DONE!
+    DWORD nextGrace = 999;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(in, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
+    TEST_CHECK(nextGrace == 50);
+
+    // 1b. After 1500ms grace with *trigger == 0 and rearmCount < 2 -> REARM and reset grace
+    in.notStartedGraceMs = 1450;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(in, &nextGrace) == SAVE_LOAD_WAIT_REARM);
+    TEST_CHECK(nextGrace == 0);
+
+    // 1c. Once LoadWorld starts (loadStartedNow > loadStartedBefore) -> CONTINUE even while trigger == 0
+    in.loadStartedNow = 6;
+    in.worldLoading = true;
+    in.notStartedGraceMs = 500;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(in, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
+    TEST_CHECK(nextGrace == 0);
+
+    // 1d. While worldLoading is still true, even loadCompletedNow advancing must wait for !worldLoading
+    in.loadCompletedNow = 6;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(in, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
+
+    // 1e. Once !triggerNonZero && !worldLoading && loadCompletedNow > loadCompletedBefore -> DONE
+    in.worldLoading = false;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(in, &nextGrace) == SAVE_LOAD_WAIT_DONE);
+    TEST_CHECK(nextGrace == 0);
+
+    // 1f. Aborted load never claims DONE
+    in.aborted = true;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(in, &nextGrace) == SAVE_LOAD_WAIT_FAILED);
+
+    // 1g. Start timeout (12000ms) with LoadWorld never starting -> FAILED
+    SaveLoadWaitInput stuckIn = {};
+    stuckIn.loadStartedBefore = 5;
+    stuckIn.loadCompletedBefore = 5;
+    stuckIn.loadStartedNow = 5;
+    stuckIn.loadCompletedNow = 5;
+    stuckIn.stepMs = 50;
+    stuckIn.totalWaitedMs = 11950;
+    stuckIn.startTimeoutMs = 12000;
+    stuckIn.triggerNonZero = true;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(stuckIn, &nextGrace) == SAVE_LOAD_WAIT_FAILED);
+
+    // 2. Mock WaitForLoadToFinish rejects instant-cleared trigger when LoadWorld never executes
+    TriggerLoadSave("bug2_stuck_test");
+    *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0; // simulate engine clearing early
+    TEST_CHECK(!WaitForLoadToFinish(150));
+
+    // 3. Mock WaitForLoadToFinish succeeds only after HookedLoadWorld advances started/completed counters
+    const uint64_t startedBefore = Determinism_GetLoadStartedCount();
+    const uint64_t completedBefore = Determinism_GetLoadCompletedCount();
+    TriggerLoadSave("bug2_valid_test");
+    std::thread loadThread([]() {
+        Determinism_RunHookedLoadWorldForTest(&MockEngineLoadWorldBody);
+    });
+    const bool okWait = WaitForLoadToFinish(3000);
+    loadThread.join();
+    TEST_CHECK(okWait);
+    TEST_CHECK(Determinism_GetLoadStartedCount() == startedBefore + 1);
+    TEST_CHECK(Determinism_GetLoadCompletedCount() == completedBefore + 1);
+
+    TwoStates_OnSessionEnded();
+    return true;
+}
+
+static bool SubTest_V1820_Bug4_ImGuiWndProcAndSyncBlockModals()
+{
+    ResetMockWorldMemory();
+    SyncBlock_SetActive(false, nullptr);
+    SyncBlock_SetMapInspectMode(false);
+    ModSync_SetDownloadStateForTest(0, 0, false);
+    SaveSync_SetClientHostLostForTest(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    SaveSync_SetTestWorldLoadInProgress(false);
+
+    // 1. ImGuiHook_ShouldProcessWndProc pure truth table
+    TEST_CHECK(!ImGuiHook_ShouldProcessWndProc(false, false, false, false, false, false));
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(true,  false, false, false, false, false));
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(false, true,  false, false, false, false));
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(false, false, true,  false, false, false));
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(false, false, false, true,  false, false));
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(false, false, false, false, true,  false));
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(false, false, false, false, false, true));
+
+    // 2. SESSION_IDLE + ModSync download/consent active -> SyncBlock_BlocksWorldInput() == true
+    TEST_CHECK(!SyncBlock_BlocksWorldInput());
+    ModSync_SetDownloadStateForTest(3, 0, true);
+    TEST_CHECK(ModSync_IsDownloadActive());
+    TEST_CHECK(SyncBlock_BlocksWorldInput());
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(
+        SaveSync_GetState() != SESSION_IDLE, false, false, SyncBlock_IsActive(),
+        SyncBlock_BlocksWorldInput(), false));
+    ModSync_SetDownloadStateForTest(0, 0, false);
+    TEST_CHECK(!SyncBlock_BlocksWorldInput());
+
+    // 3. SESSION_IDLE + Client Host-Lost modal active -> SyncBlock_BlocksWorldInput() == true
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + 0xA2E760u) = 0x12345678LL;
+    *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+    TEST_CHECK(SaveSync_IsWorldLoaded());
+    SaveSync_SetClientHostLostForTest(true, "127.0.0.1:5556", "TestHost", "connection dropped");
+    TEST_CHECK(SaveSync_ShouldShowClientHostLostModal(
+        static_cast<int>(SESSION_IDLE), true, SaveSync_IsClientHostLost()));
+    TEST_CHECK(SyncBlock_BlocksWorldInput());
+    TEST_CHECK(ImGuiHook_ShouldProcessWndProc(
+        SaveSync_GetState() != SESSION_IDLE, false, false, SyncBlock_IsActive(),
+        SyncBlock_BlocksWorldInput(), false));
+    SaveSync_SetClientHostLostForTest(false);
+    TEST_CHECK(!SyncBlock_BlocksWorldInput());
+
+    // 4. SyncBlock dimmer window flags must never steal focus or clicks from modals
+    const int dimFlags = SyncBlock_GetDimmerWindowFlags();
+    TEST_CHECK((dimFlags & ImGuiWindowFlags_NoInputs) != 0);
+    TEST_CHECK((dimFlags & ImGuiWindowFlags_NoBringToFrontOnFocus) != 0);
+    TEST_CHECK((dimFlags & ImGuiWindowFlags_NoFocusOnAppearing) != 0);
+    TEST_CHECK((dimFlags & ImGuiWindowFlags_NoNav) != 0);
+    return true;
+}
+
+bool Test_V1820_Bug2And4_SaveLoadAndModalUi()
+{
+    printf("    [Bug #2: SaveLoad_EvaluateWaitStep & WaitForLoadToFinish Load-Generation Gate] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug2_SaveLoadGenerationVerification()) return false;
+
+    printf("    [Bug #4: ImGuiHook_ShouldProcessWndProc & SyncBlock Mod/HostLost Modal Input] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug4_ImGuiWndProcAndSyncBlockModals()) return false;
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Test 92: v1.8.20 Bug #6 (Client ToolCO Quick-Groups & AutoSearchOffices Preservation)
+// ---------------------------------------------------------------------------
+
+static void WriteTestBytesFile(const std::filesystem::path& path, const void* data, size_t size)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path.wstring().c_str(), L"wb") == 0 && fp) {
+        if (data && size > 0) fwrite(data, 1, size, fp);
+        fclose(fp);
+    }
+}
+
+static std::vector<uint8_t> ReadTestBytesFile(const std::filesystem::path& path)
+{
+    std::vector<uint8_t> out;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path.wstring().c_str(), L"rb") != 0 || !fp) return out;
+    fseek(fp, 0, SEEK_END);
+    const long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz > 0) {
+        out.resize(static_cast<size_t>(sz));
+        const size_t n = fread(out.data(), 1, out.size(), fp);
+        out.resize(n);
+    }
+    fclose(fp);
+    return out;
+}
+
+struct MockToolcoLayout {
+    std::vector<BYTE> toolco;
+    std::vector<BYTE> groups;
+    std::vector<std::vector<BYTE>> bldStorage;
+    std::vector<std::vector<uint64_t>> ptrLists;
+    std::vector<uint64_t> activePtrs;
+};
+
+static void SetupMockToolco(MockToolcoLayout* m, int g0Idx, int activeIdx0, int activeIdx1)
+{
+    m->toolco.assign(0x200u, 0u);
+    m->groups.assign(3u * TOOLCO_GROUP_STRIDE, 0u);
+    m->bldStorage.assign(4u, std::vector<BYTE>(0x20u, 0u));
+    *reinterpret_cast<int32_t*>(m->bldStorage[0].data()) = g0Idx;
+    *reinterpret_cast<int32_t*>(m->bldStorage[1].data()) = activeIdx0;
+    *reinterpret_cast<int32_t*>(m->bldStorage[2].data()) = activeIdx1;
+    *reinterpret_cast<int32_t*>(m->bldStorage[3].data()) = 999; // stale group[1] vector entry
+
+    m->ptrLists.assign(2u, std::vector<uint64_t>());
+    m->ptrLists[0] = { reinterpret_cast<uint64_t>(m->bldStorage[0].data()) };
+    m->ptrLists[1] = { reinterpret_cast<uint64_t>(m->bldStorage[3].data()) }; // stale on group 1
+    m->activePtrs = {
+        reinterpret_cast<uint64_t>(m->bldStorage[1].data()),
+        reinterpret_cast<uint64_t>(m->bldStorage[2].data()),
+    };
+
+    const uint64_t g0Begin = reinterpret_cast<uint64_t>(m->ptrLists[0].data());
+    *reinterpret_cast<uint64_t*>(m->groups.data() + 0u * TOOLCO_GROUP_STRIDE + TOOLCO_GROUP_BLDS_BEGIN_OFF) = g0Begin;
+    *reinterpret_cast<uint64_t*>(m->groups.data() + 0u * TOOLCO_GROUP_STRIDE + TOOLCO_GROUP_BLDS_END_OFF) = g0Begin + sizeof(uint64_t);
+
+    const uint64_t g1Begin = reinterpret_cast<uint64_t>(m->ptrLists[1].data());
+    *reinterpret_cast<uint64_t*>(m->groups.data() + 1u * TOOLCO_GROUP_STRIDE + TOOLCO_GROUP_BLDS_BEGIN_OFF) = g1Begin;
+    *reinterpret_cast<uint64_t*>(m->groups.data() + 1u * TOOLCO_GROUP_STRIDE + TOOLCO_GROUP_BLDS_END_OFF) = g1Begin + sizeof(uint64_t);
+
+    // Group 2 stays empty (begin=0, end=0)
+    const uint64_t groupsBegin = reinterpret_cast<uint64_t>(m->groups.data());
+    const uint64_t groupsEnd = groupsBegin + m->groups.size();
+    const uint64_t activeGroupPtr = groupsBegin + 1u * TOOLCO_GROUP_STRIDE; // group 1 is open/edited!
+    const uint64_t activeBegin = reinterpret_cast<uint64_t>(m->activePtrs.data());
+    const uint64_t activeEnd = activeBegin + m->activePtrs.size() * sizeof(uint64_t);
+
+    *reinterpret_cast<uint64_t*>(m->toolco.data() + TOOLCO_ACTIVE_LIST_BEGIN_OFF) = activeBegin;
+    *reinterpret_cast<uint64_t*>(m->toolco.data() + TOOLCO_ACTIVE_LIST_END_OFF) = activeEnd;
+    *reinterpret_cast<uint64_t*>(m->toolco.data() + TOOLCO_ACTIVE_GROUP_PTR_OFF) = activeGroupPtr;
+    *reinterpret_cast<uint64_t*>(m->toolco.data() + TOOLCO_GROUPS_BEGIN_OFF) = groupsBegin;
+    *reinterpret_cast<uint64_t*>(m->toolco.data() + TOOLCO_GROUPS_END_OFF) = groupsEnd;
+
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + WORLD_RVA + WORLD_TOOLCO_OFFSET) =
+        reinterpret_cast<uint64_t>(m->toolco.data());
+}
+
+static bool SubTest_V1820_Bug6_SerializeLiveToolcoAndSafety()
+{
+    ResetMockWorldMemory();
+
+    std::vector<uint8_t> bytes;
+    size_t totalOffices = 99;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(nullptr, &bytes, &totalOffices));
+    TEST_CHECK(totalOffices == 0);
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, nullptr, &totalOffices));
+
+    // Null / invalid ToolCO* must fail cleanly without touching memory
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + WORLD_RVA + WORLD_TOOLCO_OFFSET) = 0ULL;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + WORLD_RVA + WORLD_TOOLCO_OFFSET) = 0x1234ULL;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+
+    MockToolcoLayout m;
+    SetupMockToolco(&m, 5, 42, 7);
+    TEST_CHECK(SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+    TEST_CHECK(totalOffices == 3u);
+    // Exact ToolCO::Save format: [u8 numGroups=3][i32 1, i32 5][i32 2, i32 42, i32 7][i32 0] = 25 bytes
+    const uint8_t expected[25] = {
+        3,
+        1, 0, 0, 0,  5, 0, 0, 0,
+        2, 0, 0, 0, 42, 0, 0, 0,  7, 0, 0, 0,
+        0, 0, 0, 0
+    };
+    TEST_CHECK(bytes.size() == sizeof(expected));
+    TEST_CHECK(memcmp(bytes.data(), expected, sizeof(expected)) == 0);
+
+    // Corrupt guards: non-stride-aligned groups vector, 0 groups, >64 groups, out-of-range bldIdx, bad bld ptr
+    const uint64_t groupsBegin = reinterpret_cast<uint64_t>(m.groups.data());
+    *reinterpret_cast<uint64_t*>(m.toolco.data() + TOOLCO_GROUPS_END_OFF) = groupsBegin + TOOLCO_GROUP_STRIDE + 8u;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+
+    *reinterpret_cast<uint64_t*>(m.toolco.data() + TOOLCO_GROUPS_END_OFF) = groupsBegin;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+
+    *reinterpret_cast<uint64_t*>(m.toolco.data() + TOOLCO_GROUPS_END_OFF) = groupsBegin + 65ULL * TOOLCO_GROUP_STRIDE;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+
+    *reinterpret_cast<uint64_t*>(m.toolco.data() + TOOLCO_GROUPS_END_OFF) = groupsBegin + m.groups.size();
+    *reinterpret_cast<int32_t*>(m.bldStorage[0].data()) = -1;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+    *reinterpret_cast<int32_t*>(m.bldStorage[0].data()) = 1000000;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+    *reinterpret_cast<int32_t*>(m.bldStorage[0].data()) = 5;
+
+    m.ptrLists[0][0] = 0x100ULL;
+    TEST_CHECK(!SaveSync_SerializeLiveToolco(g_mockExeBuffer, &bytes, &totalOffices));
+
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + WORLD_RVA + WORLD_TOOLCO_OFFSET) = 0ULL;
+    return true;
+}
+
+static bool SubTest_V1820_Bug6_WorldFingerprintAndIsolationLifecycle()
+{
+    ResetMockWorldMemory();
+    SaveSync_SetActiveClientWorldFingerprintForTest(0ULL);
+
+    const std::filesystem::path worldA("temp_v1820_bug6_worldA");
+    const std::filesystem::path worldB("temp_v1820_bug6_worldB");
+    const std::filesystem::path emptyDir("temp_v1820_bug6_empty");
+    std::error_code ec;
+    std::filesystem::remove_all(worldA, ec);
+    std::filesystem::remove_all(worldB, ec);
+    std::filesystem::remove_all(emptyDir, ec);
+    std::filesystem::create_directories(emptyDir, ec);
+
+    TEST_CHECK(SaveSync_ComputeSaveWorldFingerprint(nullptr) == 0ULL);
+    TEST_CHECK(SaveSync_ComputeSaveWorldFingerprint("temp_v1820_bug6_missing") == 0ULL);
+    TEST_CHECK(SaveSync_ComputeSaveWorldFingerprint(emptyDir.string().c_str()) == 0ULL);
+
+    const uint8_t resA[64] = { 0x44, 0x44, 0x53, 0x20, 0x7C, 0x00, 0x01 };
+    const uint8_t resB[64] = { 0x44, 0x44, 0x53, 0x20, 0x7C, 0x00, 0x99 };
+    const char cities[] = "Alpha\nBeta\n";
+    WriteTestBytesFile(worldA / "resourcemap.dds", resA, sizeof(resA));
+    WriteTestBytesFile(worldA / "city_names.txt", cities, sizeof(cities));
+    WriteTestBytesFile(worldB / "resourcemap.dds", resB, sizeof(resB));
+    WriteTestBytesFile(worldB / "city_names.txt", cities, sizeof(cities));
+
+    const uint64_t fpA1 = SaveSync_ComputeSaveWorldFingerprint(worldA.string().c_str());
+    const uint64_t fpA2 = SaveSync_ComputeSaveWorldFingerprint(worldA.string().c_str());
+    const uint64_t fpB = SaveSync_ComputeSaveWorldFingerprint(worldB.string().c_str());
+    TEST_CHECK(fpA1 != 0ULL && fpA1 == fpA2);
+    TEST_CHECK(fpB != 0ULL && fpB != fpA1);
+
+    char backupDirBuf[MAX_PATH] = {};
+    char cacheDirBuf[MAX_PATH] = {};
+    TEST_CHECK(SaveSync_GetGameSaveDirForTest(backupDirBuf, sizeof(backupDirBuf), "coop_client_backup"));
+    TEST_CHECK(SaveSync_GetGameSaveDirForTest(cacheDirBuf, sizeof(cacheDirBuf), "coop_client_toolco_cache"));
+    const std::filesystem::path backupDir(backupDirBuf);
+    const std::filesystem::path cacheDir(cacheDirBuf);
+    std::filesystem::remove_all(backupDir, ec);
+    std::filesystem::remove_all(cacheDir, ec);
+
+    // 1. Initial join to WorldA: deletes Host's windows.bin and Host's toolco.bin
+    const uint8_t hostWin[4] = { 1, 2, 3, 4 };
+    const uint8_t hostToolco[8] = { 1, 4, 0, 0, 0, 77, 0, 0 };
+    WriteTestBytesFile(worldA / "windows.bin", hostWin, sizeof(hostWin));
+    WriteTestBytesFile(worldA / "toolco.bin", hostToolco, sizeof(hostToolco));
+    SaveSync_IsolateClientSettingsForTestEx(worldA.string().c_str(), false, false, nullptr);
+    TEST_CHECK(!std::filesystem::exists(worldA / "windows.bin", ec));
+    TEST_CHECK(!std::filesystem::exists(worldA / "toolco.bin", ec));
+    TEST_CHECK(SaveSync_GetActiveClientWorldFingerprintForTest() == fpA1);
+
+    // 2. Client builds live ToolCO and persists snapshot -> backup + worldA cache populated
+    MockToolcoLayout m;
+    SetupMockToolco(&m, 5, 42, 7);
+    TEST_CHECK(SaveSync_PersistClientToolcoSnapshot(g_mockExeBuffer, worldA.string().c_str()));
+    std::vector<uint8_t> liveInitial;
+    TEST_CHECK(SaveSync_SerializeLiveToolco(g_mockExeBuffer, &liveInitial, nullptr));
+    TEST_CHECK(ReadTestBytesFile(backupDir / "toolco.bin") == liveInitial);
+
+    // 3. Live resync (rejoin=true): captures live ToolCO (even after edit 5->11) & overwrites Host's toolco.bin
+    *reinterpret_cast<int32_t*>(m.bldStorage[0].data()) = 11;
+    std::vector<uint8_t> liveAfterEdit1;
+    TEST_CHECK(SaveSync_SerializeLiveToolco(g_mockExeBuffer, &liveAfterEdit1, nullptr));
+    WriteTestBytesFile(worldA / "windows.bin", hostWin, sizeof(hostWin));
+    WriteTestBytesFile(worldA / "toolco.bin", hostToolco, sizeof(hostToolco));
+    SaveSync_IsolateClientSettingsForTestEx(worldA.string().c_str(), true, false, g_mockExeBuffer);
+    TEST_CHECK(!std::filesystem::exists(worldA / "windows.bin", ec));
+    TEST_CHECK(ReadTestBytesFile(worldA / "toolco.bin") == liveAfterEdit1);
+
+    // 4. Host-lost in-process reconnect (rejoin=false, fromHostLostReconnect=true): captures live ToolCO (11->19)
+    *reinterpret_cast<int32_t*>(m.bldStorage[0].data()) = 19;
+    std::vector<uint8_t> liveAfterEdit2;
+    TEST_CHECK(SaveSync_SerializeLiveToolco(g_mockExeBuffer, &liveAfterEdit2, nullptr));
+    WriteTestBytesFile(worldA / "windows.bin", hostWin, sizeof(hostWin));
+    WriteTestBytesFile(worldA / "toolco.bin", hostToolco, sizeof(hostToolco));
+    SaveSync_IsolateClientSettingsForTestEx(worldA.string().c_str(), false, true, g_mockExeBuffer);
+    TEST_CHECK(!std::filesystem::exists(worldA / "windows.bin", ec));
+    TEST_CHECK(ReadTestBytesFile(worldA / "toolco.bin") == liveAfterEdit2);
+
+    // 5. Client restart + reload of same WorldA (rejoin=false, fromHostLostReconnect=false):
+    //    Host's toolco.bin is replaced by WorldA cache (NOT Host's)!
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + WORLD_RVA + WORLD_TOOLCO_OFFSET) = 0ULL;
+    WriteTestBytesFile(worldA / "windows.bin", hostWin, sizeof(hostWin));
+    WriteTestBytesFile(worldA / "toolco.bin", hostToolco, sizeof(hostToolco));
+    SaveSync_IsolateClientSettingsForTestEx(worldA.string().c_str(), false, false, nullptr);
+    TEST_CHECK(!std::filesystem::exists(worldA / "windows.bin", ec));
+    TEST_CHECK(ReadTestBytesFile(worldA / "toolco.bin") == liveAfterEdit2);
+
+    // 6. Join a different WorldB: WorldA's cache must NOT leak into WorldB, and Host's toolco.bin is removed
+    WriteTestBytesFile(worldB / "toolco.bin", hostToolco, sizeof(hostToolco));
+    SaveSync_IsolateClientSettingsForTestEx(worldB.string().c_str(), false, false, nullptr);
+    TEST_CHECK(!std::filesystem::exists(worldB / "toolco.bin", ec));
+    TEST_CHECK(SaveSync_GetActiveClientWorldFingerprintForTest() == fpB);
+
+    // 7. WORLD_AUTO_SEARCH_OFFICES_OFFSET (0xC838) is 1 byte; adjacent 0xC839 & 0xC83B remain untouched
+    BYTE* worldMem = g_mockExeBuffer + WORLD_RVA;
+    worldMem[WORLD_AUTO_SEARCH_OFFICES_OFFSET] = 0u;
+    worldMem[WORLD_AUTO_SEARCH_OFFICES_OFFSET + 1u] = 0x5Au;
+    worldMem[WORLD_AUTO_SEARCH_OFFICES_OFFSET + 3u] = 0xA5u;
+    const BYTE one = 1u;
+    TEST_CHECK(SafeWritePod(worldMem + WORLD_AUTO_SEARCH_OFFICES_OFFSET, one));
+    TEST_CHECK(worldMem[WORLD_AUTO_SEARCH_OFFICES_OFFSET] == 1u);
+    TEST_CHECK(worldMem[WORLD_AUTO_SEARCH_OFFICES_OFFSET + 1u] == 0x5Au);
+    TEST_CHECK(worldMem[WORLD_AUTO_SEARCH_OFFICES_OFFSET + 3u] == 0xA5u);
+
+    SaveSync_SetActiveClientWorldFingerprintForTest(0ULL);
+    std::filesystem::remove_all(worldA, ec);
+    std::filesystem::remove_all(worldB, ec);
+    std::filesystem::remove_all(emptyDir, ec);
+    std::filesystem::remove_all(backupDir, ec);
+    std::filesystem::remove_all(cacheDir, ec);
+    return true;
+}
+
+bool Test_V1820_Bug6_ClientToolcoAndAutoSearchPreservation()
+{
+    printf("    [Bug #6a: SaveSync_SerializeLiveToolco Matches ToolCO::Save & Bounds Guards] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug6_SerializeLiveToolcoAndSafety()) return false;
+
+    printf("    [Bug #6b: World Fingerprint Cache, Resync/Reconnect Isolation & AutoSearch 0xC838] ...\n"); fflush(stdout);
+    if (!SubTest_V1820_Bug6_WorldFingerprintAndIsolationLifecycle()) return false;
 
     return true;
 }

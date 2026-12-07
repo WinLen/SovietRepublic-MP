@@ -4,6 +4,7 @@
 #include "brush_tools.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../determinism/sim_patches.h"
 #include "../session/two_states.h"
 #include "../session/save_sync.h"
 #include "../ui/native_menu.h"
@@ -345,6 +346,18 @@ static void WriteState(BYTE* world, const BrushState& s)
     *(float*)(world + TREE_OFFSET) = s.tree;
 }
 
+void BrushTools_FillFixedTimer(unsigned char timerBytes[16], float fixedFps)
+{
+    if (!timerBytes) return;
+    const float fps = (fixedFps > 0.0f) ? fixedFps : 30.0f;
+    unsigned words[4] = {};
+    memcpy(&words[0], &fps, sizeof(float)); // +0x00: sim FPS (PowerTime r9b == 0)
+    memcpy(&words[1], &fps, sizeof(float)); // +0x04: UI FPS  (PowerTime r9b != 0)
+    words[2] = (unsigned)(int)fps;
+    words[3] = 1u;                          // +0x0C paused = 1, +0x0D menu = 0
+    memcpy(timerBytes, words, sizeof(words));
+}
+
 static void ReadSample(BYTE* world, BrushSample& s)
 {
     memcpy(s.cursor, world + CURSOR_OFFSET, 12);
@@ -352,21 +365,24 @@ static void ReadSample(BYTE* world, BrushSample& s)
     s.target = *(float*)(world + TARGET_OFFSET);
     s.setting374 = *(float*)(world + SETTING374_OFFSET);
     s.setting338 = *(int*)(world + SETTING338_OFFSET);
-    memcpy(s.timer, g_exeBase + TIMER_RVA, 16);
-    float fixedDt = 1.0f / 30.0f;
-    memcpy(s.timer, &fixedDt, sizeof(float));
+    BrushTools_FillFixedTimer(s.timer, 30.0f);
     ReadState(world, s.state);
 }
 
-static void WriteSample(BYTE* world, const BrushSample& s, const BrushState& state)
+static void WriteSampleWithoutTimer(BYTE* world, const BrushSample& s, const BrushState& state)
 {
     memcpy(world + CURSOR_OFFSET, s.cursor, 12);
     *(float*)(world + BRUSH_OFFSET) = s.brush;
     *(float*)(world + TARGET_OFFSET) = s.target;
     *(float*)(world + SETTING374_OFFSET) = s.setting374;
     *(int*)(world + SETTING338_OFFSET) = s.setting338;
-    memcpy(g_exeBase + TIMER_RVA, s.timer, 16);
     WriteState(world, state);
+}
+
+static void WriteSample(BYTE* world, const BrushSample& s, const BrushState& state)
+{
+    WriteSampleWithoutTimer(world, s, state);
+    memcpy(g_exeBase + TIMER_RVA, s.timer, 16);
 }
 
 static int RecordPlace(U64 record, char name[NAME_BYTES])
@@ -399,6 +415,12 @@ static unsigned g_serials = 0;
 static ULONGLONG g_lastSampleTime = 0;
 static float g_lastSamplePos[2] = { -1e9f, -1e9f };
 static ULONGLONG g_testCurrentTimeMs = 0;
+static bool g_deferredStepPress[KINDS] = {};
+
+void BrushTools_ResetStepPressForTest()
+{
+    memset(g_deferredStepPress, 0, sizeof(g_deferredStepPress));
+}
 
 void BrushTools_SetTestTimeMs(unsigned long long t)
 {
@@ -449,6 +471,18 @@ static bool Sample(int kind, U64 world, int mode, BrushMsg& m, BYTE down, BYTE p
     }
 }
 
+static U64 MaskAndInvokeBrushTool(ToolFn tool, U64 world, U64 a2, BYTE* down, BYTE* press)
+{
+    const BYTE keptDown = *down;
+    const BYTE keptPress = *press;
+    *down = 0;
+    *press = 0;
+    const U64 r = tool(world, a2);
+    *down = keptDown;
+    *press = keptPress;
+    return r;
+}
+
 static U64 Run(int kind, U64 world, U64 a2)
 {
     ToolFn tool = (ToolFn)(g_exeBase + kRoutines[kind]);
@@ -460,17 +494,25 @@ static U64 Run(int kind, U64 world, U64 a2)
     if (acting && !menus &&
         (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
         g_stroke.active = false;
+        g_deferredStepPress[kind] = false;
         SaveSync_NotifyWaitingLobbyActionBlocked();
-        BYTE keptDown = *down, keptPress = *press;
-        *down = 0;
-        *press = 0;
-        U64 r = tool(world, a2);
-        *down = keptDown;
-        *press = keptPress;
-        return r;
+        return MaskAndInvokeBrushTool(tool, world, a2, down, press);
     }
-    if (!acting || menus || !Commands_TakeLocal() || !BrushTools_Ready(kind)) {
-        if (!acting) {
+    if (!Commands_Capturing()) {
+        g_deferredStepPress[kind] = false;
+    } else if (!Commands_IsApplying() && !Commands_TakeLocal()) {
+        // Simulation step frame: never let local input mutate world state (saplings/terrain) outside lockstep.
+        if ((acting || g_deferredStepPress[kind]) && !menus && BrushTools_Ready(kind)) {
+            if (*press) g_deferredStepPress[kind] = true;
+            return MaskAndInvokeBrushTool(tool, world, a2, down, press);
+        }
+        return tool(world, a2);
+    }
+    const bool deferredPress = !menus && g_deferredStepPress[kind];
+    if (!menus) g_deferredStepPress[kind] = false;
+    const bool effectiveActing = acting || deferredPress;
+    if (!effectiveActing || menus || !Commands_TakeLocal() || !BrushTools_Ready(kind)) {
+        if (!effectiveActing) {
             g_stroke.active = false; // the stroke ends with the button
             g_lastSampleTime = 0;
             g_lastSamplePos[0] = -1e9f;
@@ -478,16 +520,12 @@ static U64 Run(int kind, U64 world, U64 a2)
         }
         return tool(world, a2);
     }
+    const BYTE effectivePress = (*press || deferredPress) ? 1 : 0;
     int mode = kind == 0 ? (int)(unsigned)a2 : 0;
     BrushMsg m;
-    bool ok = Sample(kind, world, mode, m, *down, *press);
+    bool ok = Sample(kind, world, mode, m, *down, effectivePress);
     // This PC: the tool with the button hidden (the brush preview; nothing is edited).
-    BYTE keptDown = *down, keptPress = *press;
-    *down = 0;
-    *press = 0;
-    U64 r = tool(world, a2);
-    *down = keptDown;
-    *press = keptPress;
+    U64 r = MaskAndInvokeBrushTool(tool, world, a2, down, press);
     if (!ok) {
         Logf("republicmp  BRUSH: the selected tool is not a build menu record - nothing is done");
         return r;
@@ -503,12 +541,12 @@ static U64 Run(int kind, U64 world, U64 a2)
     if (g_stroke.active && (g_stroke.kind != kind || g_stroke.mode != mode || g_stroke.record != m.record)) g_stroke.active = false;
     bool first = !g_stroke.active;
     ULONGLONG nowMs = BrushCurrentTimeMs();
-    if (BrushShouldThrottle(first, keptPress, m, nowMs)) {
+    if (BrushShouldThrottle(first, effectivePress, m, nowMs)) {
         return r;
     }
     // The level height: taken at the stroke's press (the hidden run computed it from the cursor), then kept.
     float now = *(float*)(w + TARGET_OFFSET);
-    if (first || keptPress) g_stroke.target = now;
+    if (first || effectivePress) g_stroke.target = now;
     *(float*)(w + TARGET_OFFSET) = g_stroke.target;
     m.sample.target = g_stroke.target;
     if (first) {
@@ -565,11 +603,15 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
     BYTE* w = World();
     BrushSample own;
     ReadSample(w, own);
+    unsigned char ownTimer[16];
+    memcpy(ownTimer, g_exeBase + TIMER_RVA, sizeof(ownTimer));
+    BYTE ownMenus[3] = { w[kMenus[0]], w[kMenus[1]], w[kMenus[2]] };
     U64 ownTool = *(U64*)(w + SELECTED_OFFSET);
     int ownRub = *(int*)(w + 0xB20), ownUsd = *(int*)(w + 0xB24);
     BYTE ownDown = g_exeBase[DOWN_RVA], ownPress = g_exeBase[PRESS_RVA];
     bool ok = true;
     __try {
+        for (int i = 0; i < 3; i++) w[kMenus[i]] = 0;
         *(U64*)(w + SELECTED_OFFSET) = record;
         if ((m.sample.pad[0] & 1u) != 0) {
             *(int*)(w + 0xB20) = (m.sample.pad[0] & 2u) ? 1 : 0;
@@ -594,7 +636,9 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
     *(int*)(w + 0xB20) = ownRub;
     *(int*)(w + 0xB24) = ownUsd;
     *(U64*)(w + SELECTED_OFFSET) = ownTool;
-    WriteSample(w, own, own.state);
+    for (int i = 0; i < 3; i++) w[kMenus[i]] = ownMenus[i];
+    WriteSampleWithoutTimer(w, own, own.state);
+    memcpy(g_exeBase + TIMER_RVA, ownTimer, sizeof(ownTimer));
     return ok;
 }
 
@@ -635,6 +679,9 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
     in.serial = m.serial;
     in.next = m.sequence + 1;
     in.state = state;
+    if (ok && m.kind == TREE_KIND) {
+        (void)SimPatches_StartQueuedSaplings((__int64)World());
+    }
     if (!ok) Logf("republicmp  BRUSH: %s (%s) faulted", kKindText[m.kind], m.name);
     return ok;
 }
@@ -682,8 +729,7 @@ bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3])
     m.sample.cursor[2] = pos[2];
     m.sample.brush = 10.0f;
     m.sample.target = pos[1];
-    float fixedDt = 1.0f / 30.0f;
-    memcpy(m.sample.timer, &fixedDt, sizeof(float));
+    BrushTools_FillFixedTimer(m.sample.timer, 30.0f);
     m.sample.press = 1;
     m.sample.pressOff = 0;
     m.sample.pad[0] = 1u;

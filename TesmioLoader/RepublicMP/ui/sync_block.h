@@ -40,3 +40,6 @@ bool SyncBlock_UpdateMapInspectState(int sessionState, bool syncActive);
 
 // Called every frame from ImGuiHook_NewFrameAndRender.
 void SyncBlock_Draw();
+
+// Returns ImGuiWindowFlags used for modal dimmers (non-interactive, never steals focus/clicks).
+int SyncBlock_GetDimmerWindowFlags();

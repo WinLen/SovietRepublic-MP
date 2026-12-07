@@ -648,6 +648,20 @@ static void ShowBlockedToolToast(ULONGLONG* lastToast, const char* msg)
     }
 }
 
+static bool IsTreeToolName(const char* name)
+{
+    if (!name || !name[0]) return false;
+    for (const char* prefix : kTreeTools) {
+        if (strncmp(name, prefix, strlen(prefix)) == 0) return true;
+    }
+    return false;
+}
+
+bool Commands_IsTreeToolForTest(const char* name)
+{
+    return IsTreeToolName(name);
+}
+
 static void PutAwayUncarriedTool()
 {
     if (!g_capturing || !g_exeBase) return;
@@ -680,11 +694,11 @@ static void PutAwayUncarriedTool()
         return;
     }
     for (const char* carried : kCarriedTools)
-        if (strcmp(name, carried) == 0 && (RouteTools_Ready() || strncmp(name, "second_road", 11) == 0)) return;
+        if (strcmp(name, carried) == 0 &&
+            (RouteTools_Ready() || strncmp(name, "second_road", 11) == 0 || strcmp(name, "water_square") == 0)) return;
     // Space tools ("orbital_attach", "catch_orbit") are allowed explicitly via kSites / Pad UI and match no prefix below.
     if ((strcmp(name, "building_addsource") == 0 || strcmp(name, "building_copysource") == 0) && SourceSlots_Ready()) return; // source_slots.cpp
-    bool trees = false;
-    for (const char* prefix : kTreeTools) trees |= strncmp(name, prefix, strlen(prefix)) == 0;
+    const bool trees = IsTreeToolName(name);
     if ((trees && !BrushTools_Ready(3)) || (strcmp(name, "terrain_demolish_trees") == 0 && !BrushTools_Ready(1))) {
         *tool = 0;
         Logf("republicmp  LOCKSTEP: tool [%s] put away - the game's routine for it differs", name);

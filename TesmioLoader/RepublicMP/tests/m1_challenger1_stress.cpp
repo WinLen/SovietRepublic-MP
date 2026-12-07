@@ -172,6 +172,8 @@ static bool RunR1SinglePointCountCase(BYTE* world, std::vector<BYTE>& roadMgr, i
         TEST_CHECK(cmp == 0);
     }
 
+    *(__int64*)(roadMgr.data() + 0x428) = 0;
+    *(__int64*)(roadMgr.data() + 0x430) = 0;
     return true;
 }
 

@@ -341,14 +341,23 @@ bool LocalBuilds_FillUpgrade(__int64 manager, int category, RoadSyncUpgradeMsg& 
 
     if (*(unsigned char*)(manager + MGR_UPG_MULTI_OFFSET) == 0) {
         if (startPiece > 0) return false;
+        __int64 seg = *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET);
         RoadSyncUpgradePiece& p = m.pieces[0];
-        if (!FillUpgradePiece(*(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET), &p)) return false;
+        if (!FillUpgradePiece(seg, &p)) return false;
         p.rangeStart = *(int*)(manager + MGR_UPG_RANGE_START_OFFSET);
         p.rangeEnd = *(int*)(manager + MGR_UPG_RANGE_END_OFFSET);
         const int mgrType394 = *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET);
         const int mgrVar398 = *(int*)(manager + MGR_UPG_OLD_VARIANT_OFFSET);
-        p.oldType = (mgrType394 >= 0) ? mgrType394 : m.newType;
-        p.oldVariant = (mgrType394 >= 0) ? mgrVar398 : m.newVariant;
+        if (mgrType394 >= 0) {
+            p.oldType = mgrType394;
+            p.oldVariant = mgrVar398;
+        } else if (dirFlag == 0 || dirFlag == 1) {
+            p.oldType = *(int*)(seg + SEG_TYPE_OFFSET);
+            p.oldVariant = *(int*)(seg + SEG_VARIANT_OFFSET);
+        } else {
+            p.oldType = m.newType;
+            p.oldVariant = m.newVariant;
+        }
         p.flag39c = dirFlag;
         m.pieceCount = 1;
         if (outTotalPieces) *outTotalPieces = 1;
@@ -478,6 +487,15 @@ static void CaptureAccessRoad(__int64 manager, int category)
     if (FillSegment(manager, category, g_accessRoads[g_accessCount])) g_accessCount++;
 }
 
+bool LocalBuilds_IsDemolishToolName(const char* toolName)
+{
+    if (!toolName || !toolName[0]) return false;
+    // "road_oneway_cancel" (0x33) is the Two-Way road toggle tool, NOT a demolish/cancel tool.
+    if (strcmp(toolName, "road_oneway_cancel") == 0) return false;
+    return strcmp(toolName, "terrain_demolish") == 0 || strstr(toolName, "_cancel") != nullptr ||
+           strstr(toolName, "_destroy") != nullptr || strncmp(toolName, "erase_", 6) == 0;
+}
+
 // terrain_demolish and category *_cancel tools work through the path managers'
 // upgrade/demolish branch (manager+0x528 >= 100 or == -20); they are recognised
 // by the manager type or active tool and sent as RoadSyncDemolishMsg.
@@ -493,8 +511,7 @@ static bool IsDemolishToolActive(__int64 manager = 0)
     char tool[64];
     if (!SafeReadStr(*(void**)(GetPlacementManagerThisPtr() + ACTIVE_TOOL_OFFSET), tool, sizeof(tool)))
         return false;
-    return strcmp(tool, "terrain_demolish") == 0 || strstr(tool, "_cancel") != nullptr ||
-           strstr(tool, "_destroy") != nullptr || strncmp(tool, "erase_", 6) == 0;
+    return LocalBuilds_IsDemolishToolName(tool);
 }
 
 static int g_demolishCategory = -1;
@@ -1284,7 +1301,7 @@ bool LocalBuilds_PlacementPress()
         SaveSync_NotifyWaitingLobbyActionBlocked();
         return true;
     }
-    if (!g_placeOpen || !Commands_TakeLocal()) return false;
+    if (!g_placeOpen || BuildSync_IsApplyingRemote() || !Commands_TakeLocal()) return false;
     __int64 world = g_placeWorld;
     BuildSyncMsg msg = {};
     __try {

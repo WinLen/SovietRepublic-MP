@@ -148,6 +148,10 @@ int main()
         { "Wave2_SettingsSyncAndCoMoveIn (CoPositiveB00, PassiveBorderClamp, AutoPurchaseFilter, StateHashBldFields)", &Test_Wave2_SettingsSyncAndCoMoveIn },
         { "Wave2_InviteAndWorkerRelocateGuards (InviteCitizensValidation, UnlimitedMoney0x5A0, WorkerRelocateGuards)", &Test_Wave2_InviteAndWorkerRelocateGuards },
         { "V1818_SteamGnsSaveTransferE2E (GNS Handshake, Cold/Warm SaveDelta, AckBatching, Disconnect, TCP E2E)", &Test_V1818_SteamGnsSaveTransferE2E },
+        { "V1820_Bug1And3_RoadCrashAndOneWayTwoWay (OneWayTwoWayUpgrade, DragNode+0x428/+0x430, ConcurrentPlace)", &Test_V1820_Bug1And3_RoadCrashAndOneWayTwoWay },
+        { "V1820_Bug2And4_SaveLoadAndModalUi (LoadGenVerify, Rearm/Timeout, WndProcOverlay, SyncBlockDimmer)", &Test_V1820_Bug2And4_SaveLoadAndModalUi },
+        { "V1820_Bug5_DecorPavementsAndTrees (SecondRoadCarried/0xF6CC, TreeTimer/StepPress/MultiBatchSaplings)", &Test_V1820_Bug5_DecorPavementsAndTrees },
+        { "V1820_Bug6_ClientToolcoAndAutoSearchPreservation (ToolCOLive0xD4E8/0xD0, FingerprintCache, AutoSearch0xC838)", &Test_V1820_Bug6_ClientToolcoAndAutoSearchPreservation },
     };
 
     for (const auto& tc : kTests) {

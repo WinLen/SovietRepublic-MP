@@ -1004,6 +1004,8 @@ struct ScopedRoadPickModesGuard {
     ScopedRoadPickModesGuard& operator=(const ScopedRoadPickModesGuard&) = delete;
 };
 
+static void EnsureDragNodes(__int64 manager, bool logOnAlloc);
+
 static void ResetManagerDragState(__int64 manager)
 {
     if (!IsPointerLikeX64((uint64_t)manager)) return;
@@ -1053,6 +1055,9 @@ static void ResetManagerDragState(__int64 manager)
         *(__int64*)(manager + MGR_START_NODE_OFFSET) = 0;
         *(__int64*)(manager + MGR_END_NODE_OFFSET) = 0;
         SafeCallManagerReset(manager);
+        // Re-allocate idle temp start/end nodes so active/hover road tool ticks (FCAF0 +0x5235ED)
+        // never dereference NULL +0x428/+0x430 on the frame after a reset or drag cancellation.
+        EnsureDragNodes(manager, false);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
@@ -1235,12 +1240,20 @@ static bool ApplySegmentImpl(const RoadSyncSegment& seg, bool* outEngineAccepted
 
 static const unsigned char kOperatorNewEntry[16] = { 0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b,
                                                      0xd9, 0xeb, 0x21, 0x48, 0x8b, 0xcb, 0xe8, 0xcd };
+static __int64 (*g_dragNodeAllocForTest)() = nullptr;
+static bool g_warnedOpNewMismatch = false;
+
 static __int64 AllocFreshDragNode()
 {
+    if (g_dragNodeAllocForTest) return g_dragNodeAllocForTest();
     if (!g_exeBase) return 0;
     if (!SafeBytesMatch(g_exeBase + OPERATOR_NEW_RVA, kOperatorNewEntry, sizeof(kOperatorNewEntry))) {
-        Logf("republicmp  ROAD_SYNC: WARNING operator new signature mismatch at RVA 0x%X - skipping drag node alloc",
-             (unsigned)OPERATOR_NEW_RVA);
+        uint16_t mzMagic = 0;
+        if (SafeReadPod(g_exeBase, &mzMagic) && mzMagic == 0x5A4Du && !g_warnedOpNewMismatch) {
+            g_warnedOpNewMismatch = true;
+            Logf("republicmp  ROAD_SYNC: WARNING operator new signature mismatch at RVA 0x%X - skipping drag node alloc",
+                 (unsigned)OPERATOR_NEW_RVA);
+        }
         return 0;
     }
     typedef void* (*NewFn)(size_t);
@@ -1250,13 +1263,22 @@ static __int64 AllocFreshDragNode()
     return ((NodeCtorVoidFn)(g_exeBase + NODE_CTOR_RVA))(raw);
 }
 
-static void EnsureDragNode(__int64 manager, int nodeOffset)
+static void EnsureDragNode(__int64 manager, int nodeOffset, bool logOnAlloc = true)
 {
-    if (*(__int64*)(manager + nodeOffset)) return;
+    __int64 existing = 0;
+    if (!SafeReadPod((const void*)(manager + nodeOffset), &existing) || existing != 0) return;
     __int64 node = AllocFreshDragNode();
     if (!node) return;
-    *(__int64*)(manager + nodeOffset) = node;
-    Logf("republicmp  ROAD_SYNC:   made the manager's %s drag node", nodeOffset == MGR_START_NODE_OFFSET ? "start" : "end");
+    SafeWritePod((void*)(manager + nodeOffset), node);
+    if (logOnAlloc) {
+        Logf("republicmp  ROAD_SYNC:   made the manager's %s drag node", nodeOffset == MGR_START_NODE_OFFSET ? "start" : "end");
+    }
+}
+
+static void EnsureDragNodes(__int64 manager, bool logOnAlloc)
+{
+    EnsureDragNode(manager, MGR_START_NODE_OFFSET, logOnAlloc);
+    EnsureDragNode(manager, MGR_END_NODE_OFFSET, logOnAlloc);
 }
 
 static RoadSyncPoint* SnapshotManagerRoute(__int64 manager, int* outCount)
@@ -1320,6 +1342,24 @@ static bool SavedDragAnchorsValid(__int64 manager, const SavedManagerDragState& 
     return true;
 }
 
+// True for NULL or an idle placeholder node allocated by ResetManagerDragState / NODE_CTOR_RVA
+// (id == -1, pos == {0,0,0}, not in NET_NODES). Distinguishes idle managers from active drags.
+static bool IsIdlePlaceholderDragNode(__int64 mgr, __int64 node, int* outNodeId = nullptr)
+{
+    if (outNodeId) *outNodeId = 0;
+    if (node == 0) return true;
+    if (!IsPointerLikeX64((uint64_t)node)) return false;
+    int nodeId = 0;
+    float pos[3] = {};
+    if (!SafeReadPod((const void*)node, &nodeId) ||
+        !SafeMemcpyPod(pos, (const void*)(node + NODE_POS_OFFSET), sizeof(pos))) {
+        return false;
+    }
+    if (outNodeId) *outNodeId = nodeId;
+    return nodeId == -1 && pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f &&
+           !InPointerList(mgr + NET_NODES_OFFSET, node);
+}
+
 static void SaveManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerDragState* out,
                                  const char* categoryName)
 {
@@ -1343,6 +1383,8 @@ static void SaveManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerD
         void* previewB = *(void**)(manager + 0x600);
         __int64 startNode = *(__int64*)(manager + MGR_START_NODE_OFFSET);
         __int64 endNode = *(__int64*)(manager + MGR_END_NODE_OFFSET);
+        unsigned char startAtt = *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET);
+        unsigned char endAtt = *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET);
         // Invariant: a committed live node in NET_NODES can never be restored into +0x430 (endNode).
         if (endNode != 0 && InPointerList(manager + NET_NODES_OFFSET, endNode)) {
             out->managerHadDrag = false;
@@ -1353,7 +1395,11 @@ static void SaveManagerDragState(__int64 thisPtr, __int64 manager, SavedManagerD
         }
         RoadSyncPoint* routePts = SnapshotManagerRoute(manager, &out->routeCount);
         out->routePts = routePts;
-        if (!previewA && !previewB && !startNode && !endNode && out->routeCount == 0) {
+        int endNodeId = 0;
+        const bool startIdle = IsIdlePlaceholderDragNode(manager, startNode);
+        const bool endIdle = IsIdlePlaceholderDragNode(manager, endNode, &endNodeId);
+        if (!previewA && !previewB && out->routeCount == 0 && startAtt == 0 && endAtt == 0 &&
+            startIdle && (endIdle || endNodeId == -1)) {
             FreeSavedManagerRoute(out);
             __leave;
         }
@@ -1420,19 +1466,33 @@ static bool ManagerHasLiveDragFields(__int64 mgr)
     void* pB = nullptr;
     const char* rBeg = nullptr;
     const char* rEnd = nullptr;
+    unsigned char sAtt = 0;
+    unsigned char eAtt = 0;
     if (!SafeReadPod((const void*)(mgr + MGR_START_NODE_OFFSET), &sNode) ||
         !SafeReadPod((const void*)(mgr + MGR_END_NODE_OFFSET), &eNode) ||
         !SafeReadPod((const void*)(mgr + 0x5F8), &pA) ||
         !SafeReadPod((const void*)(mgr + 0x600), &pB) ||
         !SafeReadPod((const void*)(mgr + MGR_ROUTE_BEGIN_OFFSET), &rBeg) ||
-        !SafeReadPod((const void*)(mgr + MGR_ROUTE_END_OFFSET), &rEnd)) {
+        !SafeReadPod((const void*)(mgr + MGR_ROUTE_END_OFFSET), &rEnd) ||
+        !SafeReadPod((const void*)(mgr + MGR_START_ATTACHED_OFFSET), &sAtt) ||
+        !SafeReadPod((const void*)(mgr + MGR_END_ATTACHED_OFFSET), &eAtt)) {
         return false;
     }
     if (eNode != 0 && InPointerList(mgr + NET_NODES_OFFSET, eNode)) {
         return false;
     }
     const bool hasRoute = (rBeg && rEnd && rEnd > rBeg);
-    return sNode != 0 || eNode != 0 || pA != nullptr || pB != nullptr || hasRoute;
+    if (pA != nullptr || pB != nullptr || hasRoute || sAtt != 0 || eAtt != 0) {
+        return true;
+    }
+    if (!IsIdlePlaceholderDragNode(mgr, sNode)) {
+        return true;
+    }
+    int eNodeId = 0;
+    if (eNode != 0 && !IsIdlePlaceholderDragNode(mgr, eNode, &eNodeId) && eNodeId != -1) {
+        return true;
+    }
+    return false;
 }
 
 static bool HasOtherManagerActiveDrag(__int64 thisPtr, __int64 excludeMgr)
@@ -2134,6 +2194,25 @@ static bool ApplyUpgradePiece(int category, const RoadSyncUpgradeMsg& msg, const
 
 static void DetachDragNode(__int64 manager, int nodeOffset, int attachedOffset, const float target[3]);
 
+static void ResolveUpgradeTarget(int pieceOldType, int pieceOldVariant,
+                                 int msgNewType, int msgNewVariant,
+                                 int segType, int segVariant, int dirFlag,
+                                 int* outType394, int* outVar398)
+{
+    if (pieceOldType >= 0) {
+        *outType394 = pieceOldType;
+        *outVar398 = pieceOldVariant;
+    } else if (msgNewType >= 0 && dirFlag >= 0 && segType >= 0) {
+        // Direction toggles (One-Way/Two-Way) preserve the segment's surface type instead of
+        // overwriting it with msg.newType when piece.oldType was omitted.
+        *outType394 = segType;
+        *outVar398 = segVariant;
+    } else {
+        *outType394 = msgNewType;
+        *outVar398 = msgNewVariant;
+    }
+}
+
 static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, const RoadSyncUpgradePiece& piece)
 {
     const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(category);
@@ -2170,8 +2249,11 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
         float splitStart[3] = { a[0], a[1], a[2] };
         float splitEnd[3] = { b[0], b[1], b[2] };
 
-        const int type394 = (piece.oldType >= 0) ? piece.oldType : msg.newType;
-        const int var398 = (piece.oldType >= 0) ? piece.oldVariant : msg.newVariant;
+        int type394 = -1;
+        int var398 = 0;
+        ResolveUpgradeTarget(piece.oldType, piece.oldVariant, msg.newType, msg.newVariant,
+                             *(int*)(seg + SEG_TYPE_OFFSET), *(int*)(seg + SEG_VARIANT_OFFSET),
+                             dir, &type394, &var398);
         if (type394 < 0) {
             Logf("republicmp  ROAD_SYNC: upgrade: refusing negative target type394=%d newType=%d", piece.oldType, msg.newType);
             return false;
@@ -5358,4 +5440,32 @@ bool RoadSync_VerifyAndCancelSmokePedestrianDrag(SmokePedDragSnapshot* snap, Smo
 
     RoadSync_FreeSmokePedDragSnapshot(snap);
     return out->valid;
+}
+
+void RoadSync_SetDragNodeAllocatorForTest(__int64 (*allocFn)())
+{
+    g_dragNodeAllocForTest = allocFn;
+}
+
+bool RoadSync_ResetManagerDragStateForTest(__int64 manager)
+{
+    if (!IsPointerLikeX64((uint64_t)manager)) return false;
+    ResetManagerDragState(manager);
+    return true;
+}
+
+bool RoadSync_ManagerHasLiveDragFieldsForTest(__int64 manager)
+{
+    return ManagerHasLiveDragFields(manager);
+}
+
+bool RoadSync_ResolveUpgradeTargetForTest(int pieceOldType, int pieceOldVariant,
+                                          int msgNewType, int msgNewVariant,
+                                          int segType, int segVariant, int dirFlag,
+                                          int* outType394, int* outVar398)
+{
+    if (!outType394 || !outVar398) return false;
+    ResolveUpgradeTarget(pieceOldType, pieceOldVariant, msgNewType, msgNewVariant,
+                         segType, segVariant, dirFlag, outType394, outVar398);
+    return *outType394 >= 0;
 }

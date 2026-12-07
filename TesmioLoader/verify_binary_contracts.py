@@ -1965,6 +1965,10 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("BLD_CANCEL_DEMOLISH_OFFSET",        0x1505CE, "80be",       4),
         ("BLD_GET_CITIZENS_OFFSET",           0x7C32E9, "418986",     4),
         ("BLD_MOVEIN_RESTRICTIONS_OFFSET",    0x87DCC0, "80ba",       4),
+        ("WORLD_TOOLCO_OFFSET",               0x453098, "488b8f",     4),
+        ("TOOLCO_ACTIVE_LIST_BEGIN_OFF",      0x615780, "488bbe",     4),
+        ("TOOLCO_ACTIVE_GROUP_PTR_OFF",       0x61A52F, "488b91",     4),
+        ("TOOLCO_GROUPS_BEGIN_OFF",           0x61A56E, "482b86",     4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

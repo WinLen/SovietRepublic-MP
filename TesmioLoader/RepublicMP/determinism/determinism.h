@@ -46,6 +46,7 @@
 #pragma once
 
 #include "tesmio_plugin.h"
+#include <stdint.h>
 
 #define DETERMINISM_FIXED_FPS 30.0f
 
@@ -144,6 +145,9 @@ bool Determinism_BeginSession(bool host);
 bool Determinism_SessionRunning();
 // A world load for the layer is pending (a session's or the probe's).
 bool Determinism_WorldLoading();
+// Monotonic atomic counters incremented on entry and completion of HookedLoadWorld.
+uint64_t Determinism_GetLoadStartedCount();
+uint64_t Determinism_GetLoadCompletedCount();
 // True when the current/next world load belongs to a Co-op session or Host launch.
 bool Determinism_IsCoopWorldLoadPending(void);
 // Idempotently normalizes config.ini Workshop switches before RefreshItems / LoadWorld.
