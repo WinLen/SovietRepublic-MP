@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.23 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.24 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.23 (Protocol 70):[/b] Fixed deterministic `0x238E80` rail-block `VEHICLE+0x710` UAF crash and `C3DDLL64+0x23BA4`/`0xF805B` post-load loading-screen race; eliminated `bld-storage`/`veh-logical` desyncs via boundary `SoftSync` refresh & `+0xDE0`/`+0xDE8` production rollover trailer; fixed 4 `ROAD_SYNC` `RAIL`/`ROAD` network upgrade & demolition divergences; and hardened `ModSync` WIP/duplicate filtering & DLC sync.
+[b]What's new in v1.8.24 (Protocol 70):[/b] Major hot-path CPU & memory optimizations (zero `VirtualQuery` in hot loops, 64B/128B SSO/SBO for Lockstep & Commands, batched `DiagLog`, single-pass `SaveDelta`, single-lock `SteamP2P_RecvSome`, `HeldFrame`/`TwoStates`/`SoftSync` caches), `/ub-mode` Clean Code hardening (non-blocking crash log flush, `CustomsSwap` partial-fault SEH rollback, `NaN`/`Inf` border guards, `FindResourceByHash` retry), and `StartLoadingScreen` tracking in `WaitForLoadToFinish` for slow asset loads.
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.23[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.24[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).

@@ -63,6 +63,10 @@ int NativeMenu_GetActiveScreenId(void);
 // True when the Load/New Game Co-op bar or manual IP input modal is hovered/active.
 bool NativeMenu_WantsInput(void);
 
+// Per-frame lightweight non-ImGui state updates (auto-host/join, smoke driver, host-on-load).
+// Safe to call when minimized without starting an ImGui frame.
+void NativeMenu_TickNonUi(void);
+
 // Per-frame overlay for the Load/New Game Co-op toggle bar, manual IP modal,
 // and automatic server start when the map finishes loading.
 void NativeMenu_DrawOverlay(void);

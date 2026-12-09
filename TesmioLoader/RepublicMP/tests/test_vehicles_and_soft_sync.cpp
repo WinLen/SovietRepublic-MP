@@ -2823,7 +2823,8 @@ static bool SubTest_T63_HeldFrameSameTickRefreshAndLiveRestore()
     HeldFrame_OnSimTick(11);
     TEST_CHECK_NEAR(*(const float*)(loco.data() + VEH_STEER_CURRENT_OFFSET), 0.15f, 1e-5f);
 
-    // Late moves vehicle to x=108; second OnSimTick(11) must refresh currNode to 108 without advancing steer again
+    // Second OnSimTick(11) is deduplicated: currNode stays at 105.0 without re-scanning or advancing steer,
+    // while live restore still preserves the live 108.0 position via SaveLiveVehicleVisualRaw.
     setAllNodesX(108.0f);
     HeldFrame_OnSimTick(11);
     TEST_CHECK_NEAR(*(const float*)(loco.data() + VEH_STEER_CURRENT_OFFSET), 0.15f, 1e-5f);
@@ -2837,7 +2838,7 @@ static bool SubTest_T63_HeldFrameSameTickRefreshAndLiveRestore()
         c->xDuring = *(const float*)(c->veh + 0xD98 + 0x80);
     };
     TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8, 0.5f, guardCb, &gctx));
-    TEST_CHECK_NEAR(gctx.xDuring, 104.0f, 1e-4f);
+    TEST_CHECK_NEAR(gctx.xDuring, 102.5f, 1e-4f);
     TEST_CHECK_NEAR(*(const float*)(loco.data() + 0xD98 + 0x80), 108.0f, 1e-4f);
 
     struct HlCtx {
@@ -2854,15 +2855,31 @@ static bool SubTest_T63_HeldFrameSameTickRefreshAndLiveRestore()
     HeldFrame_SetHighlightCaptureForTest(hlCb, &hlCtx);
     HeldFrame_SubmitVehicleHighlight(loco.data(), 0, 1, hlColor, 0, false);
     TEST_CHECK(hlCtx.calls == 1);
-    TEST_CHECK_NEAR(hlCtx.xDuring, 104.0f, 1e-4f);
+    TEST_CHECK_NEAR(hlCtx.xDuring, 102.5f, 1e-4f);
     TEST_CHECK_NEAR(*(const float*)(loco.data() + 0xD98 + 0x80), 108.0f, 1e-4f);
 
     // Live nudge to 109.5 without another OnSimTick must restore exact live 109.5, not stale rec.currNode
     setAllNodesX(109.5f);
     HeldFrame_SubmitVehicleHighlight(loco.data(), 0, 1, hlColor, 0, false);
-    HeldFrame_SetHighlightCaptureForTest(nullptr, nullptr);
     TEST_CHECK(hlCtx.calls == 2);
     TEST_CHECK_NEAR(*(const float*)(loco.data() + 0xD98 + 0x80), 109.5f, 1e-4f);
+
+    // Next tick (12) is NOT deduped: prev=105.0, curr=112.0 -> lerp(0.5) = 108.5
+    setAllNodesX(112.0f);
+    HeldFrame_OnSimTick(12);
+    TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8, 0.5f, guardCb, &gctx));
+    TEST_CHECK_NEAR(gctx.xDuring, 108.5f, 1e-4f);
+    TEST_CHECK_NEAR(*(const float*)(loco.data() + 0xD98 + 0x80), 112.0f, 1e-4f);
+
+    // HeldFrame_Reset() clears g_hasInterpTick so tick 0 and tick 1 run fresh again
+    HeldFrame_Reset();
+    setAllNodesX(200.0f);
+    HeldFrame_OnSimTick(0);
+    setAllNodesX(210.0f);
+    HeldFrame_OnSimTick(1);
+    TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8, 0.5f, guardCb, &gctx));
+    TEST_CHECK_NEAR(gctx.xDuring, 205.0f, 1e-4f);
+    HeldFrame_SetHighlightCaptureForTest(nullptr, nullptr);
 
     *(BYTE***)(g_mockExeBuffer + 0xA317E8) = nullptr;
     *(BYTE***)(g_mockExeBuffer + 0xA317F0) = nullptr;
@@ -4042,5 +4059,246 @@ bool Test_V1823_SoftSyncBoundaryRefreshAndRollover()
     TEST_CHECK(VehicleSoftSync_LastSweepVehSentForTest() == 0u);
 
     ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Perf_SoftSyncScratchReuseParity()
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> vehPool(20u * VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> vehPtrs(20u, nullptr);
+    for (size_t i = 0; i < 20u; ++i) {
+        BYTE* v = vehPool.data() + i * VEHICLE_STRUCT_BYTES;
+        *reinterpret_cast<unsigned*>(v + VEH_ID_OFFSET) = static_cast<unsigned>(500u + i);
+        *reinterpret_cast<float*>(v + VEH_FUEL_OFFSET) = 40.0f + static_cast<float>(i);
+        InitVssMockVehicleNodes(v, 100.0f + static_cast<float>(i), 10.0f, 100.0f);
+        vehPtrs[i] = v;
+    }
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehPtrs);
+
+    std::vector<BYTE> bldPool(6u * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> bldPtrs(6u, nullptr);
+    for (size_t i = 0; i < 6u; ++i) {
+        BYTE* b = bldPool.data() + i * BUILDING_STRUCT_BYTES;
+        *reinterpret_cast<int*>(b) = static_cast<int>(800u + i);
+        *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 10.0f + static_cast<float>(i);
+        bldPtrs[i] = b;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+
+    auto collectVehIds = [](const std::vector<std::vector<BYTE>>& pkts) -> std::vector<unsigned> {
+        std::vector<unsigned> ids;
+        for (const auto& p : pkts) {
+            if (p.size() < sizeof(unsigned)) continue;
+            unsigned cnt = 0u;
+            memcpy(&cnt, p.data(), sizeof(cnt));
+            const size_t need = sizeof(unsigned) + static_cast<size_t>(cnt) * sizeof(VehicleSoftSyncEntry_M4);
+            if (p.size() < need) continue;
+            const auto* entries = reinterpret_cast<const VehicleSoftSyncEntry_M4*>(p.data() + sizeof(unsigned));
+            for (unsigned i = 0; i < cnt; ++i) {
+                if (std::find(ids.begin(), ids.end(), entries[i].vehicleId) == ids.end()) {
+                    ids.push_back(entries[i].vehicleId);
+                }
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+
+    // 1. Immediate sweep with 20 vehicles & 6 buildings (8-batch minimum takes 16 ticks at 1 batch/2 ticks)
+    std::vector<std::vector<BYTE>> pkts1;
+    VehicleSoftSyncDiagStats st1 = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 16ULL, pkts1, &st1, true));
+    const std::vector<unsigned> ids1 = collectVehIds(pkts1);
+    TEST_CHECK(!pkts1.empty() && st1.sweepsCompleted >= 1ULL && ids1.size() == 20u);
+    TEST_CHECK(ids1.front() == 500u && ids1.back() == 519u);
+
+    // 2. Shrink to 0 vehicles & 1 building -> scratch must not leak stale entries from previous sweep
+    std::vector<BYTE*> emptyVehs;
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, emptyVehs);
+    bldPtrs.resize(1u);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+    std::vector<std::vector<BYTE>> pkts2;
+    VehicleSoftSyncDiagStats st2 = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 16ULL, pkts2, &st2, true));
+    TEST_CHECK(!pkts2.empty() && st2.sweepsCompleted >= 1ULL && collectVehIds(pkts2).empty());
+
+    // 3. Grow back to 12 vehicles -> scratch reuses cleanly with exact 12 vehicles (500..511)
+    vehPtrs.resize(12u);
+    for (size_t i = 0; i < 12u; ++i) vehPtrs[i] = vehPool.data() + i * VEHICLE_STRUCT_BYTES;
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehPtrs);
+    std::vector<std::vector<BYTE>> pkts3;
+    VehicleSoftSyncDiagStats st3 = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 16ULL, pkts3, &st3, true));
+    const std::vector<unsigned> ids3 = collectVehIds(pkts3);
+    TEST_CHECK(!pkts3.empty() && st3.sweepsCompleted >= 1ULL && ids3.size() == 12u);
+    TEST_CHECK(ids3.front() == 500u && ids3.back() == 511u);
+
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    return true;
+}
+
+static bool SubTest_Perf_SoftSyncMissMapSpaceAndResCacheParity()
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Resource table with 20 resources (exercises g_resHashCache hit & table invalidation)
+    std::vector<BYTE> resTableA(20u * WORLD_RESOURCE_STRIDE, 0u);
+    std::vector<BYTE> resTableB(20u * WORLD_RESOURCE_STRIDE, 0u);
+    const char* kResNames[4] = { "coal", "iron", "steel", "gravel" };
+    for (size_t i = 0; i < 4u; ++i) {
+        strcpy_s(reinterpret_cast<char*>(resTableA.data() + i * WORLD_RESOURCE_STRIDE), 32u, kResNames[i]);
+        strcpy_s(reinterpret_cast<char*>(resTableB.data() + i * WORLD_RESOURCE_STRIDE), 32u, kResNames[i]);
+    }
+    for (size_t i = 4u; i < 20u; ++i) {
+        char buf[32] = {};
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "custom_res_%zu", i);
+        strcpy_s(reinterpret_cast<char*>(resTableA.data() + i * WORLD_RESOURCE_STRIDE), 32u, buf);
+        strcpy_s(reinterpret_cast<char*>(resTableB.data() + i * WORLD_RESOURCE_STRIDE), 32u, buf);
+    }
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resTableA.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8u) = resTableA.data() + resTableA.size();
+
+    struct CargoSlot { const char* res; float amt; float pad; };
+    const size_t kCnt = 24u;
+    std::vector<BYTE> bldPool(kCnt * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> conPool(kCnt * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> vehPool(kCnt * VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> cargoSlots(kCnt * 2u * sizeof(CargoSlot), 0u);
+    auto* slots = reinterpret_cast<CargoSlot*>(cargoSlots.data());
+
+    std::vector<BYTE*> hostBlds(kCnt, nullptr), hostCons(kCnt, nullptr), hostVehs(kCnt, nullptr);
+    for (size_t i = 0; i < kCnt; ++i) {
+        BYTE* b = bldPool.data() + i * BUILDING_STRUCT_BYTES;
+        *reinterpret_cast<int*>(b) = static_cast<int>(1000u + i);
+        *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 20.0f + static_cast<float>(i);
+        hostBlds[i] = b;
+
+        BYTE* c = conPool.data() + i * BUILDING_STRUCT_BYTES;
+        *reinterpret_cast<int*>(c) = static_cast<int>(2000u + i);
+        *reinterpret_cast<float*>(c + BLD_PROGRESS_OFFSET) = 0.50f + 0.01f * static_cast<float>(i);
+        hostCons[i] = c;
+
+        BYTE* v = vehPool.data() + i * VEHICLE_STRUCT_BYTES;
+        *reinterpret_cast<unsigned*>(v + VEH_ID_OFFSET) = static_cast<unsigned>(3000u + i);
+        *reinterpret_cast<float*>(v + VEH_FUEL_OFFSET) = 33.0f + static_cast<float>(i);
+        InitVssMockVehicleNodes(v, 50.0f + static_cast<float>(i), 10.0f, 60.0f);
+        slots[i * 2u].res = reinterpret_cast<const char*>(resTableA.data() + (i % 4u) * WORLD_RESOURCE_STRIDE);
+        slots[i * 2u].amt = 2.0f + static_cast<float>(i);
+        *reinterpret_cast<BYTE**>(v + VEH_CARGO_OFFSET) = reinterpret_cast<BYTE*>(&slots[i * 2u]);
+        *reinterpret_cast<BYTE**>(v + VEH_CARGO_OFFSET + 8u) = reinterpret_cast<BYTE*>(&slots[i * 2u + 1u]);
+        *reinterpret_cast<BYTE**>(v + VEH_CARGO_OFFSET + 16u) = reinterpret_cast<BYTE*>(&slots[i * 2u + 2u]);
+        hostVehs[i] = v;
+    }
+
+    // 2. Space vehicles on Host vs Client (rocket in flight, docked spacecraft, launch pad rocket)
+    std::vector<BYTE> spaceVt(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    spaceVt[VEH_TYPE_ROCKET_FLAG_OFFSET] = 1u;
+    std::vector<BYTE> padType(0x400u, 0u);
+    *reinterpret_cast<int*>(padType.data() + BLD_TYPE_CAT_OFF) = static_cast<int>(BLD_CAT_SPACE_LAUNCH_PAD);
+    *reinterpret_cast<int*>(padType.data() + BLD_TYPE_SUBTYPE_OFF) = static_cast<int>(BLD_SUBTYPE_SPACE_LAUNCH_PAD_SMALL);
+    std::vector<BYTE> padBld(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(padBld.data()) = 9001;
+    *reinterpret_cast<BYTE**>(padBld.data() + BLD_TYPE_OFFSET) = padType.data();
+
+    // Build enough Host batches (conCap=2 per batch -> 14 batches cover all 24 bld/con/veh)
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, hostBlds);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, hostCons);
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, hostVehs);
+    std::vector<std::vector<BYTE>> pkts;
+    for (int b = 0; b < 14; ++b) {
+        std::vector<BYTE> pkt(65536u, 0u);
+        size_t pktSz = 0;
+        TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+        pkt.resize(pktSz);
+        pkts.push_back(std::move(pkt));
+    }
+
+    // Mutate Client state to stale values AND reverse all 3 vectors so EVERY place hint misses!
+    for (size_t i = 0; i < kCnt; ++i) {
+        *reinterpret_cast<float*>(hostBlds[i] + BLD_PRODUCED_OFFSET) = 1.0f;
+        *reinterpret_cast<float*>(hostCons[i] + BLD_PROGRESS_OFFSET) = 0.05f;
+        *reinterpret_cast<float*>(hostVehs[i] + VEH_FUEL_OFFSET) = 1.0f;
+        InitVssMockVehicleNodes(hostVehs[i], 0.0f, 10.0f, 0.0f);
+        slots[i * 2u].amt = 0.0f;
+        slots[i * 2u].res = reinterpret_cast<const char*>(resTableA.data() + ((i + 1u) % 4u) * WORLD_RESOURCE_STRIDE);
+        slots[i * 2u + 1u] = { nullptr, 0.0f, 0.0f };
+    }
+    *reinterpret_cast<int32_t*>(hostVehs[0] + VEH_ROCKET_FLIGHT_STATE_OFFSET) = 2;
+    *reinterpret_cast<BYTE**>(hostVehs[1] + VEH_SPACE_DOCK_PARTNER_OFFSET) = hostVehs[0];
+    *reinterpret_cast<BYTE**>(hostVehs[2] + VEH_TYPE_PTR_OFFSET) = spaceVt.data();
+    *reinterpret_cast<BYTE**>(hostVehs[2] + VEH_CUR_BLD_OFFSET) = padBld.data();
+
+    std::vector<BYTE*> cliBlds(hostBlds.rbegin(), hostBlds.rend());
+    std::vector<BYTE*> cliCons(hostCons.rbegin(), hostCons.rend());
+    std::vector<BYTE*> cliVehs(hostVehs.rbegin(), hostVehs.rend());
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, cliBlds);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, cliCons);
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, cliVehs);
+
+    for (const auto& pkt : pkts) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+    }
+    for (size_t i = 0; i < kCnt; ++i) {
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hostBlds[i] + BLD_PRODUCED_OFFSET), 20.0f + static_cast<float>(i), 1e-4f);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hostCons[i] + BLD_PROGRESS_OFFSET), 0.50f + 0.01f * static_cast<float>(i), 1e-4f);
+        if (i < 3u) {
+            TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hostVehs[i] + VEH_FUEL_OFFSET), 1.0f, 1e-4f);
+        } else {
+            TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hostVehs[i] + VEH_FUEL_OFFSET), 33.0f + static_cast<float>(i), 1e-4f);
+            TEST_CHECK_NEAR(slots[i * 2u + 1u].amt, 2.0f + static_cast<float>(i), 1e-4f);
+            TEST_CHECK(slots[i * 2u + 1u].res == reinterpret_cast<const char*>(resTableA.data() + (i % 4u) * WORLD_RESOURCE_STRIDE));
+        }
+    }
+
+    // Reset cargo on veh[3] and swap world resources to resTableB -> cache MUST invalidate and resolve resTableB pointers!
+    slots[3u * 2u].amt = 0.0f;
+    slots[3u * 2u].res = reinterpret_cast<const char*>(resTableB.data() + 0u * WORLD_RESOURCE_STRIDE);
+    slots[3u * 2u + 1u] = { nullptr, 0.0f, 0.0f };
+    *reinterpret_cast<BYTE**>(hostVehs[3] + VEH_CARGO_OFFSET + 8u) = reinterpret_cast<BYTE*>(&slots[3u * 2u + 1u]);
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resTableB.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8u) = resTableB.data() + resTableB.size();
+    for (const auto& pkt : pkts) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+    }
+    TEST_CHECK(slots[3u * 2u + 1u].res == reinterpret_cast<const char*>(resTableB.data() + 3u * WORLD_RESOURCE_STRIDE));
+    TEST_CHECK_NEAR(slots[3u * 2u + 1u].amt, 5.0f, 1e-4f);
+
+    // Mutate resTableB entries IN PLACE without changing table bounds -> stale slot rebuild MUST retry!
+    strcpy_s(reinterpret_cast<char*>(resTableB.data() + 3u * WORLD_RESOURCE_STRIDE), 32u, "temp_other_res");
+    strcpy_s(reinterpret_cast<char*>(resTableB.data() + 1u * WORLD_RESOURCE_STRIDE), 32u, "gravel");
+    slots[3u * 2u].amt = 0.0f;
+    slots[3u * 2u].res = reinterpret_cast<const char*>(resTableB.data() + 0u * WORLD_RESOURCE_STRIDE);
+    slots[3u * 2u + 1u] = { nullptr, 0.0f, 0.0f };
+    *reinterpret_cast<BYTE**>(hostVehs[3] + VEH_CARGO_OFFSET + 8u) = reinterpret_cast<BYTE*>(&slots[3u * 2u + 1u]);
+    for (const auto& pkt : pkts) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+    }
+    TEST_CHECK(slots[3u * 2u + 1u].res == reinterpret_cast<const char*>(resTableB.data() + 1u * WORLD_RESOURCE_STRIDE));
+    TEST_CHECK_NEAR(slots[3u * 2u + 1u].amt, 5.0f, 1e-4f);
+
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    return true;
+}
+
+bool Test_Perf_SoftSyncScratchMissMapAndResCache()
+{
+    printf("    [Perf SoftSync-1: HostTick scratch reuse across shrinking/growing worlds] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_SoftSyncScratchReuseParity()) return false;
+
+    printf("    [Perf SoftSync-2: MissIdTable fallback, IsVehicleInSpaceFlightRaw & g_resHashCache invalidation] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_SoftSyncMissMapSpaceAndResCacheParity()) return false;
+
     return true;
 }

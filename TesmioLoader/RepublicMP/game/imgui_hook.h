@@ -17,6 +17,9 @@ void ImGuiHook_EnsureInit(IDXGISwapChain* swapChain);
 // Called every frame right before the original Present.
 void ImGuiHook_NewFrameAndRender();
 
+// True when minimized in dual-testbed mode and PresentFrame should yield 10 ms outside DIAG_PERF_PRESENT_HOOK.
+bool ImGuiHook_ShouldThrottleMinimizedPresent();
+
 // Test helpers for unit tests in tests/test_main.cpp.
 void ImGuiHook_UpdateWindowTitleForTest(HWND hwnd);
 void ImGuiHook_ResetTitleTrackingForTest();

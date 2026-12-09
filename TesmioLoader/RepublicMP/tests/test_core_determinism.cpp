@@ -8159,3 +8159,467 @@ bool Test_V1823_LoadingScreenPostLoadRaceGuard()
     TEST_CHECK(!Determinism_WorldLoading());
     return true;
 }
+
+namespace {
+
+static std::vector<BYTE*> g_perfViewSubmittedAgents;
+
+static void* __fastcall PerfMockNodePosition(void* node, float* out)
+{
+    if (out && node) {
+        out[0] = *reinterpret_cast<const float*>(node);
+        out[1] = 0.0f;
+        out[2] = 0.0f;
+    }
+    return out;
+}
+
+static float __fastcall PerfMockCamZDistance(void* /*cam*/, float* pos)
+{
+    return pos ? pos[0] : 1.0e30f;
+}
+
+static BYTE* __fastcall PerfMockGetFragment(void* /*models*/, int /*model*/, int /*var*/)
+{
+    return nullptr;
+}
+
+static BYTE* __fastcall PerfMockGetNode(void* /*tree*/, int /*idx*/)
+{
+    return nullptr;
+}
+
+static void __fastcall PerfMockDrawAgents(void* /*unused*/, void* headerPtr)
+{
+    g_perfViewSubmittedAgents.clear();
+    if (!headerPtr) return;
+    BYTE** const* hdr = reinterpret_cast<BYTE** const*>(headerPtr);
+    if (hdr[0] && hdr[1] && hdr[1] >= hdr[0]) {
+        g_perfViewSubmittedAgents.assign(hdr[0], hdr[1]);
+    }
+}
+
+} // namespace
+
+static bool SubTest_Perf_StateHashRawNetSpaceAndUtilityCache()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Determinism_SetActiveForTest(false);
+    Determinism_SetSessionRunningForTest(false);
+    Determinism_SetStepCountForTest(2);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Resource table with 20 resources (> 16 triggers trustRangeNegative in TransientUtilCache)
+    std::vector<BYTE> resA(20u * WORLD_RESOURCE_STRIDE, 0u);
+    std::vector<BYTE> resB(20u * WORLD_RESOURCE_STRIDE, 0u);
+    const char* kUtils[4] = { "eletric", "water", "usagewater", "heat" };
+    for (int k = 0; k < 4; ++k) {
+        strcpy_s(reinterpret_cast<char*>(resA.data() + static_cast<size_t>(k) * WORLD_RESOURCE_STRIDE), 32u, kUtils[k]);
+        strcpy_s(reinterpret_cast<char*>(resB.data() + static_cast<size_t>(k) * WORLD_RESOURCE_STRIDE), 32u, kUtils[k]);
+    }
+    strcpy_s(reinterpret_cast<char*>(resA.data() + 4u * WORLD_RESOURCE_STRIDE), 32u, "steel");
+    strcpy_s(reinterpret_cast<char*>(resB.data() + 4u * WORLD_RESOURCE_STRIDE), 32u, "steel");
+    for (size_t i = 5u; i < 20u; ++i) {
+        char buf[32] = {};
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "mat_%zu", i);
+        strcpy_s(reinterpret_cast<char*>(resA.data() + i * WORLD_RESOURCE_STRIDE), 32u, buf);
+        strcpy_s(reinterpret_cast<char*>(resB.data() + i * WORLD_RESOURCE_STRIDE), 32u, buf);
+    }
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resA.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8u) = resA.data() + resA.size();
+
+    // Building with 5 storage slots (4 transient utilities + 1 real steel)
+    struct CargoSlot { const char* res; float amt; float pad; };
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> slotsBuf(5u * BLD_STORAGE_SLOT_SIZE, 0u);
+    std::vector<CargoSlot> entries(5u);
+    for (size_t s = 0; s < 5u; ++s) {
+        entries[s].res = reinterpret_cast<const char*>(resA.data() + s * WORLD_RESOURCE_STRIDE);
+        entries[s].amt = (s < 4u) ? (10.0f + static_cast<float>(s)) : 42.5f;
+        entries[s].pad = 0.0f;
+        BYTE* sl = slotsBuf.data() + s * BLD_STORAGE_SLOT_SIZE;
+        *reinterpret_cast<BYTE**>(sl + 0x00u) = reinterpret_cast<BYTE*>(&entries[s]);
+        *reinterpret_cast<BYTE**>(sl + 0x08u) = reinterpret_cast<BYTE*>(&entries[s] + 1);
+    }
+    *reinterpret_cast<int*>(bld.data()) = 101;
+    *reinterpret_cast<float*>(bld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *reinterpret_cast<BYTE**>(bld.data() + BLD_STORAGE_OFFSET) = slotsBuf.data();
+    *reinterpret_cast<BYTE**>(bld.data() + BLD_STORAGE_OFFSET + 8u) = slotsBuf.data() + slotsBuf.size();
+    std::vector<BYTE*> bldVec = { bld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+
+    // 2. Network managers (ROAD at 0xF840, RAIL at 0xF850) with raw node/segment reads + fault isolation
+    std::vector<BYTE> roadMgr(0x400u, 0u), railMgr(0x400u, 0u);
+    std::vector<BYTE> n0(32u, 0u), n1(32u, 0u), n2(32u, 0u);
+    *reinterpret_cast<float*>(n0.data() + 4u) = 10.0f;
+    *reinterpret_cast<float*>(n0.data() + 8u) = 20.0f;
+    *reinterpret_cast<float*>(n0.data() + 12u) = 30.0f;
+    *reinterpret_cast<float*>(n1.data() + 4u) = 40.0f;
+    *reinterpret_cast<float*>(n2.data() + 4u) = 55.0f;
+    std::vector<BYTE*> roadNodes = { n0.data(), n1.data() };
+    std::vector<BYTE*> railNodes = { n2.data() };
+    std::vector<BYTE> seg0(0x200u, 0u), seg1(0x200u, 0u);
+    seg0[SEG_TYPE_OFFSET] = 3;
+    *reinterpret_cast<short*>(seg0.data() + SEG_DIRECTION_OFFSET) = 1;
+    *reinterpret_cast<BYTE**>(seg0.data() + 0x20u) = n0.data();
+    *reinterpret_cast<BYTE**>(seg0.data() + 0x28u) = n1.data();
+    seg1[SEG_TYPE_OFFSET] = 7;
+    *reinterpret_cast<BYTE**>(seg1.data() + 0x20u) = n2.data();
+    *reinterpret_cast<BYTE**>(seg1.data() + 0x28u) = n2.data();
+    std::vector<BYTE*> roadSegs = { seg0.data() };
+    std::vector<BYTE*> railSegs = { seg1.data() };
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, roadNodes);
+    WriteMockVectorHeader(roadMgr.data() + MGR_SEGMENTS_BEGIN_OFFSET, roadSegs);
+    WriteMockVectorHeader(railMgr.data() + NET_NODES_OFFSET, railNodes);
+    WriteMockVectorHeader(railMgr.data() + MGR_SEGMENTS_BEGIN_OFFSET, railSegs);
+    *reinterpret_cast<BYTE**>(world + 0xF840u) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + 0xF850u) = railMgr.data();
+
+    // 3. >64 distinct vehTypePtr structs for SpaceTypeCache eviction/hit coverage + child skip + dock partner
+    constexpr size_t kTypeCount = 70u;
+    std::vector<BYTE> typePool(kTypeCount * WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    std::vector<BYTE> vehPool((kTypeCount + 2u) * VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> vehVec(kTypeCount + 2u, nullptr);
+    for (size_t i = 0; i < kTypeCount; ++i) {
+        BYTE* vt = typePool.data() + i * WORLD_VEHICLE_TYPE_STRIDE;
+        if (i == 65u) vt[VEH_TYPE_ROCKET_FLAG_OFFSET] = 1u;
+        if (i == 66u) vt[VEH_TYPE_SPACECRAFT_FLAG_OFFSET] = 1u;
+        if (i == 67u) vt[VEH_TYPE_SPACE_REENTRY_FLAG_OFFSET] = 1u;
+
+        BYTE* v = vehPool.data() + i * VEHICLE_STRUCT_BYTES;
+        *reinterpret_cast<unsigned*>(v + VEH_ID_OFFSET) = static_cast<unsigned>(1000u + i);
+        *reinterpret_cast<BYTE**>(v + VEH_TYPE_PTR_OFFSET) = vt;
+        *reinterpret_cast<int32_t*>(v + VEH_ORBIT_INDEX_OFFSET) = -1;
+        *reinterpret_cast<int32_t*>(v + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+        if (i >= 65u && i <= 67u) {
+            *reinterpret_cast<int32_t*>(v + VEH_ROCKET_FLIGHT_STATE_OFFSET) = static_cast<int32_t>(i - 64u);
+            *reinterpret_cast<int32_t*>(v + VEH_ORBIT_INDEX_OFFSET) = static_cast<int32_t>(i - 65u);
+            *reinterpret_cast<int32_t*>(v + VEH_SPACE_DOCK_SLOT_OFFSET) = 2;
+            *reinterpret_cast<float*>(v + VEH_ROCKET_PROGRESS_OFFSET) = 0.35f;
+        }
+        vehVec[i] = v;
+    }
+    // Vehicle kTypeCount: docked to veh 65; Vehicle kTypeCount+1: child vehicle (must be skipped!)
+    BYTE* vDock = vehPool.data() + kTypeCount * VEHICLE_STRUCT_BYTES;
+    *reinterpret_cast<unsigned*>(vDock + VEH_ID_OFFSET) = 2065u;
+    *reinterpret_cast<BYTE**>(vDock + VEH_TYPE_PTR_OFFSET) = typePool.data() + 66u * WORLD_VEHICLE_TYPE_STRIDE;
+    *reinterpret_cast<BYTE**>(vDock + VEH_SPACE_DOCK_PARTNER_OFFSET) = vehVec[65];
+    *reinterpret_cast<int32_t*>(vDock + VEH_ORBIT_INDEX_OFFSET) = 0;
+    *reinterpret_cast<int32_t*>(vDock + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+    vehVec[kTypeCount] = vDock;
+
+    BYTE* vChild = vehPool.data() + (kTypeCount + 1u) * VEHICLE_STRUCT_BYTES;
+    *reinterpret_cast<unsigned*>(vChild + VEH_ID_OFFSET) = 2066u;
+    *reinterpret_cast<BYTE**>(vChild + VEH_TYPE_PTR_OFFSET) = typePool.data() + 65u * WORLD_VEHICLE_TYPE_STRIDE;
+    *reinterpret_cast<BYTE**>(vChild + VEH_PARENT_PTR_OFFSET) = vehVec[65];
+    *reinterpret_cast<int32_t*>(vChild + VEH_ROCKET_FLIGHT_STATE_OFFSET) = 3;
+    vehVec[kTypeCount + 1u] = vChild;
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehVec);
+
+    StateSummary sBase = {}, sStep3 = {}, sUtilMut = {}, sSteelMut = {};
+    TEST_CHECK(StateHash_Compute(&sBase));
+    TEST_CHECK_NEAR(sBase.storageTotal, 42.5, 1e-6);
+
+    // Tick 3 hits TransientUtilCache (`curStep >= cache.stepCount`), must produce bit-identical hashes
+    Determinism_SetStepCountForTest(3);
+    TEST_CHECK(StateHash_Compute(&sStep3));
+    TEST_CHECK(sStep3.hashBuildings == sBase.hashBuildings);
+    TEST_CHECK(sStep3.hashVehicles == sBase.hashVehicles);
+    TEST_CHECK(sStep3.hashSpace == sBase.hashSpace);
+    TEST_CHECK(sStep3.hashNetworks == sBase.hashNetworks);
+
+    // Mutating transient utility quantity leaves hashBuildings unchanged
+    entries[0].amt = 999.0f;
+    entries[2].amt = 555.0f;
+    TEST_CHECK(StateHash_Compute(&sUtilMut));
+    TEST_CHECK(sUtilMut.hashBuildings == sBase.hashBuildings);
+
+    // Swapping world resources to resB invalidates TransientUtilCache; mutating steel changes hashBuildings
+    for (size_t s = 0; s < 5u; ++s) {
+        entries[s].res = reinterpret_cast<const char*>(resB.data() + s * WORLD_RESOURCE_STRIDE);
+    }
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resB.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8u) = resB.data() + resB.size();
+    Determinism_SetStepCountForTest(4);
+    TEST_CHECK(StateHash_Compute(&sUtilMut));
+    TEST_CHECK(sUtilMut.hashBuildings == sBase.hashBuildings);
+
+    entries[4].amt = 43.0f;
+    TEST_CHECK(StateHash_Compute(&sSteelMut));
+    TEST_CHECK(sSteelMut.hashBuildings != sBase.hashBuildings);
+    entries[4].amt = 42.5f;
+
+    // Mutating space vehicle rocket progress changes hashSpace; mutating inactive vehicle dock slot or child pos does NOT
+    *reinterpret_cast<float*>(vehVec[65] + VEH_ROCKET_PROGRESS_OFFSET) = 0.75f;
+    StateSummary sSpaceMut = {};
+    TEST_CHECK(StateHash_Compute(&sSpaceMut));
+    TEST_CHECK(sSpaceMut.hashSpace != sBase.hashSpace);
+    *reinterpret_cast<float*>(vehVec[65] + VEH_ROCKET_PROGRESS_OFFSET) = 0.35f;
+
+    *reinterpret_cast<int32_t*>(vehVec[0] + VEH_SPACE_DOCK_SLOT_OFFSET) = 7;
+    *reinterpret_cast<float*>(vChild + VEH_POS_OFFSET) = 1234.5f;
+    StateSummary sChildMut = {};
+    TEST_CHECK(StateHash_Compute(&sChildMut));
+    TEST_CHECK(sChildMut.hashSpace == sBase.hashSpace);
+    TEST_CHECK(sChildMut.hashVehiclesPos == sBase.hashVehiclesPos);
+
+    // Mutating road segment type & node coord changes hashNetworks
+    seg0[SEG_TYPE_OFFSET] = 4;
+    StateSummary sNetMut = {};
+    TEST_CHECK(StateHash_Compute(&sNetMut));
+    TEST_CHECK(sNetMut.hashNetworks != sBase.hashNetworks);
+    seg0[SEG_TYPE_OFFSET] = 3;
+
+    // Unmapped/no-access node pointer in roadNodes is caught safely by outer __try without leaking SafeSeh depth
+    void* badNode = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    TEST_CHECK(badNode != nullptr);
+    roadNodes.push_back(reinterpret_cast<BYTE*>(badNode));
+    WriteMockVectorHeader(roadMgr.data() + NET_NODES_OFFSET, roadNodes);
+    StateSummary sBad = {};
+    TEST_CHECK(!StateHash_Compute(&sBad));
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+    VirtualFree(badNode, 0, MEM_RELEASE);
+
+    Determinism_SetStepCountForTest(0);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Perf_HeldFrameFlatViewAndTwoPassRestore()
+{
+    ResetMockWorldMemory();
+    HeldFrame_Reset();
+
+    // 1. Flat BuildViewHashIndex / ViewDistance / CollectNear across >140 buildings & 2 stamp iterations
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> engineDummy(0x1100u, 0u);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + 0x9DDC88u) = engineDummy.data();
+    *reinterpret_cast<void**>(g_mockExeBuffer + 0x8B2008u) = reinterpret_cast<void*>(&PerfMockGetFragment);
+    *reinterpret_cast<void**>(g_mockExeBuffer + 0x8B15D0u) = reinterpret_cast<void*>(&PerfMockGetNode);
+    *reinterpret_cast<void**>(g_mockExeBuffer + 0x8B1858u) = reinterpret_cast<void*>(&PerfMockNodePosition);
+    *reinterpret_cast<void**>(g_mockExeBuffer + 0x8B2058u) = reinterpret_cast<void*>(&PerfMockCamZDistance);
+    *reinterpret_cast<float*>(g_mockExeBuffer + 0x95256Cu) = 100.0f; // AGENT_NEAR_RVA
+    WriteAbsJmp12(g_mockExeBuffer + 0x87E5D0u, reinterpret_cast<void*>(&PerfMockDrawAgents));
+
+    constexpr size_t kNumBlds = 140u;
+    std::vector<BYTE> bldsPool(kNumBlds * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> renderPool(kNumBlds * 0x180u, 0u);
+    std::vector<BYTE*> bldPtrs(kNumBlds, nullptr);
+    for (size_t i = 0; i < kNumBlds; ++i) {
+        BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
+        BYTE* r = renderPool.data() + i * 0x180u;
+        r[0x178] = (i == 135u) ? 0u : 1u; // bld 135 is offscreen!
+        *reinterpret_cast<BYTE**>(b + 0x5D0u) = r;
+        // C3D_NODE position read via PerfMockNodePosition at b + 0x320:
+        // dist = 20.0f for i < 100, dist = 250.0f (>= limit 100.0f) for i >= 100
+        *reinterpret_cast<float*>(b + 0x320u) = (i < 100u) ? 20.0f : 250.0f;
+        bldPtrs[i] = b;
+    }
+    WriteMockVectorHeader(g_mockExeBuffer + 0xA30AD8u, bldPtrs);
+
+    // 5 mock agents:
+    //  [0] first=bld[0] (vis, 20), second=bld[1] (vis, 20) -> NEAR
+    //  [1] first=bld[135] (offscreen!), second=bld[2] (vis, 20) -> NEAR (d2 < limit)
+    //  [2] first=bld[0] (vis, 20), second=bld[120] (vis, 250 >= limit) -> NOT NEAR
+    //  [3] first=null, second=null, other=bld[50] (vis, 20) -> NEAR
+    //  [4] first=null, second=null, other=bld[125] (vis, 250) -> NOT NEAR
+    std::vector<BYTE> agentPool(5u * 0x600u, 0u);
+    std::vector<BYTE*> agentPtrs(5u, nullptr);
+    for (size_t i = 0; i < 5u; ++i) agentPtrs[i] = agentPool.data() + i * 0x600u;
+    *reinterpret_cast<BYTE**>(agentPtrs[0] + 0x38u) = bldPtrs[0];
+    *reinterpret_cast<BYTE**>(agentPtrs[0] + 0x40u) = bldPtrs[1];
+    *reinterpret_cast<BYTE**>(agentPtrs[1] + 0x38u) = bldPtrs[135];
+    *reinterpret_cast<BYTE**>(agentPtrs[1] + 0x40u) = bldPtrs[2];
+    *reinterpret_cast<BYTE**>(agentPtrs[2] + 0x38u) = bldPtrs[0];
+    *reinterpret_cast<BYTE**>(agentPtrs[2] + 0x40u) = bldPtrs[120];
+    *reinterpret_cast<BYTE**>(agentPtrs[3] + 0x598u) = bldPtrs[50];
+    *reinterpret_cast<BYTE**>(agentPtrs[4] + 0x598u) = bldPtrs[125];
+    WriteMockVectorHeader(world + 0x12760u, agentPtrs);
+
+    g_perfViewSubmittedAgents.clear();
+    HeldFrame_AfterEarly();
+    size_t szView = 0, szNear = 0, szKept = 0;
+    HeldFrame_GetViewCacheSizesForTest(&szView, &szNear, &szKept);
+    TEST_CHECK(szView == 139u);
+    TEST_CHECK(g_perfViewSubmittedAgents.size() == 3u);
+    TEST_CHECK(g_perfViewSubmittedAgents[0] == agentPtrs[0]);
+    TEST_CHECK(g_perfViewSubmittedAgents[1] == agentPtrs[1]);
+    TEST_CHECK(g_perfViewSubmittedAgents[2] == agentPtrs[3]);
+
+    // Second pass (stamp increment): move bld[2] offscreen & bld[125] near -> stamp table must not read stale entries
+    renderPool[2u * 0x180u + 0x178u] = 0u;
+    *reinterpret_cast<float*>(bldPtrs[125] + 0x320u) = 15.0f;
+    g_perfViewSubmittedAgents.clear();
+    HeldFrame_AfterEarly();
+    TEST_CHECK(g_perfViewSubmittedAgents.size() == 3u);
+    TEST_CHECK(g_perfViewSubmittedAgents[0] == agentPtrs[0]);
+    TEST_CHECK(g_perfViewSubmittedAgents[1] == agentPtrs[3]);
+    TEST_CHECK(g_perfViewSubmittedAgents[2] == agentPtrs[4]);
+
+    // 2. RestoreVehicleCopiesBatchPod direct scan: unchanged skip, scalar-only restore, 2-pass atomic refusal
+    std::vector<BYTE> veh(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<unsigned*>(veh.data() + 0x04u) = 777u;
+    *reinterpret_cast<int32_t*>(veh.data() + VEH_SIXTH_NODE_ACTIVE_OFFSET) = -1;
+    veh[VEH_RENDER_VISIBLE_OFFSET] = 1u;
+    std::vector<BYTE*> vehList = { veh.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + 0xA317E8u, vehList);
+    HeldFrame_OnSimTick(1);
+
+    // 2a. Unchanged vehicle -> returns true without mutation
+    *reinterpret_cast<uint64_t*>(veh.data() + 0x120u) = 0xCAFEBABE11223344ull;
+    TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, nullptr, nullptr));
+    TEST_CHECK(*reinterpret_cast<uint64_t*>(veh.data() + 0x120u) == 0xCAFEBABE11223344ull);
+
+    // 2b. Scalar-only mutation spanning start + tail -> restored cleanly
+    *reinterpret_cast<uint64_t*>(veh.data() + 0x1C00u) = 0x123456789ABCDEF0ull;
+    TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+        BYTE* v = reinterpret_cast<BYTE*>(ud);
+        *reinterpret_cast<uint64_t*>(v + 0x120u) = 0x5555555555555555ull;
+        *reinterpret_cast<uint64_t*>(v + 0x1C00u) = 0x6666666666666666ull;
+    }, veh.data()));
+    TEST_CHECK(*reinterpret_cast<uint64_t*>(veh.data() + 0x120u) == 0xCAFEBABE11223344ull);
+    TEST_CHECK(*reinterpret_cast<uint64_t*>(veh.data() + 0x1C00u) == 0x123456789ABCDEF0ull);
+
+    // 2c. Pointer change at 0x4F0 after scalar mutation at 0x120 -> 2-pass atomic refusal leaves 0x120 untouched!
+    void* heapPtr = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    TEST_CHECK(heapPtr != nullptr);
+    *reinterpret_cast<void**>(veh.data() + 0x4F0u) = heapPtr;
+    TEST_CHECK(!HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.0f, [](void* ud) {
+        BYTE* v = reinterpret_cast<BYTE*>(ud);
+        *reinterpret_cast<uint64_t*>(v + 0x120u) = 0xAAAAAAAAAAAAAAAAll;
+        *reinterpret_cast<void**>(v + 0x4F0u) = nullptr;
+    }, veh.data()));
+    TEST_CHECK(*reinterpret_cast<uint64_t*>(veh.data() + 0x120u) == 0xAAAAAAAAAAAAAAAAll);
+    VirtualFree(heapPtr, 0, MEM_RELEASE);
+
+    // 2d. HeldFrame_OnSimTick must not latch tick if ReadEngineVehicleList fails, so retry on same tick succeeds.
+    HeldFrame_Reset();
+    WriteMockVectorHeader(g_mockExeBuffer + 0xA317E8u, vehList);
+    *reinterpret_cast<float*>(veh.data() + 0xD98u + 0x80u) = 121.0f;
+    HeldFrame_OnSimTick(41);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + 0xA317E8u) = veh.data() + 0x200u;
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + 0xA317F0u) = veh.data(); // end < begin -> invalid
+    *reinterpret_cast<float*>(veh.data() + 0xD98u + 0x80u) = 125.0f;
+    HeldFrame_OnSimTick(42);
+    WriteMockVectorHeader(g_mockExeBuffer + 0xA317E8u, vehList);
+    HeldFrame_OnSimTick(42);
+    *reinterpret_cast<float*>(veh.data() + 0xD98u + 0x80u) = 128.0f;
+    struct RetryCtx { BYTE* v; float xDuring; } rctx = { veh.data(), 0.0f };
+    TEST_CHECK(HeldFrame_RunVehicleGuardForTest(g_mockExeBuffer + 0xA317E8u, 0.5f, [](void* ud) {
+        auto* c = static_cast<RetryCtx*>(ud);
+        c->xDuring = *reinterpret_cast<const float*>(c->v + 0xD98u + 0x80u);
+    }, &rctx));
+    TEST_CHECK_NEAR(rctx.xDuring, 123.0f, 1e-4f);
+
+    HeldFrame_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Perf_DiagLogBatchedFlushAndImmediateErrors()
+{
+    namespace fs = std::filesystem;
+    const fs::path logPath = fs::path(g_mockBaseDir) / "perf_diag_batch_test.log";
+    std::error_code ec;
+    fs::remove(logPath, ec);
+    struct FileGuard {
+        fs::path p;
+        ~FileGuard() {
+            DiagLog_CloseTestFileForTest();
+            std::error_code e;
+            fs::remove(p, e);
+        }
+    } guard{ logPath };
+
+    DiagLog_SetTestTickMsForTest(10000ULL);
+    TEST_CHECK(DiagLog_OpenTestFileForTest(logPath.string().c_str()));
+    DiagLog_ResetFlushStatsForTest();
+
+    // 1. Routine INFO lines within 200ms & < 16KB buffer in memory without WriteFile/FlushFileBuffers
+    uint64_t writes = 0, flushes = 0;
+    size_t buffered = 0;
+    for (int i = 0; i < 5; ++i) {
+        DiagLog_Printf("INFO", "batched_routine_line_%d", i);
+    }
+    DiagLog_GetFlushStatsForTest(&writes, &flushes, &buffered);
+    TEST_CHECK(writes == 0ULL && flushes == 0ULL && buffered > 0u);
+
+    // 2. Advancing tick by >= 200ms + DiagLog_FrameTick() flushes buffer
+    DiagLog_SetTestTickMsForTest(10250ULL);
+    DiagLog_FrameTick();
+    DiagLog_GetFlushStatsForTest(&writes, &flushes, &buffered);
+    TEST_CHECK(writes >= 1ULL && flushes >= 1ULL && buffered == 0u);
+
+    // 3. Exceeding 16 KB buffer triggers automatic flush without waiting 200ms
+    DiagLog_ResetFlushStatsForTest();
+    const std::string bigMsg(200u, 'X');
+    for (int i = 0; i < 90; ++i) {
+        DiagLog_Printf("INFO", "bulk_%d_%s", i, bigMsg.c_str());
+    }
+    DiagLog_GetFlushStatsForTest(&writes, &flushes, &buffered);
+    TEST_CHECK(writes >= 1ULL && flushes >= 1ULL);
+    DiagLog_Flush();
+
+    // 4. Immediate flush categories & urgent substrings flush immediately even at +1ms
+    static const char* const kUrgentCats[] = {
+        "ERROR", "CRASH", "CONFLICT", "STATE", "LOGSEND", "STARTUP", "INIT"
+    };
+    for (const char* cat : kUrgentCats) {
+        DiagLog_ResetFlushStatsForTest();
+        DiagLog_SetTestTickMsForTest(10251ULL);
+        DiagLog_Printf(cat, "urgent_cat_%s", cat);
+        DiagLog_GetFlushStatsForTest(&writes, &flushes, &buffered);
+        TEST_CHECK(writes == 1ULL && flushes == 1ULL && buffered == 0u);
+    }
+    static const char* const kUrgentBodies[] = {
+        "prefix [CRASH] body", "prefix [ERROR] body", "LOCKSTEP: DESYNC detected", "peer DISCONNECT event"
+    };
+    for (const char* body : kUrgentBodies) {
+        DiagLog_ResetFlushStatsForTest();
+        DiagLog_SetTestTickMsForTest(10252ULL);
+        DiagLog_Printf("PLUGIN", "%s", body);
+        DiagLog_GetFlushStatsForTest(&writes, &flushes, &buffered);
+        TEST_CHECK(writes == 1ULL && flushes == 1ULL && buffered == 0u);
+    }
+
+    // 5. Explicit DiagLog_Flush + DiagLog_FlushCrashSafe & contention fallback reach disk without deadlocking
+    DiagLog_Printf("INFO", "final_pending_line");
+    DiagLog_GetFlushStatsForTest(&writes, &flushes, &buffered);
+    TEST_CHECK(buffered > 0u);
+    bool acquired = true;
+    TEST_CHECK(DiagLog_RunCrashFlushUnderContentionForTest("contention_crash_line", &acquired));
+    TEST_CHECK(!acquired);
+    TEST_CHECK(DiagLog_FlushCrashSafe());
+    DiagLog_GetFlushStatsForTest(&writes, &flushes, &buffered);
+    TEST_CHECK(buffered == 0u);
+    DiagLog_CloseTestFileForTest();
+
+    std::vector<unsigned char> disk;
+    DiagLog_ReadFileTail(logPath.string().c_str(), 65536u, disk);
+    std::string text(reinterpret_cast<const char*>(disk.data()), disk.size());
+    TEST_CHECK(text.find("batched_routine_line_0") != std::string::npos);
+    TEST_CHECK(text.find("urgent_cat_ERROR") != std::string::npos);
+    TEST_CHECK(text.find("LOCKSTEP: DESYNC detected") != std::string::npos);
+    TEST_CHECK(text.find("contention_crash_line") != std::string::npos);
+    TEST_CHECK(text.find("final_pending_line") != std::string::npos);
+    return true;
+}
+
+bool Test_Perf_StateHashHeldFrameAndDiagLog()
+{
+    printf("    [Perf Core-1: StateHash raw net reads, SpaceTypeCache & TransientUtilCache parity] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_StateHashRawNetSpaceAndUtilityCache()) return false;
+
+    printf("    [Perf Core-2: HeldFrame flat ViewDistance hash index & RestoreVehicleCopiesBatchPod 2-pass] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_HeldFrameFlatViewAndTwoPassRestore()) return false;
+
+    printf("    [Perf Core-3: DiagLog 16KB/200ms batched flush vs immediate crash/error/desync flush] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_DiagLogBatchedFlushAndImmediateErrors()) return false;
+
+    return true;
+}

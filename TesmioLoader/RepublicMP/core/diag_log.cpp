@@ -23,6 +23,7 @@
 #include "../game/window_focus.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
@@ -222,17 +223,167 @@ void DiagPerf_TakeSnapshot(DiagPerfSnapshot* out)
     SafeMem_InvalidatePointerCache();
 }
 
+static constexpr size_t kDiagBufCap = 16384u;
+static constexpr ULONGLONG kDiagFlushIntervalMs = 200ULL;
+static char g_diagBuf[kDiagBufCap] = {};
+static size_t g_diagBufUsed = 0;
+static ULONGLONG g_diagLastFlushMs = 0;
+static std::atomic<bool> g_diagHasBuffered{ false };
+static std::atomic<uint64_t> g_diagTestTickMs{ 0ULL };
+static uint64_t g_diagWriteFileCallsForTest = 0;
+static uint64_t g_diagFlushBuffersCallsForTest = 0;
+
+static ULONGLONG DiagCurrentTickMs()
+{
+    const uint64_t ov = g_diagTestTickMs.load(std::memory_order_acquire);
+    return (ov > 0ULL) ? static_cast<ULONGLONG>(ov) : GetTickCount64();
+}
+
+static void FlushDiagBufferLocked(bool syncBuffers)
+{
+    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+        if (g_diagBufUsed > 0) {
+            DWORD written = 0;
+            WriteFile(g_hDiagFile, g_diagBuf, static_cast<DWORD>(g_diagBufUsed), &written, nullptr);
+            ++g_diagWriteFileCallsForTest;
+            g_diagBufUsed = 0;
+            g_diagHasBuffered.store(false, std::memory_order_release);
+        }
+        if (syncBuffers) {
+            FlushFileBuffers(g_hDiagFile);
+            ++g_diagFlushBuffersCallsForTest;
+            g_diagLastFlushMs = DiagCurrentTickMs();
+        }
+    } else {
+        g_diagBufUsed = 0;
+        g_diagHasBuffered.store(false, std::memory_order_release);
+    }
+}
+
+bool DiagLog_FlushCrashSafe(void)
+{
+    EnsureDiagLock();
+    if (TryEnterCriticalSection(&g_diagLock)) {
+        FlushDiagBufferLocked(true);
+        LeaveCriticalSection(&g_diagLock);
+        return true;
+    }
+    HANDLE hFile = g_hDiagFile;
+    if (hFile != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(hFile);
+    }
+    return false;
+}
+
+void DiagLog_Flush(void)
+{
+    EnsureDiagLock();
+    EnterCriticalSection(&g_diagLock);
+    FlushDiagBufferLocked(true);
+    LeaveCriticalSection(&g_diagLock);
+}
+
+struct DiagExitFlushGuard {
+    ~DiagExitFlushGuard()
+    {
+        (void)DiagLog_FlushCrashSafe();
+    }
+};
+static DiagExitFlushGuard s_diagExitFlushGuard;
+
+static bool WriteRawBlockCrashSafe(const char* data, size_t len)
+{
+    if (!data || len == 0) return true;
+    EnsureDiagLock();
+    if (TryEnterCriticalSection(&g_diagLock)) {
+        if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+            FlushDiagBufferLocked(false);
+            DWORD written = 0;
+            WriteFile(g_hDiagFile, data, static_cast<DWORD>(len), &written, nullptr);
+            ++g_diagWriteFileCallsForTest;
+            FlushDiagBufferLocked(true);
+        } else {
+            g_diagBufUsed = 0;
+            g_diagHasBuffered.store(false, std::memory_order_release);
+        }
+        LeaveCriticalSection(&g_diagLock);
+        return true;
+    }
+    HANDLE hFile = g_hDiagFile;
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hFile, data, static_cast<DWORD>(len), &written, nullptr);
+        FlushFileBuffers(hFile);
+    }
+    return false;
+}
+
 static void WriteRawBlock(const char* data, size_t len, bool flush)
 {
     if (!data || len == 0) return;
     EnsureDiagLock();
     EnterCriticalSection(&g_diagLock);
-    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+    if (g_hDiagFile == INVALID_HANDLE_VALUE) {
+        g_diagBufUsed = 0;
+        g_diagHasBuffered.store(false, std::memory_order_release);
+        LeaveCriticalSection(&g_diagLock);
+        return;
+    }
+
+    const ULONGLONG now = DiagCurrentTickMs();
+    if (g_diagLastFlushMs == 0ULL) g_diagLastFlushMs = now;
+    const bool intervalDue = (now >= g_diagLastFlushMs) && ((now - g_diagLastFlushMs) >= kDiagFlushIntervalMs);
+
+    if (len >= kDiagBufCap) {
+        FlushDiagBufferLocked(false);
         DWORD written = 0;
-        WriteFile(g_hDiagFile, data, (DWORD)len, &written, nullptr);
-        if (flush) FlushFileBuffers(g_hDiagFile);
+        WriteFile(g_hDiagFile, data, static_cast<DWORD>(len), &written, nullptr);
+        ++g_diagWriteFileCallsForTest;
+        FlushDiagBufferLocked(true);
+    } else if (g_diagBufUsed + len >= kDiagBufCap) {
+        if (flush || intervalDue) {
+            FlushDiagBufferLocked(false);
+            memcpy(g_diagBuf, data, len);
+            g_diagBufUsed = len;
+            FlushDiagBufferLocked(true);
+        } else {
+            FlushDiagBufferLocked(true);
+            memcpy(g_diagBuf, data, len);
+            g_diagBufUsed = len;
+            g_diagHasBuffered.store(true, std::memory_order_release);
+        }
+    } else {
+        memcpy(g_diagBuf + g_diagBufUsed, data, len);
+        g_diagBufUsed += len;
+        g_diagHasBuffered.store(true, std::memory_order_release);
+        if (flush || intervalDue) {
+            FlushDiagBufferLocked(true);
+        }
     }
     LeaveCriticalSection(&g_diagLock);
+}
+
+static bool ShouldImmediateFlushDiagLine(const char* category, const char* body)
+{
+    if (category != nullptr) {
+        if (strcmp(category, "CRASH") == 0 || strcmp(category, "CONFLICT") == 0 ||
+            strcmp(category, "ERROR") == 0 || strcmp(category, "STATE") == 0 ||
+            strcmp(category, "LOGSEND") == 0 || strcmp(category, "STARTUP") == 0 ||
+            strcmp(category, "INIT") == 0) {
+            return true;
+        }
+    }
+    if (body != nullptr) {
+        if (strstr(body, "[CRASH]") != nullptr || strstr(body, "[ERROR]") != nullptr ||
+            strstr(body, "DESYNC") != nullptr || strstr(body, "DISCONNECT") != nullptr ||
+            strstr(body, "disconnect") != nullptr || strstr(body, "connection is lost") != nullptr ||
+            strstr(body, "connection is closed") != nullptr || strstr(body, "other player left") != nullptr ||
+            strstr(body, "Shutting Down") != nullptr || strstr(body, "UNSUPPORTED GAME BUILD") != nullptr ||
+            strstr(body, "CRITICAL HOOK FAILED") != nullptr) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void FormatDiagLinePrefixBody(char* out, size_t outSize, const char* category, const char* body)
@@ -269,7 +420,8 @@ static void WriteRawLine(const char* category, const char* body)
 {
     char line[4600];
     FormatDiagLinePrefixBody(line, sizeof(line), category, body);
-    WriteRawBlock(line, strlen(line), true);
+    const bool urgent = ShouldImmediateFlushDiagLine(category, body);
+    WriteRawBlock(line, strlen(line), urgent);
     NotifyPrintfTestSink(category, body);
 }
 
@@ -295,7 +447,7 @@ static void DiagLog_CrashPrintfCat(const char* category, const char* fmt, va_lis
     // Small stack footprint (~1.2 KB) so crash lines stay safe on EXCEPTION_STACK_OVERFLOW.
     char body[512], line[640];
     FormatDiagLineVa(body, sizeof(body), line, sizeof(line), category ? category : "CRASH", fmt, ap);
-    WriteRawBlock(line, strlen(line), true);
+    (void)WriteRawBlockCrashSafe(line, strlen(line));
     NotifyPrintfTestSink(category ? category : "CRASH", body);
 }
 
@@ -425,9 +577,7 @@ static volatile LONG g_vehCapLogged = 0;
 
 static __declspec(noinline) void FlushAndCopyLastCrashLog(DWORD code, bool isFatalPath)
 {
-    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
-        FlushFileBuffers(g_hDiagFile);
-    }
+    (void)DiagLog_FlushCrashSafe();
     if (!isFatalPath) {
         return;
     }
@@ -465,9 +615,7 @@ static __declspec(noinline) void FlushAndCopyLastCrashLog(DWORD code, bool isFat
     DiagLog_CrashPrintf("[CRASH_FLUSH] copyOk=%d netSent=%d unsafeCode=%d isFrameThread=%d code=0x%08lX",
                         copyOk ? 1 : 0, netSent ? 1 : 0, unsafeForHeapOrNet ? 1 : 0,
                         isFrameThread ? 1 : 0, (unsigned long)code);
-    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
-        FlushFileBuffers(g_hDiagFile);
-    }
+    (void)DiagLog_FlushCrashSafe();
 }
 
 static void LogCrashFrameContext()
@@ -871,9 +1019,17 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
         }
     }
 
-    g_hDiagFile = CreateFileA(g_diagFilePath, FILE_APPEND_DATA,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE hNewFile = CreateFileA(g_diagFilePath, FILE_APPEND_DATA,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    EnterCriticalSection(&g_diagLock);
+    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+        FlushDiagBufferLocked(true);
+        CloseHandle(g_hDiagFile);
+        g_hDiagFile = INVALID_HANDLE_VALUE;
+    }
+    g_hDiagFile = hNewFile;
+    LeaveCriticalSection(&g_diagLock);
 
     if (!g_vehHandle) {
         g_vehHandle = AddVectoredExceptionHandler(1, DiagVectoredExceptionHandler);
@@ -965,6 +1121,7 @@ void DiagLog_LogStartupSummary(void)
     DiagLog_Printf("MODULES", "RepublicMP CRC32=%08X | LocalVersion=%s",
                    SaveSync_GetLocalDllCrc(), SaveSync_GetLocalVersion());
     LogGameConfigSummary();
+    DiagLog_Flush();
 }
 
 void DiagLog_FormatPerfMainLine(const DiagPerfSnapshot& ps, char* out, size_t outSize)
@@ -1161,13 +1318,132 @@ void DiagLog_FrameTick(void)
         DumpLiveSnapshot("STATE");
     }
 
-    ULONGLONG now = GetTickCount64();
+    ULONGLONG now = DiagCurrentTickMs();
     // Periodic heartbeat every 5 seconds while in a session (or every 30s when idle)
     ULONGLONG interval = (st != SESSION_IDLE) ? 5000ULL : 30000ULL;
     if (now - s_lastHeartbeat >= interval) {
         s_lastHeartbeat = now;
         DumpLiveSnapshot("HEARTBT");
     }
+    if (g_diagHasBuffered.load(std::memory_order_acquire)) {
+        EnsureDiagLock();
+        EnterCriticalSection(&g_diagLock);
+        if (g_diagBufUsed > 0 && now >= g_diagLastFlushMs &&
+            (now - g_diagLastFlushMs) >= kDiagFlushIntervalMs) {
+            FlushDiagBufferLocked(true);
+        }
+        LeaveCriticalSection(&g_diagLock);
+    }
+}
+
+bool DiagLog_OpenTestFileForTest(const char* path)
+{
+    if (!path || !path[0]) return false;
+    EnsureDiagLock();
+    EnterCriticalSection(&g_diagLock);
+    FlushDiagBufferLocked(true);
+    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hDiagFile);
+        g_hDiagFile = INVALID_HANDLE_VALUE;
+    }
+    g_hDiagFile = CreateFileA(path, FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    g_diagWriteFileCallsForTest = 0;
+    g_diagFlushBuffersCallsForTest = 0;
+    g_diagLastFlushMs = DiagCurrentTickMs();
+    const bool ok = (g_hDiagFile != INVALID_HANDLE_VALUE);
+    LeaveCriticalSection(&g_diagLock);
+    return ok;
+}
+
+void DiagLog_CloseTestFileForTest(void)
+{
+    g_diagTestTickMs.store(0ULL, std::memory_order_release);
+    EnsureDiagLock();
+    EnterCriticalSection(&g_diagLock);
+    FlushDiagBufferLocked(true);
+    if (g_hDiagFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hDiagFile);
+        g_hDiagFile = INVALID_HANDLE_VALUE;
+    }
+    LeaveCriticalSection(&g_diagLock);
+}
+
+void DiagLog_GetFlushStatsForTest(uint64_t* outWriteCalls, uint64_t* outFlushCalls, size_t* outBufferedBytes)
+{
+    EnsureDiagLock();
+    EnterCriticalSection(&g_diagLock);
+    if (outWriteCalls) *outWriteCalls = g_diagWriteFileCallsForTest;
+    if (outFlushCalls) *outFlushCalls = g_diagFlushBuffersCallsForTest;
+    if (outBufferedBytes) *outBufferedBytes = g_diagBufUsed;
+    LeaveCriticalSection(&g_diagLock);
+}
+
+void DiagLog_ResetFlushStatsForTest(void)
+{
+    EnsureDiagLock();
+    EnterCriticalSection(&g_diagLock);
+    g_diagWriteFileCallsForTest = 0;
+    g_diagFlushBuffersCallsForTest = 0;
+    g_diagLastFlushMs = DiagCurrentTickMs();
+    LeaveCriticalSection(&g_diagLock);
+}
+
+void DiagLog_SetTestTickMsForTest(uint64_t tickMs)
+{
+    g_diagTestTickMs.store(tickMs, std::memory_order_release);
+}
+
+struct DiagLockContentionCtx {
+    HANDLE readyEvent;
+    HANDLE releaseEvent;
+};
+
+static DWORD WINAPI HoldDiagLockThreadProc(LPVOID param)
+{
+    auto* ctx = static_cast<DiagLockContentionCtx*>(param);
+    EnsureDiagLock();
+    EnterCriticalSection(&g_diagLock);
+    SetEvent(ctx->readyEvent);
+    WaitForSingleObject(ctx->releaseEvent, 5000);
+    LeaveCriticalSection(&g_diagLock);
+    return 0;
+}
+
+bool DiagLog_RunCrashFlushUnderContentionForTest(const char* body, bool* outFlushAcquired)
+{
+    if (outFlushAcquired) *outFlushAcquired = true;
+    DiagLockContentionCtx ctx = {
+        CreateEventA(nullptr, TRUE, FALSE, nullptr),
+        CreateEventA(nullptr, TRUE, FALSE, nullptr)
+    };
+    if (!ctx.readyEvent || !ctx.releaseEvent) {
+        if (ctx.readyEvent) CloseHandle(ctx.readyEvent);
+        if (ctx.releaseEvent) CloseHandle(ctx.releaseEvent);
+        return false;
+    }
+    HANDLE hThread = CreateThread(nullptr, 0, HoldDiagLockThreadProc, &ctx, 0, nullptr);
+    if (!hThread) {
+        CloseHandle(ctx.readyEvent);
+        CloseHandle(ctx.releaseEvent);
+        return false;
+    }
+    bool ok = false;
+    if (WaitForSingleObject(ctx.readyEvent, 2000) == WAIT_OBJECT_0) {
+        if (body && body[0]) {
+            DiagLog_CrashPrintf("%s", body);
+        }
+        const bool acquired = DiagLog_FlushCrashSafe();
+        if (outFlushAcquired) *outFlushAcquired = acquired;
+        ok = true;
+    }
+    SetEvent(ctx.releaseEvent);
+    WaitForSingleObject(hThread, 5000);
+    CloseHandle(hThread);
+    CloseHandle(ctx.readyEvent);
+    CloseHandle(ctx.releaseEvent);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,6 +1753,7 @@ bool DiagLog_BuildClientLogBundle(std::vector<unsigned char>& outPayload, const 
     outPayload.clear();
     if (!TwoStates_GetSendClientLogs() || !g_gameDir[0]) return false;
 
+    DiagLog_Flush();
     DumpLiveSnapshot("LOGSEND");
 
     const char* kFiles[5] = {

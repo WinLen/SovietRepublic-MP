@@ -38,6 +38,9 @@ bool SyncBlock_BlocksWorldInput();
 // or when no longer in SESSION_HOST_LISTENING.
 bool SyncBlock_UpdateMapInspectState(int sessionState, bool syncActive);
 
+// Lightweight non-ImGui state/pause update for minimized frames.
+void SyncBlock_TickNonUi();
+
 // Called every frame from ImGuiHook_NewFrameAndRender.
 void SyncBlock_Draw();
 

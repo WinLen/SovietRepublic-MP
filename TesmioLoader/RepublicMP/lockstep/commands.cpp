@@ -67,12 +67,30 @@ void Commands_Bind(const TsmHost* host)
     VehicleSoftSync_Bind(host);
 }
 
+struct CommandData {
+    static constexpr size_t kInlineCap = 128u;
+    TsmSmallByteBuf<kInlineCap, size_t> buf;
+
+    void Assign(const void* src, size_t size)
+    {
+        if (size == 0 || !src) {
+            buf.AssignTwo(nullptr, 0u);
+            return;
+        }
+        buf.AssignTwo(src, size);
+    }
+
+    const BYTE* Data() const { return buf.Data(); }
+    BYTE* MutableData() { return buf.MutableData(); }
+    size_t Size() const { return buf.Size(); }
+};
+
 struct Command {
     int kind;
     int owner;
     unsigned long long afterTick;
     unsigned seq;
-    std::vector<BYTE> data;
+    CommandData data;
 };
 
 static INIT_ONCE g_commandsLockOnce = INIT_ONCE_STATIC_INIT;
@@ -187,7 +205,7 @@ static void FlushPlayerOutbox()
     }
     Unlock();
     for (const Command& c : mine) {
-        LockstepNet_SendCommand(c.kind, 0, c.data.data(), c.data.size());
+        LockstepNet_SendCommand(c.kind, 0, c.data.Data(), c.data.Size());
     }
 }
 
@@ -199,7 +217,7 @@ void Commands_Submit(int kind, const void* data, size_t size)
     c.owner = (g_session == COMMANDS_PLAYER) ? 2 : 1;
     c.afterTick = 0;
     c.seq = 0;
-    c.data.assign((const BYTE*)data, (const BYTE*)data + size);
+    c.data.Assign(data, size);
     Lock();
     g_outbox.push_back(std::move(c));
     const bool flushNow = (g_session == COMMANDS_PLAYER && !g_replaying && LockstepNet_IsConnected());
@@ -328,6 +346,34 @@ static bool CancelsLocalDrag(int kind)
            kind == LS_CMD_PLACE || kind == LS_CMD_GROUP_TOOL || kind == LS_CMD_DIRECTION;
 }
 
+static bool MayQueueDeferredDeletes(int kind)
+{
+    switch (kind) {
+    case LS_CMD_MONEY:
+    case LS_CMD_SETTING:
+    case LS_CMD_LEDGER:
+    case LS_CMD_TERRAIN:
+    case LS_CMD_BRUSH:
+    case LS_CMD_GAME_RULES:
+    case LS_CMD_STATE_TRANSFER:
+    case LS_CMD_LOAN:
+    case LS_CMD_RESEARCH:
+    case LS_CMD_SOURCE_SLOTS:
+    case LS_CMD_CARGO_SETTINGS:
+    case LS_CMD_RENAME:
+    case LS_CMD_DIRECTION:
+    case LS_CMD_PLAN_START:
+    case LS_CMD_OFFICE_REORDER:
+    case LS_CMD_LINE_ACCEPT:
+    case LS_CMD_JUNCTION:
+    case LS_CMD_ROUTE:
+    case LS_CMD_BUILDING_SWITCH:
+        return false;
+    default:
+        return true;
+    }
+}
+
 static size_t ReadStdVecSpanBytes(const BYTE* world, size_t offset)
 {
     if (!world) return 0;
@@ -384,8 +430,8 @@ static void DrainCommandDemolishAndCancel(BYTE* world, int kind)
 // wire layout of the replay multiplayer; a size that does not match refuses it.
 static void Apply(const Command& c)
 {
-    const void* p = c.data.data();
-    size_t n = c.data.size();
+    const void* p = c.data.Data();
+    size_t n = c.data.Size();
     if (c.kind == LS_CMD_VEHICLE_SOFT_SYNC) {
         TwoStates_RestoreUiMoneySwap();
         if (!VehicleSoftSync_ApplyCommand(p, n))
@@ -425,8 +471,9 @@ static void Apply(const Command& c)
         RoadSync_CancelLocalDrag();
     ReplayUiScope menus;
     BYTE* world = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
-    const size_t pendingVehBefore = ReadPendingVehDeleteSpanBytes(world);
-    const size_t pendingCityBefore = ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET);
+    const bool checkDeferredDeletes = world && MayQueueDeferredDeletes(c.kind);
+    const size_t pendingVehBefore = checkDeferredDeletes ? ReadPendingVehDeleteSpanBytes(world) : 0u;
+    const size_t pendingCityBefore = checkDeferredDeletes ? ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET) : 0u;
     BuildSync_ClearLastDemolishedBuilding();
     (void)BuildingSwitches_TakeLastCancelDemolishTarget();
     if (isRemote) Commands_BeginRemoteReplayScope();
@@ -435,12 +482,14 @@ static void Apply(const Command& c)
         if (ok) {
             DrainCommandDemolishAndCancel(world, c.kind);
         }
-        const size_t pendingVehAfter = ReadPendingVehDeleteSpanBytes(world);
-        const size_t pendingCityAfter = ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET);
-        const bool drainVeh = pendingVehAfter > pendingVehBefore;
-        const bool drainCity = pendingCityAfter > pendingCityBefore;
-        if (drainVeh || drainCity) {
-            SimPatches_DrainDeferredDeletesInCommand(world, drainVeh, drainCity);
+        if (checkDeferredDeletes) {
+            const size_t pendingVehAfter = ReadPendingVehDeleteSpanBytes(world);
+            const size_t pendingCityAfter = ReadStdVecSpanBytes(world, WORLD_PENDING_CITY_DEL_OFFSET);
+            const bool drainVeh = pendingVehAfter > pendingVehBefore;
+            const bool drainCity = pendingCityAfter > pendingCityBefore;
+            if (drainVeh || drainCity) {
+                SimPatches_DrainDeferredDeletesInCommand(world, drainVeh, drainCity);
+            }
         }
     }
     BuildSync_ClearLastDemolishedBuilding();
@@ -525,11 +574,11 @@ void Commands_Boundary(unsigned long long completed)
         c.seq = ++g_seq;
         if (c.kind == LS_CMD_VEHICLE_SOFT_SYNC) {
             TwoStates_RestoreUiMoneySwap();
-            VehicleSoftSync_RefreshCommandTreasury(c.data.data(), c.data.size());
+            VehicleSoftSync_RefreshCommandTreasury(c.data.MutableData(), c.data.Size());
         }
         Apply(c);
         int wireKind = (c.kind & 0xFFFF) | (((c.owner == 2) ? 2 : 1) << 16);
-        if (g_session == COMMANDS_HOST) LockstepNet_SendCommand(wireKind, c.afterTick, c.data.data(), c.data.size());
+        if (g_session == COMMANDS_HOST) LockstepNet_SendCommand(wireKind, c.afterTick, c.data.Data(), c.data.Size());
         else if (g_capturing) {
             Lock();
             g_record.push_back(std::move(c));
@@ -662,19 +711,29 @@ bool Commands_IsTreeToolForTest(const char* name)
     return IsTreeToolName(name);
 }
 
-static void PutAwayUncarriedTool()
+enum ToolReadyKind : unsigned char {
+    TOOL_READY_NONE = 0,
+    TOOL_READY_ROUTE,
+    TOOL_READY_SOURCE,
+    TOOL_READY_BRUSH3,
+    TOOL_READY_BRUSH1
+};
+
+static bool IsToolReadyKindSatisfied(ToolReadyKind kind)
 {
-    if (!g_capturing || !g_exeBase) return;
-    __int64* tool = (__int64*)(g_exeBase + 0xA1EF20 + 0xD4C8);
-    char name[64] = {};
-    __try {
-        if (!*tool) return;
-        const char* s = (const char*)*tool;
-        if (!s[0]) return;
-        for (int i = 0; i < 63 && s[i]; i++) name[i] = s[i];
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return;
+    switch (kind) {
+    case TOOL_READY_NONE:   return true;
+    case TOOL_READY_ROUTE:  return RouteTools_Ready();
+    case TOOL_READY_SOURCE: return SourceSlots_Ready();
+    case TOOL_READY_BRUSH3: return BrushTools_Ready(3);
+    case TOOL_READY_BRUSH1: return BrushTools_Ready(1);
+    default:                return false;
     }
+}
+
+static bool ShouldPutAwayTool(const char* name, __int64* tool, ToolReadyKind* outReadyKind)
+{
+    *outReadyKind = TOOL_READY_NONE;
     if (strcmp(name, "area_copy") == 0 || strcmp(name, "area_paste") == 0) {
         *tool = 0;
         Logf("republicmp  LOCKSTEP: tool [%s] put away - cloning districts is disabled in co-op", name);
@@ -682,7 +741,7 @@ static void PutAwayUncarriedTool()
         ShowBlockedToolToast(&s_lastToast,
             Tr("⛔ Клонирование районов (копипаст) заблокировано в коопе для предотвращения рассинхрона!",
                "⛔ Area cloning (copy/paste) is disabled in co-op to prevent desync!"));
-        return;
+        return true;
     }
     if (IsEditorBrushToolName(name)) {
         *tool = 0;
@@ -691,24 +750,94 @@ static void PutAwayUncarriedTool()
         ShowBlockedToolToast(&s_lastEditorToast,
             Tr("⛔ Инструменты редактора карт заблокированы в коопе для предотвращения рассинхрона!",
                "⛔ Map editor brushes are disabled in co-op to prevent desync!"));
-        return;
+        return true;
     }
-    for (const char* carried : kCarriedTools)
-        if (strcmp(name, carried) == 0 &&
-            (RouteTools_Ready() || strncmp(name, "second_road", 11) == 0 || strcmp(name, "water_square") == 0)) return;
+    for (const char* carried : kCarriedTools) {
+        if (strcmp(name, carried) == 0) {
+            if (strncmp(name, "second_road", 11) == 0 || strcmp(name, "water_square") == 0) {
+                *outReadyKind = TOOL_READY_NONE;
+                return false;
+            }
+            if (RouteTools_Ready()) {
+                *outReadyKind = TOOL_READY_ROUTE;
+                return false;
+            }
+        }
+    }
     // Space tools ("orbital_attach", "catch_orbit") are allowed explicitly via kSites / Pad UI and match no prefix below.
-    if ((strcmp(name, "building_addsource") == 0 || strcmp(name, "building_copysource") == 0) && SourceSlots_Ready()) return; // source_slots.cpp
-    const bool trees = IsTreeToolName(name);
-    if ((trees && !BrushTools_Ready(3)) || (strcmp(name, "terrain_demolish_trees") == 0 && !BrushTools_Ready(1))) {
-        *tool = 0;
-        Logf("republicmp  LOCKSTEP: tool [%s] put away - the game's routine for it differs", name);
-        return;
+    if ((strcmp(name, "building_addsource") == 0 || strcmp(name, "building_copysource") == 0) && SourceSlots_Ready()) {
+        *outReadyKind = TOOL_READY_SOURCE;
+        return false; // source_slots.cpp
+    }
+    if (IsTreeToolName(name)) {
+        if (!BrushTools_Ready(3)) {
+            *tool = 0;
+            Logf("republicmp  LOCKSTEP: tool [%s] put away - the game's routine for it differs", name);
+            return true;
+        }
+        *outReadyKind = TOOL_READY_BRUSH3;
+        return false;
+    }
+    if (strcmp(name, "terrain_demolish_trees") == 0) {
+        if (!BrushTools_Ready(1)) {
+            *tool = 0;
+            Logf("republicmp  LOCKSTEP: tool [%s] put away - the game's routine for it differs", name);
+            return true;
+        }
+        *outReadyKind = TOOL_READY_BRUSH1;
+        return false;
     }
     for (const char* prefix : kUncarriedTools) {
         if (strncmp(name, prefix, strlen(prefix)) != 0) continue;
         *tool = 0;
         Logf("republicmp  LOCKSTEP: tool [%s] put away - its actions are not shared in lockstep yet", name);
+        return true;
+    }
+    return false;
+}
+
+static void PutAwayUncarriedTool()
+{
+    if (!g_capturing || !g_exeBase) return;
+    __int64* tool = (__int64*)(g_exeBase + 0xA1EF20 + 0xD4C8);
+    static __int64 s_lastAllowedPtr = 0;
+    static char s_lastAllowedName[64] = {};
+    static ToolReadyKind s_lastAllowedReadyKind = TOOL_READY_NONE;
+
+    __int64 curTool = 0;
+    char name[64] = {};
+    bool matchedMemo = false;
+    __try {
+        curTool = *tool;
+        if (!curTool) return;
+        const char* s = (const char*)curTool;
+        if (!s[0]) return;
+        if (curTool == s_lastAllowedPtr) {
+            int i = 0;
+            for (; i < 63 && s[i] && s[i] == s_lastAllowedName[i]; ++i) {}
+            if (s[i] == '\0' && s_lastAllowedName[i] == '\0') {
+                matchedMemo = true;
+            }
+        }
+        if (!matchedMemo) {
+            for (int i = 0; i < 63 && s[i]; i++) name[i] = s[i];
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
+    }
+    if (matchedMemo) {
+        if (IsToolReadyKindSatisfied(s_lastAllowedReadyKind)) return;
+        memcpy(name, s_lastAllowedName, sizeof(name));
+    }
+    ToolReadyKind readyKind = TOOL_READY_NONE;
+    if (!ShouldPutAwayTool(name, tool, &readyKind)) {
+        s_lastAllowedPtr = curTool;
+        memcpy(s_lastAllowedName, name, sizeof(s_lastAllowedName));
+        s_lastAllowedReadyKind = readyKind;
+    } else if (curTool == s_lastAllowedPtr) {
+        s_lastAllowedPtr = 0;
+        s_lastAllowedName[0] = '\0';
+        s_lastAllowedReadyKind = TOOL_READY_NONE;
     }
 }
 
@@ -1027,7 +1156,7 @@ void Commands_SubmitRemote(int kind, const void* data, size_t size)
     c.owner = 2;
     c.afterTick = 0;
     c.seq = 0;
-    c.data.assign((const BYTE*)data, (const BYTE*)data + size);
+    c.data.Assign(data, size);
     Lock();
     g_outbox.push_back(std::move(c));
     Unlock();
@@ -1044,7 +1173,7 @@ void Commands_Receive(int kind, unsigned long long afterTick, const void* data, 
     c.kind = kind & 0xFFFF;
     c.owner = (owner == 2) ? 2 : 1;
     c.afterTick = afterTick;
-    c.data.assign((const BYTE*)data, (const BYTE*)data + size);
+    c.data.Assign(data, size);
     Lock();
     c.seq = ++g_seq;
     g_record.push_back(std::move(c));

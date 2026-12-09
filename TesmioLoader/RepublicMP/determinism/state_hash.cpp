@@ -97,23 +97,120 @@ static inline void MixQuantizedCoord01(unsigned long long& h, float v)
     MixQuantizedFloatScale(h, v, 10.0, 0.0f);
 }
 
+struct TransientUtilCache {
+    const BYTE* resBeg;
+    const BYTE* resEnd;
+    unsigned long long stepCount;
+    const char* utilPtrs[4];
+    bool hasTable;
+    bool trustRangeNegative;
+};
+
+static const char* const kTransientUtilNames[4] = {
+    "eletric", "water", "usagewater", "heat"
+};
+
+static TransientUtilCache g_transientUtilCache = {};
+
 static bool IsTransientUtilityResource(const char* name)
 {
     const uintptr_t addr = (uintptr_t)name;
     // Engine Resource* is 8-byte aligned; mask alignment bits so unaligned test string literals
     // are still safely validated through IsPointerLikeX64 before strcmp.
     if (!name || !IsPointerLikeX64(addr & ~7ULL)) return false;
-    return strcmp(name, "eletric") == 0 ||
-           strcmp(name, "water") == 0 ||
-           strcmp(name, "usagewater") == 0 ||
-           strcmp(name, "heat") == 0;
+    for (const char* utilName : kTransientUtilNames) {
+        if (strcmp(name, utilName) == 0) return true;
+    }
+    return false;
+}
+
+static void InitTransientUtilCache(const BYTE* w, TransientUtilCache* outCache)
+{
+    if (!w || !outCache) return;
+    const BYTE* rb = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET);
+    const BYTE* re = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET + 8);
+    const unsigned long long curStep = Determinism_StepCount();
+    if (!rb || re <= rb || !IsPointerLikeX64((uint64_t)(uintptr_t)rb)) {
+        memset(outCache, 0, sizeof(*outCache));
+        return;
+    }
+    const uintptr_t diff = (uintptr_t)re - (uintptr_t)rb;
+    if ((diff % WORLD_RESOURCE_STRIDE) != 0) {
+        memset(outCache, 0, sizeof(*outCache));
+        return;
+    }
+    const size_t nRes = (size_t)(diff / WORLD_RESOURCE_STRIDE);
+    if (nRes == 0 || nRes > 4096u) {
+        memset(outCache, 0, sizeof(*outCache));
+        return;
+    }
+
+    // Reuse cached Resource* pointers across ticks of the same world epoch once verified.
+    if (g_transientUtilCache.hasTable &&
+        g_transientUtilCache.resBeg == rb &&
+        g_transientUtilCache.resEnd == re &&
+        curStep > 1ULL &&
+        curStep >= g_transientUtilCache.stepCount &&
+        (nRes > 16u || g_transientUtilCache.trustRangeNegative)) {
+        bool valid = true;
+        for (int k = 0; k < 4; ++k) {
+            const char* p = g_transientUtilCache.utilPtrs[k];
+            if (p && strcmp(p, kTransientUtilNames[k]) != 0) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid) {
+            g_transientUtilCache.stepCount = curStep;
+            *outCache = g_transientUtilCache;
+            return;
+        }
+    }
+
+    TransientUtilCache fresh = {};
+    fresh.resBeg = rb;
+    fresh.resEnd = re;
+    fresh.stepCount = curStep;
+    fresh.hasTable = true;
+    int foundCount = 0;
+    for (size_t i = 0; i < nRes; ++i) {
+        const char* name = (const char*)(rb + i * WORLD_RESOURCE_STRIDE);
+        for (int k = 0; k < 4; ++k) {
+            if (!fresh.utilPtrs[k] && strcmp(name, kTransientUtilNames[k]) == 0) {
+                fresh.utilPtrs[k] = name;
+                ++foundCount;
+                break;
+            }
+        }
+        if (foundCount == 4) break;
+    }
+    fresh.trustRangeNegative = (foundCount == 4) || (nRes > 16u);
+    g_transientUtilCache = fresh;
+    *outCache = fresh;
+}
+
+static bool IsTransientUtilityResourceCached(const char* name, const TransientUtilCache* cache)
+{
+    if (!name) return false;
+    if (cache && cache->hasTable) {
+        for (int k = 0; k < 4; ++k) {
+            if (name == cache->utilPtrs[k]) return true;
+        }
+        if (cache->trustRangeNegative &&
+            (const BYTE*)name >= cache->resBeg &&
+            (const BYTE*)name < cache->resEnd) {
+            return false;
+        }
+    }
+    return IsTransientUtilityResource(name);
 }
 
 // Resource entries {Resource*, amount, x} of one vector: order-independent,
 // zero-slot-invariant, quantized names and amounts (eliminates -0.0f / 1 ULP noise).
 static int MixEntries(unsigned long long& h, BYTE* vec, double& total,
                       bool skipTransientUtilities = false, int* outUtilSkipped = nullptr,
-                      double quantScale = 10000.0, float deadband = 1e-4f)
+                      double quantScale = 10000.0, float deadband = 1e-4f,
+                      const TransientUtilCache* utilCache = nullptr)
 {
     long long n = Count(vec, ENTRY_SIZE);
     if (n > MAX_ENTRIES) n = MAX_ENTRIES;
@@ -123,7 +220,7 @@ static int MixEntries(unsigned long long& h, BYTE* vec, double& total,
     unsigned long long accXor = 0;
     for (long long i = 0; i < n; i++, e += ENTRY_SIZE) {
         const char* res = *(const char**)e;
-        if (skipTransientUtilities && IsTransientUtilityResource(res)) {
+        if (skipTransientUtilities && IsTransientUtilityResourceCached(res, utilCache)) {
             if (outUtilSkipped) ++(*outUtilSkipped);
             continue;
         }
@@ -205,17 +302,12 @@ static const NetworkHashDesc kNetworkDescs[14] = {
 static void HashNetworkMgrNodeRange(BYTE** nodeList, long long start, long long end, unsigned long long& h)
 {
     for (long long i = start; i < end; ++i) {
-        BYTE* node = nullptr;
-        if (!SafeReadPod(nodeList + i, &node) || !node ||
-            !IsPointerLikeX64((uint64_t)(uintptr_t)node)) {
+        BYTE* node = nodeList[i];
+        if (!node || !IsPointerLikeX64((uint64_t)(uintptr_t)node)) {
             MixInt(h, -1);
             continue;
         }
-        float pos[3] = {};
-        if (!SafeMemcpyPod(pos, node + 4, sizeof(pos))) {
-            MixInt(h, -1);
-            continue;
-        }
+        const float* pos = (const float*)(node + 4);
         MixQuantizedCoord01(h, pos[0]);
         MixQuantizedCoord01(h, pos[1]);
         MixQuantizedCoord01(h, pos[2]);
@@ -362,23 +454,65 @@ static void HashBalances(BYTE* w, StateSummary* out)
     }
 }
 
-static bool HasActiveSpaceVehicleState(const BYTE* v)
+struct SpaceTypeCache {
+    const BYTE* ptrs[64];
+    bool isSpace[64];
+};
+
+static bool IsSpaceVehicleTypeCached(const BYTE* vt, SpaceTypeCache* cache)
+{
+    if (!vt) return false;
+    if (cache) {
+        const size_t slot = (((uintptr_t)vt) >> 4) & 63u;
+        if (cache->ptrs[slot] == vt) {
+            return cache->isSpace[slot];
+        }
+        const bool res = Ref_IsSpaceVehicleType((U64)(uintptr_t)vt);
+        cache->ptrs[slot] = vt;
+        cache->isSpace[slot] = res;
+        return res;
+    }
+    return Ref_IsSpaceVehicleType((U64)(uintptr_t)vt);
+}
+
+static bool HasActiveSpaceVehicleStateCached(const BYTE* v, SpaceTypeCache* cache)
 {
     if (!v || !IsPointerLikeX64((uint64_t)(uintptr_t)v)) return false;
-    int flightState = *(const int*)(v + VEH_ROCKET_FLIGHT_STATE_OFFSET);
+    const int flightState = *(const int*)(v + VEH_ROCKET_FLIGHT_STATE_OFFSET);
     const BYTE* dockPartner = *(const BYTE* const*)(v + VEH_SPACE_DOCK_PARTNER_OFFSET);
-    if (flightState != 0 || (dockPartner != nullptr && IsPointerLikeX64((uint64_t)(uintptr_t)dockPartner))) return true;
-    int orbitIdx = *(const int*)(v + VEH_ORBIT_INDEX_OFFSET);
-    int targetOrbitIdx = *(const int*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET);
-    float flightProgress = *(const float*)(v + VEH_ROCKET_PROGRESS_OFFSET);
-    const BYTE* vt = *(const BYTE* const*)(v + VEH_TYPE_PTR_OFFSET);
-    // CreateVehicle (0x403FBD) sets +0x1A68 = 1.0f for all vehicles; active space transfers count down inside (0, 1).
-    const bool activeProgress = isfinite(flightProgress) && flightProgress > 1e-6f && flightProgress < (1.0f - 1e-5f);
-    if (Ref_IsSpaceVehicleType((U64)(uintptr_t)vt) &&
-        (orbitIdx >= 0 || targetOrbitIdx != -1 || activeProgress)) {
+    if (flightState != 0 || (dockPartner != nullptr && IsPointerLikeX64((uint64_t)(uintptr_t)dockPartner))) {
         return true;
     }
-    return false;
+    const int orbitIdx = *(const int*)(v + VEH_ORBIT_INDEX_OFFSET);
+    const int targetOrbitIdx = *(const int*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET);
+    const float flightProgress = *(const float*)(v + VEH_ROCKET_PROGRESS_OFFSET);
+    // CreateVehicle (0x403FBD) sets +0x1A68 = 1.0f for all vehicles; active space transfers count down inside (0, 1).
+    const bool activeProgress = isfinite(flightProgress) && flightProgress > 1e-6f && flightProgress < (1.0f - 1e-5f);
+    if (!(orbitIdx >= 0 || targetOrbitIdx != -1 || activeProgress)) {
+        return false;
+    }
+    const BYTE* vt = *(const BYTE* const*)(v + VEH_TYPE_PTR_OFFSET);
+    return IsSpaceVehicleTypeCached(vt, cache);
+}
+
+static bool HasActiveSpaceVehicleState(const BYTE* v)
+{
+    return HasActiveSpaceVehicleStateCached(v, nullptr);
+}
+
+static void MixActiveSpaceVehicle(const BYTE* v, unsigned long long& h)
+{
+    const BYTE* dockPartner = *(const BYTE* const*)(v + VEH_SPACE_DOCK_PARTNER_OFFSET);
+    const int dockPartnerId = (dockPartner && IsPointerLikeX64((uint64_t)(uintptr_t)dockPartner))
+                                  ? *(const int*)(dockPartner + VEH_INDEX_OFFSET)
+                                  : -1;
+    MixInt(h, *(const int*)(v + VEH_INDEX_OFFSET));
+    MixInt(h, *(const int*)(v + VEH_ROCKET_FLIGHT_STATE_OFFSET));
+    MixInt(h, *(const int*)(v + VEH_ORBIT_INDEX_OFFSET));
+    MixInt(h, *(const int*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET));
+    MixInt(h, dockPartnerId);
+    MixInt(h, *(const int*)(v + VEH_SPACE_DOCK_SLOT_OFFSET));
+    MixQuantizedFloat(h, *(const float*)(v + VEH_ROCKET_PROGRESS_OFFSET));
 }
 
 static void HashOrbits(BYTE* w, unsigned long long& h)
@@ -409,32 +543,6 @@ static void HashOrbits(BYTE* w, unsigned long long& h)
         }
     }
     TwoStates_HashOrbitOwners(&h);
-}
-
-static void HashSpaceVehicles(BYTE* w, unsigned long long& h)
-{
-    long long nv = Count(w + WORLD_VEHICLES_OFFSET, 8);
-    BYTE** vl = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
-    int activeCount = 0;
-    if (vl && nv > 0) {
-        for (long long i = 0; i < nv; ++i) {
-            const BYTE* v = vl[i];
-            if (!HasActiveSpaceVehicleState(v)) continue;
-            const BYTE* dockPartner = *(const BYTE* const*)(v + VEH_SPACE_DOCK_PARTNER_OFFSET);
-            int dockPartnerId = (dockPartner && IsPointerLikeX64((uint64_t)(uintptr_t)dockPartner))
-                                    ? *(const int*)(dockPartner + VEH_INDEX_OFFSET)
-                                    : -1;
-            MixInt(h, *(const int*)(v + VEH_INDEX_OFFSET));
-            MixInt(h, *(const int*)(v + VEH_ROCKET_FLIGHT_STATE_OFFSET));
-            MixInt(h, *(const int*)(v + VEH_ORBIT_INDEX_OFFSET));
-            MixInt(h, *(const int*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET));
-            MixInt(h, dockPartnerId);
-            MixInt(h, *(const int*)(v + VEH_SPACE_DOCK_SLOT_OFFSET));
-            MixQuantizedFloat(h, *(const float*)(v + VEH_ROCKET_PROGRESS_OFFSET));
-            ++activeCount;
-        }
-    }
-    MixInt(h, activeCount);
 }
 
 static void HashVehicleTypeMilestones(BYTE* w, unsigned long long& h)
@@ -475,13 +583,6 @@ static void HashVehicleTypeMilestones(BYTE* w, unsigned long long& h)
     Mix(h, &accXor, sizeof(accXor));
 }
 
-static void HashSpace(BYTE* w, StateSummary* out)
-{
-    HashOrbits(w, out->hashSpace);
-    HashSpaceVehicles(w, out->hashSpace);
-    HashVehicleTypeMilestones(w, out->hashSpace);
-}
-
 bool StateHash_Compute(StateSummary* out)
 {
     memset(out, 0, sizeof(*out));
@@ -492,6 +593,8 @@ bool StateHash_Compute(StateSummary* out)
     BYTE* w = g_exeBase + WORLD_RVA;
     bool ok = false;
     int utilSkipped = 0;
+    TransientUtilCache utilCache = {};
+    SpaceTypeCache spaceCache = {};
     DiagLog_BeginSafeSeh();
     __try {
         out->day = *(int*)(w + WORLD_DAY_OFFSET);
@@ -508,6 +611,7 @@ bool StateHash_Compute(StateSummary* out)
         BYTE* bvec = w + WORLD_BUILDINGS_OFFSET;
         long long nb = Count(bvec, 8);
         if (nb > 0 || *(void**)bvec != nullptr) {
+            InitTransientUtilCache(w, &utilCache);
             out->buildings = (int)nb;
             BYTE** bl = *(BYTE***)bvec;
             for (long long i = 0; i < nb; i++) {
@@ -526,14 +630,16 @@ bool StateHash_Compute(StateSummary* out)
                 long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
                 if (ns > 64) ns = 64;
                 for (long long s = 0; s < ns; s++)
-                    MixEntries(out->hashBuildings, slots + s * BLD_STORAGE_SLOT_SIZE, out->storageTotal, true, &utilSkipped, 100.0, 1e-3f);
+                    MixEntries(out->hashBuildings, slots + s * BLD_STORAGE_SLOT_SIZE, out->storageTotal, true, &utilSkipped, 100.0, 1e-3f, &utilCache);
             }
 
             HashConstructions(w, out);
+            HashOrbits(w, out->hashSpace);
 
             long long nv = Count(w + WORLD_VEHICLES_OFFSET, 8);
             out->vehicles = (int)nv;
             BYTE** vl = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
+            int activeSpaceCount = 0;
             for (long long i = 0; i < nv; i++) {
                 BYTE* v = vl[i];
                 if (!v) {
@@ -555,7 +661,12 @@ bool StateHash_Compute(StateSummary* out)
                     MixQuantizedCoord01(out->hashVehiclesPos, pos[1]);
                     MixQuantizedCoord01(out->hashVehiclesPos, pos[2]);
                 }
+                if (HasActiveSpaceVehicleStateCached(v, &spaceCache)) {
+                    MixActiveSpaceVehicle(v, out->hashSpace);
+                    ++activeSpaceCount;
+                }
             }
+            MixInt(out->hashSpace, activeSpaceCount);
 
             long long nc = Count(w + WORLD_CITIZENS_OFFSET, 8);
             out->citizens = (int)nc;
@@ -574,7 +685,7 @@ bool StateHash_Compute(StateSummary* out)
             HashLines(w, out);
             HashLoans(w, out);
             HashResearch(w, out);
-            HashSpace(w, out);
+            HashVehicleTypeMilestones(w, out->hashSpace);
 
             ok = true;
         }

@@ -143,6 +143,41 @@ static VehicleSoftSyncDiagStats g_vssDiag = {};
 static unsigned g_lastSweepBldSent = 0;
 static unsigned g_lastSweepVehSent = 0;
 
+struct SoftSyncHostScratch {
+    VehicleSoftSyncMsg msg;
+    VehicleSoftSyncTreasury tr;
+    VehicleSoftSyncBldBatch bldBatch;
+    VehicleSoftSyncBldRolloverBatch rollBatch;
+    BYTE wireBuf[sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) +
+                 sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch)];
+};
+static SoftSyncHostScratch g_hostTickScratch = {};
+
+struct MissIdSlot {
+    uint32_t id;
+    int place;
+    BYTE* ptr;
+    uint32_t stamp;
+};
+struct MissIdTable {
+    std::vector<MissIdSlot> slots;
+    uint32_t stamp;
+};
+static MissIdTable g_missTables[3];
+
+struct ResHashCacheSlot {
+    unsigned hash;
+    const char* ptr;
+    uint32_t stamp;
+};
+static constexpr size_t kResHashCacheSize = 1024u;
+static ResHashCacheSlot g_resHashCache[kResHashCacheSize] = {};
+static uint32_t g_resHashCacheStamp = 0;
+static const BYTE* g_resCacheBegin = nullptr;
+static const BYTE* g_resCacheEnd = nullptr;
+static const char* const* g_resCacheWasteBegin = nullptr;
+static const char* const* g_resCacheWasteEnd = nullptr;
+
 void VehicleSoftSync_Bind(const TsmHost* host)
 {
     TsmBind(host);
@@ -166,6 +201,16 @@ void VehicleSoftSync_Reset()
     memset(&g_vssDiag, 0, sizeof(g_vssDiag));
     g_lastSweepBldSent = 0;
     g_lastSweepVehSent = 0;
+    for (MissIdTable& tbl : g_missTables) {
+        tbl.slots.clear();
+        tbl.stamp = 0;
+    }
+    memset(g_resHashCache, 0, sizeof(g_resHashCache));
+    g_resHashCacheStamp = 0;
+    g_resCacheBegin = nullptr;
+    g_resCacheEnd = nullptr;
+    g_resCacheWasteBegin = nullptr;
+    g_resCacheWasteEnd = nullptr;
 }
 
 unsigned VehicleSoftSync_LastSweepBldSentForTest()
@@ -207,55 +252,62 @@ BYTE* VehicleSoftSync_ResolveEffectiveBld(const BYTE* v)
     return nullptr;
 }
 
-static bool HasValidWorldOrbits(const BYTE* w)
+// Caller MUST invoke inside an active __try block.
+static bool HasValidWorldOrbitsRaw(const BYTE* w)
 {
     if (!w || !IsPointerLikeX64((uint64_t)(uintptr_t)w)) return false;
-    const BYTE* ob = nullptr;
-    const BYTE* oe = nullptr;
-    if (!SafeReadPod((const BYTE* const*)(w + WORLD_ORBITS_VEC_OFFSET), &ob) ||
-        !SafeReadPod((const BYTE* const*)(w + WORLD_ORBITS_VEC_OFFSET + 8), &oe)) {
-        return false;
-    }
+    const BYTE* ob = *(const BYTE* const*)(w + WORLD_ORBITS_VEC_OFFSET);
+    const BYTE* oe = *(const BYTE* const*)(w + WORLD_ORBITS_VEC_OFFSET + 8);
     return ob && oe > ob && IsPointerLikeX64((uint64_t)(uintptr_t)ob) &&
            ((uintptr_t)(oe - ob) % ORBIT_SLOT_STRIDE) == 0;
 }
 
-static bool IsVehicleInSpaceFlightImpl(const BYTE* w, const BYTE* v, int depth)
+static bool IsSpaceVehicleTypeRaw(const BYTE* vt)
+{
+    if (!vt || !IsPointerLikeX64((uint64_t)(uintptr_t)vt)) return false;
+    return *(const BYTE*)(vt + VEH_TYPE_ROCKET_FLAG_OFFSET) != 0 ||
+           *(const BYTE*)(vt + VEH_TYPE_SPACECRAFT_FLAG_OFFSET) != 0 ||
+           *(const BYTE*)(vt + VEH_TYPE_SPACE_REENTRY_FLAG_OFFSET) != 0;
+}
+
+static bool IsSpaceLaunchPadBuildingRaw(const BYTE* b)
+{
+    if (!b || !IsPointerLikeX64((uint64_t)(uintptr_t)b)) return false;
+    const BYTE* bldType = *(const BYTE* const*)(b + BLD_TYPE_OFFSET);
+    if (!bldType || !IsPointerLikeX64((uint64_t)(uintptr_t)bldType)) return false;
+    const int category = *(const int*)(bldType + BLD_TYPE_CAT_OFF);
+    if (category != (int)BLD_CAT_SPACE_LAUNCH_PAD) return false;
+    const int subtype = *(const int*)(bldType + BLD_TYPE_SUBTYPE_OFF);
+    return subtype == (int)BLD_SUBTYPE_SPACE_LAUNCH_PAD_SMALL ||
+           subtype == (int)BLD_SUBTYPE_SPACE_LAUNCH_PAD_BIG;
+}
+
+static bool IsVehicleInSpaceFlightRawImpl(const BYTE* w, const BYTE* v, int depth)
 {
     if (!v || !IsPointerLikeX64((uint64_t)(uintptr_t)v) || depth > 4) return false;
-    int32_t flightState = 0;
-    if (!SafeReadPod((const int32_t*)(v + VEH_ROCKET_FLIGHT_STATE_OFFSET), &flightState)) return false;
-    if (flightState != 0) return true;
-    const void* dockPartner = nullptr;
-    if (SafeReadPod((const void* const*)(v + VEH_SPACE_DOCK_PARTNER_OFFSET), &dockPartner) &&
-        dockPartner && IsPointerLikeX64((uint64_t)(uintptr_t)dockPartner)) {
+    if (*(const int32_t*)(v + VEH_ROCKET_FLIGHT_STATE_OFFSET) != 0) return true;
+    const void* dockPartner = *(const void* const*)(v + VEH_SPACE_DOCK_PARTNER_OFFSET);
+    if (dockPartner && IsPointerLikeX64((uint64_t)(uintptr_t)dockPartner)) {
         return true;
     }
 
-    const BYTE* linkVeh = nullptr;
-    SafeReadPod((const BYTE* const*)(v + VEH_LINK_PTR_OFFSET), &linkVeh);
-    if (linkVeh && linkVeh != v && IsVehicleInSpaceFlightImpl(w, linkVeh, depth + 1)) return true;
-    const BYTE* parentVeh = nullptr;
-    SafeReadPod((const BYTE* const*)(v + VEH_PARENT_PTR_OFFSET), &parentVeh);
-    if (parentVeh && parentVeh != v && IsVehicleInSpaceFlightImpl(w, parentVeh, depth + 1)) return true;
+    const BYTE* linkVeh = *(const BYTE* const*)(v + VEH_LINK_PTR_OFFSET);
+    if (linkVeh && linkVeh != v && IsVehicleInSpaceFlightRawImpl(w, linkVeh, depth + 1)) return true;
+    const BYTE* parentVeh = *(const BYTE* const*)(v + VEH_PARENT_PTR_OFFSET);
+    if (parentVeh && parentVeh != v && IsVehicleInSpaceFlightRawImpl(w, parentVeh, depth + 1)) return true;
 
-    int32_t orbitIdx = -1;
-    int32_t targetOrbitIdx = -1;
-    float flightProgress = 1.0f;
-    SafeReadPod((const int32_t*)(v + VEH_ORBIT_INDEX_OFFSET), &orbitIdx);
-    SafeReadPod((const int32_t*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET), &targetOrbitIdx);
-    SafeReadPod((const float*)(v + VEH_ROCKET_PROGRESS_OFFSET), &flightProgress);
+    const int32_t orbitIdx = *(const int32_t*)(v + VEH_ORBIT_INDEX_OFFSET);
+    const int32_t targetOrbitIdx = *(const int32_t*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET);
+    const float flightProgress = *(const float*)(v + VEH_ROCKET_PROGRESS_OFFSET);
     // CreateVehicle (0x403FBD) initializes +0x1A68 = 1.0f for EVERY vehicle (trucks, trains, ships, planes).
     // Active space transfer/deorbit/reentry counts down from 0.999f strictly inside (0.0f, 1.0f).
     const bool activeFlightProgress = isfinite(flightProgress) && flightProgress > 1e-6f && flightProgress < (1.0f - 1e-5f);
 
-    const BYTE* vt = nullptr;
-    SafeReadPod((const BYTE* const*)(v + VEH_TYPE_PTR_OFFSET), &vt);
-    if (Ref_IsSpaceVehicleType((U64)(uintptr_t)vt)) {
+    const BYTE* vt = *(const BYTE* const*)(v + VEH_TYPE_PTR_OFFSET);
+    if (IsSpaceVehicleTypeRaw(vt)) {
         if (orbitIdx >= 0 || targetOrbitIdx != -1 || activeFlightProgress) return true;
-        const BYTE* curBld = nullptr;
-        SafeReadPod((const BYTE* const*)(v + VEH_CUR_BLD_OFFSET), &curBld);
-        if (Ref_IsSpaceLaunchPadBuilding((U64)(uintptr_t)curBld)) return true;
+        const BYTE* curBld = *(const BYTE* const*)(v + VEH_CUR_BLD_OFFSET);
+        if (IsSpaceLaunchPadBuildingRaw(curBld)) return true;
         // Ground transport of $SPACE_SHIP container on a truck (parentVeh != 0) or $SPACE_ROCKET
         // rail wagon behind a locomotive (linkVeh != 0): carrier already verified NOT in space flight.
         if (parentVeh != nullptr || linkVeh != nullptr) return false;
@@ -263,15 +315,29 @@ static bool IsVehicleInSpaceFlightImpl(const BYTE* w, const BYTE* v, int depth)
         return true;
     }
 
-    if ((targetOrbitIdx == -2 || activeFlightProgress) && HasValidWorldOrbits(w)) {
+    if ((targetOrbitIdx == -2 || activeFlightProgress) && HasValidWorldOrbitsRaw(w)) {
         return true;
     }
     return false;
 }
 
+// Caller MUST invoke inside an active __try block.
+static bool IsVehicleInSpaceFlightRaw(const BYTE* w, const BYTE* v)
+{
+    return IsVehicleInSpaceFlightRawImpl(w, v, 0);
+}
+
 static bool IsVehicleInSpaceFlight(const BYTE* w, const BYTE* v)
 {
-    return IsVehicleInSpaceFlightImpl(w, v, 0);
+    bool res = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        res = IsVehicleInSpaceFlightRawImpl(w, v, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        res = false;
+    }
+    DiagLog_EndSafeSeh();
+    return res;
 }
 
 bool VehicleSoftSync_IsVehicleInSpaceFlightForTest(const BYTE* w, const BYTE* v)
@@ -291,31 +357,95 @@ static unsigned HashResourceName(const char* s)
     return h ? h : 1u;
 }
 
-static const char* FindResourceByHash(const BYTE* w, unsigned resHash)
+static void InsertResHashCache(unsigned h, const char* ptr, uint32_t stamp)
 {
-    if (!w || !resHash) return nullptr;
-    const BYTE* resBegin = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET);
-    const BYTE* resEnd = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET + 8);
+    if (!h || !ptr) return;
+    size_t idx = ((size_t)h * 2654435761u) & (kResHashCacheSize - 1u);
+    for (size_t step = 0; step < kResHashCacheSize; ++step) {
+        ResHashCacheSlot& slot = g_resHashCache[(idx + step) & (kResHashCacheSize - 1u)];
+        if (slot.stamp != stamp) {
+            slot.hash = h;
+            slot.ptr = ptr;
+            slot.stamp = stamp;
+            return;
+        }
+        if (slot.hash == h) return;
+    }
+}
+
+static void RebuildResHashCache(const BYTE* w, const BYTE* resBegin, const BYTE* resEnd,
+                                const char* const* wBeg, const char* const* wEnd)
+{
+    ++g_resHashCacheStamp;
+    if (g_resHashCacheStamp == 0) {
+        memset(g_resHashCache, 0, sizeof(g_resHashCache));
+        g_resHashCacheStamp = 1u;
+    }
+    const uint32_t stamp = g_resHashCacheStamp;
+    g_resCacheBegin = resBegin;
+    g_resCacheEnd = resEnd;
+    g_resCacheWasteBegin = wBeg;
+    g_resCacheWasteEnd = wEnd;
+
     if (resBegin && resEnd > resBegin) {
         size_t count = (size_t)((resEnd - resBegin) / WORLD_RESOURCE_STRIDE);
         if (count > 512) count = 512;
         for (size_t i = 0; i < count; i++) {
             const char* candidate = (const char*)(resBegin + i * WORLD_RESOURCE_STRIDE);
-            if (HashResourceName(candidate) == resHash) return candidate;
+            InsertResHashCache(HashResourceName(candidate), candidate, stamp);
         }
     }
     for (unsigned off = WORLD_RES_PTR_SLOTS_BEGIN_OFF; off < WORLD_RES_PTR_SLOTS_END_OFF; off += 8) {
         const char* candidate = *(const char* const*)(w + off);
-        if (candidate && HashResourceName(candidate) == resHash) return candidate;
+        if (candidate) InsertResHashCache(HashResourceName(candidate), candidate, stamp);
     }
-    const char* const* wBeg = *(const char* const* const*)(w + WORLD_WASTE_RESOURCES_OFFSET);
-    const char* const* wEnd = *(const char* const* const*)(w + WORLD_WASTE_RESOURCES_OFFSET + 8);
     if (wBeg && wEnd > wBeg) {
         size_t wCount = (size_t)(wEnd - wBeg);
         if (wCount > 32) wCount = 32;
         for (size_t i = 0; i < wCount; i++) {
             const char* candidate = wBeg[i];
-            if (candidate && HashResourceName(candidate) == resHash) return candidate;
+            if (candidate) InsertResHashCache(HashResourceName(candidate), candidate, stamp);
+        }
+    }
+}
+
+static const char* FindResourceByHash(const BYTE* w, unsigned resHash)
+{
+    if (!w || !resHash) return nullptr;
+    const BYTE* resBegin = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET);
+    const BYTE* resEnd = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET + 8);
+    const char* const* wBeg = *(const char* const* const*)(w + WORLD_WASTE_RESOURCES_OFFSET);
+    const char* const* wEnd = *(const char* const* const*)(w + WORLD_WASTE_RESOURCES_OFFSET + 8);
+    if (g_resHashCacheStamp == 0 ||
+        g_resCacheBegin != resBegin || g_resCacheEnd != resEnd ||
+        g_resCacheWasteBegin != wBeg || g_resCacheWasteEnd != wEnd) {
+        RebuildResHashCache(w, resBegin, resEnd, wBeg, wEnd);
+    }
+    bool rebuilt = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint32_t stamp = g_resHashCacheStamp;
+        const size_t idx = ((size_t)resHash * 2654435761u) & (kResHashCacheSize - 1u);
+        for (size_t step = 0; step < kResHashCacheSize; ++step) {
+            const ResHashCacheSlot& slot = g_resHashCache[(idx + step) & (kResHashCacheSize - 1u)];
+            if (slot.stamp != stamp) break;
+            if (slot.hash == resHash) {
+                if (HashResourceName(slot.ptr) == resHash) return slot.ptr;
+                // Table entry changed in place; rebuild once and retry lookup.
+                if (!rebuilt) {
+                    RebuildResHashCache(w, resBegin, resEnd, wBeg, wEnd);
+                    rebuilt = true;
+                    break;
+                }
+            }
+        }
+        if (!rebuilt) break;
+    }
+    // Check dynamic pointer slots in case a slot was populated after initial epoch scan.
+    for (unsigned off = WORLD_RES_PTR_SLOTS_BEGIN_OFF; off < WORLD_RES_PTR_SLOTS_END_OFF; off += 8) {
+        const char* candidate = *(const char* const*)(w + off);
+        if (candidate && HashResourceName(candidate) == resHash) {
+            InsertResHashCache(resHash, candidate, g_resHashCacheStamp);
+            return candidate;
         }
     }
     return nullptr;
@@ -639,7 +769,7 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
                     scanned++;
                     g_rollingCursor = (idx + 1) % total;
                     BYTE* v = begin[idx];
-                    if (!v || IsVehicleInSpaceFlight(w, v)) continue;
+                    if (!v || IsVehicleInSpaceFlightRaw(w, v)) continue;
                     float speed = *(float*)(v + VEH_SPEED_OFFSET);
                     BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
                     if (speed == 0.0f && !IsActiveConstructionOrWorkerVehicle(v, effBld)) continue;
@@ -668,7 +798,7 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
                         p2Scanned++;
                         g_parkedRollingCursor = (idx + 1) % total;
                         BYTE* v = begin[idx];
-                        if (!v || IsVehicleInSpaceFlight(w, v)) continue;
+                        if (!v || IsVehicleInSpaceFlightRaw(w, v)) continue;
                         float speed = *(float*)(v + VEH_SPEED_OFFSET);
                         BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
                         if (speed != 0.0f || IsActiveConstructionOrWorkerVehicle(v, effBld)) continue;
@@ -866,22 +996,21 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
         }
     }
 
-    std::unique_ptr<VehicleSoftSyncMsg> msg(new VehicleSoftSyncMsg());
-    std::unique_ptr<VehicleSoftSyncTreasury> tr(new VehicleSoftSyncTreasury());
-    std::unique_ptr<VehicleSoftSyncBldBatch> bldBatch(new VehicleSoftSyncBldBatch());
-    std::unique_ptr<VehicleSoftSyncBldRolloverBatch> rollBatch(new VehicleSoftSyncBldRolloverBatch());
-    std::vector<BYTE> wireBuf(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) +
-                              sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch));
+    VehicleSoftSyncMsg& msg = g_hostTickScratch.msg;
+    VehicleSoftSyncTreasury& tr = g_hostTickScratch.tr;
+    VehicleSoftSyncBldBatch& bldBatch = g_hostTickScratch.bldBatch;
+    VehicleSoftSyncBldRolloverBatch& rollBatch = g_hostTickScratch.rollBatch;
+    BYTE* wireBuf = g_hostTickScratch.wireBuf;
     for (int bi = 0; bi < batchesThisTick; ++bi) {
         if (immediate) {
             if (g_immediateSweepLeft <= 0) break;
             --g_immediateSweepLeft;
         }
-        memset(msg.get(), 0, sizeof(VehicleSoftSyncMsg));
-        memset(tr.get(), 0, sizeof(VehicleSoftSyncTreasury));
-        memset(bldBatch.get(), 0, sizeof(VehicleSoftSyncBldBatch));
-        memset(rollBatch.get(), 0, sizeof(VehicleSoftSyncBldRolloverBatch));
-        if (!BuildBatch(*msg, *tr, *bldBatch, rollBatch.get(), immediate, immediate)) {
+        memset(&msg, 0, sizeof(msg));
+        memset(&tr, 0, sizeof(tr));
+        memset(&bldBatch, 0, sizeof(bldBatch));
+        memset(&rollBatch, 0, sizeof(rollBatch));
+        if (!BuildBatch(msg, tr, bldBatch, &rollBatch, immediate, immediate)) {
             if (immediate) g_immediateSweepLeft = 0;
             break;
         }
@@ -889,11 +1018,11 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
         g_vssDiag.batchesSent++;
         if (immediate && g_hostSweep.active) {
             ++g_hostSweep.sentBatches;
-            g_hostSweep.bldSent += bldBatch->count;
-            g_hostSweep.vehSent += msg->count;
+            g_hostSweep.bldSent += bldBatch.count;
+            g_hostSweep.vehSent += msg.count;
         }
-        size_t wireBytes = PackSoftSyncWire(*msg, *tr, *bldBatch, rollBatch.get(), wireBuf.data());
-        Commands_Submit(LS_CMD_VEHICLE_SOFT_SYNC, wireBuf.data(), wireBytes);
+        size_t wireBytes = PackSoftSyncWire(msg, tr, bldBatch, &rollBatch, wireBuf);
+        Commands_Submit(LS_CMD_VEHICLE_SOFT_SYNC, wireBuf, wireBytes);
         if (immediate && g_hostSweep.active &&
             g_hostSweep.bldRemaining == 0 && g_hostSweep.conRemaining == 0 &&
             g_hostSweep.vehPass1Remaining == 0 && g_hostSweep.vehPass2Remaining == 0) {
@@ -948,42 +1077,84 @@ static bool ParseSoftSyncPacketMutable(BYTE* data, size_t size, ParsedSoftSyncPa
     return msg->count > 0 || out->treasury != nullptr || out->bldBatch != nullptr;
 }
 
-static BYTE* FindVehicle(BYTE** begin, size_t total, int place, unsigned vehicleId, int* outPlace = nullptr)
+static size_t MissIdHashIdx(uint32_t id, size_t mask)
 {
-    if (place >= 0 && (size_t)place < total) {
-        BYTE* v = begin[place];
-        if (v && *(unsigned*)(v + VEH_ID_OFFSET) == vehicleId) {
-            if (outPlace) *outPlace = place;
-            return v;
+    return (static_cast<size_t>(id) * 2654435761u) & mask;
+}
+
+static void BuildMissIdTable(MissIdTable& tbl, BYTE* const* begin, size_t total, unsigned idOffset)
+{
+    size_t targetCap = 128u;
+    const size_t minCap = (total < 32u) ? 64u : (total * 2u);
+    while (targetCap < minCap && targetCap < (1u << 20)) {
+        targetCap <<= 1;
+    }
+    if (tbl.slots.size() < targetCap) {
+        tbl.slots.assign(targetCap, {});
+        tbl.stamp = 1u;
+    } else {
+        ++tbl.stamp;
+        if (tbl.stamp == 0) {
+            memset(tbl.slots.data(), 0, tbl.slots.size() * sizeof(MissIdSlot));
+            tbl.stamp = 1u;
         }
     }
-    for (size_t i = 0; i < total; i++) {
-        BYTE* v = begin[i];
-        if (v && *(unsigned*)(v + VEH_ID_OFFSET) == vehicleId) {
-            if (outPlace) *outPlace = (int)i;
-            return v;
+    const size_t cap = tbl.slots.size();
+    const size_t mask = cap - 1u;
+    const uint32_t stamp = tbl.stamp;
+    for (size_t i = 0; i < total; ++i) {
+        BYTE* obj = begin[i];
+        if (!obj) continue;
+        const uint32_t id = *(const uint32_t*)(obj + idOffset);
+        const size_t baseIdx = MissIdHashIdx(id, mask);
+        for (size_t step = 0; step < cap; ++step) {
+            MissIdSlot& slot = tbl.slots[(baseIdx + step) & mask];
+            if (slot.stamp != stamp) {
+                slot.id = id;
+                slot.place = (int)i;
+                slot.ptr = obj;
+                slot.stamp = stamp;
+                break;
+            }
+            if (slot.id == id) break; // keep first match, matching linear scan
+        }
+    }
+}
+
+static BYTE* LookupMissIdTable(const MissIdTable& tbl, uint32_t id, int* outPlace)
+{
+    const size_t cap = tbl.slots.size();
+    if (cap == 0 || tbl.stamp == 0) return nullptr;
+    const size_t mask = cap - 1u;
+    const uint32_t stamp = tbl.stamp;
+    const size_t baseIdx = MissIdHashIdx(id, mask);
+    for (size_t step = 0; step < cap; ++step) {
+        const MissIdSlot& slot = tbl.slots[(baseIdx + step) & mask];
+        if (slot.stamp != stamp) return nullptr;
+        if (slot.id == id) {
+            if (outPlace) *outPlace = slot.place;
+            return slot.ptr;
         }
     }
     return nullptr;
 }
 
-static BYTE* FindBuilding(BYTE** begin, size_t total, int place, int bldId, int* outPlace = nullptr)
+static BYTE* FindIdWithHint(BYTE* const* begin, size_t total, int place, uint32_t id,
+                            unsigned idOffset, MissIdTable& missTbl, bool& missBuilt,
+                            int* outPlace = nullptr)
 {
     if (place >= 0 && (size_t)place < total) {
-        BYTE* b = begin[place];
-        if (b && *(int*)b == bldId) {
+        BYTE* obj = begin[place];
+        if (obj && *(const uint32_t*)(obj + idOffset) == id) {
             if (outPlace) *outPlace = place;
-            return b;
+            return obj;
         }
     }
-    for (size_t i = 0; i < total; i++) {
-        BYTE* b = begin[i];
-        if (b && *(int*)b == bldId) {
-            if (outPlace) *outPlace = (int)i;
-            return b;
-        }
+    if (!missBuilt) {
+        BuildMissIdTable(missTbl, begin, total, idOffset);
+        missBuilt = true;
     }
-    return nullptr;
+    return LookupMissIdTable(missTbl, id, outPlace);
 }
 
 static void RefreshVehicleBatchAtBoundary(const BYTE* w, VehicleSoftSyncMsg* msg)
@@ -995,12 +1166,14 @@ static void RefreshVehicleBatchAtBoundary(const BYTE* w, VehicleSoftSyncMsg* msg
     size_t total = (size_t)(end - begin);
     if (total > MAX_VEHICLES_SCAN) return;
 
+    bool missVehBuilt = false;
     for (unsigned i = 0; i < msg->count; ++i) {
         VehicleSoftSyncEntry& e = msg->entries[i];
         if (e.vehicleId == 0xFFFFFFFFu) continue;
         int resolvedPlace = e.place;
-        BYTE* v = FindVehicle(begin, total, e.place, e.vehicleId, &resolvedPlace);
-        if (!v || IsVehicleInSpaceFlight(w, v)) {
+        BYTE* v = FindIdWithHint(begin, total, e.place, e.vehicleId, VEH_ID_OFFSET,
+                                 g_missTables[0], missVehBuilt, &resolvedPlace);
+        if (!v || IsVehicleInSpaceFlightRaw(w, v)) {
             e.vehicleId = 0xFFFFFFFFu;
             e.place = -1;
             continue;
@@ -1027,22 +1200,33 @@ static void RefreshBuildingBatchAtBoundary(const BYTE* w, VehicleSoftSyncBldBatc
     size_t totalCon = (beginCon && endCon > beginCon) ? (size_t)(endCon - beginCon) : 0;
     if (totalCon > MAX_BUILDINGS_SCAN) totalCon = 0;
 
+    bool missBldBuilt = false;
+    bool missConBuilt = false;
     for (unsigned i = 0; i < bldBatch->count; ++i) {
         VehicleSoftSyncBldEntry& e = bldBatch->entries[i];
         if (e.bldId < 0) continue;
         int resolvedPlace = e.place;
         unsigned char listKind = e.reserved;
         BYTE* b = nullptr;
+        const uint32_t targetId = (uint32_t)e.bldId;
         if (listKind == 1) {
-            if (beginCon && totalCon > 0) b = FindBuilding(beginCon, totalCon, e.place, e.bldId, &resolvedPlace);
+            if (beginCon && totalCon > 0) {
+                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u,
+                                   g_missTables[2], missConBuilt, &resolvedPlace);
+            }
             if (!b && beginBld && totalBld > 0) {
-                b = FindBuilding(beginBld, totalBld, e.place, e.bldId, &resolvedPlace);
+                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u,
+                                   g_missTables[1], missBldBuilt, &resolvedPlace);
                 if (b) listKind = 0;
             }
         } else {
-            if (beginBld && totalBld > 0) b = FindBuilding(beginBld, totalBld, e.place, e.bldId, &resolvedPlace);
+            if (beginBld && totalBld > 0) {
+                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u,
+                                   g_missTables[1], missBldBuilt, &resolvedPlace);
+            }
             if (!b && beginCon && totalCon > 0) {
-                b = FindBuilding(beginCon, totalCon, e.place, e.bldId, &resolvedPlace);
+                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u,
+                                   g_missTables[2], missConBuilt, &resolvedPlace);
                 if (b) listKind = 1;
             }
         }
@@ -1226,17 +1410,28 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
 
     if (totalBld == 0 && totalCon == 0) return false;
 
+    bool missBldBuilt = false;
+    bool missConBuilt = false;
     const VehicleSoftSyncBldEntry* entries = (const VehicleSoftSyncBldEntry*)(bldPtr + sizeof(unsigned) * 2);
     for (unsigned i = 0; i < bldCount; i++) {
         const VehicleSoftSyncBldEntry& e = entries[i];
         if (e.bldId < 0) continue;
         BYTE* b = nullptr;
+        const uint32_t targetId = (uint32_t)e.bldId;
         if (e.reserved == 1) {
-            if (beginCon && totalCon > 0) b = FindBuilding(beginCon, totalCon, e.place, e.bldId);
-            if (!b && beginBld && totalBld > 0) b = FindBuilding(beginBld, totalBld, e.place, e.bldId);
+            if (beginCon && totalCon > 0) {
+                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u, g_missTables[2], missConBuilt);
+            }
+            if (!b && beginBld && totalBld > 0) {
+                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u, g_missTables[1], missBldBuilt);
+            }
         } else {
-            if (beginBld && totalBld > 0) b = FindBuilding(beginBld, totalBld, e.place, e.bldId);
-            if (!b && beginCon && totalCon > 0) b = FindBuilding(beginCon, totalCon, e.place, e.bldId);
+            if (beginBld && totalBld > 0) {
+                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u, g_missTables[1], missBldBuilt);
+            }
+            if (!b && beginCon && totalCon > 0) {
+                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u, g_missTables[2], missConBuilt);
+            }
         }
         if (!b) continue;
         const float prevProg = *(float*)(b + BLD_PROGRESS_OFFSET);
@@ -1456,7 +1651,7 @@ static bool AssignFloatIfChanged(BYTE* base, unsigned off, float nextVal, bool r
 
 static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e, float& batchMaxDriftSq)
 {
-    if (IsVehicleInSpaceFlight(w, v)) return;
+    if (IsVehicleInSpaceFlightRaw(w, v)) return;
     g_vssDiag.vehiclesSynced++;
     bool vehChanged = false;
     if (AssignFloatIfChanged(v, VEH_FUEL_OFFSET, e.fuel, true)) vehChanged = true;
@@ -1558,10 +1753,12 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
             size_t total = (size_t)(end - begin);
             if (total <= MAX_VEHICLES_SCAN) {
                 float batchMaxDriftSq = 0.0f;
+                bool missVehBuilt = false;
                 for (unsigned i = 0; i < msg->count; i++) {
                     const VehicleSoftSyncEntry& e = msg->entries[i];
                     if (e.vehicleId == 0xFFFFFFFFu) continue;
-                    BYTE* v = FindVehicle(begin, total, e.place, e.vehicleId);
+                    BYTE* v = FindIdWithHint(begin, total, e.place, e.vehicleId, VEH_ID_OFFSET,
+                                             g_missTables[0], missVehBuilt);
                     if (v) SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq);
                 }
                 float maxDriftM = sqrtf(batchMaxDriftSq);

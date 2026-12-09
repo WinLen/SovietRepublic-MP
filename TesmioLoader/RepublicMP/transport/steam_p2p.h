@@ -95,6 +95,7 @@ bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size);
 void SteamP2P_SetBulkMode(SOCKET s, bool enabled);
 bool SteamP2P_FlushSend(SOCKET s, DWORD timeoutMs);
 bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size, volatile bool* cancelFlag = nullptr);
+int SteamP2P_RecvSome(SOCKET s, void* data, size_t maxBytes, volatile bool* cancelFlag = nullptr);
 int SteamP2P_PollReadable(SOCKET s, DWORD timeoutMs, size_t minBytes = 1);
 bool SteamP2P_PeerGone(SOCKET s);
 void SteamP2P_ShutdownSocket(SOCKET s);

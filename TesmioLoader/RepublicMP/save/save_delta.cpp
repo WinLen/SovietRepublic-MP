@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <io.h>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -556,16 +555,6 @@ static void AppendMergedRun(std::vector<DeltaPatchRun>& runs, uint8_t source, ui
     runs.push_back(DeltaPatchRun{ source, offset, length });
 }
 
-static bool RollbackBlockStream(FILE* blockStreamFile, uint64_t startStreamPos)
-{
-    if (!blockStreamFile || startStreamPos > static_cast<uint64_t>(INT64_MAX)) return false;
-    if (fflush(blockStreamFile) != 0) return false;
-    const int fd = _fileno(blockStreamFile);
-    if (fd < 0) return false;
-    if (_chsize_s(fd, static_cast<__int64>(startStreamPos)) != 0) return false;
-    return _fseeki64(blockStreamFile, static_cast<__int64>(startStreamPos), SEEK_SET) == 0;
-}
-
 static bool CanAttemptBlockPatch(const std::string& relPath,
                                  const SaveDeltaFileEntry& baseEntry, uint64_t expectedFileSize,
                                  uint32_t blockSize, uint64_t* outExpectedBlocks,
@@ -611,130 +600,257 @@ static bool DoesBlockMatchBase(const SaveDeltaFileEntry& baseEntry, uint32_t blo
     return (n == expectedLen) && (ComputeBlockCompositeHash(data, n) == baseEntry.blockHashes[blkIdx]);
 }
 
-static bool TryBuildBlockPatchForFile(const fs::path& filePath, const std::string& relPath,
-                                      const SaveDeltaFileEntry& baseEntry,
-                                      uint64_t expectedFileSize, uint32_t blockSize,
-                                      FILE* blockStreamFile, uint64_t* ioBlockStreamOffset,
-                                      DeltaRecipeEntry* outRecipe, uint64_t* outReusedBytes,
-                                      bool* outFatalIoError, bool* outAborted80,
-                                      volatile bool* cancelFlag, bool* outCancelled)
+static void LogDeltaAbortFile(const std::string& relPath, const char* reason,
+                              uint64_t changedCount, uint64_t expectedTotalBlocks,
+                              uint64_t maxChangedAllowed, bool isFatal)
 {
-    if (outFatalIoError != nullptr) *outFatalIoError = false;
-    if (outAborted80 != nullptr) *outAborted80 = false;
-    if (outCancelled != nullptr) *outCancelled = false;
-    uint64_t expectedTotalBlocks = 0;
-    uint64_t maxChangedAllowed = 0;
-    bool preGrowthAbort = false;
-    if (!blockStreamFile || !ioBlockStreamOffset || !outRecipe ||
-        !CanAttemptBlockPatch(relPath, baseEntry, expectedFileSize, blockSize,
-                              &expectedTotalBlocks, &maxChangedAllowed, &preGrowthAbort)) {
-        if (preGrowthAbort && outAborted80 != nullptr) *outAborted80 = true;
+    Logf("republicmp  [SAVE_DELTA] abort_file file=[%s] reason=%s changed=%llu/%llu maxChanged=%llu fatal=%d",
+         relPath.c_str(), reason ? reason : "exceeded_80pct",
+         static_cast<unsigned long long>(changedCount),
+         static_cast<unsigned long long>(expectedTotalBlocks),
+         static_cast<unsigned long long>(maxChangedAllowed),
+         isFatal ? 1 : 0);
+}
+
+struct PackStreamHashCtx {
+    FILE* f = nullptr;
+    uint64_t fileSize = 0;
+    uint64_t total = 0;
+    uint32_t crc = MZ_CRC32_INIT;
+    uint64_t fnv = kFnv64OffsetBasis;
+    volatile bool* cancelFlag = nullptr;
+    bool cancelled = false;
+    bool ioErr = false;
+};
+
+static size_t PackStreamReadAndHashCb(void* opaque, mz_uint64 fileOfs, void* pBuf, size_t n)
+{
+    auto* ctx = static_cast<PackStreamHashCtx*>(opaque);
+    if (!ctx || !ctx->f || !pBuf) return 0;
+    if (IsDeltaCancelled(ctx->cancelFlag)) {
+        ctx->cancelled = true;
+        return 0;
+    }
+    if (static_cast<uint64_t>(fileOfs) >= ctx->fileSize || n == 0) return 0;
+    if (static_cast<uint64_t>(fileOfs) != ctx->total) {
+        ctx->ioErr = true;
+        return 0;
+    }
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(
+        static_cast<uint64_t>(n), ctx->fileSize - static_cast<uint64_t>(fileOfs)));
+    const size_t got = fread(pBuf, 1, want, ctx->f);
+    if (got == 0) {
+        if (ferror(ctx->f) != 0) ctx->ioErr = true;
+        return 0;
+    }
+    const auto* bytes = static_cast<const uint8_t*>(pBuf);
+    ctx->total += static_cast<uint64_t>(got);
+    ctx->crc = static_cast<uint32_t>(mz_crc32(ctx->crc, bytes, got));
+    ctx->fnv = UpdateFnv64(ctx->fnv, bytes, got);
+    return got;
+}
+
+static bool OpenReadableDeltaFile(const fs::path& fullPath, FILE** outFile, uint64_t* outSize)
+{
+    *outFile = nullptr;
+    *outSize = 0;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, fullPath.c_str(), L"rb") != 0 || !f) return false;
+    ConfigureLargeStdioBuf(f);
+    if (_fseeki64(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
+    const long long rawSz = _ftelli64(f);
+    if (rawSz < 0 || _fseeki64(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+    *outFile = f;
+    *outSize = static_cast<uint64_t>(rawSz);
+    return true;
+}
+
+static bool CommitStagedBlockPatch(FILE* blocksFile, const std::string& relPath,
+                                   const std::vector<uint8_t>& stagedDirty,
+                                   uint64_t changedCount, uint64_t expectedTotalBlocks,
+                                   uint64_t maxChangedAllowed)
+{
+    bool writeErr = false;
+    if (g_testBlockWriteFailOnce.exchange(false, std::memory_order_acq_rel)) {
+        const size_t partial = std::min<size_t>(stagedDirty.size(), 17u);
+        if (partial > 0) (void)fwrite(stagedDirty.data(), 1, partial, blocksFile);
+        writeErr = true;
+    } else if (!stagedDirty.empty() &&
+               fwrite(stagedDirty.data(), 1, stagedDirty.size(), blocksFile) != stagedDirty.size()) {
+        writeErr = true;
+    }
+    if (writeErr) {
+        LogDeltaAbortFile(relPath, "write_err", changedCount, expectedTotalBlocks, maxChangedAllowed, true);
+        return false;
+    }
+    return true;
+}
+
+static bool PackFileNoBaseSinglePass(mz_zip_archive* zip, const fs::path& fullPath,
+                                     const std::string& relPath, DeltaRecipeEntry* outRecipe,
+                                     SaveDeltaStats* ioStats, volatile bool* cancelFlag,
+                                     bool* outCancelled)
+{
+    FILE* f = nullptr;
+    uint64_t fileSize = 0;
+    if (!OpenReadableDeltaFile(fullPath, &f, &fileSize)) {
+        Logf("republicmp  [SAVE_DELTA] pack_error hash failed for [%s]", relPath.c_str());
         return false;
     }
 
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, filePath.c_str(), L"rb") != 0 || !f) return false;
-    ConfigureLargeStdioBuf(f);
+    PackStreamHashCtx ctx;
+    ctx.f = f;
+    ctx.fileSize = fileSize;
+    ctx.cancelFlag = cancelFlag;
 
-    std::vector<uint8_t> buf(blockSize);
-    std::vector<DeltaPatchRun> runs;
+    mz_bool added = MZ_FALSE;
+    if (fileSize == 0) {
+        added = mz_zip_writer_add_mem(zip, relPath.c_str(), "", 0, MZ_BEST_SPEED);
+    } else {
+        added = mz_zip_writer_add_read_buf_callback(
+            zip, relPath.c_str(), &PackStreamReadAndHashCb, &ctx, fileSize,
+            nullptr, nullptr, 0, MZ_BEST_SPEED, nullptr, 0, nullptr, 0);
+    }
+    fclose(f);
+
+    if (ctx.cancelled) {
+        if (outCancelled != nullptr) *outCancelled = true;
+        return false;
+    }
+    if (!added || ctx.ioErr || ctx.total != fileSize) {
+        Logf("republicmp  [SAVE_DELTA] pack_error mz_zip_writer_add_read_buf_callback failed for [%s]", relPath.c_str());
+        return false;
+    }
+    outRecipe->op = DELTA_OP_FULL_FROM_ZIP;
+    outRecipe->expectedSize = ctx.total;
+    outRecipe->expectedCrc32 = ctx.crc;
+    outRecipe->expectedFnv64 = ctx.fnv;
+    ioStats->rawBytes += ctx.total;
+    ++ioStats->fullFiles;
+    return true;
+}
+
+static bool PackSmallFileWithBaseSinglePass(mz_zip_archive* zip, FILE* f, uint64_t knownSize,
+                                            const std::string& relPath,
+                                            const SaveDeltaFileEntry& baseEntry,
+                                            DeltaRecipeEntry* outRecipe, SaveDeltaStats* ioStats,
+                                            volatile bool* cancelFlag, bool* outCancelled)
+{
+    std::vector<uint8_t> fileBuf(static_cast<size_t>(knownSize));
+    uint64_t total = 0;
+    uint32_t crc = MZ_CRC32_INIT;
+    uint64_t fnv = kFnv64OffsetBasis;
+    while (total < knownSize) {
+        if (IsDeltaCancelled(cancelFlag)) {
+            if (outCancelled != nullptr) *outCancelled = true;
+            return false;
+        }
+        const size_t want = static_cast<size_t>(knownSize - total);
+        const size_t n = fread(fileBuf.data() + total, 1, want, f);
+        if (n == 0) break;
+        crc = static_cast<uint32_t>(mz_crc32(crc, fileBuf.data() + total, n));
+        fnv = UpdateFnv64(fnv, fileBuf.data() + total, n);
+        total += static_cast<uint64_t>(n);
+    }
+    if (ferror(f) != 0 || total != knownSize) {
+        Logf("republicmp  [SAVE_DELTA] pack_error hash failed for [%s]", relPath.c_str());
+        return false;
+    }
+    outRecipe->expectedSize = total;
+    outRecipe->expectedCrc32 = crc;
+    outRecipe->expectedFnv64 = fnv;
+    ioStats->rawBytes += total;
+    if (baseEntry.size == total && baseEntry.crc32 == crc && baseEntry.fnv64 == fnv) {
+        outRecipe->op = DELTA_OP_COPY_FULL;
+        ioStats->reusedBytes += total;
+        ++ioStats->skippedFiles;
+        return true;
+    }
+    outRecipe->op = DELTA_OP_FULL_FROM_ZIP;
+    const void* memPtr = fileBuf.empty() ? static_cast<const void*>("") : static_cast<const void*>(fileBuf.data());
+    if (!mz_zip_writer_add_mem(zip, relPath.c_str(), memPtr, fileBuf.size(), MZ_BEST_SPEED)) {
+        Logf("republicmp  [SAVE_DELTA] pack_error mz_zip_writer_add_mem failed for [%s]", relPath.c_str());
+        return false;
+    }
+    ++ioStats->fullFiles;
+    return true;
+}
+
+struct StagedPatchScanResult {
+    uint64_t total = 0;
+    uint32_t crc = MZ_CRC32_INIT;
+    uint64_t fnv = kFnv64OffsetBasis;
     uint64_t changedCount = 0;
     uint64_t totalBlocks = 0;
     uint64_t reusedBytes = 0;
-    uint64_t fileOffset = 0;
-    const uint64_t startStreamPos = *ioBlockStreamOffset;
-    uint64_t localStreamPos = startStreamPos;
-    bool abortedEarly = false;
-    bool writeErr = false;
+    uint64_t localStreamPos = 0;
+    bool patchAborted = false;
+    bool aborted80 = false;
     bool cancelled = false;
+    bool readErr = false;
     const char* abortReason = nullptr;
+    std::vector<DeltaPatchRun> runs;
+    std::vector<uint8_t> stagedDirty;
+};
 
+static void ScanLargeFileWithBaseSinglePass(FILE* f, const SaveDeltaFileEntry& baseEntry,
+                                            uint32_t blockSize, bool tryPatch,
+                                            uint64_t maxChangedAllowed, uint64_t startStreamPos,
+                                            volatile bool* cancelFlag, StagedPatchScanResult* out)
+{
+    std::vector<uint8_t> buf(blockSize);
+    out->localStreamPos = startStreamPos;
+    uint64_t fileOffset = 0;
     for (;;) {
         if (IsDeltaCancelled(cancelFlag)) {
-            cancelled = true;
-            break;
+            out->cancelled = true;
+            return;
         }
         const size_t n = fread(buf.data(), 1, blockSize, f);
         if (n == 0) break;
-        const size_t blkIdx = static_cast<size_t>(totalBlocks);
-        if (DoesBlockMatchBase(baseEntry, blockSize, blkIdx, buf.data(), n)) {
-            AppendMergedRun(runs, DELTA_SRC_BASE, fileOffset, static_cast<uint32_t>(n));
-            reusedBytes += static_cast<uint64_t>(n);
-        } else {
-            ++changedCount;
-            if (changedCount > maxChangedAllowed) {
-                abortedEarly = true;
-                abortReason = "exceeded_80pct";
-                if (outAborted80 != nullptr) *outAborted80 = true;
-                break;
+        out->total += static_cast<uint64_t>(n);
+        out->crc = static_cast<uint32_t>(mz_crc32(out->crc, buf.data(), n));
+        out->fnv = UpdateFnv64(out->fnv, buf.data(), n);
+
+        if (tryPatch && !out->patchAborted) {
+            const size_t blkIdx = static_cast<size_t>(out->totalBlocks);
+            if (DoesBlockMatchBase(baseEntry, blockSize, blkIdx, buf.data(), n)) {
+                AppendMergedRun(out->runs, DELTA_SRC_BASE, fileOffset, static_cast<uint32_t>(n));
+                out->reusedBytes += static_cast<uint64_t>(n);
+            } else {
+                ++out->changedCount;
+                if (out->changedCount > maxChangedAllowed) {
+                    out->patchAborted = true;
+                    out->aborted80 = true;
+                    out->abortReason = "exceeded_80pct";
+                } else if (out->localStreamPos > static_cast<uint64_t>(INT64_MAX) - static_cast<uint64_t>(n)) {
+                    out->patchAborted = true;
+                    out->abortReason = "int64_cap";
+                } else {
+                    out->stagedDirty.insert(out->stagedDirty.end(), buf.data(), buf.data() + n);
+                    AppendMergedRun(out->runs, DELTA_SRC_BLOCK_STREAM, out->localStreamPos, static_cast<uint32_t>(n));
+                    out->localStreamPos += static_cast<uint64_t>(n);
+                }
             }
-            if (localStreamPos > static_cast<uint64_t>(INT64_MAX) - static_cast<uint64_t>(n)) {
-                abortedEarly = true;
-                abortReason = "int64_cap";
-                break;
+            if (!out->patchAborted && out->runs.size() > kMaxFileBlocks) {
+                out->patchAborted = true;
+                out->abortReason = "max_runs";
             }
-            if (g_testBlockWriteFailOnce.exchange(false, std::memory_order_acq_rel)) {
-                const size_t partial = std::min<size_t>(n, 17u);
-                (void)fwrite(buf.data(), 1, partial, blockStreamFile);
-                writeErr = true;
-                abortReason = "write_err";
-                break;
+            if (out->patchAborted) {
+                std::vector<uint8_t>().swap(out->stagedDirty);
+                out->runs.clear();
             }
-            if (fwrite(buf.data(), 1, n, blockStreamFile) != n) {
-                writeErr = true;
-                abortReason = "write_err";
-                break;
-            }
-            AppendMergedRun(runs, DELTA_SRC_BLOCK_STREAM, localStreamPos, static_cast<uint32_t>(n));
-            localStreamPos += static_cast<uint64_t>(n);
-        }
-        if (runs.size() > kMaxFileBlocks) {
-            abortedEarly = true;
-            abortReason = "max_runs";
-            break;
         }
         fileOffset += static_cast<uint64_t>(n);
-        ++totalBlocks;
+        ++out->totalBlocks;
     }
-    const bool readErr = !cancelled && (ferror(f) != 0);
-    fclose(f);
-    if (readErr && !abortReason) abortReason = "read_err";
-
-    const bool ok = !cancelled && !abortedEarly && !readErr && !writeErr &&
-                    totalBlocks == expectedTotalBlocks && fileOffset == expectedFileSize &&
-                    reusedBytes > 0 && changedCount <= maxChangedAllowed &&
-                    !runs.empty() && runs.size() <= kMaxFileBlocks;
-    if (!ok) {
-        const bool needRollback = (localStreamPos != startStreamPos) || writeErr;
-        bool rollbackFailed = false;
-        if (needRollback && !RollbackBlockStream(blockStreamFile, startStreamPos)) {
-            rollbackFailed = true;
-            if (outFatalIoError != nullptr) *outFatalIoError = true;
-        }
-        if (writeErr && outFatalIoError != nullptr) {
-            *outFatalIoError = true;
-        }
-        if (cancelled) {
-            if (outCancelled != nullptr) *outCancelled = true;
-        } else {
-            const char* logReason = rollbackFailed ? "rollback_fail"
-                                  : (abortReason ? abortReason : "exceeded_80pct");
-            const bool isFatal = rollbackFailed || writeErr;
-            Logf("republicmp  [SAVE_DELTA] abort_file file=[%s] reason=%s changed=%llu/%llu maxChanged=%llu fatal=%d",
-                 relPath.c_str(), logReason,
-                 static_cast<unsigned long long>(changedCount),
-                 static_cast<unsigned long long>(expectedTotalBlocks),
-                 static_cast<unsigned long long>(maxChangedAllowed),
-                 isFatal ? 1 : 0);
-        }
-        return false;
-    }
-
-    *ioBlockStreamOffset = localStreamPos;
-    outRecipe->op = DELTA_OP_PATCH_BLOCKS;
-    outRecipe->runs = std::move(runs);
-    if (outReusedBytes) *outReusedBytes = reusedBytes;
-    return true;
+    out->readErr = (ferror(f) != 0);
 }
 
 static std::vector<uint8_t> SerializeRecipe(uint32_t blockSize, const std::vector<DeltaRecipeEntry>& entries)
@@ -889,6 +1005,25 @@ static bool PackColdFallback(const char* srcDir, const char* outZipPath, const c
     return ok;
 }
 
+static bool AddFallbackFullDeltaFile(mz_zip_archive* zip, FILE* f, const std::string& relPath,
+                                     uint64_t totalBytes, DeltaRecipeEntry* outRecipe,
+                                     SaveDeltaStats* ioStats)
+{
+    outRecipe->op = DELTA_OP_FULL_FROM_ZIP;
+    const bool seekOk = (_fseeki64(f, 0, SEEK_SET) == 0);
+    const mz_bool added = seekOk
+        ? mz_zip_writer_add_cfile(zip, relPath.c_str(), f, totalBytes, nullptr, nullptr, 0,
+                                  MZ_BEST_SPEED, nullptr, 0, nullptr, 0)
+        : MZ_FALSE;
+    fclose(f);
+    if (!added) {
+        Logf("republicmp  [SAVE_DELTA] pack_error mz_zip_writer_add_cfile failed for [%s]", relPath.c_str());
+        return false;
+    }
+    ++ioStats->fullFiles;
+    return true;
+}
+
 static bool PackOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile, uint64_t* ioBlockStreamOffset,
                              uint32_t blockSize, const fs::path& fullPath, const std::string& relPath,
                              const std::unordered_map<std::string, const SaveDeltaFileEntry*>& baseMap,
@@ -897,58 +1032,92 @@ static bool PackOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile, uint64_t* io
 {
     if (outCancelled != nullptr) *outCancelled = false;
     outRecipe->relPath = relPath;
-    if (!HashSingleFile(fullPath, blockSize, false,
-                        &outRecipe->expectedSize, &outRecipe->expectedCrc32, &outRecipe->expectedFnv64,
-                        nullptr, cancelFlag, outCancelled)) {
-        if (outCancelled == nullptr || !*outCancelled) {
-            Logf("republicmp  [SAVE_DELTA] pack_error hash failed for [%s]", relPath.c_str());
-        }
-        return false;
-    }
-    ioStats->rawBytes += outRecipe->expectedSize;
 
     const auto it = baseMap.find(relPath);
     const SaveDeltaFileEntry* baseEntry = (it != baseMap.end()) ? it->second : nullptr;
-    if (baseEntry && baseEntry->size == outRecipe->expectedSize &&
-        baseEntry->crc32 == outRecipe->expectedCrc32 && baseEntry->fnv64 == outRecipe->expectedFnv64) {
+    if (!baseEntry) {
+        return PackFileNoBaseSinglePass(zip, fullPath, relPath, outRecipe, ioStats, cancelFlag, outCancelled);
+    }
+
+    FILE* f = nullptr;
+    uint64_t knownSize = 0;
+    if (!OpenReadableDeltaFile(fullPath, &f, &knownSize)) {
+        Logf("republicmp  [SAVE_DELTA] pack_error hash failed for [%s]", relPath.c_str());
+        return false;
+    }
+    if (knownSize < SAVE_DELTA_BLOCK_THRESHOLD) {
+        const bool ok = PackSmallFileWithBaseSinglePass(zip, f, knownSize, relPath, *baseEntry,
+                                                        outRecipe, ioStats, cancelFlag, outCancelled);
+        fclose(f);
+        return ok;
+    }
+
+    uint64_t expectedTotalBlocks = 0;
+    uint64_t maxChangedAllowed = 0;
+    bool preGrowthAbort = false;
+    const bool tryPatch = (blocksFile != nullptr && ioBlockStreamOffset != nullptr) &&
+        CanAttemptBlockPatch(relPath, *baseEntry, knownSize, blockSize,
+                             &expectedTotalBlocks, &maxChangedAllowed, &preGrowthAbort);
+    if (preGrowthAbort) ++ioStats->aborts80;
+
+    StagedPatchScanResult scan;
+    ScanLargeFileWithBaseSinglePass(f, *baseEntry, blockSize, tryPatch, maxChangedAllowed,
+                                    ioBlockStreamOffset ? *ioBlockStreamOffset : 0ULL,
+                                    cancelFlag, &scan);
+    if (scan.cancelled) {
+        fclose(f);
+        if (outCancelled != nullptr) *outCancelled = true;
+        return false;
+    }
+    if (scan.readErr) {
+        fclose(f);
+        Logf("republicmp  [SAVE_DELTA] pack_error hash failed for [%s]", relPath.c_str());
+        return false;
+    }
+
+    outRecipe->expectedSize = scan.total;
+    outRecipe->expectedCrc32 = scan.crc;
+    outRecipe->expectedFnv64 = scan.fnv;
+    ioStats->rawBytes += scan.total;
+
+    if (baseEntry->size == scan.total && baseEntry->crc32 == scan.crc && baseEntry->fnv64 == scan.fnv) {
+        fclose(f);
         outRecipe->op = DELTA_OP_COPY_FULL;
-        ioStats->reusedBytes += outRecipe->expectedSize;
+        ioStats->reusedBytes += scan.total;
         ++ioStats->skippedFiles;
         return true;
     }
 
-    uint64_t reusedInFile = 0;
-    bool fatalIoErr = false;
-    bool aborted80 = false;
-    bool patchCancelled = false;
-    if (baseEntry && outRecipe->expectedSize >= SAVE_DELTA_BLOCK_THRESHOLD &&
-        TryBuildBlockPatchForFile(fullPath, relPath, *baseEntry, outRecipe->expectedSize, blockSize,
-                                  blocksFile, ioBlockStreamOffset, outRecipe, &reusedInFile,
-                                  &fatalIoErr, &aborted80, cancelFlag, &patchCancelled)) {
-        ioStats->reusedBytes += reusedInFile;
+    const bool patchValid = tryPatch && !scan.patchAborted &&
+        scan.totalBlocks == expectedTotalBlocks && scan.total == knownSize &&
+        scan.reusedBytes > 0 && scan.changedCount <= maxChangedAllowed &&
+        !scan.runs.empty() && scan.runs.size() <= kMaxFileBlocks;
+    if (patchValid) {
+        fclose(f);
+        if (!CommitStagedBlockPatch(blocksFile, relPath, scan.stagedDirty, scan.changedCount,
+                                    expectedTotalBlocks, maxChangedAllowed)) {
+            return false;
+        }
+        *ioBlockStreamOffset = scan.localStreamPos;
+        outRecipe->op = DELTA_OP_PATCH_BLOCKS;
+        outRecipe->runs = std::move(scan.runs);
+        ioStats->reusedBytes += scan.reusedBytes;
         ++ioStats->patchedFiles;
         return true;
     }
-    if (aborted80) ++ioStats->aborts80;
-    if (patchCancelled) {
-        if (outCancelled != nullptr) *outCancelled = true;
-        return false;
+
+    if (scan.aborted80) ++ioStats->aborts80;
+    if (tryPatch) {
+        LogDeltaAbortFile(relPath, scan.abortReason ? scan.abortReason : "exceeded_80pct",
+                          scan.changedCount, expectedTotalBlocks, maxChangedAllowed, false);
     }
-    if (fatalIoErr) return false;
     if (IsDeltaCancelled(cancelFlag)) {
+        fclose(f);
         if (outCancelled != nullptr) *outCancelled = true;
         return false;
     }
 
-    outRecipe->op = DELTA_OP_FULL_FROM_ZIP;
-    const std::string fullPathUtf8 = DeltaPathToUtf8(fullPath);
-    if (!mz_zip_writer_add_file(zip, relPath.c_str(), fullPathUtf8.c_str(),
-                                nullptr, 0, MZ_BEST_SPEED)) {
-        Logf("republicmp  [SAVE_DELTA] pack_error mz_zip_writer_add_file failed for [%s]", relPath.c_str());
-        return false;
-    }
-    ++ioStats->fullFiles;
-    return true;
+    return AddFallbackFullDeltaFile(zip, f, relPath, scan.total, outRecipe, ioStats);
 }
 
 bool SaveDelta_PackZip(const char* srcDir, const SaveDeltaManifest* clientManifest,
@@ -1172,6 +1341,42 @@ static void LogDeltaVerifyFail(const DeltaRecipeEntry& e, bool ioErr,
          static_cast<unsigned long long>(e.expectedFnv64));
 }
 
+struct ExtractStreamHashCtx {
+    FILE* dst = nullptr;
+    uint64_t total = 0;
+    uint32_t crc = MZ_CRC32_INIT;
+    uint64_t fnv = kFnv64OffsetBasis;
+    volatile bool* cancelFlag = nullptr;
+    bool cancelled = false;
+    bool writeErr = false;
+};
+
+static size_t ExtractToFileAndHashCb(void* opaque, mz_uint64 /*fileOfs*/, const void* buf, size_t n)
+{
+    auto* ctx = static_cast<ExtractStreamHashCtx*>(opaque);
+    if (!ctx || !ctx->dst) return 0;
+    if (IsDeltaCancelled(ctx->cancelFlag)) {
+        ctx->cancelled = true;
+        return 0;
+    }
+    if (n == 0) return 0;
+    if (fwrite(buf, 1, n, ctx->dst) != n) {
+        ctx->writeErr = true;
+        return 0;
+    }
+    const auto* bytes = static_cast<const uint8_t*>(buf);
+    ctx->total += static_cast<uint64_t>(n);
+    ctx->crc = static_cast<uint32_t>(mz_crc32(ctx->crc, bytes, n));
+    ctx->fnv = UpdateFnv64(ctx->fnv, bytes, n);
+    return n;
+}
+
+static void CleanupPartialTarget(const fs::path& dstPath)
+{
+    std::error_code rmEc;
+    fs::remove(dstPath, rmEc);
+}
+
 static bool ReconstructOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile,
                                     const fs::path& baseRoot, const fs::path& destRoot,
                                     const DeltaRecipeEntry& e, std::vector<uint8_t>& scratchBuf,
@@ -1199,22 +1404,27 @@ static bool ReconstructOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile,
             LogDeltaVerifyFail(e, true, st.m_uncomp_size, 0u, 0ULL);
             return false;
         }
-        const std::string dstPathUtf8 = DeltaPathToUtf8(dstPath);
-        if (!mz_zip_reader_extract_to_file(zip, static_cast<mz_uint>(fileIdx), dstPathUtf8.c_str(), 0)) {
+        FILE* dst = nullptr;
+        if (_wfopen_s(&dst, dstPath.c_str(), L"wb") != 0 || !dst) {
             LogDeltaVerifyFail(e, true, 0ULL, 0u, 0ULL);
             return false;
         }
-        uint64_t sz = 0, fnv = 0;
-        uint32_t crc = 0;
-        bool hashCancelled = false;
-        const bool hashOk = HashSingleFile(dstPath, SAVE_DELTA_BLOCK_SIZE, false,
-                                           &sz, &crc, &fnv, nullptr, cancelFlag, &hashCancelled);
-        if (hashCancelled) {
+        ConfigureLargeStdioBuf(dst);
+        ExtractStreamHashCtx ctx;
+        ctx.dst = dst;
+        ctx.cancelFlag = cancelFlag;
+        const mz_bool extractOk = mz_zip_reader_extract_to_callback(
+            zip, static_cast<mz_uint>(fileIdx), &ExtractToFileAndHashCb, &ctx, 0);
+        const bool closedOk = (fclose(dst) == 0);
+        if (ctx.cancelled) {
+            CleanupPartialTarget(dstPath);
             if (outCancelled != nullptr) *outCancelled = true;
             return false;
         }
-        if (!hashOk || sz != e.expectedSize || crc != e.expectedCrc32 || fnv != e.expectedFnv64) {
-            LogDeltaVerifyFail(e, !hashOk, sz, crc, fnv);
+        const bool ioErr = (!extractOk || ctx.writeErr || !closedOk);
+        if (ioErr || ctx.total != e.expectedSize || ctx.crc != e.expectedCrc32 || ctx.fnv != e.expectedFnv64) {
+            CleanupPartialTarget(dstPath);
+            LogDeltaVerifyFail(e, ioErr, ctx.total, ctx.crc, ctx.fnv);
             return false;
         }
         return true;
@@ -1280,10 +1490,12 @@ static bool ReconstructOneDeltaFile(mz_zip_archive* zip, FILE* blocksFile,
     fclose(srcBase);
     if (fclose(dst) != 0) ok = false;
     if (cancelled) {
+        CleanupPartialTarget(dstPath);
         if (outCancelled != nullptr) *outCancelled = true;
         return false;
     }
     if (!ok || total != e.expectedSize || crc != e.expectedCrc32 || fnv != e.expectedFnv64) {
+        CleanupPartialTarget(dstPath);
         LogDeltaVerifyFail(e, !ok, total, crc, fnv);
         return false;
     }

@@ -342,13 +342,21 @@ bool TwoStates_ApplyCameraView(const float pos[3], const float lookAt[3])
         // 3. Engine view matrix updates (0x8B1538 / 0x8B1528)
         typedef void (__fastcall* CalcViewFn)(void* cam, void* m1, void* m2);
         typedef void (__fastcall* CalcFinalFn)(void* cam);
-
-        CalcViewFn fnView = nullptr;
-        CalcFinalFn fnFinal = nullptr;
-        if (g_engine) {
-            fnView = (CalcViewFn)GetProcAddress(g_engine, "?CalculateView@C3D_CAMERA@@QEAAXPEAVC3DMATRIX@@0@Z");
-            fnFinal = (CalcFinalFn)GetProcAddress(g_engine, "?CalculateFinal@C3D_CAMERA@@QEAAXXZ");
+        static HMODULE     s_cachedEngineForCam = nullptr;
+        static CalcViewFn  s_cachedCalcViewFn   = nullptr;
+        static CalcFinalFn s_cachedCalcFinalFn  = nullptr;
+        if (g_engine != s_cachedEngineForCam) {
+            s_cachedEngineForCam = g_engine;
+            s_cachedCalcViewFn = g_engine
+                ? (CalcViewFn)GetProcAddress(g_engine, "?CalculateView@C3D_CAMERA@@QEAAXPEAVC3DMATRIX@@0@Z")
+                : nullptr;
+            s_cachedCalcFinalFn = g_engine
+                ? (CalcFinalFn)GetProcAddress(g_engine, "?CalculateFinal@C3D_CAMERA@@QEAAXXZ")
+                : nullptr;
         }
+
+        CalcViewFn fnView = s_cachedCalcViewFn;
+        CalcFinalFn fnFinal = s_cachedCalcFinalFn;
         if (!fnView && g_exeBase) {
             fnView = *(CalcViewFn*)(g_exeBase + 0x8B1538);
         }
@@ -679,25 +687,39 @@ void TwoStates_PingAtCursor()
                   "[MAP] Ping sent to partner: X=%.0f m, Z=%.0f m"), cx, cz);
 }
 
-static bool WorldToScreen(float wx, float wy, float wz, const ImVec2& displaySize, ImVec2* outScreen)
+static inline bool ProjectWorldPointWithMatrix(const float m[16], float wx, float wy, float wz,
+                                               const ImVec2& displaySize, ImVec2* outScreen)
 {
+    float clipX = wx * m[0] + wy * m[4] + wz * m[8]  + m[12];
+    float clipY = wx * m[1] + wy * m[5] + wz * m[9]  + m[13];
+    float clipW = wx * m[3] + wy * m[7] + wz * m[11] + m[15];
+    if (clipW > 0.5f && isfinite(clipW)) {
+        float invW = 1.0f / clipW;
+        float ndcX = clipX * invW;
+        float ndcY = clipY * invW;
+        if (ndcX >= -1.6f && ndcX <= 1.6f && ndcY >= -1.6f && ndcY <= 1.6f) {
+            outScreen->x = (ndcX * 0.5f + 0.5f) * displaySize.x;
+            outScreen->y = (0.5f - ndcY * 0.5f) * displaySize.y;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ReadCameraLookAndViewProj(float outLook[3], float outViewProj[16])
+{
+    if (!g_exeBase || !outViewProj) return false;
     bool ok = false;
     DiagLog_BeginSafeSeh();
     __try {
-        const float* m = (const float*)(g_exeBase + CAMERA_RVA + CAMERA_VIEWPROJ_OFFSET);
-        float clipX = wx * m[0] + wy * m[4] + wz * m[8]  + m[12];
-        float clipY = wx * m[1] + wy * m[5] + wz * m[9]  + m[13];
-        float clipW = wx * m[3] + wy * m[7] + wz * m[11] + m[15];
-        if (clipW > 0.5f && isfinite(clipW)) {
-            float invW = 1.0f / clipW;
-            float ndcX = clipX * invW;
-            float ndcY = clipY * invW;
-            if (ndcX >= -1.6f && ndcX <= 1.6f && ndcY >= -1.6f && ndcY <= 1.6f) {
-                outScreen->x = (ndcX * 0.5f + 0.5f) * displaySize.x;
-                outScreen->y = (0.5f - ndcY * 0.5f) * displaySize.y;
-                ok = true;
-            }
+        if (outLook) {
+            const float* l = (const float*)(g_exeBase + CAMERA_RVA + CAMERA_LOOKAT_OFFSET);
+            outLook[0] = l[0];
+            outLook[1] = l[1];
+            outLook[2] = l[2];
         }
+        memcpy(outViewProj, g_exeBase + CAMERA_RVA + CAMERA_VIEWPROJ_OFFSET, 16 * sizeof(float));
+        ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
@@ -1270,34 +1292,175 @@ static void __fastcall H_MinimapDrawButtons(BYTE* mm)
 // 3D World Borders, Partner Cursor, Map Ping & Toast ImGui Overlays
 // ---------------------------------------------------------------------------
 
-static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize)
+static constexpr int BORDER_GRID_POINTS = 81; // 4800m / 60m + 1 -> 3 * 81 = 243 cached terrain samples
+static constexpr float BORDER_GRID_STEP = 60.0f;
+static constexpr ULONGLONG BORDER_CACHE_TTL_MS = 1000;
+
+struct BorderHeightCache {
+    bool valid = false;
+    const BYTE* terrain = nullptr;
+    float zStart = 0.0f;
+    float borderHalfWidth = 0.0f;
+    ULONGLONG sampledMs = 0;
+    float yCenter[BORDER_GRID_POINTS] = {};
+    float yWest[BORDER_GRID_POINTS] = {};
+    float yEast[BORDER_GRID_POINTS] = {};
+};
+static BorderHeightCache g_borderHeightCache;
+static int g_borderSampleBatchCountForTest = 0;
+
+static BYTE* ReadTerrainObjForBorderCache(const BYTE* exeBase)
 {
-    float lx = 0.0f, ly = 0.0f, lz = 0.0f;
-    if (!TwoStates_GetCameraLookAt(&lx, &ly, &lz)) return;
+    if (!exeBase || !g_collisionTerrainHeight) return nullptr;
+    BYTE* terrain = nullptr;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE* engine = *(BYTE* const*)(exeBase + ENGINE_RVA);
+        BYTE* t = engine ? *(BYTE* const*)(engine + ENGINE_TERRAIN_OFFSET) : nullptr;
+        if (t && *(BYTE* const*)(t + 0x840) != nullptr) {
+            terrain = t;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        terrain = nullptr;
+    }
+    DiagLog_EndSafeSeh();
+    return terrain;
+}
+
+static void SampleBorderTerrainGridBatch(BYTE* terrain, float zStart, float borderHalfWidth,
+                                         float* outCenter, float* outWest, float* outEast)
+{
+    for (int i = 0; i < BORDER_GRID_POINTS; ++i) {
+        outCenter[i] = 20.0f;
+        outWest[i] = 20.0f;
+        outEast[i] = 20.0f;
+    }
+    if (!terrain || !g_collisionTerrainHeight) return;
+
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (int i = 0; i < BORDER_GRID_POINTS; ++i) {
+            const float z = zStart + static_cast<float>(i) * BORDER_GRID_STEP;
+            float p0[3] = { 0.0f, 0.0f, z };
+            float h0 = g_collisionTerrainHeight(terrain, p0);
+            if (isfinite(h0)) outCenter[i] = h0;
+
+            float p1[3] = { -borderHalfWidth, 0.0f, z };
+            float h1 = g_collisionTerrainHeight(terrain, p1);
+            if (isfinite(h1)) outWest[i] = h1;
+
+            float p2[3] = { borderHalfWidth, 0.0f, z };
+            float h2 = g_collisionTerrainHeight(terrain, p2);
+            if (isfinite(h2)) outEast[i] = h2;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static const BorderHeightCache* EnsureBorderHeightCache(float lz, float borderHalfWidth, ULONGLONG nowMs)
+{
+    if (!isfinite(lz)) lz = 0.0f;
+    if (!isfinite(borderHalfWidth) || borderHalfWidth < 0.0f) borderHalfWidth = 0.0f;
+    float rawZMin = lz - 2400.0f;
+    if (rawZMin < -14460.0f) rawZMin = -14460.0f;
+    float zStart = floorf(rawZMin / BORDER_GRID_STEP) * BORDER_GRID_STEP;
+    if (zStart < -14460.0f) zStart = -14460.0f;
+    if (zStart > 9660.0f)   zStart = 9660.0f;
+
+    BYTE* terrain = SaveSync_IsWorldLoaded() ? ReadTerrainObjForBorderCache(g_exeBase) : nullptr;
+    if (g_borderHeightCache.valid &&
+        g_borderHeightCache.terrain == terrain &&
+        g_borderHeightCache.zStart == zStart &&
+        g_borderHeightCache.borderHalfWidth == borderHalfWidth &&
+        nowMs >= g_borderHeightCache.sampledMs &&
+        (nowMs - g_borderHeightCache.sampledMs) < BORDER_CACHE_TTL_MS) {
+        return &g_borderHeightCache;
+    }
+
+    SampleBorderTerrainGridBatch(terrain, zStart, borderHalfWidth,
+                                 g_borderHeightCache.yCenter,
+                                 g_borderHeightCache.yWest,
+                                 g_borderHeightCache.yEast);
+    g_borderHeightCache.valid = true;
+    g_borderHeightCache.terrain = terrain;
+    g_borderHeightCache.zStart = zStart;
+    g_borderHeightCache.borderHalfWidth = borderHalfWidth;
+    g_borderHeightCache.sampledMs = nowMs;
+    ++g_borderSampleBatchCountForTest;
+    return &g_borderHeightCache;
+}
+
+void TwoStates_ResetBorderHeightCacheForTest()
+{
+    g_borderHeightCache = {};
+    g_borderSampleBatchCountForTest = 0;
+}
+
+int TwoStates_GetBorderHeightSampleBatchCountForTest()
+{
+    return g_borderSampleBatchCountForTest;
+}
+
+bool TwoStates_GetBorderHeightsCachedForTest(float lz, float borderHalfWidth, unsigned long long nowMs,
+                                             float* outCenter81)
+{
+    const BorderHeightCache* cache = EnsureBorderHeightCache(lz, borderHalfWidth, nowMs);
+    if (!cache || !cache->valid) return false;
+    if (outCenter81) {
+        memcpy(outCenter81, cache->yCenter, sizeof(cache->yCenter));
+    }
+    return true;
+}
+
+static float InterpolateBorderCenterHeight(const BorderHeightCache* cache, float lz)
+{
+    if (!cache || !cache->valid || !isfinite(lz) || !isfinite(cache->zStart)) {
+        return cache ? cache->yCenter[0] : 20.0f;
+    }
+    const float rel = (lz - cache->zStart) / BORDER_GRID_STEP;
+    if (!isfinite(rel) || rel <= 0.0f) return cache->yCenter[0];
+    if (rel >= static_cast<float>(BORDER_GRID_POINTS - 1)) return cache->yCenter[BORDER_GRID_POINTS - 1];
+    const int idx = static_cast<int>(rel);
+    const float frac = rel - static_cast<float>(idx);
+    return cache->yCenter[idx] * (1.0f - frac) + cache->yCenter[idx + 1] * frac;
+}
+
+float TwoStates_InterpolateBorderCenterHeightForTest(float lz, float borderHalfWidth, unsigned long long nowMs)
+{
+    const BorderHeightCache* cache = EnsureBorderHeightCache(lz, borderHalfWidth, nowMs);
+    return InterpolateBorderCenterHeight(cache, lz);
+}
+
+static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize, ULONGLONG nowMs)
+{
+    float lookAt[3] = {};
+    float viewProj[16] = {};
+    if (!ReadCameraLookAndViewProj(lookAt, viewProj)) return;
+    const float lx = lookAt[0];
+    const float lz = lookAt[2];
+    if (!isfinite(lx) || !isfinite(lz)) return;
     if (fabsf(lx) > (g_borderHalfWidth + 3800.0f)) return; // camera is far away from the X=0 border
 
-    float zMin = lz - 2400.0f;
-    float zMax = lz + 2400.0f;
-    if (zMin < -14500.0f) zMin = -14500.0f;
-    if (zMax >  14500.0f) zMax =  14500.0f;
-    const float step = 60.0f;
+    const BorderHeightCache* cache = EnsureBorderHeightCache(lz, g_borderHalfWidth, nowMs);
 
-    // 1. Center state border line X = 0.0f
+    // 1. Center state border line X = 0.0f (all projections use the snapshotted viewProj, 0 per-point SEH)
     ImVec2 prevPt;
     bool havePrev = false;
-    for (float z = zMin; z <= zMax; z += step) {
-        float y = SampleTerrainHeight(0.0f, z) + 2.5f;
+    for (int i = 0; i < BORDER_GRID_POINTS; ++i) {
+        const float z = cache->zStart + static_cast<float>(i) * BORDER_GRID_STEP;
+        const float y = cache->yCenter[i] + 2.5f;
         ImVec2 pt;
-        if (WorldToScreen(0.0f, y, z, displaySize, &pt)) {
+        if (ProjectWorldPointWithMatrix(viewProj, 0.0f, y, z, displaySize, &pt)) {
             if (havePrev) {
                 dl->AddLine(prevPt, pt, IM_COL32(255, 70, 50, 225), 3.5f);
                 dl->AddLine(prevPt, pt, IM_COL32(255, 220, 90, 180), 1.5f);
             }
             // Draw vertical border post every 240m
-            int zIdx = (int)roundf(z / 60.0f);
+            int zIdx = (int)roundf(z / BORDER_GRID_STEP);
             if ((zIdx % 4) == 0) {
                 ImVec2 topPt;
-                if (WorldToScreen(0.0f, y + 18.0f, z, displaySize, &topPt)) {
+                if (ProjectWorldPointWithMatrix(viewProj, 0.0f, y + 18.0f, z, displaySize, &topPt)) {
                     dl->AddLine(pt, topPt, IM_COL32(255, 215, 70, 210), 2.2f);
                     dl->AddCircleFilled(topPt, 4.0f, IM_COL32(255, 65, 50, 240));
                 }
@@ -1310,16 +1473,18 @@ static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize)
     }
 
     // 2. Shared border zone lines X = -g_borderHalfWidth and X = +g_borderHalfWidth
-    float edges[2] = { -g_borderHalfWidth, g_borderHalfWidth };
-    ImU32 edgeCols[2] = { IM_COL32(80, 190, 255, 175), IM_COL32(255, 170, 70, 175) };
+    const float edges[2] = { -g_borderHalfWidth, g_borderHalfWidth };
+    const ImU32 edgeCols[2] = { IM_COL32(80, 190, 255, 175), IM_COL32(255, 170, 70, 175) };
+    const float* sideHeights[2] = { cache->yWest, cache->yEast };
     for (int side = 0; side < 2; ++side) {
-        float bx = edges[side];
+        const float bx = edges[side];
+        const float* heights = sideHeights[side];
         havePrev = false;
-        int seg = 0;
-        for (float z = zMin; z <= zMax; z += step, ++seg) {
-            float y = SampleTerrainHeight(bx, z) + 2.0f;
+        for (int seg = 0; seg < BORDER_GRID_POINTS; ++seg) {
+            const float z = cache->zStart + static_cast<float>(seg) * BORDER_GRID_STEP;
+            const float y = heights[seg] + 2.0f;
             ImVec2 pt;
-            if (WorldToScreen(bx, y, z, displaySize, &pt)) {
+            if (ProjectWorldPointWithMatrix(viewProj, bx, y, z, displaySize, &pt)) {
                 if (havePrev && (seg & 1) == 0) {
                     dl->AddLine(prevPt, pt, edgeCols[side], 2.0f);
                 }
@@ -1332,9 +1497,9 @@ static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize)
     }
 
     // 3. Single clean 3D badge on the main border (no side badges that collide when zoomed out)
-    float labelY = SampleTerrainHeight(0.0f, lz) + 24.0f;
+    const float labelY = InterpolateBorderCenterHeight(cache, lz) + 24.0f;
     ImVec2 centerScreen;
-    if (WorldToScreen(0.0f, labelY, lz, displaySize, &centerScreen)) {
+    if (ProjectWorldPointWithMatrix(viewProj, 0.0f, labelY, lz, displaySize, &centerScreen)) {
         Draw3DTextBadge(dl, centerScreen,
                         Tr("<< ЗАПАДНАЯ ССР  |  ГРАНИЦА  |  ВОСТОЧНАЯ ССР >>",
                            "<< WEST SSR  |  BORDER  |  EAST SSR >>"),
@@ -1345,6 +1510,8 @@ static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize)
 static void DrawPartnerCursorAndPing(ImDrawList* dl, const ImVec2& displaySize)
 {
     ULONGLONG now = GetTickCount64();
+    float viewProj[16] = {};
+    if (!ReadCameraLookAndViewProj(nullptr, viewProj)) return;
 
     // Draw local 3D Map Ping beacon (visible for 20 seconds)
     if (g_localPingActive && now - g_localPingSentMs < PING_LIFETIME_MS) {
@@ -1353,10 +1520,10 @@ static void DrawPartnerCursorAndPing(ImDrawList* dl, const ImVec2& displaySize)
         float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
         float py = g_localPingY > 1.0f ? g_localPingY : SampleTerrainHeight(g_localPingX, g_localPingZ);
         ImVec2 basePt, beamTopPt;
-        if (WorldToScreen(g_localPingX, py + 1.0f, g_localPingZ, displaySize, &basePt)) {
+        if (ProjectWorldPointWithMatrix(viewProj, g_localPingX, py + 1.0f, g_localPingZ, displaySize, &basePt)) {
             dl->AddCircle(basePt, 12.0f + pulse * 14.0f, IM_COL32(95, 240, 125, 225), 32, 2.5f);
             dl->AddCircleFilled(basePt, 6.0f, IM_COL32(60, 225, 95, 245));
-            if (WorldToScreen(g_localPingX, py + 55.0f, g_localPingZ, displaySize, &beamTopPt)) {
+            if (ProjectWorldPointWithMatrix(viewProj, g_localPingX, py + 55.0f, g_localPingZ, displaySize, &beamTopPt)) {
                 dl->AddLine(basePt, beamTopPt, IM_COL32(95, 240, 125, 210), 3.0f);
                 char pingText[128];
                 _snprintf_s(pingText, sizeof(pingText), _TRUNCATE,
@@ -1395,10 +1562,10 @@ static void DrawPartnerCursorAndPing(ImDrawList* dl, const ImVec2& displaySize)
     if (now - pc.lastUpdateMs < 10000 && (fabsf(pc.x) > 0.01f || fabsf(pc.z) > 0.01f)) {
         float wy = pc.y > 1.0f ? pc.y : SampleTerrainHeight(pc.x, pc.z);
         ImVec2 curPt, topPt;
-        if (WorldToScreen(pc.x, wy + 1.5f, pc.z, displaySize, &curPt)) {
+        if (ProjectWorldPointWithMatrix(viewProj, pc.x, wy + 1.5f, pc.z, displaySize, &curPt)) {
             dl->AddCircleFilled(curPt, 6.0f, IM_COL32(60, 215, 255, 230));
             dl->AddCircle(curPt, 13.0f, IM_COL32(60, 215, 255, 180), 24, 2.0f);
-            if (WorldToScreen(pc.x, wy + 16.0f, pc.z, displaySize, &topPt)) {
+            if (ProjectWorldPointWithMatrix(viewProj, pc.x, wy + 16.0f, pc.z, displaySize, &topPt)) {
                 dl->AddLine(curPt, topPt, IM_COL32(60, 215, 255, 200), 2.0f);
                 Draw3DTextBadge(dl, ImVec2(topPt.x, topPt.y - 12.0f), partnerLabel,
                                 IM_COL32(15, 28, 38, 215), IM_COL32(60, 215, 255, 230), IM_COL32(180, 240, 255, 255));
@@ -1413,10 +1580,10 @@ static void DrawPartnerCursorAndPing(ImDrawList* dl, const ImVec2& displaySize)
         float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
         float py = pc.pingY > 1.0f ? pc.pingY : SampleTerrainHeight(pc.pingX, pc.pingZ);
         ImVec2 basePt, beamTopPt;
-        if (WorldToScreen(pc.pingX, py + 1.0f, pc.pingZ, displaySize, &basePt)) {
+        if (ProjectWorldPointWithMatrix(viewProj, pc.pingX, py + 1.0f, pc.pingZ, displaySize, &basePt)) {
             dl->AddCircle(basePt, 14.0f + pulse * 18.0f, IM_COL32(255, 215, 50, 230), 32, 3.0f);
             dl->AddCircleFilled(basePt, 7.0f, IM_COL32(255, 90, 40, 245));
-            if (WorldToScreen(pc.pingX, py + 65.0f, pc.pingZ, displaySize, &beamTopPt)) {
+            if (ProjectWorldPointWithMatrix(viewProj, pc.pingX, py + 65.0f, pc.pingZ, displaySize, &beamTopPt)) {
                 dl->AddLine(basePt, beamTopPt, IM_COL32(255, 220, 60, 220), 3.5f);
                 char pingText[128];
                 _snprintf_s(pingText, sizeof(pingText), _TRUNCATE,
@@ -1560,7 +1727,7 @@ void TwoStates_DrawOverlay()
 
         // Draw 3D border lines whenever world is loaded & Two States mode is active & g_show3DBorder is true
         if (worldLoaded && !inOrbitView && g_show3DBorder && TwoStates_IsActive()) {
-            Draw3DBorderLines(bg, displaySize);
+            Draw3DBorderLines(bg, displaySize, now);
         }
 
         // Draw 3D partner cursor and map ping beacon (local + partner, 20s lifetime).

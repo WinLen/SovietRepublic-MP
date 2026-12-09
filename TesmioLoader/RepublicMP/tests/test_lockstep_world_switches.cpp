@@ -5925,3 +5925,242 @@ bool Test_V1823_RailBlockLifetimeAndNetworksDeterminism()
 
     return true;
 }
+
+namespace {
+
+static void (*g_capturedRailUnregAll)(__int64) = nullptr;
+static void (*g_capturedRailDtor)(__int64) = nullptr;
+static int g_mockOrigRailBlockCalls = 0;
+
+static void MockOrigRailBlockFn(__int64 /*blk*/)
+{
+    ++g_mockOrigRailBlockCalls;
+}
+
+static int MockInstallRoadSyncHooksCapture(void* target, void* detour, void** outOrig,
+                                           const unsigned char* /*expect*/, size_t /*len*/, const char* /*name*/)
+{
+    if (target == g_mockExeBuffer + RVA_RAIL_BLOCK_UNREGISTER_ALL) {
+        g_capturedRailUnregAll = reinterpret_cast<void (*)(__int64)>(detour);
+        if (outOrig) *outOrig = reinterpret_cast<void*>(&MockOrigRailBlockFn);
+        return 1;
+    }
+    if (target == g_mockExeBuffer + RVA_RAIL_BLOCK_DTOR) {
+        g_capturedRailDtor = reinterpret_cast<void (*)(__int64)>(detour);
+        if (outOrig) *outOrig = reinterpret_cast<void*>(&MockOrigRailBlockFn);
+        return 1;
+    }
+    if (target == g_mockExeBuffer + RVA_RAIL_BLOCK_UNREGISTER_VEH) {
+        if (outOrig) *outOrig = reinterpret_cast<void*>(&MockOrigRailBlockFn);
+        return 1;
+    }
+    return 0;
+}
+
+} // namespace
+
+static bool SubTest_Perf_CommandsSboSkipAndToolMemo()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+
+    double initRub[2] = { 100000.0, 100000.0 };
+    double initUsd[2] = { 50000.0, 50000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    Commands_SetSession(COMMANDS_HOST);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. 128 B SBO inline commands (0 B empty, 24 B LsStateTransfer, 84 B LsLoanCommand) vs >128 B heap command (148 B TestRenameMsg)
+    // Also set WORLD_PENDING_CITY_DEL_OFFSET to a poisoned unaligned vector to prove non-deleting kinds skip deferred-delete span reads.
+    *reinterpret_cast<uintptr_t*>(world + WORLD_PENDING_CITY_DEL_OFFSET) = 0x11111111ull;
+    *reinterpret_cast<uintptr_t*>(world + WORLD_PENDING_CITY_DEL_OFFSET + 8u) = 0x22222222ull;
+
+    std::vector<SovietLoan> loanCapBuf(4);
+    *reinterpret_cast<SovietLoan**>(world + WORLD_LOANS_OFFSET + 0x00u) = loanCapBuf.data();
+    *reinterpret_cast<SovietLoan**>(world + WORLD_LOANS_OFFSET + 0x08u) = loanCapBuf.data();
+    *reinterpret_cast<SovietLoan**>(world + WORLD_LOANS_OFFSET + 0x10u) = loanCapBuf.data() + loanCapBuf.size();
+    *reinterpret_cast<int32_t*>(world + WORLD_LOAN_SELECTED_OFFSET) = -1;
+
+    Commands_Submit(LS_CMD_STATE_TRANSFER, nullptr, 0u); // 0 B edge case (refused safely by Dispatch)
+    LsStateTransfer tr = { 1, 2, 10000.0, 2000.0 };
+    static_assert(sizeof(tr) <= 128u, "LsStateTransfer must fit inside 128B CommandData SBO");
+    Commands_Submit(LS_CMD_STATE_TRANSFER, &tr, sizeof(tr));
+
+    LsLoanCommand loanCmd = {};
+    loanCmd.op = LOAN_OP_BORROW;
+    loanCmd.ownerSubType = 0;
+    loanCmd.loan.yearInterestRate = 5.0f;
+    loanCmd.loan.loanType = LOAN_CURRENCY_RUB;
+    loanCmd.loan.loanSubType = 1;
+    loanCmd.loan.remainingPrincipal = 25000.0f;
+    loanCmd.loan.initialPrincipal = 25000.0f;
+    loanCmd.loan.daysRemaining = 365;
+    loanCmd.loan.initialDays = 365;
+    loanCmd.dRub = 25000.0;
+    static_assert(sizeof(loanCmd) <= 128u, "LsLoanCommand must fit inside 128B CommandData SBO");
+    Commands_Submit(LS_CMD_LOAN, &loanCmd, sizeof(loanCmd));
+
+    // > 128 B heap path via TestRenameMsg (148 bytes) targeting a valid building in world
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(bld.data()) = 1;
+    std::vector<BYTE*> blds = { bld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, blds);
+    TestRenameMsg ren = {};
+    ren.magic = 0x52454E31u; // RENAME_MAGIC
+    ren.kind = 1u;           // building
+    ren.index = 0u;
+    ren.check = 1u;
+    ren.chars = 4u;
+    ren.text[0] = L'T'; ren.text[1] = L'e'; ren.text[2] = L's'; ren.text[3] = L't';
+    static_assert(sizeof(ren) > 128u, "TestRenameMsg must exercise heap fallback > 128B");
+    Commands_Submit(LS_CMD_RENAME, &ren, sizeof(ren));
+
+    TEST_CHECK(Commands_Due(1));
+    Commands_Boundary(1);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), 115000.0, 1e-3);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(2), 110000.0, 1e-3);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+
+    // 1b. TsmSmallByteBuf<128> move ctor & move-assign must zero moved-from size cleanly (inline & heap)
+    for (size_t sz : { size_t(32u), size_t(256u) }) {
+        std::vector<BYTE> payload(sz);
+        for (size_t k = 0; k < sz; ++k) payload[k] = static_cast<BYTE>((k * 17u + 3u) & 0xFFu);
+        TsmSmallByteBuf<128u, size_t> srcBuf;
+        TEST_CHECK(srcBuf.AssignTwo(payload.data(), sz));
+        TEST_CHECK(srcBuf.IsInline() == (sz <= 128u));
+        const TsmSmallByteBuf<128u, size_t>* pSrc = &srcBuf;
+        TsmSmallByteBuf<128u, size_t> mvCtor(std::move(srcBuf));
+        TEST_CHECK(pSrc->Empty() && mvCtor.Size() == sz);
+        TEST_CHECK(memcmp(mvCtor.Data(), payload.data(), sz) == 0);
+        const TsmSmallByteBuf<128u, size_t>* pMvCtor = &mvCtor;
+        TsmSmallByteBuf<128u, size_t> mvAssign;
+        mvAssign = std::move(mvCtor);
+        TEST_CHECK(pMvCtor->Empty() && mvAssign.Size() == sz);
+        TEST_CHECK(memcmp(mvAssign.Data(), payload.data(), sz) == 0);
+    }
+
+    // 2. PutAwayUncarriedTool memoization: allowed tool kept across repeated calls, blocked tool cleared, allowed tool kept again
+    Commands_ProbeRun(0, true);
+    char allowedTool[32] = "water_square";
+    char blockedTool[32] = "area_copy";
+    *reinterpret_cast<__int64*>(world + 0xD4C8u) = reinterpret_cast<__int64>(allowedTool);
+    for (int i = 0; i < 8; ++i) {
+        Commands_PutAwayUncarriedToolForTest();
+        TEST_CHECK(*reinterpret_cast<__int64*>(world + 0xD4C8u) == reinterpret_cast<__int64>(allowedTool));
+    }
+    *reinterpret_cast<__int64*>(world + 0xD4C8u) = reinterpret_cast<__int64>(blockedTool);
+    Commands_PutAwayUncarriedToolForTest();
+    TEST_CHECK(*reinterpret_cast<__int64*>(world + 0xD4C8u) == 0);
+
+    *reinterpret_cast<__int64*>(world + 0xD4C8u) = reinterpret_cast<__int64>(allowedTool);
+    Commands_PutAwayUncarriedToolForTest();
+    TEST_CHECK(*reinterpret_cast<__int64*>(world + 0xD4C8u) == reinterpret_cast<__int64>(allowedTool));
+
+    Commands_ProbeEnd(nullptr, nullptr);
+    Commands_SetSession(COMMANDS_OFF);
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Perf_RoadSyncLoadGuardMemmoveAndEmptyQueue()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    RoadSync_ResetRailBlockStatsForTest();
+
+    // 1. Stuck-callback 5-slot EraseSubblockSlotZero memmove parity (ASan bounds verified)
+    std::vector<BYTE> blk(0x200u, 0u);
+    const __int64 blkPtr = reinterpret_cast<__int64>(blk.data());
+    std::vector<BYTE> sub(RAIL_SUBBLOCK_STRIDE, 0u);
+    *reinterpret_cast<BYTE**>(blk.data() + RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF) = sub.data();
+    *reinterpret_cast<BYTE**>(blk.data() + RAIL_BLOCK_SUBBLOCKS_END_OFF) = sub.data() + sub.size();
+
+    std::vector<BYTE> vehPool(5u * 0x1500u, 0u);
+    std::vector<BYTE> slotBuf(5u * 16u, 0u);
+    __int64 worldVehs[5] = {};
+    for (size_t i = 0; i < 5u; ++i) {
+        BYTE* v = vehPool.data() + i * 0x1500u;
+        *reinterpret_cast<__int64*>(v + VEH_RAIL_BLOCK_PREV_OFFSET) = blkPtr;
+        *reinterpret_cast<__int64*>(v + VEH_RAIL_BLOCK_CUR_OFFSET) = blkPtr;
+        *reinterpret_cast<float*>(v + VEH_RAIL_BLOCK_FLOAT_OFFSET) = 15.0f;
+        *reinterpret_cast<__int64*>(slotBuf.data() + i * 16u) = reinterpret_cast<__int64>(v);
+        worldVehs[i] = reinterpret_cast<__int64>(v);
+    }
+    *reinterpret_cast<BYTE**>(sub.data() + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF) = slotBuf.data();
+    *reinterpret_cast<BYTE**>(sub.data() + RAIL_SUBBLOCK_VEH_REFS_END_OFF) = slotBuf.data() + slotBuf.size();
+
+    g_v1823UnregSubblockVec = &slotBuf;
+    g_v1823UnregSubblockPtr = sub.data();
+    g_v1823StuckUnregisterCallback = true;
+    TEST_CHECK(RoadSync_UnregisterAllRailBlockSafeForTest(blkPtr, worldVehs, 5u, &MockEngineUnregisterVehFromSubblock));
+    TEST_CHECK(*reinterpret_cast<BYTE**>(sub.data() + RAIL_SUBBLOCK_VEH_REFS_END_OFF) == slotBuf.data());
+    for (size_t i = 0; i < 5u; ++i) {
+        const BYTE* v = vehPool.data() + i * 0x1500u;
+        TEST_CHECK(*reinterpret_cast<const __int64*>(v + VEH_RAIL_BLOCK_CUR_OFFSET) == 0);
+        TEST_CHECK(*reinterpret_cast<const __int64*>(v + VEH_RAIL_BLOCK_PREV_OFFSET) == 0);
+    }
+    g_v1823UnregSubblockVec = nullptr;
+    g_v1823UnregSubblockPtr = nullptr;
+    g_v1823StuckUnregisterCallback = false;
+
+    // 2. HookedRailBlockUnregisterAll / HookedRailBlockDtor bypass scrub during SaveSync_IsWorldLoadInProgress()
+    g_capturedRailUnregAll = nullptr;
+    g_capturedRailDtor = nullptr;
+    g_mockOrigRailBlockCalls = 0;
+    TsmHost capHost = g_mockHost;
+    capHost.installInlineHook = &MockInstallRoadSyncHooksCapture;
+    RoadSync_Bind(&capHost);
+    (void)RoadSync_InstallPlanStartHooks();
+    RoadSync_Bind(&g_mockHost);
+
+    if (g_capturedRailUnregAll && g_capturedRailDtor) {
+        BYTE* world = g_mockExeBuffer + WORLD_RVA;
+        BYTE* v0 = vehPool.data();
+        *reinterpret_cast<__int64*>(v0 + VEH_RAIL_BLOCK_CUR_OFFSET) = blkPtr;
+        *reinterpret_cast<__int64*>(v0 + VEH_RAIL_BLOCK_PREV_OFFSET) = blkPtr;
+        std::vector<BYTE*> wv = { v0 };
+        WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, wv);
+
+        const RoadSyncRailBlockStats statsBefore = RoadSync_GetRailBlockStatsForTest();
+        SaveSync_SetTestWorldLoadInProgress(true);
+        g_capturedRailUnregAll(blkPtr);
+        g_capturedRailDtor(blkPtr);
+        SaveSync_SetTestWorldLoadInProgress(false);
+
+        const RoadSyncRailBlockStats statsDuringLoad = RoadSync_GetRailBlockStatsForTest();
+        TEST_CHECK(statsDuringLoad.unregisterAllCalls == statsBefore.unregisterAllCalls);
+        TEST_CHECK(statsDuringLoad.dtorScrubs == statsBefore.dtorScrubs);
+        TEST_CHECK(*reinterpret_cast<const __int64*>(v0 + VEH_RAIL_BLOCK_CUR_OFFSET) == blkPtr);
+        TEST_CHECK(g_mockOrigRailBlockCalls == 2);
+
+        // Once world load clears, hooks resume scrubbing VEH+0x710
+        g_capturedRailUnregAll(blkPtr);
+        const RoadSyncRailBlockStats statsAfter = RoadSync_GetRailBlockStatsForTest();
+        TEST_CHECK(statsAfter.unregisterAllCalls == statsBefore.unregisterAllCalls + 1L);
+        TEST_CHECK(*reinterpret_cast<const __int64*>(v0 + VEH_RAIL_BLOCK_CUR_OFFSET) == 0);
+    }
+
+    // 3. RoadSync_Tick fast-path with empty atomic pending/capture queues
+    RoadSync_Reset();
+    for (int i = 0; i < 20; ++i) {
+        RoadSync_Tick();
+    }
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+bool Test_Perf_CommandsSboMemoAndRoadSyncAtomicQueue()
+{
+    printf("    [Perf Commands-1: 128B SBO vs >128B heap, non-deleting skip & PutAwayUncarriedTool memo] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_CommandsSboSkipAndToolMemo()) return false;
+
+    printf("    [Perf RoadSync-1: RailBlock load guard, 5-slot memmove & atomic empty-queue fast-path] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_RoadSyncLoadGuardMemmoveAndEmptyQueue()) return false;
+
+    return true;
+}

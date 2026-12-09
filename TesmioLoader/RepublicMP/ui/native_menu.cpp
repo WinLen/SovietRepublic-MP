@@ -2001,153 +2001,181 @@ bool NativeMenu_Install(void)
     return true;
 }
 
-static void TickTestbedAutomation(bool worldLoaded, int screenId, ImVec2 displaySize)
+static bool g_showAutoJoinWaitBadge = false;
+static bool g_autoJoinPendingFlag = false;
+
+struct TestbedAutoState {
+    bool flagsChecked = false;
+    bool hostMode = false;
+    int  targetSpeed = 1;
+    bool hostPending = false;
+    bool unpausePending = false;
+    int  inGameFrames = 0;
+    bool joinLan = false;
+    bool lanScanStarted = false;
+    int  lanProbeCooldown = 0;
+    int  menuReadyFrames = 0;
+};
+static TestbedAutoState g_testbedAuto;
+
+static void InitTestbedAutoFlagsOnce(TestbedAutoState& st)
 {
-    static bool s_autoFlagsChecked = false;
-    static bool s_autoHostMode = false;
-    static int  s_autoTargetSpeed = 1;
-    static bool s_autoHostPending = false;
-    static bool s_autoUnpausePending = false;
-    static int  s_autoInGameFrames = 0;
-    static bool s_autoJoinPending = false;
-    static bool s_autoJoinLan = false;
-    static bool s_lanScanStarted = false;
-    static int  s_lanProbeCooldown = 0;
-    static int  s_menuReadyFrames = 0;
-    if (!s_autoFlagsChecked) {
-        s_autoFlagsChecked = true;
-        char envBuf[32] = {};
-        const char* cmdLine = GetCommandLineA();
-        if ((GetEnvironmentVariableA("REPUBLICMP_AUTO_HOST", envBuf, sizeof(envBuf)) > 0 && envBuf[0] == '1') ||
-            (cmdLine && strstr(cmdLine, "--mp-autohost") != nullptr)) {
-            char speedEnv[32] = {};
-            if (GetEnvironmentVariableA("REPUBLICMP_AUTO_SPEED", speedEnv, sizeof(speedEnv)) > 0 && speedEnv[0] == '2') {
-                s_autoTargetSpeed = 2;
-            }
-            char modeEnv[32] = {};
-            if (GetEnvironmentVariableA("REPUBLICMP_AUTO_MODE", modeEnv, sizeof(modeEnv)) > 0) {
-                if (modeEnv[0] == '0') TwoStates_SetMode(COOP_MODE_ONE_STATE);
-                else if (modeEnv[0] == '1') TwoStates_SetMode(COOP_MODE_TWO_STATES);
-            }
-            s_autoHostMode = true;
-            s_autoHostPending = true;
-            s_autoUnpausePending = true;
-            DiagLog_Printf("UI", "Dual-Window Testbed: REPUBLICMP_AUTO_HOST=1 active (targetSpeed=%d, will auto-load & host from Main Menu)",
-                           s_autoTargetSpeed);
+    if (st.flagsChecked) return;
+    st.flagsChecked = true;
+    char envBuf[32] = {};
+    const char* cmdLine = GetCommandLineA();
+    if ((GetEnvironmentVariableA("REPUBLICMP_AUTO_HOST", envBuf, sizeof(envBuf)) > 0 && envBuf[0] == '1') ||
+        (cmdLine && strstr(cmdLine, "--mp-autohost") != nullptr)) {
+        char speedEnv[32] = {};
+        if (GetEnvironmentVariableA("REPUBLICMP_AUTO_SPEED", speedEnv, sizeof(speedEnv)) > 0 && speedEnv[0] == '2') {
+            st.targetSpeed = 2;
         }
-        envBuf[0] = '\0';
-        if ((GetEnvironmentVariableA("REPUBLICMP_AUTO_JOIN", envBuf, sizeof(envBuf)) > 0 && envBuf[0] != '0') ||
-            (cmdLine && strstr(cmdLine, "--mp-autojoin") != nullptr)) {
-            s_autoJoinPending = true;
-            s_autoJoinLan = (_stricmp(envBuf, "LAN") == 0);
-            DiagLog_Printf("UI", "Dual-Window Testbed: REPUBLICMP_AUTO_JOIN=%s active (will auto-join %s when Host opens)",
-                           s_autoJoinLan ? "LAN" : "1", s_autoJoinLan ? "via UDP LAN discovery" : "127.0.0.1");
+        char modeEnv[32] = {};
+        if (GetEnvironmentVariableA("REPUBLICMP_AUTO_MODE", modeEnv, sizeof(modeEnv)) > 0) {
+            if (modeEnv[0] == '0') TwoStates_SetMode(COOP_MODE_ONE_STATE);
+            else if (modeEnv[0] == '1') TwoStates_SetMode(COOP_MODE_TWO_STATES);
+        }
+        st.hostMode = true;
+        st.hostPending = true;
+        st.unpausePending = true;
+        DiagLog_Printf("UI", "Dual-Window Testbed: REPUBLICMP_AUTO_HOST=1 active (targetSpeed=%d, will auto-load & host from Main Menu)",
+                       st.targetSpeed);
+    }
+    envBuf[0] = '\0';
+    if ((GetEnvironmentVariableA("REPUBLICMP_AUTO_JOIN", envBuf, sizeof(envBuf)) > 0 && envBuf[0] != '0') ||
+        (cmdLine && strstr(cmdLine, "--mp-autojoin") != nullptr)) {
+        g_autoJoinPendingFlag = true;
+        st.joinLan = (_stricmp(envBuf, "LAN") == 0);
+        DiagLog_Printf("UI", "Dual-Window Testbed: REPUBLICMP_AUTO_JOIN=%s active (will auto-join %s when Host opens)",
+                       st.joinLan ? "LAN" : "1", st.joinLan ? "via UDP LAN discovery" : "127.0.0.1");
+    }
+}
+
+static void TickAutoHostUnpause(TestbedAutoState& st, bool worldLoaded)
+{
+    if (!st.hostMode) return;
+    if (!worldLoaded || SaveSync_GetState() != SESSION_HOST_IN_GAME) {
+        st.unpausePending = true;
+        st.inGameFrames = 0;
+        return;
+    }
+    if (!st.unpausePending || ++st.inGameFrames < 30) return;
+    st.unpausePending = false;
+    bool paused = false;
+    int speed = 1;
+    Determinism_SessionSpeed(&paused, &speed);
+    if (paused || speed != st.targetSpeed) {
+        DiagLog_Printf("UI", "Dual-Window Testbed: both instances in game -> auto-resuming Lockstep simulation at Speed %d",
+                       st.targetSpeed);
+        Determinism_RequestSpeed(st.targetSpeed);
+    }
+}
+
+static bool TryAutoJoinLanHost(TestbedAutoState& st)
+{
+    if (!st.lanScanStarted) {
+        st.lanScanStarted = true;
+        LanDiscovery_StartScan();
+        LanDiscovery_ProbeNow();
+        st.lanProbeCooldown = 45;
+    } else if (--st.lanProbeCooldown <= 0) {
+        LanDiscovery_ProbeNow();
+        st.lanProbeCooldown = 45;
+    }
+    const std::vector<LanHostEntry> hosts = LanDiscovery_GetHosts();
+    for (const LanHostEntry& h : hosts) {
+        if (h.protocolMatch && h.connectIp[0] != '\0') {
+            g_autoJoinPendingFlag = false;
+            st.lanScanStarted = false;
+            LanDiscovery_StopScan();
+            strncpy_s(g_joinAddress, h.connectIp, _TRUNCATE);
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_ACT] step=LAN_DISCOVERY_JOIN role=CLIENT status=VERIFIED detail=ip=%s,port=%u,sameMachine=%d",
+                           h.connectIp, static_cast<unsigned>(h.tcpPort), h.sameMachine ? 1 : 0);
+            SaveSync_StartClient(h.connectIp);
+            return true;
         }
     }
+    return false;
+}
 
-    if (s_autoHostMode) {
-        if (!worldLoaded || SaveSync_GetState() != SESSION_HOST_IN_GAME) {
-            s_autoUnpausePending = true;
-            s_autoInGameFrames = 0;
-        } else if (s_autoUnpausePending) {
-            if (++s_autoInGameFrames >= 30) {
-                s_autoUnpausePending = false;
-                bool paused = false;
-                int speed = 1;
-                Determinism_SessionSpeed(&paused, &speed);
-                if (paused || speed != s_autoTargetSpeed) {
-                    DiagLog_Printf("UI", "Dual-Window Testbed: both instances in game -> auto-resuming Lockstep simulation at Speed %d",
-                                   s_autoTargetSpeed);
-                    Determinism_RequestSpeed(s_autoTargetSpeed);
-                }
-            }
+static bool TickMenuAutoHostOrJoin(TestbedAutoState& st)
+{
+    if (++st.menuReadyFrames < 45) return false;
+    if (st.hostPending) {
+        st.hostPending = false;
+        TwoStates_MountSaveBank(true);
+        TwoStates_SetImportingSpSave(false);
+        char autoSaveName[128] = {};
+        const bool hasEnvSave = (GetEnvironmentVariableA("REPUBLICMP_AUTO_SAVE", autoSaveName, sizeof(autoSaveName)) > 0 &&
+                                 autoSaveName[0] != '\0');
+        if (hasEnvSave || (TwoStates_GetLatestCoopSaveName(autoSaveName, sizeof(autoSaveName)) && autoSaveName[0])) {
+            g_hostOnNextLoad = true;
+            g_delegatedToLaunchScreen = false;
+            SetNativeMenuPage(NATIVE_PAGE_ROOT);
+            DiagLog_Printf("UI", "Dual-Window Testbed: auto-starting Host with %s save [%s]",
+                           hasEnvSave ? "env" : "latest Co-op", autoSaveName);
+            TriggerLoadSave(autoSaveName);
+        } else {
+            DiagLog_Printf("UI", "Dual-Window Testbed: no Co-op save found for auto-host; opening Host menu");
+            SetNativeMenuPage(NATIVE_PAGE_HOST);
         }
+        return false;
     }
+    if (!g_autoJoinPendingFlag) return false;
+    if (st.joinLan) {
+        return !TryAutoJoinLanHost(st);
+    }
+    if (SaveSync_IsLocalPcHostWaiting()) {
+        g_autoJoinPendingFlag = false;
+        strncpy_s(g_joinAddress, "127.0.0.1", _TRUNCATE);
+        DiagLog_Printf("UI", "Dual-Window Testbed: detected open Local PC Host -> auto-connecting to 127.0.0.1");
+        SaveSync_StartClient("127.0.0.1");
+        return false;
+    }
+    return true;
+}
 
+static bool TickTestbedAutomationNonUi(bool worldLoaded, int screenId)
+{
+    InitTestbedAutoFlagsOnce(g_testbedAuto);
+    TickAutoHostUnpause(g_testbedAuto, worldLoaded);
+
+    bool showWaitingBadge = false;
     if (!worldLoaded && screenId == 1 && SaveSync_GetState() == SESSION_IDLE) {
-        ++s_menuReadyFrames;
-        if (s_autoHostPending && s_menuReadyFrames >= 45) {
-            s_autoHostPending = false;
-            TwoStates_MountSaveBank(true);
-            TwoStates_SetImportingSpSave(false);
-            char autoSaveName[128] = {};
-            const bool hasEnvSave = (GetEnvironmentVariableA("REPUBLICMP_AUTO_SAVE", autoSaveName, sizeof(autoSaveName)) > 0 &&
-                                     autoSaveName[0] != '\0');
-            if (hasEnvSave || (TwoStates_GetLatestCoopSaveName(autoSaveName, sizeof(autoSaveName)) && autoSaveName[0])) {
-                g_hostOnNextLoad = true;
-                g_delegatedToLaunchScreen = false;
-                SetNativeMenuPage(NATIVE_PAGE_ROOT);
-                DiagLog_Printf("UI", "Dual-Window Testbed: auto-starting Host with %s save [%s]",
-                               hasEnvSave ? "env" : "latest Co-op", autoSaveName);
-                TriggerLoadSave(autoSaveName);
-            } else {
-                DiagLog_Printf("UI", "Dual-Window Testbed: no Co-op save found for auto-host; opening Host menu");
-                SetNativeMenuPage(NATIVE_PAGE_HOST);
-            }
-        } else if (s_autoJoinPending && s_menuReadyFrames >= 45) {
-            bool joinedNow = false;
-            if (s_autoJoinLan) {
-                if (!s_lanScanStarted) {
-                    s_lanScanStarted = true;
-                    LanDiscovery_StartScan();
-                    LanDiscovery_ProbeNow();
-                    s_lanProbeCooldown = 45;
-                } else if (--s_lanProbeCooldown <= 0) {
-                    LanDiscovery_ProbeNow();
-                    s_lanProbeCooldown = 45;
-                }
-                const std::vector<LanHostEntry> hosts = LanDiscovery_GetHosts();
-                for (const LanHostEntry& h : hosts) {
-                    if (h.protocolMatch && h.connectIp[0] != '\0') {
-                        s_autoJoinPending = false;
-                        s_lanScanStarted = false;
-                        LanDiscovery_StopScan();
-                        strncpy_s(g_joinAddress, h.connectIp, _TRUNCATE);
-                        DiagLog_Printf("SMOKE",
-                                       "[SMOKE_ACT] step=LAN_DISCOVERY_JOIN role=CLIENT status=VERIFIED detail=ip=%s,port=%u,sameMachine=%d",
-                                       h.connectIp, static_cast<unsigned>(h.tcpPort), h.sameMachine ? 1 : 0);
-                        SaveSync_StartClient(h.connectIp);
-                        joinedNow = true;
-                        break;
-                    }
-                }
-            } else if (SaveSync_IsLocalPcHostWaiting()) {
-                s_autoJoinPending = false;
-                strncpy_s(g_joinAddress, "127.0.0.1", _TRUNCATE);
-                DiagLog_Printf("UI", "Dual-Window Testbed: detected open Local PC Host -> auto-connecting to 127.0.0.1");
-                SaveSync_StartClient("127.0.0.1");
-                joinedNow = true;
-            }
-            if (!joinedNow) {
-                ImGui::SetNextWindowPos(ImVec2(displaySize.x - 16.0f, 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-                ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.14f, 0.10f, 0.07f, 0.95f));
-                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.75f, 0.25f, 0.95f));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
-                ImGuiWindowFlags wflags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                          ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
-                                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
-                if (ImGui::Begin("##RepublicMP_AutoJoinWait", nullptr, wflags)) {
-                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s",
-                                       Tr("Тестовый стенд: ожидание запуска окна Хоста (127.0.0.1)...",
-                                          "Testbed: waiting for Host window to open server (127.0.0.1)..."));
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton(Tr("Отмена", "Cancel"))) {
-                        s_autoJoinPending = false;
-                    }
-                    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
-                        ImGui::IsItemHovered()) {
-                        g_overlayHovered = true;
-                    }
-                }
-                ImGui::End();
-                ImGui::PopStyleVar(2);
-                ImGui::PopStyleColor(2);
-            }
-        }
+        showWaitingBadge = TickMenuAutoHostOrJoin(g_testbedAuto);
     }
 
     SmokeDriver_Tick(worldLoaded);
+    return showWaitingBadge;
+}
+
+static void DrawAutoJoinWaitBadge(ImVec2 displaySize)
+{
+    ImGui::SetNextWindowPos(ImVec2(displaySize.x - 16.0f, 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.14f, 0.10f, 0.07f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.75f, 0.25f, 0.95f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+    ImGuiWindowFlags wflags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                              ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
+    if (ImGui::Begin("##RepublicMP_AutoJoinWait", nullptr, wflags)) {
+        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s",
+                           Tr("Тестовый стенд: ожидание запуска окна Хоста (127.0.0.1)...",
+                              "Testbed: waiting for Host window to open server (127.0.0.1)..."));
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Tr("Отмена", "Cancel"))) {
+            g_autoJoinPendingFlag = false;
+        }
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
+            ImGui::IsItemHovered()) {
+            g_overlayHovered = true;
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
 }
 
 static void DrawLaunchScreenCoopBadge(int screenId, ImVec2 displaySize)
@@ -2295,10 +2323,10 @@ struct ConflictBannerCache {
 static ConflictBannerCache g_conflictBannerCache = {};
 static bool g_conflictBannerShownLogged = false;
 
-static void DrawPluginConflictBanner(ImVec2 displaySize)
+static bool EnsureConflictBannerCacheAndLog()
 {
     const int count = PluginConflict_GetCount();
-    if (count <= 0) return;
+    if (count <= 0) return false;
 
     const bool russian = (Lang_Get() != MP_LANG_EN);
     if (!g_conflictBannerCache.valid ||
@@ -2307,7 +2335,7 @@ static void DrawPluginConflictBanner(ImVec2 displaySize)
         const std::vector<PluginConflictEntry> entries = PluginConflict_GetEntries();
         if (entries.empty()) {
             g_conflictBannerCache.valid = false;
-            return;
+            return false;
         }
         g_conflictBannerCache.valid = true;
         g_conflictBannerCache.russian = russian;
@@ -2325,6 +2353,18 @@ static void DrawPluginConflictBanner(ImVec2 displaySize)
             g_conflictBannerCache.clipText.append(entries[i].fullPath[0] ? entries[i].fullPath : entries[i].fileName);
         }
     }
+
+    if (!g_conflictBannerShownLogged) {
+        g_conflictBannerShownLogged = true;
+        DiagLog_Printf("CONFLICT", "Banner shown (count=%zu, critical=%d)",
+                       g_conflictBannerCache.entryCount, g_conflictBannerCache.critical ? 1 : 0);
+    }
+    return true;
+}
+
+static void DrawPluginConflictBanner(ImVec2 displaySize)
+{
+    if (!EnsureConflictBannerCacheAndLog()) return;
 
     const bool critical = g_conflictBannerCache.critical;
     const float maxW = (displaySize.x > 460.0f)
@@ -2350,11 +2390,6 @@ static void DrawPluginConflictBanner(ImVec2 displaySize)
                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                              ImGuiWindowFlags_NoNav;
     if (ImGui::Begin("##RepublicMP_ConflictBanner", nullptr, flags)) {
-        if (!g_conflictBannerShownLogged) {
-            g_conflictBannerShownLogged = true;
-            DiagLog_Printf("CONFLICT", "Banner shown (count=%zu, critical=%d)",
-                           g_conflictBannerCache.entryCount, critical ? 1 : 0);
-        }
         ImGui::TextColored(critical ? ImVec4(1.0f, 0.45f, 0.40f, 1.0f)
                                     : ImVec4(0.98f, 0.82f, 0.35f, 1.0f),
                            "%s", g_conflictBannerCache.title.c_str());
@@ -2401,7 +2436,7 @@ static void ShowStartupConflictToastOnce()
     }
 }
 
-void NativeMenu_DrawOverlay(void)
+static void TickNativeMenuNonUiInternal(bool* outWorldLoaded, int* outScreenId)
 {
     g_overlayHovered = false;
     bool worldLoaded = SaveSync_IsWorldLoaded();
@@ -2409,6 +2444,9 @@ void NativeMenu_DrawOverlay(void)
 
     if (!worldLoaded && screenId == 1) {
         ShowStartupConflictToastOnce();
+        if (PluginConflict_HasConflicts() && !g_conflictBannerDismissed) {
+            (void)EnsureConflictBannerCacheAndLog();
+        }
     }
 
     if (g_exeBase && g_inGameCoopSubTab) {
@@ -2456,8 +2494,26 @@ void NativeMenu_DrawOverlay(void)
     }
     g_lastScreenId = screenId;
 
+    g_showAutoJoinWaitBadge = TickTestbedAutomationNonUi(worldLoaded, screenId);
+    if (outWorldLoaded) *outWorldLoaded = worldLoaded;
+    if (outScreenId) *outScreenId = screenId;
+}
+
+void NativeMenu_TickNonUi(void)
+{
+    TickNativeMenuNonUiInternal(nullptr, nullptr);
+}
+
+void NativeMenu_DrawOverlay(void)
+{
+    bool worldLoaded = false;
+    int screenId = 0;
+    TickNativeMenuNonUiInternal(&worldLoaded, &screenId);
+
     ImVec2 displaySize = ImGui::GetIO().DisplaySize;
-    TickTestbedAutomation(worldLoaded, screenId, displaySize);
+    if (g_showAutoJoinWaitBadge) {
+        DrawAutoJoinWaitBadge(displaySize);
+    }
 
     bool onLaunchScreen = !worldLoaded && (screenId == 2 || screenId == 0x62 || screenId == 0x63 || screenId == 3);
     if (onLaunchScreen && (g_hostOnNextLoad || g_delegatedToLaunchScreen)) {

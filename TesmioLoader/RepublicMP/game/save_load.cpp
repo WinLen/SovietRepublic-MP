@@ -160,10 +160,11 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
         }
 
         const bool inLoadCall = Determinism_InLoadWorldCall();
+        const bool activeWorldLoad = inLoadCall || Determinism_IsLoadingScreenActive();
         SaveLoadWaitInput in = {};
         in.triggerNonZero = (*trigger != 0);
         in.inLoadWorldCall = inLoadCall;
-        in.worldLoading = inLoadCall;
+        in.worldLoading = activeWorldLoad;
         in.loadStartedBefore = loadStartedBefore;
         in.loadCompletedBefore = loadCompletedBefore;
         in.loadStartedNow = Determinism_GetLoadStartedCount();
@@ -173,7 +174,7 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
         in.timeoutMs = timeoutMs;
         const bool loadStartedNow = (in.loadStartedNow > in.loadStartedBefore);
         if (aborted && timeoutMs == 0) {
-            const DWORD abortWindowMs = (loadStartedNow || inLoadCall) ? 15000u : 1500u;
+            const DWORD abortWindowMs = (loadStartedNow || activeWorldLoad) ? 15000u : 1500u;
             in.abortTimeoutMs = abortedAtMs + abortWindowMs;
         }
         in.notStartedGraceMs = notStartedGraceMs;
@@ -184,7 +185,7 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
         in.aborted = aborted;
 
         const SaveLoadPhaseTransitions phaseEvents =
-            SaveLoad_UpdatePhaseTracker(&phaseTracker, in.inLoadWorldCall, loadStartedNow);
+            SaveLoad_UpdatePhaseTracker(&phaseTracker, activeWorldLoad, loadStartedNow);
         if (phaseEvents.enteredWorldLoading) {
             Logf("republicmp  [SAVE_LOAD] phase=world_loading_entered waitedMs=%lu",
                  static_cast<unsigned long>(totalWaitedMs));
@@ -205,7 +206,7 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
         if (act == SAVE_LOAD_WAIT_FAILED) {
             Logf("republicmp  [SAVE_LOAD] phase=failed waitedMs=%lu worldLoading=%d loadStarted=%d rearms=%d aborted=%d trig=%d",
                  static_cast<unsigned long>(totalWaitedMs),
-                 in.inLoadWorldCall ? 1 : 0,
+                 activeWorldLoad ? 1 : 0,
                  loadStartedNow ? 1 : 0,
                  rearmCount,
                  aborted ? 1 : 0,
@@ -217,7 +218,7 @@ bool WaitForLoadToFinish(DWORD timeoutMs, volatile bool* cancelFlag, bool (*abor
                  static_cast<unsigned long long>(in.loadCompletedNow),
                  static_cast<unsigned long long>(loadCompletedBefore),
                  in.triggerNonZero ? 1 : 0,
-                 in.inLoadWorldCall ? 1 : 0,
+                 activeWorldLoad ? 1 : 0,
                  aborted ? 1 : 0,
                  rearmCount);
             return false;

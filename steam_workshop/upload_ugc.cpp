@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fix 0x238E80 rail-block VEHICLE+0x710 UAF crash and C3DDLL64+0x23BA4/0xF805B loading-screen race, SoftSync boundary refresh & +0xDE0/+0xDE8 rollover bld-storage/veh-logical desyncs, 4 ROAD_SYNC RAIL/ROAD network desyncs, and ModSync WIP/duplicate & DLC sync.",
+                "v%s (Protocol %d) - Performance optimization patch (zero VirtualQuery hot paths, 64B/128B SSO/SBO, batched DiagLog, single-pass SaveDelta, SteamP2P_RecvSome, HeldFrame/TwoStates/SoftSync caches), ub-mode Clean Code hardening (crash-safe log flush, CustomsSwap SEH rollback, NaN/Inf border guards), and StartLoadingScreen tracking in WaitForLoadToFinish.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

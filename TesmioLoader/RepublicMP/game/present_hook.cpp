@@ -157,6 +157,10 @@ static HRESULT PresentFrame(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     ImGuiHook_NewFrameAndRender();    // draws the overlay on top of the game's own frame
     DiagPerf_Record(DIAG_PERF_PRESENT_HOOK, DiagPerf_Now() - hookT0);
 
+    if (ImGuiHook_ShouldThrottleMinimizedPresent()) {
+        Sleep(10);
+    }
+
     const int64_t swapT0 = DiagPerf_Now();
     HRESULT hr = g_origPresent(pSwapChain, SyncInterval, Flags);
     DiagPerf_Record(DIAG_PERF_PRESENT_SWAP, DiagPerf_Now() - swapT0);

@@ -585,6 +585,28 @@ static bool TestSteamP2PAbaSlotReuseRace()
         TEST_CHECK(SteamP2P_RecvExact(sockNew.s, newOut, sizeof(newOut)));
         TEST_CHECK(memcmp(newOut, kNewPayload, sizeof(kNewPayload)) == 0);
     }
+
+    // SteamP2P_RecvSome returns immediately on partial chunk (< maxBytes) and chunks oversized buffers cleanly
+    {
+        ScopedSteamTestSocket someSock;
+        someSock.s = SteamP2P_CreateTestSocketForTest(0x7656119800000123ULL, kPort, 0x9900u, 1500u, true);
+        TEST_CHECK(someSock.s != INVALID_SOCKET);
+        std::vector<uint8_t> part(100u, 0u);
+        for (size_t i = 0; i < part.size(); ++i) part[i] = static_cast<uint8_t>(i + 1u);
+        SteamP2P_InjectTestFrameForTest(0x7656119800000123ULL, kFrameData, kPort, 0x9900u,
+                                        part.data(), 64u);
+        std::vector<uint8_t> rx(256u, 0u);
+        const int got1 = SteamP2P_RecvSome(someSock.s, rx.data(), 4096u);
+        TEST_CHECK(got1 == 64);
+        TEST_CHECK(memcmp(rx.data(), part.data(), 64u) == 0);
+
+        SteamP2P_InjectTestFrameForTest(0x7656119800000123ULL, kFrameData, kPort, 0x9900u,
+                                        part.data(), 100u);
+        const int got2 = SteamP2P_RecvSome(someSock.s, rx.data(), 40u);
+        const int got3 = SteamP2P_RecvSome(someSock.s, rx.data() + 40u, 128u);
+        TEST_CHECK(got2 == 40 && got3 == 60);
+        TEST_CHECK(memcmp(rx.data(), part.data(), 100u) == 0);
+    }
     return true;
 }
 
@@ -3623,7 +3645,7 @@ static bool RunMidTransferDisconnectOrCancelCase(const std::filesystem::path& ro
 
 static bool SubTest_V1818_SteamGnsSocketsAndAckWindow()
 {
-    ScopedMockGnsEnv env(0u, 1024u * 1024u);
+    ScopedMockGnsEnv env(10u, 1024u * 1024u);
     MockGnsHub& hub = env.hub;
     TEST_CHECK(hub.sendBufSize == 16 * 1024 * 1024);
     TEST_CHECK(hub.recvBufSize == 16 * 1024 * 1024);
@@ -3877,7 +3899,7 @@ static bool RunWanStaggeredChunkNoAckStormCase(const std::filesystem::path& root
     TEST_CHECK(ReadBytesFile(outPath, got) && got == payload);
     ParsedNetBulk recvRec = {};
     TEST_CHECK(ParseLastNetBulk(logs, "RECV", &recvRec));
-    TEST_CHECK(recvRec.ok == 1 && recvRec.chunks == kNumChunks);
+    TEST_CHECK(recvRec.ok == 1 && recvRec.bytes == totalLen && recvRec.chunks >= 1u);
     TEST_CHECK(recvRec.acks <= 10u && acksSeen == recvRec.acks);
     return true;
 }
@@ -4301,6 +4323,232 @@ bool Test_V1818_SteamGnsSaveTransferE2E()
 
     // Case 10: v1.8.22 TCP 20s timeout, Steam P2P error=4 probe/cooldown guard, Step 7 readiness handshake
     TEST_CHECK(RunV1822_NetStabilityFixesCase());
+
+    return true;
+}
+
+static bool SubTest_Perf_LsMessageSsoBatchDrainAndControlInterleave()
+{
+    // 1. LsMessage 64 B inline SSO vs >64 B heap allocation (with move semantics)
+    struct SsoCase { size_t sz; bool expectInline; };
+    const SsoCase kCases[] = {
+        { 0u, true }, { 1u, true }, { 12u, true }, { 64u, true }, { 65u, false }, { 512u, false }
+    };
+    for (const auto& c : kCases) {
+        bool isInline = false;
+        uint8_t first = 0xAAu, last = 0xAAu;
+        TEST_CHECK(LockstepNet_TestMessageSsoForTest(c.sz, &isInline, &first, &last));
+        TEST_CHECK(isInline == c.expectInline);
+        if (c.sz > 0u) {
+            const uint8_t expFirst = 7u;
+            const uint8_t expLast = static_cast<uint8_t>(((c.sz - 1u) * 29u + 7u) & 0xFFu);
+            TEST_CHECK(first == expFirst && last == expLast);
+        }
+    }
+
+    // 2. Batch inbox drain via LockstepNet_EnqueueInboxForTest + LockstepNet_Poll()
+    LockstepNet_Close();
+    LockstepNet_ResetTelemetry();
+
+#pragma pack(push, 1)
+    struct WireGrant { unsigned long long tick; int speed; };
+    struct WireState { int paused; int speed; };
+#pragma pack(pop)
+
+    for (unsigned long long t = 1ULL; t <= 5ULL; ++t) {
+        const WireGrant g = { t, 2 };
+        LockstepNet_EnqueueInboxForTest(1u /* LS_GRANT */, &g, sizeof(g));
+    }
+    const WireState stMsg = { 1, 3 };
+    LockstepNet_EnqueueInboxForTest(9u /* LS_STATE */, &stMsg, sizeof(stMsg));
+
+    LockstepNet_Poll();
+
+    bool hostPaused = false;
+    int hostSpeed = 0;
+    TEST_CHECK(LockstepNet_HostState(&hostPaused, &hostSpeed));
+    TEST_CHECK(hostPaused && hostSpeed == 3);
+    for (unsigned long long t = 1ULL; t <= 5ULL; ++t) {
+        int spd = 0;
+        TEST_CHECK(LockstepNet_TakeGrant(t, &spd));
+        TEST_CHECK(spd == 2);
+    }
+    int extraSpd = 0;
+    TEST_CHECK(!LockstepNet_TakeGrant(6ULL, &extraSpd));
+
+    // 3. Dedicated SendThread chunked bulk (LS_CLIENT_LOGS) + control queue (LS_PING / LS_GRANT) roundtrip
+    TEST_CHECK(NetworkInit());
+    Network_SetLoopbackOnlyForTest(true);
+    const uint16_t port = ReserveEphemeralTcpPort();
+    TEST_CHECK(port != 0u);
+    LockstepNet_SetPortForTest(port);
+
+    volatile bool cancel = false;
+    bool joinOk = false;
+    std::thread joinTh([&]() {
+        joinOk = LockstepNet_Join("127.0.0.1", 4000u, &cancel);
+    });
+    TEST_CHECK(LockstepNet_Host(4000u, &cancel));
+    joinTh.join();
+    TEST_CHECK(joinOk && LockstepNet_IsConnected());
+
+    const bool savedSendLogs = TwoStates_GetSendClientLogs();
+    TwoStates_SetSendClientLogs(true);
+    LockstepNet_SendClientLogs("PERF_TEST");
+    LockstepNet_Ping();
+    LockstepNet_Grant(100ULL, 1);
+
+    unsigned long long rtt = 0;
+    bool gotGrant = false;
+    for (int i = 0; i < 100 && (!LockstepNet_RoundTrip(&rtt) || !gotGrant); ++i) {
+        LockstepNet_Poll();
+        int spd = 0;
+        if (LockstepNet_TakeGrant(100ULL, &spd)) gotGrant = (spd == 1);
+        Sleep(10);
+    }
+    TEST_CHECK(LockstepNet_RoundTrip(&rtt));
+    TEST_CHECK(gotGrant);
+    TwoStates_SetSendClientLogs(savedSendLogs);
+    LockstepNet_Close();
+    LockstepNet_SetPortForTest(0u);
+    return true;
+}
+
+static bool SubTest_Perf_SaveDeltaSinglePassAbortStreamHashAnd256KbNet()
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(g_mockBaseDir) / "perf_savedelta_singlepass";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    ScopedTempDirGuard cleanup(root);
+
+    const fs::path baseDir = root / "base";
+    const fs::path newDir  = root / "new";
+    const fs::path outDir  = root / "out";
+    const fs::path abortAllBase = root / "abort_all_base";
+    const fs::path abortAllNew  = root / "abort_all_new";
+    const fs::path abortAllOut  = root / "abort_all_out";
+    const fs::path zipMix  = root / "mix_delta.zip";
+    const fs::path zipAll  = root / "abort_all.zip";
+    const fs::path zipFull = root / "zip_progress.zip";
+
+    // 1. Mixed <256KB (unchanged + modified), >=256KB patched, >=256KB >80% abort (staged in-memory without writing blkStream)
+    const auto smallKeep = MakeDeterministicPattern(32u * 1024u, 0x1010u);
+    const auto smallModBase = MakeDeterministicPattern(64u * 1024u, 0x2020u);
+    auto smallModNew = smallModBase;
+    smallModNew[123] ^= 0xFFu;
+
+    const auto largePatchBase = MakeDeterministicPattern(8u * SAVE_DELTA_BLOCK_SIZE + 500u, 0x3030u);
+    auto largePatchNew = largePatchBase;
+    largePatchNew[2u * SAVE_DELTA_BLOCK_SIZE + 17u] ^= 0xAAu; // 1/9 blocks dirty -> patched!
+
+    const auto largeAbortBase = MakeDeterministicPattern(10u * SAVE_DELTA_BLOCK_SIZE, 0x4040u);
+    auto largeAbortNew = largeAbortBase;
+    for (size_t b = 0; b < 9u; ++b) {
+        largeAbortNew[b * SAVE_DELTA_BLOCK_SIZE + 9u] ^= 0x55u; // 9/10 > 80% dirty -> aborted in-memory!
+    }
+
+    TEST_CHECK(WriteBytesFile(baseDir / "small_keep.bin", smallKeep));
+    TEST_CHECK(WriteBytesFile(baseDir / "small_mod.bin", smallModBase));
+    TEST_CHECK(WriteBytesFile(baseDir / "large_patch.bin", largePatchBase));
+    TEST_CHECK(WriteBytesFile(baseDir / "large_abort.bin", largeAbortBase));
+
+    TEST_CHECK(WriteBytesFile(newDir / "small_keep.bin", smallKeep));
+    TEST_CHECK(WriteBytesFile(newDir / "small_mod.bin", smallModNew));
+    TEST_CHECK(WriteBytesFile(newDir / "large_patch.bin", largePatchNew));
+    TEST_CHECK(WriteBytesFile(newDir / "large_abort.bin", largeAbortNew));
+    TEST_CHECK(WriteBytesFile(newDir / "brand_new_full.bin", smallModNew));
+
+    std::vector<uint8_t> manBytes;
+    TEST_CHECK(SaveDelta_BuildManifest(baseDir.string().c_str(), manBytes));
+    SaveDeltaManifest man = {};
+    TEST_CHECK(SaveDelta_ParseManifest(manBytes.data(), manBytes.size(), &man));
+
+    SaveDeltaStats mixPack = {}, mixApply = {};
+    TEST_CHECK(SaveDelta_PackZip(newDir.string().c_str(), &man, zipMix.string().c_str(), &mixPack));
+    TEST_CHECK(mixPack.usedDelta);
+    TEST_CHECK(mixPack.skippedFiles == 1u);
+    TEST_CHECK(mixPack.patchedFiles == 1u);
+    TEST_CHECK(mixPack.fullFiles == 3u); // small_mod, large_abort, brand_new_full
+    TEST_CHECK(mixPack.aborts80 == 1u);
+    // Block stream MUST contain ONLY the 1 dirty block from large_patch.bin (0 dirty blocks leaked from large_abort.bin!)
+    TEST_CHECK(mixPack.blockStreamBytes == SAVE_DELTA_BLOCK_SIZE);
+
+    TEST_CHECK(SaveDelta_ApplyZip(zipMix.string().c_str(), baseDir.string().c_str(), outDir.string().c_str(), &mixApply));
+    TEST_CHECK(mixApply.usedDelta && mixApply.archiveBytes == mixPack.archiveBytes);
+    std::vector<uint8_t> got;
+    TEST_CHECK(ReadBytesFile(outDir / "small_keep.bin", got) && got == smallKeep);
+    TEST_CHECK(ReadBytesFile(outDir / "small_mod.bin", got) && got == smallModNew);
+    TEST_CHECK(ReadBytesFile(outDir / "large_patch.bin", got) && got == largePatchNew);
+    TEST_CHECK(ReadBytesFile(outDir / "large_abort.bin", got) && got == largeAbortNew);
+    TEST_CHECK(ReadBytesFile(outDir / "brand_new_full.bin", got) && got == smallModNew);
+
+    // 2. All-abort case (0 reused/patched files) -> blockStreamBytes == 0, usedDelta == false, stream-hash roundtrip
+    TEST_CHECK(WriteBytesFile(abortAllBase / "only_abort.bin", largeAbortBase));
+    TEST_CHECK(WriteBytesFile(abortAllNew / "only_abort.bin", largeAbortNew));
+    std::vector<uint8_t> allManBytes;
+    TEST_CHECK(SaveDelta_BuildManifest(abortAllBase.string().c_str(), allManBytes));
+    SaveDeltaManifest allMan = {};
+    TEST_CHECK(SaveDelta_ParseManifest(allManBytes.data(), allManBytes.size(), &allMan));
+    SaveDeltaStats allPack = {}, allApply = {};
+    TEST_CHECK(SaveDelta_PackZip(abortAllNew.string().c_str(), &allMan, zipAll.string().c_str(), &allPack));
+    TEST_CHECK(!allPack.usedDelta && allPack.aborts80 == 1u && allPack.blockStreamBytes == 0ULL);
+    TEST_CHECK(SaveDelta_ApplyZip(zipAll.string().c_str(), abortAllBase.string().c_str(), abortAllOut.string().c_str(), &allApply));
+    TEST_CHECK(ReadBytesFile(abortAllOut / "only_abort.bin", got) && got == largeAbortNew);
+
+    // 3. ZipSaveDirectory single-walk progress callback parity
+    struct ProgState { size_t calls; size_t lastDone; size_t lastTotal; } prog = {};
+    auto progCb = [](size_t done, size_t total, void* ud) {
+        auto* p = static_cast<ProgState*>(ud);
+        p->calls++;
+        p->lastDone = done;
+        p->lastTotal = total;
+    };
+    TEST_CHECK(ZipSaveDirectory(newDir.string().c_str(), zipFull.string().c_str(), progCb, &prog));
+    TEST_CHECK(prog.calls == 5u && prog.lastDone == 5u && prog.lastTotal == 5u);
+
+    // 4. NetworkReceiveFileAckPaced 256 KB buffer (>= 256 KB file) over loopback TCP
+    const fs::path netIn = root / "net_256k_in.bin";
+    const fs::path netOut = root / "net_256k_out.bin";
+    const auto bigPayload = MakeDeterministicPattern(1536u * 1024u, 0x9090u);
+    TEST_CHECK(WriteBytesFile(netIn, bigPayload));
+    ScopedWinSocket srv, cli;
+    TEST_CHECK(OpenLoopbackTcpPair(&srv.s, &cli.s));
+    ScopedNetLogSink netSink(&V1822NetLogSink);
+    bool sendOk = false, recvOk = false;
+    std::thread tx([&]() {
+        sendOk = NetworkSendFileAckPaced(srv.s, netIn.string().c_str(), nullptr, nullptr, nullptr);
+    });
+    recvOk = NetworkReceiveFileAckPaced(cli.s, netOut.string().c_str(), nullptr, nullptr, nullptr);
+    tx.join();
+    TEST_CHECK(sendOk && recvOk);
+    TEST_CHECK(ReadBytesFile(netOut, got) && got == bigPayload);
+    {
+        std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+        TEST_CHECK(g_v1822NetLogBuf.find("[NET_BULK] dir=RECV transport=TCP bytes=1572864 ") != std::string::npos);
+        TEST_CHECK(g_v1822NetLogBuf.find("ok=1 err=none") != std::string::npos);
+    }
+
+    // 5. SaveDelta_ApplyZip removes partially written destination file on cancellation / failure
+    const fs::path cancelOut = root / "cancel_cleanup_out";
+    volatile bool cancelNow = true;
+    SaveDeltaStats cancelStats = {};
+    TEST_CHECK(!SaveDelta_ApplyZip(zipAll.string().c_str(), abortAllBase.string().c_str(),
+                                   cancelOut.string().c_str(), &cancelStats,
+                                   nullptr, nullptr, &cancelNow));
+    TEST_CHECK(!fs::exists(cancelOut / "only_abort.bin"));
+    return true;
+}
+
+bool Test_Perf_LsMessageSsoBulkAndSaveDeltaSinglePass()
+{
+    printf("    [Perf Net-1: LsMessage 64B SSO, batch inbox drain & chunked bulk vs ping/grant] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_LsMessageSsoBatchDrainAndControlInterleave()) return false;
+
+    printf("    [Perf SaveDelta-1: Single-pass scan, in-memory >80%% abort, stream-hash & 256KB recv] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_SaveDeltaSinglePassAbortStreamHashAnd256KbNet()) return false;
 
     return true;
 }

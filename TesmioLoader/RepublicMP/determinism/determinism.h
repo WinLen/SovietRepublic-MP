@@ -147,6 +147,8 @@ bool Determinism_SessionRunning();
 bool Determinism_WorldLoading();
 // True strictly while HookedLoadWorld / InitGameWorld is actively executing on the game thread.
 bool Determinism_InLoadWorldCall(void);
+// True while the engine loading screen (StartLoadingScreen..StopLoadingScreen) is active.
+bool Determinism_IsLoadingScreenActive(void);
 // Monotonic atomic counters incremented on entry and completion of HookedLoadWorld.
 uint64_t Determinism_GetLoadStartedCount();
 uint64_t Determinism_GetLoadCompletedCount();

@@ -344,6 +344,73 @@ static bool BuildingHasAnyLinkedCitizens(const BYTE* bld)
     return false;
 }
 
+struct SeenCitizenSet {
+    std::vector<BYTE*> slots;
+    size_t count = 0;
+
+    static size_t HashPtr(const BYTE* p, size_t mask)
+    {
+        return (static_cast<size_t>(reinterpret_cast<uintptr_t>(p) >> 4) * 11400714819323198485ull) & mask;
+    }
+
+    void InsertDirect(std::vector<BYTE*>& tbl, BYTE* ptr) const
+    {
+        const size_t cap = tbl.size();
+        const size_t mask = cap - 1u;
+        const size_t base = HashPtr(ptr, mask);
+        for (size_t step = 0; step < cap; ++step) {
+            const size_t idx = (base + step) & mask;
+            if (!tbl[idx]) {
+                tbl[idx] = ptr;
+                return;
+            }
+        }
+    }
+
+    void PromoteOrGrow(const std::vector<BYTE*>& existing)
+    {
+        if (slots.empty()) {
+            slots.assign(64u, nullptr);
+            for (BYTE* ptr : existing) {
+                InsertDirect(slots, ptr);
+                ++count;
+            }
+            return;
+        }
+        if ((count + 1u) * 2u < slots.size()) return;
+        std::vector<BYTE*> next(slots.size() * 2u, nullptr);
+        for (BYTE* ptr : slots) {
+            if (ptr) InsertDirect(next, ptr);
+        }
+        slots.swap(next);
+    }
+
+    bool TryInsert(BYTE* cit, const std::vector<BYTE*>& outCits)
+    {
+        if (slots.empty()) {
+            for (BYTE* existing : outCits) {
+                if (existing == cit) return false;
+            }
+            if (outCits.size() < 16u) return true;
+        }
+        PromoteOrGrow(outCits);
+        const size_t cap = slots.size();
+        const size_t mask = cap - 1u;
+        const size_t base = HashPtr(cit, mask);
+        for (size_t step = 0; step < cap; ++step) {
+            const size_t idx = (base + step) & mask;
+            BYTE* cur = slots[idx];
+            if (cur == cit) return false;
+            if (!cur) {
+                slots[idx] = cit;
+                ++count;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 static void CollectRemainingBuildingCitizens(const BYTE* bld, std::vector<BYTE*>& outCits)
 {
     outCits.clear();
@@ -351,6 +418,7 @@ static void CollectRemainingBuildingCitizens(const BYTE* bld, std::vector<BYTE*>
         BLD_WORKERS_OFFSET, BLD_VISITORS_OFFSET, BLD_STUDENTS_OFFSET,
         BLD_PASSENGERS_OFFSET, BLD_RESIDENTS_OFFSET
     };
+    SeenCitizenSet seen;
     for (unsigned off : kVecOffs) {
         uintptr_t begin = 0, end = 0;
         if (!ReadBuildingCitizenVecRange(bld, off, &begin, &end)) continue;
@@ -363,11 +431,7 @@ static void CollectRemainingBuildingCitizens(const BYTE* bld, std::vector<BYTE*>
             BYTE* cit = (BYTE*)citAddr;
             uintptr_t citProbe = 0;
             if (!SafeReadPod(cit, &citProbe) || !SafeReadPod(cit + CIT_DEST_BLD_OFFSET, &citProbe)) continue;
-            bool dup = false;
-            for (BYTE* existing : outCits) {
-                if (existing == cit) { dup = true; break; }
-            }
-            if (!dup) outCits.push_back(cit);
+            if (seen.TryInsert(cit, outCits)) outCits.push_back(cit);
         }
     }
 }
@@ -392,6 +456,27 @@ static int ClearStaleCitizenBackRefs(BYTE* cit, const BYTE* bld)
     return cleared;
 }
 
+static int FindBuildingIndexInSliceBatchPod(uintptr_t begin, size_t count, const BYTE* bld)
+{
+    int found = -1;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const uintptr_t target = reinterpret_cast<uintptr_t>(bld);
+        const uintptr_t* arr = reinterpret_cast<const uintptr_t*>(begin);
+        for (size_t i = 0; i < count; ++i) {
+            if (arr[i] == target) {
+                found = static_cast<int>(i);
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        found = -1;
+    }
+    DiagLog_EndSafeSeh();
+    return found;
+}
+
 static int FindBuildingIndexInWorld(const BYTE* bld)
 {
     if (!g_exeBase || !bld) return -1;
@@ -408,11 +493,8 @@ static int FindBuildingIndexInWorld(const BYTE* bld)
         }
         size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
         if (count > 262144u) count = 262144u;
-        for (size_t i = 0; i < count; ++i) {
-            uintptr_t ptr = 0;
-            if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &ptr)) break;
-            if (ptr == reinterpret_cast<uintptr_t>(bld)) return static_cast<int>(i);
-        }
+        const int idx = FindBuildingIndexInSliceBatchPod(begin, count, bld);
+        if (idx >= 0) return idx;
     }
     return -1;
 }

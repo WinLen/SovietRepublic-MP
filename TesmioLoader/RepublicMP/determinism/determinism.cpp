@@ -104,23 +104,30 @@ static void LedgerDraw(unsigned site, int value, bool worker);
 // animation starts, ambient sounds): each has its own stream here, so they
 // shift nothing else, and the probe leaves them out of its counts.
 // (by SoylentGreed)
-static const unsigned kPresentationSites[] = {
-    0x6D7625, 0x6D8633, 0x6D8C14, 0x6DEB1B, // vehicle sounds
-    0x6CD458, 0x6DB124,                     // electric wire sparks
-    0x69E84C, 0x6A0CF6, 0x6A11C0,           // vehicle animation starts
-    0x156088, 0x15611E,                     // ambient sounds
-    RVA_SPACE_MC_RAND1_RET,                 // Mission Control UI noise
-    RVA_SPACE_MC_RAND2_RET,                 // Mission Control UI noise
-    RVA_SPACE_EXHAUST_RAND_RET,             // rocket exhaust visual particles
-    RVA_SPACE_SOUND_RAND1_RET,              // rocket 3D sound playback
-    RVA_SPACE_SOUND_RAND2_RET,              // rocket 3D sound playback
-    RVA_SPACE_SOUND_RAND3_RET,              // rocket 3D sound playback
-};
-static bool IsPresentationSite(unsigned site)
+static inline bool IsPresentationSite(unsigned site)
 {
-    for (unsigned s : kPresentationSites)
-        if (s == site) return true;
-    return false;
+    switch (site) {
+    case 0x6D7625u:
+    case 0x6D8633u:
+    case 0x6D8C14u:
+    case 0x6DEB1Bu:
+    case 0x6CD458u:
+    case 0x6DB124u:
+    case 0x69E84Cu:
+    case 0x6A0CF6u:
+    case 0x6A11C0u:
+    case 0x156088u:
+    case 0x15611Eu:
+    case RVA_SPACE_MC_RAND1_RET:
+    case RVA_SPACE_MC_RAND2_RET:
+    case RVA_SPACE_EXHAUST_RAND_RET:
+    case RVA_SPACE_SOUND_RAND1_RET:
+    case RVA_SPACE_SOUND_RAND2_RET:
+    case RVA_SPACE_SOUND_RAND3_RET:
+        return true;
+    default:
+        return false;
+    }
 }
 bool Determinism_IsPresentationSiteForTest(unsigned siteRva)
 {
@@ -157,10 +164,21 @@ struct SiteCounters {
 static thread_local SiteCounters* t_sites = nullptr;
 static thread_local SiteCounters* t_privateSites = nullptr;
 static thread_local unsigned t_privateDepth = 0;
+static thread_local DWORD t_tid = 0;
 static volatile LONG g_privateWorker = 0;
 void Determinism_PrivateBegin() { ++t_privateDepth; }
 void Determinism_PrivateEnd() { --t_privateDepth; }
 void Determinism_SetPrivateWorker(DWORD thread) { InterlockedExchange(&g_privateWorker, (LONG)thread); }
+
+static inline DWORD GetCachedThreadId()
+{
+    DWORD tid = t_tid;
+    if (!tid) {
+        tid = GetCurrentThreadId();
+        t_tid = tid;
+    }
+    return tid;
+}
 
 static inline unsigned long long SplitMix(unsigned long long x)
 {
@@ -215,14 +233,15 @@ static int SiteRandForSite(unsigned site)
 {
     // Held presentation and UI can call the same native routines as a tick.
     // Separate counters keep any number of local frames out of that stream.
-    bool privateDraw = t_privateDepth || GetCurrentThreadId() == (DWORD)g_privateWorker;
+    const DWORD tid = GetCachedThreadId();
+    const bool privateDraw = t_privateDepth || tid == (DWORD)g_privateWorker;
     SiteCounters*& counters = privateDraw ? t_privateSites : t_sites;
     if (!counters) counters = new SiteCounters();
     const uint32_t n = NextSiteCall(counters, site, g_epoch);
     unsigned long long x = SplitMix(g_seed ^ ((unsigned long long)site << 32) ^ n);
     int value = (int)((x >> 33) & 0x7FFF);
     if (!privateDraw && g_inEarly && !IsPresentationSite(site)) {
-        if (GetCurrentThreadId() == g_simThread) {
+        if (tid == g_simThread) {
             g_simDraws++;
             g_simDrawHash = (g_simDrawHash ^ (((unsigned long long)site << 32) | (unsigned)value)) * 1099511628211ull;
             LedgerDraw(site, value, false);
@@ -236,6 +255,7 @@ static int SiteRandForSite(unsigned site)
 static INIT_ONCE s_selfDllBoundsOnce = INIT_ONCE_STATIC_INIT;
 static uintptr_t s_selfDllBase = 0;
 static size_t s_selfDllSize = 0;
+static std::atomic<bool> s_selfDllBoundsReady{ false };
 
 static BOOL CALLBACK InitSelfDllBoundsCallback(PINIT_ONCE, PVOID, PVOID*)
 {
@@ -254,7 +274,15 @@ static BOOL CALLBACK InitSelfDllBoundsCallback(PINIT_ONCE, PVOID, PVOID*)
             }
         }
     }
+    s_selfDllBoundsReady.store(true, std::memory_order_release);
     return TRUE;
+}
+
+static inline void EnsureSelfDllBounds()
+{
+    if (!s_selfDllBoundsReady.load(std::memory_order_acquire)) {
+        InitOnceExecuteOnce(&s_selfDllBoundsOnce, InitSelfDllBoundsCallback, nullptr, nullptr);
+    }
 }
 
 static unsigned NormalizeSiteRva(uintptr_t retAddr, uintptr_t exeBase, uintptr_t dllBase, size_t dllSize)
@@ -268,7 +296,7 @@ static unsigned NormalizeSiteRva(uintptr_t retAddr, uintptr_t exeBase, uintptr_t
 // 0..32767, like the CRT's rand(). site = return address RVA of caller (exe RVA, or 0x80000000 | dllRVA).
 static int SiteRand(void* returnAddress)
 {
-    InitOnceExecuteOnce(&s_selfDllBoundsOnce, InitSelfDllBoundsCallback, nullptr, nullptr);
+    EnsureSelfDllBounds();
     const unsigned site = NormalizeSiteRva(reinterpret_cast<uintptr_t>(returnAddress),
                                            reinterpret_cast<uintptr_t>(g_exeBase),
                                            s_selfDllBase, s_selfDllSize);
@@ -1488,9 +1516,14 @@ void Determinism_RunLoadingScreenScopeForTest(void (*mockLoadWorld)(void), void 
     g_stopLoadingScreenTestFn = prevStop;
 }
 
-bool Determinism_IsLoadingScreenActiveForTest(void)
+bool Determinism_IsLoadingScreenActive(void)
 {
     return g_loadingScreenActive.load(std::memory_order_acquire);
+}
+
+bool Determinism_IsLoadingScreenActiveForTest(void)
+{
+    return Determinism_IsLoadingScreenActive();
 }
 
 static void RecordSample()
@@ -1799,6 +1832,8 @@ static void RecordMoneyTick()
 {
     MoneyTick t = {};
     t.tick = g_stepCount;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
     __try {
         BYTE* world = g_exeBase + 0xA1EF20;
         t.usd = *(double*)(world + 0x5A8);
@@ -1806,17 +1841,22 @@ static void RecordMoneyTick()
         BYTE** it = *(BYTE***)(g_exeBase + 0xA30AD8);
         BYTE** end = *(BYTE***)(g_exeBase + 0xA30AE0);
         for (; it && it < end; ++it) {
-            if (!*it) continue;
-            float p = *(float*)(*it + 0x604);
+            BYTE* bld = *it;
+            if (!bld) continue;
+            float p = *(float*)(bld + 0x604);
             if (p >= 1.0f) continue;
             t.progress += p;
             t.sites++;
-            if (*(*it + 0x608) || *(*it + 0x609)) t.paid++;
+            if (*(bld + 0x608) || *(bld + 0x609)) t.paid++;
         }
+        ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return;
+        ok = false;
     }
-    g_moneyTicks[g_moneyTickCount++ % MONEY_TRACE_TICKS] = t;
+    DiagLog_EndSafeSeh();
+    if (ok) {
+        g_moneyTicks[g_moneyTickCount++ % MONEY_TRACE_TICKS] = t;
+    }
 }
 
 void Determinism_DumpMoneyTrace(unsigned long long tick)
@@ -2449,6 +2489,7 @@ static bool InstallLoadingScreenHooks()
 
 bool Determinism_Install()
 {
+    EnsureSelfDllBounds();
     TsmEnsureCriticalSection(&g_statusLockOnce, &g_statusLock);
     int ok = 0;
     ok += PatchIat(g_exe, DLL_CRT_UTILITY, "rand", (void*)&H_rand, (void**)&o_rand, "det rand");

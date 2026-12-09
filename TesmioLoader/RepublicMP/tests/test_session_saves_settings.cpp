@@ -4415,6 +4415,21 @@ static bool SubTest_V1820_Bug2_SaveLoadGenerationVerification()
     TEST_CHECK(SaveLoad_EvaluateWaitStep(teardownIn, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
     TEST_CHECK(nextGrace == 0);
 
+    // 1h-b. Active StartLoadingScreen (worldLoading=true, inLoadWorldCall=false) at startTimeoutMs=45000
+    //       must CONTINUE through >45s asset init, and wait after loadCompleted until !worldLoading
+    SaveLoadWaitInput screenInitIn = stuckIn;
+    screenInitIn.startTimeoutMs = 45000;
+    screenInitIn.totalWaitedMs = 45000;
+    screenInitIn.inLoadWorldCall = false;
+    screenInitIn.worldLoading = true;
+    screenInitIn.triggerNonZero = false;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(screenInitIn, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
+    screenInitIn.loadStartedNow = 6;
+    screenInitIn.loadCompletedNow = 6;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(screenInitIn, &nextGrace) == SAVE_LOAD_WAIT_CONTINUE);
+    screenInitIn.worldLoading = false;
+    TEST_CHECK(SaveLoad_EvaluateWaitStep(screenInitIn, &nextGrace) == SAVE_LOAD_WAIT_DONE);
+
     // 1i. SaveLoad P0 #1: inLoadWorldCall vs aborted timeout & finite abortTimeoutMs cap
     SaveLoadWaitInput abortIn = {};
     abortIn.loadStartedBefore = 5;

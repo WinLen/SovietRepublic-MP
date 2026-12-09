@@ -93,6 +93,12 @@ extern bool SimPatches_GetActivePlacementInfo(char* outName, size_t maxLen, floa
 extern void SimPatches_ClearPlacementActive();
 extern void SimPatches_RecordPlacementForTest(const char* name, float x, float y, float z);
 extern bool SaveSync_CheckRoadDlcAllowed(int category, int typeId, const char* toolName = nullptr);
+extern void TwoStates_ResetBorderHeightCacheForTest();
+extern int TwoStates_GetBorderHeightSampleBatchCountForTest();
+extern bool TwoStates_GetBorderHeightsCachedForTest(float lz, float borderHalfWidth, unsigned long long nowMs, float* outCenter81);
+extern float TwoStates_InterpolateBorderCenterHeightForTest(float lz, float borderHalfWidth, unsigned long long nowMs);
+extern void TwoStates_ResetCountLimitCacheForTest();
+extern uint64_t TwoStates_GetCountLimitScanCountForTest();
 
 // ---------------------------------------------------------------------------
 // Minimal Test Framework Globals & Macros
@@ -314,3 +320,8 @@ bool Test_V1820_Bug1And3_RoadCrashAndOneWayTwoWay();
 bool Test_V1820_Bug2And4_SaveLoadAndModalUi();
 bool Test_V1820_Bug5_DecorPavementsAndTrees();
 bool Test_V1820_Bug6_ClientToolcoAndAutoSearchPreservation();
+bool Test_Perf_StateHashHeldFrameAndDiagLog();
+bool Test_Perf_SoftSyncScratchMissMapAndResCache();
+bool Test_Perf_CommandsSboMemoAndRoadSyncAtomicQueue();
+bool Test_Perf_LsMessageSsoBulkAndSaveDeltaSinglePass();
+bool Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery();

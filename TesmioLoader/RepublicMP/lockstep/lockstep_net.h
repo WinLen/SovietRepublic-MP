@@ -125,3 +125,7 @@ void LockstepNet_CompareSummariesForTest(unsigned long long tick, const StateSum
 
 // Sends the client's compressed log bundle to the Host (on DESYNC, DISCONNECT, or CRASH).
 void LockstepNet_SendClientLogs(const char* reason);
+
+// Test helpers for verifying LsMessage 64 B inline SSO and batch inbox drain.
+bool LockstepNet_TestMessageSsoForTest(size_t payloadBytes, bool* outIsInline, uint8_t* outFirstByte, uint8_t* outLastByte);
+void LockstepNet_EnqueueInboxForTest(unsigned type, const void* data, size_t size);

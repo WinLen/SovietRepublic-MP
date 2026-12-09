@@ -2319,6 +2319,30 @@ static void LogSteamP2PConnectResult(uint64_t remoteSteamId, unsigned short port
          info.ok ? 1 : 0);
 }
 
+static void WaitSlotDataCvMs(SOCKET s, DWORD waitMs, bool stopIfConnected)
+{
+    if (waitMs == 0) return;
+    EnterCriticalSection(&s_lock);
+    const SteamSocketSlot* slot = ResolveSlotLocked(s);
+    if (slot && !slot->localClosed && !slot->remoteFin && (!stopIfConnected || !slot->connected)) {
+        SleepConditionVariableCS(&s_dataCv, &s_lock, waitMs);
+    }
+    LeaveCriticalSection(&s_lock);
+}
+
+static DWORD ComputeAdaptivePollWaitMs(int emptyPolls, bool isBulk, bool hasTransport, DWORD maxMs)
+{
+    if (maxMs == 0) return 0;
+    if (!hasTransport) return maxMs;
+    DWORD step = 1u;
+    if (isBulk) {
+        step = (emptyPolls < 3) ? 1u : ((emptyPolls < 8) ? 2u : 4u);
+    } else {
+        step = (emptyPolls < 2) ? 1u : ((emptyPolls < 6) ? 4u : 8u);
+    }
+    return (step < maxMs) ? step : maxMs;
+}
+
 static SOCKET ConnectGns(uint64_t remoteSteamId, unsigned short port,
                          DWORD connectTimeoutMs, DWORD ioTimeoutMs,
                          volatile bool* cancelFlag, bool* outRemoteReject = nullptr,
@@ -2434,7 +2458,7 @@ static SOCKET ConnectGns(uint64_t remoteSteamId, unsigned short port,
             SteamP2P_CloseSocket(sock);
             return INVALID_SOCKET;
         }
-        Sleep(10);
+        WaitSlotDataCvMs(sock, 10u, true);
     }
 }
 
@@ -2524,7 +2548,7 @@ static SOCKET ConnectLegacy(uint64_t remoteSteamId, unsigned short port,
             SteamP2P_CloseSocket(sock);
             return INVALID_SOCKET;
         }
-        Sleep(20);
+        WaitSlotDataCvMs(sock, 20u, true);
     }
 }
 
@@ -2758,20 +2782,21 @@ static bool SendGnsExact(SOCKET s, const uint8_t* bytes, size_t size)
             if (wasBulk) {
                 ++slot->bulkStats.bpWaits;
             }
-            LeaveCriticalSection(&s_lock);
 
             const int32_t trackQueued = limitHit ? std::max<int32_t>(pendingReliable, 1) : pendingReliable;
             if (trackQueued < minQueuedSeen) {
                 minQueuedSeen = trackQueued;
                 stallStart = GetTickCount64();
             } else if ((GetTickCount64() - stallStart) > 30000ULL) {
+                LeaveCriticalSection(&s_lock);
                 Logf("republicmp  STEAM_P2P: GNS SendExact backpressure timeout on channel %u (queued=%d, sent=%zu/%zu)",
                      (unsigned)port, (int)pendingReliable, sent, size);
                 return false;
             }
             const ULONGLONG bpStart = GetTickCount64();
-            Sleep(2);
+            SleepConditionVariableCS(&s_dataCv, &s_lock, 2);
             pendingBpMs += (GetTickCount64() - bpStart);
+            LeaveCriticalSection(&s_lock);
         }
         sent += sentChunk;
     }
@@ -2862,19 +2887,20 @@ static bool SendLegacyExact(SOCKET s, const uint8_t* bytes, size_t size)
             if (wasBulk) {
                 ++slot->bulkStats.bpWaits;
             }
-            LeaveCriticalSection(&s_lock);
 
             if (queuedBytes < minQueuedSeen) {
                 minQueuedSeen = queuedBytes;
                 stallStart = GetTickCount64();
             } else if (GetTickCount64() - stallStart > 30000) {
+                LeaveCriticalSection(&s_lock);
                 Logf("republicmp  STEAM_P2P: SendExact backpressure timeout on channel %u (queued=%d, sent=%zu/%zu)",
                      (unsigned)port, (int)queuedBytes, sent, size);
                 return false;
             }
             const ULONGLONG bpStart = GetTickCount64();
-            Sleep(2);
+            SleepConditionVariableCS(&s_dataCv, &s_lock, 2);
             pendingBpMs += (GetTickCount64() - bpStart);
+            LeaveCriticalSection(&s_lock);
         }
         sent += sentChunk;
     }
@@ -2968,7 +2994,7 @@ bool SteamP2P_FlushSend(SOCKET s, DWORD timeoutMs)
                  (unsigned)port, (int)queuedBytes);
             return false;
         }
-        Sleep(2);
+        WaitSlotDataCvMs(s, 2u, false);
     }
 }
 
@@ -2995,62 +3021,105 @@ static bool IsSlotEofLocked(const SteamSocketSlot& slot, ULONGLONG waitStart, bo
     return false;
 }
 
-bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size, volatile bool* cancelFlag)
+static int SteamP2P_RecvImpl(SOCKET s, void* data, size_t size, bool waitExact, volatile bool* cancelFlag)
 {
-    if (!data && size > 0) return false;
-    if (!DecodeSteamSocket(s, nullptr, nullptr)) return false;
+    if (!data && size > 0) return -1;
+    if (!DecodeSteamSocket(s, nullptr, nullptr)) return -1;
+    if (size == 0) return waitExact ? 0 : -1;
 
+    const size_t targetSize = (!waitExact && size > static_cast<size_t>(INT_MAX))
+        ? static_cast<size_t>(INT_MAX) : size;
     uint8_t* out = (uint8_t*)data;
     size_t received = 0;
     ULONGLONG waitStart = GetTickCount64();
+    int emptyPolls = 0;
     EnsureLock();
 
-    while (received < size) {
-        if (cancelFlag != nullptr && *cancelFlag) return false;
+    while (received < targetSize) {
+        if (cancelFlag != nullptr && *cancelFlag) return -1;
         EnterCriticalSection(&s_lock);
         SteamSocketSlot* slot = ResolveSlotLocked(s);
         if (!slot || slot->localClosed) {
             LeaveCriticalSection(&s_lock);
-            return false;
+            return -1;
         }
-        const size_t need = size - received;
+        const size_t need = waitExact ? (targetSize - received) : 1u;
         if (slot->recvBuf.Size() < need) {
             PumpSlotLocked(slot);
             slot = ResolveSlotLocked(s);
             if (!slot || slot->localClosed) {
                 LeaveCriticalSection(&s_lock);
-                return false;
+                return -1;
             }
         }
 
-        size_t avail = slot->recvBuf.Size();
+        const size_t avail = slot->recvBuf.Size();
         if (avail > 0) {
-            size_t take = slot->recvBuf.Pop(out + received, size - received);
+            const size_t take = slot->recvBuf.Pop(out + received, targetSize - received);
             received += take;
-            waitStart = GetTickCount64();
             LeaveCriticalSection(&s_lock);
+            if (!waitExact) {
+                return static_cast<int>(received);
+            }
+            waitStart = GetTickCount64();
+            emptyPolls = 0;
             continue;
         }
 
-        bool eof = IsSlotEofLocked(*slot, waitStart, true);
-        DWORD timeoutMs = slot->ioTimeoutMs;
+        const bool eof = IsSlotEofLocked(*slot, waitStart, true);
+        const DWORD timeoutMs = slot->ioTimeoutMs;
         if (eof) {
             LeaveCriticalSection(&s_lock);
-            return false;
+            return -1;
         }
-        if (timeoutMs != 0 && (GetTickCount64() - waitStart) >= timeoutMs) {
+        const ULONGLONG elapsed = GetTickCount64() - waitStart;
+        if (timeoutMs != 0 && elapsed >= timeoutMs) {
             LeaveCriticalSection(&s_lock);
-            Logf("republicmp  STEAM_P2P: RecvExact timeout after %u ms", timeoutMs);
-            return false;
+            Logf("republicmp  STEAM_P2P: %s timeout after %u ms",
+                 waitExact ? "RecvExact" : "RecvSome", timeoutMs);
+            return -1;
         }
         if (cancelFlag != nullptr && *cancelFlag) {
             LeaveCriticalSection(&s_lock);
-            return false;
+            return -1;
         }
-        SleepConditionVariableCS(&s_dataCv, &s_lock, 1);
+        const bool hasTransport = slot->isGns || (s_available && s_pSteamNetworking != nullptr);
+        const DWORD maxStep = hasTransport ? 8u : 10u;
+        DWORD clampedMax = maxStep;
+        if (timeoutMs != 0) {
+            const DWORD rem = static_cast<DWORD>(timeoutMs - elapsed);
+            if (rem < clampedMax) clampedMax = rem;
+        }
+        const DWORD waitMs = ComputeAdaptivePollWaitMs(emptyPolls, slot->bulkMode, hasTransport, clampedMax);
+        ++emptyPolls;
+        SleepConditionVariableCS(&s_dataCv, &s_lock, waitMs);
         LeaveCriticalSection(&s_lock);
     }
+    return static_cast<int>(received);
+}
+
+bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size, volatile bool* cancelFlag)
+{
+    if (size == 0) {
+        return DecodeSteamSocket(s, nullptr, nullptr);
+    }
+    const size_t maxAllowed = static_cast<size_t>(INT_MAX);
+    uint8_t* out = (uint8_t*)data;
+    size_t rem = size;
+    while (rem > 0) {
+        const size_t step = (rem > maxAllowed) ? maxAllowed : rem;
+        if (SteamP2P_RecvImpl(s, out, step, true, cancelFlag) != static_cast<int>(step)) {
+            return false;
+        }
+        out += step;
+        rem -= step;
+    }
     return true;
+}
+
+int SteamP2P_RecvSome(SOCKET s, void* data, size_t maxBytes, volatile bool* cancelFlag)
+{
+    return SteamP2P_RecvImpl(s, data, maxBytes, false, cancelFlag);
 }
 
 int SteamP2P_PollReadable(SOCKET s, DWORD timeoutMs, size_t minBytes)
@@ -3059,6 +3128,7 @@ int SteamP2P_PollReadable(SOCKET s, DWORD timeoutMs, size_t minBytes)
 
     const size_t wantBytes = (minBytes > 0) ? minBytes : 1u;
     const ULONGLONG start = GetTickCount64();
+    int emptyPolls = 0;
     EnsureLock();
 
     for (;;) {
@@ -3092,7 +3162,9 @@ int SteamP2P_PollReadable(SOCKET s, DWORD timeoutMs, size_t minBytes)
             return 0;
         }
         const DWORD rem = static_cast<DWORD>(timeoutMs - elapsed);
-        const DWORD waitMs = (rem > 1u) ? 1u : rem;
+        const bool hasTransport = slot->isGns || (s_available && s_pSteamNetworking != nullptr);
+        const DWORD waitMs = ComputeAdaptivePollWaitMs(emptyPolls, slot->bulkMode, hasTransport, rem);
+        ++emptyPolls;
         SleepConditionVariableCS(&s_dataCv, &s_lock, waitMs);
         LeaveCriticalSection(&s_lock);
     }

@@ -19,12 +19,23 @@ void DiagLog_LogStartupSummary(void);
 // Writes a formatted line to RepublicMP_Diagnostics.log.
 void DiagLog_Printf(const char* category, const char* fmt, ...);
 
+// Flushes any buffered diagnostic log lines to disk immediately.
+void DiagLog_Flush(void);
+// Crash/exit-safe flush: uses TryEnterCriticalSection to avoid blocking on a frozen or loader-locked owner.
+bool DiagLog_FlushCrashSafe(void);
+
 // Optional test sink observing DiagLog_Printf and DiagLog_CrashPrintf output (category, body).
 typedef void (*DiagLogPrintfTestSinkFn)(const char* category, const char* body, void* ctx);
 void DiagLog_SetPrintfTestSinkForTest(DiagLogPrintfTestSinkFn sink, void* ctx);
 long DiagLog_GetVehLogCountForTest(void);
 void DiagLog_SetFrameThreadIdForTest(unsigned long tid);
 void DiagLog_ResetCrashStateForTest(void);
+bool DiagLog_OpenTestFileForTest(const char* path);
+void DiagLog_CloseTestFileForTest(void);
+void DiagLog_GetFlushStatsForTest(uint64_t* outWriteCalls, uint64_t* outFlushCalls, size_t* outBufferedBytes);
+void DiagLog_ResetFlushStatsForTest(void);
+void DiagLog_SetTestTickMsForTest(uint64_t tickMs);
+bool DiagLog_RunCrashFlushUnderContentionForTest(const char* body, bool* outFlushAcquired);
 
 // Called every frame from SaveSync_Tick() to record state transitions and
 // periodic 5-second session/lockstep/SteamP2P telemetry snapshots.

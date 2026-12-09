@@ -24,8 +24,78 @@
 // run 2 after the same ticks, with no input; both runs must stay identical.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#include <utility>
+#include <vector>
 #include "tesmio_plugin.h"
+
+template <size_t kInlineCap, typename SizeT = size_t>
+struct TsmSmallByteBuf {
+    SizeT size = 0;
+    unsigned char inlineBuf[kInlineCap] = {};
+    std::vector<unsigned char> heap;
+
+    TsmSmallByteBuf() = default;
+    TsmSmallByteBuf(const TsmSmallByteBuf& other) { CopyFrom(other); }
+    TsmSmallByteBuf& operator=(const TsmSmallByteBuf& other)
+    {
+        if (this != &other) CopyFrom(other);
+        return *this;
+    }
+    TsmSmallByteBuf(TsmSmallByteBuf&& other) noexcept { MoveFrom(other); }
+    TsmSmallByteBuf& operator=(TsmSmallByteBuf&& other) noexcept
+    {
+        if (this != &other) MoveFrom(other);
+        return *this;
+    }
+
+    bool AssignTwo(const void* a, size_t na, const void* b = nullptr, size_t nb = 0)
+    {
+        const size_t total = na + nb;
+        size = static_cast<SizeT>(total);
+        if (total == 0u) {
+            heap.clear();
+            return true;
+        }
+        if (total <= kInlineCap) {
+            heap.clear();
+        } else {
+            heap.resize(total);
+        }
+        unsigned char* dst = MutableData();
+        if (na > 0u && a != nullptr) memcpy(dst, a, na);
+        if (nb > 0u && b != nullptr) memcpy(dst + na, b, nb);
+        return true;
+    }
+
+    unsigned char* MutableData() { return (size <= kInlineCap) ? inlineBuf : heap.data(); }
+    const unsigned char* Data() const { return (size <= kInlineCap) ? inlineBuf : heap.data(); }
+    size_t Size() const { return static_cast<size_t>(size); }
+    bool Empty() const { return size == 0; }
+    bool IsInline() const { return size <= kInlineCap; }
+
+private:
+    void CopyFrom(const TsmSmallByteBuf& other)
+    {
+        AssignTwo(other.Data(), other.Size());
+    }
+
+    void MoveFrom(TsmSmallByteBuf& other) noexcept
+    {
+        size = other.size;
+        if (size == 0) {
+            heap.clear();
+        } else if (size <= kInlineCap) {
+            memcpy(inlineBuf, other.inlineBuf, static_cast<size_t>(size));
+            heap.clear();
+        } else {
+            heap = std::move(other.heap);
+        }
+        other.size = 0;
+    }
+};
 
 enum LockstepCommandKind {
     LS_CMD_SEGMENT = 1,      // RoadSyncMsg: a drag tool's finished segment

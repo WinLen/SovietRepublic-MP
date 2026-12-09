@@ -10,9 +10,10 @@
 #include "../core/crash_upload.h"
 #include "../transport/network.h"
 #include "../transport/steam_p2p.h"
+#include <algorithm>
+#include <atomic>
 #include <deque>
 #include <vector>
-#include <atomic>
 #include <string.h>
 #include <stdio.h>
 
@@ -77,18 +78,76 @@ struct LsCursor {
 #endif
 #define LS_HASH_KEEP 32
 
+static constexpr size_t kLsMessageInlineCap = 64u;
+
 struct LsMessage {
-    unsigned type;
-    std::vector<BYTE> data;
+    unsigned type = 0;
+    uint32_t size = 0;
+    TsmSmallByteBuf<kLsMessageInlineCap, uint32_t> buf;
+
+    LsMessage() = default;
+    LsMessage(const LsMessage&) = default;
+    LsMessage& operator=(const LsMessage&) = default;
+    LsMessage(LsMessage&& other) noexcept
+        : type(other.type), size(other.size), buf(std::move(other.buf))
+    {
+        other.type = 0;
+        other.size = 0;
+    }
+    LsMessage& operator=(LsMessage&& other) noexcept
+    {
+        if (this != &other) {
+            type = other.type;
+            size = other.size;
+            buf = std::move(other.buf);
+            other.type = 0;
+            other.size = 0;
+        }
+        return *this;
+    }
+
+    bool Resize(size_t n)
+    {
+        if (n > LS_MAX_PAYLOAD) return false;
+        size = static_cast<uint32_t>(n);
+        if (n <= kLsMessageInlineCap) {
+            buf.size = size;
+            buf.heap.clear();
+            return true;
+        }
+        buf.size = size;
+        buf.heap.resize(n);
+        return true;
+    }
+
+    bool Assign(unsigned msgType, const void* a, size_t na, const void* b = nullptr, size_t nb = 0)
+    {
+        if (na > LS_MAX_PAYLOAD || nb > LS_MAX_PAYLOAD - na) return false;
+        type = msgType;
+        size = static_cast<uint32_t>(na + nb);
+        return buf.AssignTwo(a, na, b, nb);
+    }
+
+    BYTE* Data() { return buf.MutableData(); }
+    const BYTE* Data() const { return buf.Data(); }
+    size_t Size() const { return buf.Size(); }
+    bool Empty() const { return buf.Empty(); }
+    bool IsInline() const { return buf.IsInline(); }
 };
 
 static SOCKET g_sock = INVALID_SOCKET;
 static std::atomic<bool> g_isSteamP2P{false};
-static volatile bool g_connected = false;
+static std::atomic<bool> g_connected{false};
 static bool g_isHost = false;
 static HANDLE g_recvThread = nullptr;
+static HANDLE g_sendThread = nullptr;
 static CRITICAL_SECTION g_inLock, g_sendLock;
-static std::deque<LsMessage> g_inbox;
+static CONDITION_VARIABLE g_sendCv = CONDITION_VARIABLE_INIT;
+static std::vector<LsMessage> g_inbox;
+static std::atomic<bool> g_inboxNonEmpty{false};
+static std::vector<LsMessage> g_ctrlSendQueue;
+static std::deque<LsMessage> g_bulkSendQueue;
+static bool g_sendCloseRequested = false;
 static PartnerCursorInfo g_partnerCursor = {};
 
 // Host side.
@@ -132,32 +191,118 @@ static void Locks()
     }, &g_inLock, nullptr);
     InitOnceExecuteOnce(&g_sendLockOnce, [](PINIT_ONCE, PVOID p, PVOID*) -> BOOL {
         InitializeCriticalSection((CRITICAL_SECTION*)p);
+        InitializeConditionVariable(&g_sendCv);
         return TRUE;
     }, &g_sendLock, nullptr);
 }
 
+static bool SendExactChunkedOnSendThread(SOCKET sock, const LsMessage& m)
+{
+    if (!g_connected.load(std::memory_order_acquire)) return false;
+    const LsHeader h = { m.type, m.size };
+    if (!NetworkSendExact(sock, &h, sizeof(h))) return false;
+    const BYTE* ptr = m.Data();
+    size_t sent = 0;
+    const size_t total = m.Size();
+    static constexpr size_t kBulkChunkBytes = 32768u;
+    while (sent < total) {
+        const size_t chunk = std::min(total - sent, kBulkChunkBytes);
+        if (!NetworkSendExact(sock, ptr + sent, chunk)) return false;
+        sent += chunk;
+    }
+    return true;
+}
+
+static DWORD WINAPI SendThread(LPVOID lpParam)
+{
+    const SOCKET sock = static_cast<SOCKET>(reinterpret_cast<uintptr_t>(lpParam));
+    std::vector<LsMessage> ctrlSendBatch;
+    std::vector<unsigned char> wireBatch;
+    wireBatch.reserve(4096u);
+    for (;;) {
+        ctrlSendBatch.clear();
+        LsMessage bulkMsg;
+        bool haveBulk = false;
+
+        EnterCriticalSection(&g_sendLock);
+        while (g_ctrlSendQueue.empty() && g_bulkSendQueue.empty() &&
+               !g_sendCloseRequested && g_connected.load(std::memory_order_acquire)) {
+            SleepConditionVariableCS(&g_sendCv, &g_sendLock, INFINITE);
+        }
+        if (!g_connected.load(std::memory_order_acquire)) {
+            LeaveCriticalSection(&g_sendLock);
+            return 0;
+        }
+        if (!g_ctrlSendQueue.empty()) {
+            ctrlSendBatch.swap(g_ctrlSendQueue);
+        } else if (!g_bulkSendQueue.empty()) {
+            bulkMsg = std::move(g_bulkSendQueue.front());
+            g_bulkSendQueue.pop_front();
+            haveBulk = true;
+        } else {
+            const bool sendBye = g_sendCloseRequested && g_connected.load(std::memory_order_acquire);
+            LeaveCriticalSection(&g_sendLock);
+            if (sendBye) {
+                const LsHeader byeHdr = { LS_BYE, 0u };
+                (void)NetworkSendExact(sock, &byeHdr, sizeof(byeHdr));
+            }
+            return 0;
+        }
+        LeaveCriticalSection(&g_sendLock);
+
+        bool ok = true;
+        if (!ctrlSendBatch.empty()) {
+            wireBatch.clear();
+            for (const LsMessage& m : ctrlSendBatch) {
+                const LsHeader h = { m.type, m.size };
+                const size_t off = wireBatch.size();
+                wireBatch.resize(off + sizeof(h) + m.Size());
+                memcpy(wireBatch.data() + off, &h, sizeof(h));
+                if (m.Size() > 0) {
+                    memcpy(wireBatch.data() + off + sizeof(h), m.Data(), m.Size());
+                }
+            }
+            ctrlSendBatch.clear();
+            ok = NetworkSendExact(sock, wireBatch.data(), wireBatch.size());
+        } else if (haveBulk) {
+            ok = SendExactChunkedOnSendThread(sock, bulkMsg);
+        }
+        if (!ok) {
+            if (g_connected.exchange(false, std::memory_order_acq_rel)) {
+                Logf("republicmp  LOCKSTEP: send failed - the connection is lost");
+            }
+            return 0;
+        }
+    }
+}
+
 static bool Send(unsigned type, const void* a, size_t na, const void* b = nullptr, size_t nb = 0)
 {
-    if (!g_connected) return false;
-    LsHeader h = { type, (unsigned)(na + nb) };
+    if (!g_connected.load(std::memory_order_acquire)) return false;
+    LsMessage m;
+    if (!m.Assign(type, a, na, b, nb)) return false;
+    Locks();
     EnterCriticalSection(&g_sendLock);
-    SOCKET s = g_sock;
-    if (!g_connected || s == INVALID_SOCKET) {
+    if (!g_connected.load(std::memory_order_acquire) || g_sendCloseRequested ||
+        g_sock == INVALID_SOCKET || g_sendThread == nullptr) {
         LeaveCriticalSection(&g_sendLock);
         return false;
     }
-    static std::vector<unsigned char> s_sendBuf;
-    s_sendBuf.resize(sizeof(h) + na + nb);
-    memcpy(s_sendBuf.data(), &h, sizeof(h));
-    if (na) memcpy(s_sendBuf.data() + sizeof(h), a, na);
-    if (nb) memcpy(s_sendBuf.data() + sizeof(h) + na, b, nb);
-    bool ok = NetworkSendExact(s, s_sendBuf.data(), s_sendBuf.size());
-    LeaveCriticalSection(&g_sendLock);
-    if (!ok && g_connected) {
-        g_connected = false;
-        Logf("republicmp  LOCKSTEP: send failed - the connection is lost");
+    bool queued = true;
+    if (type == LS_CLIENT_LOGS) {
+        if (g_bulkSendQueue.size() < 4u) {
+            g_bulkSendQueue.push_back(std::move(m));
+        } else {
+            queued = false;
+        }
+    } else {
+        g_ctrlSendQueue.push_back(std::move(m));
     }
-    return ok;
+    if (queued) {
+        WakeConditionVariable(&g_sendCv);
+    }
+    LeaveCriticalSection(&g_sendLock);
+    return queued;
 }
 
 void LockstepNet_SendClientLogs(const char* reason)
@@ -187,12 +332,12 @@ static DWORD WINAPI RecvThread(LPVOID lpParam)
         if (!NetworkRecvExact(sock, &h, sizeof(h)) || h.size > LS_MAX_PAYLOAD) break;
         LsMessage m;
         m.type = h.type;
-        m.data.resize(h.size);
-        if (h.size && !NetworkRecvExact(sock, m.data.data(), h.size)) break;
+        if (!m.Resize(h.size)) break;
+        if (h.size && !NetworkRecvExact(sock, m.Data(), h.size)) break;
         g_lastReceived = GetTickCount64();
         if (h.type == LS_PING) {
-            if (m.data.size() == sizeof(LsPing)) {
-                LsPing p = *(const LsPing*)m.data.data();
+            if (m.Size() == sizeof(LsPing)) {
+                LsPing p = *(const LsPing*)m.Data();
                 if (p.reply) {
                     ULONGLONG now = GetTickCount64();
                     g_rttMs = now >= p.sentMs ? now - p.sentMs : 0;
@@ -205,8 +350,8 @@ static DWORD WINAPI RecvThread(LPVOID lpParam)
             continue;
         }
         if (h.type == LS_CURSOR) {
-            if (m.data.size() == sizeof(LsCursor)) {
-                LsCursor c = *(const LsCursor*)m.data.data();
+            if (m.Size() == sizeof(LsCursor)) {
+                LsCursor c = *(const LsCursor*)m.Data();
                 ULONGLONG now = GetTickCount64();
                 EnterCriticalSection(&g_inLock);
                 g_partnerCursor.valid = true;
@@ -231,8 +376,8 @@ static DWORD WINAPI RecvThread(LPVOID lpParam)
                     g_partnerCursor.pingSeq++;
                 }
                 LeaveCriticalSection(&g_inLock);
-            } else if (m.data.size() == sizeof(LsCursorLegacy)) {
-                LsCursorLegacy c = *(const LsCursorLegacy*)m.data.data();
+            } else if (m.Size() == sizeof(LsCursorLegacy)) {
+                LsCursorLegacy c = *(const LsCursorLegacy*)m.Data();
                 ULONGLONG now = GetTickCount64();
                 EnterCriticalSection(&g_inLock);
                 g_partnerCursor.valid = true;
@@ -261,23 +406,25 @@ static DWORD WINAPI RecvThread(LPVOID lpParam)
             continue;
         }
         if (h.type == LS_CLIENT_LOGS) {
-            if (g_isHost && !m.data.empty()) {
-                DiagLog_SaveRemoteClientLogBundle(m.data.data(), m.data.size());
+            if (g_isHost && !m.Empty()) {
+                DiagLog_SaveRemoteClientLogBundle(m.Data(), m.Size());
             }
             continue;
         }
         if (h.type == LS_DESYNC) {
             char desyncBuf[256] = "";
-            const size_t n = m.data.size() < sizeof(g_desync) - 1 ? m.data.size() : sizeof(g_desync) - 1;
+            const size_t n = m.Size() < sizeof(g_desync) - 1 ? m.Size() : sizeof(g_desync) - 1;
+            const BYTE* dp = m.Data();
             Locks();
             EnterCriticalSection(&g_inLock);
-            for (size_t i = 0; i < n; ++i) g_desync[i] = static_cast<char>(m.data[i]);
+            for (size_t i = 0; i < n; ++i) g_desync[i] = static_cast<char>(dp[i]);
             g_desync[n] = '\0';
             strncpy_s(desyncBuf, sizeof(desyncBuf), g_desync, _TRUNCATE);
             LeaveCriticalSection(&g_inLock);
             Logf("republicmp  LOCKSTEP: the host reports - %s", desyncBuf);
             unsigned long long tick = 0;
             if (sscanf_s(desyncBuf, "the games differ after tick %llu", &tick) == 1) Determinism_DumpMoneyTrace(tick);
+            DiagLog_Flush();
             // Fall through to g_inbox so the game thread logs per-object DESYNC breakdown and uploads Client logs safely.
         }
         if (h.type == LS_BYE) {
@@ -292,10 +439,15 @@ static DWORD WINAPI RecvThread(LPVOID lpParam)
         }
         EnterCriticalSection(&g_inLock);
         g_inbox.push_back(std::move(m));
+        g_inboxNonEmpty.store(true, std::memory_order_release);
         LeaveCriticalSection(&g_inLock);
     }
     if (g_connected) Logf("republicmp  LOCKSTEP: the connection is closed");
+    EnterCriticalSection(&g_sendLock);
     g_connected = false;
+    WakeAllConditionVariable(&g_sendCv);
+    LeaveCriticalSection(&g_sendLock);
+    DiagLog_Flush();
     return 0;
 }
 
@@ -303,6 +455,7 @@ static void ResetState()
 {
     EnterCriticalSection(&g_inLock);
     g_inbox.clear();
+    g_inboxNonEmpty.store(false, std::memory_order_release);
     g_grants.clear();
     memset(&g_partnerCursor, 0, sizeof(g_partnerCursor));
     g_playerCompleted = 0;
@@ -328,6 +481,12 @@ static void ResetState()
     g_grantBacklog = 0;
     g_isSteamP2P.store(false, std::memory_order_release);
     LeaveCriticalSection(&g_inLock);
+
+    EnterCriticalSection(&g_sendLock);
+    g_ctrlSendQueue.clear();
+    g_bulkSendQueue.clear();
+    g_sendCloseRequested = false;
+    LeaveCriticalSection(&g_sendLock);
 }
 
 static bool Started(SOCKET s, bool host)
@@ -338,8 +497,14 @@ static bool Started(SOCKET s, bool host)
     g_isSteamP2P.store(SteamP2P_IsSteamSocket(s), std::memory_order_release);
     g_isHost = host;
     g_connected = true;
+    g_sendThread = CreateThread(nullptr, 0, SendThread,
+                                reinterpret_cast<LPVOID>(static_cast<uintptr_t>(s)), 0, nullptr);
     g_recvThread = CreateThread(nullptr, 0, RecvThread,
                                 reinterpret_cast<LPVOID>(static_cast<uintptr_t>(s)), 0, nullptr);
+    if (!g_sendThread || !g_recvThread) {
+        LockstepNet_Close();
+        return false;
+    }
     Logf("republicmp  LOCKSTEP: connected as %s", host ? "host" : "player");
     return true;
 }
@@ -373,15 +538,41 @@ void LockstepNet_Close()
     SOCKET curSock = (SOCKET)InterlockedCompareExchange64((volatile LONG64*)&g_sock, 0, 0);
     if (curSock != INVALID_SOCKET && g_connected) {
         if (!g_isHost) LockstepNet_SendClientLogs("DISCONNECT");
-        Send(LS_BYE, nullptr, 0);
+        DiagLog_Flush();
     }
     EnterCriticalSection(&g_sendLock);
+    g_sendCloseRequested = true;
+    WakeAllConditionVariable(&g_sendCv);
+    LeaveCriticalSection(&g_sendLock);
+
+    HANDLE hSend = InterlockedExchangePointer(&g_sendThread, nullptr);
+    if (hSend) {
+        if (GetThreadId(hSend) != GetCurrentThreadId()) {
+            WaitForSingleObject(hSend, 500);
+        }
+    }
+
+    EnterCriticalSection(&g_sendLock);
     g_connected = false;
+    g_ctrlSendQueue.clear();
+    g_bulkSendQueue.clear();
+    WakeAllConditionVariable(&g_sendCv);
     SOCKET s = (SOCKET)InterlockedExchange64((volatile LONG64*)&g_sock, (LONG64)INVALID_SOCKET);
     if (s != INVALID_SOCKET) {
         NetworkShutdownSocket(s, SD_SEND);
     }
     LeaveCriticalSection(&g_sendLock);
+
+    if (hSend) {
+        if (GetThreadId(hSend) != GetCurrentThreadId()) {
+            if (WaitForSingleObject(hSend, 500) == WAIT_TIMEOUT && s != INVALID_SOCKET) {
+                NetworkCloseSocket(s);
+                s = INVALID_SOCKET;
+                WaitForSingleObject(hSend, 5000);
+            }
+        }
+        CloseHandle(hSend);
+    }
 
     HANDLE h = InterlockedExchangePointer(&g_recvThread, nullptr);
     if (h) {
@@ -402,6 +593,7 @@ void LockstepNet_Close()
     EnterCriticalSection(&g_inLock);
     memset(&g_partnerCursor, 0, sizeof(g_partnerCursor));
     LeaveCriticalSection(&g_inLock);
+    DiagLog_Flush();
 }
 
 void LockstepNet_ResetTelemetry()
@@ -584,6 +776,7 @@ static void CompareSummaryPair(unsigned long long tick, const StateSummary& a, c
     StateHash_LogDesyncBreakdown(what, tick);
     Send(LS_DESYNC, desyncBuf, strlen(desyncBuf)); // the player shows it too
     Determinism_DumpMoneyTrace(tick);
+    DiagLog_Flush();
     CrashUpload_NotifyDesyncAsync(desyncBuf, tick);
 }
 
@@ -645,21 +838,24 @@ void LockstepNet_StateAfter(unsigned long long tick, const StateSummary& s)
 
 void LockstepNet_Poll()
 {
+    if (!g_inboxNonEmpty.load(std::memory_order_acquire)) return;
     Locks();
-    std::deque<LsMessage> in;
+    std::vector<LsMessage> pollScratch;
     EnterCriticalSection(&g_inLock);
-    in.swap(g_inbox);
+    pollScratch.swap(g_inbox);
+    g_inboxNonEmpty.store(false, std::memory_order_release);
     LeaveCriticalSection(&g_inLock);
-    for (LsMessage& m : in) {
-        const BYTE* p = m.data.data();
-        size_t n = m.data.size();
+
+    std::vector<LsGrant> batchGrants;
+    for (const LsMessage& m : pollScratch) {
+        const BYTE* p = m.Data();
+        const size_t n = m.Size();
         switch (m.type) {
         case LS_GRANT:
             if (n == sizeof(LsGrant)) {
-                EnterCriticalSection(&g_inLock);
-                g_grants.push_back(*(const LsGrant*)p);
-                g_grantBacklog = (LONG)g_grants.size();
-                LeaveCriticalSection(&g_inLock);
+                LsGrant g = {};
+                memcpy(&g, p, sizeof(g));
+                batchGrants.push_back(g);
             }
             break;
         case LS_CMD:
@@ -698,12 +894,61 @@ void LockstepNet_Poll()
             unsigned long long tick = 0;
             sscanf_s(desyncBuf, "the games differ after tick %llu", &tick);
             StateHash_LogDesyncBreakdown(desyncBuf, tick);
+            DiagLog_Flush();
             LockstepNet_SendClientLogs("DESYNC");
             CrashUpload_NotifyDesyncAsync(desyncBuf, tick);
             break;
         }
         }
     }
+    pollScratch.clear();
+    if (!batchGrants.empty()) {
+        EnterCriticalSection(&g_inLock);
+        for (const LsGrant& g : batchGrants) {
+            g_grants.push_back(g);
+        }
+        g_grantBacklog = (LONG)g_grants.size();
+        LeaveCriticalSection(&g_inLock);
+    }
+}
+
+bool LockstepNet_TestMessageSsoForTest(size_t payloadBytes, bool* outIsInline, uint8_t* outFirstByte, uint8_t* outLastByte)
+{
+    if (outIsInline) *outIsInline = false;
+    if (outFirstByte) *outFirstByte = 0;
+    if (outLastByte) *outLastByte = 0;
+    std::vector<BYTE> src(payloadBytes);
+    for (size_t i = 0; i < payloadBytes; ++i) {
+        src[i] = static_cast<BYTE>((i * 29u + 7u) & 0xFFu);
+    }
+    LsMessage m;
+    if (!m.Assign(LS_CMD, src.empty() ? nullptr : src.data(), src.size())) return false;
+    const LsMessage* pM = &m;
+    LsMessage moved(std::move(m));
+    if (!pM->Empty() || pM->type != 0u) return false;
+    if (moved.Size() != payloadBytes) return false;
+    if (payloadBytes > 0 && memcmp(moved.Data(), src.data(), payloadBytes) != 0) return false;
+    const LsMessage* pMoved = &moved;
+    LsMessage moveAssigned;
+    moveAssigned = std::move(moved);
+    if (!pMoved->Empty() || pMoved->type != 0u) return false;
+    if (moveAssigned.Size() != payloadBytes) return false;
+    if (payloadBytes > 0 && memcmp(moveAssigned.Data(), src.data(), payloadBytes) != 0) return false;
+    if (outIsInline) *outIsInline = moveAssigned.IsInline();
+    if (outFirstByte && payloadBytes > 0) *outFirstByte = moveAssigned.Data()[0];
+    if (outLastByte && payloadBytes > 0) *outLastByte = moveAssigned.Data()[payloadBytes - 1u];
+    return true;
+}
+
+void LockstepNet_EnqueueInboxForTest(unsigned type, const void* data, size_t size)
+{
+    Locks();
+    LsMessage m;
+    if (!m.Assign(type, data, size)) return;
+    EnterCriticalSection(&g_inLock);
+    g_inbox.push_back(std::move(m));
+    g_inboxNonEmpty.store(true, std::memory_order_release);
+    LeaveCriticalSection(&g_inLock);
 }
 
 int LockstepNet_ComputeEffectiveWindow(bool haveRtt, unsigned long long rttMs)

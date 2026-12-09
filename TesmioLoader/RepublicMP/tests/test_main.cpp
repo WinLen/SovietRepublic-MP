@@ -166,6 +166,11 @@ int main()
         { "V1823_SoftSyncBoundaryRefreshAndRollover (Boundary Veh/Bld/Rollover +0xDE0/+0xDE8, Despawn, 532-Bld Sweep)", &Test_V1823_SoftSyncBoundaryRefreshAndRollover },
         { "V1823_LoadingScreenPostLoadRaceGuard (C3DDLL64 StartLoadingScreen..StopLoadingScreen WorldLoading Guard)", &Test_V1823_LoadingScreenPostLoadRaceGuard },
         { "V1823_ModSyncWipTextDupAndLoadClear (WIP TEXT Exclusion, Dup Dedup, TickMainThread DLC Mask, EndSession Parity)", &Test_V1823_ModSyncWipTextDupAndLoadClear },
+        { "Perf_StateHashHeldFrameAndDiagLog (Raw Net/Space/Util Cache, Flat ViewHash, 2-Pass Restore, 16KB/200ms DiagLog)", &Test_Perf_StateHashHeldFrameAndDiagLog },
+        { "Perf_SoftSyncScratchMissMapAndResCache (HostTick Scratch, MissIdTable, Raw Space Check, ResHash Cache)", &Test_Perf_SoftSyncScratchMissMapAndResCache },
+        { "Perf_CommandsSboMemoAndRoadSyncAtomicQueue (128B SBO, Skip Deletes, Tool Memo, RailBlock LoadGuard & Memmove)", &Test_Perf_CommandsSboMemoAndRoadSyncAtomicQueue },
+        { "Perf_LsMessageSsoBulkAndSaveDeltaSinglePass (64B SSO, Batch Poll, Chunked Bulk, SinglePass >80% Abort, 256KB Recv)", &Test_Perf_LsMessageSsoBulkAndSaveDeltaSinglePass },
+        { "Perf_TwoStatesOverlayCacheAndZeroVirtualQuery (81pt BorderCache, CountLimitCache, VQ==0 Mode=1, Minimized Ticks)", &Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery },
     };
 
     for (const auto& tc : kTests) {

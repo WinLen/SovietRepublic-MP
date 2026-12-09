@@ -3315,6 +3315,23 @@ static HANDLE g_workerThread = nullptr;
 static char g_targetIp[64] = ROAD_SYNC_TEST_HOST_IP;
 static std::vector<RoadSyncItem> g_incoming;          // receive thread -> game thread
 static std::vector<RoadSyncAckMsg> g_incomingAcks;    // receive thread -> game thread
+static volatile LONG g_incomingQueuedCount = 0;
+
+static void PushIncomingItemLocked(const RoadSyncItem& item)
+{
+    EnterCriticalSection(&g_queueLock);
+    g_incoming.push_back(item);
+    InterlockedIncrement(&g_incomingQueuedCount);
+    LeaveCriticalSection(&g_queueLock);
+}
+
+static void PushIncomingAckLocked(const RoadSyncAckMsg& ack)
+{
+    EnterCriticalSection(&g_queueLock);
+    g_incomingAcks.push_back(ack);
+    InterlockedIncrement(&g_incomingQueuedCount);
+    LeaveCriticalSection(&g_queueLock);
+}
 
 static void CloseConnection()
 {
@@ -3393,9 +3410,7 @@ static DWORD WINAPI ReceiveLoopThread(LPVOID)
                      item->up.seq, CategoryName(item->up.category), item->up.newType, item->up.newVariant, item->up.pieceCount);
             }
 
-            EnterCriticalSection(&g_queueLock);
-            g_incoming.push_back(*item);
-            LeaveCriticalSection(&g_queueLock);
+            PushIncomingItemLocked(*item);
             delete item;
         } else if (tag == ROAD_SYNC_WIRE_DEMOLISH) {
             RoadSyncItem* item = new RoadSyncItem();
@@ -3408,9 +3423,7 @@ static DWORD WINAPI ReceiveLoopThread(LPVOID)
             }
             Logf("republicmp  ROAD_SYNC: received demolish seq=%d %s at (%.2f,%.2f,%.2f)", item->dem.seq,
                  CategoryName(item->dem.category), item->dem.cursor[0], item->dem.cursor[1], item->dem.cursor[2]);
-            EnterCriticalSection(&g_queueLock);
-            g_incoming.push_back(*item);
-            LeaveCriticalSection(&g_queueLock);
+            PushIncomingItemLocked(*item);
             delete item;
         } else if (tag == ROAD_SYNC_WIRE_PLAN_START) {
             RoadSyncItem* item = new RoadSyncItem();
@@ -3422,9 +3435,7 @@ static DWORD WINAPI ReceiveLoopThread(LPVOID)
                 break;
             }
             Logf("republicmp  ROAD_SYNC: received plan start seq=%d %s", item->plan.seq, CategoryName(item->plan.category));
-            EnterCriticalSection(&g_queueLock);
-            g_incoming.push_back(*item);
-            LeaveCriticalSection(&g_queueLock);
+            PushIncomingItemLocked(*item);
             delete item;
         } else if (tag == ROAD_SYNC_WIRE_GROUP_TOOL) {
             RoadSyncItem* item = new RoadSyncItem();
@@ -3436,9 +3447,7 @@ static DWORD WINAPI ReceiveLoopThread(LPVOID)
                 break;
             }
             Logf("republicmp  ROAD_SYNC: received group tool seq=%d mode %d", item->group.seq, item->group.mode);
-            EnterCriticalSection(&g_queueLock);
-            g_incoming.push_back(*item);
-            LeaveCriticalSection(&g_queueLock);
+            PushIncomingItemLocked(*item);
             delete item;
         } else if (tag == ROAD_SYNC_WIRE_DIRECTION) {
             RoadSyncItem* item = new RoadSyncItem();
@@ -3451,9 +3460,7 @@ static DWORD WINAPI ReceiveLoopThread(LPVOID)
             }
             Logf("republicmp  ROAD_SYNC: received direction seq=%d %s -> %d", item->dir.seq,
                  CategoryName(item->dir.category), item->dir.direction);
-            EnterCriticalSection(&g_queueLock);
-            g_incoming.push_back(*item);
-            LeaveCriticalSection(&g_queueLock);
+            PushIncomingItemLocked(*item);
             delete item;
         } else if (tag == ROAD_SYNC_WIRE_ACK) {
             RoadSyncAckMsg ack = {};
@@ -3462,9 +3469,7 @@ static DWORD WINAPI ReceiveLoopThread(LPVOID)
                 CloseConnection();
                 break;
             }
-            EnterCriticalSection(&g_queueLock);
-            g_incomingAcks.push_back(ack);
-            LeaveCriticalSection(&g_queueLock);
+            PushIncomingAckLocked(ack);
         } else {
             // Framing is out of sync (mismatched builds) - cannot recover.
             RoadSyncStatus("[ROAD_SYNC] unknown wire tag %d, dropping connection (mismatched build?)", tag);
@@ -4249,7 +4254,7 @@ static PlanStartFn g_origPlanStartExcept = nullptr;
 
 // Captured in the hook (interface thread), sent from RoadSync_Tick.
 static RoadSyncPlanStartMsg g_planCaptures[PLAN_CAPTURE_MAX];
-static int g_planCaptureCount = 0;
+static volatile LONG g_planCaptureCount = 0;
 
 static bool IsUiCall(void* ret, const unsigned int* rvas, size_t n)
 {
@@ -4322,8 +4327,9 @@ static __int64 PlanStartCommon(bool exceptGroup, void* ret, __int64 network, uns
     if (category < 0 || before == 0) return result;
     int started = before - CountStartablePlans(network, exceptGroup, (int)count, (int)group);
     EnterCriticalSection(&g_queueLock);
-    if (g_planCaptureCount < PLAN_CAPTURE_MAX) {
-        RoadSyncPlanStartMsg& m = g_planCaptures[g_planCaptureCount++];
+    const LONG idx = InterlockedCompareExchange(&g_planCaptureCount, 0, 0);
+    if (idx >= 0 && idx < PLAN_CAPTURE_MAX) {
+        RoadSyncPlanStartMsg& m = g_planCaptures[idx];
         memset(&m, 0, sizeof(m));
         m.category = category;
         m.exceptGroup = exceptGroup ? 1 : 0;
@@ -4333,6 +4339,7 @@ static __int64 PlanStartCommon(bool exceptGroup, void* ret, __int64 network, uns
         m.group = (int)group;
         m.started = started;
         m.mode = BuildMode_Read();
+        InterlockedIncrement(&g_planCaptureCount);
     }
     LeaveCriticalSection(&g_queueLock);
     return result;
@@ -4530,10 +4537,44 @@ static void ScrubVehicleRailBlockRefs(__int64 veh, __int64 blk)
 
 static void ScrubRailBlockFromVehicleSlice(__int64 blk, const __int64* vehs, size_t count)
 {
-    if (!blk || !vehs || count == 0) return;
-    for (size_t i = 0; i < count; ++i) {
-        __int64 veh = 0;
-        if (SafeReadPod(vehs + i, &veh)) ScrubVehicleRailBlockRefs(veh, blk);
+    if (!blk || !vehs || count == 0 || !IsPointerLikeX64((uint64_t)(uintptr_t)vehs)) return;
+    size_t i = 0;
+    while (i < count) {
+        bool faulted = false;
+        volatile size_t cur = i;
+        DiagLog_BeginSafeSeh();
+        __try {
+            for (size_t k = i; k < count; ++k) {
+                cur = k;
+                const __int64 veh = vehs[k];
+                if (!IsPointerLikeX64((uint64_t)veh)) continue;
+                const uintptr_t v = (uintptr_t)veh;
+                bool cleared = false;
+                if (*(__int64*)(v + VEH_RAIL_BLOCK_PREV_OFFSET) == blk) {
+                    *(__int64*)(v + VEH_RAIL_BLOCK_PREV_OFFSET) = 0;
+                    cleared = true;
+                }
+                if (*(__int64*)(v + VEH_RAIL_BLOCK_CUR_OFFSET) == blk) {
+                    *(__int64*)(v + VEH_RAIL_BLOCK_CUR_OFFSET) = 0;
+                    cleared = true;
+                }
+                if (cleared) {
+                    *(float*)(v + VEH_RAIL_BLOCK_FLOAT_OFFSET) = -1.0f;
+                    InterlockedIncrement(&g_rbScrubbedVehRefs);
+                }
+            }
+            cur = count;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            SafeMem_InvalidatePointerCache();
+            faulted = true;
+        }
+        DiagLog_EndSafeSeh();
+        i = cur;
+        if (faulted) {
+            __int64 probe = 0;
+            if (!SafeReadPod(vehs + i, &probe)) break;
+            ++i;
+        }
     }
 }
 
@@ -4555,11 +4596,17 @@ static bool EraseSubblockSlotZero(uintptr_t sub, uintptr_t vehBeg, uintptr_t veh
     if (vehEnd < vehBeg + 16u) return false;
     const size_t tailBytes = (size_t)(vehEnd - (vehBeg + 16u));
     if (tailBytes > 0) {
-        unsigned char buf[16] = {};
-        for (size_t off = 0; off < tailBytes; off += 16u) {
-            if (!SafeMemcpyPod(buf, (const void*)(vehBeg + 16u + off), 16u)) return false;
-            if (!SafeMemcpyPod((void*)(vehBeg + off), buf, 16u)) return false;
+        bool moved = false;
+        DiagLog_BeginSafeSeh();
+        __try {
+            memmove((void*)vehBeg, (const void*)(vehBeg + 16u), tailBytes);
+            moved = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            SafeMem_InvalidatePointerCache();
+            moved = false;
         }
+        DiagLog_EndSafeSeh();
+        if (!moved) return false;
     }
     return SafeWritePod((void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), vehEnd - 16u);
 }
@@ -4642,6 +4689,10 @@ static void HookedRailBlockUnregisterVeh(__int64 blk, __int64 veh)
 
 static void HookedRailBlockUnregisterAll(__int64 blk)
 {
+    if (SaveSync_IsWorldLoadInProgress() || SaveSync_IsShuttingDown()) {
+        if (g_origRailBlockUnregisterAll) g_origRailBlockUnregisterAll(blk);
+        return;
+    }
     InterlockedIncrement(&g_rbUnregisterAllCalls);
     if (!RailBlockValidateSubblocks(blk, nullptr, nullptr)) {
         InterlockedIncrement(&g_rbInvalidBlockSkips);
@@ -4655,6 +4706,10 @@ static void HookedRailBlockUnregisterAll(__int64 blk)
 
 static void HookedRailBlockDtor(__int64 blk)
 {
+    if (SaveSync_IsWorldLoadInProgress() || SaveSync_IsShuttingDown()) {
+        if (g_origRailBlockDtor) g_origRailBlockDtor(blk);
+        return;
+    }
     InterlockedIncrement(&g_rbDtorScrubs);
     if (RailBlockValidateSubblocks(blk, nullptr, nullptr)) {
         DrainRailBlockSubblocks(blk, HookedRailBlockUnregisterVeh);
@@ -4710,14 +4765,14 @@ bool RoadSync_InstallPlanStartHooks()
 }
 
 template <typename MsgT, size_t CapN, typename PackFn>
-static void FlushCapturedRoadQueue(MsgT (&queue)[CapN], int& count, int wireTag, PackFn packFn)
+static void FlushCapturedRoadQueue(MsgT (&queue)[CapN], volatile LONG& count, int wireTag, PackFn packFn)
 {
+    if (InterlockedCompareExchange(&count, 0, 0) <= 0) return;
     MsgT captured[CapN];
     EnterCriticalSection(&g_queueLock);
-    int n = count;
+    int n = (int)InterlockedExchange(&count, 0);
     if (n > (int)CapN) n = (int)CapN;
     if (n > 0) memcpy(captured, queue, sizeof(MsgT) * (size_t)n);
-    count = 0;
     LeaveCriticalSection(&g_queueLock);
     for (int i = 0; i < n; i++) {
         static RoadSyncItem s_item; // large - game thread only
@@ -4894,7 +4949,7 @@ typedef __int64 (*GroupToolFn)(__int64 world, int mode);
 static GroupToolFn g_origGroupTool = nullptr;
 
 static RoadSyncGroupToolMsg g_groupCaptures[GROUP_CAPTURE_MAX];
-static int g_groupCaptureCount = 0;
+static volatile LONG g_groupCaptureCount = 0;
 
 // What the commit reads besides the menus (replay_menus.h closes those).
 struct GroupToolState {
@@ -5011,8 +5066,9 @@ static __int64 HookedGroupTool(__int64 world, int mode)
     __int64 result = g_origGroupTool(world, mode);
     int started = before - CountPlannedPieces(world);
     EnterCriticalSection(&g_queueLock);
-    if (g_groupCaptureCount < GROUP_CAPTURE_MAX) {
-        RoadSyncGroupToolMsg& m = g_groupCaptures[g_groupCaptureCount++];
+    const LONG idx = InterlockedCompareExchange(&g_groupCaptureCount, 0, 0);
+    if (idx >= 0 && idx < GROUP_CAPTURE_MAX) {
+        RoadSyncGroupToolMsg& m = g_groupCaptures[idx];
         memset(&m, 0, sizeof(m));
         m.category = ROAD_SYNC_GROUP_TOOL_CATEGORY;
         m.mode = mode;
@@ -5021,6 +5077,7 @@ static __int64 HookedGroupTool(__int64 world, int mode)
         m.yaw = s.yaw;
         m.buildMode = BuildMode_Read();
         m.started = started;
+        InterlockedIncrement(&g_groupCaptureCount);
     }
     LeaveCriticalSection(&g_queueLock);
     return result;
@@ -5400,13 +5457,16 @@ void RoadSync_Tick()
     }
 
     std::vector<RoadSyncAckMsg> acks;
-    EnterCriticalSection(&g_queueLock);
-    acks.swap(g_incomingAcks);
-    if (!g_incoming.empty()) {
-        g_pending.insert(g_pending.end(), g_incoming.begin(), g_incoming.end());
-        g_incoming.clear();
+    if (InterlockedCompareExchange(&g_incomingQueuedCount, 0, 0) > 0) {
+        EnterCriticalSection(&g_queueLock);
+        acks.swap(g_incomingAcks);
+        if (!g_incoming.empty()) {
+            g_pending.insert(g_pending.end(), g_incoming.begin(), g_incoming.end());
+            g_incoming.clear();
+        }
+        InterlockedExchange(&g_incomingQueuedCount, 0);
+        LeaveCriticalSection(&g_queueLock);
     }
-    LeaveCriticalSection(&g_queueLock);
 
     for (const RoadSyncAckMsg& ack : acks) {
         bool found = false;

@@ -173,15 +173,82 @@ static CitizenFootArriveFn o_citizenFootArrive = nullptr;
 static CitizenVehicleAlightFn o_citizenVehicleAlight = nullptr;
 static AssignConstructionOfficeFn o_assignConstructionOffice = nullptr;
 
+static inline bool TryLookupBldSlotHit(const BldPtrOwnerSlot* slots, size_t mask,
+                                       const BYTE* bld, int* outOwner)
+{
+    if (!slots || !bld) return false;
+    size_t idx = HashBldPtr(bld) & mask;
+    for (size_t probe = 0; probe <= mask; ++probe) {
+        const BYTE* p = slots[idx].ptr;
+        if (p == bld) {
+            *outOwner = static_cast<int>(slots[idx].owner);
+            return true;
+        }
+        if (p == nullptr) break;
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
+
+static inline int LookupBuildingOwnerFastLocal(const BYTE* bld, const BldPtrOwnerSlot* slots, size_t mask)
+{
+    if (!bld) return 1;
+    int owner = 1;
+    if (TryLookupBldSlotHit(slots, mask, bld, &owner)) {
+        return owner;
+    }
+    return LookupBuildingOwnerCached(bld);
+}
+
+static inline int LookupBuildingOwnerFastLocal(const BYTE* bld)
+{
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+    return LookupBuildingOwnerFastLocal(bld, slots, mask);
+}
+
+static int ResolveCitizenOwnerFastLocal(const BYTE* cit)
+{
+    if (!IsCanonicalAlignedPtrX64(cit)) return 1;
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+    if (slots) {
+        int hitOwner = 0;
+        bool found = false;
+        DiagLog_BeginSafeSeh();
+        __try {
+            const BYTE* home = *(const BYTE* const*)(cit + CIT_HOME_BUILDING_OFFSET);
+            if (IsCanonicalAlignedPtrX64(home)) {
+                found = TryLookupBldSlotHit(slots, mask, home, &hitOwner);
+            } else {
+                const BYTE* parent = *(const BYTE* const*)(cit + CIT_PARENT_OFFSET);
+                if (IsCanonicalAlignedPtrX64(parent)) {
+                    const BYTE* parentHome = *(const BYTE* const*)(parent + CIT_HOME_BUILDING_OFFSET);
+                    if (IsCanonicalAlignedPtrX64(parentHome)) {
+                        found = TryLookupBldSlotHit(slots, mask, parentHome, &hitOwner);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            found = false;
+        }
+        DiagLog_EndSafeSeh();
+        if (found) return hitOwner;
+    }
+    return ResolveCitizenOwnerCached(cit);
+}
+
 // ---------------------------------------------------------------------------
 // Customs Tourism Ownership Helpers
 // ---------------------------------------------------------------------------
 
 static int ReadCustomsBorderVisaUnlockIdxRaw(const BYTE* customsBld)
 {
-    if (!customsBld) return -1;
+    if (!IsCanonicalAlignedPtrX64(customsBld)) return -1;
     const BYTE* bldType = *(const BYTE* const*)(customsBld + 0x318);
-    if (!IsPointerLikeX64((uintptr_t)bldType)) return -1;
+    if (!IsCanonicalAlignedPtrX64(bldType)) return -1;
     const uint8_t cat = *(const uint8_t*)(bldType + BLD_TYPE_CAT_OFF);
     if (cat != 0x13 && cat != 0x14) return -1;
     const uint8_t subtype = *(const uint8_t*)(bldType + BLD_TYPE_CUSTOMS_SUBTYPE_OFF);
@@ -190,7 +257,7 @@ static int ReadCustomsBorderVisaUnlockIdxRaw(const BYTE* customsBld)
 
 static int ReadCustomsBorderVisaUnlockIdx(const BYTE* customsBld)
 {
-    if (!customsBld) return -1;
+    if (!IsCanonicalAlignedPtrX64(customsBld)) return -1;
     int visaIdx = -1;
     DiagLog_BeginSafeSeh();
     __try {
@@ -219,7 +286,7 @@ static inline int ResolveCustomsTourismOwnerFromPos(const BYTE* customsBld, int 
 int ResolveCustomsTourismOwner(const BYTE* customsBld)
 {
     return ResolveCustomsTourismOwnerFromPos(
-        customsBld, LookupBuildingOwnerCached(customsBld), ReadCustomsBorderVisaUnlockIdx(customsBld));
+        customsBld, LookupBuildingOwnerFastLocal(customsBld), ReadCustomsBorderVisaUnlockIdx(customsBld));
 }
 
 int ResolveCustomsTourismOwnerRawUnsafe(const BYTE* customsBld, const BldPtrOwnerSlot* slots, size_t mask)
@@ -239,7 +306,7 @@ struct CitizenEconScope {
     CitizenEconScope(BYTE* world, const BYTE* building, const BYTE* citizen)
     {
         if (g_inSimStep && !TwoStates_IsInEconHook()) {
-            owner = building ? LookupBuildingOwnerCached(building) : ResolveCitizenOwnerCached(citizen);
+            owner = building ? LookupBuildingOwnerFastLocal(building) : ResolveCitizenOwnerFastLocal(citizen);
             active = owner ? BeginEconAttribution(world, owner) : false;
         }
     }
@@ -263,7 +330,7 @@ static void AttributePendingTouristHotelStay(BYTE* world, const BYTE* citizen)
     if (world != g_exeBase + WORLD_RVA || GetCurrentThreadId() != g_simStepThread) return;
     int32_t touristType = 0;
     if (!SafeReadPod((const int32_t*)(citizen + CIT_INFANT_FLAG_OFFSET), &touristType) || touristType == 0) return;
-    int owner = ResolveCitizenOwnerCached(citizen);
+    int owner = ResolveCitizenOwnerFastLocal(citizen);
     if (owner != 1 && owner != 2) return;
     int idx = owner - 1;
     const bool unlim = g_stepUnlimitedMoney;
@@ -343,7 +410,7 @@ static void __fastcall H_CitizenSevereIllnessTick(BYTE* world, float delta, BYTE
     }
     const int owner = TwoStates_IsInEconHook()
         ? TwoStates_GetEconOwner()
-        : ResolveCitizenOwnerCached(citizen);
+        : ResolveCitizenOwnerFastLocal(citizen);
     TwoStates_AttributeHealthCauseDirect(world, owner, 9, delta);
 }
 
@@ -403,40 +470,43 @@ void TwoStates_CitizenEvalNeedsForTest(BYTE* world, BYTE* citizen, int healthCau
     o_citizenEvalNeeds = prev;
 }
 
-static const BYTE* ResolveCourtCaseCitizen(const BYTE* caseObj)
+static int ResolveCrimeCaseOwner(const BYTE* caseObj)
 {
-    if (!IsPointerLikeX64((uintptr_t)caseObj)) return nullptr;
+    if (!IsCanonicalAlignedPtrX64(caseObj)) return 1;
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+
+    const BYTE* bld = nullptr;
     const BYTE* cit = nullptr;
     DiagLog_BeginSafeSeh();
     __try {
-        const BYTE* vecBegin = *(const BYTE* const*)(caseObj + 0x28);
-        const BYTE* vecEnd   = *(const BYTE* const*)(caseObj + 0x30);
-        if (IsPointerLikeX64((uintptr_t)vecBegin) && vecEnd > vecBegin) {
-            const BYTE* firstCit = *(const BYTE* const*)vecBegin;
-            if (IsPointerLikeX64((uintptr_t)firstCit)) {
-                cit = firstCit;
+        const BYTE* crimeBld = *(const BYTE* const*)(caseObj + 0x08);
+        if (IsCanonicalAlignedPtrX64(crimeBld)) {
+            bld = crimeBld;
+        } else {
+            const BYTE* policeOrCourtBld = *(const BYTE* const*)(caseObj + 0x10);
+            if (IsCanonicalAlignedPtrX64(policeOrCourtBld)) {
+                bld = policeOrCourtBld;
+            } else {
+                const BYTE* vecBegin = *(const BYTE* const*)(caseObj + 0x28);
+                const BYTE* vecEnd   = *(const BYTE* const*)(caseObj + 0x30);
+                if (IsCanonicalAlignedPtrX64(vecBegin) && vecEnd > vecBegin) {
+                    const BYTE* firstCit = *(const BYTE* const*)vecBegin;
+                    if (IsCanonicalAlignedPtrX64(firstCit)) {
+                        cit = firstCit;
+                    }
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        bld = nullptr;
         cit = nullptr;
     }
     DiagLog_EndSafeSeh();
-    return cit;
-}
 
-static int ResolveCrimeCaseOwner(const BYTE* caseObj)
-{
-    if (!IsPointerLikeX64((uintptr_t)caseObj)) return 1;
-    const BYTE* crimeBld = nullptr;
-    if (SafeReadPod((const BYTE* const*)(caseObj + 0x08), &crimeBld) && IsPointerLikeX64((uintptr_t)crimeBld)) {
-        return LookupBuildingOwnerCached(crimeBld);
-    }
-    const BYTE* policeOrCourtBld = nullptr;
-    if (SafeReadPod((const BYTE* const*)(caseObj + 0x10), &policeOrCourtBld) && IsPointerLikeX64((uintptr_t)policeOrCourtBld)) {
-        return LookupBuildingOwnerCached(policeOrCourtBld);
-    }
-    const BYTE* cit = ResolveCourtCaseCitizen(caseObj);
-    return cit ? ResolveCitizenOwnerCached(cit) : 1;
+    if (bld) return LookupBuildingOwnerFastLocal(bld, slots, mask);
+    return cit ? ResolveCitizenOwnerFastLocal(cit) : 1;
 }
 
 int TwoStates_ResolveCrimeCaseOwnerForTest(const BYTE* caseObj)
@@ -444,25 +514,121 @@ int TwoStates_ResolveCrimeCaseOwnerForTest(const BYTE* caseObj)
     return ResolveCrimeCaseOwner(caseObj);
 }
 
+struct CivicFilterScratchPool {
+    static constexpr int kMaxCachedDepth = 4;
+    std::vector<BYTE*> buffers[kMaxCachedDepth];
+    int depth = 0;
+};
+static thread_local CivicFilterScratchPool t_civicFilterPool;
+
+static int ResolveBuildingOwnerInsideSeh(const BYTE* bld, const BldPtrOwnerSlot* slots, size_t mask)
+{
+    int owner = 0;
+    if (TryLookupBldSlotHit(slots, mask, bld, &owner)) {
+        return owner;
+    }
+    const float x = *(const float*)(bld + OBJ_POS_OFFSET);
+    const float z = *(const float*)(bld + OBJ_POS_OFFSET + 8);
+    return TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(x, z), x, z);
+}
+
+static size_t FilterWorldPtrVecElementsSeh(BYTE* const* b, ptrdiff_t n, int targetState,
+                                           ResolveEntityOwnerFn resolveFn, bool useFastBld,
+                                           bool useFastStudio, const BldPtrOwnerSlot* slots,
+                                           size_t mask, BYTE** outBuf)
+{
+    size_t outCount = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (ptrdiff_t i = 0; i < n; ++i) {
+            BYTE* elem = b[i];
+            if (!elem) continue;
+            int owner = 1;
+            if (useFastBld) {
+                owner = IsCanonicalAlignedPtrX64(elem) ? ResolveBuildingOwnerInsideSeh(elem, slots, mask) : 1;
+            } else if (useFastStudio) {
+                const BYTE* bld = *(const BYTE* const*)(elem + STUDIO_BUILDING_OFFSET);
+                owner = IsCanonicalAlignedPtrX64(bld) ? ResolveBuildingOwnerInsideSeh(bld, slots, mask) : 1;
+            } else {
+                owner = resolveFn(elem);
+            }
+            if (owner == targetState) {
+                outBuf[outCount++] = elem;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outCount = 0;
+    }
+    DiagLog_EndSafeSeh();
+    return outCount;
+}
+
+static bool SwapWorldPtrVecWithScratch(BYTE* world, size_t vecOff, int targetState,
+                                       ResolveEntityOwnerFn resolveFn, bool isStudioVec,
+                                       uintptr_t outSavedHdr[3], std::vector<BYTE*>& scratch)
+{
+    scratch.clear();
+    if (!world || !outSavedHdr || !resolveFn) return false;
+    memset(outSavedHdr, 0, 3 * sizeof(uintptr_t));
+    if (!SafeMemcpyPod(outSavedHdr, world + vecOff, 3 * sizeof(uintptr_t))) return false;
+    BYTE* const* b = (BYTE* const*)outSavedHdr[0];
+    BYTE* const* e = (BYTE* const*)outSavedHdr[1];
+    BYTE* const* c = (BYTE* const*)outSavedHdr[2];
+    if (b && (e < b || c < e || (e - b) > 200000)) return false;
+
+    size_t filteredCount = 0;
+    if (b && e > b) {
+        const ptrdiff_t n = e - b;
+        scratch.resize((size_t)n);
+        const bool useFastBld = (!isStudioVec && resolveFn == &LookupBuildingOwnerCached);
+        if (useFastBld || isStudioVec) {
+            EnsureBldPtrOwnerCache(world);
+        }
+        const BldPtrOwnerSlot* slots = nullptr;
+        size_t mask = 0;
+        TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+        filteredCount = FilterWorldPtrVecElementsSeh(
+            b, n, targetState, resolveFn, useFastBld, isStudioVec, slots, mask, scratch.data());
+        scratch.resize(filteredCount);
+    }
+
+    BYTE** fBegin = (filteredCount == 0) ? nullptr : scratch.data();
+    uintptr_t newHdr[3] = {
+        (uintptr_t)fBegin,
+        (uintptr_t)(fBegin ? (fBegin + filteredCount) : nullptr),
+        (uintptr_t)(fBegin ? (fBegin + filteredCount) : nullptr)
+    };
+    return SafeMemcpyPod(world + vecOff, newHdr, sizeof(newHdr));
+}
+
 class CivicBuildingFilterScope {
 private:
     BYTE* m_world = nullptr;
     size_t m_vecOff = WORLD_BUILDINGS_OFFSET;
     uintptr_t m_savedHdr[3] = {};
-    std::vector<BYTE*> m_filtered;
+    std::vector<BYTE*> m_fallbackFiltered;
+    bool m_usedPool = false;
     bool m_swapped = false;
 
 public:
     CivicBuildingFilterScope(BYTE* world, int targetState,
                              size_t vecOff = WORLD_BUILDINGS_OFFSET,
-                             ResolveEntityOwnerFn resolveFn = &LookupBuildingOwnerCached)
+                             ResolveEntityOwnerFn resolveFn = &LookupBuildingOwnerCached,
+                             bool isStudioVec = false)
         : m_vecOff(vecOff)
     {
         if (TwoStates_IsActive() && world && (targetState == 1 || targetState == 2)) {
             m_world = world;
-            m_swapped = SwapWorldPtrVecForState(world, vecOff, targetState,
-                                                resolveFn, 200000,
-                                                m_savedHdr, m_filtered);
+            const bool canUsePool = (t_civicFilterPool.depth < CivicFilterScratchPool::kMaxCachedDepth);
+            std::vector<BYTE*>* scratch = canUsePool
+                ? &t_civicFilterPool.buffers[t_civicFilterPool.depth]
+                : &m_fallbackFiltered;
+            m_swapped = SwapWorldPtrVecWithScratch(world, vecOff, targetState,
+                                                   resolveFn, isStudioVec, m_savedHdr, *scratch);
+            if (m_swapped && canUsePool) {
+                ++t_civicFilterPool.depth;
+                m_usedPool = true;
+            }
         }
     }
 
@@ -471,6 +637,9 @@ public:
         if (m_swapped && m_world) {
             SafeMemcpyPod(m_world + m_vecOff, m_savedHdr, sizeof(m_savedHdr));
         }
+        if (m_usedPool && t_civicFilterPool.depth > 0) {
+            --t_civicFilterPool.depth;
+        }
     }
 
     bool IsSwapped() const { return m_swapped; }
@@ -478,18 +647,18 @@ public:
 
 static int ResolveStudioOwnerFast(const BYTE* studio)
 {
-    if (!studio) return 1;
+    if (!IsCanonicalAlignedPtrX64(studio)) return 1;
     const BYTE* bld = nullptr;
     if (SafeReadPod((const BYTE* const*)(studio + STUDIO_BUILDING_OFFSET), &bld) && bld) {
-        return LookupBuildingOwnerCached(bld);
+        return LookupBuildingOwnerFastLocal(bld);
     }
     return 1;
 }
 
 static BYTE* __fastcall H_CitizenStudioSelect(BYTE* world, BYTE* citizen)
 {
-    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerCached(citizen) : 0;
-    CivicBuildingFilterScope studioFilter(world, citOwner, WORLD_STUDIOS_BEGIN_OFFSET, &ResolveStudioOwnerFast);
+    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerFastLocal(citizen) : 0;
+    CivicBuildingFilterScope studioFilter(world, citOwner, WORLD_STUDIOS_BEGIN_OFFSET, &ResolveStudioOwnerFast, true);
     return o_citizenStudioSelect ? o_citizenStudioSelect(world, citizen) : nullptr;
 }
 
@@ -499,45 +668,12 @@ static void __fastcall H_CitizenStudioEffect(BYTE* world, BYTE* studio, BYTE* ci
     if (o_citizenStudioEffect) o_citizenStudioEffect(world, studio, citizen, dt);
 }
 
-static int ResolveExistingCitizenHomeOwner(const BYTE* cit)
-{
-    if (!cit || !IsPointerLikeX64((uintptr_t)cit)) return 0;
-    int owner = 0;
-    DiagLog_BeginSafeSeh();
-    __try {
-        const BYTE* home = *(const BYTE* const*)(cit + CIT_HOME_BUILDING_OFFSET);
-        if (!home || !IsPointerLikeX64((uintptr_t)home)) {
-            const BYTE* parent = *(const BYTE* const*)(cit + CIT_PARENT_OFFSET);
-            home = (parent && IsPointerLikeX64((uintptr_t)parent))
-                ? *(const BYTE* const*)(parent + CIT_HOME_BUILDING_OFFSET)
-                : nullptr;
-        }
-        if (home && IsPointerLikeX64((uintptr_t)home)) {
-            owner = LookupBuildingOwnerCached(home);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        owner = 0;
-    }
-    DiagLog_EndSafeSeh();
-    return owner;
-}
-
-static bool IsCrossStateCitizenRelocation(const BYTE* citizen, const BYTE* targetBld)
-{
-    if (!TwoStates_IsActive() || !citizen || !targetBld) return false;
-    int citOwner = ResolveExistingCitizenHomeOwner(citizen);
-    if (citOwner != 1 && citOwner != 2) return false;
-    int bldOwner = LookupBuildingOwnerCached(targetBld);
-    return (bldOwner == 1 || bldOwner == 2) && (citOwner != bldOwner);
-}
-
 // Exact native implementation of SOVIET64.exe 0x87DCC0 (RVA_CITIZEN_CAN_MOVE_TO_BLD).
 // Never call the original trampoline here: 0x87DCC9 is a shared `xor al, al; ret`
 // inside the overwritten 14-byte hook prologue jumped back to by 7 conditional branches.
-static unsigned char EvaluateNativeCitizenCanMoveToBld(const BYTE* targetBld, const BYTE* citizen)
+static unsigned char EvaluateNativeCitizenCanMoveToBldRaw(const BYTE* targetBld, const BYTE* citizen)
 {
-    if (!targetBld || !citizen) return 1;
-    if (!IsPointerLikeX64((uintptr_t)targetBld) || !IsPointerLikeX64((uintptr_t)citizen)) return 1;
+    if (!IsCanonicalAlignedPtrX64(targetBld) || !IsCanonicalAlignedPtrX64(citizen)) return 1;
     if (*(const uint8_t*)(targetBld + 0x1414) == 1) return 0;
 
     const float eduF = *(const float*)(citizen + 0xA8);
@@ -570,15 +706,57 @@ static unsigned char EvaluateNativeCitizenCanMoveToBld(const BYTE* targetBld, co
     return 1;
 }
 
+static bool IsCrossStateCitizenRelocationRaw(const BYTE* citizen, const BYTE* targetBld,
+                                             const BldPtrOwnerSlot* slots, size_t mask)
+{
+    if (!IsCanonicalAlignedPtrX64(citizen) || !IsCanonicalAlignedPtrX64(targetBld)) return false;
+    const BYTE* home = *(const BYTE* const*)(citizen + CIT_HOME_BUILDING_OFFSET);
+    if (!IsCanonicalAlignedPtrX64(home)) {
+        const BYTE* parent = *(const BYTE* const*)(citizen + CIT_PARENT_OFFSET);
+        home = IsCanonicalAlignedPtrX64(parent)
+            ? *(const BYTE* const*)(parent + CIT_HOME_BUILDING_OFFSET)
+            : nullptr;
+    }
+    if (!IsCanonicalAlignedPtrX64(home)) return false;
+    const int citOwner = ResolveBuildingOwnerInsideSeh(home, slots, mask);
+    if (citOwner != 1 && citOwner != 2) return false;
+    const int bldOwner = ResolveBuildingOwnerInsideSeh(targetBld, slots, mask);
+    return (bldOwner == 1 || bldOwner == 2) && (citOwner != bldOwner);
+}
+
+static bool IsCrossStateCitizenRelocation(const BYTE* citizen, const BYTE* targetBld)
+{
+    if (!TwoStates_IsActive() || !IsCanonicalAlignedPtrX64(citizen) || !IsCanonicalAlignedPtrX64(targetBld)) return false;
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+    bool cross = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        cross = IsCrossStateCitizenRelocationRaw(citizen, targetBld, slots, mask);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        cross = false;
+    }
+    DiagLog_EndSafeSeh();
+    return cross;
+}
+
 static unsigned char __fastcall H_CitizenCanMoveToBld(BYTE* /*world*/, BYTE* targetBld, BYTE* citizen)
 {
-    if (IsCrossStateCitizenRelocation(citizen, targetBld)) {
-        return 0;
+    const bool twoStates = TwoStates_IsActive();
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    if (twoStates) {
+        TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
     }
     unsigned char allowed = 1;
     DiagLog_BeginSafeSeh();
     __try {
-        allowed = EvaluateNativeCitizenCanMoveToBld(targetBld, citizen);
+        if (twoStates && IsCrossStateCitizenRelocationRaw(citizen, targetBld, slots, mask)) {
+            allowed = 0;
+        } else {
+            allowed = EvaluateNativeCitizenCanMoveToBldRaw(targetBld, citizen);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         allowed = 1;
     }
@@ -601,7 +779,7 @@ static void __fastcall H_CitizenMoveToBld(BYTE* world, BYTE* citizen, BYTE* targ
 
 static unsigned char __fastcall H_CitizenStarveStep(BYTE* world, BYTE* citizen)
 {
-    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerCached(citizen) : 0;
+    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerFastLocal(citizen) : 0;
     CitizenEconScope scope(world, nullptr, citizen);
     CivicBuildingFilterScope bldFilter(world, citOwner);
     return o_citizenStarveStep ? o_citizenStarveStep(world, citizen) : 0;
@@ -696,7 +874,7 @@ static bool __fastcall H_CourtAssign(BYTE* world, BYTE* caseObj, uintptr_t a3, u
 static bool __fastcall H_PrisonAssign(BYTE* world, BYTE* citizen, uintptr_t a3, uintptr_t a4,
                                       uintptr_t a5, uintptr_t a6)
 {
-    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerCached(citizen) : 0;
+    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerFastLocal(citizen) : 0;
     CitizenEconScope econ(world, nullptr, citizen);
     CivicBuildingFilterScope scope(world, citOwner);
     return o_prisonAssign ? o_prisonAssign(world, citizen, a3, a4, a5, a6) : false;
@@ -704,7 +882,7 @@ static bool __fastcall H_PrisonAssign(BYTE* world, BYTE* citizen, uintptr_t a3, 
 
 static bool __fastcall H_OrphanageAssign(BYTE* world, BYTE* citizen, uintptr_t a3, uintptr_t a4)
 {
-    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerCached(citizen) : 0;
+    int citOwner = TwoStates_IsActive() ? ResolveCitizenOwnerFastLocal(citizen) : 0;
     CivicBuildingFilterScope scope(world, citOwner);
     return o_orphanageAssign ? o_orphanageAssign(world, citizen, a3, a4) : false;
 }
@@ -720,7 +898,7 @@ static float __fastcall H_WaterHealthStep(BYTE* world, BYTE* building, float wat
                                           unsigned char flag6, float factor7)
 {
     int owner = (g_inSimStep && !TwoStates_IsInEconHook())
-        ? (building ? LookupBuildingOwnerCached(building) : ResolveCitizenOwnerCached(citizen))
+        ? (building ? LookupBuildingOwnerFastLocal(building) : ResolveCitizenOwnerFastLocal(citizen))
         : 0;
     bool active = owner ? BeginEconAttribution(world, owner) : false;
     float safeWater = isfinite(waterNeeded) ? waterNeeded : 0.0f;
@@ -861,6 +1039,126 @@ void TwoStates_BldHotelStepForTest(BYTE* world, BYTE* building, int tourismIdx, 
     o_bldHotelStep = prev;
 }
 
+static constexpr size_t kScalarImmBlockBytes =
+    sizeof(StateEconScalars::immigrantSpend) +
+    sizeof(StateEconScalars::citizenCounts) +
+    sizeof(StateEconScalars::satisfaction);
+static constexpr size_t kScalarAvgBlockBytes =
+    sizeof(StateEconScalars::citizenAverages) +
+    sizeof(StateEconScalars::demographics) +
+    sizeof(StateEconScalars::citizenBrackets) +
+    sizeof(StateEconScalars::extraCounts) +
+    sizeof(StateEconScalars::tourism) +
+    sizeof(StateEconScalars::loans);
+
+#ifdef __clang__
+#define RMP_SIM_OFFSETOF(s, m) __builtin_offsetof(s, m)
+#else
+#define RMP_SIM_OFFSETOF(s, m) offsetof(s, m)
+#endif
+
+static_assert(RMP_SIM_OFFSETOF(StateEconScalars, satisfaction) ==
+                  RMP_SIM_OFFSETOF(StateEconScalars, immigrantSpend) + sizeof(StateEconScalars::immigrantSpend) + sizeof(StateEconScalars::citizenCounts),
+              "StateEconScalars immigrantSpend..satisfaction block must be contiguous");
+static_assert(RMP_SIM_OFFSETOF(StateEconScalars, loans) + sizeof(StateEconScalars::loans) ==
+                  RMP_SIM_OFFSETOF(StateEconScalars, citizenAverages) + kScalarAvgBlockBytes,
+              "StateEconScalars citizenAverages..loans block must be contiguous");
+#undef RMP_SIM_OFFSETOF
+
+static inline void ReadStatScalarsRaw(const BYTE* rec, StateEconScalars* out)
+{
+    memcpy(&out->vehicles, rec + STAT_VEHICLES_OFF, sizeof(out->vehicles));
+    memcpy(&out->immigrantSpend, rec + STAT_IMMIGRANT_SPEND_OFF, kScalarImmBlockBytes);
+    memcpy(&out->citizenAverages, rec + STAT_CITIZEN_AVERAGES_OFF, kScalarAvgBlockBytes);
+}
+
+static inline void WriteStatScalarsRaw(BYTE* rec, const StateEconScalars& src)
+{
+    memcpy(rec + STAT_VEHICLES_OFF, &src.vehicles, sizeof(src.vehicles));
+    memcpy(rec + STAT_IMMIGRANT_SPEND_OFF, &src.immigrantSpend, kScalarImmBlockBytes);
+    memcpy(rec + STAT_CITIZEN_AVERAGES_OFF, &src.citizenAverages, kScalarAvgBlockBytes);
+}
+
+struct CustomsHistScratchPool {
+    std::vector<StateEconScalars> buf;
+    bool inUse = false;
+};
+static thread_local CustomsHistScratchPool t_customsHistScratch;
+
+static void CustomsSwapRestorePartialSeh(BYTE* world, bool restoreUnlocks, const uint8_t* savedUnlocks,
+                                         bool restoreCur, const StateEconScalars* savedCurScalars,
+                                         BYTE* histBegin, int histStartIdx, size_t restoreHistN,
+                                         const StateEconScalars* savedHist)
+{
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (histBegin && savedHist && restoreHistN > 0) {
+            for (size_t i = 0; i < restoreHistN; ++i) {
+                const int hIdx = histStartIdx + (int)i;
+                WriteStatScalarsRaw(histBegin + (size_t)hIdx * STAT_RECORD_SIZE, savedHist[i]);
+            }
+        }
+        if (restoreCur && savedCurScalars) {
+            WriteStatScalarsRaw(world + WORLD_STAT_CURRENT_OFFSET, *savedCurScalars);
+        }
+        if (restoreUnlocks && savedUnlocks) {
+            memcpy(world + WORLD_RESEARCH_UNLOCKS_OFFSET, savedUnlocks, WORLD_RESEARCH_UNLOCKS_BYTES);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static bool CustomsSwapEnterSeh(BYTE* world, const uint8_t* stateUnlocks,
+                                const StateEconScalars& stateCurScalars,
+                                BYTE* histBegin, int histStartIdx, size_t swapN,
+                                const StateEconPeriodStats* stateHistData,
+                                uint8_t* outSavedUnlocks, StateEconScalars* outSavedCur,
+                                StateEconScalars* outSavedHist)
+{
+    bool ok = false;
+    volatile bool unlocksWritten = false;
+    volatile bool curWritten = false;
+    volatile size_t histWritten = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        memcpy(outSavedUnlocks, world + WORLD_RESEARCH_UNLOCKS_OFFSET, WORLD_RESEARCH_UNLOCKS_BYTES);
+        memcpy(world + WORLD_RESEARCH_UNLOCKS_OFFSET, stateUnlocks, WORLD_RESEARCH_UNLOCKS_BYTES);
+        unlocksWritten = true;
+        ReadStatScalarsRaw(world + WORLD_STAT_CURRENT_OFFSET, outSavedCur);
+        WriteStatScalarsRaw(world + WORLD_STAT_CURRENT_OFFSET, stateCurScalars);
+        curWritten = true;
+        if (histBegin && swapN > 0 && stateHistData && outSavedHist) {
+            for (size_t i = 0; i < swapN; ++i) {
+                const int hIdx = histStartIdx + (int)i;
+                BYTE* rec = histBegin + (size_t)hIdx * STAT_RECORD_SIZE;
+                ReadStatScalarsRaw(rec, &outSavedHist[i]);
+                WriteStatScalarsRaw(rec, stateHistData[(size_t)hIdx].scalars);
+                histWritten = i + 1u;
+            }
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (!ok && (unlocksWritten || curWritten || histWritten > 0)) {
+        CustomsSwapRestorePartialSeh(world, unlocksWritten, outSavedUnlocks,
+                                     curWritten, outSavedCur,
+                                     histBegin, histStartIdx, histWritten, outSavedHist);
+    }
+    return ok;
+}
+
+static void CustomsSwapExitSeh(BYTE* world, const uint8_t* savedUnlocks,
+                               const StateEconScalars& savedCurScalars,
+                               BYTE* histBegin, int histStartIdx, size_t swapN,
+                               const StateEconScalars* savedHist)
+{
+    CustomsSwapRestorePartialSeh(world, true, savedUnlocks, true, &savedCurScalars,
+                                 histBegin, histStartIdx, swapN, savedHist);
+}
+
 class CustomsTourismWorldSwapScope {
 public:
     CustomsTourismWorldSwapScope(BYTE* world, const BYTE* customsBld)
@@ -872,38 +1170,47 @@ public:
         if (owner != 1 && owner != 2) return;
         int sIdx = owner - 1;
         m_world = world;
-        m_active = true;
         TwoStates_InvalidateResearchMountCache();
-        SafeMemcpyPod(m_savedUnlocks, world + WORLD_RESEARCH_UNLOCKS_OFFSET, WORLD_RESEARCH_UNLOCKS_BYTES);
-        SafeMemcpyPod(world + WORLD_RESEARCH_UNLOCKS_OFFSET, g_engineResearch[sIdx].unlocks, WORLD_RESEARCH_UNLOCKS_BYTES);
-        SafeReadStatScalars(world + WORLD_STAT_CURRENT_OFFSET, &m_savedCurScalars);
-        SafeWriteStatScalars(world + WORLD_STAT_CURRENT_OFFSET, g_stateCurEcon[sIdx].scalars);
+
         if (SafeReadStatHistHeader(world, &m_histBegin, &m_histCount) &&
             m_histBegin && m_histCount > 0 && g_stateHistEcon[sIdx].size() == (size_t)m_histCount) {
             m_histStartIdx = (m_histCount > 365) ? (m_histCount - 365) : 0;
-            size_t swapN = (size_t)(m_histCount - m_histStartIdx);
-            m_savedHistScalars.resize(swapN);
-            for (size_t i = 0; i < swapN; ++i) {
-                int hIdx = m_histStartIdx + (int)i;
-                BYTE* rec = m_histBegin + (size_t)hIdx * STAT_RECORD_SIZE;
-                SafeReadStatScalars(rec, &m_savedHistScalars[i]);
-                SafeWriteStatScalars(rec, g_stateHistEcon[sIdx][(size_t)hIdx].scalars);
+            m_histSwapN = (size_t)(m_histCount - m_histStartIdx);
+            const bool useScratch = !t_customsHistScratch.inUse;
+            m_histBuf = useScratch ? &t_customsHistScratch.buf : &m_fallbackHistScalars;
+            m_histBuf->resize(m_histSwapN);
+            if (useScratch) {
+                t_customsHistScratch.inUse = true;
+                m_usedScratch = true;
+            }
+        }
+
+        const StateEconPeriodStats* histData = (m_histSwapN > 0) ? g_stateHistEcon[sIdx].data() : nullptr;
+        StateEconScalars* savedHistPtr = (m_histBuf && m_histSwapN > 0) ? m_histBuf->data() : nullptr;
+        if (CustomsSwapEnterSeh(world, g_engineResearch[sIdx].unlocks, g_stateCurEcon[sIdx].scalars,
+                                m_histBegin, m_histStartIdx, m_histSwapN, histData,
+                                m_savedUnlocks, &m_savedCurScalars, savedHistPtr)) {
+            m_active = true;
+        } else {
+            m_histSwapN = 0;
+            if (m_usedScratch) {
+                t_customsHistScratch.inUse = false;
+                m_usedScratch = false;
             }
         }
     }
 
     ~CustomsTourismWorldSwapScope()
     {
-        if (!m_active || !m_world) return;
-        if (m_histBegin && !m_savedHistScalars.empty()) {
-            for (size_t i = 0; i < m_savedHistScalars.size(); ++i) {
-                int hIdx = m_histStartIdx + (int)i;
-                SafeWriteStatScalars(m_histBegin + (size_t)hIdx * STAT_RECORD_SIZE, m_savedHistScalars[i]);
-            }
+        if (m_active && m_world) {
+            const StateEconScalars* savedHistPtr = (m_histBuf && m_histSwapN > 0) ? m_histBuf->data() : nullptr;
+            CustomsSwapExitSeh(m_world, m_savedUnlocks, m_savedCurScalars,
+                               m_histBegin, m_histStartIdx, m_histSwapN, savedHistPtr);
+            TwoStates_InvalidateResearchMountCache();
         }
-        SafeWriteStatScalars(m_world + WORLD_STAT_CURRENT_OFFSET, m_savedCurScalars);
-        SafeMemcpyPod(m_world + WORLD_RESEARCH_UNLOCKS_OFFSET, m_savedUnlocks, WORLD_RESEARCH_UNLOCKS_BYTES);
-        TwoStates_InvalidateResearchMountCache();
+        if (m_usedScratch) {
+            t_customsHistScratch.inUse = false;
+        }
     }
 
     CustomsTourismWorldSwapScope(const CustomsTourismWorldSwapScope&) = delete;
@@ -912,12 +1219,15 @@ public:
 private:
     BYTE* m_world = nullptr;
     bool m_active = false;
+    bool m_usedScratch = false;
     uint8_t m_savedUnlocks[WORLD_RESEARCH_UNLOCKS_BYTES] = {};
     StateEconScalars m_savedCurScalars = {};
     BYTE* m_histBegin = nullptr;
     int m_histCount = 0;
     int m_histStartIdx = 0;
-    std::vector<StateEconScalars> m_savedHistScalars;
+    size_t m_histSwapN = 0;
+    std::vector<StateEconScalars>* m_histBuf = nullptr;
+    std::vector<StateEconScalars> m_fallbackHistScalars;
 };
 
 static __int64 CalcCustomsTouristSpawnFallback(BYTE* world, BYTE* customsBld, float* outAvgRating, int32_t* outSpawnCount)
@@ -1023,23 +1333,28 @@ void TwoStates_BldCustomsTouristStepForTest(BYTE* world, BYTE* customsBld)
 
 bool TwoStates_IsDemolitionOfficeOrSite(const BYTE* officeBld, const BYTE* targetBld)
 {
-    if (targetBld && IsPointerLikeX64((uintptr_t)targetBld)) {
-        BYTE isDemolSite = 0;
-        if (SafeReadPod(targetBld + BLD_IS_DEMOLITION_SITE_OFFSET, &isDemolSite) && isDemolSite != 0) {
-            return true;
+    bool isDemol = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (IsCanonicalAlignedPtrX64(targetBld)) {
+            if (*(const BYTE*)(targetBld + BLD_IS_DEMOLITION_SITE_OFFSET) != 0) {
+                isDemol = true;
+            }
         }
-    }
-    if (officeBld && IsPointerLikeX64((uintptr_t)officeBld)) {
-        uintptr_t bldType = 0;
-        int cat = 0;
-        if (SafeReadPod(officeBld + BLD_TYPE_OFFSET, &bldType) &&
-            IsPointerLikeX64(bldType) &&
-            SafeReadPod((const BYTE*)bldType + BLD_TYPE_CAT_OFF, &cat) &&
-            cat == (int)BLD_CAT_DEMOLISH_CO) {
-            return true;
+        if (!isDemol && IsCanonicalAlignedPtrX64(officeBld)) {
+            const uintptr_t bldType = *(const uintptr_t*)(officeBld + BLD_TYPE_OFFSET);
+            if (IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(bldType))) {
+                const int cat = *(const int*)((const BYTE*)bldType + BLD_TYPE_CAT_OFF);
+                if (cat == (int)BLD_CAT_DEMOLISH_CO) {
+                    isDemol = true;
+                }
+            }
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        isDemol = false;
     }
-    return false;
+    DiagLog_EndSafeSeh();
+    return isDemol;
 }
 
 static bool ShouldAllowConstructionOfficeAssignment(const BYTE* officeBld, const BYTE* targetBld,
@@ -1048,8 +1363,11 @@ static bool ShouldAllowConstructionOfficeAssignment(const BYTE* officeBld, const
 {
     (void)triggerImmediateScan; // 0x161CB0 6th param only schedules RCO reachability scan, never marks demolition.
     if (!TwoStates_IsActive() || !officeBld || !targetBld) return true;
-    int officeOwner = LookupBuildingOwnerCached(officeBld);
-    int targetOwner = LookupBuildingOwnerCached(targetBld);
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+    int officeOwner = LookupBuildingOwnerFastLocal(officeBld, slots, mask);
+    int targetOwner = LookupBuildingOwnerFastLocal(targetBld, slots, mask);
     bool isAutoSearch = (checkFilters != 0) ||
                         (callerRva == RVA_CALLER_OFFICE_ROAD_SCAN) ||
                         (callerRva == RVA_CALLER_RAIL_CHAIN_ASSIGN);
@@ -1137,33 +1455,128 @@ static bool LookupCountLimitEntry(const BYTE* limitTableVec, const BYTE* btype, 
     return found;
 }
 
-static int32_t CountStateBuildingsForLimitEntry(const BYTE* world, const SovietCountLimitEntry& entry, int stateOwner)
+struct CountLimitCacheEntry {
+    const BYTE* primaryType = nullptr;
+    const BYTE* mirroredType = nullptr;
+    int         stateOwner = 0;
+    int32_t     globalCount = -1;
+    int32_t     matchedCount = 0;
+};
+
+struct CountLimitCache {
+    static constexpr size_t kSlots = 64;
+    const BYTE* world = nullptr;
+    const BYTE* const* bldBegin = nullptr;
+    const BYTE* const* bldEnd = nullptr;
+    uint64_t ownerGen = 0;
+    bool twoStatesActive = false;
+    size_t used = 0;
+    size_t nextEvict = 0;
+    CountLimitCacheEntry entries[kSlots] = {};
+};
+static thread_local CountLimitCache t_countLimitCache;
+static std::atomic<uint64_t> g_countLimitScanCountForTest{0};
+
+void TwoStates_ResetCountLimitCacheForTest()
 {
-    if (!world || (stateOwner != 1 && stateOwner != 2)) return entry.currentCount;
-    EnsureBldPtrOwnerCache(world);
+    t_countLimitCache = {};
+    g_countLimitScanCountForTest.store(0, std::memory_order_relaxed);
+}
+
+uint64_t TwoStates_GetCountLimitScanCountForTest()
+{
+    return g_countLimitScanCountForTest.load(std::memory_order_relaxed);
+}
+
+static int32_t ScanStateBuildingsForLimitEntrySeh(const BYTE* const* b, const BYTE* const* e,
+                                                  const SovietCountLimitEntry& entry, int stateOwner,
+                                                  const BldPtrOwnerSlot* slots, size_t mask,
+                                                  bool* outOk)
+{
     int32_t matched = 0;
+    bool ok = false;
     DiagLog_BeginSafeSeh();
     __try {
-        const BYTE* const* b = *(const BYTE* const* const*)(world + WORLD_BUILDINGS_OFFSET);
-        const BYTE* const* e = *(const BYTE* const* const*)(world + WORLD_BUILDINGS_OFFSET + 8);
-        if (b && e > b && (e - b) <= 200000) {
-            for (const BYTE* const* it = b; it < e; ++it) {
-                const BYTE* bld = *it;
-                if (!bld) continue;
-                const BYTE* bldType = *(const BYTE* const*)(bld + BLD_TYPE_OFFSET);
-                if (!bldType) continue;
-                if ((entry.primaryType && bldType == entry.primaryType) ||
-                    (entry.mirroredType && bldType == entry.mirroredType)) {
-                    if (LookupBuildingOwnerCached(bld) == stateOwner) {
-                        matched++;
-                    }
+        for (const BYTE* const* it = b; it < e; ++it) {
+            const BYTE* bld = *it;
+            if (!IsCanonicalAlignedPtrX64(bld)) continue;
+            const BYTE* bldType = *(const BYTE* const*)(bld + BLD_TYPE_OFFSET);
+            if (!bldType) continue;
+            if ((entry.primaryType && bldType == entry.primaryType) ||
+                (entry.mirroredType && bldType == entry.mirroredType)) {
+                if (ResolveBuildingOwnerInsideSeh(bld, slots, mask) == stateOwner) {
+                    matched++;
                 }
             }
         }
+        ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         matched = entry.currentCount;
+        ok = false;
     }
     DiagLog_EndSafeSeh();
+    if (outOk) *outOk = ok;
+    return matched;
+}
+
+static int32_t CountStateBuildingsForLimitEntry(const BYTE* world, const SovietCountLimitEntry& entry, int stateOwner)
+{
+    if (!world || (stateOwner != 1 && stateOwner != 2)) return entry.currentCount;
+
+    const BYTE* const* vecPtrs[2] = { nullptr, nullptr };
+    if (!SafeMemcpyPod(vecPtrs, world + WORLD_BUILDINGS_OFFSET, sizeof(vecPtrs))) {
+        return entry.currentCount;
+    }
+    const BYTE* const* b = vecPtrs[0];
+    const BYTE* const* e = vecPtrs[1];
+    if (!b || e <= b || (e - b) > 200000) return 0;
+
+    const uint64_t ownerGen = g_ownerMapGen.load(std::memory_order_acquire);
+    const bool active = TwoStates_IsActive();
+    if (t_countLimitCache.world != world ||
+        t_countLimitCache.bldBegin != b ||
+        t_countLimitCache.bldEnd != e ||
+        t_countLimitCache.ownerGen != ownerGen ||
+        t_countLimitCache.twoStatesActive != active) {
+        t_countLimitCache.world = world;
+        t_countLimitCache.bldBegin = b;
+        t_countLimitCache.bldEnd = e;
+        t_countLimitCache.ownerGen = ownerGen;
+        t_countLimitCache.twoStatesActive = active;
+        t_countLimitCache.used = 0;
+        t_countLimitCache.nextEvict = 0;
+    } else {
+        for (size_t i = 0; i < t_countLimitCache.used; ++i) {
+            const CountLimitCacheEntry& ce = t_countLimitCache.entries[i];
+            if (ce.primaryType == entry.primaryType &&
+                ce.mirroredType == entry.mirroredType &&
+                ce.stateOwner == stateOwner &&
+                ce.globalCount == entry.currentCount) {
+                return ce.matchedCount;
+            }
+        }
+    }
+
+    EnsureBldPtrOwnerCache(world);
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+    bool scanOk = false;
+    const int32_t matched = ScanStateBuildingsForLimitEntrySeh(b, e, entry, stateOwner, slots, mask, &scanOk);
+    g_countLimitScanCountForTest.fetch_add(1, std::memory_order_relaxed);
+
+    if (scanOk) {
+        size_t storeIdx = t_countLimitCache.used;
+        if (storeIdx < CountLimitCache::kSlots) {
+            ++t_countLimitCache.used;
+        } else {
+            storeIdx = t_countLimitCache.nextEvict;
+            t_countLimitCache.nextEvict = (t_countLimitCache.nextEvict + 1) & (CountLimitCache::kSlots - 1);
+        }
+        t_countLimitCache.entries[storeIdx] = {
+            entry.primaryType, entry.mirroredType, stateOwner, entry.currentCount, matched
+        };
+    }
     return matched;
 }
 

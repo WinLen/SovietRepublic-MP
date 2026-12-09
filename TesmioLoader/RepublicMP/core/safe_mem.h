@@ -172,6 +172,18 @@ inline bool IsPointerLikeX64(uint64_t v)
     return SafeMem_IsLowPtrValidCached(v);
 }
 
+inline bool IsCanonicalAlignedPtrX64(const void* p, size_t align = sizeof(void*))
+{
+    if (!p)
+        return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    if (addr < 0x00100000ULL)
+        return false;
+    if ((addr >> 32) > 0x7FFFu)
+        return false;
+    return (align <= 1u) || ((addr & (align - 1u)) == 0u);
+}
+
 // Validates a C3D_MATERIAL pointer before SaveOriginalValues/ChangeValuesTo/RestoreOriginalValues.
 inline bool SafeIsValidMaterial(const void* mat)
 {

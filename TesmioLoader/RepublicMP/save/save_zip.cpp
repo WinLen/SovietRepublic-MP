@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -20,44 +21,20 @@ static std::string PathToUtf8(const fs::path& p)
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
-bool ZipSaveDirectory(const char* srcDir, const char* outZipPath, ZipProgressFn onProgress, void* userData)
+struct ZipSourceEntry {
+    std::string fullPathUtf8;
+    std::string archiveNameUtf8;
+    long long fileSize = 0;
+};
+
+static bool CollectZipEntries(const fs::path& base, std::vector<ZipSourceEntry>& outEntries)
 {
+    outEntries.clear();
     std::error_code ec;
-    fs::path base(srcDir);
-    if (!fs::exists(base, ec) || !fs::is_directory(base, ec)) {
-        Logf("republicmp  SAVE_ZIP: folder not found or not a directory: [%s]", srcDir);
-        return false;
-    }
-
-    size_t totalFiles = 0;
-    if (onProgress) {
-        std::error_code countEc;
-        for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, countEc);
-             it != fs::recursive_directory_iterator(); it.increment(countEc)) {
-            if (countEc) break;
-            std::error_code fileEc;
-            if (it->is_regular_file(fileEc) && !fileEc) totalFiles++;
-        }
-    }
-
-    mz_zip_archive zip;
-    memset(&zip, 0, sizeof(zip));
-    fs::path outPathFs(outZipPath);
-    std::string outZipPathUtf8 = PathToUtf8(outPathFs);
-    if (!mz_zip_writer_init_file_v2(&zip, outZipPathUtf8.c_str(), 0, MZ_ZIP_FLAG_WRITE_ZIP64)) {
-        Logf("republicmp  SAVE_ZIP: mz_zip_writer_init_file_v2 couldn't open [%s]", outZipPath);
-        return false;
-    }
-
-    size_t fileCount = 0;
-    long long totalBytes = 0;
     for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) {
             Logf("republicmp  SAVE_ZIP: folder walk error: %s - aborting archive creation", ec.message().c_str());
-            mz_zip_writer_end(&zip);
-            std::error_code rmEc;
-            fs::remove(outPathFs, rmEc);
             return false;
         }
         const fs::directory_entry& entry = *it;
@@ -69,25 +46,60 @@ bool ZipSaveDirectory(const char* srcDir, const char* outZipPath, ZipProgressFn 
         fs::path relPath = fs::relative(entry.path(), base, ec);
         if (ec) {
             Logf("republicmp  SAVE_ZIP: couldn't compute relative path for [%s]", entry.path().string().c_str());
-            mz_zip_writer_end(&zip);
-            std::error_code rmEc;
-            fs::remove(outPathFs, rmEc);
             return false;
         }
 
         auto u8Archive = relPath.generic_u8string();
-        std::string archiveNameUtf8(reinterpret_cast<const char*>(u8Archive.data()), u8Archive.size());
-        std::string fullPathUtf8 = PathToUtf8(entry.path());
+        ZipSourceEntry item;
+        item.archiveNameUtf8.assign(reinterpret_cast<const char*>(u8Archive.data()), u8Archive.size());
+        item.fullPathUtf8 = PathToUtf8(entry.path());
+        const uintmax_t sz = entry.file_size(fileEc);
+        item.fileSize = fileEc ? 0LL : static_cast<long long>(sz);
+        outEntries.push_back(std::move(item));
+    }
+    if (ec) {
+        Logf("republicmp  SAVE_ZIP: folder walk error: %s - aborting archive creation", ec.message().c_str());
+        return false;
+    }
+    return true;
+}
 
-        if (!mz_zip_writer_add_file(&zip, archiveNameUtf8.c_str(), fullPathUtf8.c_str(), nullptr, 0, MZ_BEST_SPEED)) {
-            Logf("republicmp  SAVE_ZIP: couldn't add [%s]", archiveNameUtf8.c_str());
+bool ZipSaveDirectory(const char* srcDir, const char* outZipPath, ZipProgressFn onProgress, void* userData)
+{
+    std::error_code ec;
+    fs::path base(srcDir);
+    if (!fs::exists(base, ec) || !fs::is_directory(base, ec)) {
+        Logf("republicmp  SAVE_ZIP: folder not found or not a directory: [%s]", srcDir);
+        return false;
+    }
+
+    std::vector<ZipSourceEntry> entries;
+    if (!CollectZipEntries(base, entries)) {
+        return false;
+    }
+
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    fs::path outPathFs(outZipPath);
+    std::string outZipPathUtf8 = PathToUtf8(outPathFs);
+    if (!mz_zip_writer_init_file_v2(&zip, outZipPathUtf8.c_str(), 0, MZ_ZIP_FLAG_WRITE_ZIP64)) {
+        Logf("republicmp  SAVE_ZIP: mz_zip_writer_init_file_v2 couldn't open [%s]", outZipPath);
+        return false;
+    }
+
+    const size_t totalFiles = entries.size();
+    size_t fileCount = 0;
+    long long totalBytes = 0;
+    for (const ZipSourceEntry& item : entries) {
+        if (!mz_zip_writer_add_file(&zip, item.archiveNameUtf8.c_str(), item.fullPathUtf8.c_str(), nullptr, 0, MZ_BEST_SPEED)) {
+            Logf("republicmp  SAVE_ZIP: couldn't add [%s]", item.archiveNameUtf8.c_str());
             mz_zip_writer_end(&zip);
             std::error_code rmEc;
             fs::remove(outPathFs, rmEc);
             return false;
         }
         fileCount++;
-        totalBytes += (long long)entry.file_size(fileEc);
+        totalBytes += item.fileSize;
         if (onProgress) onProgress(fileCount, totalFiles, userData);
     }
 

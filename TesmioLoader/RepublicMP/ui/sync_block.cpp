@@ -1090,35 +1090,62 @@ static void DrawClientHostLostModal(const ImGuiIO& io)
     EndGosplanModalCard();
 }
 
-void SyncBlock_Draw()
+struct SyncBlockTickResult {
+    SessionState st;
+    bool syncActive;
+    bool waitingLobby;
+    bool downloadActive;
+    bool clientHostLostModal;
+};
+
+static SyncBlockTickResult TickSyncBlockState()
 {
-    SessionState st = SaveSync_GetState();
-    bool syncActive = SyncBlock_IsActive();
-    bool waitingLobby = SaveSync_IsWaitingLobbyActive();
-    SyncBlock_UpdateMapInspectState((int)st, syncActive);
+    SyncBlockTickResult res = {};
+    res.st = SaveSync_GetState();
+    res.syncActive = SyncBlock_IsActive();
+    res.waitingLobby = SaveSync_IsWaitingLobbyActive();
+    SyncBlock_UpdateMapInspectState((int)res.st, res.syncActive);
 
     bool worldLoadedNow = SaveSync_IsWorldLoaded();
-    bool inActiveCoopGameplay = (st == SESSION_CLIENT_IN_GAME || st == SESSION_HOST_IN_GAME);
+    bool inActiveCoopGameplay = (res.st == SESSION_CLIENT_IN_GAME || res.st == SESSION_HOST_IN_GAME);
     if (inActiveCoopGameplay && ModSync_IsDownloadActive()) {
         ModSync_CancelDownloadModal();
     }
 
-    bool clientHostLostModal = SaveSync_ShouldShowClientHostLostModal((int)st, worldLoadedNow, SaveSync_IsClientHostLost());
+    res.downloadActive = ModSync_IsDownloadActive();
+    res.clientHostLostModal = SaveSync_ShouldShowClientHostLostModal((int)res.st, worldLoadedNow, SaveSync_IsClientHostLost());
 
-    if (waitingLobby || clientHostLostModal) {
+    if (res.waitingLobby || res.clientHostLostModal) {
         SaveSync_EnforceWaitingLobbyHold();
-    } else if (syncActive || ModSync_IsDownloadActive()) {
+    } else if (res.syncActive || res.downloadActive) {
         EnsureGamePaused();
     }
 
-    if (ModSync_IsDownloadActive()) {
+    if (res.downloadActive) {
         ModSync_TickDownloadProgress();
+    }
+    return res;
+}
+
+void SyncBlock_TickNonUi()
+{
+    (void)TickSyncBlockState();
+}
+
+void SyncBlock_Draw()
+{
+    const SyncBlockTickResult fs = TickSyncBlockState();
+    const SessionState st = fs.st;
+    const bool syncActive = fs.syncActive;
+    const bool waitingLobby = fs.waitingLobby;
+
+    if (fs.downloadActive) {
         ImGuiIO& io = ImGui::GetIO();
         DrawWorkshopDownloadModal(io);
         return;
     }
 
-    if (clientHostLostModal) {
+    if (fs.clientHostLostModal) {
         ImGuiIO& io = ImGui::GetIO();
         DrawClientHostLostModal(io);
         return;

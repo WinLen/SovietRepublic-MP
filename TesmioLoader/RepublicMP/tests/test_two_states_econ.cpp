@@ -5,6 +5,7 @@
 #include <crtdbg.h>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 
 // ---------------------------------------------------------------------------
 // Test 4: TwoStates Territory Zones, Ownership, Economy Attribution & Invariant #10
@@ -3546,4 +3547,297 @@ bool TestPerf_M6TsUiAndHeldFrameOptimizations()
     // 5. Phase 4: HeldFrame coalesced VehicleGuard / GetVehicleWheelCountUnsafe / merged building scan
     printf("    [Perf M6: HeldFrame Coalesced Guard, Wheel Unsafe & Merged Building Scan] ...\n"); fflush(stdout);
     return SubTest_M6_HeldFrameCoalescedGuardAndVisualParity();
+}
+
+static bool SubTest_Perf_TwoStatesBorderHeightAndCountLimitCache()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    TwoStates_ResetBorderHeightCacheForTest();
+    TwoStates_ResetCountLimitCacheForTest();
+
+    // 1. Border height cache: 81-point grid TTL (1000ms), borderHalfWidth & zStart bucket keying
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 0);
+    float heights[81] = {};
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(0.0f, 250.0f, 1000ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 1);
+    for (float h : heights) {
+        TEST_CHECK_NEAR(h, 20.0f, 1e-4f);
+    }
+
+    // Same zStart, borderHalfWidth, and <1000ms elapsed -> cache HIT (batchCount stays 1)
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(10.0f, 250.0f, 1500ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(20.0f, 250.0f, 1999ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 1);
+
+    // TTL expired (>= 1000ms) -> re-samples (batchCount == 2)
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(20.0f, 250.0f, 2000ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 2);
+
+    // borderHalfWidth changed -> re-samples (batchCount == 3)
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(20.0f, 350.0f, 2100ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 3);
+
+    // zStart bucket changed -> re-samples (batchCount == 4)
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(4000.0f, 350.0f, 2200ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 4);
+
+    // 1b. Non-finite NaN / +Inf camera coordinates must stay bounded and return finite heights
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float hNan = TwoStates_InterpolateBorderCenterHeightForTest(qnan, 250.0f, 2300ULL);
+        const float hInf = TwoStates_InterpolateBorderCenterHeightForTest(pinf, -pinf, 2400ULL);
+        TEST_CHECK(std::isfinite(hNan) && std::isfinite(hInf));
+        TEST_CHECK_NEAR(hNan, 20.0f, 1e-4f);
+        TEST_CHECK_NEAR(hInf, 20.0f, 1e-4f);
+    }
+
+    // 2. $COUNT_LIMIT per-dirty-generation cache
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> typeFreeCo(0x400u, 0u);
+    *reinterpret_cast<int32_t*>(typeFreeCo.data() + BLD_TYPE_COUNT_LIMIT_OFFSET) = 5;
+    struct RawLimitEntry {
+        const BYTE* primaryType;
+        const BYTE* mirroredType;
+        int32_t currentCount;
+        int32_t customLimitOverride;
+    } rawEntry = { typeFreeCo.data(), nullptr, 3, -1 };
+    BYTE limitVecHdr[24] = {};
+    *reinterpret_cast<RawLimitEntry**>(limitVecHdr + 0)  = &rawEntry;
+    *reinterpret_cast<RawLimitEntry**>(limitVecHdr + 8)  = &rawEntry + 1;
+    *reinterpret_cast<RawLimitEntry**>(limitVecHdr + 16) = &rawEntry + 1;
+    *reinterpret_cast<BYTE**>(world + WORLD_BLD_COUNT_LIMIT_VEC_PTR_OFFSET) = limitVecHdr;
+
+    std::vector<BYTE> bldsPool(3u * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> bldPtrs(3u, nullptr);
+    for (size_t i = 0; i < 3u; ++i) {
+        BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
+        *reinterpret_cast<int*>(b) = static_cast<int>(100u + i);
+        *reinterpret_cast<BYTE**>(b + BLD_TYPE_OFFSET) = typeFreeCo.data();
+        *reinterpret_cast<float*>(b + OBJ_POS_OFFSET) = -500.0f - static_cast<float>(i) * 10.0f;
+        bldPtrs[i] = b;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+
+    double initRub[2] = { 100000.0, 100000.0 }, initUsd[2] = { 50000.0, 50000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+
+    TwoStates_ResetCountLimitCacheForTest();
+    for (int i = 0; i < 20; ++i) {
+        TEST_CHECK(TwoStates_CheckBuildingCountLimitForTest(world, limitVecHdr, typeFreeCo.data(), 1));
+    }
+    TEST_CHECK(TwoStates_GetCountLimitScanCountForTest() == 1ULL);
+
+    // Owner map generation bump invalidates count-limit cache cleanly
+    TwoStates_RegisterBuildingOwner(100, 1);
+    int32_t cur = -1, maxLim = -1;
+    TEST_CHECK(TwoStates_GetBuildingCountLimitEntryForTest(world, limitVecHdr, typeFreeCo.data(), 1, &cur, &maxLim));
+    TEST_CHECK(cur == 3 && maxLim == 5);
+    TEST_CHECK(TwoStates_GetCountLimitScanCountForTest() == 2ULL);
+    for (int i = 0; i < 10; ++i) {
+        TEST_CHECK(TwoStates_GetBuildingCountLimitEntryForTest(world, limitVecHdr, typeFreeCo.data(), 1, &cur, &maxLim));
+    }
+    TEST_CHECK(TwoStates_GetCountLimitScanCountForTest() == 2ULL);
+
+    // Faulting building vector scan (e.g. unmapped range) MUST NOT poison CountLimitCache!
+    {
+        *reinterpret_cast<BYTE**>(world + WORLD_BUILDINGS_OFFSET + 0) = reinterpret_cast<BYTE*>(0x100000ULL);
+        *reinterpret_cast<BYTE**>(world + WORLD_BUILDINGS_OFFSET + 8) = reinterpret_cast<BYTE*>(0x100008ULL);
+        *reinterpret_cast<BYTE**>(world + WORLD_BUILDINGS_OFFSET + 16) = reinterpret_cast<BYTE*>(0x100008ULL);
+        int32_t faultCur = -1, faultMax = -1;
+        TEST_CHECK(TwoStates_GetBuildingCountLimitEntryForTest(world, limitVecHdr, typeFreeCo.data(), 1, &faultCur, &faultMax));
+        const uint64_t scansAfterFault = TwoStates_GetCountLimitScanCountForTest();
+        TEST_CHECK(scansAfterFault == 3ULL);
+        // Same fault header still NOT cached -> next scan re-runs instead of returning poisoned cache
+        TEST_CHECK(TwoStates_GetBuildingCountLimitEntryForTest(world, limitVecHdr, typeFreeCo.data(), 1, &faultCur, &faultMax));
+        TEST_CHECK(TwoStates_GetCountLimitScanCountForTest() == 4ULL);
+        WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+        TEST_CHECK(TwoStates_GetBuildingCountLimitEntryForTest(world, limitVecHdr, typeFreeCo.data(), 1, &faultCur, &faultMax));
+        TEST_CHECK(faultCur == 3 && faultMax == 5);
+    }
+
+    // 3. CustomsSwapEnterSeh partial SEH fault rollback restores unlocks, cur scalars, and prior history records
+    {
+        const size_t page0Bytes = ((STAT_RECORD_SIZE + 4095u) / 4096u) * 4096u;
+        BYTE* rawPages = static_cast<BYTE*>(VirtualAlloc(nullptr, page0Bytes + 4096u,
+                                                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        TEST_CHECK(rawPages != nullptr);
+        BYTE* histStart = rawPages + page0Bytes - STAT_RECORD_SIZE; // rec[0] in RW page0, rec[1] in page1
+
+        std::vector<BYTE> cType(0xC00u, 0u);
+        *reinterpret_cast<int32_t*>(cType.data() + BLD_TYPE_CAT_OFF) = 0x13;
+        cType[BLD_TYPE_CUSTOMS_SUBTYPE_OFF] = 1u;
+        std::vector<BYTE> cE(0x1420u, 0u);
+        *reinterpret_cast<int*>(cE.data()) = 301;
+        *reinterpret_cast<float*>(cE.data() + OBJ_POS_OFFSET) = 900.0f;
+        *reinterpret_cast<BYTE**>(cE.data() + BLD_TYPE_OFFSET) = cType.data();
+
+        *reinterpret_cast<BYTE**>(world + WORLD_STAT_HISTORY_OFFSET)      = histStart;
+        *reinterpret_cast<BYTE**>(world + WORLD_STAT_HISTORY_OFFSET + 8)  = histStart + 2u * STAT_RECORD_SIZE;
+        *reinterpret_cast<BYTE**>(world + WORLD_STAT_HISTORY_OFFSET + 16) = histStart + 2u * STAT_RECORD_SIZE;
+        *reinterpret_cast<int32_t*>(histStart + STAT_VEHICLES_OFF) = 42;
+        world[WORLD_RESEARCH_UNLOCKS_OFFSET + 3u] = 0x5Au;
+        *reinterpret_cast<int32_t*>(world + WORLD_STAT_CURRENT_OFFSET + STAT_VEHICLES_OFF) = 77;
+
+        TwoStates_ResetEconStatsForTest(world);
+        TwoStates_UnlockTech(2, 3);
+        float avgOut = 0.0f;
+        int32_t spawnOut = 0;
+        TwoStates_CalcCustomsTouristSpawnForTest(world, cE.data(), &avgOut, &spawnOut);
+        TEST_CHECK(world[WORLD_RESEARCH_UNLOCKS_OFFSET + 3u] == 0x5Au);
+
+        // Make page1 NOACCESS so rec[1] faults after unlocks, cur scalars, and rec[0] were mutated
+        world[WORLD_RESEARCH_UNLOCKS_OFFSET + 3u] = 0x5Au;
+        *reinterpret_cast<int32_t*>(world + WORLD_STAT_CURRENT_OFFSET + STAT_VEHICLES_OFF) = 77;
+        *reinterpret_cast<int32_t*>(histStart + STAT_VEHICLES_OFF) = 42;
+        DWORD oldProt = 0;
+        TEST_CHECK(VirtualProtect(rawPages + page0Bytes, 4096u, PAGE_NOACCESS, &oldProt) != 0);
+        TwoStates_CalcCustomsTouristSpawnForTest(world, cE.data(), &avgOut, &spawnOut);
+        DWORD restoreProt = 0;
+        (void)VirtualProtect(rawPages + page0Bytes, 4096u, PAGE_READWRITE, &restoreProt);
+
+        TEST_CHECK(world[WORLD_RESEARCH_UNLOCKS_OFFSET + 3u] == 0x5Au);
+        TEST_CHECK(*reinterpret_cast<const int32_t*>(world + WORLD_STAT_CURRENT_OFFSET + STAT_VEHICLES_OFF) == 77);
+        TEST_CHECK(*reinterpret_cast<const int32_t*>(histStart + STAT_VEHICLES_OFF) == 42);
+        TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+        VirtualFree(rawPages, 0, MEM_RELEASE);
+    }
+
+    TwoStates_OnSessionEnded();
+    TwoStates_ResetBorderHeightCacheForTest();
+    TwoStates_ResetCountLimitCacheForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Perf_TwoStatesZeroVirtualQueryAndMinimizedTicks()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    TwoStates_ResetResearch();
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(true);
+    Determinism_SetStepCountForTest(5);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> btypeRes(0xC00u, 0u), btypeCustoms(0xC00u, 0u);
+    *reinterpret_cast<int32_t*>(btypeRes.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    *reinterpret_cast<int32_t*>(btypeRes.data() + BLD_TYPE_COUNT_LIMIT_OFFSET) = 10;
+    *reinterpret_cast<int32_t*>(btypeCustoms.data() + BLD_TYPE_CAT_OFF) = 0x13;
+    btypeCustoms[BLD_TYPE_CUSTOMS_SUBTYPE_OFF] = 1u;
+
+    std::vector<BYTE> bldW(0x1420u, 0u), bldE(0x1420u, 0u), customsE(0x1420u, 0u);
+    *reinterpret_cast<int*>(bldW.data()) = 1;
+    *reinterpret_cast<float*>(bldW.data() + OBJ_POS_OFFSET) = -700.0f;
+    *reinterpret_cast<BYTE**>(bldW.data() + BLD_TYPE_OFFSET) = btypeRes.data();
+    *reinterpret_cast<int*>(bldE.data()) = 2;
+    *reinterpret_cast<float*>(bldE.data() + OBJ_POS_OFFSET) = 700.0f;
+    *reinterpret_cast<BYTE**>(bldE.data() + BLD_TYPE_OFFSET) = btypeRes.data();
+    *reinterpret_cast<int*>(customsE.data()) = 3;
+    *reinterpret_cast<float*>(customsE.data() + OBJ_POS_OFFSET) = 900.0f;
+    *reinterpret_cast<BYTE**>(customsE.data() + BLD_TYPE_OFFSET) = btypeCustoms.data();
+    std::vector<BYTE*> bldVec = { bldW.data(), bldE.data(), customsE.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+
+    struct RawLimitEntry {
+        const BYTE* primaryType;
+        const BYTE* mirroredType;
+        int32_t currentCount;
+        int32_t customLimitOverride;
+    } limEntry = { btypeRes.data(), nullptr, 2, -1 };
+    BYTE limitVecHdr[24] = {};
+    *reinterpret_cast<RawLimitEntry**>(limitVecHdr + 0) = &limEntry;
+    *reinterpret_cast<RawLimitEntry**>(limitVecHdr + 8) = &limEntry + 1;
+    *reinterpret_cast<RawLimitEntry**>(limitVecHdr + 16) = &limEntry + 1;
+    *reinterpret_cast<BYTE**>(world + WORLD_BLD_COUNT_LIMIT_VEC_PTR_OFFSET) = limitVecHdr;
+
+    std::vector<BYTE> studioW(0x200u, 0u), studioE(0x200u, 0u);
+    *reinterpret_cast<BYTE**>(studioW.data() + STUDIO_BUILDING_OFFSET) = bldW.data();
+    *reinterpret_cast<BYTE**>(studioE.data() + STUDIO_BUILDING_OFFSET) = bldE.data();
+    std::vector<BYTE*> studioVec = { studioW.data(), studioE.data() };
+    WriteMockVectorHeader(world + WORLD_STUDIOS_BEGIN_OFFSET, studioVec);
+
+    std::vector<BYTE> citPool(4u * 0x800u, 0u);
+    std::vector<BYTE*> citVec(4u, nullptr);
+    for (int i = 0; i < 4; ++i) {
+        BYTE* c = citPool.data() + static_cast<size_t>(i) * 0x800u;
+        citVec[static_cast<size_t>(i)] = c;
+        *reinterpret_cast<BYTE**>(c + CIT_HOME_BUILDING_OFFSET) = (i < 2) ? bldW.data() : bldE.data();
+        *reinterpret_cast<float*>(c + CIT_AGE_OFFSET) = 25.0f;
+        *reinterpret_cast<float*>(c + 0xA8u) = 1.5f;
+        *reinterpret_cast<float*>(c + 0xFCu) = 2.0f;
+        *reinterpret_cast<float*>(c + 0x18u) = 76.0f;
+        for (int s = 0; s < 10; ++s) *reinterpret_cast<float*>(c + 0xD8u + static_cast<size_t>(s) * 4u) = 0.8f;
+    }
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, citVec);
+
+    std::vector<BYTE> histBuf(365u * STAT_RECORD_SIZE, 0u);
+    for (int h = 0; h < 365; ++h) {
+        BYTE* rec = histBuf.data() + static_cast<size_t>(h) * STAT_RECORD_SIZE;
+        *reinterpret_cast<int32_t*>(rec + 0) = h + 1;
+        *reinterpret_cast<int32_t*>(rec + 4) = 1971;
+    }
+    *reinterpret_cast<BYTE**>(world + WORLD_STAT_HISTORY_OFFSET)      = histBuf.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_STAT_HISTORY_OFFSET + 8)  = histBuf.data() + histBuf.size();
+    *reinterpret_cast<BYTE**>(world + WORLD_STAT_HISTORY_OFFSET + 16) = histBuf.data() + histBuf.size();
+
+    double initRub[2] = { 100000.0, 200000.0 }, initUsd[2] = { 10000.0, 20000.0 };
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    TwoStates_ResetEconStatsForTest(world);
+
+    // Warm one UI/sub-step cycle, invalidate VirtualQuery cache, drain perf snapshot, then run 100 repeated TwoStates cycles
+    TwoStates_BeforeSubStep(world, false);
+    TwoStates_AfterSubStep(world, false);
+    TwoStates_UiBegin();
+    TwoStates_UiEnd();
+
+    DiagPerfSnapshot drain = {};
+    DiagPerf_TakeSnapshot(&drain);
+    SafeMem_InvalidatePointerCache();
+
+    for (int iter = 0; iter < 100; ++iter) {
+        TwoStates_BeforeSubStep(world, true);
+        TwoStates_AfterSubStep(world, true);
+        TwoStates_BeforeSubStep(world, false);
+        TwoStates_AfterSubStep(world, false);
+        TwoStates_UiBegin();
+        TwoStates_UiEnd();
+        TEST_CHECK(TwoStates_ResolveCitizenOwnerForTest(citVec[0]) == 1);
+        TEST_CHECK(TwoStates_ResolveCitizenOwnerForTest(citVec[2]) == 2);
+        TEST_CHECK(TwoStates_CitizenCanMoveToBldForTest(world, bldE.data(), citVec[2]));
+        TEST_CHECK(!TwoStates_CitizenCanMoveToBldForTest(world, bldW.data(), citVec[2]));
+        (void)TwoStates_CitizenStudioSelectForTest(world, citVec[2]);
+        TwoStates_BldCustomsTouristStepForTest(world, customsE.data());
+        TEST_CHECK(TwoStates_CheckBuildingCountLimitForTest(world, limitVecHdr, btypeRes.data(), 2));
+    }
+
+    DiagPerfSnapshot after = {};
+    DiagPerf_TakeSnapshot(&after);
+    TEST_CHECK(after.buckets[DIAG_PERF_VIRTUAL_QUERY].count == 0);
+
+    // Headless minimized ImGui / Non-UI tick safety
+    TEST_CHECK(!ImGuiHook_ShouldThrottleMinimizedPresent());
+    NativeMenu_TickNonUi();
+    SyncBlock_TickNonUi();
+
+    Determinism_SetSessionRunningForTest(false);
+    Determinism_SetActiveForTest(false);
+    TwoStates_OnSessionEnded();
+    TwoStates_ResetResearch();
+    ResetMockWorldMemory();
+    return true;
+}
+
+bool Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery()
+{
+    printf("    [Perf TwoStates-1: BorderHeightCache 81pt TTL/keying & CountLimitCache dirty-gen parity] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_TwoStatesBorderHeightAndCountLimitCache()) return false;
+
+    printf("    [Perf TwoStates-2: VirtualQuery == 0 under repeated TwoStates Mode=1 hooks & minimized ticks] ...\n");
+    fflush(stdout);
+    if (!SubTest_Perf_TwoStatesZeroVirtualQueryAndMinimizedTicks()) return false;
+
+    return true;
 }

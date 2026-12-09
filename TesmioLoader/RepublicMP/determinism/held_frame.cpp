@@ -194,6 +194,7 @@ struct LiveVehicleVisualBackup {
 
 static std::unordered_map<BYTE*, VehicleInterpRecord> g_vehicleInterp;
 static unsigned long long g_interpTick = 0;
+static bool g_hasInterpTick = false;
 static HeldFrameDiagStats g_hfDiag = {};
 static volatile LONG64 g_clearParkSkipped = 0;
 static unsigned g_refusalLogCount = 0;
@@ -254,6 +255,7 @@ static std::vector<BYTE*> g_tickVehListScratch;
 static std::vector<BYTE*> g_tickFollowRootsScratch;
 static std::vector<BYTE*> g_tickQueueScratch;
 static std::vector<BYTE*> g_tickAttachedScratch;
+static std::vector<VehicleInterpRecord*> g_tickRecPtrsScratch;
 static FlatPtrSet g_tickVisitedScratch;
 static void ClearViewCaches();
 
@@ -268,8 +270,10 @@ void HeldFrame_Reset()
     g_tickFollowRootsScratch.clear();
     g_tickQueueScratch.clear();
     g_tickAttachedScratch.clear();
+    g_tickRecPtrsScratch.clear();
     g_tickVisitedScratch.Clear();
     g_interpTick = 0;
+    g_hasInterpTick = false;
     memset(&g_hfDiag, 0, sizeof(g_hfDiag));
     InterlockedExchange64(&g_clearParkSkipped, 0);
     g_refusalLogCount = 0;
@@ -477,55 +481,12 @@ static void AdvanceVehicleSteerAndWheels(VehicleInterpRecord& rec, BYTE* p)
     }
 }
 
-static void RefreshVehicleCurrSnapshot(VehicleInterpRecord& rec, const BYTE* p, int nNodes)
-{
-    for (int k = 0; k < nNodes; k++) {
-        memcpy(rec.currNode[k], p + kVehicleNodeOffsets[k], NODE_SNAPSHOT_FLOATS * sizeof(float));
-    }
-    float steer = *(const float*)(p + VEH_STEER_CURRENT_OFFSET);
-    float steerTarget = *(const float*)(p + VEH_STEER_TARGET_OFFSET);
-    if (isfinite(steer)) rec.currSteer = steer;
-    if (isfinite(steerTarget)) rec.currSteerTarget = steerTarget;
-
-    BYTE* wheelBegin = nullptr;
-    int wCount = GetVehicleWheelCountUnsafe(p, &wheelBegin);
-    if (wCount != rec.wheelCount) {
-        rec.wheelCount = wCount;
-        for (int w = 0; w < wCount; w++) {
-            float ang = *(const float*)(wheelBegin + (size_t)w * VEH_WHEEL_STRUCT_STRIDE);
-            rec.prevWheelAngle[w] = isfinite(ang) ? ang : 0.0f;
-            rec.currWheelAngle[w] = rec.prevWheelAngle[w];
-        }
-    } else {
-        for (int w = 0; w < wCount; w++) {
-            float ang = *(const float*)(wheelBegin + (size_t)w * VEH_WHEEL_STRUCT_STRIDE);
-            if (isfinite(ang)) rec.currWheelAngle[w] = ang;
-        }
-    }
-}
-
-static void RecordOneVehicleTick(BYTE* p, unsigned long long tick)
+static void RecordOneVehicleTickInto(BYTE* p, VehicleInterpRecord& rec, unsigned long long tick)
 {
     if (!p) return;
-    unsigned id = *(unsigned*)(p + 0x04);
-    int nNodes = GetActiveVehicleNodeCount(p);
-    auto it = g_vehicleInterp.find(p);
-    if (it == g_vehicleInterp.end()) {
-        VehicleInterpRecord rec = {};
-        InitVehicleInterpRecord(rec, p, id, tick, nNodes);
-        g_vehicleInterp.emplace(p, rec);
-        return;
-    }
-    VehicleInterpRecord& rec = it->second;
-    if (rec.id == id && rec.currTick == tick) {
-        if (rec.nodeCount != nNodes) {
-            InitVehicleInterpRecord(rec, p, id, tick, nNodes);
-            return;
-        }
-        RefreshVehicleCurrSnapshot(rec, p, nNodes);
-        return;
-    }
-    if (rec.id != id || rec.currTick + 1 != tick || rec.nodeCount != nNodes) {
+    const unsigned id = *(const unsigned*)(p + 0x04);
+    const int nNodes = GetActiveVehicleNodeCount(p);
+    if (rec.currTick == ~0ULL || rec.id != id || rec.currTick + 1 != tick || rec.nodeCount != nNodes) {
         InitVehicleInterpRecord(rec, p, id, tick, nNodes);
         return;
     }
@@ -613,76 +574,28 @@ void HeldFrame_AddVehicleSmoothOffset(BYTE* vehicle, float ox, float oy, float o
     it->second.smoothOffset[2] = nz;
 }
 
-static void SafeRecordOneVehicleTick(BYTE* p, unsigned long long tick)
+static void RecordVehicleTicksBatchPod(BYTE* const* vehs, VehicleInterpRecord* const* recs, size_t n,
+                                       unsigned long long tick, volatile size_t* ioIdx)
 {
-    if (!p || !IsPointerLikeX64((uint64_t)(uintptr_t)p)) return;
-    uint64_t probe = 0;
-    if (!Read(p, &probe, sizeof(probe)) || !Read(p + 0x1C30 - sizeof(probe), &probe, sizeof(probe))) return;
+    if (!vehs || !recs || n == 0) return;
     DiagLog_BeginSafeSeh();
+    size_t idx = *ioIdx;
+    volatile size_t cur = idx;
     __try {
-        RecordOneVehicleTick(p, tick);
+        for (; idx < n; ++idx) {
+            cur = idx;
+            RecordOneVehicleTickInto(vehs[idx], *recs[idx], tick);
+        }
+        *ioIdx = idx;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *ioIdx = cur + 1u;
     }
     DiagLog_EndSafeSeh();
 }
 
-static void ReadAttachedVehicleVector(const BYTE* veh, unsigned beginOff, std::vector<BYTE*>& outList)
-{
-    outList.clear();
-    BYTE** vec[2] = {};
-    if (!Read(veh + beginOff, vec, sizeof(vec))) return;
-    uintptr_t begin = (uintptr_t)vec[0], end = (uintptr_t)vec[1];
-    if (end <= begin || (end - begin) % sizeof(BYTE*) != 0 || (end - begin) / sizeof(BYTE*) > 1024 ||
-        !IsPointerLikeX64((uint64_t)begin)) {
-        return;
-    }
-    size_t count = (end - begin) / sizeof(BYTE*);
-    outList.resize(count);
-    if (!Read((const void*)begin, outList.data(), count * sizeof(BYTE*))) {
-        outList.clear();
-    }
-}
-
-static void RecordVehicleGraph(BYTE* start, unsigned long long tick, FlatPtrSet& visited,
-                               std::vector<BYTE*>& queue, std::vector<BYTE*>& attached)
-{
-    if (!start || !IsPointerLikeX64((uint64_t)(uintptr_t)start)) return;
-    queue.clear();
-    if (visited.Insert(start)) queue.push_back(start);
-
-    for (size_t qi = 0; qi < queue.size() && qi < 2048; ++qi) {
-        BYTE* curr = queue[qi];
-        SafeRecordOneVehicleTick(curr, tick);
-
-        if (queue.size() >= 2048) continue;
-
-        BYTE* link = nullptr;
-        if (Read(curr + VEH_LINK_PTR_OFFSET, &link, sizeof(link)) && link &&
-            IsPointerLikeX64((uint64_t)(uintptr_t)link) && visited.Insert(link)) {
-            queue.push_back(link);
-        }
-
-        if (queue.size() >= 2048) continue;
-
-        BYTE* parent = nullptr;
-        if (Read(curr + VEH_PARENT_PTR_OFFSET, &parent, sizeof(parent)) && parent &&
-            IsPointerLikeX64((uint64_t)(uintptr_t)parent) && visited.Insert(parent)) {
-            queue.push_back(parent);
-        }
-
-        const unsigned kVecOffsets[2] = { VEH_CHILDREN_BEGIN_OFFSET, VEH_CARRIED_BEGIN_OFFSET };
-        for (unsigned off : kVecOffsets) {
-            if (queue.size() >= 2048) break;
-            ReadAttachedVehicleVector(curr, off, attached);
-            for (BYTE* child : attached) {
-                if (queue.size() >= 2048) break;
-                if (child && IsPointerLikeX64((uint64_t)(uintptr_t)child) && visited.Insert(child)) {
-                    queue.push_back(child);
-                }
-            }
-        }
-    }
-}
+static void CommitValidCandTargets(const std::vector<BYTE*>& cand, FlatPtrSet& seen,
+                                   std::vector<BYTE*>& targets, size_t maxTargets);
+static void ExpandVehicleTargetGraph(FlatPtrSet& seen, std::vector<BYTE*>& targets, std::vector<BYTE*>& candScratch);
 
 static bool ReadEngineVehicleList(const void* listAt, std::vector<BYTE*>& outList)
 {
@@ -742,17 +655,38 @@ static void CollectFollowCameraVehicles(std::vector<BYTE*>& outVehicles)
 
 void HeldFrame_OnSimTick(unsigned long long tick)
 {
-    g_interpTick = tick;
+    if (g_hasInterpTick && g_interpTick == tick) return;
     if (!ReadEngineVehicleList((const void*)(g_exeBase + 0xA317E8), g_tickVehListScratch)) return;
+    g_hasInterpTick = true;
+    g_interpTick = tick;
 
+    const size_t maxTargets = (64ull << 20) / 0x1C30;
     g_tickVisitedScratch.Reset(g_tickVehListScratch.size() * 2 + 32);
-    for (BYTE* p : g_tickVehListScratch) {
-        if (!p || !IsPointerLikeX64((uint64_t)(uintptr_t)p)) continue;
-        RecordVehicleGraph(p, tick, g_tickVisitedScratch, g_tickQueueScratch, g_tickAttachedScratch);
-    }
+    g_tickQueueScratch.clear();
+    CommitValidCandTargets(g_tickVehListScratch, g_tickVisitedScratch, g_tickQueueScratch, maxTargets);
     CollectFollowCameraVehicles(g_tickFollowRootsScratch);
-    for (BYTE* p : g_tickFollowRootsScratch) {
-        RecordVehicleGraph(p, tick, g_tickVisitedScratch, g_tickQueueScratch, g_tickAttachedScratch);
+    if (!g_tickFollowRootsScratch.empty()) {
+        CommitValidCandTargets(g_tickFollowRootsScratch, g_tickVisitedScratch, g_tickQueueScratch, maxTargets);
+    }
+    ExpandVehicleTargetGraph(g_tickVisitedScratch, g_tickQueueScratch, g_tickAttachedScratch);
+
+    const size_t n = g_tickQueueScratch.size();
+    if (n > 0) {
+        g_tickRecPtrsScratch.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            BYTE* p = g_tickQueueScratch[i];
+            auto it = g_vehicleInterp.find(p);
+            if (it == g_vehicleInterp.end()) {
+                VehicleInterpRecord emptyRec = {};
+                emptyRec.currTick = ~0ULL;
+                it = g_vehicleInterp.emplace(p, emptyRec).first;
+            }
+            g_tickRecPtrsScratch[i] = &it->second;
+        }
+        volatile size_t idx = 0;
+        while (idx < n) {
+            RecordVehicleTicksBatchPod(g_tickQueueScratch.data(), g_tickRecPtrsScratch.data(), n, tick, &idx);
+        }
     }
 
     if ((tick % 600) == 0 && g_vehicleInterp.size() > 8192) {
@@ -1457,11 +1391,11 @@ static void ReadAndClearWorkerFlagsBatchPod(BYTE* const* ptrs, size_t n,
 }
 
 static void RestoreVehicleCopiesBatchPod(BYTE* const* targets, const BYTE* beforeCopies,
-                                         size_t n, size_t bytes, BYTE* curBuf,
+                                         size_t n, size_t bytes,
                                          volatile size_t* ioIdx, size_t* outHeapCheckIdx,
                                          bool* outHadFault)
 {
-    if (!targets || !beforeCopies || n == 0 || !curBuf) return;
+    if (!targets || !beforeCopies || n == 0) return;
     DiagLog_BeginSafeSeh();
     size_t idx = *ioIdx;
     volatile size_t cur = idx;
@@ -1470,13 +1404,13 @@ static void RestoreVehicleCopiesBatchPod(BYTE* const* targets, const BYTE* befor
             cur = idx;
             BYTE* p = targets[idx];
             const BYTE* beforeCopy = beforeCopies + idx * bytes;
-            if (memcmp(p, beforeCopy, bytes) == 0) continue;
-            memcpy(curBuf, p, bytes);
-            // Pass 1: check for any pointer-candidate change before writing a single byte to `p`.
+            size_t firstDiff = SIZE_MAX;
+            size_t lastDiff = 0;
+            // Pass 1: single direct scan over `p` vs `beforeCopy`; bail atomically if any pointer candidate changed.
             for (size_t o = 0; o + 8 <= bytes; o += 8) {
                 unsigned long long before = 0, now = 0;
                 memcpy(&before, beforeCopy + o, 8);
-                memcpy(&now, curBuf + o, 8);
+                memcpy(&now, p + o, 8);
                 if (now == before) continue;
                 if (!IsVehNodeOffset(o) && (IsAnyPtrCandidate(before) || IsAnyPtrCandidate(now))) {
                     *outHeapCheckIdx = idx;
@@ -1484,12 +1418,15 @@ static void RestoreVehicleCopiesBatchPod(BYTE* const* targets, const BYTE* befor
                     DiagLog_EndSafeSeh();
                     return;
                 }
+                if (firstDiff == SIZE_MAX) firstDiff = o;
+                lastDiff = o;
             }
-            // Pass 2: no pointer candidates changed, safe to restore all changed qwords.
-            for (size_t o = 0; o + 8 <= bytes; o += 8) {
+            if (firstDiff == SIZE_MAX) continue;
+            // Pass 2: no pointer candidates changed, safe to restore only the dirty qword span.
+            for (size_t o = firstDiff; o <= lastDiff; o += 8) {
                 unsigned long long before = 0, now = 0;
                 memcpy(&before, beforeCopy + o, 8);
-                memcpy(&now, curBuf + o, 8);
+                memcpy(&now, p + o, 8);
                 if (now != before) {
                     *(unsigned long long*)(p + o) = before;
                 }
@@ -1633,7 +1570,6 @@ public:
         flags_.clear();
         RestoreAllLiveVehicleVisuals(visualBackups_);
 
-        if (vehBufScratch_.size() < Bytes) vehBufScratch_.resize(Bytes);
         bool ok = true;
         const size_t n = targets_.size();
         volatile size_t idx = 0;
@@ -1641,9 +1577,10 @@ public:
             size_t heapCheckIdx = SIZE_MAX;
             bool hadFault = false;
             RestoreVehicleCopiesBatchPod(targets_.data(), copies_.data(), n, Bytes,
-                                         vehBufScratch_.data(), &idx, &heapCheckIdx, &hadFault);
+                                         &idx, &heapCheckIdx, &hadFault);
             if (hadFault) ok = false;
             if (heapCheckIdx != SIZE_MAX) {
+                if (vehBufScratch_.size() < Bytes) vehBufScratch_.resize(Bytes);
                 if (!RestoreVehicleCopySeh(targets_[heapCheckIdx], copies_.data() + heapCheckIdx * Bytes, Bytes,
                                            vehBufScratch_.data(), &g_hfDiag.restoreRefusals)) {
                     ok = false;
@@ -2057,7 +1994,14 @@ struct ViewBuilding {
     BYTE* building;
     float distance;
 };
-static std::vector<ViewBuilding> g_viewBuildings; // sorted by address
+struct ViewHashSlot {
+    BYTE* building;
+    float distance;
+    uint32_t stamp;
+};
+static std::vector<ViewBuilding> g_viewBuildings;
+static std::vector<ViewHashSlot> g_viewHashTable;
+static uint32_t g_viewHashStamp = 0;
 static std::vector<BYTE*> g_nearAgents;
 
 static float ComputeDoorFrameSeconds()
@@ -2140,19 +2084,60 @@ static size_t ScanBuildingsForDoorsAndView(bool runDoors, float seconds, ViewBui
     return n;
 }
 
-// The building's camera distance on this PC, or a very large one when it is not seen.
-static float ViewDistance(const ViewBuilding* view, size_t n, BYTE* b)
+static void BuildViewHashIndex(const ViewBuilding* view, size_t nView)
 {
-    size_t lo = 0, hi = n;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (view[mid].building < b) lo = mid + 1;
-        else hi = mid;
+    size_t targetCap = 128;
+    const size_t minCap = (nView < 32u) ? 64u : (nView * 2u);
+    while (targetCap < minCap && targetCap < (1u << 22)) {
+        targetCap <<= 1;
     }
-    return lo < n && view[lo].building == b ? view[lo].distance : 1.0e30f;
+    if (g_viewHashTable.size() < targetCap) {
+        g_viewHashTable.assign(targetCap, {});
+        g_viewHashStamp = 1u;
+    } else {
+        ++g_viewHashStamp;
+        if (g_viewHashStamp == 0) {
+            memset(g_viewHashTable.data(), 0, g_viewHashTable.size() * sizeof(ViewHashSlot));
+            g_viewHashStamp = 1u;
+        }
+    }
+    const size_t cap = g_viewHashTable.size();
+    const size_t mask = cap - 1u;
+    const uint32_t stamp = g_viewHashStamp;
+    for (size_t i = 0; i < nView; ++i) {
+        BYTE* b = view[i].building;
+        if (!b) continue;
+        size_t idx = (size_t)(((uintptr_t)b >> 4) * 11400714819323198485ull) & mask;
+        for (size_t step = 0; step < cap; ++step) {
+            ViewHashSlot& slot = g_viewHashTable[(idx + step) & mask];
+            if (slot.stamp != stamp) {
+                slot.building = b;
+                slot.distance = view[i].distance;
+                slot.stamp = stamp;
+                break;
+            }
+            if (slot.building == b) break;
+        }
+    }
 }
 
-static size_t CollectNear(const ViewBuilding* view, size_t nView, BYTE** out, size_t max)
+// The building's camera distance on this PC, or a very large one when it is not seen.
+static float ViewDistance(BYTE* b)
+{
+    const size_t cap = g_viewHashTable.size();
+    if (!b || cap == 0 || g_viewHashStamp == 0) return 1.0e30f;
+    const size_t mask = cap - 1u;
+    const uint32_t stamp = g_viewHashStamp;
+    size_t idx = (size_t)(((uintptr_t)b >> 4) * 11400714819323198485ull) & mask;
+    for (size_t step = 0; step < cap; ++step) {
+        const ViewHashSlot& slot = g_viewHashTable[(idx + step) & mask];
+        if (slot.stamp != stamp) return 1.0e30f;
+        if (slot.building == b) return slot.distance;
+    }
+    return 1.0e30f;
+}
+
+static size_t CollectNear(BYTE** out, size_t max)
 {
     size_t n = 0;
     DiagLog_BeginSafeSeh();
@@ -2167,11 +2152,11 @@ static size_t CollectNear(const ViewBuilding* view, size_t nView, BYTE** out, si
             BYTE* second = *(BYTE**)(a + 0x40);
             bool isNear;
             if (first && second) {
-                float d2 = ViewDistance(view, nView, second);
-                isNear = (ViewDistance(view, nView, first) < 1.0e30f && d2 < limit) || d2 < limit;
+                float d2 = ViewDistance(second);
+                isNear = (ViewDistance(first) < 1.0e30f && d2 < limit) || d2 < limit;
             } else {
                 BYTE* other = *(BYTE**)(a + 0x598);
-                isNear = other && ViewDistance(view, nView, other) < limit;
+                isNear = other && ViewDistance(other) < limit;
             }
             if (isNear) out[n++] = a;
         }
@@ -2263,6 +2248,8 @@ static void PrepareDoorsAndView(size_t* outAgents, bool* outCanSubmitCitizens)
 static void ClearViewCaches()
 {
     g_viewBuildings.clear();
+    g_viewHashTable.clear();
+    g_viewHashStamp = 0;
     g_nearAgents.clear();
     g_keptVisible.clear();
 }
@@ -2279,10 +2266,9 @@ static void SubmitNearCitizensFromView(size_t agents)
     if (!agents) return;
     try {
         const size_t nView = g_viewBuildings.size();
-        std::sort(g_viewBuildings.begin(), g_viewBuildings.end(),
-                  [](const ViewBuilding& x, const ViewBuilding& y) { return x.building < y.building; });
+        BuildViewHashIndex(g_viewBuildings.data(), nView);
         if (g_nearAgents.size() < agents) g_nearAgents.resize(agents);
-        size_t nNear = CollectNear(g_viewBuildings.data(), nView, g_nearAgents.data(), agents);
+        size_t nNear = CollectNear(g_nearAgents.data(), agents);
         if (g_keptVisible.size() < nView) g_keptVisible.resize(nView);
         if (nNear) Submit(g_nearAgents.data(), nNear, g_viewBuildings.data(), nView, g_keptVisible.data());
     } catch (const std::bad_alloc&) {

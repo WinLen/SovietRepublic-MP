@@ -511,19 +511,23 @@ static void DetectAndArrangeTestbedWindow(HWND hwnd)
 {
     if (g_testbedWindowArranged || !IsCurrentThreadWindowOwner(hwnd)) return;
 
-    char roleEnv[32] = {};
-    const char* cmdLine = GetCommandLineA();
-    char exePath[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+    static bool s_roleDetected = false;
+    if (!s_roleDetected) {
+        s_roleDetected = true;
+        char roleEnv[32] = {};
+        const char* cmdLine = GetCommandLineA();
+        char exePath[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exePath, MAX_PATH);
 
-    if ((GetEnvironmentVariableA("REPUBLICMP_ROLE", roleEnv, sizeof(roleEnv)) > 0 && _stricmp(roleEnv, "HOST") == 0) ||
-        (cmdLine && (strstr(cmdLine, "--mp-host") || strstr(cmdLine, "--mp-left"))) ||
-        strstr(exePath, "test-host") != nullptr) {
-        g_testbedRole = 1;
-    } else if ((GetEnvironmentVariableA("REPUBLICMP_ROLE", roleEnv, sizeof(roleEnv)) > 0 && _stricmp(roleEnv, "CLIENT") == 0) ||
-               (cmdLine && (strstr(cmdLine, "--mp-client") || strstr(cmdLine, "--mp-right"))) ||
-               strstr(exePath, "test-client") != nullptr) {
-        g_testbedRole = 2;
+        if ((GetEnvironmentVariableA("REPUBLICMP_ROLE", roleEnv, sizeof(roleEnv)) > 0 && _stricmp(roleEnv, "HOST") == 0) ||
+            (cmdLine && (strstr(cmdLine, "--mp-host") || strstr(cmdLine, "--mp-left"))) ||
+            strstr(exePath, "test-host") != nullptr) {
+            g_testbedRole = 1;
+        } else if ((GetEnvironmentVariableA("REPUBLICMP_ROLE", roleEnv, sizeof(roleEnv)) > 0 && _stricmp(roleEnv, "CLIENT") == 0) ||
+                   (cmdLine && (strstr(cmdLine, "--mp-client") || strstr(cmdLine, "--mp-right"))) ||
+                   strstr(exePath, "test-client") != nullptr) {
+            g_testbedRole = 2;
+        }
     }
 
     if (g_testbedRole != 0) {
@@ -560,12 +564,18 @@ static void DetectAndArrangeTestbedWindow(HWND hwnd)
 
 static void UpdateWindowTitlePeriodic(HWND hwnd)
 {
+    if (!hwnd) return;
+    if (!g_testbedWindowArranged && IsCurrentThreadWindowOwner(hwnd)) {
+        DetectAndArrangeTestbedWindow(hwnd);
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (g_lastTitleUpdateMs != 0 && (now - g_lastTitleUpdateMs) < 500) return;
+
     // Critical: never call SetWindowTextW from a background worker/loading thread
     // (e.g. during WaitForLoadToFinish), as SetWindowTextW sends a synchronous cross-thread
     // WM_SETTEXT message to the main thread which is blocked waiting for the loader thread.
     if (!IsCurrentThreadWindowOwner(hwnd)) return;
-
-    DetectAndArrangeTestbedWindow(hwnd);
+    g_lastTitleUpdateMs = now;
 
     if (!g_hasOrigWindowTitle) {
         if (GetWindowTextW(hwnd, g_origWindowTitle, 256) > 0) {
@@ -575,10 +585,6 @@ static void UpdateWindowTitlePeriodic(HWND hwnd)
             g_hasOrigWindowTitle = true;
         }
     }
-
-    ULONGLONG now = GetTickCount64();
-    if (g_lastTitleUpdateMs != 0 && (now - g_lastTitleUpdateMs) < 500) return;
-    g_lastTitleUpdateMs = now;
 
     SessionState st = SaveSync_GetState();
     if (g_testbedRole == 0 && st == SESSION_IDLE) {
@@ -790,6 +796,11 @@ static void DrawWindowControlPill()
     ImGui::PopStyleColor(5);
 }
 
+bool ImGuiHook_ShouldThrottleMinimizedPresent()
+{
+    return g_initialized && g_hwnd && IsIconic(g_hwnd) && IsDualTestbedActive();
+}
+
 void ImGuiHook_NewFrameAndRender()
 {
     if (!g_initialized)
@@ -808,8 +819,16 @@ void ImGuiHook_NewFrameAndRender()
     UpdateWindowTitlePeriodic(g_hwnd);
 
     ImGuiIO& io = ImGui::GetIO();
+    if (iconic) {
+        io.MouseDrawCursor = false;
+        // Keep automation/lobby/smoke ticks alive while minimized without starting ImGui or DX11 frames.
+        NativeMenu_TickNonUi();
+        SyncBlock_TickNonUi();
+        return;
+    }
+
     const OverlayInputFlags f = ComputeOverlayInputFlags(io);
-    io.MouseDrawCursor = !iconic && f.showOurCursor;
+    io.MouseDrawCursor = f.showOurCursor;
     if (f.syncBlocking && g_hwnd && GetForegroundWindow() == g_hwnd) {
         ClipCursor(nullptr);
     }
@@ -823,14 +842,6 @@ void ImGuiHook_NewFrameAndRender()
     TwoStates_DrawOverlay();
     NativeMenu_DrawOverlay();
     SyncBlock_Draw();
-    if (iconic) {
-        // Keep automation/lobby/smoke ticks alive while minimized without submitting DX11 draw calls.
-        ImGui::EndFrame();
-        if (IsDualTestbedActive()) {
-            Sleep(10);
-        }
-        return;
-    }
     DrawWindowControlPill();
 
     ImGui::Render();
