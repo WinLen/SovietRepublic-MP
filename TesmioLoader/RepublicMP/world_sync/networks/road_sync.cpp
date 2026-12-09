@@ -324,6 +324,8 @@ static void HoverGlobals_Clear()
         memset((void*)((uintptr_t)g_exe + 0xA2E61C), 0, 12);
         *(unsigned char*)((uintptr_t)g_exe + 0xA2E628) = 0;
         memset((void*)((uintptr_t)g_exe + 0xA2E62C), 0, 12);
+        *(int*)((uintptr_t)g_exe + 0xA2E6A0) = 0;
+        *(int*)((uintptr_t)g_exe + 0xA2E6A4) = 0;
         // NOTE: Do NOT zero 0xA2E658 here! 0xA2E658 == WORLD_RVA (0xA1EF20) + WORLD_PICK_MODE_B_OFFSET (0xF738),
         // which is the local player's persistent F1 Grid Snap toggle (not a transient hover pointer).
         // Road replay isolates 0xF6A0/0xF738 explicitly via ScopedRoadPickModesGuard.
@@ -384,8 +386,19 @@ static void ClearHoveredPort()
 {
     __try {
         *(long long*)((uintptr_t)g_exe + HOVER_PORT_BUILDING_RVA) = 0;
+        *(int*)((uintptr_t)g_exe + HOVER_PORT_INDEX_RVA) = 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+}
+
+static bool CoordMatchDist2(const float* p, const float* q, float maxXZ, float maxY, float* outDist2)
+{
+    const float dx = p[0] - q[0];
+    const float dy = p[1] - q[1];
+    const float dz = p[2] - q[2];
+    if (fabsf(dx) >= maxXZ || fabsf(dz) >= maxXZ || fabsf(dy) >= maxY) return false;
+    if (outDist2) *outDist2 = dx * dx + dy * dy + dz * dz;
+    return true;
 }
 
 // Writes a position into a node object.
@@ -2111,11 +2124,15 @@ static bool ApplySegment(const RoadSyncSegment& seg, bool* outEngineAccepted)
 // ---------------------------------------------------------------------------
 
 // Local segment matching the piece by node positions and point count, in
-// either orientation. Caller wraps in __try.
-static __int64 FindLocalSegment(__int64 manager, const RoadSyncUpgradePiece& piece, bool* outReversed)
+// either orientation, selecting the closest 3D match (prefers <1m Y, falls back <2m Y).
+// Caller wraps in __try.
+static __int64 FindLocalSegmentPass(__int64 manager, const RoadSyncUpgradePiece& piece, float maxY, bool* outReversed)
 {
     __int64* it = *(__int64**)(manager + MGR_SEGMENTS_BEGIN_OFFSET);
     __int64* end = *(__int64**)(manager + MGR_SEGMENTS_END_OFFSET);
+    __int64 bestSeg = 0;
+    bool bestRev = false;
+    float bestErr2 = 0.0f;
     for (; it && it < end; ++it) {
         __int64 seg = *it;
         if (!seg) continue;
@@ -2124,10 +2141,32 @@ static __int64 FindLocalSegment(__int64 manager, const RoadSyncUpgradePiece& pie
         __int64 n0 = *(__int64*)(seg + SEG_NODE0_OFFSET);
         __int64 n1 = *(__int64*)(seg + SEG_NODE1_OFFSET);
         if (!n0 || !n1) continue;
-        if (NodeNear(n0, piece.segStart) && NodeNear(n1, piece.segEnd)) { *outReversed = false; return seg; }
-        if (NodeNear(n0, piece.segEnd) && NodeNear(n1, piece.segStart)) { *outReversed = true; return seg; }
+        const float* p0 = (const float*)(n0 + NODE_POS_OFFSET);
+        const float* p1 = (const float*)(n1 + NODE_POS_OFFSET);
+        float e0 = 0.0f, e1 = 0.0f;
+        if (CoordMatchDist2(p0, piece.segStart, 0.5f, maxY, &e0) &&
+            CoordMatchDist2(p1, piece.segEnd, 0.5f, maxY, &e1)) {
+            const float sum = e0 + e1;
+            if (!bestSeg || sum < bestErr2) {
+                bestSeg = seg; bestRev = false; bestErr2 = sum;
+            }
+        }
+        if (CoordMatchDist2(p0, piece.segEnd, 0.5f, maxY, &e0) &&
+            CoordMatchDist2(p1, piece.segStart, 0.5f, maxY, &e1)) {
+            const float sum = e0 + e1;
+            if (!bestSeg || sum < bestErr2) {
+                bestSeg = seg; bestRev = true; bestErr2 = sum;
+            }
+        }
     }
-    return 0;
+    if (bestSeg) *outReversed = bestRev;
+    return bestSeg;
+}
+
+static __int64 FindLocalSegment(__int64 manager, const RoadSyncUpgradePiece& piece, bool* outReversed)
+{
+    __int64 seg = FindLocalSegmentPass(manager, piece, 1.0f, outReversed);
+    return seg ? seg : FindLocalSegmentPass(manager, piece, 2.0f, outReversed);
 }
 
 static bool NodeHasPedestrianAttachment(__int64 pedMgr, __int64 node)
@@ -2268,7 +2307,9 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
             ApplyRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, splitEnd, &inputGuard);
             cursor[0] = splitEnd[0]; cursor[1] = splitEnd[1]; cursor[2] = splitEnd[2];
             HoverGlobals_Clear();
+            ClearHoveredPort();
             ResetManagerDragState(manager);
+            ClearManagerUpgradeDemolishState(manager);
 
             float noDirection[3] = { 0.0f, 0.0f, 0.0f };
             EnsureDragNode(manager, MGR_START_NODE_OFFSET);
@@ -2277,12 +2318,15 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
                 Fc040Param5ForCategory(category, msg.newType), 0, noDirection);
             EnsureDragNode(manager, MGR_START_NODE_OFFSET);
             EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+            memset((void*)(manager + 0x328), 0, 24);
             *(long long*)(manager + MGR_HOVER_SEGMENT_COPY_OFFSET) = 0;
             *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
             *(__int64*)(manager + 0x740) = 0;
+            *(unsigned char*)(manager + 0x74A) = 0;
+            memset((void*)(manager + 0x74C), 0, 12);
             *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 0;
-            if (*(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0)
-                SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), splitStart);
+            DetachDragNode(manager, MGR_START_NODE_OFFSET, MGR_START_ATTACHED_OFFSET, splitStart);
+            SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), splitStart);
             DetachDragNode(manager, MGR_END_NODE_OFFSET, MGR_END_ATTACHED_OFFSET, splitEnd);
             SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), splitEnd);
 
@@ -2340,6 +2384,66 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
     }
 }
 
+struct SavedUpgradeWorldGlobals {
+    BuildMode savedMode;
+    int savedPresetCurveMode;
+    float savedCurve;
+    float savedRelax;
+    float savedContinuingY;
+    long long savedSnapTarget;
+    unsigned char savedSnapModeA;
+    unsigned char savedSnapModeB;
+    unsigned char savedDragScratch[WORLD_DRAG_SCRATCH_BYTES];
+    bool hasManagerProps;
+    bool hasWorldProps;
+};
+
+static void SaveAndIsolateUpgradeGlobals(__int64 thisPtr, __int64 manager, const BuildMode& targetMode,
+                                         SavedUpgradeWorldGlobals* out)
+{
+    memset(out, 0, sizeof(*out));
+    out->savedMode = BuildMode_Read();
+    BuildMode_Write(targetMode);
+    if (g_exe) {
+        int* presetCurve = (int*)((uintptr_t)g_exe + PRESET_CURVE_MODE_RVA);
+        out->savedPresetCurveMode = *presetCurve;
+        *presetCurve = -1;
+    }
+    if (IsPointerLikeX64((uint64_t)thisPtr)) {
+        out->savedSnapTarget = *(long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET);
+        out->savedSnapModeA = *(unsigned char*)(thisPtr + SNAP_MODE_A_OFFSET);
+        out->savedSnapModeB = *(unsigned char*)(thisPtr + SNAP_MODE_B_OFFSET);
+        out->savedContinuingY = *(float*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET);
+        memcpy(out->savedDragScratch, (const void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET), sizeof(out->savedDragScratch));
+        ClearWorldToolDragScratch(thisPtr);
+        out->hasWorldProps = true;
+    }
+    if (IsPointerLikeX64((uint64_t)manager)) {
+        out->savedCurve = *(float*)(manager + MGR_CURVE_OFFSET);
+        out->savedRelax = *(float*)(manager + MGR_RELAX_TIMER_OFFSET);
+        *(float*)(manager + MGR_CURVE_OFFSET) = 0.0f;
+        *(float*)(manager + MGR_RELAX_TIMER_OFFSET) = 0.0f;
+        out->hasManagerProps = true;
+    }
+}
+
+static void RestoreUpgradeGlobals(__int64 thisPtr, __int64 manager, const SavedUpgradeWorldGlobals& in)
+{
+    if (in.hasManagerProps && IsPointerLikeX64((uint64_t)manager)) {
+        *(float*)(manager + MGR_CURVE_OFFSET) = in.savedCurve;
+        *(float*)(manager + MGR_RELAX_TIMER_OFFSET) = in.savedRelax;
+    }
+    if (in.hasWorldProps && IsPointerLikeX64((uint64_t)thisPtr)) {
+        *(long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET) = in.savedSnapTarget;
+        *(unsigned char*)(thisPtr + SNAP_MODE_A_OFFSET) = in.savedSnapModeA;
+        *(unsigned char*)(thisPtr + SNAP_MODE_B_OFFSET) = in.savedSnapModeB;
+        *(float*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET) = in.savedContinuingY;
+        memcpy((void*)(thisPtr + WORLD_DRAG_START_POS_OFFSET), in.savedDragScratch, sizeof(in.savedDragScratch));
+    }
+    if (g_exe) *(int*)((uintptr_t)g_exe + PRESET_CURVE_MODE_RVA) = in.savedPresetCurveMode;
+    BuildMode_Write(in.savedMode);
+}
+
 // Returns the number of pieces applied.
 static int ApplyUpgrade(const RoadSyncUpgradeMsg& msg)
 {
@@ -2352,26 +2456,33 @@ static int ApplyUpgrade(const RoadSyncUpgradeMsg& msg)
     if (!Determinism_IsActive() && ToolWrapperGuardBusy(thisPtr)) return 0;
 
     HoverGlobals_Clear();
+    ClearHoveredPort();
     InterlockedIncrement(&g_applyingSegment);
     bool foreignReplay = !Determinism_IsActive();
     if (foreignReplay) TerrainSync_BeginForeignReplay();
     int applied = 0;
     __int64 manager = 0;
     SavedManagerDragState savedDrag = {};
+    SavedUpgradeWorldGlobals savedWorld = {};
+    bool globalsSaved = false;
     __try {
         manager = *(__int64*)(thisPtr + info->managerOffset);
         if (manager) {
             if (*(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) != 0)
                 SaveManagerDragState(thisPtr, manager, &savedDrag, info->name);
             ResetManagerDragState(manager);
+            ClearManagerUpgradeDemolishState(manager);
             *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
         }
+        SaveAndIsolateUpgradeGlobals(thisPtr, manager, msg.mode, &savedWorld);
+        globalsSaved = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     for (int i = 0; i < msg.pieceCount; i++) {
         if (ApplyUpgradePiece(msg.category, msg, msg.pieces[i])) applied++;
     }
     __try {
+        if (globalsSaved) RestoreUpgradeGlobals(thisPtr, manager, savedWorld);
         RestoreManagerDragState(thisPtr, manager, &savedDrag);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -2385,39 +2496,63 @@ static int ApplyUpgrade(const RoadSyncUpgradeMsg& msg)
 // ---------------------------------------------------------------------------
 
 // Where `pos` lies on segment `seg`: -1 = its start node, count = its end
-// node, an interior point index, or -2 if it is none of them.
-static int IndexOnSegment(__int64 seg, const float pos[3])
+// node, an interior point index, or -2 if it is none of them. Picks the best
+// 3D match (prefers <0.5m Y, falls back <2.0m Y for brush/terrain Y drift).
+static int IndexOnSegmentPass(__int64 seg, const float pos[3], float maxY, float* outErr2)
 {
     const RoadSyncPoint* pts = *(const RoadSyncPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
     const RoadSyncPoint* end = *(const RoadSyncPoint**)(seg + SEG_POINTS_END_OFFSET);
     int count = (pts && end > pts) ? (int)(end - pts) : 0;
     __int64 n0 = *(__int64*)(seg + SEG_NODE0_OFFSET);
     __int64 n1 = *(__int64*)(seg + SEG_NODE1_OFFSET);
-    if (n0 && NodeNear(n0, pos)) return -1;
-    if (n1 && NodeNear(n1, pos)) return count;
-    for (int i = 0; i < count; i++) {
-        const float* q = pts[i].pos;
-        if (fabsf(q[0] - pos[0]) < 0.05f && fabsf(q[2] - pos[2]) < 0.05f && fabsf(q[1] - pos[1]) < 0.5f)
-            return i;
+    int bestIdx = -2;
+    float bestErr2 = 0.0f;
+    float d2 = 0.0f;
+    if (n0 && CoordMatchDist2((const float*)(n0 + NODE_POS_OFFSET), pos, 0.5f, maxY, &d2)) {
+        bestIdx = -1; bestErr2 = d2;
     }
-    return -2;
+    if (n1 && CoordMatchDist2((const float*)(n1 + NODE_POS_OFFSET), pos, 0.5f, maxY, &d2)) {
+        if (bestIdx == -2 || d2 < bestErr2) { bestIdx = count; bestErr2 = d2; }
+    }
+    for (int i = 0; i < count; i++) {
+        if (CoordMatchDist2(pts[i].pos, pos, 0.05f, maxY, &d2)) {
+            if (bestIdx == -2 || d2 < bestErr2) { bestIdx = i; bestErr2 = d2; }
+        }
+    }
+    if (bestIdx != -2 && outErr2) *outErr2 = bestErr2;
+    return bestIdx;
 }
 
-// A segment of the manager that has both `a` and `b` on it (nodes or
-// interior points), or 0.
+static int IndexOnSegment(__int64 seg, const float pos[3], float* outErr2 = nullptr)
+{
+    int idx = IndexOnSegmentPass(seg, pos, 0.5f, outErr2);
+    if (idx != -2) return idx;
+    return IndexOnSegmentPass(seg, pos, 2.0f, outErr2);
+}
+
+// Segment of the manager that has both `a` and `b` on it (nodes or interior points),
+// selecting the closest 3D match across stacked segments, or 0.
 static __int64 FindSegmentWithRange(__int64 manager, const float a[3], const float b[3])
 {
     __int64* it = *(__int64**)(manager + MGR_SEGMENTS_BEGIN_OFFSET);
     __int64* end = *(__int64**)(manager + MGR_SEGMENTS_END_OFFSET);
+    __int64 bestSeg = 0;
+    float bestErr2 = 0.0f;
     for (; it && it < end; ++it) {
         __int64 seg = *it;
         if (!seg || !*(__int64*)(seg + SEG_NODE0_OFFSET) || !*(__int64*)(seg + SEG_NODE1_OFFSET)) continue;
-        int ia = IndexOnSegment(seg, a);
+        float ea = 0.0f, eb = 0.0f;
+        int ia = IndexOnSegment(seg, a, &ea);
         if (ia == -2) continue;
-        int ib = IndexOnSegment(seg, b);
-        if (ib != -2 && ib != ia) return seg;
+        int ib = IndexOnSegment(seg, b, &eb);
+        if (ib == -2 || ib == ia) continue;
+        const float sum = ea + eb;
+        if (!bestSeg || sum < bestErr2) {
+            bestSeg = seg;
+            bestErr2 = sum;
+        }
     }
-    return 0;
+    return bestSeg;
 }
 
 // A pick that reached a segment end may hold that segment's own node as the
@@ -2465,10 +2600,9 @@ static bool AdoptSenderRange(__int64 manager, const RoadSyncDemolishMsg& m, int*
     bool switched = false;
     if (a == -2 || b == -2 || a == b) {
         // The engine picked another segment (e.g. the first one of a hovered
-        // junction node): move to the sender's if it is of the same kind.
+        // junction node): switch to the sender's matching segment regardless of type/variant.
         __int64 other = FindSegmentWithRange(manager, m.rangeA, m.rangeB);
-        if (!other || *(int*)(other + SEG_TYPE_OFFSET) != *(int*)(seg + SEG_TYPE_OFFSET) ||
-            *(int*)(other + SEG_VARIANT_OFFSET) != *(int*)(seg + SEG_VARIANT_OFFSET))
+        if (!other)
             return false;
         seg = other;
         a = IndexOnSegment(seg, m.rangeA);
@@ -2718,6 +2852,17 @@ static bool TryArmHoverEdgeDemolish(__int64 manager, __int64 hoverEdge, const fl
     return true;
 }
 
+static bool ShouldForceHoverNodeDemolish(bool hasRange, int hoverNodeKind, int hoverEdgeKind, __int64 resolvedHoverNode)
+{
+    return !hasRange && hoverNodeKind != 0 && hoverEdgeKind == 0 && resolvedHoverNode != 0;
+}
+
+static bool ShouldCommitDemolish(bool hasRange, bool adopted, bool hoverNodeDirect)
+{
+    if (hoverNodeDirect) return true;
+    return hasRange ? adopted : true;
+}
+
 static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m, int demType,
                                    __int64 resolvedHoverNode, __int64 resolvedHoverEdge,
                                    Fcaf0Fn fcaf0,
@@ -2727,6 +2872,8 @@ static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m
     __int64 upgSeg = *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET);
     __int64 upgNode = *(__int64*)(manager + MGR_UPG_NODE_OFFSET);
     float c[3] = { m.cursor[0], m.cursor[1], m.cursor[2] };
+    const bool hoverNodeOnly = (g_applyHover != nullptr) &&
+        ShouldForceHoverNodeDemolish(m.hasRange != 0, g_applyHover->nodeKind, g_applyHover->edgeKind, resolvedHoverNode);
 
     if (gate == 0 && m.hasRange) {
         __int64 seg = FindSegmentWithRange(manager, m.rangeA, m.rangeB);
@@ -2760,6 +2907,10 @@ static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m
             *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
             *direct = true;
         }
+    } else if (hoverNodeOnly && (gate == 0 || upgSeg != 0 || upgNode == 0)) {
+        EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+        EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+        *hoverNodeDirect = ArmHoverNodeDemolish(manager, resolvedHoverNode);
     } else if (!m.hasRange && resolvedHoverNode != 0 && (gate == 0 || (upgSeg == 0 && upgNode == 0))) {
         EnsureDragNode(manager, MGR_START_NODE_OFFSET);
         EnsureDragNode(manager, MGR_END_NODE_OFFSET);
@@ -2847,6 +2998,8 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                 ResetManagerDragState(manager);
                 *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
                 BuildMode_Write(m.mode);
+                ClearWorldToolDragScratch(thisPtr);
+                ClearHoveredPort();
                 HoverGlobals_Clear();
                 __int64 resolvedHoverEdge = 0;
                 __int64 resolvedHoverNode = g_applyHover ? ApplyHoverRefs(manager, *g_applyHover, &resolvedHoverEdge) : 0;
@@ -2884,7 +3037,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                                      m.rangeA[0], m.rangeA[1], m.rangeA[2], m.rangeB[0], m.rangeB[1], m.rangeB[2]);
                             }
                         }
-                        if (adopted || hoverNodeDirect || (!m.hasRange && (viaNode || direct)) || (!viaNode && !direct)) {
+                        if (ShouldCommitDemolish(m.hasRange != 0, adopted, hoverNodeDirect)) {
                             *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
                             commit(manager, 0, 0, 0, 0, 0, 0);
                             *outRemoved = true;
@@ -4289,8 +4442,243 @@ static void PatchCallToCancelSeg(unsigned int callRva)
     FlushInstructionCache(GetCurrentProcess(), callAt, 5);
 }
 
+// ---------------------------------------------------------------------------
+// Rail block lifetime safety hooks (fixes SOVIET64+0x238E80 dangling VEH+0x710)
+// ---------------------------------------------------------------------------
+
+typedef void (*RailBlockUnregisterAllFn)(__int64 blk);
+typedef void (*RailBlockUnregisterVehFn)(__int64 blk, __int64 veh);
+typedef void (*RailBlockDtorFn)(__int64 blk);
+
+static RailBlockUnregisterAllFn g_origRailBlockUnregisterAll = nullptr;
+static RailBlockUnregisterVehFn g_origRailBlockUnregisterVeh = nullptr;
+static RailBlockDtorFn g_origRailBlockDtor = nullptr;
+
+// Exact entry prologues verified against SOVIET64.exe v1.2.0.9 (.text):
+static const unsigned char kRailBlockUnregisterAllExpect[18] = {
+    0x48, 0x89, 0x6C, 0x24, 0x20, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xE9
+};
+static const unsigned char kRailBlockUnregisterVehExpect[14] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0x6C, 0x24, 0x40, 0x48, 0x8B, 0xD9
+};
+static const unsigned char kRailBlockDtorExpect[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x33, 0xFF
+};
+
+static volatile LONG g_rbUnregisterAllCalls = 0;
+static volatile LONG g_rbDtorScrubs = 0;
+static volatile LONG g_rbInvalidBlockSkips = 0;
+static volatile LONG g_rbScrubbedVehRefs = 0;
+static ULONGLONG g_rbLastInvalidLogMs = 0;
+
+static bool IsValidPtrVectorBounds(uintptr_t beg, uintptr_t end, size_t elemBytes, size_t maxElems, size_t* outCount)
+{
+    if (beg == 0 && end == 0) {
+        if (outCount) *outCount = 0;
+        return true;
+    }
+    if (!IsPointerLikeX64((uint64_t)beg) || !IsPointerLikeX64((uint64_t)end) || end < beg) return false;
+    const size_t diff = (size_t)(end - beg);
+    if (elemBytes == 0 || (diff % elemBytes) != 0) return false;
+    const size_t count = diff / elemBytes;
+    if (count > maxElems) return false;
+    if (outCount) *outCount = count;
+    return true;
+}
+
+static bool RailBlockValidateSubblocks(__int64 blk, uintptr_t* outSubBeg, size_t* outSubCount)
+{
+    if (!IsPointerLikeX64((uint64_t)blk)) return false;
+    uintptr_t subBeg = 0, subEnd = 0;
+    if (!SafeReadPod((const void*)((uintptr_t)blk + RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF), &subBeg) ||
+        !SafeReadPod((const void*)((uintptr_t)blk + RAIL_BLOCK_SUBBLOCKS_END_OFF), &subEnd)) {
+        return false;
+    }
+    size_t subCount = 0;
+    if (!IsValidPtrVectorBounds(subBeg, subEnd, RAIL_SUBBLOCK_STRIDE, 4096u, &subCount)) return false;
+    for (size_t i = 0; i < subCount; ++i) {
+        const uintptr_t sub = subBeg + i * RAIL_SUBBLOCK_STRIDE;
+        uintptr_t vehBeg = 0, vehEnd = 0;
+        if (!SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF), &vehBeg) ||
+            !SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), &vehEnd)) {
+            return false;
+        }
+        if (!IsValidPtrVectorBounds(vehBeg, vehEnd, 16u, 8192u, nullptr)) return false;
+    }
+    if (outSubBeg) *outSubBeg = subBeg;
+    if (outSubCount) *outSubCount = subCount;
+    return true;
+}
+
+static void ScrubVehicleRailBlockRefs(__int64 veh, __int64 blk)
+{
+    if (!IsPointerLikeX64((uint64_t)veh) || !blk) return;
+    const uintptr_t v = (uintptr_t)veh;
+    __int64 prevBlk = 0, curBlk = 0;
+    bool cleared = false;
+    if (SafeReadPod((const void*)(v + VEH_RAIL_BLOCK_PREV_OFFSET), &prevBlk) && prevBlk == blk) {
+        if (SafeWritePod((void*)(v + VEH_RAIL_BLOCK_PREV_OFFSET), (__int64)0)) cleared = true;
+    }
+    if (SafeReadPod((const void*)(v + VEH_RAIL_BLOCK_CUR_OFFSET), &curBlk) && curBlk == blk) {
+        if (SafeWritePod((void*)(v + VEH_RAIL_BLOCK_CUR_OFFSET), (__int64)0)) cleared = true;
+    }
+    if (cleared) {
+        (void)SafeWritePod((void*)(v + VEH_RAIL_BLOCK_FLOAT_OFFSET), -1.0f);
+        InterlockedIncrement(&g_rbScrubbedVehRefs);
+    }
+}
+
+static void ScrubRailBlockFromVehicleSlice(__int64 blk, const __int64* vehs, size_t count)
+{
+    if (!blk || !vehs || count == 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        __int64 veh = 0;
+        if (SafeReadPod(vehs + i, &veh)) ScrubVehicleRailBlockRefs(veh, blk);
+    }
+}
+
+static void ScrubRailBlockFromWorld(__int64 blk)
+{
+    if (!blk || !g_exeBase) return;
+    uintptr_t vehBeg = 0, vehEnd = 0;
+    if (!SafeReadPod(g_exeBase + VEC_VEHICLES_BEGIN_RVA, &vehBeg) ||
+        !SafeReadPod(g_exeBase + VEC_VEHICLES_END_RVA, &vehEnd)) {
+        return;
+    }
+    size_t count = 0;
+    if (!IsValidPtrVectorBounds(vehBeg, vehEnd, sizeof(__int64), 200000u, &count) || count == 0) return;
+    ScrubRailBlockFromVehicleSlice(blk, (const __int64*)vehBeg, count);
+}
+
+static bool EraseSubblockSlotZero(uintptr_t sub, uintptr_t vehBeg, uintptr_t vehEnd)
+{
+    if (vehEnd < vehBeg + 16u) return false;
+    const size_t tailBytes = (size_t)(vehEnd - (vehBeg + 16u));
+    if (tailBytes > 0) {
+        unsigned char buf[16] = {};
+        for (size_t off = 0; off < tailBytes; off += 16u) {
+            if (!SafeMemcpyPod(buf, (const void*)(vehBeg + 16u + off), 16u)) return false;
+            if (!SafeMemcpyPod((void*)(vehBeg + off), buf, 16u)) return false;
+        }
+    }
+    return SafeWritePod((void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), vehEnd - 16u);
+}
+
+static void UnlinkSlotFromOtherBlocks(__int64 blk, __int64 veh, RailBlockUnregisterVehFn unregFn)
+{
+    if (!IsPointerLikeX64((uint64_t)veh) || !unregFn) return;
+    __int64 curBlk = 0, prevBlk = 0;
+    (void)SafeReadPod((const void*)((uintptr_t)veh + VEH_RAIL_BLOCK_CUR_OFFSET), &curBlk);
+    (void)SafeReadPod((const void*)((uintptr_t)veh + VEH_RAIL_BLOCK_PREV_OFFSET), &prevBlk);
+    if (IsPointerLikeX64((uint64_t)curBlk)) unregFn(curBlk, veh);
+    if (IsPointerLikeX64((uint64_t)prevBlk) && prevBlk != curBlk) unregFn(prevBlk, veh);
+}
+
+static void DrainSingleSubblock(__int64 blk, uintptr_t sub, RailBlockUnregisterVehFn unregFn)
+{
+    uintptr_t vehBeg = 0, vehEnd = 0;
+    size_t initCount = 0;
+    if (!SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF), &vehBeg) ||
+        !SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), &vehEnd) ||
+        !IsValidPtrVectorBounds(vehBeg, vehEnd, 16u, 8192u, &initCount)) {
+        return;
+    }
+    size_t budget = initCount + 8u;
+    while (budget-- > 0) {
+        if (!SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF), &vehBeg) ||
+            !SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), &vehEnd)) {
+            break;
+        }
+        size_t countBefore = 0;
+        if (!IsValidPtrVectorBounds(vehBeg, vehEnd, 16u, 8192u, &countBefore) || countBefore == 0) break;
+        __int64 veh = 0;
+        (void)SafeReadPod((const void*)vehBeg, &veh);
+        UnlinkSlotFromOtherBlocks(blk, veh, unregFn);
+        ScrubVehicleRailBlockRefs(veh, blk);
+
+        uintptr_t afterBeg = 0, afterEnd = 0;
+        size_t countAfter = countBefore;
+        if (SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF), &afterBeg) &&
+            SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), &afterEnd) &&
+            IsValidPtrVectorBounds(afterBeg, afterEnd, 16u, 8192u, &countAfter) &&
+            countAfter >= countBefore) {
+            if (unregFn && IsPointerLikeX64((uint64_t)veh)) unregFn(blk, veh);
+            if (!SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF), &afterBeg) ||
+                !SafeReadPod((const void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), &afterEnd) ||
+                !IsValidPtrVectorBounds(afterBeg, afterEnd, 16u, 8192u, &countAfter) ||
+                countAfter >= countBefore) {
+                if (!EraseSubblockSlotZero(sub, vehBeg, vehEnd)) break;
+            }
+        }
+    }
+}
+
+static void DrainRailBlockSubblocks(__int64 blk, RailBlockUnregisterVehFn unregFn)
+{
+    uintptr_t subBeg = 0;
+    size_t subCount = 0;
+    if (!RailBlockValidateSubblocks(blk, &subBeg, &subCount)) return;
+    for (size_t i = 0; i < subCount; ++i) {
+        DrainSingleSubblock(blk, subBeg + i * RAIL_SUBBLOCK_STRIDE, unregFn);
+    }
+}
+
+static void HookedRailBlockUnregisterVeh(__int64 blk, __int64 veh)
+{
+    if (!RailBlockValidateSubblocks(blk, nullptr, nullptr)) {
+        InterlockedIncrement(&g_rbInvalidBlockSkips);
+        ScrubVehicleRailBlockRefs(veh, blk);
+        const ULONGLONG now = GetTickCount64();
+        if (g_rbLastInvalidLogMs == 0 || (now - g_rbLastInvalidLogMs) >= 10000ULL) {
+            g_rbLastInvalidLogMs = now;
+            Logf("republicmp  [RAIL_BLK] skipped invalid unregister blk=0x%llX veh=0x%llX skips=%ld",
+                 (unsigned long long)blk, (unsigned long long)veh,
+                 (long)InterlockedCompareExchange(&g_rbInvalidBlockSkips, 0, 0));
+        }
+        return;
+    }
+    if (g_origRailBlockUnregisterVeh) g_origRailBlockUnregisterVeh(blk, veh);
+}
+
+static void HookedRailBlockUnregisterAll(__int64 blk)
+{
+    InterlockedIncrement(&g_rbUnregisterAllCalls);
+    if (!RailBlockValidateSubblocks(blk, nullptr, nullptr)) {
+        InterlockedIncrement(&g_rbInvalidBlockSkips);
+        ScrubRailBlockFromWorld(blk);
+        return;
+    }
+    DrainRailBlockSubblocks(blk, HookedRailBlockUnregisterVeh);
+    ScrubRailBlockFromWorld(blk);
+    if (g_origRailBlockUnregisterAll) g_origRailBlockUnregisterAll(blk);
+}
+
+static void HookedRailBlockDtor(__int64 blk)
+{
+    InterlockedIncrement(&g_rbDtorScrubs);
+    if (RailBlockValidateSubblocks(blk, nullptr, nullptr)) {
+        DrainRailBlockSubblocks(blk, HookedRailBlockUnregisterVeh);
+    }
+    ScrubRailBlockFromWorld(blk);
+    if (g_origRailBlockDtor) g_origRailBlockDtor(blk);
+}
+
+static void InstallRailBlockLifetimeHooks()
+{
+    (void)InstallInlineHook(g_exeBase + RVA_RAIL_BLOCK_UNREGISTER_ALL, (void*)HookedRailBlockUnregisterAll,
+                            (void**)&g_origRailBlockUnregisterAll, kRailBlockUnregisterAllExpect,
+                            sizeof(kRailBlockUnregisterAllExpect), "republicmp rail block unregister all");
+    (void)InstallInlineHook(g_exeBase + RVA_RAIL_BLOCK_UNREGISTER_VEH, (void*)HookedRailBlockUnregisterVeh,
+                            (void**)&g_origRailBlockUnregisterVeh, kRailBlockUnregisterVehExpect,
+                            sizeof(kRailBlockUnregisterVehExpect), "republicmp rail block unregister veh");
+    (void)InstallInlineHook(g_exeBase + RVA_RAIL_BLOCK_DTOR, (void*)HookedRailBlockDtor,
+                            (void**)&g_origRailBlockDtor, kRailBlockDtorExpect,
+                            sizeof(kRailBlockDtorExpect), "republicmp rail block dtor");
+}
+
 bool RoadSync_InstallPlanStartHooks()
 {
+    InstallRailBlockLifetimeHooks();
     bool a = InstallInlineHook(g_exeBase + PLAN_START_RVA, (void*)HookedPlanStart, (void**)&g_origPlanStart,
                                kPlanStartExpect, sizeof(kPlanStartExpect), "republicmp plan start");
     bool b = InstallInlineHook(g_exeBase + PLAN_START_EXCEPT_RVA, (void*)HookedPlanStartExcept,
@@ -5485,4 +5873,79 @@ bool RoadSync_ResolveUpgradeTargetForTest(int pieceOldType, int pieceOldVariant,
     ResolveUpgradeTarget(pieceOldType, pieceOldVariant, msgNewType, msgNewVariant,
                          segType, segVariant, dirFlag, outType394, outVar398);
     return *outType394 >= 0;
+}
+
+bool RoadSync_ValidateRailBlockForTest(__int64 blk)
+{
+    return RailBlockValidateSubblocks(blk, nullptr, nullptr);
+}
+
+bool RoadSync_UnregisterAllRailBlockSafeForTest(__int64 blk, const __int64* worldVehs, size_t worldVehCount,
+                                               void (*unregisterVehCb)(__int64, __int64))
+{
+    InterlockedIncrement(&g_rbUnregisterAllCalls);
+    if (!RailBlockValidateSubblocks(blk, nullptr, nullptr)) {
+        InterlockedIncrement(&g_rbInvalidBlockSkips);
+        ScrubRailBlockFromVehicleSlice(blk, worldVehs, worldVehCount);
+        return false;
+    }
+    DrainRailBlockSubblocks(blk, unregisterVehCb);
+    ScrubRailBlockFromVehicleSlice(blk, worldVehs, worldVehCount);
+    return true;
+}
+
+bool RoadSync_ScrubRailBlockFromVehiclesForTest(__int64 blk, const __int64* worldVehs, size_t worldVehCount)
+{
+    if (!blk) return false;
+    InterlockedIncrement(&g_rbDtorScrubs);
+    DrainRailBlockSubblocks(blk, nullptr);
+    ScrubRailBlockFromVehicleSlice(blk, worldVehs, worldVehCount);
+    return true;
+}
+
+RoadSyncRailBlockStats RoadSync_GetRailBlockStatsForTest()
+{
+    RoadSyncRailBlockStats stats = {};
+    stats.unregisterAllCalls = (long)InterlockedCompareExchange(&g_rbUnregisterAllCalls, 0, 0);
+    stats.dtorScrubs = (long)InterlockedCompareExchange(&g_rbDtorScrubs, 0, 0);
+    stats.invalidBlockSkips = (long)InterlockedCompareExchange(&g_rbInvalidBlockSkips, 0, 0);
+    stats.scrubbedVehRefs = (long)InterlockedCompareExchange(&g_rbScrubbedVehRefs, 0, 0);
+    return stats;
+}
+
+void RoadSync_ResetRailBlockStatsForTest()
+{
+    InterlockedExchange(&g_rbUnregisterAllCalls, 0);
+    InterlockedExchange(&g_rbDtorScrubs, 0);
+    InterlockedExchange(&g_rbInvalidBlockSkips, 0);
+    InterlockedExchange(&g_rbScrubbedVehRefs, 0);
+}
+
+int RoadSync_IndexOnSegmentForTest(__int64 seg, const float pos[3])
+{
+    if (!IsPointerLikeX64((uint64_t)seg) || !pos) return -2;
+    return IndexOnSegment(seg, pos, nullptr);
+}
+
+__int64 RoadSync_FindSegmentWithRangeForTest(__int64 manager, const float a[3], const float b[3])
+{
+    if (!IsPointerLikeX64((uint64_t)manager) || !a || !b) return 0;
+    return FindSegmentWithRange(manager, a, b);
+}
+
+bool RoadSync_ShouldCommitDemolishForTest(bool hasRange, bool adopted, bool hoverNodeDirect)
+{
+    return ShouldCommitDemolish(hasRange, adopted, hoverNodeDirect);
+}
+
+bool RoadSync_AdoptSenderRangeForTest(__int64 manager, const RoadSyncDemolishMsg& m,
+                                      int* outEngineRs, int* outEngineRe, int* outRs, int* outRe)
+{
+    if (!IsPointerLikeX64((uint64_t)manager) || !outEngineRs || !outEngineRe || !outRs || !outRe) return false;
+    return AdoptSenderRange(manager, m, outEngineRs, outEngineRe, outRs, outRe);
+}
+
+bool RoadSync_ShouldForceHoverNodeDemolishForTest(bool hasRange, int hoverNodeKind, int hoverEdgeKind, __int64 resolvedNode)
+{
+    return ShouldForceHoverNodeDemolish(hasRange, hoverNodeKind, hoverEdgeKind, resolvedNode);
 }

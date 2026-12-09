@@ -567,3 +567,23 @@ bool RoadSync_ResolveUpgradeTargetForTest(int pieceOldType, int pieceOldVariant,
                                           int msgNewType, int msgNewVariant,
                                           int segType, int segVariant, int dirFlag,
                                           int* outType394, int* outVar398);
+
+// 0x238E80 rail block lifetime & networks desync fixes exposed for unit tests.
+struct RoadSyncRailBlockStats {
+    long unregisterAllCalls;
+    long dtorScrubs;
+    long invalidBlockSkips;
+    long scrubbedVehRefs;
+};
+bool RoadSync_ValidateRailBlockForTest(__int64 blk);
+bool RoadSync_UnregisterAllRailBlockSafeForTest(__int64 blk, const __int64* worldVehs, size_t worldVehCount,
+                                               void (*unregisterVehCb)(__int64, __int64));
+bool RoadSync_ScrubRailBlockFromVehiclesForTest(__int64 blk, const __int64* worldVehs, size_t worldVehCount);
+RoadSyncRailBlockStats RoadSync_GetRailBlockStatsForTest();
+void RoadSync_ResetRailBlockStatsForTest();
+int RoadSync_IndexOnSegmentForTest(__int64 seg, const float pos[3]);
+__int64 RoadSync_FindSegmentWithRangeForTest(__int64 manager, const float a[3], const float b[3]);
+bool RoadSync_ShouldCommitDemolishForTest(bool hasRange, bool adopted, bool hoverNodeDirect);
+bool RoadSync_AdoptSenderRangeForTest(__int64 manager, const RoadSyncDemolishMsg& m,
+                                      int* outEngineRs, int* outEngineRe, int* outRs, int* outRe);
+bool RoadSync_ShouldForceHoverNodeDemolishForTest(bool hasRange, int hoverNodeKind, int hoverEdgeKind, __int64 resolvedNode);

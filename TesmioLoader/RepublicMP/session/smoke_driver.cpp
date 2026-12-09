@@ -152,6 +152,9 @@ struct SmokeSchedule {
     unsigned long long cat6Lshift;
     unsigned long long dlcPowerHigh;
     unsigned long long activeBldScrub;
+    unsigned long long netVehRailUpg;
+    unsigned long long softSyncBldProd;
+    unsigned long long postLoadCheck;
 };
 
 struct SmokeDriverState {
@@ -320,6 +323,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.cat6Lshift = 675ULL;
         sc.dlcPowerHigh = 690ULL;
         sc.activeBldScrub = 785ULL;
+        sc.netVehRailUpg = 700ULL;
+        sc.softSyncBldProd = 478ULL;
+        sc.postLoadCheck = 65ULL;
     } else if (sc.isOneState) {
         sc.afterBlock1 = 152ULL;
         sc.block2Offset = 115ULL; // runs Block 2 at ticks 155..300
@@ -360,6 +366,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.cat6Lshift = 425ULL;
         sc.dlcPowerHigh = 452ULL;
         sc.activeBldScrub = 504ULL;
+        sc.netVehRailUpg = 465ULL;
+        sc.softSyncBldProd = 358ULL;
+        sc.postLoadCheck = 65ULL;
     } else if (!sc.isChaos && !sc.isLifecycle) {
         // quick profile
         sc.afterBlock1 = 155ULL;
@@ -1282,6 +1291,7 @@ static void TickLifecycleScenario(bool isHost, unsigned long long tick)
         LogSmokeDiscovery(isHost ? "HOST" : "CLIENT");
     }
     if (s_state.generation == 0 && !s_reconnectPhaseClient) {
+        SmokeWorld_TickPostLoadTransitionParity(&s_state.world, isHost, 40ULL, tick);
         if (isHost && !s_state.lifecycleSitePlaced && tick >= 50ULL) {
             s_state.lifecycleSitePlaced = true;
             SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 50ULL, tick);
@@ -1574,6 +1584,15 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
         }
         if (sc.activeBldScrub > 0ULL) {
             SmokeWorld_TickActiveBldDemolishScrub(&s_state.world, isHost, sc.activeBldScrub, tick);
+        }
+        if (sc.netVehRailUpg > 0ULL) {
+            SmokeWorld_TickNetVehDemolAndRailUpg(&s_state.world, isHost, sc.netVehRailUpg, tick);
+        }
+        if (sc.softSyncBldProd > 0ULL) {
+            SmokeWorld_TickSoftSyncBldProdConverge(&s_state.world, isHost, sc.softSyncBldProd, tick);
+        }
+        if (sc.postLoadCheck > 0ULL) {
+            SmokeWorld_TickPostLoadTransitionParity(&s_state.world, isHost, sc.postLoadCheck, tick);
         }
         const float* hostLinkSrc = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
         const float* hostLinkDst = s_state.world.hasHostRes ? s_state.world.hostResPos : nullptr;

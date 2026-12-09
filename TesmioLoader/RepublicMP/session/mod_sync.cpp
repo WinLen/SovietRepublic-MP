@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <system_error>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #pragma comment(lib, "Shell32.lib")
 
@@ -748,18 +749,29 @@ static bool IsIdInArray(uint64_t id, const uint64_t* ids, int count)
     return false;
 }
 
+static bool IsWorkshopIdInRange(BYTE* const* begin, int count, uint64_t id)
+{
+    for (int k = 0; k < count; ++k) {
+        if (SafeGetRawItemId(begin[k]) == id) return true;
+    }
+    return false;
+}
+
 struct WorkshopFilterCounts {
     int total;
     int kept;
+    int keptText;
     int skippedSelf;
     int skippedZero;
+    int skippedDup;
     int skippedMissing;
 };
 
 // Partitions and sorts the SOVIET_WORKSHOP_MANAGER vector in-place so only
-// allowedIds (plus pure text localization items, WORKSHOP_ITEMTYPE_TEXT == 0)
-// remain in [begin .. begin + kept) in ascending ID order, excluding disabled
-// and DLC-incompatible items, while excluded items are preserved in [kept .. total).
+// allowedIds (plus subscribed localization items, WORKSHOP_ITEMTYPE_TEXT == 0)
+// remain in [begin .. begin + kept) in ascending ID order, excluding disabled,
+// duplicate, unsubscribed WIP text, and DLC-incompatible items, while excluded
+// items are preserved in [kept .. total).
 static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedIds, int allowedCount,
                                           int* ioHiddenTail, BYTE* exeBase,
                                           uint32_t commonDlcMask, bool dlcMaskActive,
@@ -778,8 +790,10 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
             int total = (int)(end - begin);
             if (total > 0 && total <= 16384) {
                 int kept = 0;
+                int keptText = 0;
                 int skippedSelf = 0;
                 int skippedZero = 0;
+                int skippedDup = 0;
                 for (int i = 0; i < total; ++i) {
                     BYTE* item = begin[i];
                     if (!item) continue;
@@ -798,16 +812,21 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
                         continue;
                     }
                     const int itemType = SafeGetRawItemType(item);
-                    const bool keep = (itemType == WORKSHOP_ITEMTYPE_TEXT) ||
-                                      IsIdInArray(id, allowedIds, allowedCount);
-                    if (keep) {
-                        if (kept != i) {
-                            BYTE* tmp = begin[kept];
-                            begin[kept] = begin[i];
-                            begin[i] = tmp;
-                        }
-                        ++kept;
+                    const bool inAllowed = IsIdInArray(id, allowedIds, allowedCount);
+                    const bool isWip = (*(const uint8_t*)(item + ITEM_IS_SUBSCRIBED_OFF) == 0);
+                    const bool isSubscribedText = (itemType == WORKSHOP_ITEMTYPE_TEXT) && !isWip;
+                    if (!inAllowed && !isSubscribedText) continue;
+                    if (IsWorkshopIdInRange(begin, kept, id)) {
+                        ++skippedDup;
+                        continue;
                     }
+                    if (!inAllowed) ++keptText;
+                    if (kept != i) {
+                        BYTE* tmp = begin[kept];
+                        begin[kept] = begin[i];
+                        begin[i] = tmp;
+                    }
+                    ++kept;
                 }
 
                 // Insertion sort [0 .. kept - 1] by Workshop ID so Host and Client register
@@ -828,8 +847,10 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
                 if (outCounts) {
                     outCounts->total = total;
                     outCounts->kept = kept;
+                    outCounts->keptText = keptText;
                     outCounts->skippedSelf = skippedSelf;
                     outCounts->skippedZero = skippedZero;
+                    outCounts->skippedDup = skippedDup;
                 }
                 result = kept;
             }
@@ -1236,10 +1257,10 @@ static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, in
     }
 
     const int effectiveTotal = (counts.total > 0) ? counts.total : before;
-    Logf("republicmp  [MOD_SYNC] workshop_filter total=%d kept=%d skippedSelf=%d skippedZero=%d skippedMissing=%d",
-         effectiveTotal, kept, counts.skippedSelf, counts.skippedZero, missingCnt);
-    Logf("republicmp  MOD_SYNC: filtered SOVIET_WORKSHOP_MANAGER for Co-op session (%d -> %d items, hidden=%d, allowed=%zu)",
-         before, kept, hiddenTail, g_sessionAllowedIds.size());
+    Logf("republicmp  [MOD_SYNC] workshop_filter total=%d kept=%d skippedSelf=%d skippedZero=%d skippedMissing=%d keptText=%d skippedDup=%d",
+         effectiveTotal, kept, counts.skippedSelf, counts.skippedZero, missingCnt, counts.keptText, counts.skippedDup);
+    Logf("republicmp  MOD_SYNC: filtered SOVIET_WORKSHOP_MANAGER for Co-op session (%d -> %d items, hidden=%d, allowed=%zu, text=%d, dupSkipped=%d)",
+         before, kept, hiddenTail, g_sessionAllowedIds.size(), counts.keptText, counts.skippedDup);
 
     if (missingCnt > 0) {
         Logf("republicmp  MOD_SYNC: WARNING engine SOVIET_WORKSHOP_MANAGER missing %d/%zu allowed mod(s): [%s%s]",
@@ -3055,6 +3076,12 @@ void ModSync_TickMainThread()
         Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
     }
     if (Determinism_WorldLoading()) return;
+    LockMods();
+    const bool needApplyDlcMask = (g_pendingMgrAction == MGR_ACTION_APPLY && g_sessionFilterActive);
+    UnlockMods();
+    if (needApplyDlcMask) {
+        SyncEngineDlcMaskFromSession();
+    }
     bool restoreDlc = false;
     LockMods();
     const PendingWorkshopMgrAction action = g_pendingMgrAction;
@@ -3191,6 +3218,47 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
     }
 }
 
+static void LogLoadedWorkshopPlugins(const char* roleTag)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    MODULEENTRY32W me = {};
+    me.dwSize = sizeof(me);
+    std::string listStr;
+    size_t count = 0;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            char modName[260] = {};
+            ConvertUtf16ToUtf8(me.szModule, modName, sizeof(modName));
+            if (_stricmp(modName, "RepublicMP.dll") == 0) continue;
+
+            char pathBuf[MAX_PATH * 2] = {};
+            ConvertUtf16ToUtf8(me.szExePath, pathBuf, sizeof(pathBuf));
+            std::string path(pathBuf);
+            for (char& ch : path) {
+                if (ch == '\\') ch = '/';
+                else if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            }
+            const size_t pos = path.find("/workshop/content/784150/");
+            if (pos == std::string::npos) continue;
+            const char* idStart = path.c_str() + pos + 25;
+            const uint64_t wsId = _strtoui64(idStart, nullptr, 10);
+            if (IsRepublicMpSelfId(wsId)) continue;
+            char entry[300] = {};
+            _snprintf_s(entry, sizeof(entry), _TRUNCATE, "%llu:%s", (unsigned long long)wsId, modName);
+            if (!listStr.empty()) listStr += ",";
+            listStr += entry;
+            ++count;
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    if (count > 0) {
+        DiagLog_Printf("MOD_SYNC", "[%s] Loaded Workshop DLL plugin(s) (%zu): [%s]",
+                       roleTag ? roleTag : "SESSION", count, listStr.c_str());
+    }
+}
+
 ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* errOut, size_t errSize)
 {
     SetModErrOut(errOut, errSize, "");
@@ -3272,6 +3340,7 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
     ModPackMode packMode = g_packMode;
     UnlockMods();
     LogBlockedModSyncPluginList("payload", filteredPayloadIds);
+    LogLoadedWorkshopPlugins("HOST");
 
     DiagLog_Printf("MOD_SYNC", "[HOST] Sending manifest: %zu host mod(s) (saveMods=%zu, packMode=%d), %zu plugin(s) [%s]",
                    hostWireMods.size(), saveIds.size(), (int)packMode, pluginPayloads.size(), enabledCsv.c_str());
@@ -3507,6 +3576,7 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
 
     DiagLog_Printf("MOD_SYNC", "[CLIENT] Pre-save mod handshake complete: all %zu host mods present (packMode=%d)",
                    allowedCount, (int)hostPackMode);
+    LogLoadedWorkshopPlugins("CLIENT");
     return MOD_SYNC_CLIENT_OK;
 }
 

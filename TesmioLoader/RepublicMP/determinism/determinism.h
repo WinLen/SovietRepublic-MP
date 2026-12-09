@@ -159,6 +159,8 @@ void Determinism_EndCoopWorkshopConfigOverrideForLoad(unsigned char* exeBase);
 bool Determinism_IsCoopWorkshopConfigOverrideArmed(void);
 bool Determinism_IsCoopWorkshopConfigGuardArmedForTest(void);
 void Determinism_RunHookedLoadWorldForTest(void (*mockLoadWorld)(void));
+void Determinism_RunLoadingScreenScopeForTest(void (*mockLoadWorld)(void), void (*onAfterLoadBeforeStop)(void) = nullptr);
+bool Determinism_IsLoadingScreenActiveForTest(void);
 void Determinism_EndSession();
 // Resets session-scoped step counter telemetry when no session is running or loading.
 void Determinism_ResetSessionTelemetry();

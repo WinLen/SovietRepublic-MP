@@ -3908,3 +3908,139 @@ bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash()
     ResetMockWorldMemory();
     return true;
 }
+
+bool Test_V1823_SoftSyncBoundaryRefreshAndRollover()
+{
+    printf("    [V1823-2a: SoftSync boundary refresh (veh/bld/rollover+0xDE0/+0xDE8/despawn) & 532-bld sweep] ...\n");
+    fflush(stdout);
+
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE * 2u, 0u);
+    char* resCoal = reinterpret_cast<char*>(resTable.data());
+    strcpy_s(resCoal, 32u, "coal");
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8u) = resTable.data() + resTable.size();
+
+    struct CargoSlot { const char* res; float amt; float pad; };
+    std::vector<BYTE> b0(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> b1Gone(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> b0Slot(BLD_STORAGE_SLOT_SIZE, 0u);
+    std::vector<CargoSlot> b0Entries = { { resCoal, 12.0f, 0.0f } };
+    *reinterpret_cast<int*>(b0.data()) = 201;
+    *reinterpret_cast<float*>(b0.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *reinterpret_cast<float*>(b0.data() + BLD_UTILIZATION_RATIO_OFFSET) = 0.25f;
+    *reinterpret_cast<float*>(b0.data() + BLD_PRODUCED_OFFSET) = 4.0f;
+    *reinterpret_cast<float*>(b0.data() + BLD_PRODUCED_OFFSET + 4u) = 0.15f;
+    *reinterpret_cast<BYTE**>(b0Slot.data() + 0x00u) = reinterpret_cast<BYTE*>(b0Entries.data());
+    *reinterpret_cast<BYTE**>(b0Slot.data() + 0x08u) = reinterpret_cast<BYTE*>(b0Entries.data() + b0Entries.size());
+    *reinterpret_cast<BYTE**>(b0Slot.data() + 0x10u) = reinterpret_cast<BYTE*>(b0Entries.data() + b0Entries.size());
+    *reinterpret_cast<BYTE**>(b0.data() + BLD_STORAGE_OFFSET) = b0Slot.data();
+    *reinterpret_cast<BYTE**>(b0.data() + BLD_STORAGE_OFFSET + 8u) = b0Slot.data() + BLD_STORAGE_SLOT_SIZE;
+
+    *reinterpret_cast<int*>(b1Gone.data()) = 202;
+    *reinterpret_cast<float*>(b1Gone.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *reinterpret_cast<float*>(b1Gone.data() + BLD_PRODUCED_OFFSET) = 9.0f;
+    std::vector<BYTE*> hostBlds = { b0.data(), b1Gone.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, hostBlds);
+
+    std::vector<BYTE> v0(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> v1Gone(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<unsigned*>(v0.data() + VEH_ID_OFFSET) = 301u;
+    *reinterpret_cast<float*>(v0.data() + VEH_FUEL_OFFSET) = 50.0f;
+    *reinterpret_cast<float*>(v0.data() + VEH_SPEED_OFFSET) = 20.0f;
+    InitVssMockVehicleNodes(v0.data(), 100.0f, 10.0f, 100.0f);
+    *reinterpret_cast<unsigned*>(v1Gone.data() + VEH_ID_OFFSET) = 302u;
+    *reinterpret_cast<float*>(v1Gone.data() + VEH_FUEL_OFFSET) = 60.0f;
+    *reinterpret_cast<float*>(v1Gone.data() + VEH_SPEED_OFFSET) = 15.0f;
+    InitVssMockVehicleNodes(v1Gone.data(), 200.0f, 10.0f, 200.0f);
+    std::vector<BYTE*> hostVehs = { v0.data(), v1Gone.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, hostVehs);
+
+    // 1. Capture Host packet at tick T
+    std::vector<BYTE> pkt(32768u, 0u);
+    size_t pktSz = 0;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+
+    // 2. Advance Host to tick T+1 and despawn b1Gone & v1Gone before boundary refresh
+    *reinterpret_cast<float*>(b0.data() + BLD_UTILIZATION_RATIO_OFFSET) = 0.72f;
+    *reinterpret_cast<float*>(b0.data() + BLD_PRODUCED_OFFSET) = 5.50f;
+    *reinterpret_cast<float*>(b0.data() + BLD_PRODUCED_OFFSET + 4u) = 0.85f;
+    b0Entries[0].amt = 17.5f;
+    *reinterpret_cast<float*>(v0.data() + VEH_FUEL_OFFSET) = 48.5f;
+    InitVssMockVehicleNodes(v0.data(), 108.0f, 10.0f, 100.0f);
+
+    hostBlds.resize(1);
+    hostVehs.resize(1);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, hostBlds);
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, hostVehs);
+
+    VehicleSoftSync_RefreshCommandTreasury(pkt.data(), pktSz);
+
+    // 3. Apply refreshed packet on Client whose state is still at stale tick T (and still holds b1Gone/v1Gone)
+    *reinterpret_cast<float*>(b0.data() + BLD_UTILIZATION_RATIO_OFFSET) = 0.25f;
+    *reinterpret_cast<float*>(b0.data() + BLD_PRODUCED_OFFSET) = 4.0f;
+    *reinterpret_cast<float*>(b0.data() + BLD_PRODUCED_OFFSET + 4u) = 0.15f;
+    b0Entries[0].amt = 12.0f;
+    *reinterpret_cast<float*>(v0.data() + VEH_FUEL_OFFSET) = 50.0f;
+    InitVssMockVehicleNodes(v0.data(), 100.0f, 10.0f, 100.0f);
+
+    std::vector<BYTE*> cliBlds = { b0.data(), b1Gone.data() };
+    std::vector<BYTE*> cliVehs = { v0.data(), v1Gone.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, cliBlds);
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, cliVehs);
+
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+    // Surviving entities converged to Host's T+1 authoritative values (including +0xDE0/+0xDE8 rollover)
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(b0.data() + BLD_UTILIZATION_RATIO_OFFSET), 0.72f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(b0.data() + BLD_PRODUCED_OFFSET), 5.50f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(b0.data() + BLD_PRODUCED_OFFSET + 4u), 0.85f, 1e-4f);
+    TEST_CHECK_NEAR(b0Entries[0].amt, 17.5f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(v0.data() + VEH_FUEL_OFFSET), 48.5f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(v0.data() + VEH_POS_OFFSET), 108.0f, 1e-4f);
+    // Despawned entities invalidated at boundary were skipped on Client
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(b1Gone.data() + BLD_PRODUCED_OFFSET), 9.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(v1Gone.data() + VEH_FUEL_OFFSET), 60.0f, 1e-4f);
+
+    // 4. 532-bld sweep pacing (34 batches -> perTick=3, finishes < 20 ticks, bldSent=532 logged)
+    struct LogGuard {
+        void (*prev)(const char*, ...);
+        explicit LogGuard(void (*fn)(const char*, ...)) : prev(g_mockHost.log) { g_mockHost.log = fn; }
+        ~LogGuard() { g_mockHost.log = prev; g_desyncDiagLogBuf.clear(); }
+    } logGuard(&DesyncDiagLogSink);
+
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    const size_t k532 = 532u;
+    std::vector<BYTE> pool532(k532 * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> ptrs532(k532, nullptr);
+    for (size_t i = 0; i < k532; ++i) {
+        BYTE* b = pool532.data() + i * BUILDING_STRUCT_BYTES;
+        *reinterpret_cast<int*>(b) = static_cast<int>(1000u + i);
+        *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 1.0f;
+        ptrs532[i] = b;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, ptrs532);
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET) = nullptr;
+    *(BYTE***)(world + WORLD_CONSTRUCTIONS_OFFSET + 8u) = nullptr;
+
+    g_desyncDiagLogBuf.clear();
+    std::vector<std::vector<BYTE>> sweep532Pkts;
+    VehicleSoftSyncDiagStats sweep532Stats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 25ULL, sweep532Pkts, &sweep532Stats, true));
+    TEST_CHECK(sweep532Stats.sweepsCompleted >= 1ULL);
+    TEST_CHECK(sweep532Stats.lastSweepPerTick == 3);
+    TEST_CHECK(sweep532Stats.lastSweepTicks == 12);
+    TEST_CHECK(sweep532Pkts.size() == 34u);
+    TEST_CHECK(g_desyncDiagLogBuf.find("[SOFT_SYNC] sweep_done blds=532 vehs=0 batches=34 perTick=3 ticks=12 bldUpdated=0 vehUpdated=0 hitCap=0 bldSent=532 vehSent=0") != std::string::npos);
+    // Commands_SetSession(COMMANDS_OFF) resets VehicleSoftSync state cleanly
+    TEST_CHECK(VehicleSoftSync_LastSweepBldSentForTest() == 0u);
+    TEST_CHECK(VehicleSoftSync_LastSweepVehSentForTest() == 0u);
+
+    ResetMockWorldMemory();
+    return true;
+}

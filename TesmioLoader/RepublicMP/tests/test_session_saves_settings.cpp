@@ -4856,3 +4856,164 @@ bool Test_V1820_Bug6_ClientToolcoAndAutoSearchPreservation()
 
     return true;
 }
+
+namespace {
+
+static std::string g_v1823SessionLogBuf;
+
+static void V1823SessionLogSink(const char* fmt, ...)
+{
+    if (!fmt) return;
+    char buf[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    g_v1823SessionLogBuf += buf;
+    g_v1823SessionLogBuf += '\n';
+}
+
+} // namespace
+
+static bool SubTest_V1823_ModSyncWipTextExclusionAndDupDedup()
+{
+    ResetMockWorldMemory();
+    ModSync_Bind(&g_mockHost);
+
+    auto itemSubText = MakeV1209WorkshopItem(4100000001ULL, WORKSHOP_ITEMTYPE_TEXT, true, false, L"Sub Text", 0);
+    auto itemWipText = MakeV1209WorkshopItem(4100000002ULL, WORKSHOP_ITEMTYPE_TEXT, false, false, L"WIP Text", 0);
+    auto itemWipAllowedText = MakeV1209WorkshopItem(4100000003ULL, WORKSHOP_ITEMTYPE_TEXT, false, false, L"Allowed WIP Text", 0);
+    auto itemAllowedA1 = MakeV1209WorkshopItem(4100000010ULL, WORKSHOP_ITEMTYPE_BUILDING, true, false, L"Allowed Bld", 0);
+    auto itemAllowedA2 = MakeV1209WorkshopItem(4100000010ULL, WORKSHOP_ITEMTYPE_BUILDING, true, false, L"Allowed Bld Dup", 0);
+
+    std::vector<BYTE*> mgrItems = {
+        itemAllowedA1.data(),
+        itemWipText.data(),
+        itemAllowedA2.data(),
+        itemSubText.data(),
+        itemWipAllowedText.data(),
+    };
+    std::vector<BYTE*> uiItems = { itemAllowedA1.data() };
+    BYTE mgrHeader[0xE8] = {};
+    WriteMockVectorHeader(mgrHeader + WORKSHOP_MGR_ITEMS_BEGIN_OFF, mgrItems);
+    WriteMockVectorHeader(mgrHeader + WORKSHOP_MGR_UIFILTER_BEGIN_OFF, uiItems);
+
+    // 1. Subscribed TEXT kept, unsubscribed WIP TEXT excluded unless in allowedIds, duplicate ID deduplicated
+    const uint64_t allowed[2] = { 4100000010ULL, 4100000003ULL };
+    int hiddenTail = 0;
+    const int kept = ModSync_FilterAndSortWorkshopMgrForTest(mgrHeader, allowed, 2, &hiddenTail);
+    TEST_CHECK(kept == 3);
+    TEST_CHECK(hiddenTail == 2);
+
+    BYTE** activeBegin = *reinterpret_cast<BYTE***>(mgrHeader + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+    TEST_CHECK(activeBegin[0] == itemSubText.data());
+    TEST_CHECK(activeBegin[1] == itemWipAllowedText.data());
+    TEST_CHECK(activeBegin[2] == itemAllowedA1.data());
+
+    // 2. Verify live LogWorkshopFilterResultLocked tokens via ModSync_BeforeWorldLoad(false, nullptr)
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = mgrHeader;
+    ModSync_RestoreWorkshopMgrForTest(mgrHeader, &hiddenTail);
+
+    void (*prevLog)(const char*, ...) = g_mockHost.log;
+    g_mockHost.log = &V1823SessionLogSink;
+    ModSync_Bind(&g_mockHost);
+    g_v1823SessionLogBuf.clear();
+
+    ModSync_SetTestSessionFilter(true, allowed, 2);
+    ModSync_BeforeWorldLoad(false, nullptr);
+
+    g_mockHost.log = prevLog;
+    ModSync_Bind(&g_mockHost);
+
+    TEST_CHECK(g_v1823SessionLogBuf.find("[MOD_SYNC] workshop_filter ") != std::string::npos);
+    TEST_CHECK(g_v1823SessionLogBuf.find("skippedMissing=0 keptText=1 skippedDup=1") != std::string::npos);
+    TEST_CHECK(g_v1823SessionLogBuf.find("text=1, dupSkipped=1)") != std::string::npos);
+
+    ModSync_SetTestSessionFilter(false, nullptr, 0);
+    ModSync_BeforeWorldLoad(false, nullptr);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + WORKSHOP_MGR_PTR_RVA) = nullptr;
+    g_v1823SessionLogBuf.clear();
+    return true;
+}
+
+static bool SubTest_V1823_ModSyncImmediateDlcMaskAndLoadClear()
+{
+    ResetMockWorldMemory();
+    ModSync_Bind(&g_mockHost);
+    ModSync_ResetDlcMaskCacheForTest();
+    SaveSync_Bind(&g_mockHost);
+    Determinism_Bind(&g_mockHost);
+
+    // 1. ModSync_TickMainThread applies SyncEngineDlcMaskFromSession immediately on MGR_ACTION_APPLY
+    //    (queued by ScheduleSessionWorkshopFilterLocked during ModSync_ClientHandshake).
+    BYTE* dlcBytes = g_mockExeBuffer + 0x9E0838u;
+    for (int i = 0; i < 5; ++i) dlcBytes[i] = 1u; // all 5 DLCs owned locally
+
+    SaveSync_SetTestSessionState(SESSION_CLIENT_JOINING, false, "");
+    SaveSync_SetTestDlcLists("dlc1", "dlc1,dlc2"); // commonMask = dlc1 only
+
+    SOCKET srv = INVALID_SOCKET, cli = INVALID_SOCKET;
+    TEST_CHECK(CreateLoopbackPairForModSyncTest(&srv, &cli));
+    std::thread hostVan([&]() {
+#pragma pack(push, 1)
+        struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
+        struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
+#pragma pack(pop)
+        memcpy(hdr.magic, "RPMPMOD3", 8);
+        hdr.packMode = static_cast<uint32_t>(MOD_PACK_VANILLA_ONLY);
+        if (NetworkSendExact(srv, &hdr, sizeof(hdr))) {
+            (void)NetworkRecvExact(srv, &resp, sizeof(resp));
+        }
+    });
+    char err[256] = {};
+    const ModSyncClientResult cres = ModSync_ClientHandshake(cli, err, sizeof(err));
+    hostVan.join();
+    closesocket(srv);
+    closesocket(cli);
+    TEST_CHECK(cres == MOD_SYNC_CLIENT_OK);
+
+    // Before ModSync_BeforeWorldLoad is even called, ModSync_TickMainThread() must mask DLC2 immediately
+    ModSync_TickMainThread();
+    TEST_CHECK(dlcBytes[0] == 1u);
+    TEST_CHECK(dlcBytes[1] == 0u);
+    TEST_CHECK(dlcBytes[2] == 0u);
+
+    ModSync_EndSession();
+    ModSync_TickMainThread();
+    for (int i = 0; i < 5; ++i) {
+        TEST_CHECK(dlcBytes[i] == 1u);
+    }
+
+    // 2. HostLoadSharedWorld load-clear barrier & Determinism_EndSession parity
+    SaveSync_SetTestWorldLoadInProgress(true);
+    TEST_CHECK(SaveSync_IsWorldLoadInProgress());
+    SaveSync_SetTestWorldLoadInProgress(false);
+    TEST_CHECK(!SaveSync_IsWorldLoadInProgress());
+
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(true);
+    Determinism_SetSessionLoadPendingForTest(true);
+    TEST_CHECK(Determinism_SessionRunning());
+    TEST_CHECK(Determinism_WorldLoading());
+    Determinism_EndSession();
+    TEST_CHECK(!Determinism_SessionRunning());
+    TEST_CHECK(!Determinism_WorldLoading());
+
+    SaveSync_SetTestDlcLists(nullptr, nullptr);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    ModSync_ResetDlcMaskCacheForTest();
+    return true;
+}
+
+bool Test_V1823_ModSyncWipTextDupAndLoadClear()
+{
+    printf("    [V1823-3a: ModSync WIP TEXT exclusion, duplicate ID dedup & keptText/skippedDup logs] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1823_ModSyncWipTextExclusionAndDupDedup()) return false;
+
+    printf("    [V1823-3b: ModSync_TickMainThread immediate DLC mask & WorldLoad clear/EndSession parity] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1823_ModSyncImmediateDlcMaskAndLoadClear()) return false;
+
+    return true;
+}

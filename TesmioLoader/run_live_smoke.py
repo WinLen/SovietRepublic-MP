@@ -1406,6 +1406,10 @@ def evaluate_v1818_markers(
              r'\[SMOKE_DLC_PWR\]\s+baseType20=1\s+blockedType200=1\s+segs=\d+->\d+->\d+\s+netHashInv=1'),
             ("smoke_cat6_lshift_verified",
              r'\[SMOKE_CAT6_LSHIFT\]\s+role=HOST\s+cat6Blds=[1-9]\d*\s+patchApplied=1\s+lshift=0x80\s+ticks=\d+->\d+\s+restored=1'),
+            ("smoke_net_rail_veh_verified",
+             r'\[SMOKE_NET_RAIL_VEH\]\s+railSegs=\d+->\d+->\d+\s+upg=\d+->\d+\s+dtorScrubs=\d+\s+unregAll=\d+\s+invalidSkips=0\s+movVeh=\d+\s+ok=1\b'),
+            ("smoke_post_load_host",
+             r'\[SMOKE_POST_LOAD\]\s+role=HOST\s+worldLoading=0\s+loadScreen=0\s+inLoad=0\s+session=1\s+loadCompleted=[1-9]\d*\b'),
         )
         for name, pat in host_gameplay_checks:
             if not re.search(pat, host_diag, re.MULTILINE):
@@ -1422,6 +1426,10 @@ def evaluate_v1818_markers(
              r'\[DEMOLISH\]\s+immediate boundary drain bld=0x[0-9A-Fa-f]+ timer=[\d.]+ drained=1'),
             ("demolish_cancel_drain",
              r'\[DEMOLISH\]\s+cancel-demolish boundary drain bld=0x[0-9A-Fa-f]+ drained=1'),
+            ("smoke_softsync_bld_prod_verified",
+             r'\[SMOKE_SOFTSYNC_BLD_PROD\]\s+bldId=\d+\s+origProd=[-\d.]+\s+perturbed=[-\d.]+\s+healed=[-\d.]+\s+origUtil=[-\d.]+\s+healedUtil=[-\d.]+\s+timer=[-\d.]+\s+bldUpdated=\+[1-9]\d*\b'),
+            ("smoke_post_load_client",
+             r'\[SMOKE_POST_LOAD\]\s+role=CLIENT\s+worldLoading=0\s+loadScreen=0\s+inLoad=0\s+session=1\s+loadCompleted=[1-9]\d*\b'),
         ):
             if not re.search(pat, client_diag, re.MULTILINE):
                 failures.append(f"CLIENT Diagnostics.log missing {name}")
@@ -1432,11 +1440,15 @@ def evaluate_v1818_markers(
             ("demolish_idempotent_skip", r'\[DEMOLISH\]\s+idempotent_skip\s+bld=0x[0-9A-Fa-f]+'),
             ("save_load_verified_completed", r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b'),
             ("save_load_phase_completed", r'\[SAVE_LOAD\]\s+phase=completed\b'),
+            ("determinism_load_screen_hooks", r'DETERMINISM:\s+14/14 imports redirected, sim step hook 1, load hook 1, load screen 1\b'),
+            ("mod_sync_workshop_filter", r'\[MOD_SYNC\]\s+workshop_filter total=\d+ kept=\d+ skippedSelf=\d+ skippedZero=\d+ skippedMissing=\d+ keptText=\d+ skippedDup=\d+\b'),
         )
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
             for name, pat in tl_checks:
                 if not re.search(pat, tl_text, re.MULTILINE):
                     failures.append(f"{role} tesmioloader.log missing {name}")
+        if not re.search(r'\[SOFT_SYNC\]\s+sweep_done\b.*\bbldSent=\d+\s+vehSent=\d+\b', host_tl, re.MULTILINE):
+            failures.append("HOST tesmioloader.log missing soft_sync_sweep_done_stats")
         if not re.search(r'\[SAVE_SYNC\]\s+step7_listen_ready\s+port=\d+', host_tl, re.MULTILINE):
             failures.append("HOST tesmioloader.log missing save_sync_step7_listen_ready")
         if not re.search(r'\[SAVE_SYNC\]\s+step7_ready_wait\s+waitedMs=\d+\s+signaled=1\b', client_tl, re.MULTILINE):
@@ -1461,11 +1473,20 @@ def evaluate_v1818_markers(
             ):
                 failures.append("CLIENT tesmioloader.log missing client_settings_autosearch_restored")
     elif profile == "lifecycle":
+        for role, diag_text in (("HOST", host_diag), ("CLIENT", client_diag)):
+            if not re.search(
+                rf'\[SMOKE_POST_LOAD\]\s+role={role}\s+worldLoading=0\s+loadScreen=0\s+inLoad=0\s+session=1\s+loadCompleted=[1-9]\d*\b',
+                diag_text,
+                re.MULTILINE,
+            ):
+                failures.append(f"{role} Diagnostics.log missing smoke_post_load_{role.lower()}")
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
             if tl_text and not re.search(r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b', tl_text, re.MULTILINE):
                 failures.append(f"{role} tesmioloader.log missing save_load_verified_completed")
             if tl_text and not re.search(r'\[SAVE_LOAD\]\s+phase=completed\b', tl_text, re.MULTILINE):
                 failures.append(f"{role} tesmioloader.log missing save_load_phase_completed")
+            if tl_text and not re.search(r'DETERMINISM:\s+14/14 imports redirected, sim step hook 1, load hook 1, load screen 1\b', tl_text, re.MULTILINE):
+                failures.append(f"{role} tesmioloader.log missing determinism_load_screen_hooks")
         if host_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_listen_ready\s+port=\d+', host_tl, re.MULTILINE):
             failures.append("HOST tesmioloader.log missing save_sync_step7_listen_ready")
         if client_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_ready_wait\s+waitedMs=\d+\s+signaled=1\b', client_tl, re.MULTILINE):
@@ -1895,7 +1916,10 @@ def required_steps_for_profile(
     if profile == "soak":
         return ()
     if profile == "lifecycle":
-        steps: List[Tuple[str, str]] = []
+        steps: List[Tuple[str, str]] = [
+            ("POST_LOAD_TRANSITION_PARITY", "HOST"),
+            ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
+        ]
         if lan_discovery:
             steps.append(("LAN_DISCOVERY_JOIN", "CLIENT"))
         if reconnect_enabled:
@@ -1960,6 +1984,10 @@ def required_steps_for_profile(
             ("ACTIVE_BLD_DEMOLISH_SCRUB_HOST", "HOST"),
             ("DLC_POWER_HIGH_AND_BLOCK_HOST", "HOST"),
             ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
+            ("NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST"),
+            ("SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT"),
+            ("POST_LOAD_TRANSITION_PARITY", "HOST"),
+            ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
         ])
     elif mode != 0:
         common.extend([
@@ -2013,6 +2041,10 @@ def required_steps_for_profile(
             ("ACTIVE_BLD_DEMOLISH_SCRUB_HOST", "HOST"),
             ("DLC_POWER_HIGH_AND_BLOCK_HOST", "HOST"),
             ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
+            ("NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST"),
+            ("SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT"),
+            ("POST_LOAD_TRANSITION_PARITY", "HOST"),
+            ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
         ])
         if mode != 0:
             common.extend([
@@ -2735,6 +2767,8 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_BLD_SCRUB] resCitBefore=8 unfinProg=0.25 bothGone=1 scrubbedTotal=3",
         "[SMOKE_DLC_PWR] baseType20=1 blockedType200=1 segs=2->3->2 netHashInv=1",
         "[SMOKE_CAT6_LSHIFT] role=HOST cat6Blds=4 patchApplied=1 lshift=0x80 ticks=675->685 restored=1",
+        "[SMOKE_NET_RAIL_VEH] railSegs=4->5->4 upg=0->1 dtorScrubs=1 unregAll=0 invalidSkips=0 movVeh=1 ok=1",
+        "[SMOKE_POST_LOAD] role=HOST worldLoading=0 loadScreen=0 inLoad=0 session=1 loadCompleted=1",
     ])
     full_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
@@ -2744,15 +2778,22 @@ def _self_test_v1818_gates() -> None:
         "SOFT_SYNC: active-path catch-up id=7 dist=72.0m -> step=30.0m (blended=1)",
         "[DEMOLISH] immediate boundary drain bld=0x87654321 timer=12.10 drained=1",
         "[DEMOLISH] cancel-demolish boundary drain bld=0x87654321 drained=1",
+        "[SMOKE_SOFTSYNC_BLD_PROD] bldId=12 origProd=1.20 perturbed=3.70 healed=1.25 origUtil=0.40 healedUtil=0.42 timer=0.15 bldUpdated=+3",
+        "[SMOKE_POST_LOAD] role=CLIENT worldLoading=0 loadScreen=0 inLoad=0 session=1 loadCompleted=1",
     ])
     common_tl_lines = [
+        "republicmp  DETERMINISM: 14/14 imports redirected, sim step hook 1, load hook 1, load screen 1",
+        "republicmp  [MOD_SYNC] workshop_filter total=4 kept=1 skippedSelf=1 skippedZero=0 skippedMissing=0 keptText=1 skippedDup=1",
         "republicmp  GAME CALL: invite_citizens skipped (not ready: progress=0.00 demol=0)",
         "republicmp  ROUTE: worker relocate (this PC): building under construction or demolishing",
         "republicmp  [DEMOLISH] idempotent_skip bld=0x12345678 at (10.00,20.00,30.00) category=14 (+0xEA8=1)",
         "republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=2100 ms, rearms=0)",
         "republicmp  [SAVE_LOAD] phase=completed totalMs=2100 rearms=0",
     ]
-    full_host_tl = "\n".join(common_tl_lines + ["republicmp  [SAVE_SYNC] step7_listen_ready port=5556"])
+    full_host_tl = "\n".join(common_tl_lines + [
+        "republicmp  [SAVE_SYNC] step7_listen_ready port=5556",
+        "republicmp  [SOFT_SYNC] sweep_done blds=84 vehs=45 batches=8 perTick=1 ticks=8 bldUpdated=0 vehUpdated=0 hitCap=0 bldSent=12 vehSent=45",
+    ])
     full_cli_tl = "\n".join(common_tl_lines + ["republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=42 signaled=1"])
     assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl) == []
 
@@ -2855,12 +2896,38 @@ def _self_test_v1818_gates() -> None:
         ("ACTIVE_BLD_DEMOLISH_SCRUB_HOST", "HOST"),
         ("DLC_POWER_HIGH_AND_BLOCK_HOST", "HOST"),
         ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
+        ("NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST"),
+        ("SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT"),
+        ("POST_LOAD_TRANSITION_PARITY", "HOST"),
+        ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
     ):
         assert step in req_full, f"Missing {step} in full"
         assert step in req_one, f"Missing {step} in one_state"
+    assert ("POST_LOAD_TRANSITION_PARITY", "HOST") in required_steps_for_profile("lifecycle", resync=False)
+    assert ("POST_LOAD_TRANSITION_PARITY", "CLIENT") in required_steps_for_profile("lifecycle", resync=False)
     assert ("NET_SECOND_ROAD_BUILD_DEMOLISH", "HOST") in req_full
     assert ("MEASUREMENT_TOOL_ISOLATION", "HOST") in req_full
     assert ("MEASUREMENT_TOOL_ISOLATION", "HOST") not in req_one
+
+    # 9b. Reject missing/invalid v1.8.23 markers (rail/veh, SoftSync bld/prod, load screen, workshop_filter)
+    for bad_h, exp_err in (
+        (full_host_diag.replace("invalidSkips=0", "invalidSkips=1"), "smoke_net_rail_veh_verified"),
+        (full_host_diag.replace("worldLoading=0", "worldLoading=1"), "smoke_post_load_host"),
+    ):
+        f_v23 = evaluate_v1818_markers("full", False, bad_h, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
+        assert f_v23 and any(exp_err in x for x in f_v23), f"Expected {exp_err}, got {f_v23}"
+    bad_cli_prod = full_cli_diag.replace("bldUpdated=+3", "bldUpdated=+0")
+    f_cp = evaluate_v1818_markers("full", False, full_host_diag, bad_cli_prod, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert f_cp and any("smoke_softsync_bld_prod_verified" in x for x in f_cp)
+    bad_ls_tl = full_host_tl.replace("load screen 1", "load screen 0")
+    f_ls = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=bad_ls_tl)
+    assert f_ls and any("determinism_load_screen_hooks" in x for x in f_ls)
+    bad_wf_tl = full_cli_tl.replace("keptText=1 skippedDup=1", "")
+    f_wf = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=bad_wf_tl, host_tl=full_host_tl)
+    assert f_wf and any("mod_sync_workshop_filter" in x for x in f_wf)
+    bad_sw_tl = full_host_tl.replace("bldSent=12 vehSent=45", "")
+    f_sw = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=bad_sw_tl)
+    assert f_sw and any("soft_sync_sweep_done_stats" in x for x in f_sw)
 
     # 10. test_v1820_bug6_toolco_and_autosearch_gates (full+resync and lifecycle+reconnect)
     req_full_resync = required_steps_for_profile("full", resync=True, mode=1)
@@ -2889,8 +2956,10 @@ def _self_test_v1818_gates() -> None:
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "[SMOKE_TOOLCO] role=CLIENT phase=reconnect gen=0 groups=10 offices=0 bytes=41 ok=1",
+        "[SMOKE_POST_LOAD] role=CLIENT worldLoading=0 loadScreen=0 inLoad=0 session=1 loadCompleted=1",
     ])
     life_cli_tl = "\n".join([
+        "republicmp  DETERMINISM: 14/14 imports redirected, sim step hook 1, load hook 1, load screen 1",
         "republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=2000 ms, rearms=0)",
         "republicmp  [SAVE_LOAD] phase=completed totalMs=2000 rearms=0",
         "republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=25 signaled=1",

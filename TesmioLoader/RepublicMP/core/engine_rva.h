@@ -3250,6 +3250,70 @@ static_assert(RVA_VEH_CLEAR_AND_PARK == 0x6F09F0u &&
               CIT_PENDING_TASK_OFFSET == 0x660u,
               "Crash A/B hook RVAs & building/citizen link offsets must match SOVIET64.exe v1.2.0.9");
 
+// ---------------------------------------------------------------------------
+// Rail block & vehicle registration lifetime RVAs & offsets (0x238E80 crash fix)
+// Verified against SOVIET64.exe v1.2.0.9 (0x6B05A574)
+// ---------------------------------------------------------------------------
+
+#ifndef RVA_RAIL_BLOCK_UNREGISTER_ALL
+#define RVA_RAIL_BLOCK_UNREGISTER_ALL       0x23E210u // void __fastcall(RAIL_BLOCK* blk) — clears seg+0xC0 & loops subblocks (has i++ skip bug)
+#endif
+#ifndef RVA_RAIL_BLOCK_CLR_SEGS
+#define RVA_RAIL_BLOCK_CLR_SEGS             0x23E510u // void __fastcall(RAIL_BLOCK* blk) — zeroes seg+0xC0 links in [blk+0x88..+0x90]
+#endif
+#ifndef RVA_RAIL_BLOCK_UNREGISTER_VEH
+#define RVA_RAIL_BLOCK_UNREGISTER_VEH       0x23F1F0u // void __fastcall(RAIL_BLOCK* blk, VEHICLE* veh) — iterates subblocks calling 0x238E50
+#endif
+#ifndef RVA_RAIL_BLOCK_SCRUB_VEHS
+#define RVA_RAIL_BLOCK_SCRUB_VEHS           0x23F360u // void __fastcall(RAIL_BLOCK* blk) — scrubs veh+0x708/+0x710/+0x718/+0x1468 across subblocks
+#endif
+#ifndef RVA_RAIL_BLOCK_DTOR
+#define RVA_RAIL_BLOCK_DTOR                 0x2431F0u // void __fastcall(RAIL_BLOCK* blk) — RAIL_BLOCK::~RAIL_BLOCK
+#endif
+#ifndef VEH_RAIL_BLOCK_PREV_OFFSET
+#define VEH_RAIL_BLOCK_PREV_OFFSET          0x708u    // RAIL_BLOCK* previous block referenced at 0x23E2C5 / 0x23F3FA
+#endif
+#ifndef VEH_RAIL_BLOCK_CUR_OFFSET
+#define VEH_RAIL_BLOCK_CUR_OFFSET           0x710u    // RAIL_BLOCK* current block read at 0x6E4D50 before 0x23F1F0
+#endif
+#ifndef VEH_RAIL_BLOCK_FLOAT_OFFSET
+#define VEH_RAIL_BLOCK_FLOAT_OFFSET         0x718u    // float set to -1.0f (0xBF800000) by 0x23F401/0x23F41B when unlinked
+#endif
+#ifndef VEH_RAIL_BLOCK_FLAG_OFFSET
+#define VEH_RAIL_BLOCK_FLAG_OFFSET          0x1468u   // uint8_t checked at 0x23F425
+#endif
+#ifndef RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF
+#define RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF      0xA0u     // RAIL_SUBBLOCK* begin (0x23E231, 0x23F219, 0x23F373)
+#endif
+#ifndef RAIL_BLOCK_SUBBLOCKS_END_OFF
+#define RAIL_BLOCK_SUBBLOCKS_END_OFF        0xA8u     // RAIL_SUBBLOCK* end (0x23E227, 0x23F1FE, 0x23F36A)
+#endif
+#ifndef RAIL_SUBBLOCK_STRIDE
+#define RAIL_SUBBLOCK_STRIDE                0x1D8u    // bytes per RAIL_SUBBLOCK (0x23F260: imul rdi,r8,1D8h)
+#endif
+#ifndef RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF
+#define RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF    0x1A8u    // 16B vehicle ref slot vector begin (0x23F3C8)
+#endif
+#ifndef RAIL_SUBBLOCK_VEH_REFS_END_OFF
+#define RAIL_SUBBLOCK_VEH_REFS_END_OFF      0x1B0u    // 16B vehicle ref slot vector end (0x23F3C1)
+#endif
+
+static_assert(RVA_RAIL_BLOCK_UNREGISTER_ALL == 0x23E210u &&
+              RVA_RAIL_BLOCK_CLR_SEGS == 0x23E510u &&
+              RVA_RAIL_BLOCK_UNREGISTER_VEH == 0x23F1F0u &&
+              RVA_RAIL_BLOCK_SCRUB_VEHS == 0x23F360u &&
+              RVA_RAIL_BLOCK_DTOR == 0x2431F0u &&
+              VEH_RAIL_BLOCK_PREV_OFFSET == 0x708u &&
+              VEH_RAIL_BLOCK_CUR_OFFSET == 0x710u &&
+              VEH_RAIL_BLOCK_FLOAT_OFFSET == 0x718u &&
+              VEH_RAIL_BLOCK_FLAG_OFFSET == 0x1468u &&
+              RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF == 0xA0u &&
+              RAIL_BLOCK_SUBBLOCKS_END_OFF == 0xA8u &&
+              RAIL_SUBBLOCK_STRIDE == 0x1D8u &&
+              RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF == 0x1A8u &&
+              RAIL_SUBBLOCK_VEH_REFS_END_OFF == 0x1B0u,
+              "Rail block lifetime RVAs & offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

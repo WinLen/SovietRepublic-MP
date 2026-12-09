@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fix HeldFrame (0x6F09F0) & DestroyBuilding citizen UAF (0x864933) crashes, large-map SoftSync/bld-storage & cat==6 DIK_LSHIFT desyncs, base POWER_HIGH / DLC rollback, Step 7 (:5560) / Steam P2P / WaitForLoadToFinish stability, and structured crash/desync/net diagnostic logging.",
+                "v%s (Protocol %d) - Fix 0x238E80 rail-block VEHICLE+0x710 UAF crash and C3DDLL64+0x23BA4/0xF805B loading-screen race, SoftSync boundary refresh & +0xDE0/+0xDE8 rollover bld-storage/veh-logical desyncs, 4 ROAD_SYNC RAIL/ROAD network desyncs, and ModSync WIP/duplicate & DLC sync.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

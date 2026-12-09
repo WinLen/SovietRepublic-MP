@@ -36,6 +36,10 @@ bool Test_V1818_SteamGnsSaveTransferE2E();
 bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash();
 bool Test_V1822_DlcRoadRollbackAndBaseAllowance();
 bool Test_V1822_CrashFixes();
+bool Test_V1823_RailBlockLifetimeAndNetworksDeterminism();
+bool Test_V1823_SoftSyncBoundaryRefreshAndRollover();
+bool Test_V1823_LoadingScreenPostLoadRaceGuard();
+bool Test_V1823_ModSyncWipTextDupAndLoadClear();
 
 int main()
 {
@@ -158,6 +162,10 @@ int main()
         { "V1822_DesyncAndDlcFixes (1665-Bld SoftSync Sweep, 0.01t BldStorage Hash, BaseEletricUhigh & DLC Rollback)", &Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash },
         { "V1822_DlcRoadRollbackAndBaseAllowance (eletric_uhigh0 typeId=20, HookedRoadCommit & Drag Abort)", &Test_V1822_DlcRoadRollbackAndBaseAllowance },
         { "V1822_CrashFixes (0x6F09F0 HeldFrame Bypass + VectorGuard & DestroyBuilding/Dtor Citizen Scrub)", &Test_V1822_CrashFixes },
+        { "V1823_RailBlockLifetimeAndNetworksDeterminism (0x238E80/0x23E210/0x2431F0 +0x710 Scrub, Upgrade Isolation, 3D Demol)", &Test_V1823_RailBlockLifetimeAndNetworksDeterminism },
+        { "V1823_SoftSyncBoundaryRefreshAndRollover (Boundary Veh/Bld/Rollover +0xDE0/+0xDE8, Despawn, 532-Bld Sweep)", &Test_V1823_SoftSyncBoundaryRefreshAndRollover },
+        { "V1823_LoadingScreenPostLoadRaceGuard (C3DDLL64 StartLoadingScreen..StopLoadingScreen WorldLoading Guard)", &Test_V1823_LoadingScreenPostLoadRaceGuard },
+        { "V1823_ModSyncWipTextDupAndLoadClear (WIP TEXT Exclusion, Dup Dedup, TickMainThread DLC Mask, EndSession Parity)", &Test_V1823_ModSyncWipTextDupAndLoadClear },
     };
 
     for (const auto& tc : kTests) {

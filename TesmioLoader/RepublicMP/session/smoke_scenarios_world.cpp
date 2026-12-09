@@ -10,9 +10,11 @@
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
+#include "../determinism/determinism.h"
 #include "../determinism/held_frame.h"
 #include "../determinism/sim_patches.h"
 #include "../determinism/state_hash.h"
+#include "../world_sync/vehicles/vehicle_soft_sync.h"
 #include "../lockstep/brush_tools.h"
 #include "../lockstep/building_switches.h"
 #include "../lockstep/cargo_settings.h"
@@ -696,14 +698,14 @@ static bool SubmitDemolishSegment(int category, const RoadSyncRoadLink& link, bo
     return true;
 }
 
-static bool SubmitSmokeRoadUpgradePiece(const RoadSyncRoadLink& link, int newType,
+static bool SubmitSmokeNetUpgradePiece(int category, const RoadSyncRoadLink& link, int newType,
                                           int dirFlag = -1, int oldType = -1, int oldVar = 0,
                                           int autoSearchOverride = -1)
 {
     if (!Commands_Capturing()) return false;
     RoadSyncUpgradeMsg u = {};
     u.mode = MakeSmokeBuildMode(true, autoSearchOverride);
-    u.category = ROAD_SYNC_CATEGORY_ROAD;
+    u.category = category;
     u.newType = newType;
     u.newVariant = 0;
     u.pieceCount = 1;
@@ -717,6 +719,14 @@ static bool SubmitSmokeRoadUpgradePiece(const RoadSyncRoadLink& link, int newTyp
     u.pieces[0].flag39c = dirFlag;
     Commands_Submit(LS_CMD_UPGRADE, &u, sizeof(u));
     return true;
+}
+
+static bool SubmitSmokeRoadUpgradePiece(const RoadSyncRoadLink& link, int newType,
+                                          int dirFlag = -1, int oldType = -1, int oldVar = 0,
+                                          int autoSearchOverride = -1)
+{
+    return SubmitSmokeNetUpgradePiece(ROAD_SYNC_CATEGORY_ROAD, link, newType, dirFlag, oldType, oldVar,
+                                      autoSearchOverride);
 }
 
 static void StepRoadUpgradeAndDemolish(SmokeWorldScenarios* s, unsigned long long b2Tick, unsigned long long tick)
@@ -3575,4 +3585,318 @@ void SmokeWorld_TickCat6LshiftProbe(SmokeWorldScenarios* s, bool isHost,
             LogWorldAct(s->generation, tick, "CAT6_LSHIFT_DETERMINISM_PROBE", "HOST", ok ? "VERIFIED" : "FAILED", det);
         }
     }
+}
+
+static bool FindActiveStorageOrProdBuilding(int* outIdx, int* outBldId,
+                                            float* outProd, float* outUtil, float* outTimer)
+{
+    if (!s_worldExeBase) return false;
+    uintptr_t beg = 0;
+    uintptr_t end = 0;
+    if (!SafeReadPod(s_worldExeBase + VEC_BUILDINGS_BEGIN_RVA, &beg) ||
+        !SafeReadPod(s_worldExeBase + VEC_BUILDINGS_END_RVA, &end) ||
+        !IsPointerLikeX64(beg) || end <= beg || ((end - beg) % sizeof(uintptr_t)) != 0u) {
+        return false;
+    }
+    const size_t count = static_cast<size_t>((end - beg) / sizeof(uintptr_t));
+    if (count > 65536u) return false;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t bld = 0;
+        int bldId = -1;
+        float prog = 0.0f;
+        float prod = 0.0f;
+        float util = 0.0f;
+        float timer = 0.0f;
+        uintptr_t sBeg = 0;
+        uintptr_t sEnd = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bld) ||
+            !IsPointerLikeX64(bld) ||
+            !SafeReadPod(reinterpret_cast<const int*>(bld), &bldId) || bldId < 0 ||
+            !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_PROGRESS_OFFSET), &prog) || prog < 0.9999f ||
+            !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_UTILIZATION_RATIO_OFFSET), &util) ||
+            !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_PRODUCED_OFFSET), &prod) ||
+            !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_PRODUCED_OFFSET + 4u), &timer) ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_STORAGE_OFFSET), &sBeg) ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_STORAGE_OFFSET + 8u), &sEnd)) {
+            continue;
+        }
+        const bool hasSlots = (sBeg != 0u && sEnd > sBeg && ((sEnd - sBeg) % BLD_STORAGE_SLOT_SIZE) == 0u);
+        if (!hasSlots && fabsf(prod) <= 0.01f) continue;
+        if (!isfinite(prod) || !isfinite(util) || !isfinite(timer)) continue;
+        if (outIdx) *outIdx = static_cast<int>(i);
+        if (outBldId) *outBldId = bldId;
+        if (outProd) *outProd = prod;
+        if (outUtil) *outUtil = util;
+        if (outTimer) *outTimer = timer;
+        return true;
+    }
+    return false;
+}
+
+static uintptr_t FindBuildingPtrById(int targetId)
+{
+    if (!s_worldExeBase || targetId < 0) return 0u;
+    uintptr_t beg = 0;
+    uintptr_t end = 0;
+    if (!SafeReadPod(s_worldExeBase + VEC_BUILDINGS_BEGIN_RVA, &beg) ||
+        !SafeReadPod(s_worldExeBase + VEC_BUILDINGS_END_RVA, &end) ||
+        !IsPointerLikeX64(beg) || end <= beg || ((end - beg) % sizeof(uintptr_t)) != 0u) {
+        return 0u;
+    }
+    const size_t count = static_cast<size_t>((end - beg) / sizeof(uintptr_t));
+    if (count > 65536u) return 0u;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t bld = 0;
+        int id = -1;
+        if (SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bld) &&
+            IsPointerLikeX64(bld) &&
+            SafeReadPod(reinterpret_cast<const int*>(bld), &id) && id == targetId) {
+            return bld;
+        }
+    }
+    return 0u;
+}
+
+static void FinishNetVehRailScenario(SmokeWorldScenarios* s, unsigned long long tick,
+                                     bool ok, int afterCount, int afterType,
+                                     const RoadSyncRailBlockStats& stats, const char* extra)
+{
+    s->netVehRailPhase = 5;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_NET_RAIL_VEH] railSegs=%d->%d->%d upg=%d->%d dtorScrubs=%ld unregAll=%ld invalidSkips=%ld movVeh=%d ok=%d",
+                   s->netVehRailBefore, s->netVehRailBuilt, afterCount,
+                   s->netVehRailOrigType, afterType,
+                   stats.dtorScrubs, stats.unregisterAllCalls, stats.invalidBlockSkips,
+                   s->netVehRailMovVeh, ok ? 1 : 0);
+    char det[192] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "segs=%d->%d->%d,upg=%d->%d,dtor=%ld,unreg=%ld,inv=%ld,mov=%d%s%s",
+                s->netVehRailBefore, s->netVehRailBuilt, afterCount,
+                s->netVehRailOrigType, afterType,
+                stats.dtorScrubs, stats.unregisterAllCalls, stats.invalidBlockSkips,
+                s->netVehRailMovVeh, (extra && extra[0]) ? "," : "", extra ? extra : "");
+    LogWorldAct(s->generation, tick, "NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST", ok ? "VERIFIED" : "FAILED", det);
+}
+
+void SmokeWorld_TickNetVehDemolAndRailUpg(SmokeWorldScenarios* s, bool isHost,
+                                          unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !isHost || !s_worldExeBase || startTick == 0ULL || s->netVehRailPhase >= 5) return;
+
+    if (s->netVehRailPhase == 0) {
+        if (tick < startTick) return;
+        float cands[4][3] = {};
+        const int nCand = SmokeProbe_FindClearBuildSites(1, false, 44.0f, cands, nullptr, 4);
+        if (nCand <= 0) {
+            s->netVehRailPhase = 5;
+            LogWorldAct(s->generation, tick, "NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST", "FAILED", "no_clear_site");
+            return;
+        }
+        const float* base = cands[(nCand > 3) ? 3 : (nCand - 1)];
+        const float zOff = -14.0f;
+        const float p0[3] = { base[0] - 18.0f, base[1], base[2] + zOff };
+        const float p1[3] = { base[0] + 18.0f, base[1], base[2] + zOff };
+        s->netVehRailMid[0] = base[0];
+        s->netVehRailMid[1] = base[1];
+        s->netVehRailMid[2] = base[2] + zOff;
+
+        // Start with base wooden rail (typeId=0, variant=0) so upgrading 0 -> 1 (concrete) always applies cleanly.
+        const int typeId = 0;
+        const int varId = 0;
+        s->netVehRailBefore = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_RAIL);
+
+        unsigned long long movPtr = 0ULL;
+        unsigned movId = 0u;
+        s->netVehRailMovVeh = SmokeProbe_FindMovingActivePathVehicle(0.0f, &movPtr, &movId, nullptr, nullptr, nullptr) ? 1 : 0;
+        const RoadSyncRailBlockStats rbBefore = RoadSync_GetRailBlockStatsForTest();
+        s->netVehRailDtorBefore = rbBefore.dtorScrubs;
+        s->netVehRailUnregBefore = rbBefore.unregisterAllCalls;
+
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_RAIL, p0, p1, typeId, varId, nullptr, nullptr, 8);
+        s->netVehRailWaitTick = tick + 22ULL;
+        s->netVehRailPhase = 1;
+        LogWorldAct(s->generation, tick, "NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST", "SUBMITTED", "rail_build_upg_hover_demol");
+        return;
+    }
+
+    if (s->netVehRailPhase == 1) {
+        const int nowCount = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_RAIL);
+        RoadSyncRoadLink link = {};
+        int curType = 0;
+        int curVar = 0;
+        const bool ready = (nowCount > s->netVehRailBefore) &&
+                           RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_RAIL, s->netVehRailMid,
+                                                            45.0f, &link, &curType, &curVar);
+        if (!ready) {
+            if (tick >= s->netVehRailWaitTick) {
+                const RoadSyncRailBlockStats rbNow = RoadSync_GetRailBlockStatsForTest();
+                FinishNetVehRailScenario(s, tick, false, nowCount, curType, rbNow, "rail_build_timeout");
+            }
+            return;
+        }
+        if (s->netVehRailMovVeh == 0 &&
+            SmokeProbe_FindMovingActivePathVehicle(0.0f, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+            s->netVehRailMovVeh = 1;
+        }
+        s->netVehRailBuilt = nowCount;
+        s->netVehRailOrigType = curType;
+        s->netVehRailOrigVar = curVar;
+        s->netVehRailTargetType = (curType == 0) ? 1 : 0;
+        // Pass oldType = -1 so ResolveUpgradeTarget applies netVehRailTargetType rather than curType.
+        (void)SubmitSmokeNetUpgradePiece(ROAD_SYNC_CATEGORY_RAIL, link, s->netVehRailTargetType);
+        s->netVehRailWaitTick = tick + 14ULL;
+        s->netVehRailPhase = 2;
+        return;
+    }
+
+    if (s->netVehRailPhase == 2 && tick >= s->netVehRailWaitTick) {
+        RoadSyncRoadLink link = {};
+        int afterUpgType = -1;
+        if (!RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_RAIL, s->netVehRailMid,
+                                              45.0f, &link, &afterUpgType, nullptr)) {
+            const int nowCount = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_RAIL);
+            const RoadSyncRailBlockStats rbNow = RoadSync_GetRailBlockStatsForTest();
+            FinishNetVehRailScenario(s, tick, false, nowCount, afterUpgType, rbNow, "rail_lost_on_upgrade");
+            return;
+        }
+        if (s->netVehRailMovVeh == 0 &&
+            SmokeProbe_FindMovingActivePathVehicle(0.0f, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+            s->netVehRailMovVeh = 1;
+        }
+        s->netVehRailOrigVar = afterUpgType;
+        (void)SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_RAIL, link.edgeB);
+        s->netVehRailWaitTick = tick + 16ULL;
+        s->netVehRailPhase = 3;
+        return;
+    }
+
+    if (s->netVehRailPhase == 3 && tick >= s->netVehRailWaitTick) {
+        const int afterCount = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_RAIL);
+        if (s->netVehRailMovVeh == 0 &&
+            SmokeProbe_FindMovingActivePathVehicle(0.0f, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+            s->netVehRailMovVeh = 1;
+        }
+        RoadSyncRoadLink remLink = {};
+        if (afterCount >= s->netVehRailBuilt &&
+            RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_RAIL, s->netVehRailMid, 45.0f, &remLink, nullptr, nullptr)) {
+            (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_RAIL, remLink, false);
+            s->netVehRailWaitTick = tick + 16ULL;
+            s->netVehRailPhase = 4;
+            return;
+        }
+        const RoadSyncRailBlockStats rbNow = RoadSync_GetRailBlockStatsForTest();
+        const bool upgOk = (s->netVehRailOrigVar == s->netVehRailTargetType);
+        const bool demolOk = (afterCount < s->netVehRailBuilt);
+        const bool noInvalid = (rbNow.invalidBlockSkips == 0L);
+        FinishNetVehRailScenario(s, tick, upgOk && demolOk && noInvalid, afterCount, s->netVehRailOrigVar, rbNow, "hover_cut");
+        return;
+    }
+
+    if (s->netVehRailPhase == 4 && tick >= s->netVehRailWaitTick) {
+        const int afterCount = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_RAIL);
+        const RoadSyncRailBlockStats rbNow = RoadSync_GetRailBlockStatsForTest();
+        const bool upgOk = (s->netVehRailOrigVar == s->netVehRailTargetType);
+        const bool demolOk = (afterCount < s->netVehRailBuilt);
+        const bool noInvalid = (rbNow.invalidBlockSkips == 0L);
+        FinishNetVehRailScenario(s, tick, upgOk && demolOk && noInvalid, afterCount, s->netVehRailOrigVar, rbNow, "seg_cut");
+    }
+}
+
+void SmokeWorld_TickSoftSyncBldProdConverge(SmokeWorldScenarios* s, bool isHost,
+                                            unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || isHost || !s_worldExeBase || startTick == 0ULL || s->softBldPhase >= 2) return;
+
+    if (s->softBldPhase == 0 && tick >= startTick) {
+        int bIdx = -1;
+        int bId = -1;
+        float origProd = 0.0f;
+        float origUtil = 0.0f;
+        float origTimer = 0.0f;
+        if (!FindActiveStorageOrProdBuilding(&bIdx, &bId, &origProd, &origUtil, &origTimer)) {
+            s->softBldPhase = 2;
+            LogWorldAct(s->generation, tick, "SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT", "FAILED", "no_active_storage_bld");
+            return;
+        }
+        const uintptr_t bldPtr = FindBuildingPtrById(bId);
+        if (!bldPtr) {
+            s->softBldPhase = 2;
+            LogWorldAct(s->generation, tick, "SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT", "FAILED", "bld_ptr_missing");
+            return;
+        }
+        VehicleSoftSyncDiagStats statsBefore = {};
+        VehicleSoftSync_GetDiagStats(&statsBefore);
+        s->softBldId = bId;
+        s->softBldIdx = bIdx;
+        s->softBldOrigProd = origProd;
+        s->softBldPerturbedProd = origProd + 2.50f;
+        s->softBldOrigUtil = origUtil;
+        s->softBldOrigTimer = origTimer;
+        s->softBldUpdatedBefore = statsBefore.bldUpdated;
+
+        (void)SafeWritePod(reinterpret_cast<float*>(bldPtr + BLD_PRODUCED_OFFSET), s->softBldPerturbedProd);
+        (void)SafeWritePod(reinterpret_cast<float*>(bldPtr + BLD_UTILIZATION_RATIO_OFFSET), origUtil + 0.25f);
+        (void)SafeWritePod(reinterpret_cast<float*>(bldPtr + BLD_PRODUCED_OFFSET + 4u), origTimer + 0.35f);
+
+        s->softBldWaitTick = tick + 55ULL;
+        s->softBldPhase = 1;
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "bldId=%d,idx=%d,prod=%.2f->%.2f",
+                    bId, bIdx, static_cast<double>(origProd), static_cast<double>(s->softBldPerturbedProd));
+        LogWorldAct(s->generation, tick, "SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT", "SUBMITTED", det);
+        return;
+    }
+
+    if (s->softBldPhase == 1 && tick >= s->softBldWaitTick) {
+        s->softBldPhase = 2;
+        const uintptr_t bldPtr = FindBuildingPtrById(s->softBldId);
+        float curProd = s->softBldPerturbedProd;
+        float curUtil = -1.0f;
+        float curTimer = -1.0f;
+        const bool readOk = bldPtr &&
+                            SafeReadPod(reinterpret_cast<const float*>(bldPtr + BLD_PRODUCED_OFFSET), &curProd) &&
+                            SafeReadPod(reinterpret_cast<const float*>(bldPtr + BLD_UTILIZATION_RATIO_OFFSET), &curUtil) &&
+                            SafeReadPod(reinterpret_cast<const float*>(bldPtr + BLD_PRODUCED_OFFSET + 4u), &curTimer);
+        VehicleSoftSyncDiagStats statsAfter = {};
+        VehicleSoftSync_GetDiagStats(&statsAfter);
+        const unsigned long long dBldUpdated = (statsAfter.bldUpdated >= s->softBldUpdatedBefore)
+            ? (statsAfter.bldUpdated - s->softBldUpdatedBefore) : 0ULL;
+        const bool prodHealed = readOk && (fabsf(curProd - s->softBldPerturbedProd) >= 1.50f);
+        const bool rollValid = readOk && isfinite(curUtil) && curUtil >= 0.0f &&
+                               isfinite(curTimer) && curTimer >= 0.0f && curTimer <= 1.05f;
+        const bool ok = (dBldUpdated >= 1ULL) && prodHealed && rollValid;
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_SOFTSYNC_BLD_PROD] bldId=%d origProd=%.2f perturbed=%.2f healed=%.2f origUtil=%.2f healedUtil=%.2f timer=%.2f bldUpdated=+%llu",
+                       s->softBldId, static_cast<double>(s->softBldOrigProd),
+                       static_cast<double>(s->softBldPerturbedProd), static_cast<double>(curProd),
+                       static_cast<double>(s->softBldOrigUtil), static_cast<double>(curUtil),
+                       static_cast<double>(curTimer), dBldUpdated);
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "bldId=%d,healed=%.2f,util=%.2f,bldUpdated=+%llu",
+                    s->softBldId, static_cast<double>(curProd), static_cast<double>(curUtil), dBldUpdated);
+        LogWorldAct(s->generation, tick, "SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+void SmokeWorld_TickPostLoadTransitionParity(SmokeWorldScenarios* s, bool isHost,
+                                             unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || startTick == 0ULL || s->postLoadDone || tick < startTick) return;
+    s->postLoadDone = true;
+    const bool worldLoading = Determinism_WorldLoading();
+    const bool loadScreen = Determinism_IsLoadingScreenActiveForTest();
+    const bool inLoad = SaveSync_IsWorldLoadInProgress();
+    const bool sessionRun = Determinism_SessionRunning();
+    const uint64_t loadDone = Determinism_GetLoadCompletedCount();
+    const bool ok = !worldLoading && !loadScreen && !inLoad && sessionRun && (loadDone >= 1ULL);
+    const char* role = isHost ? "HOST" : "CLIENT";
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_POST_LOAD] role=%s worldLoading=%d loadScreen=%d inLoad=%d session=%d loadCompleted=%llu",
+                   role, worldLoading ? 1 : 0, loadScreen ? 1 : 0, inLoad ? 1 : 0,
+                   sessionRun ? 1 : 0, static_cast<unsigned long long>(loadDone));
+    char det[96] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE, "loading=%d,screen=%d,inLoad=%d,sess=%d,done=%llu",
+                worldLoading ? 1 : 0, loadScreen ? 1 : 0, inLoad ? 1 : 0,
+                sessionRun ? 1 : 0, static_cast<unsigned long long>(loadDone));
+    LogWorldAct(s->generation, tick, "POST_LOAD_TRANSITION_PARITY", role, ok ? "VERIFIED" : "FAILED", det);
 }

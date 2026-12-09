@@ -1739,6 +1739,16 @@ static bool HostSendWorldZip(SOCKET sock, const char* zipPath, bool rejoin, bool
     return sendOk;
 }
 
+static void WaitForWorldLoadToClear(DWORD timeoutMs = 30000)
+{
+    ULONGLONG start = GetTickCount64();
+    while (SaveSync_IsWorldLoadInProgress() &&
+           !g_processShuttingDown.load() &&
+           (GetTickCount64() - start) < timeoutMs) {
+        Sleep(50);
+    }
+}
+
 static bool HostLoadSharedWorld(const SessionHello& mine, const char* liveSaveName, bool rejoin)
 {
     if (!g_lockstep) return true;
@@ -1755,10 +1765,17 @@ static bool HostLoadSharedWorld(const SessionHello& mine, const char* liveSaveNa
         TwoStates_CapturePreResyncCamera();
     }
     TriggerLoadSave(liveSaveName);
-    if (!WaitForLoadToFinish(0, &g_disconnectRequested) || !Determinism_SessionRunning()) {
+    const bool loadFinished = WaitForLoadToFinish(0, &g_disconnectRequested);
+    if (loadFinished) {
+        WaitForWorldLoadToClear();
+    } else {
+        Determinism_EndSession();
+    }
+    if (!loadFinished || !Determinism_SessionRunning()) {
         if (!g_disconnectRequested) {
             SetSessionError(Tr("Не удалось загрузить общий мир", "loading the shared world failed"));
         }
+        Determinism_EndSession();
         TwoStates_OnSessionEnded();
         ResetChannels();
         return false;
@@ -2099,16 +2116,6 @@ static bool ClientPerformHandshake(SOCKET sock, SessionHello* outHostHello)
     ClientStep(1, Tr("Анализ локального сохранения для дельта-передачи...",
                      "Scanning local save for delta transfer..."), -1);
     return ClientSendDeltaManifest(sock);
-}
-
-static void WaitForWorldLoadToClear(DWORD timeoutMs = 30000)
-{
-    ULONGLONG start = GetTickCount64();
-    while (SaveSync_IsWorldLoadInProgress() &&
-           !g_processShuttingDown.load() &&
-           (GetTickCount64() - start) < timeoutMs) {
-        Sleep(50);
-    }
 }
 
 static constexpr size_t kToolcoMaxGroups = 64u;

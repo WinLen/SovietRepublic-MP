@@ -902,6 +902,13 @@ def _extract_session_patches(clean: str, env: Dict[str, int], rel: str, res: Ext
 
 
 def _extract_determinism(clean: str, env: Dict[str, int], rel: str, res: ExtractedContracts) -> None:
+    if "STOP_LOADING_SCREEN_RVA" in env:
+        stop_rva = env["STOP_LOADING_SCREEN_RVA"]
+        for sym in ("STOP_LOADING_SCREEN_CALL1_RVA", "STOP_LOADING_SCREEN_CALL2_RVA", "STOP_LOADING_SCREEN_CALL3_RVA"):
+            if sym in env:
+                s_rva = env[sym]
+                res.write_intervals.append(WriteInterval(s_rva, 5, "call_relay", sym, rel))
+                res.call_checks.append(CallTargetCheck(s_rva, stop_rva, sym, rel))
     m = re.search(r"\bkPresentationSites\s*\[\s*\]\s*=\s*\{", clean)
     if not m:
         return
@@ -1980,6 +1987,16 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("CIT_SERVICE_BLD2_OFFSET",           0x8721CF, "4c8b87",     4),
         ("CIT_PENDING_TASK_OFFSET",           0x871F58, "4883ba",     4),
         ("CIT_DEST_BLD_OFFSET",               0x87222B, "488bb7",     4),
+        ("BLD_UTILIZATION_RATIO_OFFSET",      0x16452C, "418986",     4),
+        ("VEH_RAIL_BLOCK_PREV_OFFSET",        0x23F3FA, "48899a",     4),
+        ("VEH_RAIL_BLOCK_CUR_OFFSET",         0x6E4D50, "488b8b",     4),
+        ("VEH_RAIL_BLOCK_FLOAT_OFFSET",       0x23F401, "c782",       4),
+        ("VEH_RAIL_BLOCK_FLAG_OFFSET",        0x23F425, "389a",       4),
+        ("RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF",    0x23E231, "4c2b81",     4),
+        ("RAIL_BLOCK_SUBBLOCKS_END_OFF",      0x23E227, "4c8b81",     4),
+        ("RAIL_SUBBLOCK_STRIDE",              0x23F260, "4969f8",     4),
+        ("RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF",  0x23F3C8, "492b81",     4),
+        ("RAIL_SUBBLOCK_VEH_REFS_END_OFF",    0x23F3C1, "498b81",     4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

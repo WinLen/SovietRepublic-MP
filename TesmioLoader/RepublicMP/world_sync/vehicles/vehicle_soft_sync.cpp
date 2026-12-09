@@ -82,18 +82,31 @@ struct VehicleSoftSyncBldBatch {
     VehicleSoftSyncBldEntry entries[SOFT_SYNC_BLD_BATCH_MAX];
 };
 
+struct VehicleSoftSyncBldRolloverEntry {
+    float utilRatio; // BLD_UTILIZATION_RATIO_OFFSET (+0xDE0)
+    float prodTimer; // BLD_PRODUCED_TIMER_OFFSET (+0xDE8)
+};
+
+struct VehicleSoftSyncBldRolloverBatch {
+    unsigned magic; // 0x42524C56 ('BRLV')
+    unsigned count;
+    VehicleSoftSyncBldRolloverEntry entries[SOFT_SYNC_BLD_BATCH_MAX];
+};
+
 struct VehicleSoftSyncMsg {
     unsigned count;
     VehicleSoftSyncEntry entries[SOFT_SYNC_BATCH_MAX];
 };
 #pragma pack(pop)
 
-static_assert(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch) <= LS_MAX_PAYLOAD,
+static_assert(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch) <= LS_MAX_PAYLOAD,
               "SoftSync wire packet must fit in LS_MAX_PAYLOAD");
 
 #define VSS_TREASURY_MAGIC 0x54525359u
 #define VSS_BLD_STORAGE_MAGIC 0x42535447u
+#define VSS_BLD_ROLLOVER_MAGIC 0x42524C56u
 #define VSS_ENTRY_FLAG_EXACT_CARGO 1u
+#define BLD_PRODUCED_TIMER_OFFSET (BLD_PRODUCED_OFFSET + 4)
 
 static const unsigned kVehicleNodeOffsets[6] = { 0xD98, 0xE54, 0xF10, 0xFCC, 0x10B8, VEH_SIXTH_NODE_OFFSET };
 
@@ -105,6 +118,8 @@ struct SoftSyncHostSweepState {
     int maxPerTick;
     int ticks;
     bool hitCap;
+    unsigned bldSent;
+    unsigned vehSent;
     size_t bldRemaining;
     size_t conRemaining;
     size_t vehPass1Remaining;
@@ -125,6 +140,8 @@ static unsigned g_healSamplesInWindow = 0;
 static ULONGLONG g_lastHealSampleMs = 0;
 static SoftSyncHostSweepState g_hostSweep = {};
 static VehicleSoftSyncDiagStats g_vssDiag = {};
+static unsigned g_lastSweepBldSent = 0;
+static unsigned g_lastSweepVehSent = 0;
 
 void VehicleSoftSync_Bind(const TsmHost* host)
 {
@@ -147,6 +164,18 @@ void VehicleSoftSync_Reset()
     g_lastHealSampleMs = 0;
     memset(&g_hostSweep, 0, sizeof(g_hostSweep));
     memset(&g_vssDiag, 0, sizeof(g_vssDiag));
+    g_lastSweepBldSent = 0;
+    g_lastSweepVehSent = 0;
+}
+
+unsigned VehicleSoftSync_LastSweepBldSentForTest()
+{
+    return g_lastSweepBldSent;
+}
+
+unsigned VehicleSoftSync_LastSweepVehSentForTest()
+{
+    return g_lastSweepVehSent;
 }
 
 void VehicleSoftSync_GetDiagStats(VehicleSoftSyncDiagStats* out)
@@ -421,7 +450,8 @@ static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEn
     return ok;
 }
 
-static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoftSyncBldEntry& out)
+static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoftSyncBldEntry& out,
+                             VehicleSoftSyncBldRolloverEntry* outRoll = nullptr, bool skipEmpty = true)
 {
     bool ok = false;
     __try {
@@ -433,7 +463,7 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
         if (sBeg && sEnd >= sBeg && (sEnd - sBeg) % BLD_STORAGE_SLOT_SIZE == 0) {
             ns = (size_t)((sEnd - sBeg) / BLD_STORAGE_SLOT_SIZE);
         }
-        if (ns == 0 && produced == 0.0f && progress >= 0.9999f) return false;
+        if (skipEmpty && ns == 0 && produced == 0.0f && progress >= 0.9999f) return false;
         if (ns > SOFT_SYNC_BLD_SLOTS_MAX) ns = SOFT_SYNC_BLD_SLOTS_MAX;
 
         memset(&out, 0, sizeof(out));
@@ -443,6 +473,10 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
         out.produced = produced;
         out.slotCount = (unsigned char)ns;
         out.reserved = list;
+        if (outRoll) {
+            outRoll->utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
+            outRoll->prodTimer = *(const float*)(b + BLD_PRODUCED_TIMER_OFFSET);
+        }
         for (size_t s = 0; s < ns; s++) {
             BYTE* slot = sBeg + s * BLD_STORAGE_SLOT_SIZE;
             BYTE* eBeg = *(BYTE**)slot;
@@ -466,6 +500,7 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
 
 static size_t ScanSoftSyncBuildingList(BYTE* const* begin, BYTE* const* end, unsigned char listKind,
                                        size_t& cursor, VehicleSoftSyncBldBatch& bldBatch,
+                                       VehicleSoftSyncBldRolloverBatch* rollBatch,
                                        unsigned maxTotal, size_t maxScanLimit)
 {
     if (!begin || end <= begin || bldBatch.count >= maxTotal) return 0;
@@ -481,16 +516,19 @@ static size_t ScanSoftSyncBuildingList(BYTE* const* begin, BYTE* const* end, uns
         cursor = (idx + 1) % total;
         BYTE* b = begin[idx];
         if (!b) continue;
-        if (FillBldEntrySafe(b, (int)idx, listKind, bldBatch.entries[bldBatch.count])) {
+        VehicleSoftSyncBldRolloverEntry* rollPtr = rollBatch ? &rollBatch->entries[bldBatch.count] : nullptr;
+        if (FillBldEntrySafe(b, (int)idx, listKind, bldBatch.entries[bldBatch.count], rollPtr, true)) {
             bldBatch.count++;
         }
     }
     return scanned;
 }
 
-static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bldBatch, bool immediate)
+static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bldBatch,
+                                     VehicleSoftSyncBldRolloverBatch* rollBatch, bool immediate)
 {
     memset(&bldBatch, 0, sizeof(bldBatch));
+    if (rollBatch) memset(rollBatch, 0, sizeof(*rollBatch));
     if (!w) return;
 
     BYTE* const* beginCon = *(BYTE* const* const*)(w + WORLD_CONSTRUCTIONS_OFFSET);
@@ -511,7 +549,7 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
 
     size_t conScanned = (conCap > 0u && conLimit > 0u)
         ? ScanSoftSyncBuildingList(beginCon, endCon, 1, g_conRollingCursor,
-                                   bldBatch, conCap, conLimit)
+                                   bldBatch, rollBatch, conCap, conLimit)
         : 0;
     if (boundedSweep) {
         g_hostSweep.conRemaining = (conLimit > conScanned) ? (conLimit - conScanned) : 0u;
@@ -519,7 +557,7 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
 
     if (bldLimit > 0u) {
         size_t bldScanned = ScanSoftSyncBuildingList(beginBld, endBld, 0, g_bldRollingCursor,
-                                                     bldBatch, maxTotal, bldLimit);
+                                                     bldBatch, rollBatch, maxTotal, bldLimit);
         if (boundedSweep) {
             g_hostSweep.bldRemaining = (bldLimit > bldScanned) ? (bldLimit - bldScanned) : 0u;
         }
@@ -528,12 +566,18 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
     size_t conExtraLimit = boundedSweep ? g_hostSweep.conRemaining : (totalCon > conScanned ? totalCon - conScanned : 0u);
     if (bldBatch.count < maxTotal && conExtraLimit > 0u) {
         size_t conScanned2 = ScanSoftSyncBuildingList(beginCon, endCon, 1, g_conRollingCursor,
-                                                      bldBatch, maxTotal, conExtraLimit);
+                                                      bldBatch, rollBatch, maxTotal, conExtraLimit);
         if (boundedSweep) {
             g_hostSweep.conRemaining = (g_hostSweep.conRemaining > conScanned2) ? (g_hostSweep.conRemaining - conScanned2) : 0u;
         }
     }
-    if (bldBatch.count > 0) bldBatch.magic = VSS_BLD_STORAGE_MAGIC;
+    if (bldBatch.count > 0) {
+        bldBatch.magic = VSS_BLD_STORAGE_MAGIC;
+        if (rollBatch) {
+            rollBatch->magic = VSS_BLD_ROLLOVER_MAGIC;
+            rollBatch->count = bldBatch.count;
+        }
+    }
 }
 
 static void CaptureSoftSyncTreasury(const BYTE* w, VehicleSoftSyncTreasury& tr)
@@ -562,16 +606,18 @@ static bool IsActiveConstructionOrWorkerVehicle(const BYTE* v, const BYTE* effBl
 }
 
 static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
-                       VehicleSoftSyncBldBatch& bldBatch, bool immediate, bool exactCargo)
+                       VehicleSoftSyncBldBatch& bldBatch, VehicleSoftSyncBldRolloverBatch* rollBatch,
+                       bool immediate, bool exactCargo)
 {
     msg.count = 0;
     memset(&tr, 0, sizeof(tr));
     memset(&bldBatch, 0, sizeof(bldBatch));
+    if (rollBatch) memset(rollBatch, 0, sizeof(*rollBatch));
     DiagLog_BeginSafeSeh();
     __try {
         BYTE* w = g_exeBase + WORLD_RVA;
         CaptureSoftSyncTreasury(w, tr);
-        CaptureSoftSyncBuildings(w, bldBatch, immediate);
+        CaptureSoftSyncBuildings(w, bldBatch, rollBatch, immediate);
         BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
         if (begin && end > begin) {
@@ -647,7 +693,8 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
 }
 
 static size_t PackSoftSyncWire(const VehicleSoftSyncMsg& msg, const VehicleSoftSyncTreasury& tr,
-                               const VehicleSoftSyncBldBatch& bldBatch, BYTE* wireBuf)
+                               const VehicleSoftSyncBldBatch& bldBatch,
+                               const VehicleSoftSyncBldRolloverBatch* rollBatch, BYTE* wireBuf)
 {
     size_t wireBytes = sizeof(unsigned) + msg.count * sizeof(VehicleSoftSyncEntry);
     memcpy(wireBuf, &msg, wireBytes);
@@ -659,6 +706,11 @@ static size_t PackSoftSyncWire(const VehicleSoftSyncMsg& msg, const VehicleSoftS
         size_t bldBytes = sizeof(unsigned) * 2 + bldBatch.count * sizeof(VehicleSoftSyncBldEntry);
         memcpy(wireBuf + wireBytes, &bldBatch, bldBytes);
         wireBytes += bldBytes;
+        if (rollBatch && rollBatch->magic == VSS_BLD_ROLLOVER_MAGIC && rollBatch->count == bldBatch.count) {
+            size_t rollBytes = sizeof(unsigned) * 2 + rollBatch->count * sizeof(VehicleSoftSyncBldRolloverEntry);
+            memcpy(wireBuf + wireBytes, rollBatch, rollBytes);
+            wireBytes += rollBytes;
+        }
     }
     return wireBytes;
 }
@@ -670,9 +722,11 @@ static bool BuildWirePacketForTest(void* outBuf, size_t maxBytes, size_t* outSiz
     VehicleSoftSyncMsg msg = {};
     VehicleSoftSyncTreasury tr = {};
     std::unique_ptr<VehicleSoftSyncBldBatch> bldBatch(new VehicleSoftSyncBldBatch());
-    if (!BuildBatch(msg, tr, *bldBatch, immediate, exactCargo)) return false;
-    std::vector<BYTE> wireBuf(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch));
-    size_t wireBytes = PackSoftSyncWire(msg, tr, *bldBatch, wireBuf.data());
+    std::unique_ptr<VehicleSoftSyncBldRolloverBatch> rollBatch(new VehicleSoftSyncBldRolloverBatch());
+    if (!BuildBatch(msg, tr, *bldBatch, rollBatch.get(), immediate, exactCargo)) return false;
+    std::vector<BYTE> wireBuf(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) +
+                              sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch));
+    size_t wireBytes = PackSoftSyncWire(msg, tr, *bldBatch, rollBatch.get(), wireBuf.data());
     if (wireBytes == 0 || wireBytes > maxBytes) return false;
     memcpy(outBuf, wireBuf.data(), wireBytes);
     if (outSize) *outSize = wireBytes;
@@ -724,12 +778,15 @@ static void EmitHostSweepDoneIfFinished()
     g_vssDiag.lastSweepPerTick = g_hostSweep.maxPerTick;
     g_vssDiag.lastSweepTicks = g_hostSweep.ticks;
     g_vssDiag.lastSweepHitCap = g_hostSweep.hitCap;
+    g_lastSweepBldSent = g_hostSweep.bldSent;
+    g_lastSweepVehSent = g_hostSweep.vehSent;
     if (H && H->log) {
-        Logf("republicmp  [SOFT_SYNC] sweep_done blds=%u vehs=%u batches=%d perTick=%d ticks=%d bldUpdated=%llu vehUpdated=%llu hitCap=%d",
+        Logf("republicmp  [SOFT_SYNC] sweep_done blds=%u vehs=%u batches=%d perTick=%d ticks=%d bldUpdated=%llu vehUpdated=%llu hitCap=%d bldSent=%u vehSent=%u",
              g_hostSweep.blds, g_hostSweep.vehs, g_hostSweep.sentBatches,
              g_hostSweep.maxPerTick, g_hostSweep.ticks,
              g_vssDiag.bldUpdated, g_vssDiag.vehUpdated,
-             g_hostSweep.hitCap ? 1 : 0);
+             g_hostSweep.hitCap ? 1 : 0,
+             g_hostSweep.bldSent, g_hostSweep.vehSent);
     }
     memset(&g_hostSweep, 0, sizeof(g_hostSweep));
 }
@@ -786,8 +843,8 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
     if (g_immediateSweepLeft > 0 && (fastSweep || (tick % 2) == 0)) {
         immediate = true;
         batchesThisTick = 1;
-        if (sweepBatches > 80) {
-            batchesThisTick = (sweepBatches + 39) / 40;
+        if (fastSweep && sweepBatches > 20) {
+            batchesThisTick = (sweepBatches > 80) ? ((sweepBatches + 39) / 40) : ((sweepBatches + 15) / 16);
             if (batchesThisTick < 2) batchesThisTick = 2;
             if (batchesThisTick > 4) batchesThisTick = 4;
         }
@@ -812,7 +869,9 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
     std::unique_ptr<VehicleSoftSyncMsg> msg(new VehicleSoftSyncMsg());
     std::unique_ptr<VehicleSoftSyncTreasury> tr(new VehicleSoftSyncTreasury());
     std::unique_ptr<VehicleSoftSyncBldBatch> bldBatch(new VehicleSoftSyncBldBatch());
-    std::vector<BYTE> wireBuf(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch));
+    std::unique_ptr<VehicleSoftSyncBldRolloverBatch> rollBatch(new VehicleSoftSyncBldRolloverBatch());
+    std::vector<BYTE> wireBuf(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) +
+                              sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch));
     for (int bi = 0; bi < batchesThisTick; ++bi) {
         if (immediate) {
             if (g_immediateSweepLeft <= 0) break;
@@ -821,7 +880,8 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
         memset(msg.get(), 0, sizeof(VehicleSoftSyncMsg));
         memset(tr.get(), 0, sizeof(VehicleSoftSyncTreasury));
         memset(bldBatch.get(), 0, sizeof(VehicleSoftSyncBldBatch));
-        if (!BuildBatch(*msg, *tr, *bldBatch, immediate, immediate)) {
+        memset(rollBatch.get(), 0, sizeof(VehicleSoftSyncBldRolloverBatch));
+        if (!BuildBatch(*msg, *tr, *bldBatch, rollBatch.get(), immediate, immediate)) {
             if (immediate) g_immediateSweepLeft = 0;
             break;
         }
@@ -829,8 +889,10 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
         g_vssDiag.batchesSent++;
         if (immediate && g_hostSweep.active) {
             ++g_hostSweep.sentBatches;
+            g_hostSweep.bldSent += bldBatch->count;
+            g_hostSweep.vehSent += msg->count;
         }
-        size_t wireBytes = PackSoftSyncWire(*msg, *tr, *bldBatch, wireBuf.data());
+        size_t wireBytes = PackSoftSyncWire(*msg, *tr, *bldBatch, rollBatch.get(), wireBuf.data());
         Commands_Submit(LS_CMD_VEHICLE_SOFT_SYNC, wireBuf.data(), wireBytes);
         if (immediate && g_hostSweep.active &&
             g_hostSweep.bldRemaining == 0 && g_hostSweep.conRemaining == 0 &&
@@ -842,51 +904,178 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
     EmitHostSweepDoneIfFinished();
 }
 
-void VehicleSoftSync_RefreshCommandTreasury(void* data, size_t size)
-{
-    if (!data || size < sizeof(unsigned) + sizeof(VehicleSoftSyncTreasury) || !g_exeBase) return;
-    const VehicleSoftSyncMsg* msg = (const VehicleSoftSyncMsg*)data;
-    if (msg->count > SOFT_SYNC_BATCH_MAX) return;
-    size_t baseBytes = sizeof(unsigned) + msg->count * sizeof(VehicleSoftSyncEntry);
-    if (size < baseBytes + sizeof(VehicleSoftSyncTreasury)) return;
-    if (*(const unsigned*)((const BYTE*)data + baseBytes) != VSS_TREASURY_MAGIC) return;
+struct ParsedSoftSyncPacket {
+    VehicleSoftSyncMsg* msg;
+    VehicleSoftSyncTreasury* treasury;
+    VehicleSoftSyncBldBatch* bldBatch;
+    VehicleSoftSyncBldRolloverBatch* rollBatch;
+};
 
-    DiagLog_BeginSafeSeh();
-    __try {
-        VehicleSoftSyncTreasury tr = {};
-        CaptureSoftSyncTreasury(g_exeBase + WORLD_RVA, tr);
-        if (tr.magic == VSS_TREASURY_MAGIC) {
-            memcpy((BYTE*)data + baseBytes, &tr, sizeof(tr));
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+static bool ParseSoftSyncPacketMutable(BYTE* data, size_t size, ParsedSoftSyncPacket* out)
+{
+    if (!data || !out || size < sizeof(unsigned)) return false;
+    memset(out, 0, sizeof(*out));
+    VehicleSoftSyncMsg* msg = (VehicleSoftSyncMsg*)data;
+    if (msg->count > SOFT_SYNC_BATCH_MAX) return false;
+    size_t offset = sizeof(unsigned) + msg->count * sizeof(VehicleSoftSyncEntry);
+    if (size < offset) return false;
+    out->msg = msg;
+
+    if (offset + sizeof(VehicleSoftSyncTreasury) <= size &&
+        *(const unsigned*)(data + offset) == VSS_TREASURY_MAGIC) {
+        out->treasury = (VehicleSoftSyncTreasury*)(data + offset);
+        offset += sizeof(VehicleSoftSyncTreasury);
     }
-    DiagLog_EndSafeSeh();
+    if (offset + sizeof(unsigned) * 2 <= size &&
+        *(const unsigned*)(data + offset) == VSS_BLD_STORAGE_MAGIC) {
+        VehicleSoftSyncBldBatch* bb = (VehicleSoftSyncBldBatch*)(data + offset);
+        if (bb->count == 0 || bb->count > SOFT_SYNC_BLD_BATCH_MAX) return false;
+        size_t bldBytes = sizeof(unsigned) * 2 + bb->count * sizeof(VehicleSoftSyncBldEntry);
+        if (offset + bldBytes > size) return false;
+        out->bldBatch = bb;
+        offset += bldBytes;
+        if (offset + sizeof(unsigned) * 2 <= size &&
+            *(const unsigned*)(data + offset) == VSS_BLD_ROLLOVER_MAGIC) {
+            VehicleSoftSyncBldRolloverBatch* rb = (VehicleSoftSyncBldRolloverBatch*)(data + offset);
+            if (rb->count != bb->count || rb->count > SOFT_SYNC_BLD_BATCH_MAX) return false;
+            size_t rollBytes = sizeof(unsigned) * 2 + rb->count * sizeof(VehicleSoftSyncBldRolloverEntry);
+            if (offset + rollBytes != size) return false;
+            out->rollBatch = rb;
+            offset += rollBytes;
+        }
+    }
+    if (offset != size) return false;
+    return msg->count > 0 || out->treasury != nullptr || out->bldBatch != nullptr;
 }
 
-static BYTE* FindVehicle(BYTE** begin, size_t total, int place, unsigned vehicleId)
+static BYTE* FindVehicle(BYTE** begin, size_t total, int place, unsigned vehicleId, int* outPlace = nullptr)
 {
     if (place >= 0 && (size_t)place < total) {
         BYTE* v = begin[place];
-        if (v && *(unsigned*)(v + VEH_ID_OFFSET) == vehicleId) return v;
+        if (v && *(unsigned*)(v + VEH_ID_OFFSET) == vehicleId) {
+            if (outPlace) *outPlace = place;
+            return v;
+        }
     }
     for (size_t i = 0; i < total; i++) {
         BYTE* v = begin[i];
-        if (v && *(unsigned*)(v + VEH_ID_OFFSET) == vehicleId) return v;
+        if (v && *(unsigned*)(v + VEH_ID_OFFSET) == vehicleId) {
+            if (outPlace) *outPlace = (int)i;
+            return v;
+        }
     }
     return nullptr;
 }
 
-static BYTE* FindBuilding(BYTE** begin, size_t total, int place, int bldId)
+static BYTE* FindBuilding(BYTE** begin, size_t total, int place, int bldId, int* outPlace = nullptr)
 {
     if (place >= 0 && (size_t)place < total) {
         BYTE* b = begin[place];
-        if (b && *(int*)b == bldId) return b;
+        if (b && *(int*)b == bldId) {
+            if (outPlace) *outPlace = place;
+            return b;
+        }
     }
     for (size_t i = 0; i < total; i++) {
         BYTE* b = begin[i];
-        if (b && *(int*)b == bldId) return b;
+        if (b && *(int*)b == bldId) {
+            if (outPlace) *outPlace = (int)i;
+            return b;
+        }
     }
     return nullptr;
+}
+
+static void RefreshVehicleBatchAtBoundary(const BYTE* w, VehicleSoftSyncMsg* msg)
+{
+    if (!w || !msg || msg->count == 0) return;
+    BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
+    BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
+    if (!begin || end <= begin) return;
+    size_t total = (size_t)(end - begin);
+    if (total > MAX_VEHICLES_SCAN) return;
+
+    for (unsigned i = 0; i < msg->count; ++i) {
+        VehicleSoftSyncEntry& e = msg->entries[i];
+        if (e.vehicleId == 0xFFFFFFFFu) continue;
+        int resolvedPlace = e.place;
+        BYTE* v = FindVehicle(begin, total, e.place, e.vehicleId, &resolvedPlace);
+        if (!v || IsVehicleInSpaceFlight(w, v)) {
+            e.vehicleId = 0xFFFFFFFFu;
+            e.place = -1;
+            continue;
+        }
+        const bool exactCargo = (e.flags & VSS_ENTRY_FLAG_EXACT_CARGO) != 0;
+        if (!FillEntrySafe(v, resolvedPlace, exactCargo, e)) {
+            e.vehicleId = 0xFFFFFFFFu;
+            e.place = -1;
+        }
+    }
+}
+
+static void RefreshBuildingBatchAtBoundary(const BYTE* w, VehicleSoftSyncBldBatch* bldBatch,
+                                           VehicleSoftSyncBldRolloverBatch* rollBatch)
+{
+    if (!w || !bldBatch || bldBatch->count == 0) return;
+    BYTE** beginBld = *(BYTE***)(w + WORLD_BUILDINGS_OFFSET);
+    BYTE** endBld = *(BYTE***)(w + WORLD_BUILDINGS_OFFSET + 8);
+    size_t totalBld = (beginBld && endBld > beginBld) ? (size_t)(endBld - beginBld) : 0;
+    if (totalBld > MAX_BUILDINGS_SCAN) totalBld = 0;
+
+    BYTE** beginCon = *(BYTE***)(w + WORLD_CONSTRUCTIONS_OFFSET);
+    BYTE** endCon = *(BYTE***)(w + WORLD_CONSTRUCTIONS_OFFSET + 8);
+    size_t totalCon = (beginCon && endCon > beginCon) ? (size_t)(endCon - beginCon) : 0;
+    if (totalCon > MAX_BUILDINGS_SCAN) totalCon = 0;
+
+    for (unsigned i = 0; i < bldBatch->count; ++i) {
+        VehicleSoftSyncBldEntry& e = bldBatch->entries[i];
+        if (e.bldId < 0) continue;
+        int resolvedPlace = e.place;
+        unsigned char listKind = e.reserved;
+        BYTE* b = nullptr;
+        if (listKind == 1) {
+            if (beginCon && totalCon > 0) b = FindBuilding(beginCon, totalCon, e.place, e.bldId, &resolvedPlace);
+            if (!b && beginBld && totalBld > 0) {
+                b = FindBuilding(beginBld, totalBld, e.place, e.bldId, &resolvedPlace);
+                if (b) listKind = 0;
+            }
+        } else {
+            if (beginBld && totalBld > 0) b = FindBuilding(beginBld, totalBld, e.place, e.bldId, &resolvedPlace);
+            if (!b && beginCon && totalCon > 0) {
+                b = FindBuilding(beginCon, totalCon, e.place, e.bldId, &resolvedPlace);
+                if (b) listKind = 1;
+            }
+        }
+        VehicleSoftSyncBldRolloverEntry* rollEntry =
+            (rollBatch && i < rollBatch->count) ? &rollBatch->entries[i] : nullptr;
+        if (!b || !FillBldEntrySafe(b, resolvedPlace, listKind, e, rollEntry, false)) {
+            e.bldId = -1;
+            e.place = -1;
+        }
+    }
+}
+
+void VehicleSoftSync_RefreshCommandTreasury(void* data, size_t size)
+{
+    if (!data || !g_exeBase) return;
+    ParsedSoftSyncPacket parsed = {};
+    if (!ParseSoftSyncPacketMutable((BYTE*)data, size, &parsed)) return;
+
+    DiagLog_BeginSafeSeh();
+    __try {
+        const BYTE* w = g_exeBase + WORLD_RVA;
+        if (parsed.treasury) {
+            VehicleSoftSyncTreasury tr = {};
+            CaptureSoftSyncTreasury(w, tr);
+            if (tr.magic == VSS_TREASURY_MAGIC) {
+                *parsed.treasury = tr;
+            }
+        }
+        RefreshVehicleBatchAtBoundary(w, parsed.msg);
+        RefreshBuildingBatchAtBoundary(w, parsed.bldBatch, parsed.rollBatch);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
 }
 
 static bool ApplySoftSyncTreasury(BYTE* w, const BYTE* trPtr)
@@ -1022,7 +1211,8 @@ static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
     }
 }
 
-static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCount)
+static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCount,
+                                   const VehicleSoftSyncBldRolloverBatch* rollBatch)
 {
     BYTE** beginBld = *(BYTE***)(w + WORLD_BUILDINGS_OFFSET);
     BYTE** endBld   = *(BYTE***)(w + WORLD_BUILDINGS_OFFSET + 8);
@@ -1039,6 +1229,7 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
     const VehicleSoftSyncBldEntry* entries = (const VehicleSoftSyncBldEntry*)(bldPtr + sizeof(unsigned) * 2);
     for (unsigned i = 0; i < bldCount; i++) {
         const VehicleSoftSyncBldEntry& e = entries[i];
+        if (e.bldId < 0) continue;
         BYTE* b = nullptr;
         if (e.reserved == 1) {
             if (beginCon && totalCon > 0) b = FindBuilding(beginCon, totalCon, e.place, e.bldId);
@@ -1057,6 +1248,15 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
                                  (!isfinite(prevProd) || fabsf(prevProd - e.produced) > 1e-4f);
         if (isfinite(e.progress)) *(float*)(b + BLD_PROGRESS_OFFSET) = e.progress;
         if (isfinite(e.produced)) *(float*)(b + BLD_PRODUCED_OFFSET) = e.produced;
+        if (rollBatch && i < rollBatch->count) {
+            const VehicleSoftSyncBldRolloverEntry& re = rollBatch->entries[i];
+            if (isfinite(re.utilRatio) && re.utilRatio >= 0.0f) {
+                *(float*)(b + BLD_UTILIZATION_RATIO_OFFSET) = re.utilRatio;
+            }
+            if (isfinite(re.prodTimer) && re.prodTimer >= 0.0f) {
+                *(float*)(b + BLD_PRODUCED_TIMER_OFFSET) = re.prodTimer;
+            }
+        }
 
         bool storChanged = false;
         BYTE* sBeg = *(BYTE**)(b + BLD_STORAGE_OFFSET);
@@ -1331,45 +1531,17 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
     if (vehChanged) g_vssDiag.vehUpdated++;
 }
 
-static bool ParseSoftSyncTrailers(const BYTE* data, size_t size, size_t baseBytes,
-                                  const BYTE** outTrPtr, const BYTE** outBldPtr, unsigned* outBldCount)
-{
-    *outTrPtr = nullptr;
-    *outBldPtr = nullptr;
-    *outBldCount = 0;
-    size_t offset = baseBytes;
-    if (offset + sizeof(VehicleSoftSyncTreasury) <= size &&
-        *(const unsigned*)(data + offset) == VSS_TREASURY_MAGIC) {
-        *outTrPtr = data + offset;
-        offset += sizeof(VehicleSoftSyncTreasury);
-    }
-    if (offset + sizeof(unsigned) * 2 <= size &&
-        *(const unsigned*)(data + offset) == VSS_BLD_STORAGE_MAGIC) {
-        unsigned bldCount = *(const unsigned*)(data + offset + 4);
-        if (bldCount == 0 || bldCount > SOFT_SYNC_BLD_BATCH_MAX) return false;
-        size_t bldBytes = sizeof(unsigned) * 2 + bldCount * sizeof(VehicleSoftSyncBldEntry);
-        if (offset + bldBytes != size) return false;
-        *outBldPtr = data + offset;
-        *outBldCount = bldCount;
-        offset += bldBytes;
-    }
-    return offset == size;
-}
-
 bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
 {
-    if (!data || size < sizeof(unsigned)) return false;
-    const VehicleSoftSyncMsg* msg = (const VehicleSoftSyncMsg*)data;
-    if (msg->count > SOFT_SYNC_BATCH_MAX) return false;
-    size_t baseBytes = sizeof(unsigned) + msg->count * sizeof(VehicleSoftSyncEntry);
-    if (size < baseBytes) return false;
-
-    const BYTE* trPtr = nullptr;
-    const BYTE* bldPtr = nullptr;
-    unsigned bldCount = 0;
-    if (!ParseSoftSyncTrailers((const BYTE*)data, size, baseBytes, &trPtr, &bldPtr, &bldCount))
+    if (!data) return false;
+    ParsedSoftSyncPacket parsed = {};
+    if (!ParseSoftSyncPacketMutable(const_cast<BYTE*>((const BYTE*)data), size, &parsed)) {
         return false;
-    if (msg->count == 0 && !trPtr && !bldPtr) return false;
+    }
+    const VehicleSoftSyncMsg* msg = parsed.msg;
+    const BYTE* trPtr = (const BYTE*)parsed.treasury;
+    const BYTE* bldPtr = (const BYTE*)parsed.bldBatch;
+    const unsigned bldCount = parsed.bldBatch ? parsed.bldBatch->count : 0u;
     if (LockstepNet_IsHost()) return true;
 
     bool ok = false;
@@ -1378,16 +1550,17 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
         BYTE* w = g_exeBase + WORLD_RVA;
         if (trPtr && ApplySoftSyncTreasury(w, trPtr))
             ok = true;
-        if (bldPtr && ApplySoftSyncBuildings(w, bldPtr, bldCount))
+        if (bldPtr && ApplySoftSyncBuildings(w, bldPtr, bldCount, parsed.rollBatch))
             ok = true;
         BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
-        if (msg->count > 0 && begin && end > begin) {
+        if (msg && msg->count > 0 && begin && end > begin) {
             size_t total = (size_t)(end - begin);
             if (total <= MAX_VEHICLES_SCAN) {
                 float batchMaxDriftSq = 0.0f;
                 for (unsigned i = 0; i < msg->count; i++) {
                     const VehicleSoftSyncEntry& e = msg->entries[i];
+                    if (e.vehicleId == 0xFFFFFFFFu) continue;
                     BYTE* v = FindVehicle(begin, total, e.place, e.vehicleId);
                     if (v) SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq);
                 }

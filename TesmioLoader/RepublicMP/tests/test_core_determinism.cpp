@@ -8101,3 +8101,61 @@ bool Test_V1822_CrashFixes()
 
     return true;
 }
+
+namespace {
+
+struct V1823LoadScopeTracker {
+    bool inLoadSawLoading;
+    bool inLoadSawLoadCall;
+    bool inLoadSawScreenActive;
+    bool afterLoadBeforeStopSawLoading;
+    bool afterLoadBeforeStopSawLoadCall;
+    bool afterLoadBeforeStopSawScreenActive;
+};
+
+static V1823LoadScopeTracker g_v1823LoadScope = {};
+
+static void V1823MockLoadWorldBody()
+{
+    g_v1823LoadScope.inLoadSawLoading = Determinism_WorldLoading();
+    g_v1823LoadScope.inLoadSawLoadCall = Determinism_InLoadWorldCall();
+    g_v1823LoadScope.inLoadSawScreenActive = Determinism_IsLoadingScreenActiveForTest();
+}
+
+static void V1823AfterLoadBeforeStopScreen()
+{
+    g_v1823LoadScope.afterLoadBeforeStopSawLoading = Determinism_WorldLoading();
+    g_v1823LoadScope.afterLoadBeforeStopSawLoadCall = Determinism_InLoadWorldCall();
+    g_v1823LoadScope.afterLoadBeforeStopSawScreenActive = Determinism_IsLoadingScreenActiveForTest();
+}
+
+} // namespace
+
+bool Test_V1823_LoadingScreenPostLoadRaceGuard()
+{
+    printf("    [V1823-2b: C3DDLL64 post-load render-sync race guard (StartLoadingScreen..StopLoadingScreen)] ...\n");
+    fflush(stdout);
+
+    ResetMockWorldMemory();
+    Determinism_Bind(&g_mockHost);
+    Determinism_SetSessionLoadPendingForTest(false);
+    TEST_CHECK(!Determinism_IsLoadingScreenActiveForTest());
+    TEST_CHECK(!Determinism_WorldLoading());
+
+    g_v1823LoadScope = {};
+    Determinism_RunLoadingScreenScopeForTest(&V1823MockLoadWorldBody, &V1823AfterLoadBeforeStopScreen);
+
+    TEST_CHECK(g_v1823LoadScope.inLoadSawLoading);
+    TEST_CHECK(g_v1823LoadScope.inLoadSawLoadCall);
+    TEST_CHECK(g_v1823LoadScope.inLoadSawScreenActive);
+
+    // Crucial post-load window (after HookedLoadWorld returned, before StopLoadingScreen joins 0x4D23B0):
+    TEST_CHECK(!g_v1823LoadScope.afterLoadBeforeStopSawLoadCall);
+    TEST_CHECK(g_v1823LoadScope.afterLoadBeforeStopSawScreenActive);
+    TEST_CHECK(g_v1823LoadScope.afterLoadBeforeStopSawLoading);
+
+    // After StopLoadingScreen returns, loading flags are cleared cleanly
+    TEST_CHECK(!Determinism_IsLoadingScreenActiveForTest());
+    TEST_CHECK(!Determinism_WorldLoading());
+    return true;
+}

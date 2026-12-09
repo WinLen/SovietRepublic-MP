@@ -5564,3 +5564,364 @@ bool Test_V1822_DlcRoadRollbackAndBaseAllowance()
     ResetMockWorldMemory();
     return true;
 }
+
+namespace {
+
+static std::vector<BYTE>* g_v1823UnregSubblockVec = nullptr;
+static BYTE* g_v1823UnregSubblockPtr = nullptr;
+static bool g_v1823StuckUnregisterCallback = false;
+
+static void MockEngineUnregisterVehFromSubblock(__int64 /*blk*/, __int64 veh)
+{
+    if (g_v1823StuckUnregisterCallback || !g_v1823UnregSubblockVec || !g_v1823UnregSubblockPtr) return;
+    const size_t n = g_v1823UnregSubblockVec->size() / 16u;
+    for (size_t i = 0; i < n; ++i) {
+        BYTE* slot = g_v1823UnregSubblockVec->data() + i * 16u;
+        if (*reinterpret_cast<__int64*>(slot) == veh) {
+            if (i + 1u < n) {
+                memmove(slot, slot + 16u, (n - 1u - i) * 16u);
+            }
+            const size_t newBytes = (n - 1u) * 16u;
+            *reinterpret_cast<BYTE**>(g_v1823UnregSubblockPtr + RAIL_SUBBLOCK_VEH_REFS_END_OFF) =
+                g_v1823UnregSubblockVec->data() + newBytes;
+            g_v1823UnregSubblockVec->resize(newBytes);
+            return;
+        }
+    }
+}
+
+struct V1823MockUpgradeGlobalsSnapshot {
+    bool captured;
+    int presetCurveMode;
+    float mgrCurve;
+    float mgrRelax;
+    float continuingY;
+    unsigned char snapA;
+    unsigned char snapB;
+    int hoverA0;
+    int hoverA4;
+    int hoverPortIdx;
+};
+
+static V1823MockUpgradeGlobalsSnapshot g_v1823UpgSnap = {};
+
+static void __fastcall V1823MockCaptureUpgradeFc040(__int64 mgr, float* /*start*/, unsigned __int64 /*p3*/,
+                                                    char /*fuzzy*/, int /*p5*/, unsigned __int64 /*existing*/, float* /*dir*/)
+{
+    if (!g_mockExeBuffer || !mgr) return;
+    const BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    g_v1823UpgSnap.captured = true;
+    g_v1823UpgSnap.presetCurveMode = *reinterpret_cast<const int*>(g_mockExeBuffer + 0xA32150u);
+    g_v1823UpgSnap.mgrCurve = *reinterpret_cast<const float*>(mgr + 0x48u);
+    g_v1823UpgSnap.mgrRelax = *reinterpret_cast<const float*>(mgr + 0x4Cu);
+    g_v1823UpgSnap.continuingY = *reinterpret_cast<const float*>(world + 0xFC0u);
+    g_v1823UpgSnap.snapA = world[0xF6F8u];
+    g_v1823UpgSnap.snapB = world[0xF708u];
+    g_v1823UpgSnap.hoverA0 = *reinterpret_cast<const int*>(g_mockExeBuffer + 0xA2E6A0u);
+    g_v1823UpgSnap.hoverA4 = *reinterpret_cast<const int*>(g_mockExeBuffer + 0xA2E6A4u);
+    g_v1823UpgSnap.hoverPortIdx = *reinterpret_cast<const int*>(g_mockExeBuffer + 0xA2E668u);
+}
+
+static void InitV1823MockRailVeh(std::vector<BYTE>& veh, __int64 curBlk, __int64 prevBlk)
+{
+    veh.assign(0x1500u, 0u);
+    *reinterpret_cast<__int64*>(veh.data() + VEH_RAIL_BLOCK_PREV_OFFSET) = prevBlk;
+    *reinterpret_cast<__int64*>(veh.data() + VEH_RAIL_BLOCK_CUR_OFFSET) = curBlk;
+    *reinterpret_cast<float*>(veh.data() + VEH_RAIL_BLOCK_FLOAT_OFFSET) = 42.0f;
+    veh[VEH_RAIL_BLOCK_FLAG_OFFSET] = 1u;
+}
+
+static void InitV1823MockSegment(std::vector<BYTE>& seg, std::vector<BYTE>& n0, std::vector<BYTE>& n1,
+                                 const float p0[3], const float p1[3], std::vector<RoadSyncPoint>& pts,
+                                 int typeId, int variant)
+{
+    n0.assign(0xE8u, 0u);
+    n1.assign(0xE8u, 0u);
+    memcpy(n0.data() + 4u, p0, 12u);
+    memcpy(n1.data() + 4u, p1, 12u);
+    seg.assign(0x200u, 0u);
+    *reinterpret_cast<RoadSyncPoint**>(seg.data() + 0x08u) = pts.empty() ? nullptr : pts.data();
+    *reinterpret_cast<RoadSyncPoint**>(seg.data() + 0x10u) = pts.empty() ? nullptr : (pts.data() + pts.size());
+    *reinterpret_cast<BYTE**>(seg.data() + 0x20u) = n0.data();
+    *reinterpret_cast<BYTE**>(seg.data() + 0x28u) = n1.data();
+    *reinterpret_cast<int*>(seg.data() + SEG_TYPE_OFFSET) = typeId;
+    *reinterpret_cast<int*>(seg.data() + 0x124u) = variant;
+}
+
+} // namespace
+
+static bool SubTest_V1823_RailBlockUnregisterAllDtorAndScrub()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    RoadSync_ResetRailBlockStatsForTest();
+
+    std::vector<BYTE> blk(0x200u, 0u);
+    std::vector<BYTE> otherBlk(0x200u, 0u);
+    const __int64 blkPtr = reinterpret_cast<__int64>(blk.data());
+    const __int64 otherPtr = reinterpret_cast<__int64>(otherBlk.data());
+
+    std::vector<BYTE> subblocks(2u * RAIL_SUBBLOCK_STRIDE, 0u);
+    *reinterpret_cast<BYTE**>(blk.data() + RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF) = subblocks.data();
+    *reinterpret_cast<BYTE**>(blk.data() + RAIL_BLOCK_SUBBLOCKS_END_OFF) = subblocks.data() + subblocks.size();
+    TEST_CHECK(RoadSync_ValidateRailBlockForTest(blkPtr));
+    TEST_CHECK(!RoadSync_ValidateRailBlockForTest(0));
+    TEST_CHECK(!RoadSync_ValidateRailBlockForTest(0x1000));
+
+    // Invalid subblock bounds/stride rejected cleanly
+    *reinterpret_cast<BYTE**>(otherBlk.data() + RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF) = subblocks.data();
+    *reinterpret_cast<BYTE**>(otherBlk.data() + RAIL_BLOCK_SUBBLOCKS_END_OFF) = subblocks.data() + 16u;
+    TEST_CHECK(!RoadSync_ValidateRailBlockForTest(otherPtr));
+
+    // 1. Subblock with 3 vehicles (simulates 0x23E210 i++ skip bug) + 1 orphan vehicle in worldVehs
+    std::vector<BYTE> v0, v1, v2, vOrphan, vUnrelated;
+    InitV1823MockRailVeh(v0, blkPtr, blkPtr);
+    InitV1823MockRailVeh(v1, blkPtr, otherPtr);
+    InitV1823MockRailVeh(v2, blkPtr, 0);
+    InitV1823MockRailVeh(vOrphan, blkPtr, 0);
+    InitV1823MockRailVeh(vUnrelated, otherPtr, otherPtr);
+
+    std::vector<BYTE> slotBuf(3u * 16u, 0u);
+    const __int64 subVehs[3] = {
+        reinterpret_cast<__int64>(v0.data()),
+        reinterpret_cast<__int64>(v1.data()),
+        reinterpret_cast<__int64>(v2.data()),
+    };
+    for (int i = 0; i < 3; ++i) {
+        *reinterpret_cast<__int64*>(slotBuf.data() + static_cast<size_t>(i) * 16u) = subVehs[i];
+    }
+    *reinterpret_cast<BYTE**>(subblocks.data() + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF) = slotBuf.data();
+    *reinterpret_cast<BYTE**>(subblocks.data() + RAIL_SUBBLOCK_VEH_REFS_END_OFF) = slotBuf.data() + slotBuf.size();
+
+    const __int64 worldVehs[5] = {
+        reinterpret_cast<__int64>(v0.data()),
+        reinterpret_cast<__int64>(v1.data()),
+        reinterpret_cast<__int64>(v2.data()),
+        reinterpret_cast<__int64>(vOrphan.data()),
+        reinterpret_cast<__int64>(vUnrelated.data()),
+    };
+
+    g_v1823UnregSubblockVec = &slotBuf;
+    g_v1823UnregSubblockPtr = subblocks.data();
+    g_v1823StuckUnregisterCallback = false;
+    TEST_CHECK(RoadSync_UnregisterAllRailBlockSafeForTest(blkPtr, worldVehs, 5u, &MockEngineUnregisterVehFromSubblock));
+    TEST_CHECK(slotBuf.empty());
+    for (const std::vector<BYTE>* pv : { &v0, &v1, &v2, &vOrphan }) {
+        TEST_CHECK(*reinterpret_cast<const __int64*>(pv->data() + VEH_RAIL_BLOCK_CUR_OFFSET) == 0);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(pv->data() + VEH_RAIL_BLOCK_FLOAT_OFFSET), -1.0f, 1e-5f);
+    }
+    TEST_CHECK(*reinterpret_cast<const __int64*>(v1.data() + VEH_RAIL_BLOCK_PREV_OFFSET) == otherPtr);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(vUnrelated.data() + VEH_RAIL_BLOCK_CUR_OFFSET) == otherPtr);
+
+    // 2. Stuck callback fallback (EraseSubblockSlotZero) drains subblock 1 without infinite loop
+    std::vector<BYTE> stuckVeh;
+    InitV1823MockRailVeh(stuckVeh, blkPtr, blkPtr);
+    std::vector<BYTE> stuckSlots(2u * 16u, 0u);
+    *reinterpret_cast<__int64*>(stuckSlots.data()) = reinterpret_cast<__int64>(stuckVeh.data());
+    *reinterpret_cast<__int64*>(stuckSlots.data() + 16u) = reinterpret_cast<__int64>(stuckVeh.data());
+    BYTE* sub1 = subblocks.data() + RAIL_SUBBLOCK_STRIDE;
+    *reinterpret_cast<BYTE**>(sub1 + RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF) = stuckSlots.data();
+    *reinterpret_cast<BYTE**>(sub1 + RAIL_SUBBLOCK_VEH_REFS_END_OFF) = stuckSlots.data() + stuckSlots.size();
+
+    g_v1823UnregSubblockVec = &stuckSlots;
+    g_v1823UnregSubblockPtr = sub1;
+    g_v1823StuckUnregisterCallback = true;
+    const __int64 stuckWorld[1] = { reinterpret_cast<__int64>(stuckVeh.data()) };
+    TEST_CHECK(RoadSync_UnregisterAllRailBlockSafeForTest(blkPtr, stuckWorld, 1u, &MockEngineUnregisterVehFromSubblock));
+    TEST_CHECK(*reinterpret_cast<const __int64*>(stuckVeh.data() + VEH_RAIL_BLOCK_CUR_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(stuckVeh.data() + VEH_RAIL_BLOCK_PREV_OFFSET) == 0);
+    g_v1823UnregSubblockVec = nullptr;
+    g_v1823UnregSubblockPtr = nullptr;
+    g_v1823StuckUnregisterCallback = false;
+
+    // 3. Invalid block skips subblock loop while still scrubbing dangling world vehicles
+    std::vector<BYTE> badBlk(0x200u, 0u);
+    const __int64 badPtr = reinterpret_cast<__int64>(badBlk.data());
+    *reinterpret_cast<BYTE**>(badBlk.data() + RAIL_BLOCK_SUBBLOCKS_BEGIN_OFF) = reinterpret_cast<BYTE*>(0x2000u);
+    *reinterpret_cast<BYTE**>(badBlk.data() + RAIL_BLOCK_SUBBLOCKS_END_OFF) = reinterpret_cast<BYTE*>(0x1000u);
+    std::vector<BYTE> vBadRef;
+    InitV1823MockRailVeh(vBadRef, badPtr, badPtr);
+    const __int64 badWorld[1] = { reinterpret_cast<__int64>(vBadRef.data()) };
+    TEST_CHECK(!RoadSync_UnregisterAllRailBlockSafeForTest(badPtr, badWorld, 1u, nullptr));
+    TEST_CHECK(*reinterpret_cast<const __int64*>(vBadRef.data() + VEH_RAIL_BLOCK_CUR_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(vBadRef.data() + VEH_RAIL_BLOCK_PREV_OFFSET) == 0);
+
+    // 4. Direct RAIL_BLOCK::~RAIL_BLOCK (0x2431F0) dtor scrub
+    InitV1823MockRailVeh(vOrphan, blkPtr, blkPtr);
+    const __int64 dtorWorld[1] = { reinterpret_cast<__int64>(vOrphan.data()) };
+    TEST_CHECK(RoadSync_ScrubRailBlockFromVehiclesForTest(blkPtr, dtorWorld, 1u));
+    TEST_CHECK(*reinterpret_cast<const __int64*>(vOrphan.data() + VEH_RAIL_BLOCK_CUR_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(vOrphan.data() + VEH_RAIL_BLOCK_PREV_OFFSET) == 0);
+
+    const RoadSyncRailBlockStats stats = RoadSync_GetRailBlockStatsForTest();
+    TEST_CHECK(stats.unregisterAllCalls == 3L);
+    TEST_CHECK(stats.invalidBlockSkips == 1L);
+    TEST_CHECK(stats.dtorScrubs == 1L);
+    TEST_CHECK(stats.scrubbedVehRefs >= 7L);
+    return true;
+}
+
+static bool SubTest_V1823_NetworksUpgradeAndDemolishDeterminism()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    LocalBuilds_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    // 1. IndexOnSegment nearest-3D + 0.5m..2.0m Y fallback (000420: 0.48m+ Y drift)
+    {
+        std::vector<BYTE> seg, n0, n1;
+        std::vector<RoadSyncPoint> pts(2);
+        pts[0].pos[0] = 10.0f; pts[0].pos[1] = 10.0f; pts[0].pos[2] = 20.0f;
+        pts[1].pos[0] = 20.0f; pts[1].pos[1] = 10.0f; pts[1].pos[2] = 20.0f;
+        const float p0[3] = { 0.0f, 10.0f, 20.0f };
+        const float p1[3] = { 30.0f, 10.0f, 20.0f };
+        InitV1823MockSegment(seg, n0, n1, p0, p1, pts, 1, 0);
+
+        const float probeNear[3] = { 10.02f, 10.48f, 20.0f };
+        const float probeFallback[3] = { 20.01f, 11.40f, 20.0f };
+        const float probeTooHigh[3] = { 20.01f, 12.50f, 20.0f };
+        TEST_CHECK(RoadSync_IndexOnSegmentForTest(reinterpret_cast<__int64>(seg.data()), probeNear) == 0);
+        TEST_CHECK(RoadSync_IndexOnSegmentForTest(reinterpret_cast<__int64>(seg.data()), probeFallback) == 1);
+        TEST_CHECK(RoadSync_IndexOnSegmentForTest(reinterpret_cast<__int64>(seg.data()), probeTooHigh) == -2);
+    }
+
+    // 2. FindSegmentWithRange nearest-3D + AdoptSenderRange across differing SEG_TYPE/SEG_VARIANT + commit/hover guards
+    {
+        std::vector<BYTE> mgr(0x1000u, 0u);
+        std::vector<BYTE> segWrong, wN0, wN1, segRight, rN0, rN1;
+        std::vector<RoadSyncPoint> ptsWrong(1), ptsRight(1);
+        ptsWrong[0].pos[0] = 110.0f; ptsWrong[0].pos[1] = 11.4f; ptsWrong[0].pos[2] = 200.0f;
+        ptsRight[0].pos[0] = 110.0f; ptsRight[0].pos[1] = 10.1f; ptsRight[0].pos[2] = 200.0f;
+        const float wA[3] = { 500.0f, 10.0f, 200.0f }, wB[3] = { 520.0f, 10.0f, 200.0f };
+        const float rA[3] = { 100.0f, 10.1f, 200.0f }, rB[3] = { 120.0f, 10.1f, 200.0f };
+        InitV1823MockSegment(segWrong, wN0, wN1, wA, wB, ptsWrong, 1, 0);
+        InitV1823MockSegment(segRight, rN0, rN1, rA, rB, ptsRight, 2, 1);
+
+        std::vector<__int64> segList = {
+            reinterpret_cast<__int64>(segWrong.data()),
+            reinterpret_cast<__int64>(segRight.data()),
+        };
+        *reinterpret_cast<__int64**>(mgr.data() + 0x2B0u) = segList.data();
+        *reinterpret_cast<__int64**>(mgr.data() + 0x2B8u) = segList.data() + segList.size();
+
+        const float queryA[3] = { 100.0f, 10.0f, 200.0f };
+        const float queryB[3] = { 120.0f, 10.0f, 200.0f };
+        const __int64 picked = RoadSync_FindSegmentWithRangeForTest(reinterpret_cast<__int64>(mgr.data()), queryA, queryB);
+        TEST_CHECK(picked == reinterpret_cast<__int64>(segRight.data()));
+
+        // AdoptSenderRange switches engine's wrong pick (segWrong, type=1) to sender's segRight (type=2)
+        WriteAbsJmp12(g_mockExeBuffer + 0x238310u, reinterpret_cast<void*>(&V1820MockVecAssign));
+        ScopedDragNodeAllocator allocAdoptGuard(&V1820MockAllocDragNode);
+        *reinterpret_cast<__int64*>(mgr.data() + 0x380u) = reinterpret_cast<__int64>(segWrong.data());
+        *reinterpret_cast<int*>(mgr.data() + 0x388u) = -1;
+        *reinterpret_cast<int*>(mgr.data() + 0x38Cu) = 1;
+        mgr[0x390u] = 1u;
+        RoadSyncDemolishMsg dm = {};
+        dm.hasRange = 1;
+        memcpy(dm.rangeA, rA, 12u);
+        memcpy(dm.rangeB, rB, 12u);
+        int eRs = 0, eRe = 0, oRs = 0, oRe = 0;
+        TEST_CHECK(RoadSync_AdoptSenderRangeForTest(reinterpret_cast<__int64>(mgr.data()), dm, &eRs, &eRe, &oRs, &oRe));
+        TEST_CHECK(*reinterpret_cast<__int64*>(mgr.data() + 0x380u) == reinterpret_cast<__int64>(segRight.data()));
+        TEST_CHECK(oRs == -1 && oRe == 1);
+
+        // ShouldCommitDemolish refuses commit when hasRange && !adopted && !hoverNodeDirect
+        TEST_CHECK(!RoadSync_ShouldCommitDemolishForTest(true, false, false));
+        TEST_CHECK(RoadSync_ShouldCommitDemolishForTest(true, true, false));
+        TEST_CHECK(RoadSync_ShouldCommitDemolishForTest(true, false, true));
+        TEST_CHECK(RoadSync_ShouldCommitDemolishForTest(false, false, false));
+
+        // ShouldForceHoverNodeDemolish forces ArmHoverNodeDemolish when hover node present without edge
+        TEST_CHECK(RoadSync_ShouldForceHoverNodeDemolishForTest(false, 1, 0, reinterpret_cast<__int64>(rN0.data())));
+        TEST_CHECK(!RoadSync_ShouldForceHoverNodeDemolishForTest(true, 1, 0, reinterpret_cast<__int64>(rN0.data())));
+        TEST_CHECK(!RoadSync_ShouldForceHoverNodeDemolishForTest(false, 1, 1, reinterpret_cast<__int64>(rN0.data())));
+        TEST_CHECK(!RoadSync_ShouldForceHoverNodeDemolishForTest(false, 1, 0, 0));
+    }
+
+    // 3. ApplyCommandUpgrade isolates PRESET_CURVE_MODE, manager curve/relax, snap modes, hoverA0/A4 & restores
+    {
+        BYTE* world = g_mockExeBuffer + WORLD_RVA;
+        std::vector<BYTE> railMgr(0x1000u, 0u);
+        const RoadSyncCategoryInfo* railInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_RAIL);
+        TEST_CHECK(railInfo != nullptr);
+        *reinterpret_cast<BYTE**>(world + railInfo->managerOffset) = railMgr.data();
+
+        std::vector<BYTE> seg, n0, n1;
+        std::vector<RoadSyncPoint> pts(1);
+        pts[0].pos[0] = 310.0f; pts[0].pos[2] = 400.0f;
+        const float p0[3] = { 300.0f, 10.0f, 400.0f };
+        const float p1[3] = { 320.0f, 10.0f, 400.0f };
+        InitV1823MockSegment(seg, n0, n1, p0, p1, pts, 0, 0);
+        std::vector<__int64> segList = { reinterpret_cast<__int64>(seg.data()) };
+        *reinterpret_cast<__int64**>(railMgr.data() + 0x2B0u) = segList.data();
+        *reinterpret_cast<__int64**>(railMgr.data() + 0x2B8u) = segList.data() + segList.size();
+
+        // Poison local globals prior to upgrade replay
+        *reinterpret_cast<int*>(g_mockExeBuffer + 0xA32150u) = 3; // PRESET_CURVE_MODE_RVA
+        *reinterpret_cast<float*>(railMgr.data() + 0x48u) = 27.5f;
+        *reinterpret_cast<float*>(railMgr.data() + 0x4Cu) = 3.25f;
+        *reinterpret_cast<float*>(world + 0xFC0u) = 1.75f;
+        world[0xF6F8u] = 1u; // SNAP_MODE_A_OFFSET
+        world[0xF708u] = 1u; // SNAP_MODE_B_OFFSET
+        *reinterpret_cast<int*>(g_mockExeBuffer + 0xA2E6A0u) = 9;
+        *reinterpret_cast<int*>(g_mockExeBuffer + 0xA2E6A4u) = 8;
+        *reinterpret_cast<int*>(g_mockExeBuffer + 0xA2E668u) = 4; // HOVER_PORT_INDEX_RVA
+
+        g_v1820RoadMock = {};
+        g_v1823UpgSnap = {};
+        g_mockExeBuffer[0x568DC0u] = 0xC3u;
+        WriteAbsJmp12(g_mockExeBuffer + 0x568EF0u, reinterpret_cast<void*>(&V1820MockMgrReset));
+        WriteAbsJmp12(g_mockExeBuffer + 0x238310u, reinterpret_cast<void*>(&V1820MockVecAssign));
+        WriteAbsJmp12(g_mockExeBuffer + 0x522630u, reinterpret_cast<void*>(&V1823MockCaptureUpgradeFc040));
+        WriteAbsJmp12(g_mockExeBuffer + 0x53F070u, reinterpret_cast<void*>(&V1820MockRoadCommit));
+
+        ScopedDragNodeAllocator allocGuard(&V1820MockAllocDragNode);
+        ScopedV1820RoadCommitOrig origCommitGuard(&V1820MockRoadCommit);
+
+        RoadSyncUpgradeMsg msg = {};
+        msg.category = ROAD_SYNC_CATEGORY_RAIL;
+        msg.newType = 1;
+        msg.pieceCount = 1;
+        memcpy(msg.pieces[0].segStart, p0, 12u);
+        memcpy(msg.pieces[0].segEnd, p1, 12u);
+        msg.pieces[0].segPointCount = 1;
+        msg.pieces[0].rangeStart = -1;
+        msg.pieces[0].rangeEnd = 1;
+        msg.pieces[0].oldType = 0;
+        msg.pieces[0].flag39c = -1;
+
+        TEST_CHECK(RoadSync_ApplyCommandUpgrade(msg));
+        TEST_CHECK(g_v1823UpgSnap.captured);
+        TEST_CHECK(g_v1823UpgSnap.presetCurveMode == -1);
+        TEST_CHECK_NEAR(g_v1823UpgSnap.mgrCurve, 0.0f, 1e-5f);
+        TEST_CHECK_NEAR(g_v1823UpgSnap.mgrRelax, 0.0f, 1e-5f);
+        TEST_CHECK_NEAR(g_v1823UpgSnap.continuingY, 0.0f, 1e-5f);
+        TEST_CHECK(g_v1823UpgSnap.snapA == 0u && g_v1823UpgSnap.snapB == 0u);
+        TEST_CHECK(g_v1823UpgSnap.hoverA0 == 0 && g_v1823UpgSnap.hoverA4 == 0);
+        TEST_CHECK(g_v1823UpgSnap.hoverPortIdx == 0);
+
+        // Local globals restored after ApplyUpgrade (0xF6F8/0xA2E618 & 0xF708/0xA2E628 cleared by HoverGlobals_Clear)
+        TEST_CHECK(*reinterpret_cast<int*>(g_mockExeBuffer + 0xA32150u) == 3);
+        TEST_CHECK_NEAR(*reinterpret_cast<float*>(railMgr.data() + 0x48u), 27.5f, 1e-5f);
+        TEST_CHECK_NEAR(*reinterpret_cast<float*>(railMgr.data() + 0x4Cu), 3.25f, 1e-5f);
+        TEST_CHECK_NEAR(*reinterpret_cast<float*>(world + 0xFC0u), 1.75f, 1e-5f);
+        TEST_CHECK(world[0xF6F8u] == 0u && world[0xF708u] == 0u);
+    }
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+bool Test_V1823_RailBlockLifetimeAndNetworksDeterminism()
+{
+    printf("    [V1823-1a: Rail block 0x238E80/0x23E210/0x2431F0 drain & vehicle+0x710 scrub] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1823_RailBlockUnregisterAllDtorAndScrub()) return false;
+
+    printf("    [V1823-1b: Networks upgrade isolation, 3D match fallback, commit/hover guards] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1823_NetworksUpgradeAndDemolishDeterminism()) return false;
+
+    return true;
+}

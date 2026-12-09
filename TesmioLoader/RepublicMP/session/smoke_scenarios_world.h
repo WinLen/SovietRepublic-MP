@@ -219,6 +219,31 @@ struct SmokeWorldScenarios {
     float cat6TempCand[3];
     float cat6TempPos[3];
     int cat6TempCat;
+
+    // v1.8.23 minimized live E2E scenarios
+    int netVehRailPhase; // 0=pending, 1=wait_build, 2=wait_upg, 3=wait_hover_demol, 4=wait_cleanup, 5=done
+    int netVehRailBefore;
+    int netVehRailBuilt;
+    int netVehRailOrigType;
+    int netVehRailTargetType;
+    int netVehRailOrigVar;
+    int netVehRailMovVeh;
+    float netVehRailMid[3];
+    unsigned long long netVehRailWaitTick;
+    long netVehRailDtorBefore;
+    long netVehRailUnregBefore;
+
+    int softBldPhase; // 0=pending, 1=wait_converge, 2=done
+    int softBldId;
+    int softBldIdx;
+    float softBldOrigProd;
+    float softBldPerturbedProd;
+    float softBldOrigUtil;
+    float softBldOrigTimer;
+    unsigned long long softBldUpdatedBefore;
+    unsigned long long softBldWaitTick;
+
+    bool postLoadDone;
 };
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase);
@@ -268,6 +293,12 @@ void SmokeWorld_TickDlcPowerHighAndBlock(SmokeWorldScenarios* s, bool isHost,
 void SmokeWorld_TickCat6LshiftProbe(SmokeWorldScenarios* s, bool isHost,
                                     unsigned long long startTick, unsigned long long tick);
 bool SmokeWorld_IsCat6LshiftArmed(void);
+void SmokeWorld_TickNetVehDemolAndRailUpg(SmokeWorldScenarios* s, bool isHost,
+                                          unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickSoftSyncBldProdConverge(SmokeWorldScenarios* s, bool isHost,
+                                            unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickPostLoadTransitionParity(SmokeWorldScenarios* s, bool isHost,
+                                             unsigned long long startTick, unsigned long long tick);
 
 bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng);
 bool SmokeWorld_SubmitChaosNetSegment(int category, int stateOwner, unsigned long long* rng);

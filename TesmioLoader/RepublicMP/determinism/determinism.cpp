@@ -44,6 +44,11 @@
 #define FAST_HELD_RVA (0xA1EF20 + 0x5CA) // the speed panel's fast button held
 #define SIM_STEP_RVA 0x32AEB0   // FUN_14032ac70(world): one simulation step
 #define LOAD_WORLD_RVA 0x455300 // FUN_140455050(): loads the save named in the load globals
+#define START_LOADING_SCREEN_RVA 0x4D0E70 // StartLoadingScreen(a1..a4, bool showBar)
+#define STOP_LOADING_SCREEN_RVA  0x4D22C0 // StopLoadingScreen(): signals, joins thread, frees panel
+#define STOP_LOADING_SCREEN_CALL1_RVA 0x11D41D // load world: call StopLoadingScreen after 0x2A83E0
+#define STOP_LOADING_SCREEN_CALL2_RVA 0x11D468 // new map: call StopLoadingScreen after 0x27AFB0
+#define STOP_LOADING_SCREEN_CALL3_RVA 0x11D4E7 // tutorial/other: call StopLoadingScreen
 
 #define DLL_C3D "C3DDLL64.dll"
 #define DLL_CRT_UTILITY "api-ms-win-crt-utility-l1-1-0.dll"
@@ -58,6 +63,11 @@
 static const unsigned char kSimStepExpect[20] = { 0x48, 0x8B, 0xC4, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x68, 0x18, 0x48, 0x89, 0x70, 0x20 };
 // push rbp / push r12..r15 / lea rbp,[rsp-0C800h]
 static const unsigned char kLoadWorldExpect[18] = { 0x40, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xF0, 0x33, 0xFF, 0xFF };
+// push rbp / lea rbp,[rsp-2730h] / mov eax,2830h
+static const unsigned char kStartLoadingScreenExpect[15] = { 0x40, 0x55, 0x48, 0x8D, 0xAC, 0x24, 0xD0, 0xD8, 0xFF, 0xFF, 0xB8, 0x30, 0x28, 0x00, 0x00 };
+static const unsigned char kStopLoadingCall1Expect[5] = { 0xE8, 0x9E, 0x4E, 0x3B, 0x00 };
+static const unsigned char kStopLoadingCall2Expect[5] = { 0xE8, 0x53, 0x4E, 0x3B, 0x00 };
+static const unsigned char kStopLoadingCall3Expect[5] = { 0xE8, 0xD4, 0x4D, 0x3B, 0x00 };
 
 void Determinism_Bind(const TsmHost* host)
 {
@@ -1338,6 +1348,28 @@ int Determinism_RunCoopWorkshopConfigGuardForTest(unsigned char* exeBase, bool i
     return normalized;
 }
 
+typedef void (*StartLoadingScreenFn)(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, unsigned char showBar);
+static StartLoadingScreenFn o_startLoadingScreen = nullptr;
+static std::atomic<bool> g_loadingScreenActive{ false };
+static void (*g_stopLoadingScreenTestFn)(void) = nullptr;
+
+static void HookedStartLoadingScreen(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, unsigned char showBar)
+{
+    g_loadingScreenActive.store(true, std::memory_order_release);
+    if (o_startLoadingScreen) o_startLoadingScreen(a1, a2, a3, a4, showBar);
+}
+
+static void HookedStopLoadingScreen(void)
+{
+    typedef void (*StopLoadingScreenFn)(void);
+    if (g_stopLoadingScreenTestFn) {
+        g_stopLoadingScreenTestFn();
+    } else if (g_exeBase) {
+        ((StopLoadingScreenFn)(g_exeBase + STOP_LOADING_SCREEN_RVA))();
+    }
+    g_loadingScreenActive.store(false, std::memory_order_release);
+}
+
 static void SafeCallLoadWorld()
 {
     DiagLog_BeginSafeSeh();
@@ -1437,6 +1469,28 @@ void Determinism_RunHookedLoadWorldForTest(void (*mockLoadWorld)(void))
     o_loadWorld = mockLoadWorld;
     HookedLoadWorld();
     o_loadWorld = prevLoadWorld;
+}
+
+static void NoopStartLoadingScreenForTest(uintptr_t, uintptr_t, uintptr_t, uintptr_t, unsigned char) {}
+static void NoopStopLoadingScreenForTest(void) {}
+
+void Determinism_RunLoadingScreenScopeForTest(void (*mockLoadWorld)(void), void (*onAfterLoadBeforeStop)(void))
+{
+    StartLoadingScreenFn prevStart = o_startLoadingScreen;
+    void (*prevStop)(void) = g_stopLoadingScreenTestFn;
+    o_startLoadingScreen = &NoopStartLoadingScreenForTest;
+    g_stopLoadingScreenTestFn = &NoopStopLoadingScreenForTest;
+    HookedStartLoadingScreen(0, 0, 0, 0, 1);
+    Determinism_RunHookedLoadWorldForTest(mockLoadWorld);
+    if (onAfterLoadBeforeStop) onAfterLoadBeforeStop();
+    HookedStopLoadingScreen();
+    o_startLoadingScreen = prevStart;
+    g_stopLoadingScreenTestFn = prevStop;
+}
+
+bool Determinism_IsLoadingScreenActiveForTest(void)
+{
+    return g_loadingScreenActive.load(std::memory_order_acquire);
 }
 
 static void RecordSample()
@@ -1549,7 +1603,9 @@ bool Determinism_BeginSession(bool host)
 
 bool Determinism_WorldLoading()
 {
-    return g_inLoadWorldCall || g_sessionLoadPending || GetProbeState() == PROBE_WAIT_LOAD;
+    return g_inLoadWorldCall || g_sessionLoadPending ||
+           g_loadingScreenActive.load(std::memory_order_acquire) ||
+           GetProbeState() == PROBE_WAIT_LOAD;
 }
 
 bool Determinism_InLoadWorldCall(void)
@@ -2340,6 +2396,57 @@ static void* H_malloc(size_t size)
 // Public
 // ---------------------------------------------------------------------------
 
+static bool InstallLoadingScreenHooks()
+{
+    if (!g_exeBase) return false;
+    if (!SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL1_RVA, kStopLoadingCall1Expect, sizeof(kStopLoadingCall1Expect)) ||
+        !SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL2_RVA, kStopLoadingCall2Expect, sizeof(kStopLoadingCall2Expect)) ||
+        !SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL3_RVA, kStopLoadingCall3Expect, sizeof(kStopLoadingCall3Expect))) {
+        return false;
+    }
+    BYTE* relay = AllocNear(g_exeBase, 64);
+    if (!relay) return false;
+
+    const unsigned kCallSites[3] = {
+        STOP_LOADING_SCREEN_CALL1_RVA,
+        STOP_LOADING_SCREEN_CALL2_RVA,
+        STOP_LOADING_SCREEN_CALL3_RVA,
+    };
+    unsigned char patches[3][5] = {};
+    for (int i = 0; i < 3; ++i) {
+        long long rel = (long long)relay - (long long)(g_exeBase + kCallSites[i] + 5);
+        if (rel < INT_MIN || rel > INT_MAX) return false;
+        int32_t rel32 = (int32_t)rel;
+        patches[i][0] = 0xE8;
+        memcpy(patches[i] + 1, &rel32, 4);
+    }
+
+    if (!InstallInlineHook(g_exeBase + START_LOADING_SCREEN_RVA, (void*)&HookedStartLoadingScreen,
+                           (void**)&o_startLoadingScreen, kStartLoadingScreenExpect,
+                           sizeof(kStartLoadingScreenExpect), "republicmp start loading")) {
+        return false;
+    }
+
+    DWORD oldRelay = 0;
+    VirtualProtect(relay, 16, PAGE_EXECUTE_READWRITE, &oldRelay);
+    relay[0] = 0xFF; relay[1] = 0x25; relay[2] = relay[3] = relay[4] = relay[5] = 0x00;
+    void* dst = (void*)&HookedStopLoadingScreen;
+    memcpy(relay + 6, &dst, 8);
+    VirtualProtect(relay, 16, PAGE_EXECUTE_READ, &oldRelay);
+    FlushInstructionCache(GetCurrentProcess(), relay, 16);
+
+    for (int i = 0; i < 3; ++i) {
+        BYTE* site = g_exeBase + kCallSites[i];
+        DWORD oldSite = 0;
+        if (VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldSite)) {
+            memcpy(site, patches[i], 5);
+            VirtualProtect(site, 5, oldSite, &oldSite);
+            FlushInstructionCache(GetCurrentProcess(), site, 5);
+        }
+    }
+    return true;
+}
+
 bool Determinism_Install()
 {
     TsmEnsureCriticalSection(&g_statusLockOnce, &g_statusLock);
@@ -2363,7 +2470,9 @@ bool Determinism_Install()
                                   kSimStepExpect, sizeof(kSimStepExpect), "republicmp sim step");
     bool load = InstallInlineHook(g_exeBase + LOAD_WORLD_RVA, (void*)&HookedLoadWorld, (void**)&o_loadWorld,
                                   kLoadWorldExpect, sizeof(kLoadWorldExpect), "republicmp load world");
-    Logf("republicmp  DETERMINISM: %d/14 imports redirected, sim step hook %d, load hook %d", ok, step, load);
+    bool loadScreen = InstallLoadingScreenHooks();
+    Logf("republicmp  DETERMINISM: %d/14 imports redirected, sim step hook %d, load hook %d, load screen %d",
+         ok, step, load, loadScreen);
     bool presentation = HeldFrame_Verify();
     bool phases = SimPatches_Install();
     g_framesReady = ok == 14 && step && load && presentation && phases;
