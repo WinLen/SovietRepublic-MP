@@ -219,6 +219,8 @@ bool Commands_IsApplyingRemote();
 void Commands_BeginRemoteReplayScope();
 void Commands_EndRemoteReplayScope();
 void Commands_NotifyBuildingDestroyed(uintptr_t bld);
+void Commands_MarkOpenWindowsShouldClose(uintptr_t target);
+void Commands_SetWndClearCachesForTest(void (*fn)(void* world, void* wnd));
 
 bool Commands_OnPlaySound2D(void* mgr, const char* name, unsigned char loop, float vol, const char* tag);
 bool Commands_OnPlaySound3D(void* mgr, const char* name, const float* pos, unsigned char loop, float param5);
@@ -264,4 +266,7 @@ void  Commands_PutAwayUncarriedToolForTest();
 void  Commands_SetRebuildBldStoragesOverrideForTest(void (*fn)(BYTE* world, BYTE* bld));
 bool  Commands_ApplyGameRulesForTest(const void* data, size_t size);
 bool  Commands_SubmitSmokeDemolitionModeRule(int newRuleVal, int* outOldRuleVal);
+void  Commands_ArmRemoteWindowSafetyProbe(uintptr_t targetBld, uintptr_t vehPtr);
+bool  Commands_ReadRemoteWindowSafetyResult(int* outTriggered, int* outBldClosed,
+                                            int* outVehCleared, int* outLineErased, int* outRestored);
 

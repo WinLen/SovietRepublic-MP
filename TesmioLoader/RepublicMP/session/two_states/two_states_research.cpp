@@ -601,7 +601,7 @@ void TwoStates_RecomputeAndCaptureResearchForState(BYTE* world, int stateOwner)
 
 void EnsureEngineResearchInitialized(BYTE* world)
 {
-    if (!world) return;
+    if (!world || TwoStates_GetMode() != COOP_MODE_TWO_STATES) return;
     if (g_engineResearch[0].initialized && g_engineResearch[1].initialized &&
         !g_engineResearch[0].loadedFromMeta && !g_engineResearch[1].loadedFromMeta &&
         !g_engineResearch[0].hasUnresolvedBldPtr && !g_engineResearch[1].hasUnresolvedBldPtr) {
@@ -1227,7 +1227,7 @@ void ResetEngineVehLicenseSlices()
 
 void EnsureEngineVehLicensesInitialized(BYTE* world)
 {
-    if (!world) return;
+    if (!world || TwoStates_GetMode() != COOP_MODE_TWO_STATES) return;
     if (g_engineVehLicenses[0].initialized && g_engineVehLicenses[1].initialized &&
         !g_engineVehLicenses[0].loadedFromMeta && !g_engineVehLicenses[1].loadedFromMeta) {
         return;

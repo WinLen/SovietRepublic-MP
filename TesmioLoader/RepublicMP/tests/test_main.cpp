@@ -43,6 +43,7 @@ bool Test_V1823_SoftSyncBoundaryRefreshAndRollover();
 bool Test_V1823_LoadingScreenPostLoadRaceGuard();
 bool Test_V1823_ModSyncWipTextDupAndLoadClear();
 bool Test_V1824_FiveCrashFixes();
+bool Test_V1825_Wave2Part1Fixes();
 
 int main()
 {
@@ -224,6 +225,7 @@ int main()
         { "Perf_LsMessageSsoBulkAndSaveDeltaSinglePass (64B SSO, Batch Poll, Chunked Bulk, SinglePass >80% Abort, 256KB Recv)", &Test_Perf_LsMessageSsoBulkAndSaveDeltaSinglePass },
         { "Perf_TwoStatesOverlayCacheAndZeroVirtualQuery (81pt BorderCache, CountLimitCache, VQ==0 Mode=1, Minimized Ticks)", &Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery },
         { "V1824_FiveCrashFixes (WaveReadMMIO, RenderBMF, LoadingQuiesce, OpenWinReplay, SiteOfficeScrub, WorkshopUAF)", &Test_V1824_FiveCrashFixes },
+        { "V1825_Wave2Part1Fixes (Mode0ResearchIso, CityDelRetAndWnd, VehWndClear, LineAcceptGate, FactoryDirGate)", &Test_V1825_Wave2Part1Fixes },
     };
 
     for (const auto& tc : kTests) {

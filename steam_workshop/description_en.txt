@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.25 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.26 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.25 (Protocol 70):[/b] Fixed 5 engine & UAF crashes (`XAudio2` `WaveFile::ReadMMIO` OOB on 16-byte non-PCM `.wav` headers, `C3DDLL64+0x23BA4` `RenderBMF_VertexBuffer` & `LoadingLoop` post-load font race, `0x7DCF37` open-window UAF after remote building demolition, `0x1B8320` site-to-office link UAF on building destruction, and `0x2859C0` Workshop selected-item UAF on refresh) and eliminated the lockstep weather & construction-office dispatch desync (`WORLD+0xEA4` deterministic load reset + `StateHash` weather & road-snow verification).
+[b]What's new in v1.8.26 (Protocol 70):[/b] Isolated stale Two-States research, vehicle-license, and Space Race milestone slices in One-State mode (`mode=0`), honored engine city-delete refusal while closing stale city windows (`LS_CMD_CITY_DELETE`), cleared vehicle window caches (`0x723360`) on remote building demolition, and enforced Two-States territory/ownership checks on line accept (`LS_CMD_LINE_ACCEPT`) and factory connection direction changes (`LS_CMD_DIRECTION`).
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.25[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.26[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).

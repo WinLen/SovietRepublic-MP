@@ -2104,6 +2104,9 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("SEG_SNOW_BEGIN_OFFSET",             0x44F2B0, "488b8a",     4),
         ("SEG_SNOW_END_OFFSET",               0x44F2D1, "488b8a",     4),
         ("BLD_CO_DISPATCH_COOLDOWN_OFFSET",   0x16220D, "8996",       4),
+        ("WND_CACHE_PTR0_OFFSET",             0x17BF78, "4c89ab",     4),
+        ("WND_CACHE_PTR1_OFFSET",             0x17BF7F, "4c89ab",     4),
+        ("WND_CACHE_PTR2_OFFSET",             0x17BF86, "4c89ab",     4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

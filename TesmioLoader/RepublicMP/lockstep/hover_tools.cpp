@@ -454,7 +454,7 @@ static bool FindSmokeRoadEdgeNear(U64 roadNet, const float nearPos[3], float max
         U64 pb = Q(edge + 8), pe = Q(edge + 0x10);
         if (!pb || pe <= pb) continue;
         const size_t pts = (size_t)((pe - pb) / 24);
-        if (pts < 5u || pts > 4096u) continue;
+        if (pts < 2u || pts > 4096u) continue;
         const size_t midIdx = pts / 2u;
         float pt[3] = {};
         memcpy(pt, (const void*)(pb + midIdx * 24), 12);
@@ -493,14 +493,16 @@ static bool FindSmokeRoadSignNodeNear(U64 roadNet, const float nearPos[3], float
     return false;
 }
 
-static bool BuildSmokeRoadSignMsg(U64 world, int kind, const char* toolName, const float nearPos[3],
-                                  const float sideOffset[3], bool targetNode,
-                                  HoverMsg* outMsg, float outTargetPt[3])
+static bool BuildSmokeHoverMsg(U64 world, unsigned netOff, int edgeRefSlot, int nodeRefSlot,
+                               int kind, const char* toolName, const float nearPos[3],
+                               const float sideOffset[3], bool targetNode,
+                               HoverMsg* outMsg, float outTargetPt[3])
 {
-    U64 roadNet = Q(world + ROAD_NETWORK);
+    U64 net = Q(world + netOff);
+    U64 roads = Q(world + ROAD_NETWORK);
     U64 menuBeg = Q(world + MENU_OFFSET);
     U64 record = Ref_FindBuildMenuRecord(world, 0, toolName, NAME_BYTES);
-    if (!roadNet || !menuBeg || !record || record < menuBeg || ((record - menuBeg) % MENU_STRIDE) != 0) {
+    if (!net || !menuBeg || !record || record < menuBeg || ((record - menuBeg) % MENU_STRIDE) != 0) {
         return false;
     }
     memset(outMsg, 0, sizeof(*outMsg));
@@ -514,14 +516,14 @@ static bool BuildSmokeRoadSignMsg(U64 world, int kind, const char* toolName, con
     U64 targetObj = 0;
     float targetPt[3] = {};
     if (targetNode) {
-        if (!FindSmokeRoadSignNodeNear(roadNet, nearPos, 12.0f, &targetObj, targetPt)) return false;
-        ToRef(world, roadNet, roadNet, targetObj, outMsg->pick.refs[1]);
-        if (outMsg->pick.refs[1].tag == REF_NONE) return false;
+        if (!FindSmokeRoadSignNodeNear(net, nearPos, 12.0f, &targetObj, targetPt)) return false;
+        ToRef(world, net, roads, targetObj, outMsg->pick.refs[nodeRefSlot]);
+        if (outMsg->pick.refs[nodeRefSlot].tag == REF_NONE) return false;
         outMsg->pick.b658 = 1;
     } else {
-        if (!FindSmokeRoadEdgeNear(roadNet, nearPos, 25.0f, &targetObj, targetPt)) return false;
-        ToRef(world, roadNet, roadNet, targetObj, outMsg->pick.refs[0]);
-        if (outMsg->pick.refs[0].tag == REF_NONE) return false;
+        if (!FindSmokeRoadEdgeNear(net, nearPos, 25.0f, &targetObj, targetPt)) return false;
+        ToRef(world, net, roads, targetObj, outMsg->pick.refs[edgeRefSlot]);
+        if (outMsg->pick.refs[edgeRefSlot].tag == REF_NONE) return false;
         outMsg->pick.b668 = 1;
     }
 
@@ -538,12 +540,12 @@ static bool BuildSmokeRoadSignMsg(U64 world, int kind, const char* toolName, con
     return true;
 }
 
-bool HoverTools_SubmitSmokeRoadSign(const char* toolName, const float nearPos[3],
-                                    const float sideOffset[3], bool targetNode,
-                                    float outTargetPos[3])
+static bool SubmitSmokeHoverHelper(unsigned netOff, int edgeRefSlot, int nodeRefSlot,
+                                   int kind, const char* toolName, const float nearPos[3],
+                                   const float sideOffset[3], bool targetNode, bool isErase,
+                                   float outTargetPos[3])
 {
     if (!toolName || !toolName[0] || !nearPos || !sideOffset || !g_exeBase || !Commands_Capturing()) return false;
-    const int kind = (_stricmp(toolName, "road_sign_erase") == 0) ? 1 : 2;
     if (!HoverTools_Ready(kind)) return false;
 
     HoverMsg m = {};
@@ -551,7 +553,8 @@ bool HoverTools_SubmitSmokeRoadSign(const char* toolName, const float nearPos[3]
     bool built = false;
     DiagLog_BeginSafeSeh();
     __try {
-        built = BuildSmokeRoadSignMsg((U64)World(), kind, toolName, nearPos, sideOffset, targetNode, &m, targetPt);
+        built = BuildSmokeHoverMsg((U64)World(), netOff, edgeRefSlot, nodeRefSlot, kind, toolName,
+                                   nearPos, sideOffset, targetNode, &m, targetPt);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         built = false;
     }
@@ -559,27 +562,56 @@ bool HoverTools_SubmitSmokeRoadSign(const char* toolName, const float nearPos[3]
     if (!built) return false;
 
     const char* actDesc = HoverKindToastDesc(kind);
-    const bool allowed = (kind == 1) ? TwoStates_CheckDemolishAllowed(targetPt[0], targetPt[2], actDesc)
-                                     : TwoStates_CheckBuildAllowed(targetPt[0], targetPt[2], actDesc);
+    const bool allowed = isErase ? TwoStates_CheckDemolishAllowed(targetPt[0], targetPt[2], actDesc)
+                                 : TwoStates_CheckBuildAllowed(targetPt[0], targetPt[2], actDesc);
     if (!allowed) return false;
     if (outTargetPos) memcpy(outTargetPos, targetPt, 12);
     Commands_Submit(LS_CMD_HOVER, &m, sizeof(m));
     return true;
 }
 
-bool HoverTools_HasRoadSignNearPos(const float pos[3], float maxDistXZ)
+bool HoverTools_SubmitSmokeRoadSign(const char* toolName, const float nearPos[3],
+                                    const float sideOffset[3], bool targetNode,
+                                    float outTargetPos[3])
+{
+    if (!toolName || !toolName[0]) return false;
+    const bool isErase = (_stricmp(toolName, "road_sign_erase") == 0);
+    return SubmitSmokeHoverHelper(ROAD_NETWORK, 0, 1, isErase ? 1 : 2, toolName, nearPos, sideOffset,
+                                  targetNode, isErase, outTargetPos);
+}
+
+static bool HasHoverNodeNearPos(unsigned netOffset, const float pos[3], float maxDistXZ)
 {
     if (!pos || !g_exeBase) return false;
     bool found = false;
     DiagLog_BeginSafeSeh();
     __try {
-        U64 roadNet = Q((U64)World() + ROAD_NETWORK);
-        if (roadNet) {
-            found = FindSmokeRoadSignNodeNear(roadNet, pos, maxDistXZ, nullptr, nullptr);
+        U64 net = Q((U64)World() + netOffset);
+        if (net) {
+            found = FindSmokeRoadSignNodeNear(net, pos, maxDistXZ, nullptr, nullptr);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         found = false;
     }
     DiagLog_EndSafeSeh();
     return found;
+}
+
+bool HoverTools_HasRoadSignNearPos(const float pos[3], float maxDistXZ)
+{
+    return HasHoverNodeNearPos(ROAD_NETWORK, pos, maxDistXZ);
+}
+
+bool HoverTools_SubmitSmokeRailSignal(bool place, bool chainMode, const float nearPos[3],
+                                      const float sideOffset[3], float outTargetPos[3])
+{
+    const char* toolName = place ? (chainMode ? "rail_semaphore_chain" : "rail_semaphore")
+                                 : "rail_semaphorecancel";
+    return SubmitSmokeHoverHelper(RAIL_NETWORK, 6, 7, place ? RAIL_PLACE : RAIL_REMOVE, toolName,
+                                  nearPos, sideOffset, !place, !place, outTargetPos);
+}
+
+bool HoverTools_HasRailSignalNearPos(const float pos[3], float maxDistXZ)
+{
+    return HasHoverNodeNearPos(RAIL_NETWORK, pos, maxDistXZ);
 }

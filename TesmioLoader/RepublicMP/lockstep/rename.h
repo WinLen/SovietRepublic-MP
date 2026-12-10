@@ -42,4 +42,5 @@ bool Rename_ApplyDeleteCommand(const void* data, size_t size);
 bool Rename_ReadSmokeCityName(int cityIndex, wchar_t* outName, size_t outCap, int* outCityCount);
 bool Rename_SubmitSmokeCityRename(int cityIndex, const wchar_t* newName,
                                   wchar_t* outPrevName, size_t prevCap);
+bool Rename_InvokeApplyCityDeleteForTest(unsigned index, unsigned check, bool (*mockCityDelete)(void* world, void* city));
 

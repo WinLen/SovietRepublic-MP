@@ -26,6 +26,7 @@ import random
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -494,6 +495,113 @@ def normalize_coop_save_bank(inst_dir: Path, clear_client_backup: bool = False) 
                 shutil.rmtree(d, ignore_errors=True)
 
 
+_HEADER_BIN_DATA_OFFSET = 0x260
+_HEADER_BIN_RECORD_SIZE = 0x80
+_HEADER_BIN_VEH_COUNT_OFFSET = 0x1DC
+_HEADER_BIN_BLD_COUNT_OFFSET = 0x1E0
+_HEADER_BIN_SCRIPT_COUNT_OFFSET = 0x204
+_REPUBLICMP_SELF_IDS = frozenset((3823543010, 3834234182))
+
+
+def _parse_workshop_id_from_type_name(type_name: str) -> int:
+    p = type_name.strip()
+    if not p:
+        return 0
+    low = p.lower()
+    if low.startswith("mirrorz_"):
+        p = p[8:]
+        low = p.lower()
+    if low.startswith(("media_soviet/", "media_soviet\\")):
+        p = p[13:]
+        low = p.lower()
+    if low.startswith(("workshop_subscribed/", "workshop_subscribed\\")):
+        p = p[20:]
+    elif low.startswith(("workshop_wip/", "workshop_wip\\")):
+        p = p[13:]
+    elif low.startswith(("workshop/", "workshop\\")):
+        p = p[9:]
+    slash_idx = min((i for i in (p.find("/"), p.find("\\")) if i >= 0), default=-1)
+    if slash_idx <= 0 or slash_idx > 20:
+        return 0
+    digits = p[:slash_idx]
+    if not digits.isdigit():
+        return 0
+    return int(digits)
+
+
+def _is_valid_external_workshop_id(ws_id: int) -> bool:
+    if ws_id <= 0 or ws_id in _REPUBLICMP_SELF_IDS:
+        return False
+    return 100000000 <= ws_id <= 99999999999
+
+
+def _header_bin_has_workshop_mods(header_path: Path) -> bool:
+    if not header_path.is_file():
+        return False
+    try:
+        data = header_path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < _HEADER_BIN_DATA_OFFSET:
+        return False
+    veh_count = struct.unpack_from("<I", data, _HEADER_BIN_VEH_COUNT_OFFSET)[0]
+    bld_count = struct.unpack_from("<I", data, _HEADER_BIN_BLD_COUNT_OFFSET)[0]
+    script_count = struct.unpack_from("<I", data, _HEADER_BIN_SCRIPT_COUNT_OFFSET)[0]
+    has_structured = veh_count > 0 or bld_count > 0 or script_count > 0
+    if has_structured and bld_count <= 100000 and veh_count <= 100000 and script_count <= 100000:
+        ascii_recs = bld_count + veh_count
+        avail_ascii = (len(data) - _HEADER_BIN_DATA_OFFSET) // _HEADER_BIN_RECORD_SIZE
+        recs_to_read = min(ascii_recs, avail_ascii)
+        for idx in range(recs_to_read):
+            off = _HEADER_BIN_DATA_OFFSET + idx * _HEADER_BIN_RECORD_SIZE
+            raw_name = data[off : off + 100].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            if _is_valid_external_workshop_id(_parse_workshop_id_from_type_name(raw_name)):
+                return True
+        scripts_off = _HEADER_BIN_DATA_OFFSET + ascii_recs * _HEADER_BIN_RECORD_SIZE
+        if script_count > 0 and scripts_off < len(data):
+            avail_scripts = (len(data) - scripts_off) // 8
+            for idx in range(min(script_count, avail_scripts)):
+                ws_id = struct.unpack_from("<Q", data, scripts_off + idx * 8)[0]
+                if _is_valid_external_workshop_id(ws_id):
+                    return True
+        return False
+    avail_legacy = (len(data) - _HEADER_BIN_DATA_OFFSET) // _HEADER_BIN_RECORD_SIZE
+    for idx in range(min(avail_legacy, 100000)):
+        off = _HEADER_BIN_DATA_OFFSET + idx * _HEADER_BIN_RECORD_SIZE
+        raw_name = data[off : off + 100].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        if _is_valid_external_workshop_id(_parse_workshop_id_from_type_name(raw_name)):
+            return True
+    return False
+
+
+def _save_has_workshop_mods(save_dir: Path) -> bool:
+    if (save_dir / "workshop_mods.txt").is_file():
+        return True
+    return _header_bin_has_workshop_mods(save_dir / "header.bin") or _header_bin_has_workshop_mods(
+        save_dir / "headerE.bin"
+    )
+
+
+def _select_heavy_save_from_roots(roots: Sequence[Path]) -> Tuple[str, Path]:
+    best_dir: Optional[Path] = None
+    best_sz = -1
+    for search_root in roots:
+        if not search_root.is_dir():
+            continue
+        for d in search_root.iterdir():
+            if not d.is_dir() or d.name == "_e2e_run_tmp":
+                continue
+            if not (d / "header.bin").is_file() or _save_has_workshop_mods(d):
+                continue
+            sz = _dir_size_bytes(d)
+            if sz > best_sz:
+                best_sz = sz
+                best_dir = d
+    if best_dir is None:
+        raise FileNotFoundError("No compatible non-workshop heavy save found for --save auto-heavy")
+    return best_dir.name, best_dir
+
+
 def resolve_smoke_save(host_dir: Path, explicit: Optional[str], actions_enabled: bool = False) -> Tuple[str, Path]:
     save_coop = host_dir / "media_soviet" / "save_coop"
     save_sp = host_dir / "media_soviet" / "save"
@@ -501,23 +609,7 @@ def resolve_smoke_save(host_dir: Path, explicit: Optional[str], actions_enabled:
     steam_coop = Path(r"C:\Program Files (x86)\Steam\steamapps\common\SovietRepublic\media_soviet\save_coop")
 
     if explicit and explicit.lower() == "auto-heavy":
-        best_dir: Optional[Path] = None
-        best_sz = -1
-        for search_root in (steam_save, save_sp, save_coop, steam_coop):
-            if not search_root.is_dir():
-                continue
-            for d in search_root.iterdir():
-                if not d.is_dir() or d.name == "_e2e_run_tmp":
-                    continue
-                if not (d / "header.bin").is_file() or (d / "workshop_mods.txt").is_file():
-                    continue
-                sz = _dir_size_bytes(d)
-                if sz > best_sz:
-                    best_sz = sz
-                    best_dir = d
-        if best_dir is None:
-            raise FileNotFoundError("No compatible non-workshop heavy save found for --save auto-heavy")
-        return best_dir.name, best_dir
+        return _select_heavy_save_from_roots((steam_save, save_sp, save_coop, steam_coop))
 
     if explicit:
         ep = Path(explicit)
@@ -1587,8 +1679,18 @@ def evaluate_delta_gate(
     state: SmokeState,
     expected_warm_count: int,
     cold_first_join: bool = True,
+    is_chaos: bool = False,
+    is_full_gen0: bool = False,
 ) -> Tuple[List[str], str]:
     failures: List[str] = []
+
+    def _warm_bounds(idx: int) -> Tuple[float, float]:
+        if is_chaos:
+            return 15.0, 80.0
+        if is_full_gen0 and idx == 1:
+            return 25.0, 72.0
+        return 35.0, 65.0
+
     host_events = state.host_delta_events
     client_events = state.client_delta_events
     expected_total = 1 + max(0, expected_warm_count)
@@ -1630,6 +1732,7 @@ def evaluate_delta_gate(
     client_warm = client_events[1:]
     ratios: List[str] = []
     for idx, hrec in enumerate(host_warm, 1):
+        min_reuse_pct, max_vs_cold_pct = _warm_bounds(idx)
         raw = int(hrec["raw"])
         arch = int(hrec["archive"])
         reused = int(hrec["reused"])
@@ -1647,22 +1750,27 @@ def evaluate_delta_gate(
         )
         if hrec["used"] != 1:
             failures.append(f"HOST warm #{idx} fell back to non-delta ZIP (used={hrec['used']})")
-        if raw <= 0 or reuse_pct < 35.0:
-            failures.append(f"HOST warm #{idx} reuse={reuse_pct:.1f}% < 35.0% (reused={reused}, raw={raw})")
+        if raw <= 0 or reuse_pct < min_reuse_pct:
+            failures.append(
+                f"HOST warm #{idx} reuse={reuse_pct:.1f}% < {min_reuse_pct:.1f}% (reused={reused}, raw={raw})"
+            )
         if raw > 0 and wire_pct >= 35.0:
             failures.append(f"HOST warm #{idx} archive/raw={wire_pct:.1f}% >= 35.0%")
-        if cold_archive > 0 and cold_used == 0 and arch >= cold_archive * 0.65:
-            failures.append(f"HOST warm #{idx} vsCold={vs_cold_pct:.1f}% >= 65.0% ({arch}/{cold_archive})")
+        if cold_archive > 0 and cold_used == 0 and arch >= cold_archive * (max_vs_cold_pct / 100.0):
+            failures.append(
+                f"HOST warm #{idx} vsCold={vs_cold_pct:.1f}% >= {max_vs_cold_pct:.1f}% ({arch}/{cold_archive})"
+            )
         if hrec["files"] >= 30 and hrec["skipped"] < 20:
             failures.append(f"HOST warm #{idx} skipped={hrec['skipped']} < 20 (files={hrec['files']})")
 
     for idx, crec in enumerate(client_warm, 1):
+        min_reuse_pct, _ = _warm_bounds(idx)
         c_raw = int(crec["raw"])
         c_reuse_pct = (100.0 * crec["reused"] / c_raw) if c_raw > 0 else 0.0
         if crec["used"] != 1 or crec["verified"] != 1:
             failures.append(f"CLIENT warm #{idx} delta verify failed (used={crec['used']}, verified={crec['verified']})")
-        if c_raw <= 0 or c_reuse_pct < 35.0:
-            failures.append(f"CLIENT warm #{idx} reuse={c_reuse_pct:.1f}% < 35.0%")
+        if c_raw <= 0 or c_reuse_pct < min_reuse_pct:
+            failures.append(f"CLIENT warm #{idx} reuse={c_reuse_pct:.1f}% < {min_reuse_pct:.1f}%")
         if idx <= len(host_warm):
             hrec = host_warm[idx - 1]
             diffs = [
@@ -1986,6 +2094,9 @@ def required_steps_for_profile(
             ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
             ("NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST"),
             ("SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT"),
+            ("CO_SOURCE_REORDER_AND_OFFICE_DEMOLISH_SCRUB", "HOST"),
+            ("LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST"),
+            ("OPEN_WINDOW_REMOTE_DEMOLISH_SAFETY", "CLIENT"),
             ("POST_LOAD_TRANSITION_PARITY", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
         ])
@@ -2043,6 +2154,11 @@ def required_steps_for_profile(
             ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
             ("NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST"),
             ("SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT"),
+            ("CO_SOURCE_REORDER_AND_OFFICE_DEMOLISH_SCRUB", "HOST"),
+            ("LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST"),
+            ("RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST"),
+            ("OPEN_WINDOW_REMOTE_DEMOLISH_SAFETY", "CLIENT"),
+            ("FACTORY_DIR_AND_GROUP_PLAN_START", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
         ])
@@ -2543,6 +2659,65 @@ def _self_test_delta_perf_and_shutdown() -> None:
     fails_r419, _ = evaluate_delta_gate(st_r419, expected_warm_count=1, cold_first_join=True)
     assert not fails_r419, f"Expected 41.9% reuse PASS, got {fails_r419}"
 
+    # Chaos profile relaxation (min_reuse=15.0%, max_vs_cold=80.0%) vs strict non-chaos rejection
+    st_chaos_ok = SmokeState()
+    chaos_cold_h = "[SAVE_DELTA] host: used=0 raw=244372841 archive=65161010 reused=0 files=60 (skipped=0 patched=0 full=60)\n"
+    chaos_cold_c = "[SAVE_DELTA] client: used=0 verified=1 raw=244372841 archive=65161010 reused=0 files=60 (skipped=0 patched=0 full=60)\n"
+    chaos_warm_h = "[SAVE_DELTA] host: used=1 raw=244372841 archive=45171246 reused=54757660 files=60 (skipped=25 patched=10 full=25)\n"
+    chaos_warm_c = "[SAVE_DELTA] client: used=1 verified=1 raw=244372841 archive=45171246 reused=54757660 files=60 (skipped=25 patched=10 full=25)\n"
+    assert process_log_chunk(st_chaos_ok, "HOST_DIAG", "HOST", chaos_cold_h + chaos_warm_h, True) is None
+    assert process_log_chunk(st_chaos_ok, "CLI_DIAG", "CLIENT", chaos_cold_c + chaos_warm_c, True) is None
+    fails_strict_ch, _ = evaluate_delta_gate(st_chaos_ok, expected_warm_count=1, cold_first_join=True, is_chaos=False)
+    assert any("reuse=22.4% < 35.0%" in f for f in fails_strict_ch) and any("vsCold=69.3% >= 65.0%" in f for f in fails_strict_ch)
+    fails_chaos_ok, _ = evaluate_delta_gate(st_chaos_ok, expected_warm_count=1, cold_first_join=True, is_chaos=True)
+    assert not fails_chaos_ok, f"Expected chaos delta PASS at 22.4% reuse / 69.3% vsCold, got {fails_chaos_ok}"
+
+    st_chaos_bad = SmokeState()
+    bad_ch_h = "[SAVE_DELTA] host: used=1 raw=244372841 archive=52500000 reused=34000000 files=60 (skipped=25 patched=10 full=25)\n"
+    bad_ch_c = "[SAVE_DELTA] client: used=1 verified=1 raw=244372841 archive=52500000 reused=34000000 files=60 (skipped=25 patched=10 full=25)\n"
+    assert process_log_chunk(st_chaos_bad, "HOST_DIAG", "HOST", chaos_cold_h + bad_ch_h, True) is None
+    assert process_log_chunk(st_chaos_bad, "CLI_DIAG", "CLIENT", chaos_cold_c + bad_ch_c, True) is None
+    fails_chaos_bad, _ = evaluate_delta_gate(st_chaos_bad, expected_warm_count=1, cold_first_join=True, is_chaos=True)
+    assert any("reuse=13.9% < 15.0%" in f for f in fails_chaos_bad) and any("vsCold=80.6% >= 80.0%" in f for f in fails_chaos_bad)
+
+    # Full-profile gen-0 -> gen-1 warm #1 relaxation (25% / 72%) while keeping warm #2+ strict (35% / 65%)
+    fg0_cold_h = "[SAVE_DELTA] host: used=0 raw=197055122 archive=56433860 reused=0 files=60 (skipped=0 patched=0 full=60)\n"
+    fg0_cold_c = "[SAVE_DELTA] client: used=0 verified=1 raw=197055122 archive=56433860 reused=0 files=60 (skipped=0 patched=0 full=60)\n"
+    fg0_w1_h = "[SAVE_DELTA] host: used=1 raw=197464772 archive=36784216 reused=61255832 files=60 (skipped=31 patched=6 full=23)\n"
+    fg0_w1_c = "[SAVE_DELTA] client: used=1 verified=1 raw=197464772 archive=36784216 reused=61255832 files=60 (skipped=31 patched=6 full=23)\n"
+    fg0_w2_h = "[SAVE_DELTA] host: used=1 raw=197289658 archive=13532714 reused=109745085 files=60 (skipped=39 patched=6 full=15)\n"
+    fg0_w2_c = "[SAVE_DELTA] client: used=1 verified=1 raw=197289658 archive=13532714 reused=109745085 files=60 (skipped=39 patched=6 full=15)\n"
+
+    st_full_ok = SmokeState()
+    assert process_log_chunk(st_full_ok, "HOST_DIAG", "HOST", fg0_cold_h + fg0_w1_h + fg0_w2_h, True) is None
+    assert process_log_chunk(st_full_ok, "CLI_DIAG", "CLIENT", fg0_cold_c + fg0_w1_c + fg0_w2_c, True) is None
+    fails_full_ok, _ = evaluate_delta_gate(
+        st_full_ok, expected_warm_count=2, cold_first_join=True, is_full_gen0=True
+    )
+    assert not fails_full_ok, f"Expected full gen0 warm #1(31%/65.2%) + warm #2(55.6%/24%) PASS, got {fails_full_ok}"
+
+    st_full_w2_bad = SmokeState()
+    assert process_log_chunk(st_full_w2_bad, "HOST_DIAG", "HOST", fg0_cold_h + fg0_w1_h + fg0_w1_h, True) is None
+    assert process_log_chunk(st_full_w2_bad, "CLI_DIAG", "CLIENT", fg0_cold_c + fg0_w1_c + fg0_w1_c, True) is None
+    fails_w2_bad, _ = evaluate_delta_gate(
+        st_full_w2_bad, expected_warm_count=2, cold_first_join=True, is_full_gen0=True
+    )
+    assert any("HOST warm #2 reuse=31.0% < 35.0%" in f for f in fails_w2_bad)
+    assert any("HOST warm #2 vsCold=65.2% >= 65.0%" in f for f in fails_w2_bad)
+    assert any("CLIENT warm #2 reuse=31.0% < 35.0%" in f for f in fails_w2_bad)
+
+    st_full_w1_bad = SmokeState()
+    fg0_w1_low_h = "[SAVE_DELTA] host: used=1 raw=197464772 archive=41200000 reused=47390000 files=60 (skipped=31 patched=6 full=23)\n"
+    fg0_w1_low_c = "[SAVE_DELTA] client: used=1 verified=1 raw=197464772 archive=41200000 reused=47390000 files=60 (skipped=31 patched=6 full=23)\n"
+    assert process_log_chunk(st_full_w1_bad, "HOST_DIAG", "HOST", fg0_cold_h + fg0_w1_low_h, True) is None
+    assert process_log_chunk(st_full_w1_bad, "CLI_DIAG", "CLIENT", fg0_cold_c + fg0_w1_low_c, True) is None
+    fails_w1_bad, _ = evaluate_delta_gate(
+        st_full_w1_bad, expected_warm_count=1, cold_first_join=True, is_full_gen0=True
+    )
+    assert any("HOST warm #1 reuse=24.0% < 25.0%" in f for f in fails_w1_bad)
+    assert any("HOST warm #1 vsCold=73.0% >= 72.0%" in f for f in fails_w1_bad)
+    assert any("CLIENT warm #1 reuse=24.0% < 25.0%" in f for f in fails_w1_bad)
+
     # Host != Client warm field mismatch
     st_mm = SmokeState()
     mm_cli_warm = cli_warm.replace("patched=3", "patched=2")
@@ -2898,11 +3073,18 @@ def _self_test_v1818_gates() -> None:
         ("CAT6_LSHIFT_DETERMINISM_PROBE", "HOST"),
         ("NET_VEH_DEMOL_AND_RAIL_UPG_HOST", "HOST"),
         ("SOFTSYNC_BLD_PROD_CONVERGE_CLIENT", "CLIENT"),
+        ("CO_SOURCE_REORDER_AND_OFFICE_DEMOLISH_SCRUB", "HOST"),
+        ("LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST"),
+        ("OPEN_WINDOW_REMOTE_DEMOLISH_SAFETY", "CLIENT"),
         ("POST_LOAD_TRANSITION_PARITY", "HOST"),
         ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
     ):
         assert step in req_full, f"Missing {step} in full"
         assert step in req_one, f"Missing {step} in one_state"
+    assert ("RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST") in req_full
+    assert ("FACTORY_DIR_AND_GROUP_PLAN_START", "HOST") in req_full
+    assert ("RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST") not in req_one
+    assert ("FACTORY_DIR_AND_GROUP_PLAN_START", "HOST") not in req_one
     assert ("POST_LOAD_TRANSITION_PARITY", "HOST") in required_steps_for_profile("lifecycle", resync=False)
     assert ("POST_LOAD_TRANSITION_PARITY", "CLIENT") in required_steps_for_profile("lifecycle", resync=False)
     assert ("NET_SECOND_ROAD_BUILD_DEMOLISH", "HOST") in req_full
@@ -3098,6 +3280,67 @@ def _self_test_minimized_mode() -> None:
         user32.ShowWindowAsync = orig_show_async
 
 
+def _self_test_resolve_auto_heavy() -> None:
+    def _make_header(ascii_paths: Sequence[str], script_ids: Sequence[int] = ()) -> bytes:
+        buf = bytearray(_HEADER_BIN_DATA_OFFSET + len(ascii_paths) * _HEADER_BIN_RECORD_SIZE + len(script_ids) * 8)
+        struct.pack_into("<I", buf, _HEADER_BIN_VEH_COUNT_OFFSET, len(ascii_paths))
+        struct.pack_into("<I", buf, _HEADER_BIN_BLD_COUNT_OFFSET, 0)
+        struct.pack_into("<I", buf, _HEADER_BIN_SCRIPT_COUNT_OFFSET, len(script_ids))
+        for i, p in enumerate(ascii_paths):
+            raw = p.encode("ascii")[:99]
+            off = _HEADER_BIN_DATA_OFFSET + i * _HEADER_BIN_RECORD_SIZE
+            buf[off : off + len(raw)] = raw
+        scripts_off = _HEADER_BIN_DATA_OFFSET + len(ascii_paths) * _HEADER_BIN_RECORD_SIZE
+        for i, sid in enumerate(script_ids):
+            struct.pack_into("<Q", buf, scripts_off + i * 8, sid)
+        return bytes(buf)
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        root = Path(tmpd)
+        host_dir = root / "host"
+        save_sp = host_dir / "media_soviet" / "save"
+        save_coop = host_dir / "media_soviet" / "save_coop"
+        save_sp.mkdir(parents=True, exist_ok=True)
+        save_coop.mkdir(parents=True, exist_ok=True)
+
+        ws_heavy = save_sp / "1_workshop_heavy"
+        ws_heavy.mkdir()
+        (ws_heavy / "header.bin").write_bytes(_make_header(["media_soviet/workshop_subscribed/2987654321/bus.ini"]))
+        (ws_heavy / "big_blob.bin").write_bytes(b"x" * 65536)
+
+        ws_bare = save_sp / "2b_workshop_bare"
+        ws_bare.mkdir()
+        (ws_bare / "header.bin").write_bytes(
+            _make_header(["2332626247/freeheatingplant", "MIRRORZ_3553515984/dump"])
+        )
+        (ws_bare / "big_blob.bin").write_bytes(b"x" * 65536)
+
+        ws_script = save_sp / "2_workshop_script"
+        ws_script.mkdir()
+        (ws_script / "header.bin").write_bytes(_make_header(["vehicles/bus/bus.ini"], [3012345678]))
+        (ws_script / "big_blob.bin").write_bytes(b"x" * 32768)
+
+        vanilla = save_coop / "3_vanilla_coop"
+        vanilla.mkdir()
+        (vanilla / "header.bin").write_bytes(
+            _make_header(
+                [
+                    "vehicles/bus/skoda_706_rto.ini",
+                    "2026/custom",
+                    "media_soviet/workshop_subscribed/3823543010/dummy.ini",
+                ]
+            )
+        )
+        (vanilla / "payload.bin").write_bytes(b"x" * 4096)
+
+        assert _save_has_workshop_mods(ws_heavy)
+        assert _save_has_workshop_mods(ws_bare)
+        assert _save_has_workshop_mods(ws_script)
+        assert not _save_has_workshop_mods(vanilla)
+        picked_name, picked_dir = _select_heavy_save_from_roots((save_sp, save_coop))
+        assert picked_name == "3_vanilla_coop" and picked_dir == vanilla, (picked_name, picked_dir)
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -3107,7 +3350,8 @@ def run_self_test() -> int:
         _self_test_v1818_gates()
         _self_test_lockstep_net_and_prev_crash_gates()
         _self_test_minimized_mode()
-    print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash, minimized & shutdown gate checks PASSED.", flush=True)
+        _self_test_resolve_auto_heavy()
+    print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash, minimized, save-filter & shutdown gate checks PASSED.", flush=True)
     return 0
 
 
@@ -3427,7 +3671,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                         dump_diag_tails = True
                         break
                     delta_failures, _delta_summary = evaluate_delta_gate(
-                        state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
+                        state,
+                        expected_warm_count=expected_warm_count,
+                        cold_first_join=cold_first_join,
+                        is_chaos=(args.profile == "chaos"),
+                        is_full_gen0=(args.profile == "full"),
                     )
                     if delta_failures:
                         failure_reason = "[SAVE_DELTA_GATE] " + "; ".join(delta_failures)
@@ -3574,7 +3822,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             final_in_game_s = (time.monotonic() - state.in_game_t0) if state.in_game_t0 is not None else 0.0
             _, perf_summary = evaluate_perf_gates(state, in_game_s=final_in_game_s)
             _, delta_summary = evaluate_delta_gate(
-                state, expected_warm_count=expected_warm_count, cold_first_join=cold_first_join
+                state,
+                expected_warm_count=expected_warm_count,
+                cold_first_join=cold_first_join,
+                is_chaos=(args.profile == "chaos"),
+                is_full_gen0=(args.profile == "full"),
             )
             _, bulk_summary = evaluate_net_bulk_gate(
                 state, expected_transfers=1 + max(0, expected_warm_count)

@@ -487,6 +487,22 @@ static bool IsCandidateBuildPosValid(float x, float y, float z, int stateOwner, 
     const float minSq = minClearance * minClearance;
     if (!IsPosClearInVec(s_probeExeBase + VEC_BUILDINGS_BEGIN_RVA, x, z, minSq)) return false;
     if (!IsPosClearInVec(s_probeExeBase + VEC_CONSTRUCTIONS_BEGIN_RVA, x, z, minSq)) return false;
+    static const int kBlockedNetCats[] = {
+        ROAD_SYNC_CATEGORY_ROAD,
+        ROAD_SYNC_CATEGORY_PEDESTRIAN,
+        ROAD_SYNC_CATEGORY_RAIL,
+        ROAD_SYNC_CATEGORY_SECOND_ROAD,
+        ROAD_SYNC_CATEGORY_FACTORYCONN,
+        ROAD_SYNC_CATEGORY_POWER_HIGH,
+        ROAD_SYNC_CATEGORY_WATERPIPE,
+    };
+    const float candPos[3] = { x, y, z };
+    RoadSyncRoadLink dummyLink = {};
+    for (int cat : kBlockedNetCats) {
+        if (RoadSync_FindSmokeSegmentNearPos(cat, candPos, 22.0f, &dummyLink, nullptr, nullptr)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -785,18 +801,95 @@ unsigned long long SmokeProbe_FindOwnedBuildingPtr(int stateOwner)
     return SmokeProbe_FindOwnedBuildingPtrEx(stateOwner, 0ULL);
 }
 
-unsigned long long SmokeProbe_FindOwnedVehiclePtr(int stateOwner)
+unsigned long long SmokeProbe_FindOwnedConstructionOfficePtr(int stateOwner, float outPos[3], int* outCat)
 {
     if (!s_probeExeBase) return 0ULL;
     uintptr_t beg = 0;
     size_t count = 0;
-    if (!ReadPtrVecSeh(s_probeExeBase + VEC_VEHICLES_BEGIN_RVA, &beg, &count)) return 0ULL;
+    if (!ReadPtrVecSeh(s_probeExeBase + VEC_BUILDINGS_BEGIN_RVA, &beg, &count)) return 0ULL;
     const bool twoStatesActive = TwoStates_IsActive();
     for (size_t i = 0; i < count; ++i) {
-        uintptr_t veh = 0;
-        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &veh) ||
-            !IsPointerLikeX64(veh)) {
+        uintptr_t bld = 0;
+        float pos[3] = {};
+        int cat = -1;
+        float prog = 0.0f;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bld) ||
+            !ReadBuildingIdentity(bld, pos, &cat, &prog) ||
+            prog < 1.0f || cat != 0x0C) {
             continue;
+        }
+        if (twoStatesActive &&
+            TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(pos[0], pos[2]), pos[0], pos[2]) != stateOwner) {
+            continue;
+        }
+        if (outPos) memcpy(outPos, pos, 12);
+        if (outCat) *outCat = cat;
+        return static_cast<unsigned long long>(bld);
+    }
+    return 0ULL;
+}
+
+static bool ReadLastBuildingByProgress(bool wantCompleted, unsigned long long* outPtr,
+                                       float outPos[3], int* outCat)
+{
+    if (outPtr) *outPtr = 0ULL;
+    if (!s_probeExeBase) return false;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!ReadPtrVecSeh(s_probeExeBase + VEC_BUILDINGS_BEGIN_RVA, &beg, &count) || count == 0u) return false;
+    for (size_t step = 0; step < count && step < 16u; ++step) {
+        uintptr_t bld = 0;
+        float pos[3] = {};
+        int cat = -1;
+        float prog = 0.0f;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + (count - 1u - step) * sizeof(uintptr_t)), &bld) ||
+            !ReadBuildingIdentity(bld, pos, &cat, &prog) ||
+            cat == 0x14 ||
+            (wantCompleted ? (prog < 1.0f) : (prog >= 0.99f))) {
+            continue;
+        }
+        if (outPtr) *outPtr = static_cast<unsigned long long>(bld);
+        if (outPos) memcpy(outPos, pos, 12);
+        if (outCat) *outCat = cat;
+        return true;
+    }
+    return false;
+}
+
+bool SmokeProbe_ReadLastCompletedBuilding(unsigned long long* outPtr, float outPos[3], int* outCat)
+{
+    return ReadLastBuildingByProgress(true, outPtr, outPos, outCat);
+}
+
+bool SmokeProbe_ReadLastUnfinishedBuilding(unsigned long long* outPtr, float outPos[3], int* outCat)
+{
+    return ReadLastBuildingByProgress(false, outPtr, outPos, outCat);
+}
+
+static unsigned long long FindOwnedVehicleImpl(int stateOwner, unsigned long long excludePtr,
+                                               bool reverseScan, bool roadOnly)
+{
+    if (!s_probeExeBase) return 0ULL;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!ReadPtrVecSeh(s_probeExeBase + VEC_VEHICLES_BEGIN_RVA, &beg, &count) || count == 0u) return 0ULL;
+    const bool twoStatesActive = TwoStates_IsActive();
+    for (size_t step = 0; step < count; ++step) {
+        const size_t idx = reverseScan ? (count - 1u - step) : step;
+        uintptr_t veh = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + idx * sizeof(uintptr_t)), &veh) ||
+            !IsPointerLikeX64(veh) || static_cast<unsigned long long>(veh) == excludePtr) {
+            continue;
+        }
+        if (roadOnly) {
+            uintptr_t vtype = 0;
+            int cat = -1;
+            if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_TYPE_PTR_OFFSET), &vtype) ||
+                !IsPointerLikeX64(vtype) ||
+                !SafeReadPod(reinterpret_cast<const int*>(vtype + VEH_TYPE_CATEGORY_OFFSET), &cat) ||
+                (cat != 1 && cat != 2)) {
+                continue;
+            }
         }
         if (twoStatesActive && stateOwner != 0) {
             int vehId = 0;
@@ -808,6 +901,21 @@ unsigned long long SmokeProbe_FindOwnedVehiclePtr(int stateOwner)
         return static_cast<unsigned long long>(veh);
     }
     return 0ULL;
+}
+
+unsigned long long SmokeProbe_FindOwnedVehiclePtrEx(int stateOwner, unsigned long long excludePtr)
+{
+    return FindOwnedVehicleImpl(stateOwner, excludePtr, false, false);
+}
+
+unsigned long long SmokeProbe_FindNewestOwnedRoadVehiclePtr(int stateOwner, unsigned long long excludePtr)
+{
+    return FindOwnedVehicleImpl(stateOwner, excludePtr, true, true);
+}
+
+unsigned long long SmokeProbe_FindOwnedVehiclePtr(int stateOwner)
+{
+    return SmokeProbe_FindOwnedVehiclePtrEx(stateOwner, 0ULL);
 }
 
 bool SmokeProbe_IsObjectPtrLiveWithId(const unsigned char* exeBase, unsigned beginRva,

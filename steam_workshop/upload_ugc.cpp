@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fix 5 crashes (XAudio2 WaveFile::ReadMMIO 16B fmt OOB, C3DDLL64+0x23BA4 RenderBMF_VertexBuffer & LoadingLoop post-load race, 0x7DCF37 demolished-building window UAF, 0x1B8320 site-office link UAF, 0x2859C0 Workshop refresh selection UAF) and lockstep weather / CO dispatch desync (WORLD+0xEA4 & StateHash).",
+                "v%s (Protocol %d) - Isolate stale Two-States research/license/space slices in One-State mode (mode=0), honor city-delete refusal & close city windows, clear vehicle window caches (0x723360) on remote building demolition, and enforce Two-States ownership on line accept & factory connection direction.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

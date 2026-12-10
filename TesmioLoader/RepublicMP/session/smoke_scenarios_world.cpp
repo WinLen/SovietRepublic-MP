@@ -21,7 +21,10 @@
 #include "../lockstep/commands.h"
 #include "../lockstep/game_calls.h"
 #include "../lockstep/hover_tools.h"
+#include "../lockstep/line_accept.h"
+#include "../lockstep/purchase.h"
 #include "../lockstep/route_tools.h"
+#include "../lockstep/source_slots.h"
 #include "../lockstep/switch_common.h"
 #include "../world_sync/buildings/build_mode.h"
 #include "../world_sync/buildings/build_sync.h"
@@ -133,6 +136,79 @@ struct SmokeWave2State {
 
 static SmokeWave2State s_wave2 = {};
 
+struct SmokeAdversarialWaveState {
+    int coPhase;
+    unsigned long long coWaitTick;
+    unsigned long long coPtr;
+    unsigned long long coSiteA;
+    unsigned long long coSiteB;
+    unsigned long long coBeforeFirst;
+    unsigned long long coScrubBefore;
+    bool coPlacedOffice;
+    float coOfficePos[3];
+    int coOfficeCat;
+    float coSitePosA[3];
+    int coSiteCatA;
+    float coSitePosB[3];
+    int coSiteCatB;
+    bool coSlotSub;
+    unsigned long long coSlotBld;
+    unsigned long long coSlotOrig;
+    unsigned long long coSlotNew;
+    float coCands[4][3];
+    int coCandCount;
+    int coRetryCount;
+    char coType[64];
+    char coResType[64];
+
+    int linePhase;
+    unsigned long long lineWaitTick;
+    unsigned long long lineDeadlineTick;
+    int lineBeforeCount;
+    int lineK0Before;
+    int lineK1Before;
+    unsigned long long linePtr;
+    unsigned long long vehA;
+    unsigned long long vehB;
+    unsigned char lineOldPub;
+    unsigned char lineNewPub;
+    int lineOldMeasure;
+    int lineNewMeasure;
+    bool lineVehCopied;
+    bool lineBoughtVehB;
+    unsigned long long lineCleanupTick;
+
+    int railSigPhase;
+    unsigned long long railSigWaitTick;
+    float railMidPos[3];
+    float sigPos[3];
+    bool railSigPlaced;
+
+    int openWinHostPhase;
+    int openWinCliPhase;
+    unsigned long long openWinArmTick;
+    unsigned long long openWinStartTick;
+    unsigned long long openWinBeforeBldPtr;
+    float openWinCands[4][3];
+    int openWinCandCount;
+    int openWinCandIdx;
+    char openWinSmallType[64];
+    bool openWinPlacedOk;
+    float openWinPos[3];
+    int openWinCat;
+
+    int facPhase;
+    unsigned long long facWaitTick;
+    float facFcMid[3];
+    float facRoadMid[3];
+    bool facFcBuilt;
+    bool facFcFound;
+    int facOrigDir;
+    RoadSyncRoadLink facFcLink;
+};
+
+static SmokeAdversarialWaveState s_adv = {};
+
 static void RestoreF1WireframeIfArmed()
 {
     if (!s_wave2.f1Armed || !s_worldExeBase) return;
@@ -151,6 +227,7 @@ void SmokeWorld_Reset(SmokeWorldScenarios* s)
     if (!s) return;
     RestoreF1WireframeIfArmed();
     memset(&s_wave2, 0, sizeof(s_wave2));
+    memset(&s_adv, 0, sizeof(s_adv));
     if ((s_cat6LshiftArmed || s->cat6Armed) && s_worldExeBase) {
         (void)SafeWritePod(const_cast<unsigned char*>(s_worldExeBase) + HUD_MOUSE_STATE_RVA + 0x2Au,
                            static_cast<unsigned char>(0u));
@@ -221,12 +298,13 @@ void SmokeWorld_ApplyDivergentCamerasOnce(SmokeWorldScenarios* s, bool isHost, u
                 isHost ? "pos=(-1800,140,-1600),curve=8" : "pos=(1800,280,1600),curve=42");
 }
 
-static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool payRubles, int pickModes = 0)
+static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool payRubles,
+                              int pickModes = 0, int autoSearchOverride = -1)
 {
     if (!typeName || !typeName[0] || !pos || !Commands_Capturing()) return;
     BuildSyncMsg m = {};
     m.kind = BUILD_SYNC_KIND_PLACE;
-    m.mode = MakeSmokeBuildMode(payRubles);
+    m.mode = MakeSmokeBuildMode(payRubles, autoSearchOverride);
     strncpy_s(m.typeName, typeName, _TRUNCATE);
     m.x = m.cursorX = pos[0];
     m.y = m.cursorY = pos[1];
@@ -2901,6 +2979,21 @@ void SmokeWorld_TickPausedCancelDemolish(int gen, bool isHost, bool hasDepot,
             return;
         }
         if (GetTickCount64() - s_wave2.pausedCancelStageMs >= 2000ULL) {
+            const unsigned long long depotPtr = SmokeProbe_FindBuildingPtrAtPos(depotPos, depotCat);
+            unsigned long long col = 0ULL, site5D0 = 0ULL, progBits = 0ULL;
+            float prog = 0.0f;
+            int curRule = -1;
+            if (depotPtr) {
+                (void)SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, 0x761u, 1u, &col);
+                (void)SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, BLD_PROGRESS_OFFSET, 4u, &progBits);
+                (void)SmokeProbe_ReadBuildingFieldAtPos(depotPos, depotCat, BLD_CONSTR_SITE_PTR_OFFSET, 8u, &site5D0);
+                uint32_t u32 = static_cast<uint32_t>(progBits);
+                memcpy(&prog, &u32, sizeof(prog));
+            }
+            (void)SafeReadPod(s_worldExeBase + WORLD_RVA + 0x5E0u, &curRule);
+            DiagLog_Printf("SMOKE",
+                           "[SMOKE_CANCEL_DEMOL_TIMEOUT] ptr=0x%llX ea8=%llu col=%u prog=%.2f site5D0=0x%llX rule=%d",
+                           depotPtr, ea8, static_cast<unsigned>(col), prog, site5D0, curRule);
             s_wave2.pausedCancelPhase = 4;
             LogWorldAct(gen, tick, "PAUSED_CANCEL_DEMOLISH_AND_HOOK_DEDUP", "HOST", "FAILED", "demol_site_timeout");
         }
@@ -3899,4 +3992,631 @@ void SmokeWorld_TickPostLoadTransitionParity(SmokeWorldScenarios* s, bool isHost
                 worldLoading ? 1 : 0, loadScreen ? 1 : 0, inLoad ? 1 : 0,
                 sessionRun ? 1 : 0, static_cast<unsigned long long>(loadDone));
     LogWorldAct(s->generation, tick, "POST_LOAD_TRANSITION_PARITY", role, ok ? "VERIFIED" : "FAILED", det);
+}
+
+static bool CoFail(int gen, unsigned long long tick, const char* detail)
+{
+    s_adv.coPhase = 5;
+    LogWorldAct(gen, tick, "CO_SOURCE_REORDER_AND_OFFICE_DEMOLISH_SCRUB", "HOST", "FAILED", detail);
+    return false;
+}
+
+static bool PickUnusedCoCandidate(const float usedA[3], const float usedB[3],
+                                  const float usedC[3], float outPos[3])
+{
+    auto tooClose = [](const float a[3], const float b[3]) {
+        const float dx = a[0] - b[0];
+        const float dz = a[2] - b[2];
+        return (dx * dx + dz * dz) < (25.0f * 25.0f);
+    };
+    float fresh[4][3] = {};
+    const int nFresh = SmokeProbe_FindClearBuildSites(1, false, 44.0f, fresh, nullptr, 4);
+    for (int i = 0; i < nFresh; ++i) {
+        if ((usedA && tooClose(fresh[i], usedA)) ||
+            (usedB && tooClose(fresh[i], usedB)) ||
+            (usedC && tooClose(fresh[i], usedC))) {
+            continue;
+        }
+        memcpy(outPos, fresh[i], 12);
+        return true;
+    }
+    for (int i = 0; i < s_adv.coCandCount && i < 4; ++i) {
+        if ((usedA && tooClose(s_adv.coCands[i], usedA)) ||
+            (usedB && tooClose(s_adv.coCands[i], usedB)) ||
+            (usedC && tooClose(s_adv.coCands[i], usedC))) {
+            continue;
+        }
+        memcpy(outPos, s_adv.coCands[i], 12);
+        return true;
+    }
+    return false;
+}
+
+static void CoPhase0Start(int gen, unsigned long long tick)
+{
+    s_adv.coCandCount = SmokeProbe_FindClearBuildSites(1, false, 44.0f, s_adv.coCands, nullptr, 4);
+    if (s_adv.coCandCount < 3) {
+        CoFail(gen, tick, "no_clear_sites");
+        return;
+    }
+    if (!SmokeProbe_FindSmallestResidentialTypeInMenu(s_adv.coResType, sizeof(s_adv.coResType)) &&
+        !SmokeProbe_FindResidentialTypeInMenu(s_adv.coResType, sizeof(s_adv.coResType))) {
+        CoFail(gen, tick, "no_res_type");
+        return;
+    }
+    s_adv.coPtr = SmokeProbe_FindOwnedConstructionOfficePtr(1, s_adv.coOfficePos, &s_adv.coOfficeCat);
+    if (!s_adv.coPtr) {
+        static const char* const kCoNames[] = {
+            "muddy_construction", "construction_office", "construction_office4"
+        };
+        if (!SmokeProbe_FindBuildingTypeInMenu(kCoNames, 3, 0x0Cu, s_adv.coType, sizeof(s_adv.coType))) {
+            CoFail(gen, tick, "no_co_type");
+            return;
+        }
+        s_adv.coPlacedOffice = true;
+        memcpy(s_adv.coOfficePos, s_adv.coCands[0], 12);
+        s_adv.coOfficeCat = 0x0C;
+        SubmitPlaceBuilding(s_adv.coType, s_adv.coCands[0], true, 0, 0);
+    }
+    memcpy(s_adv.coSitePosA, s_adv.coCands[1], 12);
+    memcpy(s_adv.coSitePosB, s_adv.coCands[2], 12);
+    s_adv.coSiteCatA = BLD_CAT_RESIDENTIAL;
+    s_adv.coSiteCatB = BLD_CAT_RESIDENTIAL;
+    SubmitPlaceBuilding(s_adv.coResType, s_adv.coCands[1], false, 0, 0);
+    SubmitPlaceBuilding(s_adv.coResType, s_adv.coCands[2], false, 0, 0);
+    s_adv.coWaitTick = tick + 24ULL;
+    s_adv.coPhase = 1;
+    LogWorldAct(gen, tick, "CO_SOURCE_REORDER_AND_OFFICE_DEMOLISH_SCRUB", "HOST", "SUBMITTED", "co_and_sites");
+}
+
+static void CoPhase1Assign(int gen, unsigned long long tick)
+{
+    if (!s_adv.coPtr) {
+        s_adv.coPtr = SmokeProbe_FindOwnedConstructionOfficePtr(1, s_adv.coOfficePos, &s_adv.coOfficeCat);
+    }
+    if (!s_adv.coPtr) {
+        s_adv.coPtr = SmokeProbe_FindBuildingPtrAtPos(s_adv.coOfficePos, s_adv.coOfficeCat);
+    }
+    s_adv.coSiteA = SmokeProbe_FindBuildingPtrAtPos(s_adv.coSitePosA, s_adv.coSiteCatA);
+    s_adv.coSiteB = SmokeProbe_FindBuildingPtrAtPos(s_adv.coSitePosB, s_adv.coSiteCatB);
+    if ((!s_adv.coPtr || !s_adv.coSiteA || !s_adv.coSiteB) && s_adv.coRetryCount == 0) {
+        s_adv.coRetryCount = 1;
+        bool retried = false;
+        float cand[3] = {};
+        if (!s_adv.coPtr && s_adv.coPlacedOffice && s_adv.coType[0] &&
+            PickUnusedCoCandidate(s_adv.coOfficePos, s_adv.coSitePosA, s_adv.coSitePosB, cand)) {
+            memcpy(s_adv.coOfficePos, cand, 12);
+            SubmitPlaceBuilding(s_adv.coType, cand, true, 0, 0);
+            retried = true;
+        }
+        if (!s_adv.coSiteA && s_adv.coResType[0] &&
+            PickUnusedCoCandidate(s_adv.coOfficePos, s_adv.coSitePosA, s_adv.coSitePosB, cand)) {
+            memcpy(s_adv.coSitePosA, cand, 12);
+            SubmitPlaceBuilding(s_adv.coResType, cand, false, 0, 0);
+            retried = true;
+        }
+        if (!s_adv.coSiteB && s_adv.coResType[0] &&
+            PickUnusedCoCandidate(s_adv.coOfficePos, s_adv.coSitePosA, s_adv.coSitePosB, cand)) {
+            memcpy(s_adv.coSitePosB, cand, 12);
+            SubmitPlaceBuilding(s_adv.coResType, cand, false, 0, 0);
+            retried = true;
+        }
+        if (retried) {
+            s_adv.coWaitTick = tick + 24ULL;
+            return;
+        }
+    }
+    if (!s_adv.coPtr || !s_adv.coSiteA || !s_adv.coSiteB) {
+        CoFail(gen, tick, "missing_co_or_sites");
+        return;
+    }
+    s_adv.coSlotSub = SourceSlots_SubmitSmokeAssignFirstSlot(1, &s_adv.coSlotBld, &s_adv.coSlotOrig, &s_adv.coSlotNew);
+    if (!GameCalls_SubmitSmokeAssignCo(s_adv.coPtr, s_adv.coSiteA, false) ||
+        !GameCalls_SubmitSmokeAssignCo(s_adv.coPtr, s_adv.coSiteB, false)) {
+        CoFail(gen, tick, "assign_co_submit_fail");
+        return;
+    }
+    s_adv.coWaitTick = tick + 16ULL;
+    s_adv.coPhase = 2;
+}
+
+static void CoPhase2Reorder(int gen, unsigned long long tick)
+{
+    unsigned long long sites[16] = {};
+    size_t count = 0;
+    if (!GameCalls_ReadOfficeSites(s_adv.coPtr, sites, 16, &count) || count < 2u) {
+        CoFail(gen, tick, "co_queue_lt2");
+        return;
+    }
+    s_adv.coBeforeFirst = sites[0];
+    if (!GameCalls_SubmitSmokeOfficeReorder(s_adv.coPtr)) {
+        CoFail(gen, tick, "office_reorder_fail");
+        return;
+    }
+    if (s_adv.coSlotSub) {
+        (void)SourceSlots_SubmitSmokeRestoreFirstSlot(s_adv.coSlotBld, s_adv.coSlotOrig);
+    }
+    s_adv.coWaitTick = tick + 16ULL;
+    s_adv.coPhase = 3;
+}
+
+static void CoPhase3Demolish(int gen, unsigned long long tick)
+{
+    unsigned long long sites[16] = {};
+    size_t count = 0;
+    if (!GameCalls_ReadOfficeSites(s_adv.coPtr, sites, 16, &count) || count < 2u ||
+        sites[0] == s_adv.coBeforeFirst) {
+        CoFail(gen, tick, "reorder_not_applied");
+        return;
+    }
+    s_adv.coScrubBefore = DemolishHook_GetScrubbedSiteLinksCount();
+    SubmitDemolishBuilding(s_adv.coSitePosA, s_adv.coSiteCatA, false);
+    s_adv.coWaitTick = tick + 22ULL;
+    s_adv.coPhase = 4;
+}
+
+static void CoPhase4Verify(int gen, unsigned long long tick)
+{
+    unsigned long long sites[16] = {};
+    size_t count = 0;
+    const bool hasAfter = GameCalls_ReadOfficeSites(s_adv.coPtr, sites, 16, &count);
+    bool siteAStillInCo = false;
+    if (hasAfter) {
+        for (size_t i = 0; i < count && i < 16u; ++i) {
+            if (sites[i] == s_adv.coSiteA) siteAStillInCo = true;
+        }
+    }
+    const unsigned long long scrubAfter = DemolishHook_GetScrubbedSiteLinksCount();
+    bool foreignBlocked = true;
+    if (TwoStates_IsActive()) {
+        alignas(16) BYTE fakeEastOffice[OBJ_POS_OFFSET + 16u] = {};
+        const int bldId = TwoStates_BuildingPosKey(1500.0f, 1500.0f);
+        memcpy(fakeEastOffice, &bldId, sizeof(bldId));
+        const float ep[3] = { 1500.0f, 15.0f, 1500.0f };
+        memcpy(fakeEastOffice + OBJ_POS_OFFSET, ep, sizeof(ep));
+        foreignBlocked = !GameCalls_CheckOfficeCallAllowedForTest(
+            RVA_ASSIGN_CONSTRUCTION_OFFICE,
+            fakeEastOffice, reinterpret_cast<const BYTE*>(s_adv.coSiteB), 0);
+    }
+    SubmitDemolishBuilding(s_adv.coSitePosB, s_adv.coSiteCatB, false);
+    if (s_adv.coPlacedOffice) {
+        SubmitDemolishBuilding(s_adv.coOfficePos, s_adv.coOfficeCat, true);
+    }
+    s_adv.coPhase = 5;
+    const bool ok = s_adv.coSlotSub && !siteAStillInCo && (scrubAfter >= s_adv.coScrubBefore) && foreignBlocked;
+    char det[128] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE, "slotSub=%u,scrub=%llu->%llu,still=%u,foreignBlk=%u",
+                s_adv.coSlotSub ? 1u : 0u, s_adv.coScrubBefore, scrubAfter,
+                siteAStillInCo ? 1u : 0u, foreignBlocked ? 1u : 0u);
+    LogWorldAct(gen, tick, "CO_SOURCE_REORDER_AND_OFFICE_DEMOLISH_SCRUB", "HOST", ok ? "VERIFIED" : "FAILED", det);
+}
+
+void SmokeWorld_TickCoSourceReorderScrub(int gen, bool isHost,
+                                        unsigned long long startTick, unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || startTick == 0ULL || s_adv.coPhase >= 5) return;
+    if (s_adv.coPhase == 0) {
+        if (tick >= startTick) CoPhase0Start(gen, tick);
+    } else if (s_adv.coPhase == 1 && tick >= s_adv.coWaitTick) {
+        CoPhase1Assign(gen, tick);
+    } else if (s_adv.coPhase == 2 && tick >= s_adv.coWaitTick) {
+        CoPhase2Reorder(gen, tick);
+    } else if (s_adv.coPhase == 3 && tick >= s_adv.coWaitTick) {
+        CoPhase3Demolish(gen, tick);
+    } else if (s_adv.coPhase == 4 && tick >= s_adv.coWaitTick) {
+        CoPhase4Verify(gen, tick);
+    }
+}
+
+static void FinishLineAcceptScenario(unsigned long long tick)
+{
+    if (s_adv.lineBoughtVehB) {
+        s_adv.lineCleanupTick = tick + 6ULL;
+        s_adv.linePhase = 5;
+    } else {
+        s_adv.linePhase = 6;
+    }
+}
+
+void SmokeWorld_TickLineAcceptAndVehCopy(int gen, bool isHost, bool hasHostDepot,
+                                         const float hostDepotPos[3],
+                                         unsigned long long startTick, unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || startTick == 0ULL || s_adv.linePhase >= 6) return;
+
+    if (s_adv.linePhase == 5) {
+        if (tick >= s_adv.lineCleanupTick) {
+            s_adv.linePhase = 6;
+            s_adv.lineBoughtVehB = false;
+            (void)GameCalls_SubmitSmokeVehicleAction(1, -1, SMOKE_VEH_SELL, nullptr);
+        }
+        return;
+    }
+
+    if (s_adv.linePhase == 0 && tick >= startTick) {
+        s_adv.vehA = SmokeProbe_FindNewestOwnedRoadVehiclePtr(1, 0ULL);
+        s_adv.vehB = 0ULL;
+        if (hasHostDepot) {
+            double price = 0.0;
+            s_adv.lineBoughtVehB =
+                Purchase_SubmitSmokeVehicleForOwner(1, nullptr, nullptr, 0, &price, nullptr, 0, hostDepotPos);
+        } else {
+            s_adv.vehB = SmokeProbe_FindNewestOwnedRoadVehiclePtr(1, s_adv.vehA);
+        }
+        (void)GameCalls_ReadLineManagerCounts(&s_adv.lineK0Before, &s_adv.lineK1Before);
+        if (!GameCalls_SubmitSmokeLineOp(false, &s_adv.lineBeforeCount)) {
+            FinishLineAcceptScenario(tick);
+            LogWorldAct(gen, tick, "LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST", "FAILED", "line_create_fail");
+            return;
+        }
+        s_adv.lineWaitTick = tick + 8ULL;
+        s_adv.lineDeadlineTick = tick + 16ULL;
+        s_adv.linePhase = 1;
+        LogWorldAct(gen, tick, "LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST", "SUBMITTED", "line_and_veh_prep");
+        return;
+    }
+
+    if (s_adv.linePhase == 1 && tick >= s_adv.lineWaitTick) {
+        if (!s_adv.vehA) s_adv.vehA = SmokeProbe_FindNewestOwnedRoadVehiclePtr(1, 0ULL);
+        if (!s_adv.vehB) s_adv.vehB = SmokeProbe_FindNewestOwnedRoadVehiclePtr(1, s_adv.vehA);
+        int totalLines = 0;
+        if (!GameCalls_ReadNewestLinePtrEx(s_adv.lineK0Before, s_adv.lineK1Before, &s_adv.linePtr, &totalLines) ||
+            !s_adv.vehA || !s_adv.vehB) {
+            if (tick < s_adv.lineDeadlineTick) {
+                s_adv.lineWaitTick = tick + 1ULL;
+                return;
+            }
+            if (s_adv.linePtr) (void)GameCalls_SubmitSmokeDeleteLinePtr(s_adv.linePtr);
+            FinishLineAcceptScenario(tick);
+            LogWorldAct(gen, tick, "LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST", "FAILED", "missing_line_or_2veh");
+            return;
+        }
+        if (!GameCalls_SubmitSmokeAssignVehicleToLine(s_adv.linePtr, s_adv.vehA)) {
+            (void)GameCalls_SubmitSmokeDeleteLinePtr(s_adv.linePtr);
+            FinishLineAcceptScenario(tick);
+            LogWorldAct(gen, tick, "LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST", "FAILED", "assign_fail");
+            return;
+        }
+        s_adv.lineWaitTick = tick + 6ULL;
+        s_adv.linePhase = 2;
+        return;
+    }
+
+    if (s_adv.linePhase == 2 && tick >= s_adv.lineWaitTick) {
+        if (!RouteTools_SubmitSmokeVehicleCopy(s_adv.vehA, s_adv.vehB)) {
+            (void)GameCalls_SubmitSmokeDeleteLinePtr(s_adv.linePtr);
+            FinishLineAcceptScenario(tick);
+            LogWorldAct(gen, tick, "LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST", "FAILED", "copy_fail");
+            return;
+        }
+        s_adv.lineWaitTick = tick + 6ULL;
+        s_adv.linePhase = 3;
+        return;
+    }
+
+    if (s_adv.linePhase == 3 && tick >= s_adv.lineWaitTick) {
+        unsigned long long lineA = 0ULL, lineB = 0ULL;
+        (void)SafeReadPod(reinterpret_cast<const unsigned long long*>(s_adv.vehA + 0x650u), &lineA);
+        (void)SafeReadPod(reinterpret_cast<const unsigned long long*>(s_adv.vehB + 0x650u), &lineB);
+        s_adv.lineVehCopied = (lineA == s_adv.linePtr && lineB == s_adv.linePtr);
+        if (!LineAccept_SubmitSmokeTogglePublic(s_adv.linePtr, 1, &s_adv.lineOldPub, &s_adv.lineNewPub,
+                                                &s_adv.lineOldMeasure, &s_adv.lineNewMeasure)) {
+            if (GameCalls_IsLinePtrInManager(s_adv.linePtr)) {
+                (void)GameCalls_SubmitSmokeDeleteLinePtr(s_adv.linePtr);
+            }
+            FinishLineAcceptScenario(tick);
+            LogWorldAct(gen, tick, "LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST", "FAILED", "accept_submit_fail");
+            return;
+        }
+        s_adv.lineWaitTick = tick + 6ULL;
+        s_adv.linePhase = 4;
+        return;
+    }
+
+    if (s_adv.linePhase == 4 && tick >= s_adv.lineWaitTick) {
+        const bool lineLive = GameCalls_IsLinePtrInManager(s_adv.linePtr);
+        unsigned char curPub = s_adv.lineOldPub;
+        int curMeasure = s_adv.lineOldMeasure;
+        if (lineLive) {
+            (void)SafeReadPod(reinterpret_cast<const unsigned char*>(s_adv.linePtr + 1u), &curPub);
+            (void)SafeReadPod(reinterpret_cast<const int*>(s_adv.linePtr + 0x25Cu), &curMeasure);
+        }
+        const bool pubOk = lineLive && (curPub == s_adv.lineNewPub) && (curMeasure == s_adv.lineNewMeasure);
+        const bool replSub = RouteTools_SubmitSmokeVehicleReplace(s_adv.vehA, s_adv.vehB, false);
+        const bool foreignBlocked = TwoStates_IsActive()
+            ? (lineLive && !LineAccept_CheckOwnershipForTest(s_adv.linePtr, 2))
+            : lineLive;
+        if (lineLive) {
+            (void)GameCalls_SubmitSmokeDeleteLinePtr(s_adv.linePtr);
+        }
+        FinishLineAcceptScenario(tick);
+        const bool ok = s_adv.lineVehCopied && pubOk && replSub && foreignBlocked;
+        char det[160] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "lineCopy=%u,live=%u,pub=%u->%u,m=%d->%d,replSub=%u,foreignBlk=%u",
+                    s_adv.lineVehCopied ? 1u : 0u, lineLive ? 1u : 0u,
+                    static_cast<unsigned>(s_adv.lineOldPub), static_cast<unsigned>(curPub),
+                    s_adv.lineOldMeasure, curMeasure, replSub ? 1u : 0u, foreignBlocked ? 1u : 0u);
+        LogWorldAct(gen, tick, "LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+void SmokeWorld_TickRailSignalPlaceRemove(int gen, bool isHost,
+                                          unsigned long long startTick, unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || startTick == 0ULL || s_adv.railSigPhase >= 4) return;
+
+    if (s_adv.railSigPhase == 0 && tick >= startTick) {
+        float cands[4][3] = {};
+        if (SmokeProbe_FindClearBuildSites(1, false, 44.0f, cands, nullptr, 4) <= 0) {
+            s_adv.railSigPhase = 4;
+            LogWorldAct(gen, tick, "RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST", "FAILED", "no_clear_site");
+            return;
+        }
+        const float* base = cands[0];
+        const float p0[3] = { base[0] - 18.0f, base[1], base[2] + 12.0f };
+        const float p1[3] = { base[0] + 18.0f, base[1], base[2] + 12.0f };
+        s_adv.railMidPos[0] = base[0];
+        s_adv.railMidPos[1] = base[1];
+        s_adv.railMidPos[2] = base[2] + 12.0f;
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_RAIL, p0, p1, 0, 0, nullptr, nullptr, 8);
+        s_adv.railSigWaitTick = tick + 22ULL;
+        s_adv.railSigPhase = 1;
+        LogWorldAct(gen, tick, "RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST", "SUBMITTED", "build_rail_for_signal");
+        return;
+    }
+
+    if (s_adv.railSigPhase == 1 && tick >= s_adv.railSigWaitTick) {
+        RoadSyncRoadLink link = {};
+        if (!RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_RAIL, s_adv.railMidPos, 45.0f, &link, nullptr, nullptr)) {
+            s_adv.railSigPhase = 4;
+            LogWorldAct(gen, tick, "RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST", "FAILED", "rail_seg_missing");
+            return;
+        }
+        const float sideOff[3] = { 0.0f, 0.0f, 3.0f };
+        if (!HoverTools_SubmitSmokeRailSignal(true, false, s_adv.railMidPos, sideOff, s_adv.sigPos)) {
+            (void)SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_RAIL, link.edgeB);
+            s_adv.railSigPhase = 4;
+            LogWorldAct(gen, tick, "RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST", "FAILED", "submit_rail_sig_place_fail");
+            return;
+        }
+        s_adv.railSigWaitTick = tick + 16ULL;
+        s_adv.railSigPhase = 2;
+        return;
+    }
+
+    if (s_adv.railSigPhase == 2 && tick >= s_adv.railSigWaitTick) {
+        s_adv.railSigPlaced = HoverTools_HasRailSignalNearPos(s_adv.sigPos, 12.0f);
+        const float zeroOff[3] = { 0.0f, 0.0f, 0.0f };
+        if (!s_adv.railSigPlaced ||
+            !HoverTools_SubmitSmokeRailSignal(false, false, s_adv.sigPos, zeroOff, nullptr)) {
+            RoadSyncRoadLink link = {};
+            if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_RAIL, s_adv.railMidPos, 45.0f, &link, nullptr, nullptr)) {
+                (void)SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_RAIL, link.edgeB);
+            }
+            s_adv.railSigPhase = 4;
+            LogWorldAct(gen, tick, "RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST", "FAILED",
+                        s_adv.railSigPlaced ? "remove_submit_fail" : "signal_not_placed");
+            return;
+        }
+        s_adv.railSigWaitTick = tick + 16ULL;
+        s_adv.railSigPhase = 3;
+        return;
+    }
+
+    if (s_adv.railSigPhase == 3 && tick >= s_adv.railSigWaitTick) {
+        const bool stillHas = HoverTools_HasRailSignalNearPos(s_adv.sigPos, 12.0f);
+        RoadSyncRoadLink link = {};
+        if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_RAIL, s_adv.railMidPos, 45.0f, &link, nullptr, nullptr)) {
+            (void)SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_RAIL, link.edgeB);
+        }
+        s_adv.railSigPhase = 4;
+        const bool ok = s_adv.railSigPlaced && !stillHas;
+        char det[64] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "placed=%u,removed=%u",
+                    s_adv.railSigPlaced ? 1u : 0u, stillHas ? 0u : 1u);
+        LogWorldAct(gen, tick, "RAIL_SIGNAL_PLACE_AND_REMOVE", "HOST", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+void SmokeWorld_TickOpenWindowDemolishSafety(int gen, bool isHost,
+                                             unsigned long long startTick, unsigned long long tick)
+{
+    if (!s_worldExeBase || startTick == 0ULL) return;
+    if (isHost) {
+        if (s_adv.openWinHostPhase == 0 && tick >= startTick) {
+            static const char* const kResNames[] = { "panelak3", "brick_house1", "DLC2_arabbuilding10" };
+            (void)SmokeProbe_ReadLastUnfinishedBuilding(&s_adv.openWinBeforeBldPtr, nullptr, nullptr);
+            s_adv.openWinCandCount = SmokeProbe_FindClearBuildSites(1, false, 36.0f, s_adv.openWinCands, nullptr, 4);
+            if (s_adv.openWinCandCount <= 0 ||
+                !SmokeProbe_FindBuildingTypeInMenu(kResNames, 3, BLD_CAT_RESIDENTIAL, s_adv.openWinSmallType,
+                                                   sizeof(s_adv.openWinSmallType))) {
+                s_adv.openWinHostPhase = 3;
+                return;
+            }
+            s_adv.openWinCandIdx = 0;
+            s_adv.openWinStartTick = tick;
+            s_adv.openWinHostPhase = 1;
+            SubmitPlaceBuilding(s_adv.openWinSmallType, s_adv.openWinCands[0], false, 0, 0);
+        } else if (s_adv.openWinHostPhase == 1 && tick >= s_adv.openWinStartTick + 8ULL) {
+            unsigned long long bldPtr = 0ULL;
+            float pos[3] = {};
+            int cat = 0;
+            if (SmokeProbe_ReadLastUnfinishedBuilding(&bldPtr, pos, &cat) &&
+                bldPtr != s_adv.openWinBeforeBldPtr) {
+                s_adv.openWinPlacedOk = true;
+                memcpy(s_adv.openWinPos, pos, 12);
+                s_adv.openWinCat = cat;
+                SmokeWorld_SubmitSetting(pos, cat, SETTINGS_FIELD_STOP, 1ULL);
+                s_adv.openWinHostPhase = 2;
+            } else if (s_adv.openWinCandIdx + 1 < s_adv.openWinCandCount) {
+                ++s_adv.openWinCandIdx;
+                s_adv.openWinStartTick = tick;
+                SubmitPlaceBuilding(s_adv.openWinSmallType, s_adv.openWinCands[s_adv.openWinCandIdx], false, 0, 0);
+            } else {
+                s_adv.openWinHostPhase = 3;
+            }
+        } else if (s_adv.openWinHostPhase == 2 && tick >= startTick + 30ULL) {
+            s_adv.openWinHostPhase = 3;
+            if (s_adv.openWinPlacedOk) {
+                SubmitDemolishBuilding(s_adv.openWinPos, s_adv.openWinCat, false);
+            }
+        }
+        return;
+    }
+
+    if (s_adv.openWinCliPhase == 0 && tick >= startTick + 22ULL) {
+        unsigned long long bldPtr = 0ULL;
+        float pos[3] = {};
+        int cat = 0;
+        unsigned long long vehPtr = SmokeProbe_FindOwnedVehiclePtr(1);
+        if (!vehPtr) vehPtr = SmokeProbe_FindOwnedVehiclePtr(0);
+        if (!SmokeProbe_ReadLastUnfinishedBuilding(&bldPtr, pos, &cat)) {
+            s_adv.openWinCliPhase = 2;
+            LogWorldAct(gen, tick, "OPEN_WINDOW_REMOTE_DEMOLISH_SAFETY", "CLIENT", "FAILED", "no_target_bld");
+            return;
+        }
+        s_adv.openWinArmTick = tick;
+        Commands_ArmRemoteWindowSafetyProbe(static_cast<uintptr_t>(bldPtr), static_cast<uintptr_t>(vehPtr));
+        s_adv.openWinCliPhase = 1;
+        LogWorldAct(gen, tick, "OPEN_WINDOW_REMOTE_DEMOLISH_SAFETY", "CLIENT", "SUBMITTED", "armed_remote_wnd_probe");
+        return;
+    }
+
+    if (s_adv.openWinCliPhase == 1) {
+        int triggered = 0, bldClosed = 0, vehCleared = 0, lineErased = 0, restored = 0;
+        const bool ready = Commands_ReadRemoteWindowSafetyResult(&triggered, &bldClosed, &vehCleared, &lineErased, &restored);
+        if (!ready && tick < s_adv.openWinArmTick + 32ULL) return;
+        s_adv.openWinCliPhase = 2;
+        const bool ok = ready && triggered && bldClosed && vehCleared && lineErased && restored;
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "trig=%d,bld=%d,veh=%d,line=%d,rest=%d",
+                    triggered, bldClosed, vehCleared, lineErased, restored);
+        LogWorldAct(gen, tick, "OPEN_WINDOW_REMOTE_DEMOLISH_SAFETY", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+void SmokeWorld_TickFactoryDirAndGroupPlan(int gen, bool isHost,
+                                           unsigned long long startTick, unsigned long long tick)
+{
+    if (!isHost || !s_worldExeBase || startTick == 0ULL || s_adv.facPhase >= 3) return;
+
+    if (s_adv.facPhase == 0 && tick >= startTick) {
+        float cands[4][3] = {};
+        if (SmokeProbe_FindClearBuildSites(1, false, 44.0f, cands, nullptr, 4) < 2) {
+            s_adv.facPhase = 3;
+            LogWorldAct(gen, tick, "FACTORY_DIR_AND_GROUP_PLAN_START", "HOST", "FAILED", "no_clear_sites");
+            return;
+        }
+        const float rp0[3] = { cands[0][0] - 12.0f, cands[0][1], cands[0][2] };
+        const float rp1[3] = { cands[0][0] + 12.0f, cands[0][1], cands[0][2] };
+        memcpy(s_adv.facRoadMid, cands[0], 12);
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_ROAD, rp0, rp1, 0, 0, nullptr, nullptr, 6, false, -1);
+
+        if (RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_FACTORYCONN, 1, false,
+                                            &s_adv.facFcLink, s_adv.facFcMid, nullptr, nullptr, nullptr)) {
+            s_adv.facFcFound = true;
+        } else {
+            const float fp0[3] = { cands[1][0] - 8.0f, cands[1][1], cands[1][2] };
+            const float fp1[3] = { cands[1][0] + 8.0f, cands[1][1], cands[1][2] };
+            memcpy(s_adv.facFcMid, cands[1], 12);
+            s_adv.facFcBuilt = true;
+            SubmitStraightSegment(ROAD_SYNC_CATEGORY_FACTORYCONN, fp0, fp1, 0, 0, nullptr, nullptr, 4, true, -1);
+        }
+        s_adv.facWaitTick = tick + 22ULL;
+        s_adv.facPhase = 1;
+        LogWorldAct(gen, tick, "FACTORY_DIR_AND_GROUP_PLAN_START", "HOST", "SUBMITTED", "plan_and_fc_prep");
+        return;
+    }
+
+    if (s_adv.facPhase == 1 && tick >= s_adv.facWaitTick) {
+        if (!s_adv.facFcFound) {
+            s_adv.facFcFound = RoadSync_FindSmokeSegmentNearPos(
+                ROAD_SYNC_CATEGORY_FACTORYCONN, s_adv.facFcMid, 45.0f, &s_adv.facFcLink, nullptr, nullptr);
+        }
+        bool dirSub = false;
+        if (s_adv.facFcFound &&
+            RoadSync_ReadSmokeSegmentDirection(ROAD_SYNC_CATEGORY_FACTORYCONN, s_adv.facFcLink, &s_adv.facOrigDir)) {
+            const int targetDir = (s_adv.facOrigDir == 1) ? 2 : 1;
+            dirSub = RoadSync_SubmitSmokeFactoryDirection(s_adv.facFcLink, targetDir);
+        }
+        const float boxMin[3] = { s_adv.facRoadMid[0] - 20.0f, s_adv.facRoadMid[1], s_adv.facRoadMid[2] - 20.0f };
+        const float boxMax[3] = { s_adv.facRoadMid[0] + 20.0f, s_adv.facRoadMid[1], s_adv.facRoadMid[2] + 20.0f };
+        const bool grpSub = RoadSync_SubmitSmokeGroupTool(boxMin, boxMax, 0, MakeSmokeBuildMode(true, 1));
+        const bool planSub = SubmitSmokeRoadPlanStartUnpaid();
+        s_adv.facWaitTick = tick + 18ULL;
+        s_adv.facPhase = 2;
+        if (!grpSub || !planSub || (s_adv.facFcFound && !dirSub)) {
+            s_adv.facPhase = 3;
+            LogWorldAct(gen, tick, "FACTORY_DIR_AND_GROUP_PLAN_START", "HOST", "FAILED", "submit_group_or_dir_fail");
+        }
+        return;
+    }
+
+    if (s_adv.facPhase == 2 && tick >= s_adv.facWaitTick) {
+        bool dirOk = !s_adv.facFcFound;
+        if (s_adv.facFcFound) {
+            int nowDir = -1;
+            const int expDir = (s_adv.facOrigDir == 1) ? 2 : 1;
+            dirOk = RoadSync_ReadSmokeSegmentDirection(ROAD_SYNC_CATEGORY_FACTORYCONN, s_adv.facFcLink, &nowDir) &&
+                    (nowDir == expDir);
+            (void)RoadSync_SubmitSmokeFactoryDirection(s_adv.facFcLink, s_adv.facOrigDir);
+            if (s_adv.facFcBuilt) {
+                (void)SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_FACTORYCONN, s_adv.facFcLink.edgeB);
+            }
+        }
+        bool foreignDirBlocked = true;
+        if (TwoStates_IsActive()) {
+            RoadSyncDirectionMsg fDir = {};
+            fDir.category = ROAD_SYNC_CATEGORY_FACTORYCONN;
+            fDir.piece.segStart[0] = 1500.0f;
+            fDir.piece.segStart[2] = 1500.0f;
+            fDir.piece.segEnd[0] = 1516.0f;
+            fDir.piece.segEnd[2] = 1500.0f;
+            fDir.piece.segPointCount = 4;
+            fDir.direction = 1;
+            foreignDirBlocked = !RoadSync_IsCommandDirectionAllowedForOwner(fDir, 1);
+        }
+        RoadSyncRoadLink rLink = {};
+        if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s_adv.facRoadMid, 40.0f, &rLink, nullptr, nullptr)) {
+            (void)SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_ROAD, rLink.edgeB);
+        }
+        s_adv.facPhase = 3;
+        const bool ok = dirOk && foreignDirBlocked;
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "fcFound=%u,dirOk=%u,foreignBlk=%u",
+                    s_adv.facFcFound ? 1u : 0u, dirOk ? 1u : 0u, foreignDirBlocked ? 1u : 0u);
+        LogWorldAct(gen, tick, "FACTORY_DIR_AND_GROUP_PLAN_START", "HOST", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+bool SmokeWorld_SubmitChaosHoverRailSignal(int stateOwner, unsigned long long* rng)
+{
+    if (!rng || !Commands_Capturing()) return false;
+    RoadSyncRoadLink sample = {};
+    float mid[3] = {};
+    float perp[3] = {};
+    if (!RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_RAIL, stateOwner, false,
+                                         &sample, mid, perp, nullptr, nullptr) &&
+        !RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_RAIL, 0, false,
+                                         &sample, mid, perp, nullptr, nullptr)) {
+        return false;
+    }
+    const bool chain = (SmokePoison_NextU64(rng) & 1ULL) != 0ULL;
+    if ((SmokePoison_NextU64(rng) % 3ULL) == 0ULL && HoverTools_HasRailSignalNearPos(mid, 12.0f)) {
+        const float zero[3] = { 0.0f, 0.0f, 0.0f };
+        return HoverTools_SubmitSmokeRailSignal(false, false, mid, zero, nullptr);
+    }
+    return HoverTools_SubmitSmokeRailSignal(true, chain, mid, perp, nullptr);
+}
+
+bool SmokeWorld_SubmitChaosSourceOrOfficeOp(int stateOwner, unsigned long long* rng)
+{
+    if (!rng || !Commands_Capturing()) return false;
+    if ((SmokePoison_NextU64(rng) & 1ULL) == 0ULL) {
+        unsigned long long bld = 0ULL, origSrc = 0ULL, newSrc = 0ULL;
+        return SourceSlots_SubmitSmokeAssignFirstSlot(stateOwner, &bld, &origSrc, &newSrc);
+    }
+    const unsigned long long coPtr = SmokeProbe_FindOwnedConstructionOfficePtr(stateOwner, nullptr, nullptr);
+    return coPtr ? GameCalls_SubmitSmokeOfficeReorder(coPtr) : false;
 }

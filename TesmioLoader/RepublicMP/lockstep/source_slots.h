@@ -43,3 +43,9 @@ struct SourceSlotsPerfStatsForTest {
     size_t listScratchCapacity;
 };
 void SourceSlots_GetStatsForTest(SourceSlotsPerfStatsForTest* out);
+
+bool SourceSlots_SubmitSmokeAssignFirstSlot(int stateOwner, unsigned long long* outBuilding,
+                                            unsigned long long* outOrigSource,
+                                            unsigned long long* outAssignedSource);
+bool SourceSlots_SubmitSmokeRestoreFirstSlot(unsigned long long building, unsigned long long origSource);
+bool SourceSlots_ReadFirstSlot(unsigned long long building, unsigned long long* outSource);

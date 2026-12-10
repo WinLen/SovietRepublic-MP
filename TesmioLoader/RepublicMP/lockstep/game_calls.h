@@ -81,4 +81,14 @@ enum SmokeVehActionKind {
 // Smoke testbed helpers: vehicle window actions and line creation/deletion.
 bool GameCalls_SubmitSmokeVehicleAction(int stateOwner, int preferVehIndex, SmokeVehActionKind kind, int* outVehIndex);
 bool GameCalls_SubmitSmokeLineOp(bool deleteLast, int* outLineCountBefore);
+bool GameCalls_SubmitSmokeDeleteLinePtr(unsigned long long linePtr);
+bool GameCalls_SubmitSmokeAssignCo(unsigned long long officeBld, unsigned long long siteBld, bool unassign);
+bool GameCalls_SubmitSmokeOfficeReorder(unsigned long long officeBld);
+bool GameCalls_ReadOfficeSites(unsigned long long officeBld, unsigned long long* outSites,
+                               size_t maxSites, size_t* outCount);
+bool GameCalls_ReadLineManagerCounts(int* outK0Count, int* outK1Count);
+bool GameCalls_ReadNewestLinePtrEx(int k0Before, int k1Before, unsigned long long* outLinePtr, int* outTotalLines);
+bool GameCalls_ReadNewestLinePtr(unsigned long long* outLinePtr, int* outTotalLines);
+bool GameCalls_IsLinePtrInManager(unsigned long long linePtr);
+bool GameCalls_SubmitSmokeAssignVehicleToLine(unsigned long long linePtr, unsigned long long vehPtr);
 

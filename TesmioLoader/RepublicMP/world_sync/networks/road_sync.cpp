@@ -5418,10 +5418,19 @@ void RoadSync_LockstepDirectionsDetect()
         auto it = std::lower_bound(g_lsDirections.begin(), g_lsDirections.end(), s.seg,
                                    [](const LsDirEntry& a, __int64 seg) { return a.seg < seg; });
         if (it == g_lsDirections.end() || it->seg != s.seg || it->direction == s.direction) continue;
+        const char* dirDesc = Tr("изменение направления чужого соединения", "changing foreign connection direction");
         RoadSyncDirectionMsg m = {};
         m.category = ROAD_SYNC_CATEGORY_FACTORYCONN;
         m.piece = s.piece;
         m.direction = s.direction;
+        if (!TwoStates_CheckBuildAllowed(s.piece.segStart[0], s.piece.segStart[2], dirDesc) ||
+            !TwoStates_CheckBuildAllowed(s.piece.segEnd[0], s.piece.segEnd[2], dirDesc)) {
+            RoadSyncDirectionMsg back = m;
+            back.direction = it->direction;
+            int local = 0;
+            ApplyDirection(back, &local);
+            continue;
+        }
         Commands_Submit(LS_CMD_DIRECTION, &m, sizeof(m));
         RoadSyncDirectionMsg back = m; // this PC's own segment, as it was
         back.direction = it->direction;
@@ -5430,8 +5439,21 @@ void RoadSync_LockstepDirectionsDetect()
     }
 }
 
+bool RoadSync_IsCommandDirectionAllowedForOwner(const RoadSyncDirectionMsg& msg, int cmdOwner)
+{
+    if (!TwoStates_IsActive()) return true;
+    if (cmdOwner != 1 && cmdOwner != 2) return true;
+    return TwoStates_CanBuildAt(msg.piece.segStart[0], msg.piece.segStart[2], cmdOwner) &&
+           TwoStates_CanBuildAt(msg.piece.segEnd[0], msg.piece.segEnd[2], cmdOwner);
+}
+
 bool RoadSync_ApplyCommandDirection(const RoadSyncDirectionMsg& msg)
 {
+    if (!RoadSync_IsCommandDirectionAllowedForOwner(msg, TwoStates_GetCommandOwner())) {
+        Logf("republicmp  ROAD_SYNC: command direction %d refused (foreign territory owner=%d)",
+             msg.direction, TwoStates_GetCommandOwner());
+        return false;
+    }
     int local = 0;
     bool ok = ApplyDirection(msg, &local) != 0;
     Logf("republicmp  ROAD_SYNC: command direction %d %s", msg.direction, ok ? "applied" : "NOT applied - connection not found");
@@ -6008,4 +6030,71 @@ bool RoadSync_AdoptSenderRangeForTest(__int64 manager, const RoadSyncDemolishMsg
 bool RoadSync_ShouldForceHoverNodeDemolishForTest(bool hasRange, int hoverNodeKind, int hoverEdgeKind, __int64 resolvedNode)
 {
     return ShouldForceHoverNodeDemolish(hasRange, hoverNodeKind, hoverEdgeKind, resolvedNode);
+}
+
+static void FillDirectionPieceFromLink(const RoadSyncRoadLink& link, RoadSyncUpgradePiece* outPiece)
+{
+    memset(outPiece, 0, sizeof(*outPiece));
+    memcpy(outPiece->segStart, link.edgeA, sizeof(outPiece->segStart));
+    memcpy(outPiece->segEnd, link.edgeB, sizeof(outPiece->segEnd));
+    outPiece->segPointCount = link.edgePoints;
+}
+
+bool RoadSync_ReadSmokeSegmentDirection(int category, const RoadSyncRoadLink& link, int* outDir)
+{
+    if (outDir) *outDir = -1;
+    const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(category);
+    if (!info || !g_exe) return false;
+    RoadSyncUpgradePiece piece = {};
+    FillDirectionPieceFromLink(link, &piece);
+    bool ok = false;
+    int dir = -1;
+    DiagLog_BeginSafeSeh();
+    __try {
+        __int64 manager = *(__int64*)(GetWorldThisPtr() + info->managerOffset);
+        bool reversed = false;
+        __int64 seg = manager ? FindLocalSegment(manager, piece, &reversed) : 0;
+        if (seg) {
+            int raw = *(int*)(seg + SEG_DIRECTION_OFFSET);
+            dir = (reversed && raw) ? (3 - raw) : raw;
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (ok && outDir) *outDir = dir;
+    return ok;
+}
+
+bool RoadSync_SubmitSmokeFactoryDirection(const RoadSyncRoadLink& link, int newDir)
+{
+    if (!g_exe || !Commands_Capturing() || newDir < 0 || newDir > 2) return false;
+    RoadSyncDirectionMsg m = {};
+    m.category = ROAD_SYNC_CATEGORY_FACTORYCONN;
+    FillDirectionPieceFromLink(link, &m.piece);
+    m.direction = newDir;
+    Commands_Submit(LS_CMD_DIRECTION, &m, sizeof(m));
+    return true;
+}
+
+bool RoadSync_SubmitSmokeGroupTool(const float minPt[3], const float maxPt[3], int mode, const BuildMode& buildMode)
+{
+    if (!g_exe || !minPt || !maxPt || !Commands_Capturing()) return false;
+    RoadSyncGroupToolMsg m = {};
+    m.category = ROAD_SYNC_GROUP_TOOL_CATEGORY;
+    m.mode = mode;
+    m.box[0] = minPt[0];
+    m.box[1] = minPt[1];
+    m.box[2] = minPt[2];
+    m.box[3] = maxPt[0];
+    m.box[4] = maxPt[1];
+    m.box[5] = maxPt[2];
+    m.cursor[0] = (minPt[0] + maxPt[0]) * 0.5f;
+    m.cursor[1] = (minPt[1] + maxPt[1]) * 0.5f;
+    m.cursor[2] = (minPt[2] + maxPt[2]) * 0.5f;
+    m.yaw = 0.0f;
+    m.buildMode = buildMode;
+    Commands_Submit(LS_CMD_GROUP_TOOL, &m, sizeof(m));
+    return true;
 }

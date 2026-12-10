@@ -3269,6 +3269,20 @@ bool GameCalls_SubmitSmokeVehicleAction(int stateOwner, int preferVehIndex, Smok
     return true;
 }
 
+static bool SubmitLineDeleteByPtr(U64 targetLine)
+{
+    if (!IsPointerLikeX64(targetLine)) return false;
+    const int siteIdx = FindSiteIndexByRva(0x377FD1u);
+    if (siteIdx < 0) return false;
+    U64 args[MAX_ARGS] = {};
+    args[0] = 0u;
+    args[1] = targetLine;
+    GameCallMsg msg = {};
+    if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
+    Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
+    return true;
+}
+
 bool GameCalls_SubmitSmokeLineOp(bool deleteLast, int* outLineCountBefore)
 {
     if (outLineCountBefore) *outLineCountBefore = 0;
@@ -3284,26 +3298,192 @@ bool GameCalls_SubmitSmokeLineOp(bool deleteLast, int* outLineCountBefore)
     (void)ReadPtrVectorRange(linesMgr + 0x18u, k1Vec, k1Count);
     if (outLineCountBefore) *outLineCountBefore = static_cast<int>(k0Count + k1Count);
 
-    const unsigned siteRva = deleteLast ? 0x377FD1u : 0x377D57u;
-    const int siteIdx = FindSiteIndexByRva(siteRva);
-    if (siteIdx < 0) return false;
-
-    U64 args[MAX_ARGS] = {};
-    if (!deleteLast) {
-        args[0] = linesMgr;
-        args[1] = 1u; // bitmask 0x552 in 0x4BD260 accepts {1, 4, 6, 8, 10}; 0x377D4B uses 1 (road line)
-    } else {
+    if (deleteLast) {
         U64 targetLine = 0;
         if (k0Count > 0) {
             (void)SafeReadPod((const U64*)(k0Vec[0] + (k0Count - 1u) * sizeof(U64)), &targetLine);
         } else if (k1Count > 0) {
             (void)SafeReadPod((const U64*)(k1Vec[0] + (k1Count - 1u) * sizeof(U64)), &targetLine);
         }
-        if (!IsPointerLikeX64(targetLine)) return false;
-        args[0] = 0u;
-        args[1] = targetLine;
+        return SubmitLineDeleteByPtr(targetLine);
     }
 
+    const int siteIdx = FindSiteIndexByRva(0x377D57u);
+    if (siteIdx < 0) return false;
+    U64 args[MAX_ARGS] = {};
+    args[0] = linesMgr;
+    args[1] = 1u; // bitmask 0x552 in 0x4BD260 accepts {1, 4, 6, 8, 10}; 0x377D4B uses 1 (road line)
+
+    GameCallMsg msg = {};
+    if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
+    Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
+    return true;
+}
+
+bool GameCalls_SubmitSmokeDeleteLinePtr(unsigned long long linePtr)
+{
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !Commands_Capturing()) return false;
+    return SubmitLineDeleteByPtr(linePtr);
+}
+
+bool GameCalls_SubmitSmokeAssignCo(unsigned long long officeBld, unsigned long long siteBld, bool unassign)
+{
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !Commands_Capturing() ||
+        !IsPointerLikeX64(officeBld) || !IsPointerLikeX64(siteBld)) {
+        return false;
+    }
+    const unsigned siteRva = unassign ? 0x74AA1Fu : 0x74A99Au;
+    const int siteIdx = FindSiteIndexByRva(siteRva);
+    if (siteIdx < 0) return false;
+    U64 args[MAX_ARGS] = {};
+    args[0] = (U64)World();
+    args[1] = officeBld;
+    args[2] = siteBld;
+    GameCallMsg msg = {};
+    if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
+    Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));
+    return true;
+}
+
+bool GameCalls_ReadOfficeSites(unsigned long long officeBld, unsigned long long* outSites,
+                               size_t maxSites, size_t* outCount)
+{
+    if (outCount) *outCount = 0;
+    if (!officeBld || !IsPointerLikeX64(officeBld)) return false;
+    U64 siteVec[2] = {};
+    U64 distVec[2] = {};
+    U64 count = 0;
+    if (!ReadOfficeAssignedVectors(reinterpret_cast<const BYTE*>(officeBld), siteVec, distVec, count)) {
+        return false;
+    }
+    const size_t n = static_cast<size_t>(count);
+    if (outSites && maxSites > 0) {
+        const size_t copyN = (n < maxSites) ? n : maxSites;
+        for (size_t i = 0; i < copyN; ++i) {
+            U64 p = 0;
+            if (!SafeReadPod(reinterpret_cast<const U64*>(siteVec[0] + i * sizeof(U64)), &p)) return false;
+            outSites[i] = p;
+        }
+    }
+    if (outCount) *outCount = n;
+    return true;
+}
+
+bool GameCalls_SubmitSmokeOfficeReorder(unsigned long long officeBld)
+{
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !Commands_Capturing() || !IsPointerLikeX64(officeBld)) {
+        return false;
+    }
+    const BYTE* office = reinterpret_cast<const BYTE*>(officeBld);
+    U64 siteVec[2] = {};
+    U64 distVec[2] = {};
+    U64 count = 0;
+    if (!ReadOfficeAssignedVectors(office, siteVec, distVec, count) || count < 2u || count > kMaxOfficeReorderCount) {
+        return false;
+    }
+    BYTE buf[sizeof(OfficeReorderHeader) + kMaxOfficeReorderCount * sizeof(unsigned short)] = {};
+    OfficeReorderHeader hdr = {};
+    hdr.count = static_cast<unsigned short>(count);
+    if (!Ref_Building(officeBld, hdr.office)) return false;
+    memcpy(buf, &hdr, sizeof(hdr));
+    unsigned short* order = reinterpret_cast<unsigned short*>(buf + sizeof(hdr));
+    for (U64 i = 0; i < count; ++i) {
+        order[i] = static_cast<unsigned short>(count - 1u - i);
+    }
+    Commands_Submit(LS_CMD_OFFICE_REORDER, buf, sizeof(OfficeReorderHeader) + static_cast<size_t>(count) * sizeof(unsigned short));
+    return true;
+}
+
+static bool ReadLinesMgrVectors(U64& outLinesMgr, U64 k0Vec[2], U64& k0Count, U64 k1Vec[2], U64& k1Count)
+{
+    outLinesMgr = 0;
+    k0Vec[0] = k0Vec[1] = 0;
+    k1Vec[0] = k1Vec[1] = 0;
+    k0Count = k1Count = 0;
+    if (!g_exeBase) return false;
+    if (!SafeReadPod(reinterpret_cast<const U64*>(World() + LINES_OFFSET), &outLinesMgr) || !IsPointerLikeX64(outLinesMgr)) {
+        return false;
+    }
+    (void)ReadPtrVectorRange(outLinesMgr, k0Vec, k0Count);
+    (void)ReadPtrVectorRange(outLinesMgr + 0x18u, k1Vec, k1Count);
+    return true;
+}
+
+static bool VectorContainsLinePtr(const U64 vec[2], U64 count, U64 linePtr)
+{
+    for (U64 i = 0; i < count; ++i) {
+        U64 elem = 0;
+        if (SafeReadPod(reinterpret_cast<const U64*>(vec[0] + i * sizeof(U64)), &elem) && elem == linePtr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GameCalls_ReadLineManagerCounts(int* outK0Count, int* outK1Count)
+{
+    if (outK0Count) *outK0Count = 0;
+    if (outK1Count) *outK1Count = 0;
+    U64 linesMgr = 0, k0Vec[2] = {}, k1Vec[2] = {}, k0Count = 0, k1Count = 0;
+    if (!ReadLinesMgrVectors(linesMgr, k0Vec, k0Count, k1Vec, k1Count)) return false;
+    if (outK0Count) *outK0Count = static_cast<int>(k0Count);
+    if (outK1Count) *outK1Count = static_cast<int>(k1Count);
+    return true;
+}
+
+bool GameCalls_ReadNewestLinePtrEx(int k0Before, int k1Before, unsigned long long* outLinePtr, int* outTotalLines)
+{
+    if (outLinePtr) *outLinePtr = 0ULL;
+    if (outTotalLines) *outTotalLines = 0;
+    U64 linesMgr = 0, k0Vec[2] = {}, k1Vec[2] = {}, k0Count = 0, k1Count = 0;
+    if (!ReadLinesMgrVectors(linesMgr, k0Vec, k0Count, k1Vec, k1Count)) return false;
+    if (outTotalLines) *outTotalLines = static_cast<int>(k0Count + k1Count);
+    U64 target = 0;
+    if (k0Before >= 0 && static_cast<int>(k0Count) > k0Before) {
+        (void)SafeReadPod(reinterpret_cast<const U64*>(k0Vec[0] + (k0Count - 1u) * sizeof(U64)), &target);
+    } else if (k1Before >= 0 && static_cast<int>(k1Count) > k1Before) {
+        (void)SafeReadPod(reinterpret_cast<const U64*>(k1Vec[0] + (k1Count - 1u) * sizeof(U64)), &target);
+    } else if (k0Before >= 0 && k1Before >= 0) {
+        return false;
+    } else if (k0Count > 0) {
+        (void)SafeReadPod(reinterpret_cast<const U64*>(k0Vec[0] + (k0Count - 1u) * sizeof(U64)), &target);
+    } else if (k1Count > 0) {
+        (void)SafeReadPod(reinterpret_cast<const U64*>(k1Vec[0] + (k1Count - 1u) * sizeof(U64)), &target);
+    }
+    if (!IsPointerLikeX64(target)) return false;
+    if (outLinePtr) *outLinePtr = target;
+    return true;
+}
+
+bool GameCalls_ReadNewestLinePtr(unsigned long long* outLinePtr, int* outTotalLines)
+{
+    return GameCalls_ReadNewestLinePtrEx(-1, -1, outLinePtr, outTotalLines);
+}
+
+bool GameCalls_IsLinePtrInManager(unsigned long long linePtr)
+{
+    if (!IsPointerLikeX64(linePtr)) return false;
+    U64 linesMgr = 0, k0Vec[2] = {}, k1Vec[2] = {}, k0Count = 0, k1Count = 0;
+    if (!ReadLinesMgrVectors(linesMgr, k0Vec, k0Count, k1Vec, k1Count)) return false;
+    return VectorContainsLinePtr(k0Vec, k0Count, linePtr) || VectorContainsLinePtr(k1Vec, k1Count, linePtr);
+}
+
+bool GameCalls_SubmitSmokeAssignVehicleToLine(unsigned long long linePtr, unsigned long long vehPtr)
+{
+    if (!g_exeBase || !SaveSync_IsWorldLoaded() || !Commands_Capturing() ||
+        !IsPointerLikeX64(linePtr) || !IsPointerLikeX64(vehPtr)) {
+        return false;
+    }
+    const int siteIdx = FindSiteIndexByRva(SITE_LINES_LIST_ASSIGN_VEHICLE_RVA);
+    if (siteIdx < 0) return false;
+    U64 linesMgr = 0;
+    if (!SafeReadPod(reinterpret_cast<const U64*>(World() + LINES_OFFSET), &linesMgr) || !IsPointerLikeX64(linesMgr)) {
+        return false;
+    }
+    U64 args[MAX_ARGS] = {};
+    args[0] = linesMgr;
+    args[1] = linePtr;
+    args[2] = vehPtr;
     GameCallMsg msg = {};
     if (!SafeCaptureSmokeCall(static_cast<unsigned>(siteIdx), args, &msg)) return false;
     Commands_Submit(LS_CMD_GAME_CALL, &msg, sizeof(msg));

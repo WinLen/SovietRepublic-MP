@@ -9279,3 +9279,589 @@ bool Test_V1824_FiveCrashFixes()
 
     return true;
 }
+
+namespace {
+
+static std::vector<BYTE*> g_v1825CityListStorage;
+static int g_v1825CityDeleteResult = 1;
+static void* g_v1825LastDeletedCity = nullptr;
+static int g_v1825CityDeleteCalls = 0;
+
+static bool MockCityDeleteHandler(void* world, void* city)
+{
+    (void)world;
+    ++g_v1825CityDeleteCalls;
+    g_v1825LastDeletedCity = city;
+    if (!g_v1825CityDeleteResult) return false;
+    auto it = std::find(g_v1825CityListStorage.begin(), g_v1825CityListStorage.end(),
+                        static_cast<BYTE*>(city));
+    if (it != g_v1825CityListStorage.end()) {
+        g_v1825CityListStorage.erase(it);
+        BYTE* worldPtr = g_mockExeBuffer + WORLD_RVA;
+        WriteMockVectorHeader(worldPtr + 0x103E8u, g_v1825CityListStorage);
+    }
+    return true;
+}
+
+static int g_v1825VehWndClearCalls = 0;
+static void* g_v1825LastVehWndCleared = nullptr;
+
+static void MockWndClearCaches(void* world, void* wnd)
+{
+    (void)world;
+    ++g_v1825VehWndClearCalls;
+    g_v1825LastVehWndCleared = wnd;
+}
+
+static bool SubTest_Wave2Part1_Mode0ResearchIsolation()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> rItems(2u * RESEARCH_ITEM_STRIDE, 0u);
+    *reinterpret_cast<int32_t*>(rItems.data() + RESEARCH_ITEM_AVAILABLE_OFFSET) = 1;
+    *reinterpret_cast<float*>(rItems.data() + RESEARCH_ITEM_PROGRESS_OFFSET) = 12.5f;
+    *reinterpret_cast<BYTE**>(world + WORLD_RESEARCH_VEC_BEGIN_OFFSET) = rItems.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESEARCH_VEC_END_OFFSET) = rItems.data() + rItems.size();
+    world[WORLD_RESEARCH_UNLOCKS_OFFSET] = 0x55u;
+
+    std::filesystem::path dir = std::filesystem::path(g_mockBaseDir) / "v1825_mode0_stale";
+    std::filesystem::path outDir = std::filesystem::path(g_mockBaseDir) / "v1825_mode0_out";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(outDir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::filesystem::create_directories(outDir, ec);
+
+    {
+        FILE* f = nullptr;
+        TEST_CHECK(fopen_s(&f, (dir / "republicmp_coop.ini").string().c_str(), "wb") == 0 && f);
+        fprintf(f,
+                "coop_mode=0\n"
+                "state1_research_unlocked=1\n"
+                "state2_research_unlocked=2\n"
+                "engine_research_unlocked=1\n"
+                "engine_research_active=1\n"
+                "veh_licenses_state1_unlocked=1\n"
+                "space_milestones_state1=1,0,0\n"
+                "orbit_owners=1,2\n");
+        fclose(f);
+    }
+    {
+        FILE* f1 = nullptr;
+        FILE* f2 = nullptr;
+        BYTE junk[64] = {};
+        memset(junk, 0xA5, sizeof(junk));
+        TEST_CHECK(fopen_s(&f1, (dir / "research_state1.bin").string().c_str(), "wb") == 0 && f1);
+        fwrite(junk, 1, sizeof(junk), f1);
+        fclose(f1);
+        TEST_CHECK(fopen_s(&f2, (dir / "research_state2.bin").string().c_str(), "wb") == 0 && f2);
+        fwrite(junk, 1, sizeof(junk), f2);
+        fclose(f2);
+    }
+
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(dir.string().c_str(), true));
+    TEST_CHECK(TwoStates_GetMode() == COOP_MODE_ONE_STATE);
+    TEST_CHECK(world[WORLD_RESEARCH_UNLOCKS_OFFSET] == 0x55u);
+    TEST_CHECK(*reinterpret_cast<float*>(rItems.data() + RESEARCH_ITEM_PROGRESS_OFFSET) == 12.5f);
+
+    TwoStates_OnAnyWorldLoaded(true);
+    TEST_CHECK(world[WORLD_RESEARCH_UNLOCKS_OFFSET] == 0x55u);
+    TEST_CHECK(*reinterpret_cast<float*>(rItems.data() + RESEARCH_ITEM_PROGRESS_OFFSET) == 12.5f);
+
+    TEST_CHECK(TwoStates_WriteSaveMetaToDir(outDir.string().c_str()));
+    TEST_CHECK(!std::filesystem::exists(outDir / "research_state1.bin", ec));
+    TEST_CHECK(!std::filesystem::exists(outDir / "research_state2.bin", ec));
+
+    std::string iniText;
+    {
+        FILE* f = nullptr;
+        TEST_CHECK(fopen_s(&f, (outDir / "republicmp_coop.ini").string().c_str(), "rb") == 0 && f);
+        char buf[1024] = {};
+        size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+        fclose(f);
+        iniText.assign(buf, n);
+    }
+    TEST_CHECK(iniText.find("coop_mode=0") != std::string::npos);
+    TEST_CHECK(iniText.find("state1_research") == std::string::npos);
+    TEST_CHECK(iniText.find("engine_research") == std::string::npos);
+    TEST_CHECK(iniText.find("space_milestones") == std::string::npos);
+    TEST_CHECK(iniText.find("orbit_owners") == std::string::npos);
+
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(outDir, ec);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Wave2Part1_CityDeleteReturnAndWindowClose()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> cityA(0x100u, 0u);
+    std::vector<BYTE> cityB(0x100u, 0u);
+    const float posA[3] = { 100.0f, 10.0f, 200.0f };
+    const float posB[3] = { 300.0f, 10.0f, 400.0f };
+    memcpy(cityA.data() + 4u, posA, sizeof(posA));
+    memcpy(cityB.data() + 4u, posB, sizeof(posB));
+    unsigned wordsA[3] = {};
+    memcpy(wordsA, posA, sizeof(wordsA));
+    const unsigned checkA = Ref_FnvWords(wordsA, 3);
+
+    g_v1825CityListStorage = { cityA.data(), cityB.data() };
+    WriteMockVectorHeader(world + 0x103E8u, g_v1825CityListStorage);
+
+    std::vector<BYTE> wndA(0x300u, 0u);
+    std::vector<BYTE> wndB(0x300u, 0u);
+    *reinterpret_cast<uintptr_t*>(wndA.data() + WND_BUILDING_PTR_OFFSET) = reinterpret_cast<uintptr_t>(cityA.data());
+    *reinterpret_cast<uintptr_t*>(wndB.data() + WND_BUILDING_PTR_OFFSET) = reinterpret_cast<uintptr_t>(cityB.data());
+    std::vector<BYTE*> wins = { wndA.data(), wndB.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, wins);
+
+    // 1. Engine refuses delete (returns false): list size unchanged, shouldClose untouched, returns false.
+    g_v1825CityDeleteResult = 0;
+    g_v1825CityDeleteCalls = 0;
+    g_v1825LastDeletedCity = nullptr;
+    TEST_CHECK(!Rename_InvokeApplyCityDeleteForTest(0u, checkA, &MockCityDeleteHandler));
+    TEST_CHECK(g_v1825CityDeleteCalls == 1);
+    TEST_CHECK(g_v1825LastDeletedCity == cityA.data());
+    TEST_CHECK(g_v1825CityListStorage.size() == 2u);
+    TEST_CHECK(wndA[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(wndB[WND_SHOULD_CLOSE_OFFSET] == 0u);
+
+    // 2. Engine accepts delete (returns true): matching window marked shouldClose=1, wndB preserved.
+    g_v1825CityDeleteResult = 1;
+    TEST_CHECK(Rename_InvokeApplyCityDeleteForTest(0u, checkA, &MockCityDeleteHandler));
+    TEST_CHECK(g_v1825CityDeleteCalls == 2);
+    TEST_CHECK(g_v1825CityListStorage.size() == 1u);
+    TEST_CHECK(g_v1825CityListStorage[0] == cityB.data());
+    TEST_CHECK(wndA[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(wndB[WND_SHOULD_CLOSE_OFFSET] == 0u);
+
+    g_v1825CityListStorage.clear();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Wave2Part1_NotifyDestroyedVehicleWndClear()
+{
+    ResetMockWorldMemory();
+    std::vector<BYTE> bld1(0x100u, 0u);
+    std::vector<BYTE> bld2(0x100u, 0u);
+    std::vector<BYTE> veh(0x100u, 0u);
+
+    std::vector<BYTE> wndBld(0x300u, 0u);
+    std::vector<BYTE> wndVeh(0x300u, 0u);
+    std::vector<BYTE> wndLine(0x300u, 0u);
+    std::vector<BYTE> lineSub(0x240u, 0u);
+    std::vector<uintptr_t> subBlds = {
+        reinterpret_cast<uintptr_t>(bld1.data()),
+        reinterpret_cast<uintptr_t>(bld2.data()),
+    };
+
+    *reinterpret_cast<uintptr_t*>(wndBld.data() + WND_BUILDING_PTR_OFFSET) = reinterpret_cast<uintptr_t>(bld1.data());
+    *reinterpret_cast<int32_t*>(wndBld.data() + WND_KIND_OFFSET) = 0;
+
+    *reinterpret_cast<uintptr_t*>(wndVeh.data() + WND_BUILDING_PTR_OFFSET) = reinterpret_cast<uintptr_t>(veh.data());
+    *reinterpret_cast<int32_t*>(wndVeh.data() + WND_KIND_OFFSET) = 1;
+    *reinterpret_cast<uintptr_t*>(wndVeh.data() + WND_CACHE_PTR0_OFFSET) = 0x11110000ULL;
+    *reinterpret_cast<uintptr_t*>(wndVeh.data() + WND_CACHE_PTR1_OFFSET) = 0x22220000ULL;
+    *reinterpret_cast<uintptr_t*>(wndVeh.data() + WND_CACHE_PTR2_OFFSET) = 0x33330000ULL;
+
+    WriteMockVectorHeader(lineSub.data() + WND_SUB_BLDS_BEGIN_OFF, subBlds);
+    *reinterpret_cast<int32_t*>(wndLine.data() + WND_KIND_OFFSET) = 8;
+    *reinterpret_cast<uintptr_t*>(wndLine.data() + WND_SUB_PTR_OFFSET) = reinterpret_cast<uintptr_t>(lineSub.data());
+
+    std::vector<BYTE*> wins = { wndBld.data(), wndVeh.data(), wndLine.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, wins);
+
+    g_v1825VehWndClearCalls = 0;
+    g_v1825LastVehWndCleared = nullptr;
+    Commands_SetWndClearCachesForTest(&MockWndClearCaches);
+    Commands_BeginRemoteReplayScope();
+    TEST_CHECK(Commands_IsApplyingRemote());
+
+    Commands_NotifyBuildingDestroyed(reinterpret_cast<uintptr_t>(bld1.data()));
+    TEST_CHECK(wndBld[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(g_v1825VehWndClearCalls == 1);
+    TEST_CHECK(g_v1825LastVehWndCleared == wndVeh.data());
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndVeh.data() + WND_CACHE_PTR0_OFFSET) == 0ULL);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndVeh.data() + WND_CACHE_PTR1_OFFSET) == 0ULL);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndVeh.data() + WND_CACHE_PTR2_OFFSET) == 0ULL);
+
+    uintptr_t subBeg = *reinterpret_cast<uintptr_t*>(lineSub.data() + WND_SUB_BLDS_BEGIN_OFF);
+    uintptr_t subEnd = *reinterpret_cast<uintptr_t*>(lineSub.data() + WND_SUB_BLDS_END_OFF);
+    TEST_CHECK(subEnd - subBeg == sizeof(uintptr_t));
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(subBeg) == reinterpret_cast<uintptr_t>(bld2.data()));
+
+    Commands_EndRemoteReplayScope();
+
+    // Probe helper smoke-check: arms around RemoteReplayScope, verifies all 3 window guards & restores vector.
+    Commands_ArmRemoteWindowSafetyProbe(reinterpret_cast<uintptr_t>(bld2.data()),
+                                        reinterpret_cast<uintptr_t>(veh.data()));
+    Commands_BeginRemoteReplayScope();
+    Commands_NotifyBuildingDestroyed(reinterpret_cast<uintptr_t>(bld2.data()));
+    Commands_EndRemoteReplayScope();
+    int trig = 0, bClosed = 0, vCleared = 0, lErased = 0, rest = 0;
+    TEST_CHECK(Commands_ReadRemoteWindowSafetyResult(&trig, &bClosed, &vCleared, &lErased, &rest));
+    TEST_CHECK(trig == 1 && bClosed == 1 && vCleared == 1 && lErased == 1 && rest == 1);
+
+    Commands_SetWndClearCachesForTest(nullptr);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Wave2Part1_LineAcceptOwnershipGate()
+{
+    ResetMockWorldMemory();
+    double initRub[2] = { 100000.0, 100000.0 };
+    double initUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    TwoStates_OnWorldLoaded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> borderSov(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> stWest(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> stEast(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<BYTE**>(world + WORLD_SOVIET_BORDER_BLD_OFF) = borderSov.data();
+
+    const int wKey = TwoStates_BuildingPosKey(-1500.0f, -1500.0f);
+    const int eKey = TwoStates_BuildingPosKey(1500.0f, 1500.0f);
+    *reinterpret_cast<int32_t*>(stWest.data()) = wKey;
+    *reinterpret_cast<float*>(stWest.data() + OBJ_POS_OFFSET) = -1500.0f;
+    *reinterpret_cast<float*>(stWest.data() + OBJ_POS_OFFSET + 8u) = -1500.0f;
+    *reinterpret_cast<int32_t*>(stEast.data()) = eKey;
+    *reinterpret_cast<float*>(stEast.data() + OBJ_POS_OFFSET) = 1500.0f;
+    *reinterpret_cast<float*>(stEast.data() + OBJ_POS_OFFSET + 8u) = 1500.0f;
+
+    std::vector<BYTE> vehWest(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> vehEast(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int32_t*>(vehWest.data() + VEH_ID_OFFSET) = 8101;
+    *reinterpret_cast<int32_t*>(vehEast.data() + VEH_ID_OFFSET) = 8102;
+    TwoStates_RegisterVehicleOwner(8101, 1);
+    TwoStates_RegisterVehicleOwner(8102, 2);
+
+    std::vector<BYTE> line(0x400u, 0u);
+    std::vector<BYTE*> vehVec = { vehWest.data() };
+    std::vector<BYTE*> stVec = { borderSov.data() };
+    WriteMockVectorHeader(line.data() + 0x240u, vehVec);
+    WriteMockVectorHeader(line.data() + 0x210u, stVec);
+
+    // 1. Own vehicle + border station only: owner 1 allowed, owner 2 rejected.
+    TEST_CHECK(LineAccept_CheckOwnershipForTest(reinterpret_cast<unsigned __int64>(line.data()), 1));
+    TEST_CHECK(!LineAccept_CheckOwnershipForTest(reinterpret_cast<unsigned __int64>(line.data()), 2));
+
+    // 2. Rival station only (no vehicles): owner 1 rejected, owner 2 allowed.
+    vehVec.clear();
+    stVec = { stEast.data() };
+    WriteMockVectorHeader(line.data() + 0x240u, vehVec);
+    WriteMockVectorHeader(line.data() + 0x210u, stVec);
+    TEST_CHECK(!LineAccept_CheckOwnershipForTest(reinterpret_cast<unsigned __int64>(line.data()), 1));
+    TEST_CHECK(LineAccept_CheckOwnershipForTest(reinterpret_cast<unsigned __int64>(line.data()), 2));
+
+    // 3. Mixed stations (west + east): owner 1 allowed when no foreign vehicle, blocked when vehEast attached.
+    stVec = { stWest.data(), stEast.data() };
+    WriteMockVectorHeader(line.data() + 0x210u, stVec);
+    TEST_CHECK(LineAccept_CheckOwnershipForTest(reinterpret_cast<unsigned __int64>(line.data()), 1));
+    vehVec = { vehEast.data() };
+    WriteMockVectorHeader(line.data() + 0x240u, vehVec);
+    TEST_CHECK(!LineAccept_CheckOwnershipForTest(reinterpret_cast<unsigned __int64>(line.data()), 1));
+
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Wave2Part1_FactoryDirectionOwnership()
+{
+    ResetMockWorldMemory();
+    double initRub[2] = { 100000.0, 100000.0 };
+    double initUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    TwoStates_OnWorldLoaded();
+
+    RoadSyncDirectionMsg westDir = {};
+    westDir.category = ROAD_SYNC_CATEGORY_FACTORYCONN;
+    westDir.piece.segStart[0] = -1500.0f;
+    westDir.piece.segStart[2] = -1500.0f;
+    westDir.piece.segEnd[0] = -1484.0f;
+    westDir.piece.segEnd[2] = -1500.0f;
+    westDir.direction = 1;
+
+    RoadSyncDirectionMsg eastDir = {};
+    eastDir.category = ROAD_SYNC_CATEGORY_FACTORYCONN;
+    eastDir.piece.segStart[0] = 1500.0f;
+    eastDir.piece.segStart[2] = 1500.0f;
+    eastDir.piece.segEnd[0] = 1516.0f;
+    eastDir.piece.segEnd[2] = 1500.0f;
+    eastDir.direction = 2;
+
+    TEST_CHECK(RoadSync_IsCommandDirectionAllowedForOwner(westDir, 1));
+    TEST_CHECK(!RoadSync_IsCommandDirectionAllowedForOwner(westDir, 2));
+    TEST_CHECK(!RoadSync_IsCommandDirectionAllowedForOwner(eastDir, 1));
+    TEST_CHECK(RoadSync_IsCommandDirectionAllowedForOwner(eastDir, 2));
+
+    TwoStates_BeginCommand(1);
+    TEST_CHECK(!RoadSync_ApplyCommandDirection(eastDir));
+    TwoStates_EndCommand(1);
+
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Wave2Part1_ReadNewestLinePtrEx()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> lineA(0x80u, 0u), lineB(0x80u, 0u), lineC(0x80u, 0u);
+    std::vector<BYTE*> k0Vec = { lineA.data() };
+    std::vector<BYTE*> k1Vec = { lineB.data() };
+    std::vector<BYTE> linesMgr(0x40u, 0u);
+    WriteMockVectorHeader(linesMgr.data(), k0Vec);
+    WriteMockVectorHeader(linesMgr.data() + 0x18u, k1Vec);
+    *reinterpret_cast<BYTE**>(world + WORLD_LINES_OFFSET) = linesMgr.data();
+
+    int k0Before = -1, k1Before = -1;
+    TEST_CHECK(GameCalls_ReadLineManagerCounts(&k0Before, &k1Before));
+    TEST_CHECK(k0Before == 1 && k1Before == 1);
+
+    unsigned long long linePtr = 0ULL;
+    int totalLines = 0;
+    // Neither vector grew -> Ex rejects stale selection; legacy picks k0Vec.back().
+    TEST_CHECK(!GameCalls_ReadNewestLinePtrEx(k0Before, k1Before, &linePtr, &totalLines));
+    TEST_CHECK(totalLines == 2 && linePtr == 0ULL);
+    TEST_CHECK(GameCalls_ReadNewestLinePtr(&linePtr, &totalLines));
+    TEST_CHECK(linePtr == reinterpret_cast<unsigned long long>(lineA.data()));
+
+    // When k1 grows even though k0 is non-empty, Ex returns k1Vec.back() (lineC).
+    k1Vec.push_back(lineC.data());
+    WriteMockVectorHeader(linesMgr.data() + 0x18u, k1Vec);
+    TEST_CHECK(GameCalls_ReadNewestLinePtrEx(k0Before, k1Before, &linePtr, &totalLines));
+    TEST_CHECK(totalLines == 3 && linePtr == reinterpret_cast<unsigned long long>(lineC.data()));
+
+    // GameCalls_IsLinePtrInManager tracks both k0Vec and k1Vec membership.
+    TEST_CHECK(GameCalls_IsLinePtrInManager(reinterpret_cast<unsigned long long>(lineA.data())));
+    TEST_CHECK(GameCalls_IsLinePtrInManager(reinterpret_cast<unsigned long long>(lineC.data())));
+    k1Vec.pop_back();
+    WriteMockVectorHeader(linesMgr.data() + 0x18u, k1Vec);
+    TEST_CHECK(!GameCalls_IsLinePtrInManager(reinterpret_cast<unsigned long long>(lineC.data())));
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_Wave2Part1_LineAcceptPublicGcGuard()
+{
+    ResetMockWorldMemory();
+    const unsigned char sigLCopy[16] = { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8b, 0xc4, 0x44, 0x88, 0x48, 0x20 };
+    const unsigned char sigLMerge[16] = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41 };
+    const unsigned char sigLDirty[16] = { 0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
+    const unsigned char sigLVeh[16] = { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0xf5, 0x02, 0x00, 0x00, 0x53, 0x41, 0x56, 0x48, 0x83, 0xec, 0x38 };
+    const unsigned char sigLName[16] = { 0x48, 0x85, 0xd2, 0x0f, 0x84, 0x78, 0x01, 0x00, 0x00, 0x4c, 0x8b, 0xdc, 0x56, 0x48, 0x81, 0xec };
+    memcpy(g_mockExeBuffer + 0x4BBCB0, sigLCopy, 16);
+    memcpy(g_mockExeBuffer + 0x4BAA20, sigLMerge, 16);
+    memcpy(g_mockExeBuffer + 0x245730, sigLDirty, 16);
+    memcpy(g_mockExeBuffer + 0x4BDAD0, sigLVeh, 16);
+    memcpy(g_mockExeBuffer + 0x4BFA80, sigLName, 16);
+
+    double initRub[2] = { 100000.0, 100000.0 };
+    double initUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    TwoStates_OnWorldLoaded();
+    Commands_SetSession(COMMANDS_OFF);
+    Commands_SetSession(COMMANDS_HOST);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> line(0x290u, 0u);
+    std::vector<BYTE*> k0Vec = { line.data() };
+    std::vector<BYTE> linesMgr(0x40u, 0u);
+    WriteMockVectorHeader(linesMgr.data(), k0Vec);
+    *reinterpret_cast<BYTE**>(world + WORLD_LINES_OFFSET) = linesMgr.data();
+
+    std::vector<BYTE> vehWest(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int32_t*>(vehWest.data() + VEH_ID_OFFSET) = 8201;
+    TwoStates_RegisterVehicleOwner(8201, 1);
+    std::vector<BYTE*> vehVec = { vehWest.data() };
+    WriteMockVectorHeader(line.data() + 0x240u, vehVec);
+
+    // 1. 0-station public line: keeps pub=1 (prevents 0x4BC740 private-GC), toggles measure 0->42, restores pre-capture.
+    line[1] = 1u;
+    *reinterpret_cast<int32_t*>(line.data() + 0x25Cu) = 0;
+    unsigned char oldPub = 0u, newPub = 0u;
+    int oldMeasure = -1, newMeasure = -1;
+    TEST_CHECK(LineAccept_SubmitSmokeTogglePublic(reinterpret_cast<unsigned __int64>(line.data()), 1,
+                                                   &oldPub, &newPub, &oldMeasure, &newMeasure));
+    TEST_CHECK(oldPub == 1u && newPub == 1u);
+    TEST_CHECK(oldMeasure == 0 && newMeasure == 42);
+    TEST_CHECK(line[1] == 1u && *reinterpret_cast<const int32_t*>(line.data() + 0x25Cu) == 0);
+    TEST_CHECK(Commands_Due(0));
+    TEST_CHECK(!LineAccept_CheckOwnershipForTest(reinterpret_cast<unsigned __int64>(line.data()), 2));
+
+    // 2. 2-station public line: allows toggling pub 1->0 and measure 42->43.
+    std::vector<BYTE> st1(BUILDING_STRUCT_BYTES, 0u), st2(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int32_t*>(st1.data()) = TwoStates_BuildingPosKey(-1200.0f, 0.0f);
+    *reinterpret_cast<float*>(st1.data() + OBJ_POS_OFFSET) = -1200.0f;
+    *reinterpret_cast<int32_t*>(st2.data()) = TwoStates_BuildingPosKey(-1100.0f, 0.0f);
+    *reinterpret_cast<float*>(st2.data() + OBJ_POS_OFFSET) = -1100.0f;
+    std::vector<BYTE*> bldVec = { st1.data(), st2.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+    WriteMockVectorHeader(line.data() + 0x210u, bldVec);
+    *reinterpret_cast<int32_t*>(line.data() + 0x25Cu) = 42;
+    Commands_SetSession(COMMANDS_OFF);
+    Commands_SetSession(COMMANDS_HOST);
+    TEST_CHECK(LineAccept_SubmitSmokeTogglePublic(reinterpret_cast<unsigned __int64>(line.data()), 1,
+                                                   &oldPub, &newPub, &oldMeasure, &newMeasure));
+    TEST_CHECK(oldPub == 1u && newPub == 0u);
+    TEST_CHECK(oldMeasure == 42 && newMeasure == 43);
+
+    Commands_SetSession(COMMANDS_OFF);
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static void InitMockRoadSeg(std::vector<BYTE>& seg, std::vector<BYTE>& n0, std::vector<BYTE>& n1,
+                            float x0, float y0, float z0, float x1, float y1, float z1)
+{
+    seg.assign(0x80u, 0u);
+    n0.assign(0x20u, 0u);
+    n1.assign(0x20u, 0u);
+    const float p0[3] = { x0, y0, z0 };
+    const float p1[3] = { x1, y1, z1 };
+    memcpy(n0.data() + 4u, p0, sizeof(p0));
+    memcpy(n1.data() + 4u, p1, sizeof(p1));
+    *reinterpret_cast<BYTE**>(seg.data() + 0x20u) = n0.data();
+    *reinterpret_cast<BYTE**>(seg.data() + 0x28u) = n1.data();
+}
+
+static bool SubTest_Wave2Part1_ClearBuildSiteNetworkExclusion()
+{
+    ResetMockWorldMemory();
+    double initRub[2] = { 100000.0, 100000.0 };
+    double initUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    TwoStates_OnWorldLoaded();
+    SmokeProbe_SetExeBase(g_mockExeBuffer);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> roadMgr(0x300u, 0u), pedMgr(0x300u, 0u);
+    *reinterpret_cast<BYTE**>(world + 0xF840u) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + 0xFA08u) = pedMgr.data();
+
+    // West anchor road (-918,20,392)->(-882,20,392): midpoint=(-900,392), perp=(0,0,1).
+    std::vector<BYTE> roadSeg, rn0, rn1;
+    InitMockRoadSeg(roadSeg, rn0, rn1, -918.0f, 20.0f, 392.0f, -882.0f, 20.0f, 392.0f);
+    std::vector<BYTE*> roadSegs = { roadSeg.data() };
+    WriteMockVectorHeader(roadMgr.data() + 0x2B0u, roadSegs);
+
+    float cands[4][3] = {};
+    int nFound = SmokeProbe_FindClearBuildSites(1, false, 44.0f, cands, nullptr, 4);
+    TEST_CHECK(nFound >= 2);
+    TEST_CHECK(fabsf(cands[0][0] - (-900.0f)) < 1.0f && fabsf(cands[0][2] - 420.0f) < 1.0f);
+
+    // Place pedestrian path across (-900,420): IsCandidateBuildPosValid must reject it and pick (-900,364).
+    std::vector<BYTE> pedSeg, pn0, pn1;
+    InitMockRoadSeg(pedSeg, pn0, pn1, -900.0f, 20.0f, 412.0f, -900.0f, 20.0f, 428.0f);
+    std::vector<BYTE*> pedSegs = { pedSeg.data() };
+    WriteMockVectorHeader(pedMgr.data() + 0x2B0u, pedSegs);
+
+    nFound = SmokeProbe_FindClearBuildSites(1, false, 44.0f, cands, nullptr, 4);
+    TEST_CHECK(nFound >= 1);
+    TEST_CHECK(fabsf(cands[0][0] - (-900.0f)) < 1.0f && fabsf(cands[0][2] - 364.0f) < 1.0f);
+
+    // SmokeProbe_FindOwnedConstructionOfficePtr must match cat 0x0C ($TYPE_CONSTRUCTION_OFFICE) and skip 0x31.
+    std::vector<BYTE> coTypeWrong(0x400u, 0u), coTypeRight(0x400u, 0u);
+    *reinterpret_cast<int32_t*>(coTypeWrong.data() + 0x368u) = 0x31;
+    *reinterpret_cast<int32_t*>(coTypeRight.data() + 0x368u) = 0x0C;
+    std::vector<BYTE> bldWrong(BUILDING_STRUCT_BYTES, 0u), bldRight(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<BYTE**>(bldWrong.data() + BLD_TYPE_OFFSET) = coTypeWrong.data();
+    *reinterpret_cast<float*>(bldWrong.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *reinterpret_cast<float*>(bldWrong.data() + OBJ_POS_OFFSET) = -950.0f;
+    *reinterpret_cast<BYTE**>(bldRight.data() + BLD_TYPE_OFFSET) = coTypeRight.data();
+    *reinterpret_cast<float*>(bldRight.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    *reinterpret_cast<float*>(bldRight.data() + OBJ_POS_OFFSET) = -980.0f;
+    std::vector<BYTE*> bldVec = { bldWrong.data(), bldRight.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+    float coPos[3] = {};
+    int coCat = -1;
+    TEST_CHECK(SmokeProbe_FindOwnedConstructionOfficePtr(1, coPos, &coCat) ==
+               reinterpret_cast<unsigned long long>(bldRight.data()));
+    TEST_CHECK(coCat == 0x0C);
+
+    // SmokeProbe_ReadLastUnfinishedBuilding skips completed (1.0f) & cat==0x14 buildings.
+    std::vector<BYTE> unfinType(0x400u, 0u), bldUnfin(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int32_t*>(unfinType.data() + 0x368u) = 2;
+    *reinterpret_cast<BYTE**>(bldUnfin.data() + BLD_TYPE_OFFSET) = unfinType.data();
+    *reinterpret_cast<float*>(bldUnfin.data() + BLD_PROGRESS_OFFSET) = 0.0f;
+    *reinterpret_cast<float*>(bldUnfin.data() + OBJ_POS_OFFSET) = -990.0f;
+    bldVec = { bldUnfin.data(), bldRight.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+    unsigned long long unfinPtr = 0ULL;
+    int unfinCat = -1;
+    TEST_CHECK(SmokeProbe_ReadLastUnfinishedBuilding(&unfinPtr, coPos, &unfinCat));
+    TEST_CHECK(unfinPtr == reinterpret_cast<unsigned long long>(bldUnfin.data()) && unfinCat == 2);
+
+    // SmokeProbe_FindNewestOwnedRoadVehiclePtr scans backwards, filters cat {1,2}, honors excludePtr.
+    std::vector<BYTE> vtRoad(0x400u, 0u), vtRail(0x400u, 0u);
+    *reinterpret_cast<int32_t*>(vtRoad.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+    *reinterpret_cast<int32_t*>(vtRail.data() + VEH_TYPE_CATEGORY_OFFSET) = 4;
+    std::vector<BYTE> v1(VEHICLE_STRUCT_BYTES, 0u), v2(VEHICLE_STRUCT_BYTES, 0u), v3(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int32_t*>(v1.data() + VEH_ID_OFFSET) = 9001;
+    *reinterpret_cast<int32_t*>(v2.data() + VEH_ID_OFFSET) = 9002;
+    *reinterpret_cast<int32_t*>(v3.data() + VEH_ID_OFFSET) = 9003;
+    *reinterpret_cast<BYTE**>(v1.data() + VEH_TYPE_PTR_OFFSET) = vtRoad.data();
+    *reinterpret_cast<BYTE**>(v2.data() + VEH_TYPE_PTR_OFFSET) = vtRoad.data();
+    *reinterpret_cast<BYTE**>(v3.data() + VEH_TYPE_PTR_OFFSET) = vtRail.data();
+    TwoStates_RegisterVehicleOwner(9001, 1);
+    TwoStates_RegisterVehicleOwner(9002, 1);
+    TwoStates_RegisterVehicleOwner(9003, 1);
+    std::vector<BYTE*> vehVec = { v1.data(), v2.data(), v3.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, vehVec);
+    TEST_CHECK(SmokeProbe_FindNewestOwnedRoadVehiclePtr(1, 0ULL) == reinterpret_cast<unsigned long long>(v2.data()));
+    TEST_CHECK(SmokeProbe_FindNewestOwnedRoadVehiclePtr(1, reinterpret_cast<unsigned long long>(v2.data())) ==
+               reinterpret_cast<unsigned long long>(v1.data()));
+
+    SmokeProbe_SetExeBase(nullptr);
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_V1825_Wave2Part1Fixes()
+{
+    printf("    [V1825-1: Mode=0 Research/License/Space Save Isolation] ...\n");
+    fflush(stdout);
+    if (!SubTest_Wave2Part1_Mode0ResearchIsolation()) return false;
+
+    printf("    [V1825-2: LS_CMD_CITY_DELETE Engine Return & Window ShouldClose] ...\n");
+    fflush(stdout);
+    if (!SubTest_Wave2Part1_CityDeleteReturnAndWindowClose()) return false;
+
+    printf("    [V1825-3: Commands_NotifyBuildingDestroyed Vehicle Window Cache Clear] ...\n");
+    fflush(stdout);
+    if (!SubTest_Wave2Part1_NotifyDestroyedVehicleWndClear()) return false;
+
+    printf("    [V1825-4: LS_CMD_LINE_ACCEPT TwoStates Ownership Gate] ...\n");
+    fflush(stdout);
+    if (!SubTest_Wave2Part1_LineAcceptOwnershipGate()) return false;
+
+    printf("    [V1825-5: LS_CMD_DIRECTION TwoStates Territory Ownership Guard] ...\n");
+    fflush(stdout);
+    if (!SubTest_Wave2Part1_FactoryDirectionOwnership()) return false;
+
+    printf("    [V1825-6: GameCalls_ReadNewestLinePtrEx & LineAccept 0x4BC740 GC Guard] ...\n");
+    fflush(stdout);
+    if (!SubTest_Wave2Part1_ReadNewestLinePtrEx()) return false;
+    if (!SubTest_Wave2Part1_LineAcceptPublicGcGuard()) return false;
+
+    printf("    [V1825-7: SmokeProbe_FindClearBuildSites Network Segment Exclusion] ...\n");
+    fflush(stdout);
+    if (!SubTest_Wave2Part1_ClearBuildSiteNetworkExclusion()) return false;
+
+    return true;
+}

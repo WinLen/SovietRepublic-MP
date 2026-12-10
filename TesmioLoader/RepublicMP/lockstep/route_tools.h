@@ -70,6 +70,9 @@ bool RouteTools_ApplyCommand(const void* data, size_t size);
 bool RouteTools_SubmitSmokeJoinHub(const float nodePos[3]);
 bool RouteTools_SubmitSmokeGoThere(unsigned long long veh, const float targetPos[3]);
 bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned long long dstBldPtr, int mode);
+bool RouteTools_SubmitSmokeVehicleCopy(unsigned long long srcVehPtr, unsigned long long dstVehPtr);
+bool RouteTools_SubmitSmokeVehicleReplace(unsigned long long srcVehPtr, unsigned long long dstObjPtr,
+                                          bool targetIsBuilding);
 unsigned __int64 RouteTools_FindNetworkNodeByPosForTest(unsigned __int64 world, const float pos[3], unsigned __int64* outNet);
 bool RouteTools_IsSquareRoadValidForTest(unsigned __int64 sqBegin, unsigned __int64 sqEnd,
                                          const float startPos[3], const float endPos[3]);

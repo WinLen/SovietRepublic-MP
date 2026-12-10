@@ -322,3 +322,98 @@ bool SourceSlots_ApplyCommand(const void* data, size_t size)
     Logf("republicmp  SOURCES: %u slot(s) of building #%d: %s", m.count, m.building.place, why ? why : "made");
     return why == nullptr;
 }
+
+static bool SubmitSmokeSlotWrite(U64 building, unsigned slotCount, U64 sourceBld)
+{
+    if (!Commands_Capturing() || !building || slotCount == 0 || slotCount > MAX_SLOTS) return false;
+    SourceMsg m = {};
+    m.magic = MAGIC;
+    if (!SwitchCommon_GuardedRef(false, building, m.building)) return false;
+    m.slots = slotCount;
+    m.count = 1;
+    m.entries[0].slot = 0;
+    m.entries[0].has = sourceBld ? 1 : 0;
+    m.entries[0].source = kNoRef;
+    if (sourceBld && !SwitchCommon_GuardedRef(false, sourceBld, m.entries[0].source)) return false;
+    Commands_Submit(LS_CMD_SOURCE_SLOTS, &m, sizeof(m));
+    return true;
+}
+
+bool SourceSlots_ReadFirstSlot(unsigned long long building, unsigned long long* outSource)
+{
+    if (outSource) *outSource = 0ULL;
+    Slots s = {};
+    if (!building || !ReadSlots(building, s) || s.count == 0) return false;
+    if (outSource) *outSource = s.source[0];
+    return true;
+}
+
+static bool CanControlBuildingByPtr(U64 bldAddr, int stateOwner)
+{
+    const BYTE* b = reinterpret_cast<const BYTE*>(bldAddr);
+    int bldId = 0;
+    float bx = 0.0f, bz = 0.0f;
+    if (!SafeReadPod(b, &bldId) ||
+        !SafeReadPod(b + OBJ_POS_OFFSET, &bx) ||
+        !SafeReadPod(b + OBJ_POS_OFFSET + 8u, &bz)) {
+        return false;
+    }
+    return TwoStates_CanControlBuilding(bldId, bx, bz, stateOwner);
+}
+
+bool SourceSlots_SubmitSmokeAssignFirstSlot(int stateOwner, unsigned long long* outBuilding,
+                                            unsigned long long* outOrigSource,
+                                            unsigned long long* outAssignedSource)
+{
+    if (outBuilding) *outBuilding = 0ULL;
+    if (outOrigSource) *outOrigSource = 0ULL;
+    if (outAssignedSource) *outAssignedSource = 0ULL;
+    if (!g_exeBase || !Commands_Capturing()) return false;
+
+    static thread_local std::vector<Slots> t_slots;
+    CollectSlotBuildings(t_slots);
+    const bool twoStates = TwoStates_IsActive();
+
+    U64 pickedBld = 0;
+    Slots pickedSlots = {};
+    for (const Slots& s : t_slots) {
+        if (!s.building || s.count == 0) continue;
+        if (twoStates && !CanControlBuildingByPtr(s.building, stateOwner)) {
+            continue;
+        }
+        pickedBld = s.building;
+        pickedSlots = s;
+        break;
+    }
+    t_slots.clear();
+    if (!pickedBld) return false;
+
+    std::vector<U64> blds;
+    bool nonEmpty = false;
+    U64 candidateSrc = 0;
+    if (SwitchCommon_ReadPtrVector(World() + BUILDINGS_OFFSET, MAX_LIST, blds, &nonEmpty) && nonEmpty) {
+        for (U64 b : blds) {
+            if (!b || b == pickedBld || b == pickedSlots.source[0]) continue;
+            if (twoStates && !CanControlBuildingByPtr(b, stateOwner)) {
+                continue;
+            }
+            candidateSrc = b;
+            break;
+        }
+    }
+    if (!candidateSrc && pickedSlots.source[0] == 0ULL) return false;
+
+    if (!SubmitSmokeSlotWrite(pickedBld, pickedSlots.count, candidateSrc)) return false;
+    if (outBuilding) *outBuilding = pickedBld;
+    if (outOrigSource) *outOrigSource = pickedSlots.source[0];
+    if (outAssignedSource) *outAssignedSource = candidateSrc;
+    return true;
+}
+
+bool SourceSlots_SubmitSmokeRestoreFirstSlot(unsigned long long building, unsigned long long origSource)
+{
+    if (!g_exeBase || !building) return false;
+    Slots s = {};
+    if (!ReadSlots(building, s) || s.count == 0) return false;
+    return SubmitSmokeSlotWrite(building, s.count, origSource);
+}

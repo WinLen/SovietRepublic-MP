@@ -273,7 +273,7 @@ void TwoStates_MountSpaceMilestonesForState(BYTE* world, int stateOwner)
 
 void EnsureSpaceMilestonesInitialized(BYTE* world)
 {
-    if (!world) return;
+    if (!world || TwoStates_GetMode() != COOP_MODE_TWO_STATES) return;
     if (g_spaceMilestones[0].initialized && g_spaceMilestones[1].initialized &&
         !g_spaceMilestones[0].loadedFromMeta && !g_spaceMilestones[1].loadedFromMeta) {
         return;

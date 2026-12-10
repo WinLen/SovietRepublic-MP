@@ -42,7 +42,7 @@ static bool ExecuteRandomChaosOp(SmokeChaosState* s, const unsigned char* exeBas
                                  const char** outOpName)
 {
     const int owner = (!isHost && twoStates) ? 2 : 1;
-    const uint64_t bucket = SmokePoison_NextU64(&s->rng) % 6ULL;
+    const uint64_t bucket = SmokePoison_NextU64(&s->rng) % 8ULL;
     bool ok = false;
 
     if (bucket == 0ULL) {
@@ -90,12 +90,18 @@ static bool ExecuteRandomChaosOp(SmokeChaosState* s, const unsigned char* exeBas
             Commands_CaptureGameRules();
             ok = true;
         }
-    } else if (isHost) {
+    } else if (bucket == 5ULL && isHost) {
         *outOpName = "SPEED_CHURN";
         const int nextSpeed = (SmokePoison_NextU64(&s->rng) % 3ULL) == 0ULL ? 1 : 3;
         Determinism_RequestSpeed(nextSpeed);
         s->restoreSpeedAtMs = GetTickCount64() + 550ULL;
         ok = true;
+    } else if (bucket == 6ULL) {
+        *outOpName = "RAIL_SIGNAL_HOVER";
+        ok = SmokeWorld_SubmitChaosHoverRailSignal(owner, &s->rng);
+    } else if (bucket == 7ULL) {
+        *outOpName = "CO_SLOTS_OR_REORDER";
+        ok = SmokeWorld_SubmitChaosSourceOrOfficeOp(owner, &s->rng);
     }
 
     if (ok) {
@@ -108,12 +114,12 @@ static bool ExecuteRandomChaosOp(SmokeChaosState* s, const unsigned char* exeBas
 }
 
 void SmokeChaos_Tick(SmokeChaosState* s, const unsigned char* exeBase, bool isHost,
-                     bool twoStates, int generation, int targetResyncs,
-                     bool resyncEnabled, bool isReconnectClient, unsigned long long tick)
+                     bool twoStates, int completedResyncs, int targetResyncs,
+                     bool resyncEnabled, bool inReconnectEpoch, unsigned long long tick)
 {
     if (!s || !exeBase) return;
     if (!s->initialized) {
-        SmokeChaos_ResetGen(s, isHost, generation, SmokePoison_GetSeed());
+        SmokeChaos_ResetGen(s, isHost, completedResyncs, SmokePoison_GetSeed());
     }
     if (s->nextOpTick == 0ULL && tick > 0ULL) {
         s->nextOpTick = tick + 25ULL;
@@ -126,21 +132,21 @@ void SmokeChaos_Tick(SmokeChaosState* s, const unsigned char* exeBase, bool isHo
         Determinism_RequestSpeed(2);
     }
 
-    if (resyncEnabled && (generation >= 1 || isReconnectClient) && !s->postResyncTimerChecked && tick >= 1ULL) {
+    if (resyncEnabled && (completedResyncs >= 1 || inReconnectEpoch) && !s->postResyncTimerChecked && tick >= 1ULL) {
         s->postResyncTimerChecked = true;
         float curTimer = -1.0f;
         const bool ok = SafeReadPod(exeBase + MIDDAY_PRICE_TIMER_RVA, &curTimer) &&
                         curTimer >= 0.0f && curTimer <= 0.25f;
         char det[64] = {};
-        _snprintf_s(det, sizeof(det), _TRUNCATE, "gen%d_tick%llu_timer=%.4f", generation, tick, curTimer);
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "gen%d_tick%llu_timer=%.4f", completedResyncs, tick, curTimer);
         LogChaosAct("RESYNC_TIMER_RESET", role, ok ? "VERIFIED" : "FAILED", det);
     }
 
-    if (resyncEnabled && generation >= 1 && generation <= targetResyncs && tick >= 90ULL &&
-        isHost && !s->resyncVerifiedThisGen) {
+    if (resyncEnabled && !inReconnectEpoch && completedResyncs >= 1 && completedResyncs <= targetResyncs &&
+        tick >= 90ULL && isHost && !s->resyncVerifiedThisGen) {
         s->resyncVerifiedThisGen = true;
         char det[32] = {};
-        _snprintf_s(det, sizeof(det), _TRUNCATE, "gen%d", generation);
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "gen%d", completedResyncs);
         LogChaosAct("LIVE_RESYNC", "HOST", "VERIFIED", det);
     }
 
@@ -161,8 +167,8 @@ void SmokeChaos_Tick(SmokeChaosState* s, const unsigned char* exeBase, bool isHo
         LogChaosAct("CHAOS_OPS", role, "VERIFIED", det);
     }
 
-    const unsigned long long resyncTriggerTick = 680ULL;
-    if (resyncEnabled && !isReconnectClient && generation < targetResyncs) {
+    const unsigned long long resyncTriggerTick = (completedResyncs == 0) ? 460ULL : 340ULL;
+    if (resyncEnabled && !inReconnectEpoch && completedResyncs < targetResyncs) {
         if (!s->preResyncPoisoned && tick >= resyncTriggerTick - 5ULL) {
             s->preResyncPoisoned = true;
             if (isHost) {
@@ -173,21 +179,20 @@ void SmokeChaos_Tick(SmokeChaosState* s, const unsigned char* exeBase, bool isHo
         if (isHost && !s->resyncTriggeredThisGen && tick >= resyncTriggerTick) {
             s->resyncTriggeredThisGen = true;
             char det[48] = {};
-            _snprintf_s(det, sizeof(det), _TRUNCATE, "gen%d_tick%llu", generation, tick);
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "gen%d_tick%llu", completedResyncs, tick);
             LogChaosAct("LIVE_RESYNC", "HOST", "SUBMITTED", det);
             SaveSync_RequestResync();
         }
     }
 }
 
-void SmokeChaos_OnSimStep(SmokeChaosState* s, bool isHost, int generation, int targetResyncs,
-                          bool resyncEnabled, bool isReconnectClient,
+void SmokeChaos_OnSimStep(SmokeChaosState* s, bool isHost, int completedResyncs, int targetResyncs,
+                          bool resyncEnabled, bool inReconnectEpoch,
                           unsigned long long completedTick)
 {
     if (!s || completedTick == 0ULL) return;
     const char* role = isHost ? "HOST" : "CLIENT";
-    const bool inReconnectEpoch = isReconnectClient || (generation > targetResyncs);
-    if (!s->baselineLogged && generation == 0 && !isReconnectClient && completedTick >= 45ULL) {
+    if (!s->baselineLogged && completedResyncs == 0 && !inReconnectEpoch && completedTick >= 45ULL) {
         s->baselineLogged = true;
         SmokeProbe_LogParity("BASELINE", role, completedTick);
     }
@@ -196,13 +201,13 @@ void SmokeChaos_OnSimStep(SmokeChaosState* s, bool isHost, int generation, int t
             s->postResyncParityLogged = true;
             SmokeProbe_LogParity("POST_RECONNECT", role, completedTick);
         }
-    } else if (resyncEnabled && generation >= 1 && !s->postResyncParityLogged && completedTick >= 90ULL) {
+    } else if (resyncEnabled && completedResyncs >= 1 && !s->postResyncParityLogged && completedTick >= 90ULL) {
         s->postResyncParityLogged = true;
-        if (generation == 1) {
+        if (completedResyncs == 1) {
             SmokeProbe_LogParity("POST_RESYNC", role, completedTick);
         } else {
             char tag[32] = {};
-            _snprintf_s(tag, sizeof(tag), _TRUNCATE, "POST_RESYNC_G%d", generation);
+            _snprintf_s(tag, sizeof(tag), _TRUNCATE, "POST_RESYNC_G%d", completedResyncs);
             SmokeProbe_LogParity(tag, role, completedTick);
         }
     }
@@ -211,11 +216,12 @@ void SmokeChaos_OnSimStep(SmokeChaosState* s, bool isHost, int generation, int t
         char tag[32] = {};
         if (inReconnectEpoch) {
             _snprintf_s(tag, sizeof(tag), _TRUNCATE, "CHAOS_RECONN_T%llu", completedTick);
-        } else if (generation == 0) {
+        } else if (completedResyncs == 0) {
             _snprintf_s(tag, sizeof(tag), _TRUNCATE, "CHAOS_T%llu", completedTick);
         } else {
-            _snprintf_s(tag, sizeof(tag), _TRUNCATE, "CHAOS_G%d_T%llu", generation, completedTick);
+            _snprintf_s(tag, sizeof(tag), _TRUNCATE, "CHAOS_G%d_T%llu", completedResyncs, completedTick);
         }
         SmokeProbe_LogParity(tag, role, completedTick);
     }
+    (void)targetResyncs;
 }

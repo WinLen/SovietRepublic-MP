@@ -9,6 +9,8 @@
 #include "../core/safe_mem.h"
 #include "../session/save_sync.h"
 #include "../session/mod_sync.h"
+#include "../session/two_states.h"
+#include "../ui/lang.h"
 #include <string.h>
 #include <vector>
 
@@ -280,8 +282,62 @@ void LineAccept_RestoreMeasures()
     g_keptLine = 0;
 }
 
+static bool CheckTwoStatesLineAllowed(U64 line, int stateOwner, bool notifyToast, const char* desc)
+{
+    if (!TwoStates_IsActive() || !line) return true;
+    const int effectiveOwner = (stateOwner == 1 || stateOwner == 2) ? stateOwner : TwoStates_LocalState();
+    std::vector<BYTE> bytes;
+    if (ReadVec(line + LINE_VEHICLES, 8, bytes)) {
+        for (size_t i = 0; i + 8 <= bytes.size(); i += 8) {
+            U64 v = *reinterpret_cast<const U64*>(&bytes[i]);
+            if (v && !TwoStates_CanControlVehicle(reinterpret_cast<const BYTE*>(v), effectiveOwner)) {
+                if (notifyToast) {
+                    (void)TwoStates_CheckVehicleControlAllowed(reinterpret_cast<const BYTE*>(v), desc);
+                }
+                return false;
+            }
+        }
+    }
+    U64 world = reinterpret_cast<U64>(World());
+    U64 borders[2] = {};
+    (void)Get(world + BORDER_SOVIET, borders[0]);
+    (void)Get(world + BORDER_WESTERN, borders[1]);
+    if (ReadVec(line + LINE_STATIONS, 8, bytes)) {
+        bool anyOwnStation = false;
+        const BYTE* firstForeignStation = nullptr;
+        for (size_t i = 0; i + 8 <= bytes.size(); i += 8) {
+            U64 st = *reinterpret_cast<const U64*>(&bytes[i]);
+            if (!st || st == borders[0] || st == borders[1]) continue;
+            const BYTE* b = reinterpret_cast<const BYTE*>(st);
+            int bldId = 0;
+            float bx = 0.0f, bz = 0.0f;
+            if (!SafeReadPod(b, &bldId) ||
+                !SafeReadPod(b + OBJ_POS_OFFSET, &bx) ||
+                !SafeReadPod(b + OBJ_POS_OFFSET + 8u, &bz)) {
+                continue;
+            }
+            if (TwoStates_CanControlBuilding(bldId, bx, bz, effectiveOwner)) {
+                anyOwnStation = true;
+            } else if (!firstForeignStation) {
+                firstForeignStation = b;
+            }
+        }
+        if (!anyOwnStation && firstForeignStation) {
+            if (notifyToast) {
+                (void)TwoStates_CheckBuildingControlAllowed(firstForeignStation, desc);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 bool LineAccept_Capture(U64 line, U64 copy)
 {
+    if (!CheckTwoStatesLineAllowed(line, 0, true, Tr("изменение чужого маршрута", "editing a foreign line"))) {
+        Logf("republicmp  LINE: accept blocked by TwoStates ownership");
+        return true;
+    }
     if (!Ready()) {
         Logf("republicmp  LINE: accept not shared - a game routine differs; nothing is done");
         return true;
@@ -463,6 +519,13 @@ bool LineAccept_ApplyCommand(const void* data, size_t size)
     StandIn s;
     U64 line = 0;
     const char* why = Decode((const BYTE*)data, size, s, line);
+    if (!why && TwoStates_IsActive()) {
+        const int cmdOwner = TwoStates_GetCommandOwner();
+        if ((cmdOwner == 1 || cmdOwner == 2) && !CheckTwoStatesLineAllowed(line, cmdOwner, false, nullptr)) {
+            Logf("republicmp  LINE: accept command refused (foreign TwoStates owner=%d)", cmdOwner);
+            return false;
+        }
+    }
     unsigned vehicles = 0;
     if (!why) why = Block(line, (U64)s.line.data(), &vehicles);
     Logf("republicmp  LINE: accept, %u station(s), %u stop record(s), %u vehicle(s): %s", (unsigned)s.stations.size(),
@@ -470,8 +533,53 @@ bool LineAccept_ApplyCommand(const void* data, size_t size)
     return why == nullptr;
 }
 
+bool LineAccept_CheckOwnershipForTest(unsigned __int64 line, int stateOwner)
+{
+    return CheckTwoStatesLineAllowed(line, stateOwner, false, nullptr);
+}
+
 const char* LineAccept_EncodeCopyForTest(unsigned __int64 line, unsigned __int64 lineCopy)
 {
     Writer w;
     return Encode(line, lineCopy, w);
+}
+
+bool LineAccept_SubmitSmokeTogglePublic(unsigned __int64 line, int stateOwner, unsigned char* outOldPub,
+                                        unsigned char* outNewPub, int* outOldMeasure, int* outNewMeasure)
+{
+    if (outOldPub) *outOldPub = 0u;
+    if (outNewPub) *outNewPub = 0u;
+    if (outOldMeasure) *outOldMeasure = 0;
+    if (outNewMeasure) *outNewMeasure = 0;
+    if (!g_exeBase || !line || !Commands_Capturing() || !Ready()) return false;
+    if (!CheckTwoStatesLineAllowed(line, stateOwner, false, nullptr)) return false;
+
+    BYTE oldPub = 0u;
+    int oldMeasure = 0;
+    if (!Get(line + 1u, oldPub) || !Get(line + 0x25Cu, oldMeasure)) return false;
+    std::vector<BYTE> stationBytes;
+    if (!ReadVec(line + LINE_STATIONS, 8, stationBytes)) return false;
+    const size_t stationCount = stationBytes.size() / 8u;
+    // Engine UpdateLines (0x4BC740) immediately deletes private lines (pub==0) with <2 stations.
+    const BYTE newPub = (oldPub != 0u && stationCount < 2u) ? 1u : (oldPub ? 0u : 1u);
+    const int newMeasure = (oldMeasure == 42) ? 43 : 42;
+    if (!SafeWritePod(reinterpret_cast<void*>(line + 1u), newPub) ||
+        !SafeWritePod(reinterpret_cast<void*>(line + 0x25Cu), newMeasure)) {
+        (void)SafeWritePod(reinterpret_cast<void*>(line + 1u), oldPub);
+        (void)SafeWritePod(reinterpret_cast<void*>(line + 0x25Cu), oldMeasure);
+        return false;
+    }
+
+    Writer w;
+    const char* why = Encode(line, line, w);
+    (void)SafeWritePod(reinterpret_cast<void*>(line + 1u), oldPub);
+    (void)SafeWritePod(reinterpret_cast<void*>(line + 0x25Cu), oldMeasure);
+    if (why) return false;
+
+    Commands_Submit(LS_CMD_LINE_ACCEPT, w.b.data(), w.b.size());
+    if (outOldPub) *outOldPub = oldPub;
+    if (outNewPub) *outNewPub = newPub;
+    if (outOldMeasure) *outOldMeasure = oldMeasure;
+    if (outNewMeasure) *outNewMeasure = newMeasure;
+    return true;
 }

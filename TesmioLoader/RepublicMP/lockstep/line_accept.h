@@ -24,3 +24,7 @@ void LineAccept_RestoreMeasures();
 
 // The command (lockstep/commands).
 bool LineAccept_ApplyCommand(const void* data, size_t size);
+bool LineAccept_CheckOwnershipForTest(unsigned __int64 line, int stateOwner);
+bool LineAccept_SubmitSmokeTogglePublic(unsigned __int64 line, int stateOwner, unsigned char* outOldPub,
+                                        unsigned char* outNewPub, int* outOldMeasure = nullptr,
+                                        int* outNewMeasure = nullptr);

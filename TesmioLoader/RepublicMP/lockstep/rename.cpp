@@ -584,6 +584,27 @@ static __int64 __fastcall H_CityDelete(void* rcx, void* rdx, void* r8, void* r9)
     return 0;
 }
 
+static bool (*g_cityDeleteTestFn)(void*, void*) = nullptr;
+
+static bool InvokeCityDeleteEngine(void* world, void* city)
+{
+    bool deleted = false;
+    g_inReplayDelete = true;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (g_cityDeleteTestFn) {
+            deleted = g_cityDeleteTestFn(world, city);
+        } else if (o_cityDelete) {
+            deleted = (o_cityDelete(world, city, nullptr, nullptr) & 0xFF) != 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        deleted = false;
+    }
+    DiagLog_EndSafeSeh();
+    g_inReplayDelete = false;
+    return deleted;
+}
+
 static bool ApplyCityDelete(const RenameMsg& m)
 {
     U64 world = (U64)World();
@@ -591,13 +612,16 @@ static bool ApplyCityDelete(const RenameMsg& m)
     U64 city = FindMatchingCity(world, m, &matchIdx, false);
     if (!city) return false;
 
-    if (o_cityDelete) {
-        g_inReplayDelete = true;
-        __try {
-            o_cityDelete((void*)world, (void*)city, nullptr, nullptr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        g_inReplayDelete = false;
+    bool deleted = true;
+    if (g_cityDeleteTestFn || o_cityDelete) {
+        deleted = InvokeCityDeleteEngine((void*)world, (void*)city);
     }
+    if (!deleted) {
+        Logf("republicmp  CITY: delete refused by engine for city at index %u", matchIdx);
+        return false;
+    }
+
+    Commands_MarkOpenWindowsShouldClose(static_cast<uintptr_t>(city));
 
     U64 curBegin = 0;
     unsigned curCount = 0;
@@ -612,6 +636,19 @@ static bool ApplyCityDelete(const RenameMsg& m)
     }
     Logf("republicmp  CITY: deleted city at index %u", matchIdx);
     return true;
+}
+
+bool Rename_InvokeApplyCityDeleteForTest(unsigned index, unsigned check, bool (*mockCityDelete)(void* world, void* city))
+{
+    RenameMsg m = {};
+    m.magic = MAGIC;
+    m.kind = KIND_CITY_DELETE;
+    m.index = index;
+    m.check = check;
+    g_cityDeleteTestFn = mockCityDelete;
+    const bool ok = ApplyCityDelete(m);
+    g_cityDeleteTestFn = nullptr;
+    return ok;
 }
 
 bool Rename_ApplyDeleteCommand(const void* data, size_t size)

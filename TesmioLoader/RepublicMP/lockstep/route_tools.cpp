@@ -2236,3 +2236,37 @@ bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned
     Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
     return true;
 }
+
+bool RouteTools_SubmitSmokeVehicleCopy(unsigned long long srcVehPtr, unsigned long long dstVehPtr)
+{
+    if (!g_exeBase || !RouteTools_Ready() || !Commands_Capturing() ||
+        !IsPointerLikeX64(srcVehPtr) || !IsPointerLikeX64(dstVehPtr) || srcVehPtr == dstVehPtr) {
+        return false;
+    }
+    RouteMsg m = {};
+    InitRouteMsg(m, ROUTE_VEHICLE_COPY, 0, false);
+    if (!Ref_Vehicle(srcVehPtr, m.object) || !Ref_Vehicle(dstVehPtr, m.vehicle)) {
+        return false;
+    }
+    Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
+    return true;
+}
+
+bool RouteTools_SubmitSmokeVehicleReplace(unsigned long long srcVehPtr, unsigned long long dstObjPtr,
+                                          bool targetIsBuilding)
+{
+    if (!g_exeBase || !RouteTools_Ready() || !Commands_Capturing() ||
+        !IsPointerLikeX64(srcVehPtr) || !IsPointerLikeX64(dstObjPtr)) {
+        return false;
+    }
+    RouteMsg m = {};
+    InitRouteMsg(m, ROUTE_VEHICLE_REPLACE, targetIsBuilding ? 1 : 0, false);
+    if (!Ref_Vehicle(srcVehPtr, m.object)) return false;
+    if (targetIsBuilding) {
+        if (!Ref_Building(dstObjPtr, m.building)) return false;
+    } else {
+        if (srcVehPtr == dstObjPtr || !Ref_Vehicle(dstObjPtr, m.vehicle)) return false;
+    }
+    Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
+    return true;
+}

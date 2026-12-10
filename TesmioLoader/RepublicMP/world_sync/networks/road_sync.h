@@ -587,3 +587,9 @@ bool RoadSync_ShouldCommitDemolishForTest(bool hasRange, bool adopted, bool hove
 bool RoadSync_AdoptSenderRangeForTest(__int64 manager, const RoadSyncDemolishMsg& m,
                                       int* outEngineRs, int* outEngineRe, int* outRs, int* outRe);
 bool RoadSync_ShouldForceHoverNodeDemolishForTest(bool hasRange, int hoverNodeKind, int hoverEdgeKind, __int64 resolvedNode);
+
+// Smoke testbed helpers: factory direction read/submit & group tool submit.
+bool RoadSync_ReadSmokeSegmentDirection(int category, const RoadSyncRoadLink& link, int* outDir);
+bool RoadSync_SubmitSmokeFactoryDirection(const RoadSyncRoadLink& link, int newDir);
+bool RoadSync_IsCommandDirectionAllowedForOwner(const RoadSyncDirectionMsg& msg, int cmdOwner);
+bool RoadSync_SubmitSmokeGroupTool(const float minPt[3], const float maxPt[3], int mode, const BuildMode& buildMode);

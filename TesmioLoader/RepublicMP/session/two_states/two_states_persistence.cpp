@@ -1280,52 +1280,54 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
         }
     }
 
-    out << "state1_research_unlocked=" << g_stateResearch[0].unlockedMask << "\r\n";
-    out << "state2_research_unlocked=" << g_stateResearch[1].unlockedMask << "\r\n";
-    out << "state1_research_active=" << g_stateResearch[0].activeTechId << "\r\n";
-    out << "state2_research_active=" << g_stateResearch[1].activeTechId << "\r\n";
-    out << "state1_research_progress=" << (long long)llround((double)g_stateResearch[0].activeTechProgress * 10000.0) << "\r\n";
-    out << "state2_research_progress=" << (long long)llround((double)g_stateResearch[1].activeTechProgress * 10000.0) << "\r\n";
+    if (mode == COOP_MODE_TWO_STATES) {
+        out << "state1_research_unlocked=" << g_stateResearch[0].unlockedMask << "\r\n";
+        out << "state2_research_unlocked=" << g_stateResearch[1].unlockedMask << "\r\n";
+        out << "state1_research_active=" << g_stateResearch[0].activeTechId << "\r\n";
+        out << "state2_research_active=" << g_stateResearch[1].activeTechId << "\r\n";
+        out << "state1_research_progress=" << (long long)llround((double)g_stateResearch[0].activeTechProgress * 10000.0) << "\r\n";
+        out << "state2_research_progress=" << (long long)llround((double)g_stateResearch[1].activeTechProgress * 10000.0) << "\r\n";
 
-    if (mode == COOP_MODE_TWO_STATES && world) {
-        EnsureSpaceMilestonesInitialized(const_cast<BYTE*>(world));
-        EnsureEngineResearchInitialized(const_cast<BYTE*>(world));
-        EnsureEngineVehLicensesInitialized(const_cast<BYTE*>(world));
-        TwoStates_ReconcileOrbitOwnersFromWorld(world);
-    }
-    if (g_engineResearch[0].initialized) {
-        out << "engine_research_unlocks1=" << SerializeEngineResearchUnlocks(g_engineResearch[0]) << "\r\n";
-        out << "engine_research_items1=" << SerializeEngineResearchItems(g_engineResearch[0]) << "\r\n";
-        out << "space_cargo_unlocks1=" << (int)g_engineResearch[0].spaceCargoUnlocks[0] << ","
-            << (int)g_engineResearch[0].spaceCargoUnlocks[1] << "\r\n";
-    }
-    if (g_engineResearch[1].initialized) {
-        out << "engine_research_unlocks2=" << SerializeEngineResearchUnlocks(g_engineResearch[1]) << "\r\n";
-        out << "engine_research_items2=" << SerializeEngineResearchItems(g_engineResearch[1]) << "\r\n";
-        out << "space_cargo_unlocks2=" << (int)g_engineResearch[1].spaceCargoUnlocks[0] << ","
-            << (int)g_engineResearch[1].spaceCargoUnlocks[1] << "\r\n";
-    }
-    if (g_engineVehLicenses[0].initialized) {
-        out << "veh_licenses1=" << SerializeEngineVehLicenses(g_engineVehLicenses[0]) << "\r\n";
-    }
-    if (g_engineVehLicenses[1].initialized) {
-        out << "veh_licenses2=" << SerializeEngineVehLicenses(g_engineVehLicenses[1]) << "\r\n";
-    }
-    if (g_spaceMilestones[0].initialized) {
-        out << "space_milestones1=" << SerializeSpaceMilestones(g_spaceMilestones[0]) << "\r\n";
-    }
-    if (g_spaceMilestones[1].initialized) {
-        out << "space_milestones2=" << SerializeSpaceMilestones(g_spaceMilestones[1]) << "\r\n";
-    }
-    std::string orbitOwnersStr;
-    EnsureOwnerLock();
-    EnterCriticalSection(&g_ownerLock);
-    if (!g_orbitOwners.empty()) {
-        orbitOwnersStr = SerializeOrbitOwners();
-    }
-    LeaveCriticalSection(&g_ownerLock);
-    if (!orbitOwnersStr.empty()) {
-        out << "orbit_owners=" << orbitOwnersStr << "\r\n";
+        if (world) {
+            EnsureSpaceMilestonesInitialized(const_cast<BYTE*>(world));
+            EnsureEngineResearchInitialized(const_cast<BYTE*>(world));
+            EnsureEngineVehLicensesInitialized(const_cast<BYTE*>(world));
+            TwoStates_ReconcileOrbitOwnersFromWorld(world);
+        }
+        if (g_engineResearch[0].initialized) {
+            out << "engine_research_unlocks1=" << SerializeEngineResearchUnlocks(g_engineResearch[0]) << "\r\n";
+            out << "engine_research_items1=" << SerializeEngineResearchItems(g_engineResearch[0]) << "\r\n";
+            out << "space_cargo_unlocks1=" << (int)g_engineResearch[0].spaceCargoUnlocks[0] << ","
+                << (int)g_engineResearch[0].spaceCargoUnlocks[1] << "\r\n";
+        }
+        if (g_engineResearch[1].initialized) {
+            out << "engine_research_unlocks2=" << SerializeEngineResearchUnlocks(g_engineResearch[1]) << "\r\n";
+            out << "engine_research_items2=" << SerializeEngineResearchItems(g_engineResearch[1]) << "\r\n";
+            out << "space_cargo_unlocks2=" << (int)g_engineResearch[1].spaceCargoUnlocks[0] << ","
+                << (int)g_engineResearch[1].spaceCargoUnlocks[1] << "\r\n";
+        }
+        if (g_engineVehLicenses[0].initialized) {
+            out << "veh_licenses1=" << SerializeEngineVehLicenses(g_engineVehLicenses[0]) << "\r\n";
+        }
+        if (g_engineVehLicenses[1].initialized) {
+            out << "veh_licenses2=" << SerializeEngineVehLicenses(g_engineVehLicenses[1]) << "\r\n";
+        }
+        if (g_spaceMilestones[0].initialized) {
+            out << "space_milestones1=" << SerializeSpaceMilestones(g_spaceMilestones[0]) << "\r\n";
+        }
+        if (g_spaceMilestones[1].initialized) {
+            out << "space_milestones2=" << SerializeSpaceMilestones(g_spaceMilestones[1]) << "\r\n";
+        }
+        std::string orbitOwnersStr;
+        EnsureOwnerLock();
+        EnterCriticalSection(&g_ownerLock);
+        if (!g_orbitOwners.empty()) {
+            orbitOwnersStr = SerializeOrbitOwners();
+        }
+        LeaveCriticalSection(&g_ownerLock);
+        if (!orbitOwnersStr.empty()) {
+            out << "orbit_owners=" << orbitOwnersStr << "\r\n";
+        }
     }
 
     // Feature 35: Demographic Trackers Persistence
@@ -1351,19 +1353,21 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
              metaPath, mode, rub0, rub1, usd0, usd1, g_buildingOwners.size(), g_vehicleOwners.size());
     }
 
-    char r1Path[MAX_PATH] = {};
-    char r2Path[MAX_PATH] = {};
-    _snprintf_s(r1Path, sizeof(r1Path), _TRUNCATE, "%s\\research_state1.bin", fullSaveDir);
-    _snprintf_s(r2Path, sizeof(r2Path), _TRUNCATE, "%s\\research_state2.bin", fullSaveDir);
-    FILE* fr1 = nullptr;
-    if (fopen_s(&fr1, r1Path, "wb") == 0 && fr1) {
-        fwrite(&g_stateResearch[0], 1, sizeof(StateResearchTree), fr1);
-        fclose(fr1);
-    }
-    FILE* fr2 = nullptr;
-    if (fopen_s(&fr2, r2Path, "wb") == 0 && fr2) {
-        fwrite(&g_stateResearch[1], 1, sizeof(StateResearchTree), fr2);
-        fclose(fr2);
+    if (mode == COOP_MODE_TWO_STATES) {
+        char r1Path[MAX_PATH] = {};
+        char r2Path[MAX_PATH] = {};
+        _snprintf_s(r1Path, sizeof(r1Path), _TRUNCATE, "%s\\research_state1.bin", fullSaveDir);
+        _snprintf_s(r2Path, sizeof(r2Path), _TRUNCATE, "%s\\research_state2.bin", fullSaveDir);
+        FILE* fr1 = nullptr;
+        if (fopen_s(&fr1, r1Path, "wb") == 0 && fr1) {
+            fwrite(&g_stateResearch[0], 1, sizeof(StateResearchTree), fr1);
+            fclose(fr1);
+        }
+        FILE* fr2 = nullptr;
+        if (fopen_s(&fr2, r2Path, "wb") == 0 && fr2) {
+            fwrite(&g_stateResearch[1], 1, sizeof(StateResearchTree), fr2);
+            fclose(fr2);
+        }
     }
 }
 
@@ -1887,18 +1891,10 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
         memset(&g_unattributedScalars, 0, sizeof(g_unattributedScalars));
         EnsureStateEconInitialized(const_cast<BYTE*>(world));
     }
-    if ((g_spaceMilestones[0].initialized || g_spaceMilestones[1].initialized) && world) {
-        EnsureSpaceMilestonesInitialized(const_cast<BYTE*>(world));
-    }
-    if ((g_engineResearch[0].initialized || g_engineResearch[1].initialized) && world) {
-        EnsureEngineResearchInitialized(const_cast<BYTE*>(world));
-    }
-    if ((g_engineVehLicenses[0].initialized || g_engineVehLicenses[1].initialized) && world) {
-        EnsureEngineVehLicensesInitialized(const_cast<BYTE*>(world));
-    }
-    if (world) {
-        TwoStates_ReconcileOrbitOwnersFromWorld(world);
-    }
+
+    const int effectiveMode = updateBudgetsAndMode
+        ? ((mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE)
+        : TwoStates_GetMode();
 
     g_netTradeRub[0] = (double)tradeRubCents[0] / 100.0;
     g_netTradeRub[1] = (double)tradeRubCents[1] / 100.0;
@@ -1907,6 +1903,31 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
 
     if (updateBudgetsAndMode) {
         ApplyLoadedCoopBudgetsAndMode(mode, bw, expB, haveRub, haveUsd, rubCents, usdCents);
+    }
+
+    if (effectiveMode == COOP_MODE_TWO_STATES) {
+        if ((g_spaceMilestones[0].initialized || g_spaceMilestones[1].initialized) && world) {
+            EnsureSpaceMilestonesInitialized(const_cast<BYTE*>(world));
+        }
+        if ((g_engineResearch[0].initialized || g_engineResearch[1].initialized) && world) {
+            EnsureEngineResearchInitialized(const_cast<BYTE*>(world));
+        }
+        if ((g_engineVehLicenses[0].initialized || g_engineVehLicenses[1].initialized) && world) {
+            EnsureEngineVehLicensesInitialized(const_cast<BYTE*>(world));
+        }
+        if (world) {
+            TwoStates_ReconcileOrbitOwnersFromWorld(world);
+        }
+    } else {
+        // In mode=0 (One State), stale Two-States research/license/milestone slices from a
+        // converted save must NEVER mount onto world (would overwrite HOST vs CLIENT research).
+        TwoStates_ResetResearch();
+        ResetEngineResearchSlices();
+        ResetEngineVehLicenseSlices();
+        ResetSpaceStateSlices();
+        EnterCriticalSection(&g_ownerLock);
+        g_orbitOwners.clear();
+        LeaveCriticalSection(&g_ownerLock);
     }
 
     Logf("republicmp  COOP_META: loaded [%s] (updateBudgets=%d, mode=%d, rub=[%.0f, %.0f], usd=[%.0f, %.0f], blds=%zu, vehs=%zu)",

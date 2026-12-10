@@ -22,8 +22,8 @@ struct SmokeChaosState {
 
 void SmokeChaos_ResetGen(SmokeChaosState* s, bool isHost, int generation, uint64_t seed);
 void SmokeChaos_Tick(SmokeChaosState* s, const unsigned char* exeBase, bool isHost,
-                     bool twoStates, int generation, int targetResyncs,
-                     bool resyncEnabled, bool isReconnectClient, unsigned long long tick);
-void SmokeChaos_OnSimStep(SmokeChaosState* s, bool isHost, int generation, int targetResyncs,
-                          bool resyncEnabled, bool isReconnectClient,
+                     bool twoStates, int completedResyncs, int targetResyncs,
+                     bool resyncEnabled, bool inReconnectEpoch, unsigned long long tick);
+void SmokeChaos_OnSimStep(SmokeChaosState* s, bool isHost, int completedResyncs, int targetResyncs,
+                          bool resyncEnabled, bool inReconnectEpoch,
                           unsigned long long completedTick);

@@ -1259,12 +1259,144 @@ struct RemoteReplaySnapshot {
 static volatile LONG        g_remoteReplayDepth = 0;
 static RemoteReplaySnapshot g_remoteReplaySnap = {};
 
+struct RemoteWindowSafetyProbeState {
+    bool      armed;
+    bool      activeInReplay;
+    bool      triggered;
+    bool      bldClosed;
+    bool      vehCleared;
+    bool      lineErased;
+    bool      restored;
+    uintptr_t targetBld;
+    uintptr_t vehPtr;
+    void*     origBegin;
+    void*     origEnd;
+    size_t    probeCount;
+};
+
+static RemoteWindowSafetyProbeState g_winSafetyProbe = {};
+alignas(16) static uint8_t g_probeBldWnd[0x300] = {};
+alignas(16) static uint8_t g_probeVehWnd[0x300] = {};
+alignas(16) static uint8_t g_probeLineWnd[0x300] = {};
+alignas(16) static uint8_t g_probeLineSub[0x240] = {};
+static uintptr_t g_probeSubVecStorage[2] = {};
+static std::vector<void*> g_probeWinPtrs;
+
+void Commands_ArmRemoteWindowSafetyProbe(uintptr_t targetBld, uintptr_t vehPtr)
+{
+    memset(&g_winSafetyProbe, 0, sizeof(g_winSafetyProbe));
+    g_winSafetyProbe.targetBld = targetBld;
+    g_winSafetyProbe.vehPtr = vehPtr;
+    g_winSafetyProbe.armed = (targetBld != 0);
+}
+
+bool Commands_ReadRemoteWindowSafetyResult(int* outTriggered, int* outBldClosed,
+                                           int* outVehCleared, int* outLineErased, int* outRestored)
+{
+    if (outTriggered) *outTriggered = g_winSafetyProbe.triggered ? 1 : 0;
+    if (outBldClosed) *outBldClosed = g_winSafetyProbe.bldClosed ? 1 : 0;
+    if (outVehCleared) *outVehCleared = g_winSafetyProbe.vehCleared ? 1 : 0;
+    if (outLineErased) *outLineErased = g_winSafetyProbe.lineErased ? 1 : 0;
+    if (outRestored) *outRestored = g_winSafetyProbe.restored ? 1 : 0;
+    return g_winSafetyProbe.triggered;
+}
+
+static void MountRemoteWindowSafetyProbeIfArmed()
+{
+    if (!g_exeBase || !g_winSafetyProbe.armed || g_winSafetyProbe.triggered) return;
+    void* origBegin = nullptr;
+    void* origEnd = nullptr;
+    if (!SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, &origBegin) ||
+        !SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, &origEnd)) {
+        return;
+    }
+    const uintptr_t bAddr = reinterpret_cast<uintptr_t>(origBegin);
+    const uintptr_t eAddr = reinterpret_cast<uintptr_t>(origEnd);
+    if (origBegin && (eAddr < bAddr || ((eAddr - bAddr) % sizeof(void*)) != 0)) return;
+    const size_t origCount = origBegin ? static_cast<size_t>((eAddr - bAddr) / sizeof(void*)) : 0u;
+    if (origCount > 4096u) return;
+
+    memset(g_probeBldWnd, 0, sizeof(g_probeBldWnd));
+    memset(g_probeVehWnd, 0, sizeof(g_probeVehWnd));
+    memset(g_probeLineWnd, 0, sizeof(g_probeLineWnd));
+    memset(g_probeLineSub, 0, sizeof(g_probeLineSub));
+
+    *reinterpret_cast<uintptr_t*>(g_probeBldWnd + WND_BUILDING_PTR_OFFSET) = g_winSafetyProbe.targetBld;
+    *reinterpret_cast<int32_t*>(g_probeBldWnd + WND_KIND_OFFSET) = 0;
+
+    *reinterpret_cast<uintptr_t*>(g_probeVehWnd + WND_BUILDING_PTR_OFFSET) = g_winSafetyProbe.vehPtr;
+    *reinterpret_cast<int32_t*>(g_probeVehWnd + WND_KIND_OFFSET) = 1;
+    *reinterpret_cast<int32_t*>(g_probeVehWnd + 0x34u) = 8;
+
+    g_probeSubVecStorage[0] = g_winSafetyProbe.targetBld;
+    g_probeSubVecStorage[1] = 0x12340000ULL;
+    *reinterpret_cast<uintptr_t*>(g_probeLineSub + WND_SUB_BLDS_BEGIN_OFF) =
+        reinterpret_cast<uintptr_t>(&g_probeSubVecStorage[0]);
+    *reinterpret_cast<uintptr_t*>(g_probeLineSub + WND_SUB_BLDS_END_OFF) =
+        reinterpret_cast<uintptr_t>(&g_probeSubVecStorage[2]);
+    *reinterpret_cast<int32_t*>(g_probeLineWnd + WND_KIND_OFFSET) = 8;
+    *reinterpret_cast<uintptr_t*>(g_probeLineWnd + WND_SUB_PTR_OFFSET) =
+        reinterpret_cast<uintptr_t>(g_probeLineSub);
+
+    g_probeWinPtrs.clear();
+    g_probeWinPtrs.reserve(origCount + 3u);
+    for (size_t i = 0; i < origCount; ++i) {
+        void* p = nullptr;
+        if (!SafeReadPod(reinterpret_cast<const void*>(bAddr + i * sizeof(void*)), &p)) break;
+        g_probeWinPtrs.push_back(p);
+    }
+    g_probeWinPtrs.push_back(g_probeBldWnd);
+    g_probeWinPtrs.push_back(g_probeVehWnd);
+    g_probeWinPtrs.push_back(g_probeLineWnd);
+
+    g_winSafetyProbe.origBegin = origBegin;
+    g_winSafetyProbe.origEnd = origEnd;
+    g_winSafetyProbe.probeCount = g_probeWinPtrs.size();
+    g_winSafetyProbe.activeInReplay = true;
+    void* probeBeg = g_probeWinPtrs.data();
+    void* probeEnd = g_probeWinPtrs.data() + g_probeWinPtrs.size();
+    SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, probeBeg);
+    SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, probeEnd);
+}
+
+static void UnmountRemoteWindowSafetyProbeAfterRestore()
+{
+    if (!g_winSafetyProbe.activeInReplay || !g_exeBase) return;
+    g_winSafetyProbe.activeInReplay = false;
+    void* curBeg = nullptr;
+    void* curEnd = nullptr;
+    const bool readOk = SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, &curBeg) &&
+                        SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, &curEnd);
+    const bool restored = readOk && (curBeg == g_probeWinPtrs.data()) &&
+                          (curEnd == g_probeWinPtrs.data() + g_probeWinPtrs.size());
+    SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, g_winSafetyProbe.origBegin);
+    SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, g_winSafetyProbe.origEnd);
+
+    if (g_probeBldWnd[WND_SHOULD_CLOSE_OFFSET] == 1u) {
+        const uintptr_t c0 = *reinterpret_cast<uintptr_t*>(g_probeVehWnd + WND_CACHE_PTR0_OFFSET);
+        const uintptr_t c1 = *reinterpret_cast<uintptr_t*>(g_probeVehWnd + WND_CACHE_PTR1_OFFSET);
+        const uintptr_t c2 = *reinterpret_cast<uintptr_t*>(g_probeVehWnd + WND_CACHE_PTR2_OFFSET);
+        const uintptr_t subBeg = *reinterpret_cast<uintptr_t*>(g_probeLineSub + WND_SUB_BLDS_BEGIN_OFF);
+        const uintptr_t subEnd = *reinterpret_cast<uintptr_t*>(g_probeLineSub + WND_SUB_BLDS_END_OFF);
+        const bool erased = (subBeg == reinterpret_cast<uintptr_t>(&g_probeSubVecStorage[0])) &&
+                            (subEnd == reinterpret_cast<uintptr_t>(&g_probeSubVecStorage[1])) &&
+                            (g_probeSubVecStorage[0] == 0x12340000ULL);
+        g_winSafetyProbe.triggered = true;
+        g_winSafetyProbe.bldClosed = true;
+        g_winSafetyProbe.vehCleared = (c0 == 0 && c1 == 0 && c2 == 0);
+        g_winSafetyProbe.lineErased = erased;
+        g_winSafetyProbe.restored = restored;
+        g_winSafetyProbe.armed = false;
+    }
+}
+
 static void SaveRemoteReplaySnapshot()
 {
     if (!g_exeBase) {
         g_remoteReplaySnap.valid = false;
         return;
     }
+    MountRemoteWindowSafetyProbeIfArmed();
     BYTE* world = g_exeBase + WORLD_RVA;
     g_remoteReplaySnap.savedMuteByte = 0;
     SafeReadPod(g_exeBase + SOUND_MUTE_BYTE_RVA, &g_remoteReplaySnap.savedMuteByte);
@@ -1345,6 +1477,7 @@ static void RestoreRemoteReplaySnapshot()
     }
 
     SafeWritePod(g_exeBase + SOUND_MUTE_BYTE_RVA, g_remoteReplaySnap.savedMuteByte);
+    UnmountRemoteWindowSafetyProbeAfterRestore();
     g_remoteReplaySnap.valid = false;
 }
 
@@ -1366,6 +1499,77 @@ void Commands_EndRemoteReplayScope()
     if (cur <= 0) return;
     if (InterlockedDecrement(&g_remoteReplayDepth) == 0) {
         RestoreRemoteReplaySnapshot();
+    }
+}
+
+static void (*g_wndClearCachesTestFn)(void*, void*) = nullptr;
+
+void Commands_SetWndClearCachesForTest(void (*fn)(void* world, void* wnd))
+{
+    g_wndClearCachesTestFn = fn;
+}
+
+static void SafeClearVehicleWindowCaches(uintptr_t wnd)
+{
+    typedef void (__fastcall* FnWndClearCaches)(void*, void*);
+    static const uint8_t kWndClearExpect[9] = { 0x48, 0x85, 0xD2, 0x0F, 0x84, 0x4A, 0x03, 0x00, 0x00 };
+    void* world = g_exeBase ? static_cast<void*>(g_exeBase + WORLD_RVA) : nullptr;
+    void* wndPtr = reinterpret_cast<void*>(wnd);
+    if (g_wndClearCachesTestFn) {
+        DiagLog_BeginSafeSeh();
+        __try {
+            g_wndClearCachesTestFn(world, wndPtr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        DiagLog_EndSafeSeh();
+    } else if (g_exeBase && SafeBytesMatch(g_exeBase + RVA_WND_CLEAR_CACHES, kWndClearExpect, sizeof(kWndClearExpect))) {
+        const FnWndClearCaches fn = reinterpret_cast<FnWndClearCaches>(g_exeBase + RVA_WND_CLEAR_CACHES);
+        DiagLog_BeginSafeSeh();
+        __try {
+            fn(world, wndPtr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        DiagLog_EndSafeSeh();
+    }
+    const uintptr_t zero = 0;
+    (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_CACHE_PTR0_OFFSET), zero);
+    (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_CACHE_PTR1_OFFSET), zero);
+    (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_CACHE_PTR2_OFFSET), zero);
+}
+
+static bool ResolveOpenWindowVectorRange(uintptr_t* outBegin, uintptr_t* outEnd)
+{
+    *outBegin = 0;
+    *outEnd = 0;
+    if (Commands_IsApplyingRemote() && g_remoteReplaySnap.valid && g_remoteReplaySnap.hasOpenWindows) {
+        *outBegin = reinterpret_cast<uintptr_t>(g_remoteReplaySnap.savedOpenWinBegin);
+        *outEnd = reinterpret_cast<uintptr_t>(g_remoteReplaySnap.savedOpenWinEnd);
+        return true;
+    }
+    if (!g_exeBase) return false;
+    return SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, outBegin) &&
+           SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, outEnd);
+}
+
+void Commands_MarkOpenWindowsShouldClose(uintptr_t target)
+{
+    if (!target) return;
+    uintptr_t begin = 0, end = 0;
+    if (!ResolveOpenWindowVectorRange(&begin, &end)) return;
+    if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0) return;
+    const size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+    if (count == 0 || count > 4096u || !IsPointerLikeX64(static_cast<uint64_t>(begin))) return;
+
+    const uint8_t shouldClose = 1;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t wnd = 0;
+        if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &wnd)) break;
+        if (!wnd || !IsPointerLikeX64(static_cast<uint64_t>(wnd))) continue;
+        uintptr_t wndTarget = 0;
+        if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_BUILDING_PTR_OFFSET), &wndTarget) &&
+            wndTarget == target) {
+            (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_SHOULD_CLOSE_OFFSET), shouldClose);
+        }
     }
 }
 
@@ -1394,8 +1598,10 @@ void Commands_NotifyBuildingDestroyed(uintptr_t bld)
         }
 
         int32_t wndKind = 0;
-        if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &wndKind) &&
-            wndKind == 8) {
+        if (!SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &wndKind)) continue;
+        if (wndKind == 1) {
+            SafeClearVehicleWindowCaches(wnd);
+        } else if (wndKind == 8) {
             uintptr_t sub = 0;
             if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_SUB_PTR_OFFSET), &sub) &&
                 sub && IsPointerLikeX64(static_cast<uint64_t>(sub))) {

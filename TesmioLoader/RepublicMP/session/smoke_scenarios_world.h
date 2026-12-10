@@ -300,8 +300,22 @@ void SmokeWorld_TickSoftSyncBldProdConverge(SmokeWorldScenarios* s, bool isHost,
 void SmokeWorld_TickPostLoadTransitionParity(SmokeWorldScenarios* s, bool isHost,
                                              unsigned long long startTick, unsigned long long tick);
 
+void SmokeWorld_TickCoSourceReorderScrub(int gen, bool isHost,
+                                        unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickLineAcceptAndVehCopy(int gen, bool isHost, bool hasHostDepot,
+                                         const float hostDepotPos[3],
+                                         unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickRailSignalPlaceRemove(int gen, bool isHost,
+                                          unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickOpenWindowDemolishSafety(int gen, bool isHost,
+                                             unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickFactoryDirAndGroupPlan(int gen, bool isHost,
+                                           unsigned long long startTick, unsigned long long tick);
+
 bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng);
 bool SmokeWorld_SubmitChaosNetSegment(int category, int stateOwner, unsigned long long* rng);
 bool SmokeWorld_SubmitChaosNetDemolish(int category, bool hoverOnly, unsigned long long* rng);
+bool SmokeWorld_SubmitChaosHoverRailSignal(int stateOwner, unsigned long long* rng);
+bool SmokeWorld_SubmitChaosSourceOrOfficeOp(int stateOwner, unsigned long long* rng);
 
 void SmokeWorld_SubmitSetting(const float pos[3], int category, int fieldIdx, unsigned long long value);

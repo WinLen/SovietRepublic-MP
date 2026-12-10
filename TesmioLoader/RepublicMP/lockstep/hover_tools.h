@@ -46,3 +46,6 @@ bool HoverTools_SubmitSmokeRoadSign(const char* toolName, const float nearPos[3]
                                     const float sideOffset[3], bool targetNode,
                                     float outTargetPos[3]);
 bool HoverTools_HasRoadSignNearPos(const float pos[3], float maxDistXZ);
+bool HoverTools_SubmitSmokeRailSignal(bool place, bool chainMode, const float nearPos[3],
+                                      const float sideOffset[3], float outTargetPos[3]);
+bool HoverTools_HasRailSignalNearPos(const float pos[3], float maxDistXZ);

@@ -155,6 +155,11 @@ struct SmokeSchedule {
     unsigned long long netVehRailUpg;
     unsigned long long softSyncBldProd;
     unsigned long long postLoadCheck;
+    unsigned long long coSourceReorder;
+    unsigned long long lineAcceptVehCopy;
+    unsigned long long railSignal;
+    unsigned long long openWinDemolSafety;
+    unsigned long long factoryDirGroup;
 };
 
 struct SmokeDriverState {
@@ -174,6 +179,8 @@ struct SmokeDriverState {
     bool lifecyclePostChecked;
     int lastBoughtHostVeh;
     int lastBoughtClientVeh;
+    int chaosResyncsCompleted;
+    bool chaosInReconnectEpoch;
     SmokeParityMark parity;
     SmokeWorldScenarios world;
     SmokeCaptureState capture;
@@ -323,9 +330,14 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.cat6Lshift = 675ULL;
         sc.dlcPowerHigh = 690ULL;
         sc.activeBldScrub = 785ULL;
-        sc.netVehRailUpg = 700ULL;
+        sc.netVehRailUpg = 705ULL;
         sc.softSyncBldProd = 478ULL;
         sc.postLoadCheck = 65ULL;
+        sc.lineAcceptVehCopy = 432ULL;
+        sc.factoryDirGroup = 528ULL;
+        sc.railSignal = 642ULL;
+        sc.coSourceReorder = 735ULL;
+        sc.openWinDemolSafety = 910ULL;
     } else if (sc.isOneState) {
         sc.afterBlock1 = 152ULL;
         sc.block2Offset = 115ULL; // runs Block 2 at ticks 155..300
@@ -369,6 +381,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.netVehRailUpg = 465ULL;
         sc.softSyncBldProd = 358ULL;
         sc.postLoadCheck = 65ULL;
+        sc.coSourceReorder = 165ULL;
+        sc.lineAcceptVehCopy = 317ULL;
+        sc.openWinDemolSafety = 436ULL;
     } else if (!sc.isChaos && !sc.isLifecycle) {
         // quick profile
         sc.afterBlock1 = 155ULL;
@@ -1594,6 +1609,22 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
         if (sc.postLoadCheck > 0ULL) {
             SmokeWorld_TickPostLoadTransitionParity(&s_state.world, isHost, sc.postLoadCheck, tick);
         }
+        if (sc.coSourceReorder > 0ULL) {
+            SmokeWorld_TickCoSourceReorderScrub(s_state.generation, isHost, sc.coSourceReorder, tick);
+        }
+        if (sc.lineAcceptVehCopy > 0ULL) {
+            SmokeWorld_TickLineAcceptAndVehCopy(s_state.generation, isHost, s_state.world.hasHostDepot,
+                                                s_state.world.hostDepotPos, sc.lineAcceptVehCopy, tick);
+        }
+        if (sc.railSignal > 0ULL) {
+            SmokeWorld_TickRailSignalPlaceRemove(s_state.generation, isHost, sc.railSignal, tick);
+        }
+        if (sc.openWinDemolSafety > 0ULL) {
+            SmokeWorld_TickOpenWindowDemolishSafety(s_state.generation, isHost, sc.openWinDemolSafety, tick);
+        }
+        if (sc.factoryDirGroup > 0ULL) {
+            SmokeWorld_TickFactoryDirAndGroupPlan(s_state.generation, isHost, sc.factoryDirGroup, tick);
+        }
         const float* hostLinkSrc = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
         const float* hostLinkDst = s_state.world.hasHostRes ? s_state.world.hostResPos : nullptr;
         SmokeCapture_TickAll(&s_state.capture, s_exeBase, isHost, twoStates, tick,
@@ -1659,6 +1690,18 @@ static void SyncSmokeSessionGenerationLocked(bool inGame, bool isHost, bool twoS
             s_state.generation = 0;
         } else {
             ++s_state.generation;
+            if (_stricmp(s_profile, "chaos") == 0) {
+                if (isHost) {
+                    if (s_state.resyncTriggered) {
+                        ++s_state.chaosResyncsCompleted;
+                        s_state.chaosInReconnectEpoch = false;
+                    } else {
+                        s_state.chaosInReconnectEpoch = true;
+                    }
+                } else if (!s_reconnectPhaseClient) {
+                    ++s_state.chaosResyncsCompleted;
+                }
+            }
         }
         ResetPerGenSteps(isHost, twoStates);
     }
@@ -1747,6 +1790,7 @@ void SmokeDriver_OnSimStep(unsigned long long completedTick, bool isHost)
     SmokeChaosState chaosSnap = {};
     int chaosGen = 0;
     bool chaosWantResync = false;
+    bool chaosInReconnect = false;
     const BYTE* chaosExeBase = nullptr;
     {
         TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
@@ -1761,8 +1805,9 @@ void SmokeDriver_OnSimStep(unsigned long long completedTick, bool isHost)
             // never execute while holding s_smokeCs (matching standard-profile lock discipline).
             runChaos = true;
             chaosSnap = s_state.chaos;
-            chaosGen = s_state.generation;
+            chaosGen = s_state.chaosResyncsCompleted;
             chaosWantResync = sc.wantResync;
+            chaosInReconnect = s_state.chaosInReconnectEpoch || s_reconnectPhaseClient;
             chaosExeBase = s_exeBase;
         } else {
             TickCommonScenariosLocked(sc, isHost, twoStates, completedTick, &requestResync);
@@ -1775,12 +1820,15 @@ void SmokeDriver_OnSimStep(unsigned long long completedTick, bool isHost)
     }
     if (runChaos) {
         SmokeChaos_Tick(&chaosSnap, chaosExeBase, isHost, twoStates, chaosGen,
-                        s_smokeResyncCount, chaosWantResync, s_reconnectPhaseClient, completedTick);
+                        s_smokeResyncCount, chaosWantResync, chaosInReconnect, completedTick);
         SmokeChaos_OnSimStep(&chaosSnap, isHost, chaosGen, s_smokeResyncCount,
-                             chaosWantResync, s_reconnectPhaseClient, completedTick);
+                             chaosWantResync, chaosInReconnect, completedTick);
         TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
-        if (s_state.generation == chaosGen) {
+        if (s_state.chaosResyncsCompleted == chaosGen) {
             s_state.chaos = chaosSnap;
+            if (chaosSnap.resyncTriggeredThisGen) {
+                s_state.resyncTriggered = true;
+            }
         }
         return;
     }

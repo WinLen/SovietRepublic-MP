@@ -45,7 +45,12 @@ bool SmokeProbe_FindOwnedBuildingForSetting(int stateOwner, float outPos[3], int
 
 unsigned long long SmokeProbe_FindOwnedBuildingPtr(int stateOwner);
 unsigned long long SmokeProbe_FindOwnedBuildingPtrEx(int stateOwner, unsigned long long excludePtr);
+unsigned long long SmokeProbe_FindOwnedConstructionOfficePtr(int stateOwner, float outPos[3], int* outCat);
+bool SmokeProbe_ReadLastCompletedBuilding(unsigned long long* outPtr, float outPos[3], int* outCat);
+bool SmokeProbe_ReadLastUnfinishedBuilding(unsigned long long* outPtr, float outPos[3], int* outCat);
 unsigned long long SmokeProbe_FindOwnedVehiclePtr(int stateOwner);
+unsigned long long SmokeProbe_FindOwnedVehiclePtrEx(int stateOwner, unsigned long long excludePtr);
+unsigned long long SmokeProbe_FindNewestOwnedRoadVehiclePtr(int stateOwner, unsigned long long excludePtr);
 bool SmokeProbe_IsObjectPtrLiveWithId(const unsigned char* exeBase, unsigned beginRva,
                                       unsigned idOffset, unsigned long long ptr, int expectedId);
 bool SmokeProbe_ReadVehiclePtrByIndex(int idx, unsigned long long* outPtr, int* outId);

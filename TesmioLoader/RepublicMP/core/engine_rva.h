@@ -3503,6 +3503,18 @@ static_assert(C3D_RVA_WAVE_READ_MMIO == 0x115020u &&
 #ifndef BLD_CO_DISPATCH_COOLDOWN_OFFSET
 #define BLD_CO_DISPATCH_COOLDOWN_OFFSET     0xFC4u    // int32/cooldown cleared on CO vehicle dispatch (0x16220D)
 #endif
+#ifndef RVA_WND_CLEAR_CACHES
+#define RVA_WND_CLEAR_CACHES                0x723360u // void __fastcall(void* unused, void* wnd) called at 0x17BF73
+#endif
+#ifndef WND_CACHE_PTR0_OFFSET
+#define WND_CACHE_PTR0_OFFSET               0x280u    // Cached ptr 0 cleared on open wndKind==1 (0x17BF78)
+#endif
+#ifndef WND_CACHE_PTR1_OFFSET
+#define WND_CACHE_PTR1_OFFSET               0x290u    // Cached ptr 1 cleared on open wndKind==1 (0x17BF7F)
+#endif
+#ifndef WND_CACHE_PTR2_OFFSET
+#define WND_CACHE_PTR2_OFFSET               0x2A0u    // Cached ptr 2 cleared on open wndKind==1 (0x17BF86)
+#endif
 
 static_assert(WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET == 0xE44u &&
               WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET == 0xE48u &&
@@ -3521,8 +3533,12 @@ static_assert(WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET == 0xE44u &&
               WORLD_DAY_START_RESET_OFFSET == 0x5C0u &&
               SEG_SNOW_BEGIN_OFFSET == 0xE8u &&
               SEG_SNOW_END_OFFSET == 0xF0u &&
-              BLD_CO_DISPATCH_COOLDOWN_OFFSET == 0xFC4u,
-              "Lockstep weather, road snow & CO offsets must match SOVIET64.exe v1.2.0.9");
+              BLD_CO_DISPATCH_COOLDOWN_OFFSET == 0xFC4u &&
+              RVA_WND_CLEAR_CACHES == 0x723360u &&
+              WND_CACHE_PTR0_OFFSET == 0x280u &&
+              WND_CACHE_PTR1_OFFSET == 0x290u &&
+              WND_CACHE_PTR2_OFFSET == 0x2A0u,
+              "Lockstep weather, road snow, CO & wndKind==1 offsets must match SOVIET64.exe v1.2.0.9");
 
 
 
