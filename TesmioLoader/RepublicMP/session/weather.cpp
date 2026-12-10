@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See weather.h.
 #include "weather.h"
+#include "../core/engine_rva.h"
+#include "../core/safe_mem.h"
 #include "../determinism/determinism.h"
 #include "../world_sync/buildings/build_sync.h"
 #include "../ui/sync_block.h"
 #include <math.h>
+#include <mutex>
 
-#define WORLD_RVA 0xA1EF20
-#define W_SNOWING 0xE50
-#define W_SNOW_TIMER 0xE54
-#define W_TEMPERATURE 0xE58
-#define W_TEMPERATURE_TARGET 0xE5C
-#define W_TEMPERATURE_TIMER 0xE60
-#define W_WIND 0xE90
-#define W_WIND_TARGET 0xE94
-#define W_WIND_TIMER 0xE98
-#define W_SKY 0xEA0
-#define W_WETNESS 0xEA8
-#define W_DAY_START_RESET 0x5C0      // zeroed by FUN_140333bd0 before a sky switch
 #define SET_SKY_RVA 0x352C50         // FUN_140334020(_, type, -1, blend)
 #define SKY_BLEND 0.001f             // DAT_140909afc, the blend FUN_140333bd0 uses
 
@@ -26,7 +17,7 @@ void Weather_Bind(const TsmHost* host)
     TsmBind(host);
 }
 
-static CRITICAL_SECTION g_weatherLock;
+static std::mutex g_weatherMutex;
 static WeatherWire g_received;
 static bool g_hasReceived = false;
 static ULONGLONG g_lastSendMs = 0;
@@ -39,16 +30,16 @@ static bool ReadWeather(WeatherWire* w)
 {
     __try {
         BYTE* p = World();
-        w->temperature = *(float*)(p + W_TEMPERATURE);
-        w->temperatureTarget = *(float*)(p + W_TEMPERATURE_TARGET);
-        w->temperatureTimer = *(float*)(p + W_TEMPERATURE_TIMER);
-        w->wind = *(float*)(p + W_WIND);
-        w->windTarget = *(float*)(p + W_WIND_TARGET);
-        w->windTimer = *(float*)(p + W_WIND_TIMER);
-        w->snowing = *(int*)(p + W_SNOWING);
-        w->snowTimer = *(float*)(p + W_SNOW_TIMER);
-        w->sky = *(int*)(p + W_SKY);
-        w->wetness = *(float*)(p + W_WETNESS);
+        w->temperature = *(float*)(p + WORLD_WEATHER_TEMP_OFFSET);
+        w->temperatureTarget = *(float*)(p + WORLD_WEATHER_TEMP_TARGET_OFFSET);
+        w->temperatureTimer = *(float*)(p + WORLD_WEATHER_TEMP_TIMER_OFFSET);
+        w->wind = *(float*)(p + WORLD_WEATHER_WIND_OFFSET);
+        w->windTarget = *(float*)(p + WORLD_WEATHER_WIND_TARGET_OFFSET);
+        w->windTimer = *(float*)(p + WORLD_WEATHER_WIND_TIMER_OFFSET);
+        w->snowing = *(int*)(p + WORLD_WEATHER_SNOWING_OFFSET);
+        w->snowTimer = *(float*)(p + WORLD_WEATHER_SNOW_TIMER_OFFSET);
+        w->sky = *(int*)(p + WORLD_WEATHER_SKY_OFFSET);
+        w->wetness = *(float*)(p + WORLD_WEATHER_WETNESS_OFFSET);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -61,15 +52,15 @@ static void WriteWeather(const WeatherWire& w)
 {
     __try {
         BYTE* p = World();
-        *(float*)(p + W_TEMPERATURE) = w.temperature;
-        *(float*)(p + W_TEMPERATURE_TARGET) = w.temperatureTarget;
-        *(float*)(p + W_TEMPERATURE_TIMER) = w.temperatureTimer;
-        *(float*)(p + W_WIND) = w.wind;
-        *(float*)(p + W_WIND_TARGET) = w.windTarget;
-        *(float*)(p + W_WIND_TIMER) = w.windTimer;
-        *(int*)(p + W_SNOWING) = w.snowing;
-        *(float*)(p + W_SNOW_TIMER) = w.snowTimer;
-        *(float*)(p + W_WETNESS) = w.wetness;
+        *(float*)(p + WORLD_WEATHER_TEMP_OFFSET) = w.temperature;
+        *(float*)(p + WORLD_WEATHER_TEMP_TARGET_OFFSET) = w.temperatureTarget;
+        *(float*)(p + WORLD_WEATHER_TEMP_TIMER_OFFSET) = w.temperatureTimer;
+        *(float*)(p + WORLD_WEATHER_WIND_OFFSET) = w.wind;
+        *(float*)(p + WORLD_WEATHER_WIND_TARGET_OFFSET) = w.windTarget;
+        *(float*)(p + WORLD_WEATHER_WIND_TIMER_OFFSET) = w.windTimer;
+        *(int*)(p + WORLD_WEATHER_SNOWING_OFFSET) = w.snowing;
+        *(float*)(p + WORLD_WEATHER_SNOW_TIMER_OFFSET) = w.snowTimer;
+        *(float*)(p + WORLD_WEATHER_WETNESS_OFFSET) = w.wetness;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -81,10 +72,10 @@ static bool ApplySky(int sky, int* previous)
     if (sky < 0 || sky > 3) return false;
     __try {
         BYTE* p = World();
-        int cur = *(int*)(p + W_SKY);
+        int cur = *(int*)(p + WORLD_WEATHER_SKY_OFFSET);
         if (cur == sky) return false;
-        *(int*)(p + W_SKY) = sky;
-        *(int*)(p + W_DAY_START_RESET) = 0;
+        *(int*)(p + WORLD_WEATHER_SKY_OFFSET) = sky;
+        *(int*)(p + WORLD_DAY_START_RESET_OFFSET) = 0;
         ((SetSkyFn)(g_exeBase + SET_SKY_RVA))(0, sky, -1, SKY_BLEND);
         *previous = cur;
         return true;
@@ -126,7 +117,7 @@ static void KeepHostRain()
     if (g_hostSky < 0) return;
     int cur;
     __try {
-        cur = *(int*)(World() + W_SKY);
+        cur = *(int*)(World() + WORLD_WEATHER_SKY_OFFSET);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
@@ -149,23 +140,83 @@ static void KeepHostRain()
              g_hostSky == 3 ? "rain" : "dry weather");
 }
 
+static void ClearPendingRemoteLocked()
+{
+    std::lock_guard<std::mutex> lock(g_weatherMutex);
+    g_received = {};
+    g_hasReceived = false;
+}
+
+void Weather_ClearSessionState()
+{
+    ClearPendingRemoteLocked();
+    g_lastSendMs = 0;
+    g_loggedFirst = false;
+    g_hostSky = -1;
+    g_skyWindowStart = 0;
+    g_skyFixes = 0;
+    g_skyBackoffUntil = 0;
+}
+
+void Weather_ResetForDeterministicLoad(unsigned char* exeBase)
+{
+    Weather_ClearSessionState();
+    unsigned char* base = exeBase ? exeBase : g_exeBase;
+    if (!base || !IsPointerLikeX64(reinterpret_cast<uint64_t>(base))) return;
+    unsigned char* world = base + WORLD_RVA;
+    float probe = 0.0f;
+    if (!SafeReadPod(world + WORLD_WEATHER_WETNESS_OFFSET, &probe)) return;
+
+    struct FloatInit { unsigned off; float val; };
+    static const FloatInit kFloatResets[] = {
+        { WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET, 0.0f },
+        { WORLD_WEATHER_SNOW_TIMER_OFFSET,     0.0f },
+        { WORLD_WEATHER_TEMP_OFFSET,           24.0f },
+        { WORLD_WEATHER_TEMP_TARGET_OFFSET,    24.0f },
+        { WORLD_WEATHER_TEMP_TIMER_OFFSET,     0.0f },
+        { WORLD_WEATHER_WIND_OFFSET,           0.0f },
+        { WORLD_WEATHER_WIND_TARGET_OFFSET,    0.0f },
+        { WORLD_WEATHER_WIND_TIMER_OFFSET,     0.0f },
+        { WORLD_WEATHER_PRECIP_OFFSET,         0.0f },
+        { WORLD_WEATHER_WETNESS_OFFSET,        1.0f },
+    };
+    struct IntInit { unsigned off; int val; };
+    static const IntInit kIntResets[] = {
+        { WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET, 0 },
+        { WORLD_WEATHER_SEASON_OFFSET,          1 },
+        { WORLD_WEATHER_SNOWING_OFFSET,         0 },
+        { WORLD_WEATHER_SKY_OFFSET,             0 },
+    };
+    for (const FloatInit& item : kFloatResets) {
+        (void)SafeWritePod(world + item.off, item.val);
+    }
+    for (const IntInit& item : kIntResets) {
+        (void)SafeWritePod(world + item.off, item.val);
+    }
+}
+
 static void OnStep()
 {
-    if (BuildSync_IsHostRole() || !BuildSync_IsConnected() || SyncBlock_IsActive()) {
-        g_hostSky = -1;
-        if (g_hasReceived) { // a block from before the pause/drop - the next one comes within a second
-            EnterCriticalSection(&g_weatherLock);
-            g_hasReceived = false;
-            LeaveCriticalSection(&g_weatherLock);
-        }
+    if (Determinism_IsActive()) {
+        Weather_ClearSessionState();
         return;
     }
-    if (g_hasReceived) {
-        WeatherWire w;
-        EnterCriticalSection(&g_weatherLock);
-        w = g_received;
-        g_hasReceived = false;
-        LeaveCriticalSection(&g_weatherLock);
+    if (BuildSync_IsHostRole() || !BuildSync_IsConnected() || SyncBlock_IsActive()) {
+        g_hostSky = -1;
+        ClearPendingRemoteLocked();
+        return;
+    }
+    bool haveNew = false;
+    WeatherWire w = {};
+    {
+        std::lock_guard<std::mutex> lock(g_weatherMutex);
+        if (g_hasReceived) {
+            w = g_received;
+            g_hasReceived = false;
+            haveNew = true;
+        }
+    }
+    if (haveNew) {
         if (!g_loggedFirst) {
             g_loggedFirst = true;
             Logf("republicmp  WEATHER: following the host - %.1f°C, wind %.0f, sky %d, snowing %d", w.temperature,
@@ -179,12 +230,15 @@ static void OnStep()
 
 void Weather_Install()
 {
-    InitializeCriticalSection(&g_weatherLock);
     Determinism_AddStepObserver(&OnStep);
 }
 
 void Weather_SyncTick()
 {
+    if (Determinism_IsActive()) {
+        Weather_ClearSessionState();
+        return;
+    }
     bool syncing = BuildSync_IsConnected() && !SyncBlock_IsActive();
     if (!syncing) {
         g_loggedFirst = false;
@@ -200,9 +254,24 @@ void Weather_SyncTick()
 
 void Weather_OnRemote(const WeatherWire& w)
 {
+    if (Determinism_IsActive()) {
+        ClearPendingRemoteLocked();
+        g_hostSky = -1;
+        return;
+    }
     if (BuildSync_IsHostRole() || !Plausible(w)) return;
-    EnterCriticalSection(&g_weatherLock);
+    std::lock_guard<std::mutex> lock(g_weatherMutex);
     g_received = w;
     g_hasReceived = true;
-    LeaveCriticalSection(&g_weatherLock);
+}
+
+void Weather_RunStepForTest()
+{
+    OnStep();
+}
+
+bool Weather_HasPendingRemoteForTest()
+{
+    std::lock_guard<std::mutex> lock(g_weatherMutex);
+    return g_hasReceived;
 }

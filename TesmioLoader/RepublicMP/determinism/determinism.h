@@ -163,6 +163,10 @@ bool Determinism_IsCoopWorkshopConfigGuardArmedForTest(void);
 void Determinism_RunHookedLoadWorldForTest(void (*mockLoadWorld)(void));
 void Determinism_RunLoadingScreenScopeForTest(void (*mockLoadWorld)(void), void (*onAfterLoadBeforeStop)(void) = nullptr);
 bool Determinism_IsLoadingScreenActiveForTest(void);
+bool Determinism_IsLoadingRenderQuiescedForTest(void);
+void Determinism_RunLoadingLoopTickForTest(void* timer, void (*mockTimerStart)(void*));
+void Determinism_RunLoadingLoopScopeForTest(void (*mockLoopBody)(void));
+void Determinism_ResetLoadingScreenEventsForTest(void);
 void Determinism_EndSession();
 // Resets session-scoped step counter telemetry when no session is running or loading.
 void Determinism_ResetSessionTelemetry();

@@ -3314,6 +3314,216 @@ static_assert(RVA_RAIL_BLOCK_UNREGISTER_ALL == 0x23E210u &&
               RAIL_SUBBLOCK_VEH_REFS_END_OFF == 0x1B0u,
               "Rail block lifetime RVAs & offsets must match SOVIET64.exe v1.2.0.9");
 
+// ---------------------------------------------------------------------------
+// Crash Fixes: C3DDLL64 WaveFile / BMF Font, LoadingLoop Quiesce,
+// RemoteReplay OpenWindows, Building Site/Office Unlink, Workshop UAF
+// ---------------------------------------------------------------------------
+
+// 1) C3DDLL64.dll (v1.2.0.9, PE 0x6B05A4A4) WaveFile::ReadMMIO & RenderBMF_VertexBuffer
+#ifndef C3D_RVA_WAVE_READ_MMIO
+#define C3D_RVA_WAVE_READ_MMIO              0x115020u // HRESULT __fastcall(WaveFile* this)
+#endif
+#ifndef C3D_RVA_OPERATOR_NEW
+#define C3D_RVA_OPERATOR_NEW                0x167B3Cu // void* __fastcall(size_t bytes) inside C3DDLL64.dll
+#endif
+#ifndef C3D_WAVEFILE_PWFX_OFF
+#define C3D_WAVEFILE_PWFX_OFF               0x00u     // WAVEFORMATEX* m_pwfx
+#endif
+#ifndef C3D_WAVEFILE_HMMIO_OFF
+#define C3D_WAVEFILE_HMMIO_OFF              0x08u     // HMMIO m_hmmio
+#endif
+#ifndef C3D_WAVEFILE_CKRIFF_OFF
+#define C3D_WAVEFILE_CKRIFF_OFF             0x24u     // MMCKINFO m_ckRiff (used by WaveFile::ResetFile at +0x30)
+#endif
+#ifndef C3D_RVA_RENDER_BMF_VERTEX_BUFFER
+#define C3D_RVA_RENDER_BMF_VERTEX_BUFFER    0x0239D0u // void __fastcall(C3D_BITMAP_FONTMANAGER* mgr, C3D_BITMAP_FONT* font)
+#endif
+#ifndef C3D_BMF_MGR_GLYPHS_OFF
+#define C3D_BMF_MGR_GLYPHS_OFF              0xBD8u    // Glyph array pointer on C3D_BITMAP_FONTMANAGER
+#endif
+#ifndef C3D_BMF_MGR_NUM_GLYPHS_OFF
+#define C3D_BMF_MGR_NUM_GLYPHS_OFF          0xBF0u    // int32_t glyph count on C3D_BITMAP_FONTMANAGER
+#endif
+#ifndef C3D_BMF_GLYPH_STRIDE
+#define C3D_BMF_GLYPH_STRIDE                0x84u     // 132 bytes per glyph (0x21B7D / 0x2406C)
+#endif
+#ifndef C3D_BMF_GLYPH_PAGE_OFF
+#define C3D_BMF_GLYPH_PAGE_OFF              0x80u     // int8_t page index inside each glyph (0x21C4B / 0x23B6D)
+#endif
+#ifndef C3D_BMF_FONT_NUM_PAGES_OFF
+#define C3D_BMF_FONT_NUM_PAGES_OFF          0x18u     // int32_t page count on C3D_BITMAP_FONT (0x20A69 / 0x20BDB)
+#endif
+#ifndef C3D_BMF_FONT_PAGES_OFF
+#define C3D_BMF_FONT_PAGES_OFF              0x20u     // BitmapFontPage* array on C3D_BITMAP_FONT (0x23AA3 / 0x23B96)
+#endif
+#ifndef C3D_BMF_PAGE_STRIDE
+#define C3D_BMF_PAGE_STRIDE                 0x208u    // 520 bytes per BitmapFontPage (0x23B8B)
+#endif
+#ifndef C3D_BMF_PAGE_TEXTURE_OFF
+#define C3D_BMF_PAGE_TEXTURE_OFF            0x200u    // C3DAPI_TEXTURE* inside BitmapFontPage (0x23B9D)
+#endif
+
+// 2) LoadingLoop post-LoadWorld quiesce fence (SOVIET64.exe)
+#ifndef LOADING_LOOP_RVA
+#define LOADING_LOOP_RVA                    0x4D2490u // void __fastcall(void* loadingPanel) — main worker render loop
+#endif
+#ifndef LOADING_LOOP_TIMER_START_CALL_RVA
+#define LOADING_LOOP_TIMER_START_CALL_RVA   0x4D257Cu // 6-byte FF 15 call [0x8B1D08] (C3D_TIMER::Start) per iteration
+#endif
+#ifndef IMPORT_C3D_TIMER_START_RVA
+#define IMPORT_C3D_TIMER_START_RVA          0x8B1D08u // C3DDLL64.dll!?Start@C3D_TIMER@@QEAAXXZ
+#endif
+#ifndef LOADING_STOP_FLAG_RVA
+#define LOADING_STOP_FLAG_RVA               0xAA05B8u // uint8_t set to 1 by StopLoadingScreen (0x4D22DA)
+#endif
+
+// 3) DestroyBuilding Open-Window Cleanup (0x17BF5B..0x17C01A)
+#ifndef WND_SHOULD_CLOSE_OFFSET
+#define WND_SHOULD_CLOSE_OFFSET             0x00u     // uint8_t shouldClose
+#endif
+#ifndef WND_BUILDING_PTR_OFFSET
+#define WND_BUILDING_PTR_OFFSET             0x240u    // BUILDING* target building (0x17BF5B)
+#endif
+#ifndef WND_KIND_OFFSET
+#define WND_KIND_OFFSET                     0x248u    // int32_t window kind (0x17BF8D: == 8)
+#endif
+#ifndef WND_SUB_PTR_OFFSET
+#define WND_SUB_PTR_OFFSET                  0x270u    // sub-panel pointer when kind == 8 (0x17BF9A)
+#endif
+#ifndef WND_SUB_BLDS_BEGIN_OFF
+#define WND_SUB_BLDS_BEGIN_OFF              0x210u    // std::vector<BUILDING*>::_Myfirst on sub-panel (0x17BFB0)
+#endif
+#ifndef WND_SUB_BLDS_END_OFF
+#define WND_SUB_BLDS_END_OFF                0x218u    // std::vector<BUILDING*>::_Mylast on sub-panel (0x17BFA9)
+#endif
+
+// 4) Building <-> Site/Office bidirectional link vectors (0x1948E0 / 0x194970 / 0x1B82B0)
+#ifndef BLD_SITE_OFFICES_BEGIN_OFF
+#define BLD_SITE_OFFICES_BEGIN_OFF          0xDA8u    // std::vector<BUILDING*>::_Myfirst on site/building (0x1B82E9)
+#endif
+#ifndef BLD_SITE_OFFICES_END_OFF
+#define BLD_SITE_OFFICES_END_OFF            0xDB0u    // std::vector<BUILDING*>::_Mylast on site/building (0x1B82C6)
+#endif
+
+// 5) Main menu selected workshop item globals (0x28597F / 0x28598C / 0x282E84)
+#ifndef WORKSHOP_SELECTED_ITEM_RVA
+#define WORKSHOP_SELECTED_ITEM_RVA          0x9E03F8u // SOVIET_WORKSHOP_ITEM* selected in main menu UI
+#endif
+#ifndef WORKSHOP_SELECTED_ACTIVE_RVA
+#define WORKSHOP_SELECTED_ACTIVE_RVA        0xA9EF51u // uint8_t action/click edge gating [WORKSHOP_SELECTED_ITEM_RVA] deref
+#endif
+
+static_assert(C3D_RVA_WAVE_READ_MMIO == 0x115020u &&
+              C3D_RVA_OPERATOR_NEW == 0x167B3Cu &&
+              C3D_WAVEFILE_PWFX_OFF == 0x00u &&
+              C3D_WAVEFILE_HMMIO_OFF == 0x08u &&
+              C3D_WAVEFILE_CKRIFF_OFF == 0x24u &&
+              C3D_RVA_RENDER_BMF_VERTEX_BUFFER == 0x0239D0u &&
+              C3D_BMF_MGR_GLYPHS_OFF == 0xBD8u &&
+              C3D_BMF_MGR_NUM_GLYPHS_OFF == 0xBF0u &&
+              C3D_BMF_GLYPH_STRIDE == 0x84u &&
+              C3D_BMF_GLYPH_PAGE_OFF == 0x80u &&
+              C3D_BMF_FONT_NUM_PAGES_OFF == 0x18u &&
+              C3D_BMF_FONT_PAGES_OFF == 0x20u &&
+              C3D_BMF_PAGE_STRIDE == 0x208u &&
+              C3D_BMF_PAGE_TEXTURE_OFF == 0x200u &&
+              LOADING_LOOP_RVA == 0x4D2490u &&
+              LOADING_LOOP_TIMER_START_CALL_RVA == 0x4D257Cu &&
+              IMPORT_C3D_TIMER_START_RVA == 0x8B1D08u &&
+              LOADING_STOP_FLAG_RVA == 0xAA05B8u &&
+              WND_SHOULD_CLOSE_OFFSET == 0x00u &&
+              WND_BUILDING_PTR_OFFSET == 0x240u &&
+              WND_KIND_OFFSET == 0x248u &&
+              WND_SUB_PTR_OFFSET == 0x270u &&
+              WND_SUB_BLDS_BEGIN_OFF == 0x210u &&
+              WND_SUB_BLDS_END_OFF == 0x218u &&
+              BLD_SITE_OFFICES_BEGIN_OFF == 0xDA8u &&
+              BLD_SITE_OFFICES_END_OFF == BLD_SITE_OFFICES_BEGIN_OFF + 8u &&
+              WORKSHOP_SELECTED_ITEM_RVA == 0x9E03F8u &&
+              WORKSHOP_SELECTED_ACTIVE_RVA == HUD_MOUSE_LCLICK_EDGE_RVA,
+              "v1.8.24+ crash-fix RVAs & offsets must match SOVIET64.exe & C3DDLL64.dll");
+
+// ---------------------------------------------------------------------------
+// Lockstep Weather & Road Snow Offsets (0x3527F0 DetWeather, 0x5F7970 DetRoadWeather,
+// 0x44F240 RoadSnowUpdate, 0x1603A8/0x16220D CO Dispatch)
+// Note: WORLD+0x5C0 (render-owned), WORLD+0xE64..0xE84 (camera), and WORLD+0xE9C (UI)
+// MUST NEVER be hashed in StateHash_Compute or overwritten during lockstep ticks.
+// ---------------------------------------------------------------------------
+#ifndef WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET
+#define WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET 0xE44u    // float +0xE44 / int32 +0xE48 cleared at 0x5F7A96
+#endif
+#ifndef WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET
+#define WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET 0xE48u   // int32 paired with +0xE44
+#endif
+#ifndef WORLD_WEATHER_SEASON_OFFSET
+#define WORLD_WEATHER_SEASON_OFFSET         0xE4Cu    // int32 season/state (0x5F79D6)
+#endif
+#ifndef WORLD_WEATHER_SNOWING_OFFSET
+#define WORLD_WEATHER_SNOWING_OFFSET        0xE50u    // int32 snowing flag (0x5F7A74)
+#endif
+#ifndef WORLD_WEATHER_SNOW_TIMER_OFFSET
+#define WORLD_WEATHER_SNOW_TIMER_OFFSET     0xE54u    // float snow timer (0x5F7A80)
+#endif
+#ifndef WORLD_WEATHER_TEMP_OFFSET
+#define WORLD_WEATHER_TEMP_OFFSET           0xE58u    // float current temperature C (0x5F7A5A)
+#endif
+#ifndef WORLD_WEATHER_TEMP_TARGET_OFFSET
+#define WORLD_WEATHER_TEMP_TARGET_OFFSET    0xE5Cu    // float target temperature C (0x5F7A62)
+#endif
+#ifndef WORLD_WEATHER_TEMP_TIMER_OFFSET
+#define WORLD_WEATHER_TEMP_TIMER_OFFSET     0xE60u    // float temperature retarget timer (0x5F7A46)
+#endif
+#ifndef WORLD_WEATHER_WIND_OFFSET
+#define WORLD_WEATHER_WIND_OFFSET           0xE90u    // float current wind (0x5F7B06)
+#endif
+#ifndef WORLD_WEATHER_WIND_TARGET_OFFSET
+#define WORLD_WEATHER_WIND_TARGET_OFFSET    0xE94u    // float target wind (0x5F7AFE)
+#endif
+#ifndef WORLD_WEATHER_WIND_TIMER_OFFSET
+#define WORLD_WEATHER_WIND_TIMER_OFFSET     0xE98u    // float wind retarget timer (0x5F7AC5)
+#endif
+#ifndef WORLD_WEATHER_SKY_OFFSET
+#define WORLD_WEATHER_SKY_OFFSET            0xEA0u    // int32 sky state 0..3 (0x35283C)
+#endif
+#ifndef WORLD_WEATHER_PRECIP_OFFSET
+#define WORLD_WEATHER_PRECIP_OFFSET         0xEA4u    // float rain/snow precipitation intensity (0x1603A8, 0x352B27)
+#endif
+#ifndef WORLD_WEATHER_WETNESS_OFFSET
+#define WORLD_WEATHER_WETNESS_OFFSET        0xEA8u    // float road wetness 0.25..1.0 (0x2B0716 -> WORLD+0xEA8)
+#endif
+#ifndef WORLD_DAY_START_RESET_OFFSET
+#define WORLD_DAY_START_RESET_OFFSET        0x5C0u    // int32 render-owned day-start reset flag (0x352B49) - DO NOT HASH
+#endif
+#ifndef SEG_SNOW_BEGIN_OFFSET
+#define SEG_SNOW_BEGIN_OFFSET               0xE8u     // std::vector<uint8_t>::_Myfirst on road segment (0x44F2B0)
+#endif
+#ifndef SEG_SNOW_END_OFFSET
+#define SEG_SNOW_END_OFFSET                 0xF0u     // std::vector<uint8_t>::_Mylast on road segment (0x44F2D1)
+#endif
+#ifndef BLD_CO_DISPATCH_COOLDOWN_OFFSET
+#define BLD_CO_DISPATCH_COOLDOWN_OFFSET     0xFC4u    // int32/cooldown cleared on CO vehicle dispatch (0x16220D)
+#endif
+
+static_assert(WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET == 0xE44u &&
+              WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET == 0xE48u &&
+              WORLD_WEATHER_SEASON_OFFSET == 0xE4Cu &&
+              WORLD_WEATHER_SNOWING_OFFSET == 0xE50u &&
+              WORLD_WEATHER_SNOW_TIMER_OFFSET == 0xE54u &&
+              WORLD_WEATHER_TEMP_OFFSET == 0xE58u &&
+              WORLD_WEATHER_TEMP_TARGET_OFFSET == 0xE5Cu &&
+              WORLD_WEATHER_TEMP_TIMER_OFFSET == 0xE60u &&
+              WORLD_WEATHER_WIND_OFFSET == 0xE90u &&
+              WORLD_WEATHER_WIND_TARGET_OFFSET == 0xE94u &&
+              WORLD_WEATHER_WIND_TIMER_OFFSET == 0xE98u &&
+              WORLD_WEATHER_SKY_OFFSET == 0xEA0u &&
+              WORLD_WEATHER_PRECIP_OFFSET == 0xEA4u &&
+              WORLD_WEATHER_WETNESS_OFFSET == 0xEA8u &&
+              WORLD_DAY_START_RESET_OFFSET == 0x5C0u &&
+              SEG_SNOW_BEGIN_OFFSET == 0xE8u &&
+              SEG_SNOW_END_OFFSET == 0xF0u &&
+              BLD_CO_DISPATCH_COOLDOWN_OFFSET == 0xFC4u,
+              "Lockstep weather, road snow & CO offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

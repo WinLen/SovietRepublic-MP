@@ -180,6 +180,7 @@
   <ItemGroup>
     <ClCompile Include="game\save_load.cpp" />
     <ClCompile Include="core\main.cpp" />
+    <ClCompile Include="core\c3d_guards.cpp" />
     <ClCompile Include="core\diag_log.cpp" />
     <ClCompile Include="core\crash_upload.cpp" />
     <ClCompile Include="core\plugin_conflict.cpp" />
@@ -312,6 +313,7 @@
     <ClInclude Include="world_sync\replay_menus.h" />
     <ClInclude Include="game\input_block.h" />
     <ClInclude Include="core\version.h" />
+    <ClInclude Include="core\c3d_guards.h" />
     <ClInclude Include="core\diag_log.h" />
     <ClInclude Include="core\crash_upload.h" />
     <ClInclude Include="core\plugin_conflict.h" />

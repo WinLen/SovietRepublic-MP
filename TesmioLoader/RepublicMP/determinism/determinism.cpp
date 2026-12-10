@@ -16,8 +16,10 @@
 #include "../session/save_sync.h" // SaveSync_IsBusy - no probe during a session
 #include "../session/smoke_driver.h"
 #include "../session/two_states.h"
+#include "../session/weather.h"
 #include "../ui/native_menu.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
+#include "../world_sync/buildings/demolish_hook.h"
 #include "../core/safe_mem.h"
 #include "../core/engine_rva.h"
 #include "../core/diag_log.h"
@@ -68,6 +70,13 @@ static const unsigned char kStartLoadingScreenExpect[15] = { 0x40, 0x55, 0x48, 0
 static const unsigned char kStopLoadingCall1Expect[5] = { 0xE8, 0x9E, 0x4E, 0x3B, 0x00 };
 static const unsigned char kStopLoadingCall2Expect[5] = { 0xE8, 0x53, 0x4E, 0x3B, 0x00 };
 static const unsigned char kStopLoadingCall3Expect[5] = { 0xE8, 0xD4, 0x4D, 0x3B, 0x00 };
+static const unsigned char kLoadingLoopExpect[16] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x54, 0x41,
+    0x55, 0x41, 0x56, 0x48, 0x8D, 0x6C, 0x24, 0x80
+};
+static const unsigned char kLoadingLoopTimerStartCallExpect[6] = {
+    0xFF, 0x15, 0x86, 0xF7, 0x3D, 0x00
+};
 
 void Determinism_Bind(const TsmHost* host)
 {
@@ -1377,18 +1386,86 @@ int Determinism_RunCoopWorkshopConfigGuardForTest(unsigned char* exeBase, bool i
 }
 
 typedef void (*StartLoadingScreenFn)(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, unsigned char showBar);
+typedef void (__fastcall* LoadingLoopFn)(void* loadingPanel);
 static StartLoadingScreenFn o_startLoadingScreen = nullptr;
+static LoadingLoopFn        o_loadingLoop        = nullptr;
 static std::atomic<bool> g_loadingScreenActive{ false };
+static std::atomic<bool> g_loadingLoopActive{ false };
+static std::atomic<bool> g_loadingRenderQuiesce{ false };
+static std::atomic<bool> g_loadingWorkerParked{ false };
+static HANDLE g_loadingQuiescedEvent = nullptr;
+static HANDLE g_loadingResumeEvent   = nullptr;
 static void (*g_stopLoadingScreenTestFn)(void) = nullptr;
+static void (*g_loadingTimerStartTestFn)(void*) = nullptr;
 
 static void HookedStartLoadingScreen(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, unsigned char showBar)
 {
+    g_loadingRenderQuiesce.store(false, std::memory_order_release);
+    if (g_loadingResumeEvent) SetEvent(g_loadingResumeEvent);
     g_loadingScreenActive.store(true, std::memory_order_release);
     if (o_startLoadingScreen) o_startLoadingScreen(a1, a2, a3, a4, showBar);
 }
 
+static void __fastcall HookedLoadingLoop(void* loadingPanel)
+{
+    g_loadingLoopActive.store(true, std::memory_order_release);
+    if (o_loadingLoop) o_loadingLoop(loadingPanel);
+    g_loadingWorkerParked.store(false, std::memory_order_release);
+    g_loadingLoopActive.store(false, std::memory_order_release);
+    if (g_loadingQuiescedEvent) SetEvent(g_loadingQuiescedEvent);
+}
+
+static void __fastcall HookedLoadingLoopTimerStart(void* timer)
+{
+    if (g_loadingRenderQuiesce.load(std::memory_order_acquire)) {
+        g_loadingWorkerParked.store(true, std::memory_order_release);
+        if (g_loadingQuiescedEvent) SetEvent(g_loadingQuiescedEvent);
+        while (g_loadingRenderQuiesce.load(std::memory_order_acquire)) {
+            uint8_t stopFlag = 0;
+            if (g_exeBase && SafeReadPod(g_exeBase + LOADING_STOP_FLAG_RVA, &stopFlag) && stopFlag != 0) {
+                break;
+            }
+            if (g_loadingResumeEvent) {
+                WaitForSingleObject(g_loadingResumeEvent, 50);
+            } else {
+                Sleep(5);
+            }
+        }
+        g_loadingWorkerParked.store(false, std::memory_order_release);
+    }
+    if (g_loadingTimerStartTestFn) {
+        g_loadingTimerStartTestFn(timer);
+    } else if (o_timerStart) {
+        o_timerStart(timer);
+    } else if (g_exeBase) {
+        TimerStopFn fn = nullptr;
+        if (SafeReadPod(g_exeBase + IMPORT_C3D_TIMER_START_RVA, &fn) && fn) {
+            fn(timer);
+        }
+    }
+}
+
+static void QuiesceLoadingRenderAfterLoadWorld(void)
+{
+    if (!g_loadingScreenActive.load(std::memory_order_acquire) &&
+        !g_loadingLoopActive.load(std::memory_order_acquire)) {
+        g_loadingRenderQuiesce.store(false, std::memory_order_release);
+        return;
+    }
+    if (g_loadingResumeEvent) ResetEvent(g_loadingResumeEvent);
+    if (g_loadingQuiescedEvent) ResetEvent(g_loadingQuiescedEvent);
+    g_loadingRenderQuiesce.store(true, std::memory_order_release);
+    if (g_loadingLoopActive.load(std::memory_order_acquire) &&
+        !g_loadingWorkerParked.load(std::memory_order_acquire) &&
+        g_loadingQuiescedEvent) {
+        WaitForSingleObject(g_loadingQuiescedEvent, 1500);
+    }
+}
+
 static void HookedStopLoadingScreen(void)
 {
+    g_loadingRenderQuiesce.store(false, std::memory_order_release);
+    if (g_loadingResumeEvent) SetEvent(g_loadingResumeEvent);
     typedef void (*StopLoadingScreenFn)(void);
     if (g_stopLoadingScreenTestFn) {
         g_stopLoadingScreenTestFn();
@@ -1429,6 +1506,7 @@ static void HookedLoadWorld(void)
             }
             Determinism_InvalidateFillingEventCache();
             SafeCallLoadWorld();
+            QuiesceLoadingRenderAfterLoadWorld();
             Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
             Determinism_InvalidateFillingEventCache();
             TwoStates_OnAnyWorldLoaded(false);
@@ -1445,8 +1523,13 @@ static void HookedLoadWorld(void)
     }
     Determinism_InvalidateFillingEventCache();
     SafeCallLoadWorld();
+    QuiesceLoadingRenderAfterLoadWorld();
     Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
     Determinism_InvalidateFillingEventCache();
+    (void)DemolishHook_PruneStaleSiteOfficeLinks(g_exeBase);
+    if (session || GetProbeState() == PROBE_WAIT_LOAD) {
+        Weather_ResetForDeterministicLoad(g_exeBase);
+    }
     if (session) {
         // The same start on both PCs as a probe run gets: the shared
         // simulation begins at this load, paused until a player resumes.
@@ -1524,6 +1607,47 @@ bool Determinism_IsLoadingScreenActive(void)
 bool Determinism_IsLoadingScreenActiveForTest(void)
 {
     return Determinism_IsLoadingScreenActive();
+}
+
+bool Determinism_IsLoadingRenderQuiescedForTest(void)
+{
+    return g_loadingRenderQuiesce.load(std::memory_order_acquire);
+}
+
+void Determinism_RunLoadingLoopTickForTest(void* timer, void (*mockTimerStart)(void*))
+{
+    void (*prev)(void*) = g_loadingTimerStartTestFn;
+    g_loadingTimerStartTestFn = mockTimerStart;
+    HookedLoadingLoopTimerStart(timer);
+    g_loadingTimerStartTestFn = prev;
+}
+
+void Determinism_RunLoadingLoopScopeForTest(void (*mockLoopBody)(void))
+{
+    if (!g_loadingQuiescedEvent) g_loadingQuiescedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_loadingResumeEvent)   g_loadingResumeEvent   = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    LoadingLoopFn prevLoop = o_loadingLoop;
+    o_loadingLoop = reinterpret_cast<LoadingLoopFn>(mockLoopBody);
+    HookedLoadingLoop(nullptr);
+    o_loadingLoop = prevLoop;
+}
+
+void Determinism_ResetLoadingScreenEventsForTest(void)
+{
+    if (g_loadingLoopActive.load(std::memory_order_acquire) ||
+        g_loadingScreenActive.load(std::memory_order_acquire)) {
+        return;
+    }
+    g_loadingRenderQuiesce.store(false, std::memory_order_release);
+    g_loadingWorkerParked.store(false, std::memory_order_release);
+    if (g_loadingQuiescedEvent) {
+        CloseHandle(g_loadingQuiescedEvent);
+        g_loadingQuiescedEvent = nullptr;
+    }
+    if (g_loadingResumeEvent) {
+        CloseHandle(g_loadingResumeEvent);
+        g_loadingResumeEvent = nullptr;
+    }
 }
 
 static void RecordSample()
@@ -1663,6 +1787,7 @@ bool Determinism_SessionRunning()
 
 void Determinism_EndSession()
 {
+    Weather_ClearSessionState();
     g_afterLateEndQpc.store(0, std::memory_order_relaxed);
     // A session whose load refused the simulation patches left the layer on
     // with nothing running: the game stayed paused (no ticks admitted).
@@ -2441,9 +2566,13 @@ static bool InstallLoadingScreenHooks()
     if (!g_exeBase) return false;
     if (!SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL1_RVA, kStopLoadingCall1Expect, sizeof(kStopLoadingCall1Expect)) ||
         !SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL2_RVA, kStopLoadingCall2Expect, sizeof(kStopLoadingCall2Expect)) ||
-        !SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL3_RVA, kStopLoadingCall3Expect, sizeof(kStopLoadingCall3Expect))) {
+        !SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL3_RVA, kStopLoadingCall3Expect, sizeof(kStopLoadingCall3Expect)) ||
+        !SafeBytesMatch(g_exeBase + LOADING_LOOP_TIMER_START_CALL_RVA, kLoadingLoopTimerStartCallExpect, sizeof(kLoadingLoopTimerStartCallExpect))) {
         return false;
     }
+    if (!g_loadingQuiescedEvent) g_loadingQuiescedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_loadingResumeEvent)   g_loadingResumeEvent   = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+
     BYTE* relay = AllocNear(g_exeBase, 64);
     if (!relay) return false;
 
@@ -2461,19 +2590,35 @@ static bool InstallLoadingScreenHooks()
         memcpy(patches[i] + 1, &rel32, 4);
     }
 
+    BYTE* timerRelay = relay + 16;
+    const long long timerRel = (long long)timerRelay - (long long)(g_exeBase + LOADING_LOOP_TIMER_START_CALL_RVA + 5);
+    if (timerRel < INT_MIN || timerRel > INT_MAX) return false;
+    unsigned char timerPatch[6] = { 0xE8, 0, 0, 0, 0, 0x90 };
+    const int32_t timerRel32 = (int32_t)timerRel;
+    memcpy(timerPatch + 1, &timerRel32, 4);
+
     if (!InstallInlineHook(g_exeBase + START_LOADING_SCREEN_RVA, (void*)&HookedStartLoadingScreen,
                            (void**)&o_startLoadingScreen, kStartLoadingScreenExpect,
                            sizeof(kStartLoadingScreenExpect), "republicmp start loading")) {
         return false;
     }
 
+    if (!InstallInlineHook(g_exeBase + LOADING_LOOP_RVA, (void*)&HookedLoadingLoop,
+                           (void**)&o_loadingLoop, kLoadingLoopExpect,
+                           sizeof(kLoadingLoopExpect), "republicmp loading loop")) {
+        return false;
+    }
+
     DWORD oldRelay = 0;
-    VirtualProtect(relay, 16, PAGE_EXECUTE_READWRITE, &oldRelay);
+    VirtualProtect(relay, 32, PAGE_EXECUTE_READWRITE, &oldRelay);
     relay[0] = 0xFF; relay[1] = 0x25; relay[2] = relay[3] = relay[4] = relay[5] = 0x00;
     void* dst = (void*)&HookedStopLoadingScreen;
     memcpy(relay + 6, &dst, 8);
-    VirtualProtect(relay, 16, PAGE_EXECUTE_READ, &oldRelay);
-    FlushInstructionCache(GetCurrentProcess(), relay, 16);
+    timerRelay[0] = 0xFF; timerRelay[1] = 0x25; timerRelay[2] = timerRelay[3] = timerRelay[4] = timerRelay[5] = 0x00;
+    void* timerDst = (void*)&HookedLoadingLoopTimerStart;
+    memcpy(timerRelay + 6, &timerDst, 8);
+    VirtualProtect(relay, 32, PAGE_EXECUTE_READ, &oldRelay);
+    FlushInstructionCache(GetCurrentProcess(), relay, 32);
 
     for (int i = 0; i < 3; ++i) {
         BYTE* site = g_exeBase + kCallSites[i];
@@ -2482,6 +2627,15 @@ static bool InstallLoadingScreenHooks()
             memcpy(site, patches[i], 5);
             VirtualProtect(site, 5, oldSite, &oldSite);
             FlushInstructionCache(GetCurrentProcess(), site, 5);
+        }
+    }
+    {
+        BYTE* timerSite = g_exeBase + LOADING_LOOP_TIMER_START_CALL_RVA;
+        DWORD oldTimerSite = 0;
+        if (VirtualProtect(timerSite, 6, PAGE_EXECUTE_READWRITE, &oldTimerSite)) {
+            memcpy(timerSite, timerPatch, 6);
+            VirtualProtect(timerSite, 6, oldTimerSite, &oldTimerSite);
+            FlushInstructionCache(GetCurrentProcess(), timerSite, 6);
         }
     }
     return true;

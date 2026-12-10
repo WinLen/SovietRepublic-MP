@@ -35,6 +35,7 @@
 #include "../session/updater.h"
 #include "../ui/native_menu.h"
 #include "diag_log.h"
+#include "c3d_guards.h"
 #include "plugin_conflict.h"
 #include "crash_upload.h"
 #include "safe_mem.h"
@@ -96,6 +97,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* origHost, TsmP
 {
     const TsmHost* host = DiagLog_InitAndWrapHost(origHost);
     TsmBind(host);
+    C3dGuards_Bind(host);
     LocalBuilds_Bind(host);
     PresentHook_Bind(host);
     GameSpeed_Bind(host);
@@ -168,6 +170,8 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
                        "CRITICAL HOOK FAILED (universal hook=0) - RepublicMP disabled cleanly (no PresentHookThread)");
         return 1;
     }
+
+    (void)C3dGuards_Install();
 
     bool okRoadCommit = InstallInlineHook(g_exeBase + HOOK_ROAD_COMMIT_RVA, (void*)HookedRoadCommit,
                                            (void**)&g_origRoadCommit, kRoadCommitExpect,

@@ -1318,8 +1318,11 @@ static void RestoreRemoteReplaySnapshot()
     }
 
     if (g_remoteReplaySnap.hasOpenWindows) {
-        SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, g_remoteReplaySnap.savedOpenWinBegin);
-        SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, g_remoteReplaySnap.savedOpenWinEnd);
+        void* curBegin = nullptr;
+        if (SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, &curBegin) &&
+            curBegin == g_remoteReplaySnap.savedOpenWinBegin) {
+            SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, g_remoteReplaySnap.savedOpenWinEnd);
+        }
     }
 
     uintptr_t bsBegin = 0, bsEnd = 0;
@@ -1363,6 +1366,42 @@ void Commands_EndRemoteReplayScope()
     if (cur <= 0) return;
     if (InterlockedDecrement(&g_remoteReplayDepth) == 0) {
         RestoreRemoteReplaySnapshot();
+    }
+}
+
+void Commands_NotifyBuildingDestroyed(uintptr_t bld)
+{
+    if (!bld || !Commands_IsApplyingRemote() ||
+        !g_remoteReplaySnap.valid || !g_remoteReplaySnap.hasOpenWindows) {
+        return;
+    }
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(g_remoteReplaySnap.savedOpenWinBegin);
+    const uintptr_t end   = reinterpret_cast<uintptr_t>(g_remoteReplaySnap.savedOpenWinEnd);
+    if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0) return;
+    const size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+    if (count == 0 || count > 4096u || !IsPointerLikeX64(static_cast<uint64_t>(begin))) return;
+
+    const uint8_t shouldClose = 1;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t wnd = 0;
+        if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &wnd)) break;
+        if (!wnd || !IsPointerLikeX64(static_cast<uint64_t>(wnd))) continue;
+
+        uintptr_t wndBld = 0;
+        if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_BUILDING_PTR_OFFSET), &wndBld) &&
+            wndBld == bld) {
+            (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_SHOULD_CLOSE_OFFSET), shouldClose);
+        }
+
+        int32_t wndKind = 0;
+        if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &wndKind) &&
+            wndKind == 8) {
+            uintptr_t sub = 0;
+            if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_SUB_PTR_OFFSET), &sub) &&
+                sub && IsPointerLikeX64(static_cast<uint64_t>(sub))) {
+                (void)SafeErasePtrFromVector(reinterpret_cast<void*>(sub + WND_SUB_BLDS_BEGIN_OFF), bld, 4096u);
+            }
+        }
     }
 }
 

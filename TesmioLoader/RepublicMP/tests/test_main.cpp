@@ -9,8 +9,10 @@
 #include "../transport/network.h"
 
 #include <windows.h>
+#include <mmsystem.h>
 #include <stdio.h>
 #include <filesystem>
+#include <thread>
 
 #if defined(__SANITIZE_ADDRESS__)
 extern "C" __declspec(dllexport) const char* __asan_default_options();
@@ -40,6 +42,7 @@ bool Test_V1823_RailBlockLifetimeAndNetworksDeterminism();
 bool Test_V1823_SoftSyncBoundaryRefreshAndRollover();
 bool Test_V1823_LoadingScreenPostLoadRaceGuard();
 bool Test_V1823_ModSyncWipTextDupAndLoadClear();
+bool Test_V1824_FiveCrashFixes();
 
 int main()
 {
@@ -52,15 +55,64 @@ int main()
     InitMockHarness();
     LanDiscovery_SetLoopbackOnlyForTest(true);
     Network_SetLoopbackOnlyForTest(true);
-    // Warm up WinSock, IPHelper, and WinHTTP one-time OS subsystems before capturing the baseline handle count.
+    // Warm up WinSock, IPHelper, USER32/Win32k, WinHTTP, and WinMM MMIO one-time OS subsystems before capturing the baseline handle count.
     NetworkInit();
     (void)LanDiscovery_GetLocalAdapters(false);
     LanDiscovery_Shutdown();
     {
-        CrashUploadMeta warmMeta = {};
-        unsigned long warmStatus = 0;
-        const unsigned char warmByte = 0;
-        (void)CrashUpload_PostZipToUrl("http://127.0.0.1:1/warmup", "", warmMeta, &warmByte, 1, &warmStatus);
+        HWND hWarmWnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+                                        0, 0, 1, 1, nullptr, nullptr,
+                                        GetModuleHandleW(nullptr), nullptr);
+        if (hWarmWnd) {
+            DestroyWindow(hWarmWnd);
+        }
+    }
+    {
+        SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listenSock != INVALID_SOCKET) {
+            sockaddr_in addr = {};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            socklen_t addrLen = static_cast<socklen_t>(sizeof(addr));
+            if (bind(listenSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0 &&
+                listen(listenSock, 2) == 0) {
+                std::thread warmSrv([listenSock]() {
+                    SOCKET cli = accept(listenSock, nullptr, nullptr);
+                    if (cli != INVALID_SOCKET) {
+                        char tmp[1024];
+                        (void)recv(cli, tmp, sizeof(tmp), 0);
+                        const char* resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        (void)send(cli, resp, static_cast<int>(strlen(resp)), 0);
+                        shutdown(cli, SD_SEND);
+                        closesocket(cli);
+                    }
+                });
+                char warmUrl[64] = {};
+                _snprintf_s(warmUrl, sizeof(warmUrl), _TRUNCATE, "http://127.0.0.1:%u/warmup",
+                            static_cast<unsigned>(ntohs(addr.sin_port)));
+                CrashUploadMeta warmMeta = {};
+                unsigned long warmStatus = 0;
+                const unsigned char warmByte = 0;
+                (void)CrashUpload_PostZipToUrl(warmUrl, "", warmMeta, &warmByte, 1, &warmStatus);
+                closesocket(listenSock);
+                warmSrv.join();
+            } else {
+                closesocket(listenSock);
+            }
+        }
+    }
+    {
+        char warmWav[16] = {};
+        MMIOINFO warmMi = {};
+        warmMi.fccIOProc = FOURCC_MEM;
+        warmMi.pchBuffer = warmWav;
+        warmMi.cchBuffer = static_cast<LONG>(sizeof(warmWav));
+        HMMIO hWarm = mmioOpenA(nullptr, &warmMi, MMIO_READ);
+        if (hWarm) {
+            (void)mmioClose(hWarm, 0);
+        }
     }
     DWORD handlesBefore = 0;
     const bool hasBaselineHandles = (GetProcessHandleCount(GetCurrentProcess(), &handlesBefore) != FALSE);
@@ -171,6 +223,7 @@ int main()
         { "Perf_CommandsSboMemoAndRoadSyncAtomicQueue (128B SBO, Skip Deletes, Tool Memo, RailBlock LoadGuard & Memmove)", &Test_Perf_CommandsSboMemoAndRoadSyncAtomicQueue },
         { "Perf_LsMessageSsoBulkAndSaveDeltaSinglePass (64B SSO, Batch Poll, Chunked Bulk, SinglePass >80% Abort, 256KB Recv)", &Test_Perf_LsMessageSsoBulkAndSaveDeltaSinglePass },
         { "Perf_TwoStatesOverlayCacheAndZeroVirtualQuery (81pt BorderCache, CountLimitCache, VQ==0 Mode=1, Minimized Ticks)", &Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery },
+        { "V1824_FiveCrashFixes (WaveReadMMIO, RenderBMF, LoadingQuiesce, OpenWinReplay, SiteOfficeScrub, WorkshopUAF)", &Test_V1824_FiveCrashFixes },
     };
 
     for (const auto& tc : kTests) {

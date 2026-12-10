@@ -214,3 +214,74 @@ inline bool SafeIsValidMaterial(const void* mat)
     uint8_t probe[16];
     return SafeMemcpyPod(probe, (const void*)b, sizeof(probe));
 }
+
+// Safely removes all occurrences of `targetPtr` from an MSVC x64 std::vector<uintptr_t>
+// header { begin, end, cap }. If `aux4ByteVecHeader` is non-null and holds the same
+// element count of 4-byte entries (e.g., BLD_ASSIGNED_SITES + BLD_ASSIGNED_DISTS),
+// removes the corresponding indices in lockstep. Returns number of erased elements.
+inline size_t SafeErasePtrFromVector(void* vecHeader, uintptr_t targetPtr,
+                                     size_t maxElements = 65536u,
+                                     void* aux4ByteVecHeader = nullptr)
+{
+    if (!vecHeader || !IsPointerLikeX64(reinterpret_cast<uint64_t>(vecHeader))) return 0;
+    uintptr_t ptrs[2] = { 0, 0 };
+    if (!SafeMemcpyPod(ptrs, vecHeader, sizeof(ptrs))) return 0;
+    const uintptr_t begin = ptrs[0];
+    const uintptr_t end = ptrs[1];
+    if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0) return 0;
+    const size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+    if (count == 0 || count > maxElements) return 0;
+    if (!IsPointerLikeX64(static_cast<uint64_t>(begin)) ||
+        !IsPointerLikeX64(static_cast<uint64_t>(end - sizeof(uintptr_t)))) {
+        return 0;
+    }
+
+    uintptr_t auxPtrs[2] = { 0, 0 };
+    bool syncAux = false;
+    if (aux4ByteVecHeader && IsPointerLikeX64(reinterpret_cast<uint64_t>(aux4ByteVecHeader)) &&
+        SafeMemcpyPod(auxPtrs, aux4ByteVecHeader, sizeof(auxPtrs))) {
+        const uintptr_t auxB = auxPtrs[0];
+        const uintptr_t auxE = auxPtrs[1];
+        if (auxB && auxE > auxB && ((auxE - auxB) % sizeof(uint32_t)) == 0 &&
+            static_cast<size_t>((auxE - auxB) / sizeof(uint32_t)) == count &&
+            IsPointerLikeX64(static_cast<uint64_t>(auxB))) {
+            const uintptr_t lastAux = auxE - sizeof(uint32_t);
+            if (IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(lastAux), sizeof(uint32_t)) &&
+                IsPointerLikeX64(static_cast<uint64_t>(lastAux & ~uintptr_t(7)))) {
+                syncAux = true;
+            }
+        }
+    }
+
+    size_t erased = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        uintptr_t* arr = reinterpret_cast<uintptr_t*>(begin);
+        uint32_t* auxArr = syncAux ? reinterpret_cast<uint32_t*>(auxPtrs[0]) : nullptr;
+        size_t writeIdx = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (arr[i] == targetPtr) {
+                ++erased;
+                continue;
+            }
+            if (writeIdx != i) {
+                arr[writeIdx] = arr[i];
+                if (auxArr) auxArr[writeIdx] = auxArr[i];
+            }
+            ++writeIdx;
+        }
+        if (erased > 0) {
+            *reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(vecHeader) + sizeof(uintptr_t)) =
+                begin + writeIdx * sizeof(uintptr_t);
+            if (auxArr) {
+                *reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(aux4ByteVecHeader) + sizeof(uintptr_t)) =
+                    auxPtrs[0] + writeIdx * sizeof(uint32_t);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        erased = 0;
+    }
+    DiagLog_EndSafeSeh();
+    return erased;
+}

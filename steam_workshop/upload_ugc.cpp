@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Performance optimization patch (zero VirtualQuery hot paths, 64B/128B SSO/SBO, batched DiagLog, single-pass SaveDelta, SteamP2P_RecvSome, HeldFrame/TwoStates/SoftSync caches), ub-mode Clean Code hardening (crash-safe log flush, CustomsSwap SEH rollback, NaN/Inf border guards), and StartLoadingScreen tracking in WaitForLoadToFinish.",
+                "v%s (Protocol %d) - Fix 5 crashes (XAudio2 WaveFile::ReadMMIO 16B fmt OOB, C3DDLL64+0x23BA4 RenderBMF_VertexBuffer & LoadingLoop post-load race, 0x7DCF37 demolished-building window UAF, 0x1B8320 site-office link UAF, 0x2859C0 Workshop refresh selection UAF) and lockstep weather / CO dispatch desync (WORLD+0xEA4 & StateHash).",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

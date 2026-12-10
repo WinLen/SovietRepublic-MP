@@ -218,6 +218,7 @@ bool Commands_InstallHooks();
 bool Commands_IsApplyingRemote();
 void Commands_BeginRemoteReplayScope();
 void Commands_EndRemoteReplayScope();
+void Commands_NotifyBuildingDestroyed(uintptr_t bld);
 
 bool Commands_OnPlaySound2D(void* mgr, const char* name, unsigned char loop, float vol, const char* tag);
 bool Commands_OnPlaySound3D(void* mgr, const char* name, const float* pos, unsigned char loop, float param5);

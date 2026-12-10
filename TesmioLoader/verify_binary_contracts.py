@@ -528,6 +528,8 @@ class ExtractedContracts:
     presentation_sites: List[Tuple[int, str]]
     iat_literals: List[Tuple[int, str, int]]  # (rva, rel_file, line_no)
     session_citizen_init_sites: Set[int]
+    c3d_write_intervals: List[WriteInterval] = field(default_factory=list)
+    c3d_byte_checks: List[ByteCheck] = field(default_factory=list)
     global_env: Dict[str, int] = field(default_factory=dict)
 
 
@@ -551,9 +553,11 @@ def extract_byte_arrays(clean_src: str, env: Dict[str, int], include_static: boo
     return arrays
 
 
-def resolve_rva_arg(arg: str, env: Dict[str, int], clean_prefix: str = "") -> Optional[int]:
+def resolve_rva_arg(arg: str, env: Dict[str, int], clean_prefix: str = "",
+                    base_prefixes: Tuple[str, ...] = ("g_exeBase", "base")) -> Optional[int]:
     s = arg.strip()
-    m = re.match(r"^(?:g_exeBase|base)\s*\+\s*(.+)$", s)
+    pfx_alt = "|".join(re.escape(p) for p in base_prefixes)
+    m = re.match(rf"^(?:{pfx_alt})\s*\+\s*(.+)$", s)
     if m:
         return eval_int_expr(m.group(1), env)
     direct = eval_int_expr(s, env)
@@ -561,7 +565,7 @@ def resolve_rva_arg(arg: str, env: Dict[str, int], clean_prefix: str = "") -> Op
         return direct
     if clean_prefix and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s):
         pat = re.compile(
-            rf"\b(?:const\s+)?(?:BYTE|unsigned\s+char|uint8_t|void)\s*\*\s*{re.escape(s)}\s*=\s*(?:g_exeBase|base)\s*\+\s*([^;]+);"
+            rf"\b(?:const\s+)?(?:BYTE|unsigned\s+char|uint8_t|void)\s*\*\s*{re.escape(s)}\s*=\s*(?:{pfx_alt})\s*\+\s*([^;]+);"
         )
         matches = list(pat.finditer(clean_prefix))
         if matches:
@@ -675,14 +679,22 @@ def extract_all_contracts(tesmio_dir: Path) -> ExtractedContracts:
             args = split_top_level_commas(clean[m.end():paren_end])
             if len(args) < 6:
                 continue
-            rva = resolve_rva_arg(args[0], env, clean[:m.start()])
             exp_name = args[3].strip()
-            if rva is not None and exp_name in arrays:
-                arr = arrays[exp_name]
-                slen = resolve_expect_len(args[4], arr, env)
-                lbl = args[5].strip().strip('"')
-                res.write_intervals.append(WriteInterval(rva, slen, "inline_hook", lbl, rel))
-                res.byte_checks.append(ByteCheck(rva, arr[:slen], lbl, rel))
+            if exp_name not in arrays:
+                continue
+            arr = arrays[exp_name]
+            slen = resolve_expect_len(args[4], arr, env)
+            lbl = args[5].strip().strip('"')
+            if args[0].strip().startswith("c3dBase"):
+                c3d_rva = resolve_rva_arg(args[0], env, clean[:m.start()], base_prefixes=("c3dBase",))
+                if c3d_rva is not None:
+                    res.c3d_write_intervals.append(WriteInterval(c3d_rva, slen, "inline_hook", lbl, rel))
+                    res.c3d_byte_checks.append(ByteCheck(c3d_rva, arr[:slen], lbl, rel))
+            else:
+                rva = resolve_rva_arg(args[0], env, clean[:m.start()])
+                if rva is not None:
+                    res.write_intervals.append(WriteInterval(rva, slen, "inline_hook", lbl, rel))
+                    res.byte_checks.append(ByteCheck(rva, arr[:slen], lbl, rel))
 
         # 2) TwoStatesInlineHookSpec tables (kSpecs[])
         for m in re.finditer(r"\bTwoStatesInlineHookSpec\s+[A-Za-z0-9_]+\s*\[\s*\d*\s*\]\s*=\s*\{", clean):
@@ -909,6 +921,11 @@ def _extract_determinism(clean: str, env: Dict[str, int], rel: str, res: Extract
                 s_rva = env[sym]
                 res.write_intervals.append(WriteInterval(s_rva, 5, "call_relay", sym, rel))
                 res.call_checks.append(CallTargetCheck(s_rva, stop_rva, sym, rel))
+    if "LOADING_LOOP_TIMER_START_CALL_RVA" in env and "IMPORT_C3D_TIMER_START_RVA" in env:
+        ts_rva = env["LOADING_LOOP_TIMER_START_CALL_RVA"]
+        ts_iat = env["IMPORT_C3D_TIMER_START_RVA"]
+        res.write_intervals.append(WriteInterval(ts_rva, 6, "iat_call_relay", "LOADING_LOOP_TIMER_START_CALL_RVA", rel))
+        res.iat_call_checks.append(CallTargetCheck(ts_rva, ts_iat, "LOADING_LOOP_TIMER_START_CALL_RVA", rel))
     m = re.search(r"\bkPresentationSites\s*\[\s*\]\s*=\s*\{", clean)
     if not m:
         return
@@ -1145,11 +1162,34 @@ def check_2_collisions(contracts: ExtractedContracts) -> Tuple[bool, str]:
                     f"overlaps read-only check [0x{bc.rva:X}..0x{bc_end:X}) {bc.file}({bc.label})"
                 )
 
+    # E. C3DDLL64.dll inline hooks & interval collisions
+    seen_c3d_hooks: Dict[int, WriteInterval] = {}
+    for w in contracts.c3d_write_intervals:
+        if w.size <= 0:
+            errors.append(f"Invalid C3D write interval size ({w.size}) at 0x{w.rva:X}: {w.file}({w.label})")
+        if w.rva in seen_c3d_hooks:
+            prev = seen_c3d_hooks[w.rva]
+            errors.append(f"Duplicate C3D inline hook at 0x{w.rva:X}: {prev.file}({prev.label}) vs {w.file}({w.label})")
+        else:
+            seen_c3d_hooks[w.rva] = w
+    sorted_c3d = sorted(contracts.c3d_write_intervals, key=lambda x: (x.rva, x.end))
+    for i in range(len(sorted_c3d)):
+        a = sorted_c3d[i]
+        for j in range(i + 1, len(sorted_c3d)):
+            b = sorted_c3d[j]
+            if b.rva >= a.end:
+                break
+            errors.append(
+                f"C3D write overlap [0x{a.rva:X}..0x{a.end:X}) {a.file}({a.label}) "
+                f"vs [0x{b.rva:X}..0x{b.end:X}) {b.file}({b.label})"
+            )
+
     if errors:
         return False, "; ".join(errors[:5]) + (f" (+{len(errors) - 5} more)" if len(errors) > 5 else "")
     return True, (
         f"0 collisions across {len(contracts.write_intervals)} write sites "
-        f"({len(inline_hooks)} inline hooks) and {len(contracts.routine_sigs)} TsmRoutineSig entries"
+        f"({len(inline_hooks)} inline hooks), {len(contracts.c3d_write_intervals)} C3DDLL64 hooks, "
+        f"and {len(contracts.routine_sigs)} TsmRoutineSig entries"
     )
 
 
@@ -1208,6 +1248,26 @@ def check_3_text_bytes(pe: PeFile, contracts: ExtractedContracts) -> Tuple[bool,
         if "rand" not in sym.lower():
             errors.append(f"{rel} presentationSite @0x{site_rva:X}: IAT 0x{iat_slot:X} is '{sym}' (not rand/C3DRandom)")
 
+    if contracts.c3d_byte_checks:
+        c3d_path = pe.path.parent / "C3DDLL64.dll"
+        if not c3d_path.is_file():
+            errors.append(f"Missing C3DDLL64.dll next to {pe.path} for {len(contracts.c3d_byte_checks)} C3D byte check(s)")
+        else:
+            c3d_pe = PeFile(c3d_path)
+            if c3d_pe.time_date_stamp != 0x6B05A4A4:
+                errors.append(f"C3DDLL64.dll TimeDateStamp 0x{c3d_pe.time_date_stamp:08X} != expected 0x6B05A4A4")
+            for bc in contracts.c3d_byte_checks:
+                actual = c3d_pe.read_rva(bc.rva, len(bc.expected))
+                checked += 1
+                if actual != bc.expected:
+                    got = actual.hex() if actual else "<OOB>"
+                    errors.append(f"C3D {bc.file} {bc.label} @0x{bc.rva:X}: expected {bc.expected.hex()}, got {got}")
+            # Also verify C3DDLL64.dll+0x167B3C operator new thunk used by WaveFile::ReadMMIO guard
+            c3d_new_bytes = c3d_pe.read_rva(0x167B3C, 5)
+            checked += 1
+            if c3d_new_bytes != bytes.fromhex("E92F000000"):
+                errors.append(f"C3DDLL64.dll C3D_RVA_OPERATOR_NEW @0x167B3C mismatch: got {c3d_new_bytes.hex() if c3d_new_bytes else '<OOB>'}")
+
     if errors:
         return False, "; ".join(errors[:5]) + (f" (+{len(errors) - 5} more)" if len(errors) > 5 else "")
     return True, f"All {checked} .text byte/call/signature/presentation sites matched (0 mismatches)"
@@ -1257,6 +1317,8 @@ def check_4_iat_resolution(pe: PeFile, contracts: ExtractedContracts) -> Tuple[b
         0x8B1AD0: "C3DRandom_Int",
         0x8B1AD8: "C3DRandom_Float",
         0x8B1C20: "PlaySound3D",
+        0x8B1CC8: "GetControllerButtonPress",
+        0x8B1D08: "Start@C3D_TIMER",
         0x8B1CA8: "GetClipHeightOffsetRealWithZoom",
         0x8B1D58: "GetValueExist",
         0x8B1D60: "GetValueString",
@@ -1446,6 +1508,30 @@ def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]
         errs.append("JoinEdges @0x5672D2 is not mov rdx,[rdi+0x138]")
     _verify_rip_target(pe, 0x2F70EA, 7, bytes.fromhex("44383D"), 0xA1EF20 + 0xC838,
                        "JoinEdges callee WORLD+0xC838 autoSearchOffices", errs)
+    _verify_rip_target(pe, 0x28598C, 7, bytes.fromhex("488B0D"), 0x9E03F8,
+                       "WORKSHOP_SELECTED_ITEM_RVA", errs)
+    ws_act_cmp = pe.read_rva(0x28597F, 7)
+    if not ws_act_cmp or ws_act_cmp[:2] != bytes.fromhex("803D") or ws_act_cmp[6] != 0 or \
+       (0x28597F + 7 + struct.unpack_from("<i", ws_act_cmp, 2)[0]) != 0xA9EF51:
+        errs.append("WORKSHOP_SELECTED_ACTIVE_RVA cmp @0x28597F mismatch")
+    ws_act_clr = pe.read_rva(0x2859A1, 7)
+    if not ws_act_clr or ws_act_clr[:2] != bytes.fromhex("C605") or ws_act_clr[6] != 0 or \
+       (0x2859A1 + 7 + struct.unpack_from("<i", ws_act_clr, 2)[0]) != 0xA9EF51:
+        errs.append("WORKSHOP_SELECTED_ACTIVE_RVA clr @0x2859A1 mismatch")
+    load_stop_set = pe.read_rva(0x4D22DA, 7)
+    if not load_stop_set or load_stop_set[:2] != bytes.fromhex("C605") or load_stop_set[6] != 1 or \
+       (0x4D22DA + 7 + struct.unpack_from("<i", load_stop_set, 2)[0]) != 0xAA05B8:
+        errs.append("LOADING_STOP_FLAG_RVA set @0x4D22DA mismatch")
+    if pe.read_rva(0x17BF5B, 7) != bytes.fromhex("4839BB40020000"):
+        errs.append("DestroyBuilding WND_BUILDING_PTR_OFFSET @0x17BF5B mismatch")
+    if pe.read_rva(0x17BF8D, 7) != bytes.fromhex("83BB4802000008"):
+        errs.append("DestroyBuilding WND_KIND_OFFSET @0x17BF8D mismatch")
+    if pe.read_rva(0x17BF9A, 7) != bytes.fromhex("488B9B70020000"):
+        errs.append("DestroyBuilding WND_SUB_PTR_OFFSET @0x17BF9A mismatch")
+    if pe.read_rva(0x17BFB0, 7) != bytes.fromhex("482B8310020000"):
+        errs.append("DestroyBuilding WND_SUB_BLDS_BEGIN_OFF @0x17BFB0 mismatch")
+    if pe.read_rva(0x17BFA9, 7) != bytes.fromhex("488B8318020000"):
+        errs.append("DestroyBuilding WND_SUB_BLDS_END_OFF @0x17BFA9 mismatch")
     direct_calls = [
         (0x2D3DF6, 0x890C14, "AddStation -> RVA_OPERATOR_NEW"),
         (0x2D3E0E, 0x8920D0, "AddStation -> memset(rec, 0, 0x198)"),
@@ -1997,6 +2083,27 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("RAIL_SUBBLOCK_STRIDE",              0x23F260, "4969f8",     4),
         ("RAIL_SUBBLOCK_VEH_REFS_BEGIN_OFF",  0x23F3C8, "492b81",     4),
         ("RAIL_SUBBLOCK_VEH_REFS_END_OFF",    0x23F3C1, "498b81",     4),
+        ("BLD_SITE_OFFICES_BEGIN_OFF",        0x1B82E9, "4c8bb2",     4),
+        ("BLD_SITE_OFFICES_END_OFF",          0x1B82C6, "488b82",     4),
+        ("BLD_ASSIGNED_SITES_BEGIN_OFF",      0x1948F8, "482b82",     4),
+        ("BLD_ASSIGNED_SITES_END_OFF",        0x1948EE, "488b82",     4),
+        ("BLD_ASSIGNED_DISTS_BEGIN_OFF",      0x194A00, "488b83",     4),
+        ("WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET", 0x5F7A96, "4889b9",   4),
+        ("WORLD_WEATHER_SEASON_OFFSET",       0x5F79D6, "c783",       4),
+        ("WORLD_WEATHER_SNOWING_OFFSET",      0x5F7A74, "89bb",       4),
+        ("WORLD_WEATHER_SNOW_TIMER_OFFSET",   0x5F7A80, "f30f1183",   4),
+        ("WORLD_WEATHER_TEMP_OFFSET",         0x5F7A5A, "f30f1183",   4),
+        ("WORLD_WEATHER_TEMP_TARGET_OFFSET",  0x5F7A62, "f30f1183",   4),
+        ("WORLD_WEATHER_TEMP_TIMER_OFFSET",   0x5F7A46, "f30f1183",   4),
+        ("WORLD_WEATHER_WIND_OFFSET",         0x5F7B06, "f30f1183",   4),
+        ("WORLD_WEATHER_WIND_TARGET_OFFSET",  0x5F7AFE, "f30f1183",   4),
+        ("WORLD_WEATHER_WIND_TIMER_OFFSET",   0x5F7AC5, "f30f1183",   4),
+        ("WORLD_WEATHER_SKY_OFFSET",          0x35283C, "448bb9",     4),
+        ("WORLD_WEATHER_PRECIP_OFFSET",       0x1603A8, "410f108d",   4),
+        ("WORLD_DAY_START_RESET_OFFSET",      0x352B49, "4489b3",     4),
+        ("SEG_SNOW_BEGIN_OFFSET",             0x44F2B0, "488b8a",     4),
+        ("SEG_SNOW_END_OFFSET",               0x44F2D1, "488b8a",     4),
+        ("BLD_CO_DISPATCH_COOLDOWN_OFFSET",   0x16220D, "8996",       4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

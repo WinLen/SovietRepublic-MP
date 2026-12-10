@@ -2,9 +2,13 @@
 // Core & Determinism Test Suites (#1, #2, #3, #48, #49, #50).
 
 #include "test_harness.h"
+#include "../core/c3d_guards.h"
 #include "../core/plugin_conflict.h"
 #include "../session/smoke_chaos_poison.h"
 #include "../session/smoke_world_probe.h"
+#include "../session/weather.h"
+#include <mmsystem.h>
+#include <mmreg.h>
 #include <atomic>
 #include <limits>
 #include <new>
@@ -8620,6 +8624,658 @@ bool Test_Perf_StateHashHeldFrameAndDiagLog()
     printf("    [Perf Core-3: DiagLog 16KB/200ms batched flush vs immediate crash/error/desync flush] ...\n");
     fflush(stdout);
     if (!SubTest_Perf_DiagLogBatchedFlushAndImmediateErrors()) return false;
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Test: v1.8.24+ Five Confirmed Crash Fixes (C3D Wave/BMF, LoadingLoop Quiesce,
+//       RemoteReplay OpenWindows, Site/Office Link Scrub, Workshop UAF)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct MockWaveState {
+    std::vector<BYTE> allocBuf;
+    HRESULT           nextHr = S_OK;
+    WORD              forcedCbSize = 0;
+    bool              forceBadCbSize = false;
+};
+
+static MockWaveState g_v1824Wave;
+
+static void* __fastcall V1824MockC3dNew(size_t bytes)
+{
+    g_v1824Wave.allocBuf.assign(bytes, 0u);
+    return g_v1824Wave.allocBuf.data();
+}
+
+static long __fastcall V1824MockOrigWaveReadMmio(unsigned char* waveFile)
+{
+    if (!waveFile) return E_POINTER;
+    HMMIO hmmio = *reinterpret_cast<HMMIO*>(waveFile + C3D_WAVEFILE_HMMIO_OFF);
+    if (!hmmio) return E_FAIL;
+
+    MMCKINFO ckRiff = {};
+    if (mmioDescend(hmmio, &ckRiff, nullptr, 0) != MMSYSERR_NOERROR) return E_FAIL;
+    MMCKINFO ckFmt = {};
+    ckFmt.ckid = mmioFOURCC('f', 'm', 't', ' ');
+    if (mmioDescend(hmmio, &ckFmt, &ckRiff, MMIO_FINDCHUNK) != MMSYSERR_NOERROR) return E_FAIL;
+
+    PCMWAVEFORMAT pcm = {};
+    if (mmioRead(hmmio, reinterpret_cast<HPSTR>(&pcm), sizeof(pcm)) != static_cast<LONG>(sizeof(pcm))) {
+        return E_FAIL;
+    }
+    WORD cbSize = 0;
+    if (pcm.wf.wFormatTag != WAVE_FORMAT_PCM && ckFmt.cksize >= 18u) {
+        (void)mmioRead(hmmio, reinterpret_cast<HPSTR>(&cbSize), sizeof(cbSize));
+    }
+    if (g_v1824Wave.forceBadCbSize) {
+        cbSize = g_v1824Wave.forcedCbSize;
+    }
+
+    const size_t totalBytes = sizeof(WAVEFORMATEX) + (pcm.wf.wFormatTag == WAVE_FORMAT_PCM ? 0u : cbSize);
+    WAVEFORMATEX* pwfx = static_cast<WAVEFORMATEX*>(V1824MockC3dNew(totalBytes));
+    memcpy(pwfx, &pcm, sizeof(pcm));
+    pwfx->cbSize = (pcm.wf.wFormatTag == WAVE_FORMAT_PCM) ? 0u : cbSize;
+    *reinterpret_cast<WAVEFORMATEX**>(waveFile + C3D_WAVEFILE_PWFX_OFF) = pwfx;
+    *reinterpret_cast<MMCKINFO*>(waveFile + C3D_WAVEFILE_CKRIFF_OFF) = ckRiff;
+    return g_v1824Wave.nextHr;
+}
+
+static void AppendLeU32(std::vector<BYTE>& out, uint32_t v)
+{
+    out.push_back(static_cast<BYTE>(v & 0xFFu));
+    out.push_back(static_cast<BYTE>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<BYTE>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<BYTE>((v >> 24) & 0xFFu));
+}
+
+static std::vector<BYTE> BuildTestWavBuffer(WORD formatTag, DWORD fmtSize, WORD cbSizeInFmt)
+{
+    std::vector<BYTE> wav;
+    const DWORD dataBytes = 16u;
+    const DWORD riffSize = 4u + (8u + fmtSize) + (8u + dataBytes);
+    wav.insert(wav.end(), { 'R', 'I', 'F', 'F' });
+    AppendLeU32(wav, riffSize);
+    wav.insert(wav.end(), { 'W', 'A', 'V', 'E' });
+    wav.insert(wav.end(), { 'f', 'm', 't', ' ' });
+    AppendLeU32(wav, fmtSize);
+
+    std::vector<BYTE> fmt(fmtSize, 0u);
+    PCMWAVEFORMAT pcm = {};
+    pcm.wf.wFormatTag = formatTag;
+    pcm.wf.nChannels = 2;
+    pcm.wf.nSamplesPerSec = 44100;
+    pcm.wf.nAvgBytesPerSec = 44100u * 4u;
+    pcm.wf.nBlockAlign = 4;
+    pcm.wBitsPerSample = 16;
+    memcpy(fmt.data(), &pcm, sizeof(pcm));
+    if (fmtSize >= 18u) {
+        memcpy(fmt.data() + 16u, &cbSizeInFmt, sizeof(cbSizeInFmt));
+    }
+    wav.insert(wav.end(), fmt.begin(), fmt.end());
+    wav.insert(wav.end(), { 'd', 'a', 't', 'a' });
+    AppendLeU32(wav, dataBytes);
+    wav.insert(wav.end(), dataBytes, 0x11u);
+    return wav;
+}
+
+static HMMIO OpenMemoryWav(std::vector<BYTE>& wavBuf)
+{
+    MMIOINFO mi = {};
+    mi.fccIOProc = FOURCC_MEM;
+    mi.pchBuffer = reinterpret_cast<HPSTR>(wavBuf.data());
+    mi.cchBuffer = static_cast<LONG>(wavBuf.size());
+    return mmioOpenA(nullptr, &mi, MMIO_READ);
+}
+
+static bool SubTest_V1824_WaveFileReadMmioGuard()
+{
+    C3dGuards_Bind(&g_mockHost);
+    C3dGuards_ResetCountersForTest();
+
+    // Case 1: IEEE_FLOAT (wFormatTag=3) with 16B fmt chunk followed immediately by "data" ('da' = 0x6164)
+    {
+        std::vector<BYTE> wav = BuildTestWavBuffer(3, 16u, 0);
+        HMMIO h = OpenMemoryWav(wav);
+        TEST_CHECK(h != nullptr);
+        std::vector<BYTE> waveFile(0x60u, 0u);
+        *reinterpret_cast<HMMIO*>(waveFile.data() + C3D_WAVEFILE_HMMIO_OFF) = h;
+        g_v1824Wave = {};
+
+        const long hr = C3dGuards_InvokeWaveReadMmioForTest(
+            waveFile.data(), &V1824MockOrigWaveReadMmio, &V1824MockC3dNew);
+        TEST_CHECK(hr == S_OK);
+        WAVEFORMATEX* pwfx = *reinterpret_cast<WAVEFORMATEX**>(waveFile.data() + C3D_WAVEFILE_PWFX_OFF);
+        TEST_CHECK(pwfx != nullptr);
+        TEST_CHECK(pwfx->wFormatTag == 3);
+        TEST_CHECK(pwfx->cbSize == 0);
+        TEST_CHECK(C3dGuards_GetWaveClampCountForTest() == 1u);
+        MMCKINFO* savedRiff = reinterpret_cast<MMCKINFO*>(waveFile.data() + C3D_WAVEFILE_CKRIFF_OFF);
+        TEST_CHECK(savedRiff->ckid == FOURCC_RIFF);
+        mmioClose(h, 0);
+    }
+
+    // Case 2: Valid WAVE_FORMAT_EXTENSIBLE (0xFFFE) with fmt cksize=40, cbSize=22 must be preserved untouched!
+    {
+        std::vector<BYTE> wav = BuildTestWavBuffer(0xFFFEu, 40u, 22u);
+        HMMIO h = OpenMemoryWav(wav);
+        TEST_CHECK(h != nullptr);
+        std::vector<BYTE> waveFile(0x60u, 0u);
+        *reinterpret_cast<HMMIO*>(waveFile.data() + C3D_WAVEFILE_HMMIO_OFF) = h;
+        g_v1824Wave = {};
+
+        const long hr = C3dGuards_InvokeWaveReadMmioForTest(
+            waveFile.data(), &V1824MockOrigWaveReadMmio, &V1824MockC3dNew);
+        TEST_CHECK(hr == S_OK);
+        WAVEFORMATEX* pwfx = *reinterpret_cast<WAVEFORMATEX**>(waveFile.data() + C3D_WAVEFILE_PWFX_OFF);
+        TEST_CHECK(pwfx != nullptr);
+        TEST_CHECK(pwfx->wFormatTag == 0xFFFEu);
+        TEST_CHECK(pwfx->cbSize == 22u);
+        TEST_CHECK(C3dGuards_GetWaveClampCountForTest() == 1u); // Still 1 (unchanged!)
+        mmioClose(h, 0);
+    }
+
+    // Case 3: Bogus cbSize=0x6164 on 20-byte non-PCM fmt chunk is clamped down to cksize - 18 = 2
+    {
+        std::vector<BYTE> wav = BuildTestWavBuffer(3u, 20u, 0x6164u);
+        HMMIO h = OpenMemoryWav(wav);
+        TEST_CHECK(h != nullptr);
+        std::vector<BYTE> waveFile(0x60u, 0u);
+        *reinterpret_cast<HMMIO*>(waveFile.data() + C3D_WAVEFILE_HMMIO_OFF) = h;
+        g_v1824Wave = {};
+
+        const long hr = C3dGuards_InvokeWaveReadMmioForTest(
+            waveFile.data(), &V1824MockOrigWaveReadMmio, &V1824MockC3dNew);
+        TEST_CHECK(hr == S_OK);
+        WAVEFORMATEX* pwfx = *reinterpret_cast<WAVEFORMATEX**>(waveFile.data() + C3D_WAVEFILE_PWFX_OFF);
+        TEST_CHECK(pwfx != nullptr);
+        TEST_CHECK(pwfx->cbSize == 2u);
+        TEST_CHECK(C3dGuards_GetWaveClampCountForTest() == 2u);
+        mmioClose(h, 0);
+    }
+
+    // Case 4: Standard PCM (wFormatTag=1, fmt cksize=16) runs original untouched
+    {
+        std::vector<BYTE> wav = BuildTestWavBuffer(WAVE_FORMAT_PCM, 16u, 0u);
+        HMMIO h = OpenMemoryWav(wav);
+        TEST_CHECK(h != nullptr);
+        std::vector<BYTE> waveFile(0x60u, 0u);
+        *reinterpret_cast<HMMIO*>(waveFile.data() + C3D_WAVEFILE_HMMIO_OFF) = h;
+        g_v1824Wave = {};
+
+        const long hr = C3dGuards_InvokeWaveReadMmioForTest(
+            waveFile.data(), &V1824MockOrigWaveReadMmio, &V1824MockC3dNew);
+        TEST_CHECK(hr == S_OK);
+        WAVEFORMATEX* pwfx = *reinterpret_cast<WAVEFORMATEX**>(waveFile.data() + C3D_WAVEFILE_PWFX_OFF);
+        TEST_CHECK(pwfx != nullptr);
+        TEST_CHECK(pwfx->wFormatTag == WAVE_FORMAT_PCM);
+        TEST_CHECK(pwfx->cbSize == 0u);
+        TEST_CHECK(C3dGuards_GetWaveClampCountForTest() == 2u);
+        mmioClose(h, 0);
+    }
+    return true;
+}
+
+static int g_v1824BmfOrigCalls = 0;
+
+static void __fastcall V1824MockOrigRenderBmf(unsigned char*, unsigned char*)
+{
+    ++g_v1824BmfOrigCalls;
+}
+
+static bool SubTest_V1824_RenderBmfVertexBufferGuard()
+{
+    C3dGuards_Bind(&g_mockHost);
+    C3dGuards_ResetCountersForTest();
+    g_v1824BmfOrigCalls = 0;
+
+    std::vector<BYTE> mgr(0xD00u, 0u);
+    std::vector<BYTE> font(0x100u, 0u);
+    std::vector<BYTE> glyphs(3u * C3D_BMF_GLYPH_STRIDE, 0u);
+    std::vector<BYTE> pages(2u * C3D_BMF_PAGE_STRIDE, 0u);
+    std::vector<BYTE> dummyTex0(64u, 0u);
+
+    // 1. Null mgr/font or null pages/numPages=0 skips original safely
+    TEST_CHECK(!C3dGuards_InvokeRenderBmfForTest(nullptr, font.data(), &V1824MockOrigRenderBmf));
+    TEST_CHECK(g_v1824BmfOrigCalls == 0);
+
+    *reinterpret_cast<int32_t*>(mgr.data() + C3D_BMF_MGR_NUM_GLYPHS_OFF) = 3;
+    *reinterpret_cast<BYTE**>(mgr.data() + C3D_BMF_MGR_GLYPHS_OFF) = glyphs.data();
+    *reinterpret_cast<int32_t*>(font.data() + C3D_BMF_FONT_NUM_PAGES_OFF) = 1;
+    *reinterpret_cast<BYTE**>(font.data() + C3D_BMF_FONT_PAGES_OFF) = nullptr;
+    TEST_CHECK(!C3dGuards_InvokeRenderBmfForTest(mgr.data(), font.data(), &V1824MockOrigRenderBmf));
+    TEST_CHECK(g_v1824BmfOrigCalls == 0);
+
+    // 2. Buran-like font: numPages=1, pages[0].texture=valid, glyph[1].page=2 (OOB) -> clamped to -1, orig still runs
+    *reinterpret_cast<BYTE**>(font.data() + C3D_BMF_FONT_PAGES_OFF) = pages.data();
+    *reinterpret_cast<BYTE**>(pages.data() + C3D_BMF_PAGE_TEXTURE_OFF) = dummyTex0.data();
+    *reinterpret_cast<int8_t*>(glyphs.data() + 0u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) = 0;
+    *reinterpret_cast<int8_t*>(glyphs.data() + 1u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) = 2;
+    *reinterpret_cast<int8_t*>(glyphs.data() + 2u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) = 0;
+    TEST_CHECK(!C3dGuards_InvokeRenderBmfForTest(mgr.data(), font.data(), &V1824MockOrigRenderBmf));
+    TEST_CHECK(g_v1824BmfOrigCalls == 1);
+    TEST_CHECK(*reinterpret_cast<int8_t*>(glyphs.data() + 0u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) == 0);
+    TEST_CHECK(*reinterpret_cast<int8_t*>(glyphs.data() + 1u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) == -1);
+    TEST_CHECK(*reinterpret_cast<int8_t*>(glyphs.data() + 2u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) == 0);
+
+    // 3. numPages=2 where pages[1].texture == nullptr -> glyph pointing to page 1 is masked to -1
+    *reinterpret_cast<int32_t*>(font.data() + C3D_BMF_FONT_NUM_PAGES_OFF) = 2;
+    *reinterpret_cast<BYTE**>(pages.data() + C3D_BMF_PAGE_STRIDE + C3D_BMF_PAGE_TEXTURE_OFF) = nullptr;
+    *reinterpret_cast<int8_t*>(glyphs.data() + 1u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) = 1;
+    TEST_CHECK(!C3dGuards_InvokeRenderBmfForTest(mgr.data(), font.data(), &V1824MockOrigRenderBmf));
+    TEST_CHECK(g_v1824BmfOrigCalls == 2);
+    TEST_CHECK(*reinterpret_cast<int8_t*>(glyphs.data() + 1u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) == -1);
+
+    // 4. All glyphs valid -> zero skips reported
+    *reinterpret_cast<int8_t*>(glyphs.data() + 1u * C3D_BMF_GLYPH_STRIDE + C3D_BMF_GLYPH_PAGE_OFF) = 0;
+    TEST_CHECK(C3dGuards_InvokeRenderBmfForTest(mgr.data(), font.data(), &V1824MockOrigRenderBmf));
+    TEST_CHECK(g_v1824BmfOrigCalls == 3);
+    return true;
+}
+
+static std::atomic<bool> g_v1824StopWorker{ false };
+static std::atomic<int>  g_v1824WorkerTicks{ 0 };
+static int               g_v1824TicksFrozenAtPostLoad = -1;
+static bool              g_v1824TicksRemainedFrozen = false;
+static bool              g_v1824QuiescedInPostLoad = false;
+
+static void V1824MockLoadingTimerStart(void*)
+{
+    g_v1824WorkerTicks.fetch_add(1, std::memory_order_acq_rel);
+}
+
+static void V1824MockLoadingLoopBody()
+{
+    int dummyTimer = 0;
+    while (!g_v1824StopWorker.load(std::memory_order_acquire)) {
+        Determinism_RunLoadingLoopTickForTest(&dummyTimer, &V1824MockLoadingTimerStart);
+        Sleep(1);
+    }
+}
+
+static void V1824QuiesceMockLoadWorldBody()
+{
+    // Wait briefly so worker advances at least 2 ticks while LoadWorld runs
+    for (int i = 0; i < 100 && g_v1824WorkerTicks.load(std::memory_order_acquire) < 2; ++i) {
+        Sleep(2);
+    }
+}
+
+static void V1824QuiesceAfterLoadBeforeStop()
+{
+    g_v1824QuiescedInPostLoad = Determinism_IsLoadingRenderQuiescedForTest();
+    const int snap1 = g_v1824WorkerTicks.load(std::memory_order_acquire);
+    Sleep(35);
+    const int snap2 = g_v1824WorkerTicks.load(std::memory_order_acquire);
+    g_v1824TicksFrozenAtPostLoad = snap1;
+    g_v1824TicksRemainedFrozen = (snap1 == snap2);
+    g_v1824StopWorker.store(true, std::memory_order_release);
+}
+
+static bool SubTest_V1824_LoadingLoopPostLoadQuiesce()
+{
+    ResetMockWorldMemory();
+    Determinism_Bind(&g_mockHost);
+    Determinism_SetSessionLoadPendingForTest(false);
+
+    g_v1824StopWorker.store(false, std::memory_order_release);
+    g_v1824WorkerTicks.store(0, std::memory_order_release);
+    g_v1824TicksFrozenAtPostLoad = -1;
+    g_v1824TicksRemainedFrozen = false;
+    g_v1824QuiescedInPostLoad = false;
+
+    std::thread worker([]() {
+        Determinism_RunLoadingLoopScopeForTest(&V1824MockLoadingLoopBody);
+    });
+
+    Determinism_RunLoadingScreenScopeForTest(&V1824QuiesceMockLoadWorldBody, &V1824QuiesceAfterLoadBeforeStop);
+    worker.join();
+    Determinism_ResetLoadingScreenEventsForTest();
+
+    TEST_CHECK(g_v1824QuiescedInPostLoad);
+    TEST_CHECK(g_v1824TicksFrozenAtPostLoad >= 2);
+    TEST_CHECK(g_v1824TicksRemainedFrozen);
+    TEST_CHECK(!Determinism_IsLoadingRenderQuiescedForTest());
+    return true;
+}
+
+static void V1824MockDestroyBuilding(void*, unsigned char*, unsigned char) {}
+static void V1824MockBuildingDtor(unsigned char*) {}
+
+static bool SubTest_V1824_RemoteReplayOpenWindowAndSiteOfficeScrub()
+{
+    ResetMockWorldMemory();
+    Commands_Bind(&g_mockHost);
+    DemolishHook_Bind(&g_mockHost);
+    DemolishHook_Reset();
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, nullptr);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> bldA(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> bldB(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> office(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> otherOffice(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> worldBlds = { bldA.data(), bldB.data(), office.data(), otherOffice.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, worldBlds);
+
+    // Fix 3: Open windows masking + Commands_NotifyBuildingDestroyed + RestoreRemoteReplaySnapshot curBegin guard
+    std::vector<BYTE> wnd0(0x300u, 0u);
+    std::vector<BYTE> wnd1(0x300u, 0u);
+    std::vector<BYTE> wnd1Sub(0x300u, 0u);
+    std::vector<BYTE*> subBlds = { bldA.data(), bldB.data() };
+    WriteMockVectorHeader(wnd1Sub.data() + WND_SUB_BLDS_BEGIN_OFF, subBlds);
+    *reinterpret_cast<BYTE**>(wnd0.data() + WND_BUILDING_PTR_OFFSET) = bldA.data();
+    *reinterpret_cast<int32_t*>(wnd0.data() + WND_KIND_OFFSET) = 1;
+    *reinterpret_cast<int32_t*>(wnd1.data() + WND_KIND_OFFSET) = 8;
+    *reinterpret_cast<BYTE**>(wnd1.data() + WND_SUB_PTR_OFFSET) = wnd1Sub.data();
+
+    std::vector<BYTE*> openWins = { wnd0.data(), wnd1.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, openWins);
+
+    Commands_BeginRemoteReplayScope();
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORLD_OPEN_WINDOWS_END_RVA) ==
+               *reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA));
+
+    DemolishHook_InvokeDestroyBuildingForTest(world, bldA.data(), &V1824MockDestroyBuilding);
+    TEST_CHECK(wnd0[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    BYTE** subBegin = *reinterpret_cast<BYTE***>(wnd1Sub.data() + WND_SUB_BLDS_BEGIN_OFF);
+    BYTE** subEnd   = *reinterpret_cast<BYTE***>(wnd1Sub.data() + WND_SUB_BLDS_END_OFF);
+    TEST_CHECK(subEnd - subBegin == 1);
+    TEST_CHECK(subBegin[0] == bldB.data());
+
+    Commands_EndRemoteReplayScope();
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORLD_OPEN_WINDOWS_END_RVA) ==
+               reinterpret_cast<uintptr_t>(openWins.data() + openWins.size()));
+
+    // Verify RestoreRemoteReplaySnapshot skips restoring END if open-windows vector reallocated (curBegin != savedOpenWinBegin)
+    Commands_BeginRemoteReplayScope();
+    std::vector<BYTE*> reallocatedWins = { wnd1.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, reallocatedWins);
+    const uintptr_t expectedEndAfterRealloc = reinterpret_cast<uintptr_t>(reallocatedWins.data() + 1);
+    Commands_EndRemoteReplayScope();
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORLD_OPEN_WINDOWS_END_RVA) == expectedEndAfterRealloc);
+
+    // Fix 4: ScrubBuildingSiteOfficeLinksBeforeDtor + DemolishHook_PruneStaleSiteOfficeLinks
+    std::vector<BYTE*> officeSites = { bldA.data(), bldB.data() };
+    std::vector<float> officeDists = { 111.0f, 222.0f };
+    std::vector<BYTE*> siteAOffices = { office.data() };
+    std::vector<BYTE*> siteBOffices = { office.data(), otherOffice.data() };
+    WriteMockVectorHeader(office.data() + BLD_ASSIGNED_SITES_BEGIN_OFF, officeSites);
+    WriteMockVectorHeader(office.data() + BLD_ASSIGNED_DISTS_BEGIN_OFF, officeDists);
+    WriteMockVectorHeader(bldA.data() + BLD_SITE_OFFICES_BEGIN_OFF, siteAOffices);
+    WriteMockVectorHeader(bldB.data() + BLD_SITE_OFFICES_BEGIN_OFF, siteBOffices);
+
+    DemolishHook_InvokeBuildingDtorForTest(bldA.data(), &V1824MockBuildingDtor);
+    BYTE** offSitesB = *reinterpret_cast<BYTE***>(office.data() + BLD_ASSIGNED_SITES_BEGIN_OFF);
+    BYTE** offSitesE = *reinterpret_cast<BYTE***>(office.data() + BLD_ASSIGNED_SITES_END_OFF);
+    float* offDistsB = *reinterpret_cast<float**>(office.data() + BLD_ASSIGNED_DISTS_BEGIN_OFF);
+    float* offDistsE = *reinterpret_cast<float**>(office.data() + BLD_ASSIGNED_DISTS_END_OFF);
+    TEST_CHECK(offSitesE - offSitesB == 1 && offSitesB[0] == bldB.data());
+    TEST_CHECK(offDistsE - offDistsB == 1 && offDistsB[0] == 222.0f);
+
+    DemolishHook_InvokeBuildingDtorForTest(office.data(), &V1824MockBuildingDtor);
+    BYTE** bOffB = *reinterpret_cast<BYTE***>(bldB.data() + BLD_SITE_OFFICES_BEGIN_OFF);
+    BYTE** bOffE = *reinterpret_cast<BYTE***>(bldB.data() + BLD_SITE_OFFICES_END_OFF);
+    TEST_CHECK(bOffE - bOffB == 1 && bOffB[0] == otherOffice.data());
+    TEST_CHECK(DemolishHook_GetScrubbedSiteLinksCount() >= 2u);
+
+    // Load-time stale link pruning removes pointers absent from WORLD_BUILDINGS / WORLD_CONSTRUCTIONS
+    std::vector<BYTE> deadSite(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> pruneSites = { deadSite.data(), bldB.data() };
+    std::vector<float> pruneDists = { 55.0f, 333.0f };
+    WriteMockVectorHeader(office.data() + BLD_ASSIGNED_SITES_BEGIN_OFF, pruneSites);
+    WriteMockVectorHeader(office.data() + BLD_ASSIGNED_DISTS_BEGIN_OFF, pruneDists);
+    TEST_CHECK(DemolishHook_PruneStaleSiteOfficeLinks(g_mockExeBuffer) == 1u);
+    offSitesB = *reinterpret_cast<BYTE***>(office.data() + BLD_ASSIGNED_SITES_BEGIN_OFF);
+    offSitesE = *reinterpret_cast<BYTE***>(office.data() + BLD_ASSIGNED_SITES_END_OFF);
+    offDistsB = *reinterpret_cast<float**>(office.data() + BLD_ASSIGNED_DISTS_BEGIN_OFF);
+    offDistsE = *reinterpret_cast<float**>(office.data() + BLD_ASSIGNED_DISTS_END_OFF);
+    TEST_CHECK(offSitesE - offSitesB == 1 && offSitesB[0] == bldB.data());
+    TEST_CHECK(offDistsE - offDistsB == 1 && offDistsB[0] == 333.0f);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+struct MockWorkshopRefreshCtx {
+    std::vector<BYTE>  item1Old;
+    std::vector<BYTE>  item2Old;
+    std::vector<BYTE>  item1New;
+    std::vector<BYTE>  item2New;
+    std::vector<BYTE*> mgrVec;
+    bool               keepItem1 = true;
+    uintptr_t          selSeenInsideRefresh = 0xDEADBEEFull;
+};
+
+static MockWorkshopRefreshCtx* g_v1824WsCtx = nullptr;
+
+static void InitMockWorkshopItem(std::vector<BYTE>& buf, uint64_t id)
+{
+    buf.assign(SOVIET_WORKSHOP_ITEM_SIZE, 0u);
+    buf[ITEM_IS_SUBSCRIBED_OFF] = 1u;
+    *reinterpret_cast<int32_t*>(buf.data() + ITEM_TYPE_OFF) = 3;
+    *reinterpret_cast<uint64_t*>(buf.data() + ITEM_ID_QWORD_OFF) = id;
+    _snprintf_s(reinterpret_cast<char*>(buf.data() + ITEM_FOLDER_STR_OFF), 64u, _TRUNCATE,
+                "workshop_subscribed/%llu", static_cast<unsigned long long>(id));
+}
+
+static void __fastcall V1824MockWorkshopRefresh(void* mgrPtr, bool, bool, bool)
+{
+    if (!g_v1824WsCtx || !mgrPtr) return;
+    g_v1824WsCtx->selSeenInsideRefresh =
+        *reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ITEM_RVA);
+    // Simulate engine freeing old items and populating new allocations
+    g_v1824WsCtx->item1Old.clear();
+    g_v1824WsCtx->item2Old.clear();
+    g_v1824WsCtx->mgrVec.clear();
+    if (g_v1824WsCtx->keepItem1) {
+        g_v1824WsCtx->mgrVec.push_back(g_v1824WsCtx->item1New.data());
+    }
+    g_v1824WsCtx->mgrVec.push_back(g_v1824WsCtx->item2New.data());
+    WriteMockVectorHeader(reinterpret_cast<BYTE*>(mgrPtr) + WORKSHOP_MGR_ITEMS_BEGIN_OFF, g_v1824WsCtx->mgrVec);
+}
+
+static bool SubTest_V1824_WorkshopSelectedItemRefreshUaf()
+{
+    ResetMockWorldMemory();
+    ModSync_Bind(&g_mockHost);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, nullptr);
+    Determinism_SetActiveForTest(false);
+    ModSync_SetTestSessionFilter(false, nullptr, 0);
+
+    std::vector<BYTE> mgr(0xE8u, 0u);
+    MockWorkshopRefreshCtx ctx;
+    InitMockWorkshopItem(ctx.item1Old, 111001ull);
+    InitMockWorkshopItem(ctx.item2Old, 222002ull);
+    InitMockWorkshopItem(ctx.item1New, 111001ull);
+    InitMockWorkshopItem(ctx.item2New, 222002ull);
+    ctx.mgrVec = { ctx.item1Old.data(), ctx.item2Old.data() };
+    WriteMockVectorHeader(mgr.data() + WORKSHOP_MGR_ITEMS_BEGIN_OFF, ctx.mgrVec);
+    g_v1824WsCtx = &ctx;
+
+    // Case A: selected item 111001 survives RefreshItems -> cleared during refresh, rebound to new allocation after
+    *reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ITEM_RVA) =
+        reinterpret_cast<uintptr_t>(ctx.item1Old.data());
+    *reinterpret_cast<uint8_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ACTIVE_RVA) = 1u;
+
+    ModSync_InvokeWorkshopRefreshForTest(mgr.data(), &V1824MockWorkshopRefresh);
+    TEST_CHECK(ctx.selSeenInsideRefresh == 0u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ITEM_RVA) ==
+               reinterpret_cast<uintptr_t>(ctx.item1New.data()));
+
+    // Case B: session filter active excludes 111001 even though RefreshItems re-creates it -> must not rebind hidden item
+    const uint64_t allowedOnly222 = 222002ull;
+    ModSync_SetTestSessionFilter(true, &allowedOnly222, 1);
+    *reinterpret_cast<uint8_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ACTIVE_RVA) = 1u;
+    ModSync_InvokeWorkshopRefreshForTest(mgr.data(), &V1824MockWorkshopRefresh);
+    TEST_CHECK(ctx.selSeenInsideRefresh == 0u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ITEM_RVA) == 0u);
+    TEST_CHECK(*reinterpret_cast<uint8_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ACTIVE_RVA) == 0u);
+    ModSync_SetTestSessionFilter(false, nullptr, 0);
+
+    // Case C: selected item 111001 is removed during RefreshItems -> pointer & active flag both cleared to 0
+    ctx.keepItem1 = false;
+    *reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ITEM_RVA) =
+        reinterpret_cast<uintptr_t>(ctx.item1New.data());
+    *reinterpret_cast<uint8_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ACTIVE_RVA) = 1u;
+
+    ModSync_InvokeWorkshopRefreshForTest(mgr.data(), &V1824MockWorkshopRefresh);
+    TEST_CHECK(ctx.selSeenInsideRefresh == 0u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ITEM_RVA) == 0u);
+    TEST_CHECK(*reinterpret_cast<uint8_t*>(g_mockExeBuffer + WORKSHOP_SELECTED_ACTIVE_RVA) == 0u);
+
+    g_v1824WsCtx = nullptr;
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1824_WeatherResetHashAndLockstepMute()
+{
+    ResetMockWorldMemory();
+    Weather_Bind(&g_mockHost);
+    StateHash_Bind(&g_mockHost);
+    Determinism_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Pollute carry-over weather offsets AND non-weather adjacent offsets (0x5C0, 0xE64..0xE84, 0xE9C)
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET) = 9.5f;
+    *reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET) = 7;
+    *reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SEASON_OFFSET) = 3;
+    *reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SNOWING_OFFSET) = 1;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_SNOW_TIMER_OFFSET) = 4.2f;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_TEMP_OFFSET) = -12.0f;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_TEMP_TARGET_OFFSET) = -8.0f;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_TEMP_TIMER_OFFSET) = 3.1f;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_WIND_OFFSET) = 11.0f;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_WIND_TARGET_OFFSET) = 12.0f;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_WIND_TIMER_OFFSET) = 1.5f;
+    *reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SKY_OFFSET) = 3;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_PRECIP_OFFSET) = 0.95f;
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_WETNESS_OFFSET) = 0.35f;
+
+    *reinterpret_cast<int32_t*>(world + WORLD_DAY_START_RESET_OFFSET) = 42;
+    *reinterpret_cast<float*>(world + 0xE64u) = 77.0f;
+    *reinterpret_cast<float*>(world + 0xE84u) = 88.0f;
+    *reinterpret_cast<int32_t*>(world + 0xE9Cu) = 13;
+
+    Weather_ResetForDeterministicLoad(g_mockExeBuffer);
+
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET) == 0.0f);
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SEASON_OFFSET) == 1);
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SNOWING_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_SNOW_TIMER_OFFSET) == 0.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_TEMP_OFFSET) == 24.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_TEMP_TARGET_OFFSET) == 24.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_TEMP_TIMER_OFFSET) == 0.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_WIND_OFFSET) == 0.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_WIND_TARGET_OFFSET) == 0.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_WIND_TIMER_OFFSET) == 0.0f);
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SKY_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_PRECIP_OFFSET) == 0.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_WETNESS_OFFSET) == 1.0f);
+
+    // Render/camera/UI fields must remain untouched
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_DAY_START_RESET_OFFSET) == 42);
+    TEST_CHECK(*reinterpret_cast<float*>(world + 0xE64u) == 77.0f);
+    TEST_CHECK(*reinterpret_cast<float*>(world + 0xE84u) == 88.0f);
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + 0xE9Cu) == 13);
+
+    // 2. While Determinism_IsActive() is true, Weather_OnRemote / Weather_SyncTick / Weather_RunStepForTest
+    //    must ignore/clear P2P WeatherWire and never overwrite WORLD weather.
+    Determinism_SetActiveForTest(true);
+    WeatherWire poison = {};
+    poison.temperature = -5.0f;
+    poison.temperatureTarget = -6.0f;
+    poison.temperatureTimer = 2.0f;
+    poison.wind = 5.0f;
+    poison.windTarget = 6.0f;
+    poison.windTimer = 1.0f;
+    poison.snowing = 1;
+    poison.snowTimer = 4.0f;
+    poison.sky = 3;
+    poison.wetness = 0.25f;
+    Weather_OnRemote(poison);
+    TEST_CHECK(!Weather_HasPendingRemoteForTest());
+    Weather_SyncTick();
+    Weather_RunStepForTest();
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_TEMP_OFFSET) == 24.0f);
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SNOWING_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SKY_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_WETNESS_OFFSET) == 1.0f);
+    Determinism_SetActiveForTest(false);
+
+    // 3. StateHash_Compute hashes safe weather offsets (e.g. 0xEA4 precip) and [seg+0xE8..0xF0) snow bytes,
+    //    while remaining invariant to render/camera/UI offsets (0x5C0, 0xE64..0xE84, 0xE9C).
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> blds = { bld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, blds);
+
+    std::vector<BYTE> netMgr(0x300u, 0u);
+    std::vector<BYTE> seg(0x200u, 0u);
+    std::vector<uint8_t> snowBytes = { 12u, 34u };
+    *reinterpret_cast<int32_t*>(seg.data() + SEG_TYPE_OFFSET) = 1;
+    *reinterpret_cast<int32_t*>(seg.data() + SEG_DIRECTION_OFFSET) = 0;
+    *reinterpret_cast<uint8_t**>(seg.data() + SEG_SNOW_BEGIN_OFFSET) = snowBytes.data();
+    *reinterpret_cast<uint8_t**>(seg.data() + SEG_SNOW_END_OFFSET) = snowBytes.data() + snowBytes.size();
+    std::vector<BYTE*> segs = { seg.data() };
+    WriteMockVectorHeader(netMgr.data() + MGR_SEGMENTS_BEGIN_OFFSET, segs);
+    *reinterpret_cast<BYTE**>(world + 0xF840u) = netMgr.data();
+
+    StateSummary sBase = {}, sUnsafeMut = {}, sPrecipMut = {}, sSnowMut = {};
+    TEST_CHECK(StateHash_Compute(&sBase));
+
+    *reinterpret_cast<int32_t*>(world + WORLD_DAY_START_RESET_OFFSET) = 99;
+    *reinterpret_cast<float*>(world + 0xE64u) = -123.0f;
+    *reinterpret_cast<float*>(world + 0xE84u) = 456.0f;
+    *reinterpret_cast<int32_t*>(world + 0xE9Cu) = 77;
+    TEST_CHECK(StateHash_Compute(&sUnsafeMut));
+    TEST_CHECK(sUnsafeMut.hashNetworks == sBase.hashNetworks);
+    TEST_CHECK(StateHash_All(sUnsafeMut) == StateHash_All(sBase));
+
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_PRECIP_OFFSET) = 0.85f;
+    TEST_CHECK(StateHash_Compute(&sPrecipMut));
+    TEST_CHECK(sPrecipMut.hashNetworks != sBase.hashNetworks);
+
+    *reinterpret_cast<float*>(world + WORLD_WEATHER_PRECIP_OFFSET) = 0.0f;
+    snowBytes[1] = 99u;
+    TEST_CHECK(StateHash_Compute(&sSnowMut));
+    TEST_CHECK(sSnowMut.hashNetworks != sBase.hashNetworks);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_V1824_FiveCrashFixes()
+{
+    printf("    [V1824-1: C3DDLL64 WaveFile::ReadMMIO short/invalid fmt cbSize guard] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1824_WaveFileReadMmioGuard()) return false;
+
+    printf("    [V1824-2a: C3DDLL64 RenderBMF_VertexBuffer OOB page & null texture guard] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1824_RenderBmfVertexBufferGuard()) return false;
+
+    printf("    [V1824-2b: LoadingLoop post-LoadWorld quiesce fence until StopLoadingScreen] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1824_LoadingLoopPostLoadQuiesce()) return false;
+
+    printf("    [V1824-3&4: RemoteReplay OpenWindows notify/guard & Site/Office link scrub] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1824_RemoteReplayOpenWindowAndSiteOfficeScrub()) return false;
+
+    printf("    [V1824-5: WORKSHOP_SELECTED_ITEM_RVA UAF save/clear/rebind on RefreshItems] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1824_WorkshopSelectedItemRefreshUaf()) return false;
+
+    printf("    [V1824-6: Weather deterministic load reset, lockstep mute & precip/snow StateHash] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1824_WeatherResetHashAndLockstepMute()) return false;
 
     return true;
 }

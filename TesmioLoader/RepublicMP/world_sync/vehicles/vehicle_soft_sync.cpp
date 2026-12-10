@@ -1649,6 +1649,55 @@ static bool AssignFloatIfChanged(BYTE* base, unsigned off, float nextVal, bool r
     return changed;
 }
 
+static const BYTE* FindWorldBuildingByIdSafe(const BYTE* w, int bldId)
+{
+    if (!w || bldId < 0) return nullptr;
+    uintptr_t beginAddr = 0, endAddr = 0;
+    if (!SafeReadPod(w + WORLD_BUILDINGS_OFFSET, &beginAddr) ||
+        !SafeReadPod(w + WORLD_BUILDINGS_OFFSET + sizeof(uintptr_t), &endAddr)) {
+        return nullptr;
+    }
+    if (!beginAddr || endAddr <= beginAddr || !IsPointerLikeX64(static_cast<uint64_t>(beginAddr))) {
+        return nullptr;
+    }
+    size_t count = static_cast<size_t>((endAddr - beginAddr) / sizeof(uintptr_t));
+    if (count > MAX_BUILDINGS_SCAN) count = MAX_BUILDINGS_SCAN;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t bAddr = 0;
+        if (!SafeReadPod(reinterpret_cast<const void*>(beginAddr + i * sizeof(uintptr_t)), &bAddr)) break;
+        if (!bAddr || !IsPointerLikeX64(static_cast<uint64_t>(bAddr))) continue;
+        int id = -1;
+        if (SafeReadPod(reinterpret_cast<const void*>(bAddr), &id) && id == bldId) {
+            return reinterpret_cast<const BYTE*>(bAddr);
+        }
+    }
+    return nullptr;
+}
+
+static void LogSchedIdxMismatchWithWeatherAndCo(const BYTE* w, const BYTE* effBld,
+                                                const VehicleSoftSyncEntry& e,
+                                                int localSched, int localBldId)
+{
+    if (g_schedDiffLogs >= 20) return;
+    g_schedDiffLogs++;
+    float precip = 0.0f, temp = 0.0f, coTimer = -1.0f;
+    int snowing = 0, sky = 0, coCooldown = -1;
+    if (w) {
+        (void)SafeReadPod(w + WORLD_WEATHER_PRECIP_OFFSET, &precip);
+        (void)SafeReadPod(w + WORLD_WEATHER_TEMP_OFFSET, &temp);
+        (void)SafeReadPod(w + WORLD_WEATHER_SNOWING_OFFSET, &snowing);
+        (void)SafeReadPod(w + WORLD_WEATHER_SKY_OFFSET, &sky);
+    }
+    const BYTE* targetBld = effBld ? effBld : FindWorldBuildingByIdSafe(w, e.currentBldId);
+    if (targetBld && IsPointerLikeX64(reinterpret_cast<uint64_t>(targetBld))) {
+        (void)SafeReadPod(targetBld + BLD_CUSTOMS_TOURIST_TIMER_OFFSET, &coTimer);
+        (void)SafeReadPod(targetBld + BLD_CO_DISPATCH_COOLDOWN_OFFSET, &coCooldown);
+    }
+    Logf("republicmp  SOFT_SYNC: schedIdx mismatch on veh=%u place=%d localSched=%d hostSched=%d localBld=%d hostBld=%d weather=(precip=%.3f temp=%.2f snow=%d sky=%d) co=(%.2f,%d)",
+         e.vehicleId, e.place, localSched, e.scheduleIdx, localBldId, e.currentBldId,
+         precip, temp, snowing, sky, coTimer, coCooldown);
+}
+
 static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e, float& batchMaxDriftSq)
 {
     if (IsVehicleInSpaceFlightRaw(w, v)) return;
@@ -1674,11 +1723,7 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
     int localSched = *(int*)(v + VEH_SCHED_IDX_OFFSET);
     if (localSched != e.scheduleIdx) {
         if (vehChanged) g_vssDiag.vehUpdated++;
-        if (g_schedDiffLogs < 20) {
-            g_schedDiffLogs++;
-            Logf("republicmp  SOFT_SYNC: schedIdx mismatch on veh=%u place=%d localSched=%d hostSched=%d localBld=%d hostBld=%d",
-                 e.vehicleId, e.place, localSched, e.scheduleIdx, localBldId, e.currentBldId);
-        }
+        LogSchedIdxMismatchWithWeatherAndCo(w, effBld, e, localSched, localBldId);
         return;
     }
 

@@ -51,3 +51,14 @@ void Weather_SyncTick();
 
 // The host's weather (client; game thread, from BuildSync_Tick).
 void Weather_OnRemote(const WeatherWire& w);
+
+// Clears cached P2P weather state on session transition/end.
+void Weather_ClearSessionState();
+
+// Resets non-saved weather carry-over fields after LoadWorld and before
+// DetWeather(world, 1) / DetRoadWeather(world, 1) initialize deterministic weather.
+void Weather_ResetForDeterministicLoad(unsigned char* exeBase);
+
+// Unit-test helpers for lockstep weather muting.
+void Weather_RunStepForTest();
+bool Weather_HasPendingRemoteForTest();

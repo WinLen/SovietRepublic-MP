@@ -15,6 +15,7 @@
 #include "../../ui/sync_block.h"
 #include "../../ui/lang.h"
 #include <intrin.h>
+#include <algorithm>
 #include <vector>
 #pragma intrinsic(_ReturnAddress)
 #pragma intrinsic(_AddressOfReturnAddress)
@@ -58,6 +59,7 @@ static DemolishFn g_origDemolish = nullptr;
 
 static volatile long g_depth = 0;
 static volatile LONG64 g_scrubbedCits = 0;
+static volatile LONG64 g_scrubbedSiteLinks = 0;
 
 void DemolishHook_Bind(const TsmHost* host)
 {
@@ -72,6 +74,11 @@ bool DemolishHook_InDemolish()
 unsigned long long DemolishHook_GetScrubbedCitsCount()
 {
     return static_cast<unsigned long long>(InterlockedCompareExchange64(&g_scrubbedCits, 0, 0));
+}
+
+unsigned long long DemolishHook_GetScrubbedSiteLinksCount()
+{
+    return static_cast<unsigned long long>(InterlockedCompareExchange64(&g_scrubbedSiteLinks, 0, 0));
 }
 
 // Captured in the hook, sent from DemolishHook_Tick (game thread, after the
@@ -90,6 +97,7 @@ void DemolishHook_Reset()
     memset(g_pendingDemolish, 0, sizeof(g_pendingDemolish));
     g_captureCount = 0;
     InterlockedExchange64(&g_scrubbedCits, 0);
+    InterlockedExchange64(&g_scrubbedSiteLinks, 0);
 }
 
 static bool CheckAndRecordPendingDemolish(int bldId, ULONGLONG nowMs)
@@ -571,12 +579,120 @@ static void ScrubBuildingCitizensBeforeDtor(void* world, BYTE* bld)
     }
 }
 
+// Removes `bld` from peer `[site + 0xDA8]` and `[child + 0xF90]/[child + 0xFA8]`
+// vectors before ~BUILDING frees `bld` (prevents dangling BUILDING* UAF at 0x1B8320).
+static size_t ScrubPeerVectorLinksForDtor(BYTE* bld, unsigned localVecOff,
+                                          unsigned peerVecOff, unsigned peerAux4VecOff)
+{
+    uintptr_t begin = 0, end = 0;
+    if (!ReadBuildingCitizenVecRange(bld, localVecOff, &begin, &end)) return 0;
+    size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+    if (count > 65536u) count = 65536u;
+
+    size_t scrubbed = 0;
+    const uintptr_t bldAddr = reinterpret_cast<uintptr_t>(bld);
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t peerAddr = 0;
+        if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &peerAddr)) break;
+        if (!peerAddr || peerAddr == bldAddr || !IsPointerLikeX64(static_cast<uint64_t>(peerAddr))) continue;
+        BYTE* peer = reinterpret_cast<BYTE*>(peerAddr);
+        void* aux = peerAux4VecOff ? reinterpret_cast<void*>(peer + peerAux4VecOff) : nullptr;
+        scrubbed += SafeErasePtrFromVector(peer + peerVecOff, bldAddr, 65536u, aux);
+    }
+    return scrubbed;
+}
+
+static void ScrubBuildingSiteOfficeLinksBeforeDtor(BYTE* bld)
+{
+    if (!bld || !IsPointerLikeX64(reinterpret_cast<uint64_t>(bld))) return;
+    const size_t removedFromSites = ScrubPeerVectorLinksForDtor(
+        bld, BLD_ASSIGNED_SITES_BEGIN_OFF, BLD_SITE_OFFICES_BEGIN_OFF, 0u);
+    const size_t removedFromOffices = ScrubPeerVectorLinksForDtor(
+        bld, BLD_SITE_OFFICES_BEGIN_OFF, BLD_ASSIGNED_SITES_BEGIN_OFF, BLD_ASSIGNED_DISTS_BEGIN_OFF);
+    const size_t total = removedFromSites + removedFromOffices;
+    if (total > 0u) {
+        InterlockedAdd64(&g_scrubbedSiteLinks, static_cast<LONG64>(total));
+        Logf("republicmp  [DEMOLISH] site_link_scrub bld=%p removedFromSites=%zu removedFromOffices=%zu",
+             bld, removedFromSites, removedFromOffices);
+    }
+}
+
+static size_t PruneVectorAgainstLiveSet(BYTE* owner, unsigned vecOff, unsigned aux4VecOff,
+                                        const std::vector<uintptr_t>& liveSorted)
+{
+    uintptr_t begin = 0, end = 0;
+    if (!ReadBuildingCitizenVecRange(owner, vecOff, &begin, &end)) return 0;
+    size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+    if (count > 65536u) count = 65536u;
+
+    std::vector<uintptr_t> stale;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t target = 0;
+        if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &target)) break;
+        if (!std::binary_search(liveSorted.begin(), liveSorted.end(), target)) {
+            if (std::find(stale.begin(), stale.end(), target) == stale.end()) {
+                stale.push_back(target);
+            }
+        }
+    }
+    size_t pruned = 0;
+    void* aux = aux4VecOff ? reinterpret_cast<void*>(owner + aux4VecOff) : nullptr;
+    for (uintptr_t badPtr : stale) {
+        pruned += SafeErasePtrFromVector(owner + vecOff, badPtr, 65536u, aux);
+    }
+    return pruned;
+}
+
+size_t DemolishHook_PruneStaleSiteOfficeLinks(unsigned char* exeBase)
+{
+    unsigned char* base = exeBase ? exeBase : g_exeBase;
+    if (!base || !SafeIsWorldLoaded(base)) return 0;
+
+    static const unsigned int kBeginRvas[2] = { VEC_BUILDINGS_BEGIN_RVA, VEC_CONSTRUCTIONS_BEGIN_RVA };
+    static const unsigned int kEndRvas[2]   = { VEC_BUILDINGS_END_RVA,   VEC_CONSTRUCTIONS_END_RVA };
+    std::vector<uintptr_t> liveBlds;
+    for (int v = 0; v < 2; ++v) {
+        uintptr_t begin = 0, end = 0;
+        if (!SafeReadPod(base + kBeginRvas[v], &begin) || !SafeReadPod(base + kEndRvas[v], &end)) continue;
+        if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0 ||
+            !IsPointerLikeX64(static_cast<uint64_t>(begin))) {
+            continue;
+        }
+        size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+        if (count > 262144u) count = 262144u;
+        for (size_t i = 0; i < count; ++i) {
+            uintptr_t bAddr = 0;
+            if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &bAddr)) break;
+            if (bAddr && IsPointerLikeX64(static_cast<uint64_t>(bAddr))) {
+                liveBlds.push_back(bAddr);
+            }
+        }
+    }
+    if (liveBlds.empty()) return 0;
+    std::sort(liveBlds.begin(), liveBlds.end());
+    liveBlds.erase(std::unique(liveBlds.begin(), liveBlds.end()), liveBlds.end());
+
+    size_t totalPruned = 0;
+    for (uintptr_t bAddr : liveBlds) {
+        BYTE* b = reinterpret_cast<BYTE*>(bAddr);
+        totalPruned += PruneVectorAgainstLiveSet(b, BLD_SITE_OFFICES_BEGIN_OFF, 0u, liveBlds);
+        totalPruned += PruneVectorAgainstLiveSet(b, BLD_ASSIGNED_SITES_BEGIN_OFF, BLD_ASSIGNED_DISTS_BEGIN_OFF, liveBlds);
+    }
+    if (totalPruned > 0u) {
+        Logf("republicmp  [DEMOLISH] load_prune_site_links pruned=%zu across %zu buildings",
+             totalPruned, liveBlds.size());
+    }
+    return totalPruned;
+}
+
 static thread_local bool t_scrubbingBld = false;
 
 static void HookedBuildingDtor(BYTE* bld)
 {
-    if (!t_scrubbingBld && t_destroyingWorld && t_destroyingBld == bld && g_exeBase &&
-        t_destroyingWorld == (void*)(g_exeBase + WORLD_RVA) &&
+    if (bld) {
+        Commands_NotifyBuildingDestroyed(reinterpret_cast<uintptr_t>(bld));
+    }
+    if (!t_scrubbingBld && bld && g_exeBase &&
         SafeIsWorldLoaded(g_exeBase) && !SaveSync_IsWorldLoadInProgress() &&
         !SaveSync_IsShuttingDown()) {
         struct ScopedScrubGuard {
@@ -586,13 +702,20 @@ static void HookedBuildingDtor(BYTE* bld)
             ScopedScrubGuard(const ScopedScrubGuard&) = delete;
             ScopedScrubGuard& operator=(const ScopedScrubGuard&) = delete;
         } scrubGuard(t_scrubbingBld);
-        ScrubBuildingCitizensBeforeDtor(t_destroyingWorld, bld);
+        if (t_destroyingWorld && t_destroyingBld == bld &&
+            t_destroyingWorld == (void*)(g_exeBase + WORLD_RVA)) {
+            ScrubBuildingCitizensBeforeDtor(t_destroyingWorld, bld);
+        }
+        ScrubBuildingSiteOfficeLinksBeforeDtor(bld);
     }
     if (o_buildingDtor) o_buildingDtor(bld);
 }
 
 static void HookedDestroyBuilding(void* world, BYTE* bld, unsigned char flag)
 {
+    if (bld) {
+        Commands_NotifyBuildingDestroyed(reinterpret_cast<uintptr_t>(bld));
+    }
     struct ScopedDestroyCtx {
         void* prevWorld;
         BYTE* prevBld;
@@ -608,6 +731,23 @@ static void HookedDestroyBuilding(void* world, BYTE* bld, unsigned char flag)
         }
     } ctx(world, bld);
     if (o_destroyBuilding) o_destroyBuilding(world, bld, flag);
+}
+
+void DemolishHook_InvokeDestroyBuildingForTest(void* world, unsigned char* bld,
+                                               void (*mockDestroy)(void*, unsigned char*, unsigned char))
+{
+    DestroyBuildingFn prev = o_destroyBuilding;
+    o_destroyBuilding = reinterpret_cast<DestroyBuildingFn>(mockDestroy);
+    HookedDestroyBuilding(world, bld, 1);
+    o_destroyBuilding = prev;
+}
+
+void DemolishHook_InvokeBuildingDtorForTest(unsigned char* bld, void (*mockDtor)(unsigned char*))
+{
+    BuildingDtorFn prev = o_buildingDtor;
+    o_buildingDtor = reinterpret_cast<BuildingDtorFn>(mockDtor);
+    HookedBuildingDtor(bld);
+    o_buildingDtor = prev;
 }
 
 bool InstallDemolishHook()

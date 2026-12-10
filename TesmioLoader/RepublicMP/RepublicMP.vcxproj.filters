@@ -75,6 +75,9 @@
     <ClCompile Include="core\main.cpp">
       <Filter>core</Filter>
     </ClCompile>
+    <ClCompile Include="core\c3d_guards.cpp">
+      <Filter>core</Filter>
+    </ClCompile>
     <ClCompile Include="core\crash_upload.cpp">
       <Filter>core</Filter>
     </ClCompile>

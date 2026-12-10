@@ -108,6 +108,7 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    /wd6320 /wd6255 /wd6258 /wd28159 /wd6101 /wd6322 ^
    /I"..\src" /I"third_party\imgui" /I"third_party\imgui\backends" ^
    core\main.cpp ^
+   core\c3d_guards.cpp ^
    core\diag_log.cpp ^
    core\crash_upload.cpp ^
    core\plugin_conflict.cpp ^
@@ -208,7 +209,7 @@ if ($analyzeExit -ne 0 -or $warns.Count -gt 0) {
     Write-Error "MSVC /analyze failed with exit code $analyzeExit and $($warns.Count) warning(s)"
     exit 1
 }
-Write-Host "[PASS] MSVC /analyze completed cleanly across all 82 compilation units (0 warnings)." -ForegroundColor Green
+Write-Host "[PASS] MSVC /analyze completed cleanly across all 83 compilation units (0 warnings)." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host " [4/7] Running LLVM clang-tidy Static Analyzer" -ForegroundColor Cyan
@@ -237,6 +238,7 @@ if errorlevel 1 exit /b 1
 cd /d "$repDir"
 "$clangTidy" --quiet ^
    core\main.cpp ^
+   core\c3d_guards.cpp ^
    core\diag_log.cpp ^
    core\crash_upload.cpp ^
    core\plugin_conflict.cpp ^
@@ -377,6 +379,7 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    /Fo"$asanObjDir\\" ^
    /Fd"$asanObjDir\\vc140.pdb" ^
    core\main.cpp ^
+   core\c3d_guards.cpp ^
    core\diag_log.cpp ^
    core\crash_upload.cpp ^
    core\plugin_conflict.cpp ^

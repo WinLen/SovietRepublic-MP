@@ -330,6 +330,32 @@ static void HashNetworkMgrNodes(BYTE* mgr, long long outNodes, unsigned long lon
     HashNetworkMgrNodeRange(nodeList, outNodes - 4096, outNodes, h);
 }
 
+static void MixSegmentSnowBytes(const BYTE* seg, unsigned long long& h)
+{
+    const uintptr_t snowB = *reinterpret_cast<const uintptr_t*>(seg + SEG_SNOW_BEGIN_OFFSET);
+    const uintptr_t snowE = *reinterpret_cast<const uintptr_t*>(seg + SEG_SNOW_END_OFFSET);
+    if (!snowB || snowE <= snowB || (snowE - snowB) > 4096u ||
+        !IsPointerLikeX64(static_cast<uint64_t>(snowB)) ||
+        !IsPointerLikeX64(static_cast<uint64_t>((snowE - 1u) & ~uintptr_t(7)))) {
+        MixInt(h, 0);
+        return;
+    }
+    const size_t len = static_cast<size_t>(snowE - snowB);
+    MixInt(h, static_cast<int>(len));
+    Mix(h, reinterpret_cast<const void*>(snowB), len);
+}
+
+static void HashSegSlice(BYTE** segList, long long start, long long end, unsigned long long& h)
+{
+    for (long long s = start; s < end; ++s) {
+        BYTE* seg = segList[s];
+        if (!seg) { MixInt(h, -1); continue; }
+        MixInt(h, *(int*)(seg + SEG_TYPE_OFFSET));
+        MixInt(h, *(int*)(seg + SEG_DIRECTION_OFFSET));
+        MixSegmentSnowBytes(seg, h);
+    }
+}
+
 static void HashSingleNetworkMgr(BYTE* mgr, unsigned long long& h, long long& outNodes, long long& outSegs,
                                  int& outLastType, int& outLastDir)
 {
@@ -346,14 +372,11 @@ static void HashSingleNetworkMgr(BYTE* mgr, unsigned long long& h, long long& ou
     if (outSegs > 0) {
         BYTE** segList = *(BYTE***)(mgr + MGR_SEGMENTS_BEGIN_OFFSET);
         if (segList) {
-            long long limit = (outSegs > 256) ? 256 : outSegs;
-            for (long long s = 0; s < limit; s++) {
-                BYTE* seg = segList[s];
-                if (!seg) { MixInt(h, -1); continue; }
-                int segType = *(int*)(seg + SEG_TYPE_OFFSET);
-                int segDir = *(int*)(seg + SEG_DIRECTION_OFFSET);
-                MixInt(h, segType);
-                MixInt(h, segDir);
+            const long long headEnd = (outSegs > 256) ? 256 : outSegs;
+            HashSegSlice(segList, 0, headEnd, h);
+            if (outSegs > 256) {
+                const long long tailStart = (outSegs - 256 > headEnd) ? (outSegs - 256) : headEnd;
+                HashSegSlice(segList, tailStart, outSegs, h);
             }
             BYTE* lastSeg = segList[outSegs - 1];
             if (lastSeg) {
@@ -361,6 +384,34 @@ static void HashSingleNetworkMgr(BYTE* mgr, unsigned long long& h, long long& ou
                 outLastDir = *(int*)(lastSeg + SEG_DIRECTION_OFFSET);
             }
         }
+    }
+}
+
+static void MixDeterministicWeather(const BYTE* w, unsigned long long& h)
+{
+    static const unsigned kIntOffs[] = {
+        WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET,
+        WORLD_WEATHER_SEASON_OFFSET,
+        WORLD_WEATHER_SNOWING_OFFSET,
+        WORLD_WEATHER_SKY_OFFSET,
+    };
+    static const unsigned kFloatOffs[] = {
+        WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET,
+        WORLD_WEATHER_SNOW_TIMER_OFFSET,
+        WORLD_WEATHER_TEMP_OFFSET,
+        WORLD_WEATHER_TEMP_TARGET_OFFSET,
+        WORLD_WEATHER_TEMP_TIMER_OFFSET,
+        WORLD_WEATHER_WIND_OFFSET,
+        WORLD_WEATHER_WIND_TARGET_OFFSET,
+        WORLD_WEATHER_WIND_TIMER_OFFSET,
+        WORLD_WEATHER_PRECIP_OFFSET,
+        WORLD_WEATHER_WETNESS_OFFSET,
+    };
+    for (unsigned off : kIntOffs) {
+        MixInt(h, *reinterpret_cast<const int*>(w + off));
+    }
+    for (unsigned off : kFloatOffs) {
+        MixQuantizedFloatScale(h, *reinterpret_cast<const float*>(w + off), 100.0, 1e-4f);
     }
 }
 
@@ -372,6 +423,7 @@ static void HashNetworks(BYTE* w, StateSummary* out)
         BYTE* mgr = *(BYTE**)(w + desc.worldOff);
         HashSingleNetworkMgr(mgr, out->hashNetworks, nNodes, nSegs, lastType, lastDir);
     }
+    MixDeterministicWeather(w, out->hashNetworks);
 }
 
 static void HashLines(BYTE* w, StateSummary* out)
@@ -1536,6 +1588,7 @@ static void HashNetworkMgrSegRange(BYTE** segList, long long start, long long en
         (void)SafeReadPod(seg + SEG_DIRECTION_OFFSET, &segDir);
         MixInt(h, segType);
         MixInt(h, segDir);
+        MixSegmentSnowBytes(seg, h);
         MixNetworkEndpointPos(seg, 0x20u, h);
         MixNetworkEndpointPos(seg, 0x28u, h);
     }
@@ -1596,8 +1649,31 @@ static void EmitNetworkKindBuckets(BYTE* mgr, const char* netName, bool isSeg, l
     }
 }
 
+static void LogDesyncWeather(BYTE* w, unsigned long long tick)
+{
+    float temp = 0.0f, tempTarget = 0.0f, tempTimer = 0.0f;
+    float snowTimer = 0.0f, precip = 0.0f, wetness = 0.0f;
+    float wind = 0.0f, windTarget = 0.0f, windTimer = 0.0f;
+    int snowing = 0, season = 0, sky = 0;
+    (void)SafeReadPod(w + WORLD_WEATHER_TEMP_OFFSET, &temp);
+    (void)SafeReadPod(w + WORLD_WEATHER_TEMP_TARGET_OFFSET, &tempTarget);
+    (void)SafeReadPod(w + WORLD_WEATHER_TEMP_TIMER_OFFSET, &tempTimer);
+    (void)SafeReadPod(w + WORLD_WEATHER_SNOWING_OFFSET, &snowing);
+    (void)SafeReadPod(w + WORLD_WEATHER_SNOW_TIMER_OFFSET, &snowTimer);
+    (void)SafeReadPod(w + WORLD_WEATHER_SEASON_OFFSET, &season);
+    (void)SafeReadPod(w + WORLD_WEATHER_SKY_OFFSET, &sky);
+    (void)SafeReadPod(w + WORLD_WEATHER_PRECIP_OFFSET, &precip);
+    (void)SafeReadPod(w + WORLD_WEATHER_WETNESS_OFFSET, &wetness);
+    (void)SafeReadPod(w + WORLD_WEATHER_WIND_OFFSET, &wind);
+    (void)SafeReadPod(w + WORLD_WEATHER_WIND_TARGET_OFFSET, &windTarget);
+    (void)SafeReadPod(w + WORLD_WEATHER_WIND_TIMER_OFFSET, &windTimer);
+    Logf("republicmp  DESYNC_DUMP[weather] t=%llu temp=%.2f target=%.2f tempT=%.2f snow=%d snowT=%.2f season=%d sky=%d precip=%.4f wet=%.3f wind=(%.2f,%.2f,%.2f)",
+         tick, temp, tempTarget, tempTimer, snowing, snowTimer, season, sky, precip, wetness, wind, windTarget, windTimer);
+}
+
 static void LogDesyncNetworks(BYTE* w, unsigned long long tick)
 {
+    LogDesyncWeather(w, tick);
     for (int i = 0; i < (int)(sizeof(kNetworkDescs) / sizeof(kNetworkDescs[0])); ++i) {
         const NetworkHashDesc& desc = kNetworkDescs[i];
         unsigned long long netH = 0xcbf29ce484222325ull;
@@ -1674,6 +1750,8 @@ void StateHash_LogDesyncBreakdown(const char* what, unsigned long long tick)
     }
     if (!what || strstr(what, "networks") != nullptr) {
         LogDesyncNetworks(w, tick);
+    } else if (strstr(what, "weather") != nullptr) {
+        LogDesyncWeather(w, tick);
     }
     if (what && (strstr(what, "bld") != nullptr || strstr(what, "buildings") != nullptr)) {
         LogDesyncBuildingsOrConstructions(w, WORLD_BUILDINGS_OFFSET, "bld", 256, true, tick);

@@ -1308,6 +1308,70 @@ static void LogWorkshopFilterResultLocked(void* mgrPtr, int before, int kept, in
     }
 }
 
+static uint64_t CaptureAndClearSelectedWorkshopItemId(BYTE* exeBase)
+{
+    if (!exeBase) return 0;
+    uintptr_t oldSel = 0;
+    uint64_t oldId = 0;
+    if (SafeReadPod(exeBase + WORKSHOP_SELECTED_ITEM_RVA, &oldSel) &&
+        oldSel != 0 && IsPointerLikeX64(static_cast<uint64_t>(oldSel))) {
+        oldId = SafeGetRawItemId(reinterpret_cast<BYTE*>(oldSel));
+    }
+    const uintptr_t zeroSel = 0;
+    (void)SafeWritePod(exeBase + WORKSHOP_SELECTED_ITEM_RVA, zeroSel);
+    return oldId;
+}
+
+static BYTE* FindWorkshopItemByIdInActiveRange(void* mgrPtr, uint64_t id)
+{
+    if (!mgrPtr || id == 0) return nullptr;
+    BYTE* found = nullptr;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** begin = *reinterpret_cast<BYTE***>(reinterpret_cast<BYTE*>(mgrPtr) + WORKSHOP_MGR_ITEMS_BEGIN_OFF);
+        BYTE** end   = *reinterpret_cast<BYTE***>(reinterpret_cast<BYTE*>(mgrPtr) + WORKSHOP_MGR_ITEMS_END_OFF);
+        if (begin && end > begin && (end - begin) <= 16384) {
+            for (BYTE** it = begin; it < end; ++it) {
+                BYTE* item = *it;
+                if (item && SafeGetRawItemId(item) == id) {
+                    found = item;
+                    break;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = nullptr;
+    }
+    DiagLog_EndSafeSeh();
+    return found;
+}
+
+static void RebindOrClearSelectedWorkshopItemLocked(BYTE* exeBase, void* mgrPtr,
+                                                    uint64_t preferredId, bool useCurrentIfPreferredZero)
+{
+    if (!exeBase) return;
+    uint64_t targetId = preferredId;
+    if (targetId == 0 && useCurrentIfPreferredZero) {
+        uintptr_t curSel = 0;
+        if (!SafeReadPod(exeBase + WORKSHOP_SELECTED_ITEM_RVA, &curSel) || curSel == 0) {
+            const uint8_t zeroActive = 0;
+            (void)SafeWritePod(exeBase + WORKSHOP_SELECTED_ACTIVE_RVA, zeroActive);
+            return;
+        }
+        if (IsPointerLikeX64(static_cast<uint64_t>(curSel))) {
+            targetId = SafeGetRawItemId(reinterpret_cast<BYTE*>(curSel));
+        }
+    }
+
+    BYTE* rebound = (targetId != 0) ? FindWorkshopItemByIdInActiveRange(mgrPtr, targetId) : nullptr;
+    const uintptr_t newSel = reinterpret_cast<uintptr_t>(rebound);
+    (void)SafeWritePod(exeBase + WORKSHOP_SELECTED_ITEM_RVA, newSel);
+    if (!rebound) {
+        const uint8_t zeroActive = 0;
+        (void)SafeWritePod(exeBase + WORKSHOP_SELECTED_ACTIVE_RVA, zeroActive);
+    }
+}
+
 static void ApplySessionWorkshopFilterAndLogLocked(void* mgrPtr)
 {
     if (!mgrPtr) return;
@@ -1320,6 +1384,7 @@ static void ApplySessionWorkshopFilterAndLogLocked(void* mgrPtr)
         &g_hiddenTailCount,
         &counts);
     LogWorkshopFilterResultLocked(mgrPtr, before, kept, g_hiddenTailCount, counts);
+    RebindOrClearSelectedWorkshopItemLocked(g_exeBase, mgrPtr, 0, true);
 }
 
 static void CatalogFromEngineManagerLocked(void* mgrPtr, bool fromRefreshHook)
@@ -1428,6 +1493,8 @@ static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip
         g_inWorkshopRefreshHook = false;
     }
 
+    const uint64_t prevSelectedId = CaptureAndClearSelectedWorkshopItemId(g_exeBase);
+
     LockMods();
     // Restore any hidden tail items BEFORE o_workshopRefresh runs so the engine
     // frees 100% of previously allocated SOVIET_WORKSHOP_ITEM* objects without leaking.
@@ -1452,6 +1519,7 @@ static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip
     if (g_sessionFilterActive) {
         ApplySessionWorkshopFilterAndLogLocked(thisPtr);
     }
+    RebindOrClearSelectedWorkshopItemLocked(g_exeBase, thisPtr, prevSelectedId, false);
     UnlockMods();
 }
 

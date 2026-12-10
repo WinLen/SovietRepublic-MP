@@ -33,6 +33,11 @@ bool InstallDemolishHook();
 // Clears pending-demolish dedup cache and legacy capture buffer on session reset.
 void DemolishHook_Reset();
 unsigned long long DemolishHook_GetScrubbedCitsCount();
+unsigned long long DemolishHook_GetScrubbedSiteLinksCount();
+size_t DemolishHook_PruneStaleSiteOfficeLinks(unsigned char* exeBase = nullptr);
+void DemolishHook_InvokeDestroyBuildingForTest(void* world, unsigned char* bld,
+                                               void (*mockDestroy)(void*, unsigned char*, unsigned char));
+void DemolishHook_InvokeBuildingDtorForTest(unsigned char* bld, void (*mockDtor)(unsigned char*));
 
 // Testable dedup cache probe: returns true if bldId is already pending within 350ms
 // (duplicate -> caller suppresses resubmit); otherwise records (bldId, nowMs) in the
