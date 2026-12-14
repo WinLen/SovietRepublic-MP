@@ -126,6 +126,8 @@ struct SmokeSchedule {
     unsigned long long researchBoth;
     unsigned long long cityRename;
     unsigned long long terrainBrush;
+    unsigned long long terrainParityCheck;
+    unsigned long long netDemolPlaceSecondRoad;
     unsigned long long afterBlock4;
     unsigned long long collisionBurst;
     unsigned long long afterBurst;
@@ -303,7 +305,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.bankLoanClient = 770ULL;
         sc.researchBoth = 775ULL;
         sc.cityRename = 810ULL;
-        sc.terrainBrush = 820ULL;
+        sc.terrainBrush = 310ULL;
+        sc.terrainParityCheck = 420ULL;
+        sc.netDemolPlaceSecondRoad = 555ULL;
         sc.afterBlock4 = 852ULL;
         sc.collisionBurst = 860ULL;
         sc.afterBurst = 900ULL;
@@ -356,6 +360,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.inviteHost = 480ULL;
         sc.inviteClient = 485ULL;
         sc.cityRename = 510ULL;
+        sc.terrainBrush = 185ULL;
+        sc.terrainParityCheck = 303ULL;
+        sc.netDemolPlaceSecondRoad = 365ULL;
         sc.afterBlock4 = 555ULL;
         sc.speedPause = 560ULL;
         sc.demolishClean = 590ULL;
@@ -1428,9 +1435,6 @@ static void TickHostGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates,
                                sc.researchBoth, tick, &s_state.hostResearch);
     }
     StepHostCityRename(sc.cityRename, tick, &s_state.hostRename, &s_state.hostRenameRestore);
-    if (sc.terrainBrush > 0ULL) {
-        SmokeWorld_TickTerrainBrush(&s_state.world, true, sc.terrainBrush, tick);
-    }
     if (sc.demolishClean > 0ULL) {
         SmokeWorld_TickDemolishCleanup(&s_state.world, true, sc.demolishClean, tick);
     }
@@ -1564,6 +1568,21 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
         if (!s_state.discoveryLogged && tick >= sc.baseline) {
             s_state.discoveryLogged = true;
             LogSmokeDiscovery(isHost ? "HOST" : "CLIENT");
+        }
+        if ((sc.isFull || sc.isOneState) && tick >= 56ULL) {
+            SmokeWorld_CacheTerrainSitesOnce(&s_state.world, twoStates);
+        }
+        if (sc.terrainBrush > 0ULL) {
+            SmokeWorld_TickTerrainBrush(&s_state.world, isHost, sc.terrainBrush, tick);
+        }
+        if (sc.terrainParityCheck > 0ULL && tick >= sc.terrainParityCheck) {
+            SmokeWorld_EmitTerrainParityCheck(&s_state.world, isHost, "UNPAUSED", tick);
+        }
+        if (sc.demolishClean > 0ULL && tick >= sc.demolishClean) {
+            SmokeWorld_EmitTerrainParityCheck(&s_state.world, isHost, "PAUSED", tick);
+        }
+        if (sc.netDemolPlaceSecondRoad > 0ULL) {
+            SmokeWorld_TickNetDemolPlaceSecondRoad(&s_state.world, isHost, sc.netDemolPlaceSecondRoad, tick);
         }
         if (sc.utilHashCheck > 0ULL) {
             SmokeWorld_TickUtilityHashInvariance(&s_state.world, isHost, sc.utilHashCheck, tick);
@@ -1761,7 +1780,9 @@ void SmokeDriver_Tick(bool worldLoaded)
         // Pause/speed transitions MUST stay on the DX11 Render thread so pause never deadlocks OnSimStep.
         if (isHost && !sc.isChaos && !sc.isLifecycle && s_state.generation == 0) {
             const bool pausedDemoDone = (!sc.isFull && !sc.isOneState) ||
-                (SmokeWorld_IsPausedBlueprintDemolishDone() && SmokeWorld_IsPausedCancelDemolishDone());
+                (SmokeWorld_IsPausedBlueprintDemolishDone() &&
+                 SmokeWorld_IsPausedCancelDemolishDone() &&
+                 SmokeWorld_IsPausedTerrainBrushDone(&s_state.world));
             StepHostSpeedAndPauseLocked(sc.speedPause, tick, paused, speed, pausedDemoDone,
                                         &s_state.hostSpeed, &speedReq);
         }
@@ -1851,6 +1872,7 @@ void SmokeDriver_OnBeforeLate(bool isStepFrame, bool paused, unsigned long long 
     if ((!sc.isFull && !sc.isOneState) || sc.speedPause == 0ULL || tick < sc.speedPause) {
         return;
     }
+    SmokeWorld_TickPausedTerrainBrush(&s_state.world, true, tick);
     SmokeWorld_TickPausedBlueprintDemolish(s_state.generation, true, tick);
     if (SmokeWorld_IsPausedBlueprintDemolishDone()) {
         SmokeWorld_TickPausedCancelDemolish(s_state.generation, true, s_state.world.hasHostDepot,

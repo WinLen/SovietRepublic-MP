@@ -202,6 +202,13 @@ void Determinism_ClearFillingWorkQueues(unsigned char* exeBase = nullptr);
 // Phase 2C regression test hooks (flat SiteRand table, H_getKeyDown cache, H_setEvent fast-path).
 void Determinism_SetSeedForTest(unsigned long long seed);
 int Determinism_SiteRandForTest(unsigned siteRva);
+int Determinism_RuntimeSiteRandForTest(unsigned siteRva);
+bool Determinism_IsSharedSimRngWindowForTest(void);
+void Determinism_SetSimRngWindowForTest(unsigned long simTid, bool inEarly,
+                                        bool inCommandBoundary, bool workerPhase,
+                                        unsigned long fillingWorkerTid);
+long Determinism_GetEpochForTest(void);
+void Determinism_ResetPostLoadStateForTest(unsigned char* exeBase);
 unsigned Determinism_NormalizeSiteRvaForTest(uintptr_t retAddr, uintptr_t exeBase, uintptr_t dllBase, size_t dllSize);
 bool Determinism_IsPresentationSiteForTest(unsigned siteRva);
 void Determinism_GetSiteTableStatsForTest(bool privateTable, unsigned* outFlatCount, size_t* outOverflowCount);

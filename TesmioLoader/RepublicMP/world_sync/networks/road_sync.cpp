@@ -911,6 +911,63 @@ static bool BeginScope(const ScopeBox& b, float margin)
 
 static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAccepted);
 
+#if defined(__SANITIZE_ADDRESS__)
+extern "C" void* __asan_region_is_poisoned(void* beg, size_t size);
+#endif
+
+static bool CanAccessManagerShortlist(__int64 manager)
+{
+    if (!IsPointerLikeX64((uint64_t)manager)) return false;
+#if defined(__SANITIZE_ADDRESS__)
+    if (__asan_region_is_poisoned((void*)manager, 0xB18u) != nullptr) return false;
+#endif
+    unsigned char probe = 0;
+    return SafeMemcpyPod(&probe, (const void*)(manager + 0xB17), 1);
+}
+
+// Empties the per-camera spatial query shortlist (+0xB00..+0xB08) in place while keeping
+// the engine's allocated buffer/capacity untouched so 0x590250, 0x58FF30, and 0x58FA90
+// never iterate stale demolished or camera-frustum segments during deterministic replays.
+static bool EmptyManagerShortlist(__int64 manager)
+{
+    if (!CanAccessManagerShortlist(manager)) return false;
+    __int64 b = 0, e = 0;
+    if (!SafeReadPod((const void*)(manager + NET_SHORTLIST_BEGIN_OFFSET), &b) ||
+        !SafeReadPod((const void*)(manager + NET_SHORTLIST_END_OFFSET), &e)) {
+        return false;
+    }
+    if (e < b || ((e - b) & 7) != 0) return false;
+    if (e != b) {
+        (void)SafeWritePod((void*)(manager + NET_SHORTLIST_END_OFFSET), b);
+        return true;
+    }
+    return false;
+}
+
+static int EmptyAllManagersShortlists(__int64 thisPtr)
+{
+    if (!IsPointerLikeX64((uint64_t)thisPtr)) return 0;
+    int cleared = 0;
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        __int64 mgr = 0;
+        if (SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) &&
+            EmptyManagerShortlist(mgr)) {
+            ++cleared;
+        }
+    }
+    __int64 secondRailMgr = 0;
+    if (SafeReadPod((const void*)(thisPtr + SECOND_RAIL_NETWORK_OFFSET), &secondRailMgr) &&
+        EmptyManagerShortlist(secondRailMgr)) {
+        ++cleared;
+    }
+    return cleared;
+}
+
+int RoadSync_EmptyAllShortlistsForTest(__int64 worldPtr)
+{
+    return EmptyAllManagersShortlists(worldPtr);
+}
+
 static void ClearManagerUpgradeDemolishState(__int64 manager)
 {
     *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = 0;
@@ -1065,6 +1122,7 @@ static void ResetManagerDragState(__int64 manager)
         if (SafeMemcpyPod(&tailProbe, (const void*)(manager + 0x763), 1)) {
             memset((void*)(manager + 0x74C), 0, 24);
         }
+        (void)EmptyManagerShortlist(manager);
         *(__int64*)(manager + MGR_START_NODE_OFFSET) = 0;
         *(__int64*)(manager + MGR_END_NODE_OFFSET) = 0;
         SafeCallManagerReset(manager);
@@ -2996,6 +3054,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                 // identical fresh drag nodes (never mutating a real network node via SetNodePos
                 // or inheriting stale upgrade/demolish fields such as +0x394 != -1).
                 ResetManagerDragState(manager);
+                EmptyAllManagersShortlists(thisPtr);
                 *(unsigned char*)(thisPtr + TOOL_DRAG_ACTIVE_OFFSET) = 0;
                 BuildMode_Write(m.mode);
                 ClearWorldToolDragScratch(thisPtr);
@@ -3044,6 +3103,9 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                         }
                     }
                     ResetManagerDragState(manager);
+                    if (*outRemoved) {
+                        EmptyAllManagersShortlists(thisPtr);
+                    }
                 }
             } __finally {
                 RestoreManagerDragState(thisPtr, manager, &savedDrag);

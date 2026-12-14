@@ -9865,3 +9865,464 @@ bool Test_V1825_Wave2Part1Fixes()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Suite V1827-A: C3D_SOUND3D/2D Voice UAF Guards, Clean-Shutdown & Pure-DESYNC
+// PREV_CRASH Filtering, Whitelist SiteRand Isolation & Off-Camera Visibility
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct MockXAudioVoiceStateOut {
+    void*    currentBufferContext;
+    uint32_t buffersQueued;
+    uint32_t reserved0;
+    uint64_t reserved1[2];
+};
+
+struct MockXAudioVoiceCtx {
+    uint32_t      queuedBuffers;
+    float         lastVolume;
+    float         lastFreq;
+    int           getStateCalls;
+    int           setVolCalls;
+    int           setFreqCalls;
+    int           stopCalls;
+    int           flushCalls;
+    int           playOrigCalls;
+    int           refreshOrigCalls;
+    unsigned char* clearSoundVoiceOnStop;
+};
+
+static MockXAudioVoiceCtx g_v1827VoiceCtx = {};
+
+static void __fastcall MockVoiceGetState(void* /*voice*/, MockXAudioVoiceStateOut* outState, uint32_t /*flags*/)
+{
+    ++g_v1827VoiceCtx.getStateCalls;
+    if (outState) {
+        memset(outState, 0, sizeof(*outState));
+        outState->buffersQueued = g_v1827VoiceCtx.queuedBuffers;
+    }
+}
+
+static HRESULT __fastcall MockVoiceSetVolume(void* /*voice*/, float value, uint32_t /*opSet*/)
+{
+    ++g_v1827VoiceCtx.setVolCalls;
+    g_v1827VoiceCtx.lastVolume = value;
+    return S_OK;
+}
+
+static HRESULT __fastcall MockVoiceSetFreq(void* /*voice*/, float value, uint32_t /*opSet*/)
+{
+    ++g_v1827VoiceCtx.setFreqCalls;
+    g_v1827VoiceCtx.lastFreq = value;
+    return S_OK;
+}
+
+static HRESULT __fastcall MockVoiceStop(void* /*voice*/, uint32_t /*flags*/, uint32_t /*opSet*/)
+{
+    ++g_v1827VoiceCtx.stopCalls;
+    if (g_v1827VoiceCtx.clearSoundVoiceOnStop) {
+        *reinterpret_cast<uintptr_t*>(g_v1827VoiceCtx.clearSoundVoiceOnStop + C3D_SOUND_VOICE_PTR_OFF) = 0u;
+    }
+    return S_OK;
+}
+
+static HRESULT __fastcall MockVoiceFlush(void* /*voice*/)
+{
+    ++g_v1827VoiceCtx.flushCalls;
+    return S_OK;
+}
+
+static HRESULT __fastcall MockVoiceNoopSlot(void* /*voice*/)
+{
+    return S_OK;
+}
+
+static void __fastcall MockSoundPlayOrig(unsigned char* /*sound*/, bool /*loop*/)
+{
+    ++g_v1827VoiceCtx.playOrigCalls;
+}
+
+static void __fastcall MockSound3dRefreshOrig(unsigned char* /*sound*/,
+                                              const float* /*v0*/,
+                                              const float* /*v1*/,
+                                              const float* /*v2*/,
+                                              const float* /*v3*/,
+                                              float /*distOrScale*/)
+{
+    ++g_v1827VoiceCtx.refreshOrigCalls;
+}
+
+static void WriteTextFileV1827(const std::filesystem::path& p, const std::string& content)
+{
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, p.c_str(), L"wb") == 0 && f) {
+        fwrite(content.data(), 1u, content.size(), f);
+        fclose(f);
+    }
+}
+
+static bool SubTest_V1827_C3dSoundVoiceUafGuards()
+{
+    C3dGuards_ResetCountersForTest();
+    g_v1827VoiceCtx = {};
+
+    // Build a valid mock IXAudio2SourceVoice whose vtable slots point to executable functions in .text.
+    alignas(16) BYTE vtableBuf[0x100] = {};
+    auto setSlot = [&](size_t off, void* fn) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(fn);
+        memcpy(vtableBuf + off, &addr, sizeof(addr));
+    };
+    setSlot(C3D_XAUDIO2_VTBL_SET_FILTER_OFF, reinterpret_cast<void*>(&MockVoiceNoopSlot));
+    setSlot(C3D_XAUDIO2_VTBL_SET_VOLUME_OFF, reinterpret_cast<void*>(&MockVoiceSetVolume));
+    setSlot(C3D_XAUDIO2_VTBL_SET_MATRIX_OFF, reinterpret_cast<void*>(&MockVoiceNoopSlot));
+    setSlot(C3D_XAUDIO2_VTBL_START_OFF, reinterpret_cast<void*>(&MockVoiceNoopSlot));
+    setSlot(C3D_XAUDIO2_VTBL_STOP_OFF, reinterpret_cast<void*>(&MockVoiceStop));
+    setSlot(C3D_XAUDIO2_VTBL_SUBMIT_BUF_OFF, reinterpret_cast<void*>(&MockVoiceNoopSlot));
+    setSlot(C3D_XAUDIO2_VTBL_FLUSH_BUF_OFF, reinterpret_cast<void*>(&MockVoiceFlush));
+    setSlot(C3D_XAUDIO2_VTBL_GET_STATE_OFF, reinterpret_cast<void*>(&MockVoiceGetState));
+    setSlot(C3D_XAUDIO2_VTBL_SET_FREQ_OFF, reinterpret_cast<void*>(&MockVoiceSetFreq));
+
+    alignas(16) uintptr_t voiceObj[4] = { reinterpret_cast<uintptr_t>(vtableBuf), 0u, 0u, 0u };
+    alignas(16) BYTE xaudioBuf[0x30] = {};
+    const uint32_t validAudioBytes = 2048u;
+    memcpy(xaudioBuf + 4u, &validAudioBytes, sizeof(validAudioBytes));
+    alignas(16) BYTE emitterBuf[0x40] = {};
+    const float vec3Valid[3] = { 10.0f, 20.0f, 30.0f };
+
+    alignas(16) BYTE sound3d[0xD0] = {};
+    alignas(16) BYTE sound2d[0x40] = {};
+
+    // 1) Exact production UAF crash pointer 0x42211FF8C5D1122B (reused float heap block) on Sound3D & Sound2D:
+    //    must return false / no-op, increment skip counter, and NEVER overwrite reused heap bytes at +0x80 / +0x1C!
+    const uintptr_t kProdUafVoice = 0x42211FF8C5D1122BULL;
+    memcpy(sound3d + C3D_SOUND_VOICE_PTR_OFF, &kProdUafVoice, sizeof(kProdUafVoice));
+    sound3d[C3D_SOUND3D_INIT_FLAG_OFF] = 1u;
+    const float sentinelHeapFloat = 1234.5f;
+    memcpy(sound3d + C3D_SOUND3D_VOLUME_OFF, &sentinelHeapFloat, sizeof(sentinelHeapFloat));
+
+    TEST_CHECK(!C3dGuards_InvokeSound3dIsPlayingForTest(sound3d, nullptr));
+    C3dGuards_InvokeSound3dSetVolumeForTest(sound3d, 0.25f, nullptr);
+    C3dGuards_InvokeSound3dUpdateVolumeForTest(sound3d, nullptr);
+    C3dGuards_InvokeSound3dStopForTest(sound3d, nullptr);
+    C3dGuards_InvokeSound3dPlayForTest(sound3d, false, &MockSoundPlayOrig);
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, vec3Valid, vec3Valid, vec3Valid, vec3Valid, 1.0f, &MockSound3dRefreshOrig);
+
+    float preserved3dVol = 0.0f;
+    memcpy(&preserved3dVol, sound3d + C3D_SOUND3D_VOLUME_OFF, sizeof(preserved3dVol));
+    TEST_CHECK_NEAR(preserved3dVol, sentinelHeapFloat, 1e-5f);
+    TEST_CHECK(C3dGuards_GetSoundSkipCountForTest() == 6UL);
+    TEST_CHECK(g_v1827VoiceCtx.playOrigCalls == 0 && g_v1827VoiceCtx.refreshOrigCalls == 0);
+
+    memcpy(sound2d + C3D_SOUND_VOICE_PTR_OFF, &kProdUafVoice, sizeof(kProdUafVoice));
+    sound2d[C3D_SOUND2D_INIT_FLAG_OFF] = 1u;
+    memcpy(sound2d + C3D_SOUND2D_VOLUME_OFF, &sentinelHeapFloat, sizeof(sentinelHeapFloat));
+    TEST_CHECK(!C3dGuards_InvokeSound2dIsPlayingForTest(sound2d, nullptr));
+    C3dGuards_InvokeSound2dSetVolumeForTest(sound2d, 0.35f, nullptr);
+    C3dGuards_InvokeSound2dSetFreqForTest(sound2d, 1.2f, nullptr);
+    C3dGuards_InvokeSound2dStopForTest(sound2d, nullptr);
+    C3dGuards_InvokeSound2dPlayForTest(sound2d, false, &MockSoundPlayOrig);
+    float preserved2dVol = 0.0f;
+    memcpy(&preserved2dVol, sound2d + C3D_SOUND2D_VOLUME_OFF, sizeof(preserved2dVol));
+    TEST_CHECK_NEAR(preserved2dVol, sentinelHeapFloat, 1e-5f);
+    TEST_CHECK(C3dGuards_GetSoundSkipCountForTest() == 11UL);
+
+    // 2) PAGE_NOACCESS voice page and non-executable data-page vtable slot (when mockOrig == nullptr)
+    BYTE* noAccessPage = static_cast<BYTE*>(VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS));
+    TEST_CHECK(noAccessPage != nullptr);
+    const uintptr_t noAccessAddr = reinterpret_cast<uintptr_t>(noAccessPage);
+    memcpy(sound3d + C3D_SOUND_VOICE_PTR_OFF, &noAccessAddr, sizeof(noAccessAddr));
+    TEST_CHECK(!C3dGuards_InvokeSound3dIsPlayingForTest(sound3d, nullptr));
+    VirtualFree(noAccessPage, 0u, MEM_RELEASE);
+    SafeMem_InvalidatePointerCache();
+
+    // Non-executable data pointer inside vtable slot +0xC8 must be rejected when executing vtable directly
+    alignas(16) BYTE badVtable[0x100] = {};
+    const uintptr_t nonExecDataSlot = reinterpret_cast<uintptr_t>(&g_v1827VoiceCtx);
+    memcpy(badVtable + C3D_XAUDIO2_VTBL_GET_STATE_OFF, &nonExecDataSlot, sizeof(nonExecDataSlot));
+    alignas(16) uintptr_t badVoiceObj[2] = { reinterpret_cast<uintptr_t>(badVtable), 0u };
+    const uintptr_t badVoiceAddr = reinterpret_cast<uintptr_t>(badVoiceObj);
+    memcpy(sound3d + C3D_SOUND_VOICE_PTR_OFF, &badVoiceAddr, sizeof(badVoiceAddr));
+    TEST_CHECK(!C3dGuards_InvokeSound3dIsPlayingForTest(sound3d, nullptr));
+    TEST_CHECK(C3dGuards_GetSoundSkipCountForTest() == 13UL);
+
+    // 3) Valid IXAudio2SourceVoice direct vtable dispatch (mockOrig == nullptr) + loop div-by-zero & Stop race guard
+    const uintptr_t validVoiceAddr = reinterpret_cast<uintptr_t>(voiceObj);
+    const uintptr_t validBufAddr = reinterpret_cast<uintptr_t>(xaudioBuf);
+    const uintptr_t validEmitterAddr = reinterpret_cast<uintptr_t>(emitterBuf);
+    memcpy(sound3d + C3D_SOUND_VOICE_PTR_OFF, &validVoiceAddr, sizeof(validVoiceAddr));
+    memcpy(sound3d + C3D_SOUND_BUFFER_PTR_OFF, &validBufAddr, sizeof(validBufAddr));
+    memcpy(sound3d + C3D_SOUND3D_EMITTER_PTR_OFF, &validEmitterAddr, sizeof(validEmitterAddr));
+    *reinterpret_cast<float*>(sound3d + C3D_SOUND3D_VOL_FACTOR_OFF) = 0.8f;
+    *reinterpret_cast<float*>(sound3d + C3D_SOUND3D_VOLUME_OFF) = 1.0f;
+    *reinterpret_cast<float*>(sound3d + C3D_SOUND3D_GLOBAL_VOL_OFF) = 0.5f;
+
+    g_v1827VoiceCtx.queuedBuffers = 2u;
+    TEST_CHECK(C3dGuards_InvokeSound3dIsPlayingForTest(sound3d, nullptr));
+    g_v1827VoiceCtx.queuedBuffers = 0u;
+    TEST_CHECK(!C3dGuards_InvokeSound3dIsPlayingForTest(sound3d, nullptr));
+    TEST_CHECK(g_v1827VoiceCtx.getStateCalls == 2);
+
+    C3dGuards_InvokeSound3dSetVolumeForTest(sound3d, 0.5f, nullptr);
+    TEST_CHECK(g_v1827VoiceCtx.setVolCalls == 1);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(sound3d + C3D_SOUND3D_VOLUME_OFF), 0.5f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1827VoiceCtx.lastVolume, 0.5f * 0.5f * 0.8f, 1e-6f);
+
+    // Loop play with AudioBytes < 512 ((audioBytes >> 9) == 0) must be blocked before integer divide-by-zero
+    const uint32_t tinyLoopBytes = 256u;
+    memcpy(xaudioBuf + 4u, &tinyLoopBytes, sizeof(tinyLoopBytes));
+    C3dGuards_InvokeSound3dPlayForTest(sound3d, true, &MockSoundPlayOrig);
+    TEST_CHECK(g_v1827VoiceCtx.playOrigCalls == 0);
+    memcpy(xaudioBuf + 4u, &validAudioBytes, sizeof(validAudioBytes));
+    C3dGuards_InvokeSound3dPlayForTest(sound3d, true, &MockSoundPlayOrig);
+    TEST_CHECK(g_v1827VoiceCtx.playOrigCalls == 1);
+
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, vec3Valid, vec3Valid, vec3Valid, vec3Valid, 15.0f, &MockSound3dRefreshOrig);
+    TEST_CHECK(g_v1827VoiceCtx.refreshOrigCalls == 1);
+
+    // Concurrent destruction during Stop(): if Stop() zeroes [sound+0], FlushSourceBuffers MUST NOT fire on null
+    g_v1827VoiceCtx.clearSoundVoiceOnStop = sound3d;
+    C3dGuards_InvokeSound3dStopForTest(sound3d, nullptr);
+    g_v1827VoiceCtx.clearSoundVoiceOnStop = nullptr;
+    TEST_CHECK(g_v1827VoiceCtx.stopCalls == 1 && g_v1827VoiceCtx.flushCalls == 0);
+
+    // Sound2D valid SetFreq + Stop + Flush
+    memcpy(sound2d + C3D_SOUND_VOICE_PTR_OFF, &validVoiceAddr, sizeof(validVoiceAddr));
+    memcpy(sound2d + C3D_SOUND_BUFFER_PTR_OFF, &validBufAddr, sizeof(validBufAddr));
+    sound2d[C3D_SOUND2D_INIT_FLAG_OFF] = 1u;
+    C3dGuards_InvokeSound2dSetFreqForTest(sound2d, 1.35f, nullptr);
+    TEST_CHECK(g_v1827VoiceCtx.setFreqCalls == 1);
+    TEST_CHECK_NEAR(g_v1827VoiceCtx.lastFreq, 1.35f, 1e-6f);
+    C3dGuards_InvokeSound2dStopForTest(sound2d, nullptr);
+    TEST_CHECK(g_v1827VoiceCtx.stopCalls == 2 && g_v1827VoiceCtx.flushCalls == 1);
+    TEST_CHECK(DiagLog_GetSafeSehDepthForTest() == 0);
+
+    C3dGuards_ResetCountersForTest();
+    return true;
+}
+
+static bool SubTest_V1827_CleanShutdownMarkerAndPureDesyncPrevCrashFilter()
+{
+    std::filesystem::path root = std::filesystem::path(g_mockBaseDir) / "v1827_prev_crash";
+    std::filesystem::path gameDir = root / "game";
+    std::filesystem::path baseDir = root / "loader";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(gameDir, ec);
+    std::filesystem::create_directories(baseDir, ec);
+
+    // 1) DiagLog_WriteCleanShutdownMarker writes marker once and is idempotent across repeated detach/atexit calls
+    std::filesystem::path liveDiagPath = gameDir / "RepublicMP_Diagnostics.log";
+    DiagLog_ResetCrashStateForTest();
+    TEST_CHECK(DiagLog_OpenTestFileForTest(liveDiagPath.string().c_str()));
+    DiagLog_Printf("STATE", "Session: State=HOST_IN_GAME | WorldLoaded=1");
+    DiagLog_WriteCleanShutdownMarker();
+    DiagLog_WriteCleanShutdownMarker();
+    DiagLog_CloseTestFileForTest();
+
+    std::vector<unsigned char> liveBytes;
+    DiagLog_ReadFileTail(liveDiagPath.string().c_str(), 16384u, liveBytes);
+    std::string liveText(reinterpret_cast<const char*>(liveBytes.data()), liveBytes.size());
+    const std::string kShutdownNeedle = "=== RepublicMP Diagnostics Shutting Down ===";
+    const size_t firstShutdown = liveText.find(kShutdownNeedle);
+    TEST_CHECK(firstShutdown != std::string::npos);
+    TEST_CHECK(liveText.find(kShutdownNeedle, firstShutdown + kShutdownNeedle.size()) == std::string::npos);
+
+    // 2) State=HOST_IN_GAME + clean shutdown marker in RepublicMP_Diagnostics.prev.log -> 0 prev-crash flags
+    std::filesystem::path prevDiagPath = gameDir / "RepublicMP_Diagnostics.prev.log";
+    std::filesystem::path prevLoaderPath = baseDir / "tesmioloader.prev.log";
+    std::filesystem::copy_file(liveDiagPath, prevDiagPath, std::filesystem::copy_options::overwrite_existing, ec);
+    TEST_CHECK(DiagLog_DetectPrevCrashFlagsForDir(gameDir.string().c_str(), baseDir.string().c_str()) == 0u);
+
+    // 3) State=HOST_IN_GAME WITHOUT diag shutdown marker, BUT tesmioloader.prev.log has "--- shutdown:" without crash -> 0 flags
+    WriteTextFileV1827(prevDiagPath,
+        "[2026-12-13 20:00:00.100] [T:100] [STATE   ] Session: State=HOST_IN_GAME | WorldLoaded=1\r\n");
+    WriteTextFileV1827(prevLoaderPath,
+        "tesmioloader started\r\n"
+        "--- shutdown: unpatching hooks cleanly ---\r\n");
+    TEST_CHECK(DiagLog_DetectPrevCrashFlagsForDir(gameDir.string().c_str(), baseDir.string().c_str()) == 0u);
+    TEST_CHECK(CrashUpload_ResolvePendingPrevCrashFlags(gameDir.string().c_str(), baseDir.string().c_str()) == 0u);
+
+    // 4) State=HOST_IN_GAME WITHOUT diag shutdown marker AND tesmioloader.prev.log lacks "--- shutdown:" -> genuine abnormal exit detected!
+    WriteTextFileV1827(prevLoaderPath, "tesmioloader started\r\n");
+    const unsigned int abnormalFlags = DiagLog_DetectPrevCrashFlagsForDir(gameDir.string().c_str(), baseDir.string().c_str());
+    TEST_CHECK((abnormalFlags & DIAG_PREV_CRASH_DIAG_PREV) != 0u);
+    TEST_CHECK((CrashUpload_ResolvePendingPrevCrashFlags(gameDir.string().c_str(), baseDir.string().c_str()) &
+                DIAG_PREV_CRASH_DIAG_PREV) != 0u);
+
+    // 5) Pure-DESYNC prior session (clean exit, no crash): excluded from CrashUpload PREV_CRASH, but shared once with peer!
+    std::filesystem::remove(gameDir / "RepublicMP_UploadedCrashes.txt", ec);
+    std::filesystem::remove(gameDir / "RepublicMP_PrevCrashSent.marker", ec);
+    WriteTextFileV1827(prevDiagPath,
+        "[2026-12-13 20:15:00.000] [T:100] [SYNC_CHK] DESYNC - tick 120 citizens/buildings mismatch\r\n"
+        "[2026-12-13 20:15:05.000] [T:100] [STATE   ] Session: State=IDLE | WorldLoaded=0\r\n"
+        "=== RepublicMP Diagnostics Shutting Down ===\r\n");
+    WriteTextFileV1827(prevLoaderPath,
+        "tesmioloader started\r\n"
+        "--- shutdown: unpatching hooks cleanly ---\r\n");
+
+    const unsigned int desyncOnlyFlags = DiagLog_DetectPrevCrashFlagsForDir(gameDir.string().c_str(), baseDir.string().c_str());
+    TEST_CHECK(desyncOnlyFlags == DIAG_PREV_DESYNC_DIAG_PREV);
+    TEST_CHECK((desyncOnlyFlags & DIAG_PREV_CRASH_ONLY_MASK) == 0u);
+    TEST_CHECK(CrashUpload_FilterFreshPrevCrashFlags(gameDir.string().c_str(), baseDir.string().c_str(), desyncOnlyFlags) == 0u);
+    TEST_CHECK(CrashUpload_ResolvePendingPrevCrashFlags(gameDir.string().c_str(), baseDir.string().c_str()) == 0u);
+
+    // Peer log sharing still consumes the fresh prior desync log once and deduplicates the second check
+    TEST_CHECK(DiagLog_ConsumeFreshPrevCrashForPeer(gameDir.string().c_str(), baseDir.string().c_str()));
+    TEST_CHECK(!DiagLog_ConsumeFreshPrevCrashForPeer(gameDir.string().c_str(), baseDir.string().c_str()));
+
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+static bool SubTest_V1827_PostLoadRngWhitelistAndOffCameraVisNormalization()
+{
+    ResetMockWorldMemory();
+    const DWORD selfTid = GetCurrentThreadId();
+    constexpr unsigned kCitizenCtorRngSite = 0x864C29u;
+
+    // 1) Host draws 8,500 waiting-lobby / held-frame / loading-screen RNG values outside IsSharedSimRngWindow,
+    //    then enters tick 1 Early. Client draws 0 lobby values and enters tick 1 Early -> sequences MUST match!
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSeedForTest(0xC0FFEE1234ULL);
+    Determinism_Restart();
+    Determinism_SetSimRngWindowForTest(selfTid, false, false, false, 0UL);
+    TEST_CHECK(!Determinism_IsSharedSimRngWindowForTest());
+    for (int i = 0; i < 8500; ++i) {
+        (void)Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite);
+    }
+    Determinism_SetSimRngWindowForTest(selfTid, true, false, false, 0UL);
+    TEST_CHECK(Determinism_IsSharedSimRngWindowForTest());
+    const int hostTick1Draws[4] = {
+        Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite),
+        Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite),
+        Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite),
+        Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite),
+    };
+
+    // Client: fresh epoch with 0 lobby draws
+    Determinism_SetSeedForTest(0xC0FFEE1234ULL);
+    Determinism_Restart();
+    Determinism_SetSimRngWindowForTest(selfTid, true, false, false, 0UL);
+    for (int i = 0; i < 4; ++i) {
+        const int cliDraw = Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite);
+        TEST_CHECK(cliDraw == hostTick1Draws[i]);
+    }
+
+    // CommandBoundary and Filling worker thread (workerPhase + matching fillingWorkerTid) use shared stream,
+    // whereas a non-sim / non-filling thread uses private stream and never shifts t_sites.
+    Determinism_SetSeedForTest(0xABCD9876ULL);
+    Determinism_Restart();
+    Determinism_SetSimRngWindowForTest(selfTid + 999UL, false, false, true, selfTid + 888UL);
+    TEST_CHECK(!Determinism_IsSharedSimRngWindowForTest());
+    for (int i = 0; i < 64; ++i) {
+        (void)Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite);
+    }
+    Determinism_SetSimRngWindowForTest(selfTid + 999UL, false, false, true, selfTid);
+    TEST_CHECK(Determinism_IsSharedSimRngWindowForTest());
+    const int fillingFirstDraw = Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite);
+
+    Determinism_SetSeedForTest(0xABCD9876ULL);
+    Determinism_Restart();
+    Determinism_SetSimRngWindowForTest(selfTid, false, true, false, 0UL);
+    TEST_CHECK(Determinism_IsSharedSimRngWindowForTest());
+    const int cmdBoundaryFirstDraw = Determinism_RuntimeSiteRandForTest(kCitizenCtorRngSite);
+    TEST_CHECK(fillingFirstDraw == cmdBoundaryFirstDraw);
+
+    // 2) Post-LoadWorld reset & normalization: resets RNG epoch, static target caches (0x9E039D/3C0/3C8),
+    //    and normalizes building (+0x115A/+0x115C) & vehicle (+0x1418/+0x141C) visibility to off-camera (0 / 100000.0f).
+    const long epochBefore = Determinism_GetEpochForTest();
+    g_mockExeBuffer[STATIC_TARGET_CACHE_SIDE_RVA] = 1u;
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + STATIC_TARGET_CACHE_PTR_RVA) = 0xDEADBEEF1234ULL;
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + STATIC_TARGET_CACHE_IDX_RVA) = 42ULL;
+
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> veh(VEHICLE_STRUCT_BYTES, 0u);
+    bld[0x115Au] = 1u;
+    *reinterpret_cast<float*>(bld.data() + 0x115Cu) = 10.0f;
+    veh[VEH_RENDER_VISIBLE_OFFSET] = 1u;
+    *reinterpret_cast<float*>(veh.data() + VEH_RENDER_DISTANCE_OFFSET) = 35.0f;
+    std::vector<BYTE*> bldVec = { bld.data() };
+    std::vector<BYTE*> vehVec = { veh.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_THIS_RVA + WORLD_BUILDINGS_OFFSET, bldVec);
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_THIS_RVA + WORLD_VEHICLES_OFFSET, vehVec);
+
+    Determinism_ResetPostLoadStateForTest(g_mockExeBuffer);
+    SimPatches_NormalizeWorldAfterLoad(g_mockExeBuffer);
+
+    TEST_CHECK(Determinism_GetEpochForTest() > epochBefore);
+    TEST_CHECK(g_mockExeBuffer[STATIC_TARGET_CACHE_SIDE_RVA] == 0u);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(g_mockExeBuffer + STATIC_TARGET_CACHE_PTR_RVA) == 0ULL);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(g_mockExeBuffer + STATIC_TARGET_CACHE_IDX_RVA) == 0ULL);
+    TEST_CHECK(bld[0x115Au] == 0u);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bld.data() + 0x115Cu), 100000.0f, 1e-2f);
+    TEST_CHECK(veh[VEH_RENDER_VISIBLE_OFFSET] == 0u);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(veh.data() + VEH_RENDER_DISTANCE_OFFSET), 100000.0f, 1e-2f);
+
+    // 3) 0x2F2F35 21B byte patch registered + SimPatches_RunBuildingRenderPassWithSimLockForTest off-camera restore
+    unsigned char patchSz = 0u;
+    TEST_CHECK(SimPatches_HasBytePatchForTest(BLD_INIT_VIS_PATCH_RVA, &patchSz));
+    TEST_CHECK(patchSz == 21u);
+
+    VisibleKept kept = { bld.data(), 1u, 10.0f };
+    SimPatches_RunBuildingRenderPassWithSimLockForTest(
+        &kept, 1u, true,
+        [](void* ctx) {
+            BYTE* b = static_cast<BYTE*>(ctx);
+            b[0x115Au] = 1u;
+            *reinterpret_cast<float*>(b + 0x115Cu) = 220.0f;
+        },
+        bld.data());
+    TEST_CHECK(bld[0x115Au] == 0u);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bld.data() + 0x115Cu), 100000.0f, 1e-2f);
+
+    Determinism_SetSimRngWindowForTest(0UL, false, false, false, 0UL);
+    Determinism_SetActiveForTest(false);
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_AudioUafAndPrevCrashCleanShutdown()
+{
+    printf("    [V1827-A1: C3D_SOUND3D & C3D_SOUND2D Worker-Thread Voice UAF Guards] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1827_C3dSoundVoiceUafGuards()) return false;
+
+    printf("    [V1827-A2: Clean-Shutdown Marker, tesmioloader.prev.log Check & Pure-DESYNC PREV_CRASH Filter] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1827_CleanShutdownMarkerAndPureDesyncPrevCrashFilter()) return false;
+
+    printf("    [V1827-A3: Post-LoadWorld RNG Reset, Whitelist SiteRand Isolation & Off-Camera Visibility] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1827_PostLoadRngWhitelistAndOffCameraVisNormalization()) return false;
+
+    // Exercise SmokeProbe_SampleTerrainGrid & SmokeProbe_ComputeTerrainGridMaxDelta behavioral invariants
+    static float s_mockGridBump = 0.0f;
+    auto mockTerrSampler = +[](float x, float z, float* outY) -> bool {
+        if (!outY) return false;
+        const float rSq = x * x + z * z;
+        *outY = 18.0f + ((rSq <= 36.0f) ? s_mockGridBump : 0.0f);
+        return true;
+    };
+    s_mockGridBump = 0.0f;
+    SmokeTerrainGridSample gBefore = {};
+    TEST_CHECK(SmokeProbe_SampleTerrainGrid(0.0f, 0.0f, 4.0f, &gBefore, mockTerrSampler));
+    TEST_CHECK(gBefore.validCount == 25);
+    TEST_CHECK_NEAR(gBefore.centerH, 18.0f, 1e-5f);
+    TEST_CHECK(SmokeProbe_ComputeTerrainGridMaxDelta(gBefore, gBefore, nullptr) == 0.0f);
+
+    s_mockGridBump = 1.25f;
+    SmokeTerrainGridSample gAfter = {};
+    TEST_CHECK(SmokeProbe_SampleTerrainGrid(0.0f, 0.0f, 4.0f, &gAfter, mockTerrSampler));
+    int changedPts = 0;
+    const float maxD = SmokeProbe_ComputeTerrainGridMaxDelta(gBefore, gAfter, &changedPts);
+    TEST_CHECK_NEAR(maxD, 1.25f, 1e-5f);
+    TEST_CHECK(changedPts >= 5);
+    TEST_CHECK(gAfter.hashQ != gBefore.hashQ);
+    TEST_CHECK(!SmokeProbe_SampleTerrainGrid(std::numeric_limits<float>::quiet_NaN(), 0.0f, 4.0f, &gAfter, mockTerrSampler));
+
+    return true;
+}

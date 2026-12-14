@@ -67,6 +67,17 @@ void SimPatches_BeforeEarly(__int64 world);
 // Main thread, right after Early.
 void SimPatches_AfterEarly();
 
+// Serializes HookedBuildingRenderPass (+0x115A/+0x115C temporary render-thread
+// camera visibility writes) against Early (o_simStep) on g_simThread.
+void SimPatches_AcquireBuildingVisSimLock(void);
+void SimPatches_ReleaseBuildingVisSimLock(void);
+
+// Post-LoadWorld deterministic world normalization before tick 1:
+// resets building (+0x115A/+0x115C) and vehicle (+0x1418/+0x141C) visibility
+// flags/distances to off-camera invariants (0 / 100000.0f) and recounts
+// world+0xC7C0 (Population) immediately after LoadWorld completes.
+void SimPatches_NormalizeWorldAfterLoad(unsigned char* exeBase = nullptr);
+
 // For the probe log: the last population count written (-1 = never).
 int SimPatches_LastPopulation();
 
@@ -86,6 +97,10 @@ struct VisibleKept {
 void RestoreVisibleKeptSafe(VisibleKept* kept, size_t keptCount);
 void SimPatches_TestBuildingRenderPassRestore(
     VisibleKept* kept, size_t keptCount, void (*passBody)(void*), void* ctx, bool* outInPassAfter);
+void SimPatches_RunBuildingRenderPassWithSimLockForTest(
+    VisibleKept* kept, size_t keptCount, bool enforceOffCameraRestore,
+    void (*passBody)(void*), void* ctx);
+bool SimPatches_HasBytePatchForTest(unsigned int rva, unsigned char* outSize = nullptr);
 
 void SimPatches_TestC3dSaveOriginalValues(void* material);
 void SimPatches_TestC3dChangeValuesTo(void* material, const float color[4]);

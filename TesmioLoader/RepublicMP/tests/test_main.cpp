@@ -226,6 +226,9 @@ int main()
         { "Perf_TwoStatesOverlayCacheAndZeroVirtualQuery (81pt BorderCache, CountLimitCache, VQ==0 Mode=1, Minimized Ticks)", &Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery },
         { "V1824_FiveCrashFixes (WaveReadMMIO, RenderBMF, LoadingQuiesce, OpenWinReplay, SiteOfficeScrub, WorkshopUAF)", &Test_V1824_FiveCrashFixes },
         { "V1825_Wave2Part1Fixes (Mode0ResearchIso, CityDelRetAndWnd, VehWndClear, LineAcceptGate, FactoryDirGate)", &Test_V1825_Wave2Part1Fixes },
+        { "V1827_AudioUafPrevCrashAndPostLoadRngVis (C3D_SOUND3D/2D Voice UAF, CleanShutdown & Desync PrevFilter, Whitelist SiteRand & OffCam Vis)", &Test_AudioUafAndPrevCrashCleanShutdown },
+        { "V1827_TerraformingBrushAndSecondRoadParity (PressOrder, StepLatch, Level2Lock, ExcavatorRelease, DemolishGround, FoliageResnap, SecondRoad)", &Test_TerraformingBrushAndSecondRoadPlacementParity },
+        { "V1827_LargeMapSoftSyncAndMode1DepotPurchase (1721-Bld Adaptive Sweep/Cadence Convergence, Mode=1 ID-Owned CO/Depot Purchase)", &Test_LargeMapSoftSyncHealAndMode1DepotPurchase },
     };
 
     for (const auto& tc : kTests) {

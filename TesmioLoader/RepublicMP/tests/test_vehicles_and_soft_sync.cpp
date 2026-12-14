@@ -4302,3 +4302,134 @@ bool Test_Perf_SoftSyncScratchMissMapAndResCache()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Suite V1827-C: Large-Map (1721+ Buildings) Adaptive SoftSync Convergence &
+// Mode=1 (TwoStates) ID-Owned CO/Depot Vehicle Purchase Ownership
+// ---------------------------------------------------------------------------
+
+namespace {
+
+static bool SubTest_V1827_LargeMap1721SoftSyncAdaptiveConvergence()
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1) Adaptive periodic cadence, immediate perTick batch scaling (>105 batches), and bld_heal sample cap
+    TEST_CHECK(VehicleSoftSync_ComputePeriodicIntervalTicksForTest(128u) == 180u);
+    TEST_CHECK(VehicleSoftSync_ComputePeriodicIntervalTicksForTest(256u) == 180u);
+    TEST_CHECK(VehicleSoftSync_ComputePeriodicIntervalTicksForTest(1721u) == 26u);
+    TEST_CHECK(VehicleSoftSync_ComputePeriodicIntervalTicksForTest(6000u) == 15u);
+
+    TEST_CHECK(VehicleSoftSync_ComputeImmediateBatchesPerTickForTest(532u, 0u, 0u) == 3);
+    const int perTick1721 = VehicleSoftSync_ComputeImmediateBatchesPerTickForTest(1721u, 18u, 120u);
+    TEST_CHECK(perTick1721 >= 5 && perTick1721 <= 10);
+
+    // Preserve backward-compatible 5u cap up to 1665 buildings, scale above 1665
+    TEST_CHECK(VehicleSoftSync_ComputeBldHealSampleCapForTest(1665u) == 5u);
+    TEST_CHECK(VehicleSoftSync_ComputeBldHealSampleCapForTest(2400u) > 5u);
+
+    // 2) Full 1721-building loopback sweep convergence within <= 22 ticks (< 60-tick StateHash strike window!)
+    constexpr size_t kLargeBlds = 1721u;
+    std::vector<BYTE> pool1721(kLargeBlds * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> ptrs1721(kLargeBlds, nullptr);
+    for (size_t i = 0; i < kLargeBlds; ++i) {
+        BYTE* b = pool1721.data() + i * BUILDING_STRUCT_BYTES;
+        *reinterpret_cast<int*>(b) = static_cast<int>(10000u + i);
+        *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 10.0f + static_cast<float>(i % 97u);
+        if (i >= 1700u) {
+            *reinterpret_cast<float*>(b + BLD_UTILIZATION_RATIO_OFFSET) = 0.85f;
+        }
+        ptrs1721[i] = b;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, ptrs1721);
+    *reinterpret_cast<BYTE***>(world + WORLD_CONSTRUCTIONS_OFFSET) = nullptr;
+    *reinterpret_cast<BYTE***>(world + WORLD_CONSTRUCTIONS_OFFSET + 8u) = nullptr;
+    *reinterpret_cast<BYTE***>(world + WORLD_VEHICLES_OFFSET) = nullptr;
+    *reinterpret_cast<BYTE***>(world + WORLD_VEHICLES_OFFSET + 8u) = nullptr;
+
+    std::vector<std::vector<BYTE>> sweep1721Pkts;
+    VehicleSoftSyncDiagStats sweep1721Stats = {};
+    TEST_CHECK(CaptureImmediateSoftSyncPacketsOverLoopback(60ULL, 22ULL, sweep1721Pkts, &sweep1721Stats, true));
+    TEST_CHECK(sweep1721Stats.sweepsCompleted >= 1ULL);
+    TEST_CHECK(sweep1721Stats.lastSweepPerTick >= 5);
+    TEST_CHECK(sweep1721Stats.lastSweepTicks <= 20);
+    TEST_CHECK(sweep1721Pkts.size() >= 108u);
+    for (const auto& p : sweep1721Pkts) {
+        TEST_CHECK(!p.empty() && p.size() <= LS_MAX_PAYLOAD);
+    }
+
+    // Mutate Client buildings across head, middle, and tail (indices 1700..1720) to drifted values,
+    // then apply all captured sweep packets and verify 100% convergence!
+    for (size_t i = 0; i < kLargeBlds; ++i) {
+        *reinterpret_cast<float*>(ptrs1721[i] + BLD_PRODUCED_OFFSET) = 0.0f;
+        *reinterpret_cast<float*>(ptrs1721[i] + BLD_UTILIZATION_RATIO_OFFSET) = 0.0f;
+    }
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, ptrs1721);
+    for (const auto& p : sweep1721Pkts) {
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(p.data(), p.size()));
+    }
+    for (size_t i = 0; i < kLargeBlds; ++i) {
+        const float expectedProd = 10.0f + static_cast<float>(i % 97u);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(ptrs1721[i] + BLD_PRODUCED_OFFSET), expectedProd, 1e-4f);
+        if (i >= 1700u) {
+            TEST_CHECK_NEAR(*reinterpret_cast<const float*>(ptrs1721[i] + BLD_UTILIZATION_RATIO_OFFSET), 0.85f, 1e-4f);
+        }
+    }
+
+    VehicleSoftSync_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1827_Mode1DepotCoPurchaseOwnerAndSpawnRegistration()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    const double initRub[2] = { 500000.0, 500000.0 };
+    const double initUsd[2] = { 500000.0, 500000.0 };
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 0.0f, false, initRub, initUsd); // Mode=1: State 1 (x < 0), State 2 (x > 0)
+
+    // 1) ID-registered CO/Depot (bldId = 73 owned by State 2) whose coordinates lie near border / negative X:
+    //    Purchase_ResolveDepotOwnerForTest(73, x, z) MUST pass depotId (not posKey) so ID ownership wins!
+    TwoStates_RegisterBuildingOwner(73, 2);
+    TEST_CHECK(Purchase_ResolveDepotOwnerForTest(73, -15.0f, 120.0f) == 2);
+    // Unregistered building falls back cleanly to territory X coordinate
+    TEST_CHECK(Purchase_ResolveDepotOwnerForTest(99991, -400.0f, 120.0f) == 1);
+    TEST_CHECK(Purchase_ResolveDepotOwnerForTest(99992, 400.0f, 120.0f) == 2);
+
+    // 2) Newly purchased non-factory vehicle & trailer immediately inherit command owner before border routing
+    std::vector<BYTE> newVeh(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> newTrailer(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(newVeh.data() + VEH_ID_OFFSET) = 4401;
+    *reinterpret_cast<int*>(newTrailer.data() + VEH_ID_OFFSET) = 4402;
+
+    TwoStates_BeginCommand(2);
+    Purchase_RegisterSpawnedVehicleOwnerForTest(newVeh.data());
+    Purchase_RegisterSpawnedVehicleOwnerForTest(newTrailer.data());
+    TwoStates_EndCommand(2);
+
+    TEST_CHECK(TwoStates_GetVehicleOwner(4401, newVeh.data()) == 2);
+    TEST_CHECK(TwoStates_GetVehicleOwner(4402, newTrailer.data()) == 2);
+
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_LargeMapSoftSyncHealAndMode1DepotPurchase()
+{
+    printf("    [V1827-C1: Large-Map 1721-Building Adaptive SoftSync Cadence & <=20-Tick Sweep Convergence] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1827_LargeMap1721SoftSyncAdaptiveConvergence()) return false;
+
+    printf("    [V1827-C2: Mode=1 ID-Owned CO/Depot Purchase Ownership & Spawned Vehicle Owner Registration] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1827_Mode1DepotCoPurchaseOwnerAndSpawnRegistration()) return false;
+
+    return true;
+}

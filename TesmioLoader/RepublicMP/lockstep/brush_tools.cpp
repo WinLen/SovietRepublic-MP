@@ -4,17 +4,20 @@
 #include "brush_tools.h"
 #include "commands.h"
 #include "world_refs.h"
+#include "../core/engine_rva.h"
+#include "../core/safe_mem.h"
 #include "../determinism/sim_patches.h"
 #include "../session/two_states.h"
 #include "../session/save_sync.h"
 #include "../ui/native_menu.h"
 #include "../ui/lang.h"
+#include "../world_sync/terrain/terrain_hook.h"
 #include <limits.h>
+#include <math.h>
 #include <string.h>
 
 typedef unsigned __int64 U64;
 
-#define WORLD_RVA 0xA1EF20
 #define TIMER_RVA 0xA1EEF0      // the game timer the tools' PowerTime reads (16 bytes)
 #define DOWN_RVA 0xA9EF50
 #define PRESS_RVA 0xA9EF51
@@ -191,23 +194,66 @@ bool BrushTools_ApplyLedger(const void* data, size_t size)
     return true;
 }
 
-#define CLEAR_TREES_RVA 0x3CD180
-#define PAINT_GROUND_RVA 0x432AB0
 #define DEMOLISH_TREES_SITE_RVA 0x3CCF16
 #define DEMOLISH_PAINT_SITE_RVA 0x3CCF72
 #define KIND_DEMOLISH_GROUND 4
 
-typedef void (*ClearTreesFn)(U64 world, const float* pos, float radius, unsigned char a4, unsigned char a5);
-typedef void (*PaintGroundFn)(U64 terrainPaint, U64 a2, const float* pos, float radius, float a5, unsigned char a6);
+#define BRUSH_PAD_VALID          0x01u
+#define BRUSH_PAD_AUTOPAY_RUB    0x02u
+#define BRUSH_PAD_AUTOPAY_USD    0x04u
+#define BRUSH_PAD_FREE_LANDSCAPE 0x08u
 
-static void RelayDemolishTreesGround(U64 world, const float* pos, float radius, unsigned char a4, unsigned char a5)
+static const unsigned char kReleaseExcavatorsPrologue[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x81, 0x78, 0xD3, 0x00
+};
+static const unsigned char kClearTreesPrologue[16] = {
+    0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x48, 0x89, 0x48, 0x08, 0x55, 0x48, 0x8D, 0x68, 0xE8
+};
+static const unsigned char kPaintGroundPrologue[16] = {
+    0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x10, 0x57, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00, 0x83
+};
+
+typedef void (*ClearTreesFn)(U64 world, const float* pos, float radius, unsigned char flag);
+typedef void (*PaintGroundFn)(U64 world, const float* pos, int channel, float innerRadius,
+                              float outerRadius, int alpha, float density, float scale);
+typedef void (*ReleaseExcavatorsFn)(U64 world);
+
+static bool HasBorrowedExcavatorsRaw(const BYTE* w)
+{
+    if (!w) return false;
+    const U64 ptsBeg = *(const U64*)(w + WORLD_EXCAV_POINTS_BEGIN_OFFSET);
+    const U64 ptsEnd = *(const U64*)(w + WORLD_EXCAV_POINTS_END_OFFSET);
+    const U64 excBeg = *(const U64*)(w + WORLD_BORROWED_EXCAV_BEGIN_OFF);
+    const U64 excEnd = *(const U64*)(w + WORLD_BORROWED_EXCAV_END_OFF);
+    return excBeg != excEnd || ptsBeg != ptsEnd ||
+           *(const int*)(w + SETTING338_OFFSET) != 0 ||
+           *(const float*)(w + SETTING374_OFFSET) != 0.0f;
+}
+
+static void ReleaseBorrowedExcavatorsRaw(BYTE* w)
+{
+    if (!w || !HasBorrowedExcavatorsRaw(w)) return;
+    if (!TerrainHook_IsCallableEngineRva(RELEASE_EXCAVATORS_RVA, kReleaseExcavatorsPrologue)) return;
+    ((ReleaseExcavatorsFn)(g_exeBase + RELEASE_EXCAVATORS_RVA))((U64)w);
+}
+
+void BrushTools_ReleaseBorrowedExcavators()
+{
+    if (!g_exeBase) return;
+    __try {
+        ReleaseBorrowedExcavatorsRaw(World());
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void RelayDemolishTreesGround(U64 world, const float* pos, float radius, unsigned char flag)
 {
     if (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded())) {
         SaveSync_NotifyWaitingLobbyActionBlocked();
         return;
     }
     if (!Commands_TakeLocal()) {
-        ((ClearTreesFn)(g_exeBase + CLEAR_TREES_RVA))(world, pos, radius, a4, a5);
+        ((ClearTreesFn)(g_exeBase + CLEAR_GROUND_OBJECTS_RVA))(world, pos, radius, flag);
         return;
     }
     __try {
@@ -222,13 +268,15 @@ static void RelayDemolishTreesGround(U64 world, const float* pos, float radius, 
     }
 }
 
-static void RelayDemolishPaintGround(U64 terrainPaint, U64 a2, const float* pos, float radius, float a5, unsigned char a6)
+static void RelayDemolishPaintGround(U64 world, const float* pos, int channel, float innerRadius,
+                                     float outerRadius, int alpha, float density, float scale)
 {
     if (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded())) {
         return;
     }
     if (!Commands_TakeLocal()) {
-        ((PaintGroundFn)(g_exeBase + PAINT_GROUND_RVA))(terrainPaint, a2, pos, radius, a5, a6);
+        ((PaintGroundFn)(g_exeBase + PAINT_GROUND_RVA))(world, pos, channel, innerRadius,
+                                                         outerRadius, alpha, density, scale);
     }
 }
 
@@ -288,7 +336,7 @@ bool BrushTools_Install()
         FlushInstructionCache(GetCurrentProcess(), at, 5);
     }
     const unsigned int kDemGroundSites[2][2] = {
-        { DEMOLISH_TREES_SITE_RVA, CLEAR_TREES_RVA },
+        { DEMOLISH_TREES_SITE_RVA, CLEAR_GROUND_OBJECTS_RVA },
         { DEMOLISH_PAINT_SITE_RVA, PAINT_GROUND_RVA }
     };
     for (int d = 0; d < 2; d++) {
@@ -323,6 +371,7 @@ bool BrushTools_Install()
         FlushInstructionCache(GetCurrentProcess(), at, 6);
     }
     g_inputsRelayed = true;
+    g_ready[0] = -1;
     return true;
 }
 
@@ -420,6 +469,10 @@ static bool g_deferredStepPress[KINDS] = {};
 void BrushTools_ResetStepPressForTest()
 {
     memset(g_deferredStepPress, 0, sizeof(g_deferredStepPress));
+    g_stroke = {};
+    g_lastSampleTime = 0;
+    g_lastSamplePos[0] = -1e9f;
+    g_lastSamplePos[1] = -1e9f;
 }
 
 void BrushTools_SetTestTimeMs(unsigned long long t)
@@ -427,9 +480,41 @@ void BrushTools_SetTestTimeMs(unsigned long long t)
     g_testCurrentTimeMs = t;
 }
 
+static bool AnyDeferredStepPress()
+{
+    for (int i = 0; i < KINDS; ++i) {
+        if (g_deferredStepPress[i]) return true;
+    }
+    return false;
+}
+
+static void ClearActiveLocalStroke()
+{
+    g_stroke.active = false;
+    g_lastSampleTime = 0;
+    g_lastSamplePos[0] = -1e9f;
+    g_lastSamplePos[1] = -1e9f;
+}
+
+float BrushTools_GetLockedTargetForTest()
+{
+    return g_stroke.target;
+}
+
 bool BrushTools_IsActive()
 {
-    return g_stroke.active;
+    if (!g_stroke.active) return false;
+    if (g_exeBase) {
+        const BYTE down = g_exeBase[DOWN_RVA];
+        const BYTE press = g_exeBase[PRESS_RVA];
+        U64 selected = 0;
+        const bool selOk = SafeReadPod(World() + SELECTED_OFFSET, &selected);
+        if ((down == 0 && press == 0 && !AnyDeferredStepPress()) || (selOk && selected == 0)) {
+            ClearActiveLocalStroke();
+            return false;
+        }
+    }
+    return true;
 }
 
 static ULONGLONG BrushCurrentTimeMs()
@@ -456,14 +541,23 @@ static bool Sample(int kind, U64 world, int mode, BrushMsg& m, BYTE down, BYTE p
         m.record = RecordPlace(*(U64*)(w + SELECTED_OFFSET), m.name);
         if (m.record < 0) return false;
         ReadSample(w, m.sample);
-        m.sample.pad[0] = (unsigned char)(1u | (*(int*)(w + 0xB20) != 0 ? 2u : 0u) | (*(int*)(w + 0xB24) != 0 ? 4u : 0u));
+        m.sample.pad[0] = (unsigned char)(BRUSH_PAD_VALID |
+                                          (*(int*)(w + 0xB20) != 0 ? BRUSH_PAD_AUTOPAY_RUB : 0u) |
+                                          (*(int*)(w + 0xB24) != 0 ? BRUSH_PAD_AUTOPAY_USD : 0u) |
+                                          (w[WORLD_FREE_LANDSCAPE_OFFSET] != 0 ? BRUSH_PAD_FREE_LANDSCAPE : 0u));
         void* input = g_exeBase + INPUT_RVA;
         if (kind == 0) {
-            m.sample.pressOff = g_getters[0] && g_getters[0](input) ? 1 : 0;
-            m.sample.press = g_getters[1] && g_getters[1](input) ? 1 : 0;
+            // Read GetMouseLeftPress (g_getters[1]) BEFORE GetMouseLeftPressAOff (g_getters[0]),
+            // because GetMouseLeftPressAOff clears [input+0x301] = 0. Also propagate `press`
+            // (which includes g_deferredStepPress latched on a simulation step frame).
+            const bool hwPress = g_getters[1] && g_getters[1](input);
+            const bool hwPressOff = g_getters[0] && g_getters[0](input);
+            m.sample.press = (hwPress || press != 0) ? 1 : 0;
+            m.sample.pressOff = (hwPressOff || (press != 0 && w[0xFF7] == 0)) ? 1 : 0;
         } else if (kind == TREE_KIND) {
             m.sample.press = press ? 1 : 0; // the tree tool reads the byte itself
         }
+        (void)mode;
         (void)down;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -471,8 +565,14 @@ static bool Sample(int kind, U64 world, int mode, BrushMsg& m, BYTE down, BYTE p
     }
 }
 
-static U64 MaskAndInvokeBrushTool(ToolFn tool, U64 world, U64 a2, BYTE* down, BYTE* press)
+static U64 MaskAndInvokeBrushTool(ToolFn tool, U64 world, U64 a2, BYTE* down, BYTE* press,
+                                  bool preserveLockedTarget)
 {
+    BYTE* w = (BYTE*)world;
+    const float lockedTarget = g_stroke.target;
+    if (preserveLockedTarget) {
+        *(float*)(w + TARGET_OFFSET) = lockedTarget;
+    }
     const BYTE keptDown = *down;
     const BYTE keptPress = *press;
     *down = 0;
@@ -480,6 +580,9 @@ static U64 MaskAndInvokeBrushTool(ToolFn tool, U64 world, U64 a2, BYTE* down, BY
     const U64 r = tool(world, a2);
     *down = keptDown;
     *press = keptPress;
+    if (preserveLockedTarget) {
+        *(float*)(w + TARGET_OFFSET) = lockedTarget;
+    }
     return r;
 }
 
@@ -489,14 +592,16 @@ static U64 Run(int kind, U64 world, U64 a2)
     BYTE* w = (BYTE*)world;
     BYTE* down = g_exeBase + DOWN_RVA;
     BYTE* press = g_exeBase + PRESS_RVA;
+    const int mode = kind == 0 ? (int)(unsigned)a2 : 0;
+    const bool sameActiveStroke = g_stroke.active && g_stroke.kind == kind && g_stroke.mode == mode;
     bool menus = w[kMenus[0]] || w[kMenus[1]] || w[kMenus[2]];
     bool acting = *down || (kind == TREE_KIND && *press);
     if (acting && !menus &&
         (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
-        g_stroke.active = false;
+        ClearActiveLocalStroke();
         g_deferredStepPress[kind] = false;
         SaveSync_NotifyWaitingLobbyActionBlocked();
-        return MaskAndInvokeBrushTool(tool, world, a2, down, press);
+        return MaskAndInvokeBrushTool(tool, world, a2, down, press, false);
     }
     if (!Commands_Capturing()) {
         g_deferredStepPress[kind] = false;
@@ -504,7 +609,7 @@ static U64 Run(int kind, U64 world, U64 a2)
         // Simulation step frame: never let local input mutate world state (saplings/terrain) outside lockstep.
         if ((acting || g_deferredStepPress[kind]) && !menus && BrushTools_Ready(kind)) {
             if (*press) g_deferredStepPress[kind] = true;
-            return MaskAndInvokeBrushTool(tool, world, a2, down, press);
+            return MaskAndInvokeBrushTool(tool, world, a2, down, press, sameActiveStroke && !*press);
         }
         return tool(world, a2);
     }
@@ -513,42 +618,44 @@ static U64 Run(int kind, U64 world, U64 a2)
     const bool effectiveActing = acting || deferredPress;
     if (!effectiveActing || menus || !Commands_TakeLocal() || !BrushTools_Ready(kind)) {
         if (!effectiveActing) {
-            g_stroke.active = false; // the stroke ends with the button
-            g_lastSampleTime = 0;
-            g_lastSamplePos[0] = -1e9f;
-            g_lastSamplePos[1] = -1e9f;
+            ClearActiveLocalStroke(); // the stroke ends with the button
         }
         return tool(world, a2);
     }
     const BYTE effectivePress = (*press || deferredPress) ? 1 : 0;
-    int mode = kind == 0 ? (int)(unsigned)a2 : 0;
+    const bool continuingStroke = sameActiveStroke && !effectivePress;
+    if (continuingStroke) {
+        *(float*)(w + TARGET_OFFSET) = g_stroke.target;
+    }
     BrushMsg m;
     bool ok = Sample(kind, world, mode, m, *down, effectivePress);
+    // Another tool or mode: a new stroke.
+    const bool keepLockedTarget = ok && continuingStroke && g_stroke.record == m.record;
     // This PC: the tool with the button hidden (the brush preview; nothing is edited).
-    U64 r = MaskAndInvokeBrushTool(tool, world, a2, down, press);
+    U64 r = MaskAndInvokeBrushTool(tool, world, a2, down, press, keepLockedTarget);
     if (!ok) {
         Logf("republicmp  BRUSH: the selected tool is not a build menu record - nothing is done");
         return r;
     }
     if (!TwoStates_CheckBuildAllowed(m.sample.cursor[0], m.sample.cursor[2], Tr("изменение рельефа/деревьев", "terraforming/planting trees"))) {
-        g_stroke.active = false;
-        g_lastSampleTime = 0;
-        g_lastSamplePos[0] = -1e9f;
-        g_lastSamplePos[1] = -1e9f;
+        ClearActiveLocalStroke();
         return r;
     }
-    // Another tool or mode: a new stroke.
-    if (g_stroke.active && (g_stroke.kind != kind || g_stroke.mode != mode || g_stroke.record != m.record)) g_stroke.active = false;
+    if (g_stroke.active && (g_stroke.kind != kind || g_stroke.mode != mode || g_stroke.record != m.record)) {
+        g_stroke.active = false;
+    }
     bool first = !g_stroke.active;
+    // The level height: taken at the stroke's press (the hidden run computed it from the cursor), then kept
+    // even across throttled frames and step frames where 0x3C7AD0(*down == 0) would overwrite +0xD4F8.
+    if (first || effectivePress) {
+        g_stroke.target = *(float*)(w + TARGET_OFFSET);
+    }
+    *(float*)(w + TARGET_OFFSET) = g_stroke.target;
+    m.sample.target = g_stroke.target;
     ULONGLONG nowMs = BrushCurrentTimeMs();
     if (BrushShouldThrottle(first, effectivePress, m, nowMs)) {
         return r;
     }
-    // The level height: taken at the stroke's press (the hidden run computed it from the cursor), then kept.
-    float now = *(float*)(w + TARGET_OFFSET);
-    if (first || effectivePress) g_stroke.target = now;
-    *(float*)(w + TARGET_OFFSET) = g_stroke.target;
-    m.sample.target = g_stroke.target;
     if (first) {
         g_stroke.active = true;
         g_stroke.serial = ++g_serials;
@@ -608,14 +715,16 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
     BYTE ownMenus[3] = { w[kMenus[0]], w[kMenus[1]], w[kMenus[2]] };
     U64 ownTool = *(U64*)(w + SELECTED_OFFSET);
     int ownRub = *(int*)(w + 0xB20), ownUsd = *(int*)(w + 0xB24);
+    BYTE ownFreeLandscape = w[WORLD_FREE_LANDSCAPE_OFFSET];
     BYTE ownDown = g_exeBase[DOWN_RVA], ownPress = g_exeBase[PRESS_RVA];
     bool ok = true;
     __try {
         for (int i = 0; i < 3; i++) w[kMenus[i]] = 0;
         *(U64*)(w + SELECTED_OFFSET) = record;
-        if ((m.sample.pad[0] & 1u) != 0) {
-            *(int*)(w + 0xB20) = (m.sample.pad[0] & 2u) ? 1 : 0;
-            *(int*)(w + 0xB24) = (m.sample.pad[0] & 4u) ? 1 : 0;
+        if ((m.sample.pad[0] & BRUSH_PAD_VALID) != 0) {
+            *(int*)(w + 0xB20) = (m.sample.pad[0] & BRUSH_PAD_AUTOPAY_RUB) ? 1 : 0;
+            *(int*)(w + 0xB24) = (m.sample.pad[0] & BRUSH_PAD_AUTOPAY_USD) ? 1 : 0;
+            w[WORLD_FREE_LANDSCAPE_OFFSET] = (m.sample.pad[0] & BRUSH_PAD_FREE_LANDSCAPE) ? 1 : 0;
         }
         WriteSample(w, m.sample, state);
         g_exeBase[DOWN_RVA] = 1;
@@ -627,12 +736,18 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
         ((ToolFn)(g_exeBase + kRoutines[m.kind]))((U64)w, (U64)(unsigned)m.mode);
         g_forcedThread = 0;
         ReadState(w, state);
+        if (m.kind == 0) {
+            // Return borrowed CO excavators/bulldozers to their CO immediately after each
+            // boundary replay so veh[0x514] and vehicle positions stay identical on both PCs.
+            ReleaseBorrowedExcavatorsRaw(w);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_forcedThread = 0;
         ok = false;
     }
     g_exeBase[DOWN_RVA] = ownDown;
     g_exeBase[PRESS_RVA] = ownPress;
+    w[WORLD_FREE_LANDSCAPE_OFFSET] = ownFreeLandscape;
     *(int*)(w + 0xB20) = ownRub;
     *(int*)(w + 0xB24) = ownUsd;
     *(U64*)(w + SELECTED_OFFSET) = ownTool;
@@ -649,11 +764,22 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
     memcpy(&m, data, sizeof(m));
     m.name[NAME_BYTES - 1] = 0;
     if (m.kind == KIND_DEMOLISH_GROUND) {
+        if (!isfinite(m.sample.cursor[0]) || !isfinite(m.sample.cursor[1]) || !isfinite(m.sample.cursor[2]) ||
+            !isfinite(m.sample.brush) || m.sample.brush <= 0.0f || m.sample.brush > 512.0f) {
+            return false;
+        }
         U64 world = (U64)World();
+        const bool canClear = TerrainHook_IsCallableEngineRva(CLEAR_GROUND_OBJECTS_RVA, kClearTreesPrologue);
+        const bool canPaint = TerrainHook_IsCallableEngineRva(PAINT_GROUND_RVA, kPaintGroundPrologue);
+        if (!canClear && !canPaint) return false;
         __try {
-            ((ClearTreesFn)(g_exeBase + CLEAR_TREES_RVA))(world, m.sample.cursor, m.sample.brush, 1, 0);
-            U64 tp = *(U64*)(world + 0xF610);
-            if (tp) ((PaintGroundFn)(g_exeBase + PAINT_GROUND_RVA))(tp, 0, m.sample.cursor, 3.0f, 0.0f, 0);
+            if (canClear) {
+                ((ClearTreesFn)(g_exeBase + CLEAR_GROUND_OBJECTS_RVA))(world, m.sample.cursor, m.sample.brush, 0);
+            }
+            if (canPaint) {
+                ((PaintGroundFn)(g_exeBase + PAINT_GROUND_RVA))(world, m.sample.cursor, 2, 0.0f,
+                                                                1.85f, 0xFF, 1.0f, 1.0f);
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
@@ -686,25 +812,25 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
     return ok;
 }
 
-bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3])
+static bool FindTerrainMenuRecord(const BYTE* world, const char* exactName, int* outIdx, char outName[NAME_BYTES])
 {
-    if (!pos || !g_exeBase || !BrushTools_Ready(0) || !Commands_Capturing()) return false;
-    BYTE* world = World();
-    int recIdx = -1;
-    char recName[NAME_BYTES] = {};
+    if (!world || !exactName || !outIdx || !outName) return false;
+    *outIdx = -1;
+    outName[0] = '\0';
     bool found = false;
     __try {
         const U64 beg = *(const U64*)(world + MENU_OFFSET);
         const U64 end = *(const U64*)(world + MENU_OFFSET + 8);
         if (beg && end > beg && ((end - beg) % MENU_STRIDE) == 0u) {
             const int n = (int)((end - beg) / MENU_STRIDE);
+            const size_t prefixLen = strlen(exactName);
             for (int pass = 0; pass < 2 && !found; ++pass) {
                 for (int i = 0; i < n; ++i) {
                     const char* entryName = (const char*)(beg + (size_t)i * MENU_STRIDE);
-                    if ((pass == 0 && strcmp(entryName, "terrain_level") == 0) ||
-                        (pass == 1 && strncmp(entryName, "terrain_level", 13) == 0)) {
-                        recIdx = i;
-                        strncpy_s(recName, entryName, _TRUNCATE);
+                    if ((pass == 0 && strcmp(entryName, exactName) == 0) ||
+                        (pass == 1 && strncmp(entryName, exactName, prefixLen) == 0)) {
+                        *outIdx = i;
+                        strncpy_s(outName, NAME_BYTES, entryName, _TRUNCATE);
                         found = true;
                         break;
                     }
@@ -714,26 +840,53 @@ bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3])
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         found = false;
     }
-    if (!found || recIdx < 0) return false;
+    return found && *outIdx >= 0;
+}
+
+bool BrushTools_SubmitSmokeTerrainStroke(int mode, const float pos[3], float radius,
+                                         float targetHeight, unsigned char payFlags)
+{
+    if (!pos || !g_exeBase || mode < 0 || mode > 4 || !BrushTools_Ready(0) || !Commands_Capturing()) return false;
+    static const char* const kModeNames[5] = {
+        "terrain_raise", "terrain_lower", "terrain_level", "terrain_level2", "terrain_level3"
+    };
+    const BYTE* world = World();
+    int recIdx = -1;
+    char recName[NAME_BYTES] = {};
+    if (!FindTerrainMenuRecord(world, kModeNames[mode], &recIdx, recName) &&
+        !FindTerrainMenuRecord(world, "terrain_level", &recIdx, recName)) {
+        return false;
+    }
 
     BrushMsg m = {};
     m.origin = g_origin;
     m.serial = ++g_serials;
     m.sequence = 0;
     m.kind = 0;
-    m.mode = 2; // level
+    m.mode = mode;
     m.record = recIdx;
     strncpy_s(m.name, recName, _TRUNCATE);
     m.sample.cursor[0] = pos[0];
     m.sample.cursor[1] = pos[1];
     m.sample.cursor[2] = pos[2];
-    m.sample.brush = 10.0f;
-    m.sample.target = pos[1];
+    m.sample.brush = (isfinite(radius) && radius > 0.5f) ? radius : 10.0f;
+    m.sample.target = isfinite(targetHeight) ? targetHeight : pos[1];
     BrushTools_FillFixedTimer(m.sample.timer, 30.0f);
-    m.sample.press = 1;
-    m.sample.pressOff = 0;
-    m.sample.pad[0] = 1u;
+    // For paid/free-landscape smoke strokes, press=0 runs the continuous deformation + cost branch immediately;
+    // for CO excavator strokes (payFlags == 0), press=1 triggers immediate excavator borrow (0x3C9AB8 -> 0x3C6D20).
+    const bool hasAutoPay = (payFlags & (BRUSH_PAD_AUTOPAY_RUB | BRUSH_PAD_AUTOPAY_USD)) != 0u;
+    m.sample.press = hasAutoPay ? 0u : 1u;
+    m.sample.pressOff = 0u;
+    m.sample.pad[0] = (unsigned char)(BRUSH_PAD_VALID | (payFlags & 0x0Eu));
 
     Commands_Submit(LS_CMD_BRUSH, &m, sizeof(m));
     return true;
+}
+
+bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3])
+{
+    if (!pos) return false;
+    return BrushTools_SubmitSmokeTerrainStroke(
+        0, pos, 10.0f, pos[1] + 2.5f,
+        (unsigned char)(BRUSH_PAD_AUTOPAY_RUB | BRUSH_PAD_FREE_LANDSCAPE));
 }

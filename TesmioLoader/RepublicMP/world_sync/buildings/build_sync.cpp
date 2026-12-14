@@ -811,6 +811,7 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
     float* cursorCopy = (float*)(thisPtr + CURSOR_COPY_OFFSET);
     float* yaw = (float*)(thisPtr + CURSOR_YAW_OFFSET);
     unsigned char* mirror = (unsigned char*)(thisPtr + MIRROR_TOGGLE_OFFSET);
+    unsigned char* mirrorEff = (unsigned char*)(thisPtr + MIRROR_EFFECTIVE_OFFSET);
     __int64* selected = (__int64*)(thisPtr + SELECTED_ENTRY_OFFSET);
     unsigned char* pickA = (unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET);
     unsigned char* pickB = (unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET);
@@ -819,7 +820,7 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
     memcpy(ctx->savedCopy, cursorCopy, sizeof(ctx->savedCopy));
     ctx->savedYaw = *yaw;
     ctx->savedMirror = *mirror;
-    ctx->savedMirrorEffective = *(unsigned char*)(thisPtr + 0x11e69);
+    ctx->savedMirrorEffective = *mirrorEff;
     memcpy(ctx->savedResult, (const void*)(thisPtr + PLACEMENT_RESULT_OFFSET), sizeof(ctx->savedResult));
     ctx->savedSelected = *selected;
     ctx->savedPickModes[0] = *pickA;
@@ -842,6 +843,10 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
     cursor[2] = cursorCopy[2] = msg.cursorZ;
     *yaw = msg.cursorRot;
     *mirror = msg.mirrored ? 1 : 0;
+    *mirrorEff = msg.mirrored ? 1 : 0;
+    *(long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET) = 0;
+    *(unsigned char*)(thisPtr + SNAP_MODE_A_OFFSET) = 0;
+    *(unsigned char*)(thisPtr + SNAP_MODE_B_OFFSET) = 0;
     if (saveMouseButtons) {
         *(unsigned char*)(exeBase + LMB_HELD_RVA) = 0;
         *(unsigned char*)(exeBase + LMB_JUST_PRESSED_RVA) = 0;
@@ -870,7 +875,7 @@ static void EndPlacementReplayContext(PlacementReplayContext* ctx)
     memcpy((void*)(thisPtr + CURSOR_COPY_OFFSET), ctx->savedCopy, sizeof(ctx->savedCopy));
     *(float*)(thisPtr + CURSOR_YAW_OFFSET) = ctx->savedYaw;
     *(unsigned char*)(thisPtr + MIRROR_TOGGLE_OFFSET) = ctx->savedMirror;
-    *(unsigned char*)(thisPtr + 0x11e69) = ctx->savedMirrorEffective;
+    *(unsigned char*)(thisPtr + MIRROR_EFFECTIVE_OFFSET) = ctx->savedMirrorEffective;
     memcpy((void*)(thisPtr + PLACEMENT_RESULT_OFFSET), ctx->savedResult, sizeof(ctx->savedResult));
     *(__int64*)(thisPtr + SELECTED_ENTRY_OFFSET) = ctx->savedSelected;
     if (ctx->saveMouseButtons) {
@@ -888,6 +893,20 @@ static void EndPlacementReplayContext(PlacementReplayContext* ctx)
     RestorePlacementDeterminismGuard(exeBase, thisPtr, &ctx->detGuard);
     RoadSync_RestoreAllManagersDragState(&ctx->dragGuard);
     ctx->active = false;
+}
+
+void BuildSync_TestPlacementReplayContextNormalize(uintptr_t exeBase, __int64 thisPtr,
+                                                   const BuildSyncMsg& msg, const char* typeName,
+                                                   int* outDuringCampaign,
+                                                   unsigned char* outDuringMirrorEff,
+                                                   long long* outDuringSnapTarget)
+{
+    PlacementReplayContext ctx = {};
+    BeginPlacementReplayContext(exeBase, thisPtr, msg, typeName ? typeName : "", true, true, &ctx);
+    if (outDuringCampaign) *outDuringCampaign = *(const int*)(exeBase + PRESET_CURVE_MODE_RVA);
+    if (outDuringMirrorEff) *outDuringMirrorEff = *(const unsigned char*)(thisPtr + MIRROR_EFFECTIVE_OFFSET);
+    if (outDuringSnapTarget) *outDuringSnapTarget = *(const long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET);
+    EndPlacementReplayContext(&ctx);
 }
 
 static bool FinalizeRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, const char* typeName,

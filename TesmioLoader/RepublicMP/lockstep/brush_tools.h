@@ -44,13 +44,19 @@ bool BrushTools_ApplyLedger(const void* data, size_t size);
 
 // True while a brush stroke is currently held/active on this PC.
 bool BrushTools_IsActive();
+// Releases any CO excavators/bulldozers temporarily borrowed into world+0xD390 by a local tool preview.
+void BrushTools_ReleaseBorrowedExcavators();
 // Test helper to mock time for rate limiting verification (0 = use real GetTickCount64).
 void BrushTools_SetTestTimeMs(unsigned long long t);
 
-// Smoke testbed helper: submits a deterministic single-sample terrain level brush stroke.
+// Smoke testbed helpers: submit deterministic single-sample terrain brush strokes (modes 0..4).
+bool BrushTools_SubmitSmokeTerrainStroke(int mode, const float pos[3], float radius,
+                                         float targetHeight, unsigned char payFlags);
 bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3]);
 
 // Populates the 16-byte GAME_TIMER_RVA payload with deterministic fixed FPS (used by PowerTime).
 void BrushTools_FillFixedTimer(unsigned char timerBytes[16], float fixedFps);
 void BrushTools_ResetStepPressForTest();
+float BrushTools_GetLockedTargetForTest();
+
 

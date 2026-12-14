@@ -74,6 +74,7 @@
 #include "../lockstep/line_accept.h"
 #include "../lockstep/lockstep_net.h"
 #include "../world_sync/citizens/citizen_destinations.h"
+#include "../world_sync/terrain/terrain_hook.h"
 
 // ---------------------------------------------------------------------------
 // Production Test Exports (not exposed in public headers)
@@ -99,6 +100,18 @@ extern bool TwoStates_GetBorderHeightsCachedForTest(float lz, float borderHalfWi
 extern float TwoStates_InterpolateBorderCenterHeightForTest(float lz, float borderHalfWidth, unsigned long long nowMs);
 extern void TwoStates_ResetCountLimitCacheForTest();
 extern uint64_t TwoStates_GetCountLimitScanCountForTest();
+extern bool PlacementCollision_ShouldSuppressShortlistForTest(void* ret, bool buildApplying, bool roadApplying);
+extern int RoadSync_EmptyAllShortlistsForTest(__int64 worldPtr);
+extern void BuildSync_TestPlacementReplayContextNormalize(uintptr_t exeBase, __int64 thisPtr,
+                                                          const BuildSyncMsg& msg, const char* typeName,
+                                                          int* outDuringPresetCurve,
+                                                          unsigned char* outDuringMirrorEff,
+                                                          long long* outDuringSnapTarget);
+extern unsigned VehicleSoftSync_ComputePeriodicIntervalTicksForTest(unsigned totalBld);
+extern int VehicleSoftSync_ComputeImmediateBatchesPerTickForTest(unsigned totalBld, unsigned totalCon, unsigned totalVeh);
+extern unsigned VehicleSoftSync_ComputeBldHealSampleCapForTest(unsigned totalBld);
+extern void Purchase_RegisterSpawnedVehicleOwnerForTest(const BYTE* veh);
+extern int Purchase_ResolveDepotOwnerForTest(int depotId, float x, float z);
 
 // ---------------------------------------------------------------------------
 // Minimal Test Framework Globals & Macros
@@ -325,3 +338,6 @@ bool Test_Perf_SoftSyncScratchMissMapAndResCache();
 bool Test_Perf_CommandsSboMemoAndRoadSyncAtomicQueue();
 bool Test_Perf_LsMessageSsoBulkAndSaveDeltaSinglePass();
 bool Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery();
+bool Test_AudioUafAndPrevCrashCleanShutdown();
+bool Test_TerraformingBrushAndSecondRoadPlacementParity();
+bool Test_LargeMapSoftSyncHealAndMode1DepotPurchase();

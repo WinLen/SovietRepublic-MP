@@ -103,6 +103,9 @@ bool TerrainHook_ApplyCommand(const void* data, size_t size);
 // Returns false if the engine function or terrain is unavailable.
 bool TerrainHook_HeightAt(const float pos[3], float* outHeight);
 
+// True if g_exeBase + rva matches the 16-byte native prologue or an installed test stub (ret/jmp).
+bool TerrainHook_IsCallableEngineRva(unsigned int rva, const unsigned char expectedPrologue[16]);
+
 // Set while terrain_sync replays a remote batch: the hooks then run the
 // original and do not capture the edit, so it is never sent back.
 extern volatile long g_terrainApplyingRemote;

@@ -1266,3 +1266,66 @@ bool SmokeProbe_RunUtilityHashInvarianceCheck(char* outUtilName, size_t outUtilC
            sCargo.hashBuildings != s0.hashBuildings &&
            StateHash_All(sRestored) == StateHash_All(s0);
 }
+
+bool SmokeProbe_SampleTerrainGrid(float centerX, float centerZ, float stepMeters,
+                                  SmokeTerrainGridSample* outSample,
+                                  SmokeTerrainSampleFn customFn)
+{
+    if (!outSample) return false;
+    memset(outSample, 0, sizeof(*outSample));
+    if (!isfinite(centerX) || !isfinite(centerZ)) return false;
+
+    const float step = (isfinite(stepMeters) && stepMeters > 0.25f) ? stepMeters : 4.0f;
+    const SmokeTerrainSampleFn fn = customFn ? customFn : &TwoStates_SampleTerrainHeight;
+
+    unsigned int hHash = 2166136261u;
+    float minH = 1e9f;
+    float maxH = -1e9f;
+    int valid = 0;
+    int idx = 0;
+    for (int dz = -2; dz <= 2; ++dz) {
+        for (int dx = -2; dx <= 2; ++dx, ++idx) {
+            float h = 0.0f;
+            if (!fn(centerX + static_cast<float>(dx) * step,
+                    centerZ + static_cast<float>(dz) * step, &h) ||
+                !isfinite(h)) {
+                return false;
+            }
+            outSample->heights[idx] = h;
+            if (dx == 0 && dz == 0) outSample->centerH = h;
+            if (h < minH) minH = h;
+            if (h > maxH) maxH = h;
+            const int32_t qCm5 = static_cast<int32_t>(llround(static_cast<double>(h) * 20.0));
+            const uint32_t qBits = static_cast<uint32_t>(qCm5);
+            for (unsigned b = 0; b < 4u; ++b) {
+                hHash ^= (qBits >> (b * 8u)) & 0xFFu;
+                hHash *= 16777619u;
+            }
+            ++valid;
+        }
+    }
+    outSample->minH = minH;
+    outSample->maxH = maxH;
+    outSample->hashQ = hHash ? hHash : 1u;
+    outSample->validCount = valid;
+    return valid == 25;
+}
+
+float SmokeProbe_ComputeTerrainGridMaxDelta(const SmokeTerrainGridSample& before,
+                                            const SmokeTerrainGridSample& after,
+                                            int* outChangedPoints)
+{
+    if (outChangedPoints) *outChangedPoints = 0;
+    if (before.validCount != 25 || after.validCount != 25) return 0.0f;
+    float maxDelta = 0.0f;
+    int changed = 0;
+    for (int i = 0; i < 25; ++i) {
+        const float d = fabsf(after.heights[i] - before.heights[i]);
+        if (isfinite(d)) {
+            if (d > maxDelta) maxDelta = d;
+            if (d >= 0.02f) ++changed;
+        }
+    }
+    if (outChangedPoints) *outChangedPoints = changed;
+    return maxDelta;
+}

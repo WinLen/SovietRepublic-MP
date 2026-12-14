@@ -1117,12 +1117,14 @@ void Commands_LateEnd()
     if (!BrushTools_IsActive()) {
         TakeMoney(g_lateRubles, g_lateDollars, "a held frame's Late (tools)");
     }
+    BrushTools_ReleaseBorrowedExcavators();
     TwoStates_ToolMoneyEnd(g_lateSimRubles, g_lateSimDollars);
 }
 
 void Commands_SetSession(int role)
 {
     g_haveFrameRecord = false;
+    BrushTools_ResetStepPressForTest();
     VehicleSoftSync_Reset();
     SettingsSync_LockstepReset();
     BuildingSwitches_Reset();

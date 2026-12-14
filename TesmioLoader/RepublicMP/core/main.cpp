@@ -226,4 +226,11 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
 
 // Note: Do NOT call LanDiscovery_Shutdown() inside DllMain(DLL_PROCESS_DETACH) — joining
 // worker threads or tearing down Winsock under the OS Loader Lock risks deadlocks.
-BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID) { return TRUE; }
+// DiagLog_WriteCleanShutdownMarker() uses TryEnterCriticalSection + WriteFile only (loader-lock safe & idempotent).
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_DETACH) {
+        DiagLog_WriteCleanShutdownMarker();
+    }
+    return TRUE;
+}

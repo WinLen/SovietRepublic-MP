@@ -1448,8 +1448,8 @@ def evaluate_v1818_markers(
     common_diag_checks = [
         ("sim_patches_install_hooks",
          r'SIM_PATCHES:\s+late hook 1, relays 1 \(stepCalls=40 incl\. 0x32C1DE, render world 0x4A8D15,.*tool stubs 1 \(187 calls incl\. 0x33337A\)'),
-        ("sim_patches_29_applied",
-         r'SIM_PATCHES:\s+29 applied \(.*farm speed gate 0x69BF35, cat6 LShift 0x1EC822\)'),
+        ("sim_patches_30_applied",
+         r'SIM_PATCHES:\s+30 applied \(.*farm speed gate 0x69BF35, cat6 LShift 0x1EC822\)'),
         ("sim_patches_vis_norm",
          r'SIM_PATCHES:\s+normalized building visibility \(count=[1-9]\d*, reset=\d+\)'),
     ]
@@ -1502,6 +1502,8 @@ def evaluate_v1818_markers(
              r'\[SMOKE_NET_RAIL_VEH\]\s+railSegs=\d+->\d+->\d+\s+upg=\d+->\d+\s+dtorScrubs=\d+\s+unregAll=\d+\s+invalidSkips=0\s+movVeh=\d+\s+ok=1\b'),
             ("smoke_post_load_host",
              r'\[SMOKE_POST_LOAD\]\s+role=HOST\s+worldLoading=0\s+loadScreen=0\s+inLoad=0\s+session=1\s+loadCompleted=[1-9]\d*\b'),
+            ("smoke_second_road_place_verified",
+             r'\[SMOKE_SECOND_ROAD_PLACE\]\s+blds=\d+->\d+\s+roads=\d+->\d+->\d+->\d+\s+secRoad=\d+->\d+\s+mirrorDirty=1\s+mirror=1\s+ok=1\b'),
         )
         for name, pat in host_gameplay_checks:
             if not re.search(pat, host_diag, re.MULTILINE):
@@ -1533,6 +1535,7 @@ def evaluate_v1818_markers(
             ("save_load_verified_completed", r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b'),
             ("save_load_phase_completed", r'\[SAVE_LOAD\]\s+phase=completed\b'),
             ("determinism_load_screen_hooks", r'DETERMINISM:\s+14/14 imports redirected, sim step hook 1, load hook 1, load screen 1\b'),
+            ("c3d_guards_sound_installed", r'C3D_GUARDS:\s+WaveFile::ReadMMIO=1 RenderBMF_VertexBuffer=1 Sound3D=1 Sound2D=1\b'),
             ("mod_sync_workshop_filter", r'\[MOD_SYNC\]\s+workshop_filter total=\d+ kept=\d+ skippedSelf=\d+ skippedZero=\d+ skippedMissing=\d+ keptText=\d+ skippedDup=\d+\b'),
         )
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
@@ -1545,6 +1548,66 @@ def evaluate_v1818_markers(
             failures.append("HOST tesmioloader.log missing save_sync_step7_listen_ready")
         if not re.search(r'\[SAVE_SYNC\]\s+step7_ready_wait\s+waitedMs=\d+\s+signaled=1\b', client_tl, re.MULTILINE):
             failures.append("CLIENT tesmioloader.log missing save_sync_step7_ready_wait")
+
+        # Verify genuine non-zero terrain deformation ([SMOKE_TERRAIN]) on BOTH Host & Client
+        terrain_op_re = re.compile(
+            r'\[SMOKE_TERRAIN\]\s+role=(HOST|CLIENT)\s+op=(RAISE|SMOOTH|LEVEL|LOWER|PAUSED_RAISE)\s+'
+            r'mode=(-?\d+)\s+x=([-\d.]+)\s+z=([-\d.]+)\s+maxDelta=([\d.]+)\s+changed=(\d+)\s+'
+            r'center=([-\d.]+)->([-\d.]+)\s+hash=0x([0-9A-Fa-f]+)->0x([0-9A-Fa-f]+)'
+        )
+        min_op_deltas = {"RAISE": 0.05, "SMOOTH": 0.015, "LEVEL": 0.03, "LOWER": 0.05, "PAUSED_RAISE": 0.05}
+        for role, diag_text, req_ops in (
+            ("HOST", host_diag, ("RAISE", "SMOOTH", "LEVEL", "LOWER", "PAUSED_RAISE")),
+            ("CLIENT", client_diag, ("RAISE", "SMOOTH", "LEVEL", "LOWER")),
+        ):
+            seen_ops: Dict[str, Tuple[float, int, str, str]] = {}
+            for m_tr in terrain_op_re.finditer(diag_text):
+                if m_tr.group(1) == role:
+                    seen_ops[m_tr.group(2)] = (
+                        float(m_tr.group(6)),
+                        int(m_tr.group(7)),
+                        m_tr.group(10).upper(),
+                        m_tr.group(11).upper(),
+                    )
+            for op in req_ops:
+                if op not in seen_ops:
+                    failures.append(f"{role} Diagnostics.log missing smoke_terrain_{op.lower()}")
+                    continue
+                max_d, chg, h_before, h_after = seen_ops[op]
+                if max_d < min_op_deltas[op] or chg < 1:
+                    failures.append(
+                        f"{role} smoke_terrain_{op.lower()} silent no-op (maxDelta={max_d:.3f} < {min_op_deltas[op]}, changed={chg})"
+                    )
+
+        # Cross-verify HOST == CLIENT heightmap hashes & centers ([SMOKE_TERRAIN_PARITY])
+        terr_par_re = re.compile(
+            r'\[SMOKE_TERRAIN_PARITY\]\s+tag=(UNPAUSED|PAUSED)\s+role=(HOST|CLIENT)\s+tick=\d+\s+'
+            r'hostHash=0x([0-9A-Fa-f]+)\s+hostCenter=([-\d.]+)\s+cliHash=0x([0-9A-Fa-f]+)\s+cliCenter=([-\d.]+)'
+        )
+        host_tpar: Dict[str, Tuple[str, float, str, float]] = {}
+        cli_tpar: Dict[str, Tuple[str, float, str, float]] = {}
+        for m_tp in terr_par_re.finditer(host_diag):
+            if m_tp.group(2) == "HOST":
+                host_tpar[m_tp.group(1)] = (
+                    m_tp.group(3).upper(), float(m_tp.group(4)), m_tp.group(5).upper(), float(m_tp.group(6))
+                )
+        for m_tp in terr_par_re.finditer(client_diag):
+            if m_tp.group(2) == "CLIENT":
+                cli_tpar[m_tp.group(1)] = (
+                    m_tp.group(3).upper(), float(m_tp.group(4)), m_tp.group(5).upper(), float(m_tp.group(6))
+                )
+        for ptag in ("UNPAUSED", "PAUSED"):
+            if ptag not in host_tpar:
+                failures.append(f"HOST Diagnostics.log missing smoke_terrain_parity_{ptag.lower()}")
+            if ptag not in cli_tpar:
+                failures.append(f"CLIENT Diagnostics.log missing smoke_terrain_parity_{ptag.lower()}")
+            if ptag in host_tpar and ptag in cli_tpar:
+                hh, hc, hch, hcc = host_tpar[ptag]
+                ch, cc, cch, ccc = cli_tpar[ptag]
+                if hh != ch or abs(hc - cc) > 0.05 or hch != cch or abs(hcc - ccc) > 0.05:
+                    failures.append(
+                        f"Terrain heightmap parity mismatch ({ptag}): HOST=({hh}/{hc:.2f}, {hch}/{hcc:.2f}) vs CLIENT=({ch}/{cc:.2f}, {cch}/{ccc:.2f})"
+                    )
         if profile == "full" and resync:
             if not re.search(
                 r'\[SMOKE_TOOLCO\]\s+role=CLIENT\s+phase=resync\b.*\bautoSearch=1->1\b.*\bok=1\b',
@@ -2097,6 +2160,10 @@ def required_steps_for_profile(
             ("CO_SOURCE_REORDER_AND_OFFICE_DEMOLISH_SCRUB", "HOST"),
             ("LINE_ACCEPT_AND_VEH_COPY_REPLACE", "HOST"),
             ("OPEN_WINDOW_REMOTE_DEMOLISH_SAFETY", "CLIENT"),
+            ("TERRAIN_BRUSH_HOST", "HOST"),
+            ("TERRAIN_BRUSH_CLIENT", "CLIENT"),
+            ("PAUSED_TERRAIN_BRUSH_HOST", "HOST"),
+            ("NET_DEMOL_PLACE_SECOND_ROAD", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
         ])
@@ -2134,6 +2201,9 @@ def required_steps_for_profile(
             ("BORDER_STOP_ADD_DELETE_HOST", "HOST"),
             ("LINE_CREATE_DELETE", "HOST"),
             ("TERRAIN_BRUSH_HOST", "HOST"),
+            ("TERRAIN_BRUSH_CLIENT", "CLIENT"),
+            ("PAUSED_TERRAIN_BRUSH_HOST", "HOST"),
+            ("NET_DEMOL_PLACE_SECOND_ROAD", "HOST"),
             ("SAME_TICK_COLLISION_BURST", "HOST"),
             ("SAME_TICK_COLLISION_BURST", "CLIENT"),
             ("UTILITY_TRANSIENT_HASH_INVARIANCE", "CLIENT"),
@@ -2923,7 +2993,7 @@ def _self_test_v1818_gates() -> None:
     # 6. test_v1818_markers_full_pass
     full_host_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "ROAD_SYNC: saved drag guard (dragActive=1, activeMgrs=1, rejectedMgrs=0, primary=PEDESTRIAN)",
@@ -2944,10 +3014,18 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_CAT6_LSHIFT] role=HOST cat6Blds=4 patchApplied=1 lshift=0x80 ticks=675->685 restored=1",
         "[SMOKE_NET_RAIL_VEH] railSegs=4->5->4 upg=0->1 dtorScrubs=1 unregAll=0 invalidSkips=0 movVeh=1 ok=1",
         "[SMOKE_POST_LOAD] role=HOST worldLoading=0 loadScreen=0 inLoad=0 session=1 loadCompleted=1",
+        "[SMOKE_SECOND_ROAD_PLACE] blds=84->85 roads=14->16->15->16 secRoad=4->6 mirrorDirty=1 mirror=1 ok=1",
+        "[SMOKE_TERRAIN] role=HOST op=RAISE mode=0 x=-720.0 z=340.0 maxDelta=0.840 changed=13 center=18.200->19.040 hash=0x11111111->0x22222222",
+        "[SMOKE_TERRAIN] role=HOST op=SMOOTH mode=4 x=-720.0 z=340.0 maxDelta=0.190 changed=9 center=19.040->18.850 hash=0x22222222->0x33333333",
+        "[SMOKE_TERRAIN] role=HOST op=LEVEL mode=3 x=-720.0 z=340.0 maxDelta=0.520 changed=11 center=18.850->18.330 hash=0x33333333->0x44444444",
+        "[SMOKE_TERRAIN] role=HOST op=LOWER mode=1 x=-720.0 z=340.0 maxDelta=0.760 changed=13 center=18.330->17.570 hash=0x44444444->0x55555555",
+        "[SMOKE_TERRAIN] role=HOST op=PAUSED_RAISE mode=0 x=-800.0 z=340.0 maxDelta=0.810 changed=12 center=18.000->18.810 hash=0x66666666->0x77777777",
+        "[SMOKE_TERRAIN_PARITY] tag=UNPAUSED role=HOST tick=420 hostHash=0x55555555 hostCenter=17.57 cliHash=0x99999999 cliCenter=21.40",
+        "[SMOKE_TERRAIN_PARITY] tag=PAUSED role=HOST tick=940 hostHash=0x77777777 hostCenter=18.81 cliHash=0x99999999 cliCenter=21.40",
     ])
     full_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "SOFT_SYNC: active-path catch-up id=7 dist=72.0m -> step=30.0m (blended=1)",
@@ -2955,9 +3033,16 @@ def _self_test_v1818_gates() -> None:
         "[DEMOLISH] cancel-demolish boundary drain bld=0x87654321 drained=1",
         "[SMOKE_SOFTSYNC_BLD_PROD] bldId=12 origProd=1.20 perturbed=3.70 healed=1.25 origUtil=0.40 healedUtil=0.42 timer=0.15 bldUpdated=+3",
         "[SMOKE_POST_LOAD] role=CLIENT worldLoading=0 loadScreen=0 inLoad=0 session=1 loadCompleted=1",
+        "[SMOKE_TERRAIN] role=CLIENT op=RAISE mode=0 x=720.0 z=340.0 maxDelta=0.830 changed=13 center=22.000->22.830 hash=0xAAAAAAAA->0xBBBBBBBB",
+        "[SMOKE_TERRAIN] role=CLIENT op=SMOOTH mode=4 x=720.0 z=340.0 maxDelta=0.180 changed=9 center=22.830->22.650 hash=0xBBBBBBBB->0xCCCCCCCC",
+        "[SMOKE_TERRAIN] role=CLIENT op=LEVEL mode=3 x=720.0 z=340.0 maxDelta=0.490 changed=11 center=22.650->22.160 hash=0xCCCCCCCC->0xDDDDDDDD",
+        "[SMOKE_TERRAIN] role=CLIENT op=LOWER mode=1 x=720.0 z=340.0 maxDelta=0.760 changed=13 center=22.160->21.400 hash=0xDDDDDDDD->0x99999999",
+        "[SMOKE_TERRAIN_PARITY] tag=UNPAUSED role=CLIENT tick=420 hostHash=0x55555555 hostCenter=17.57 cliHash=0x99999999 cliCenter=21.40",
+        "[SMOKE_TERRAIN_PARITY] tag=PAUSED role=CLIENT tick=940 hostHash=0x77777777 hostCenter=18.81 cliHash=0x99999999 cliCenter=21.40",
     ])
     common_tl_lines = [
         "republicmp  DETERMINISM: 14/14 imports redirected, sim step hook 1, load hook 1, load screen 1",
+        "republicmp  C3D_GUARDS: WaveFile::ReadMMIO=1 RenderBMF_VertexBuffer=1 Sound3D=1 Sound2D=1 (C3DDLL64=00007FF800000000)",
         "republicmp  [MOD_SYNC] workshop_filter total=4 kept=1 skippedSelf=1 skippedZero=0 skippedMissing=0 keptText=1 skippedDup=1",
         "republicmp  GAME CALL: invite_citizens skipped (not ready: progress=0.00 demol=0)",
         "republicmp  ROUTE: worker relocate (this PC): building under construction or demolishing",
@@ -2972,13 +3057,13 @@ def _self_test_v1818_gates() -> None:
     full_cli_tl = "\n".join(common_tl_lines + ["republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=42 signaled=1"])
     assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl) == []
 
-    # 6b. UI_MIRROR_LINE_RE filtering blocks spoofed [UI     ] markers (SIM_PATCHES: 29 applied, step7, phase=completed)
+    # 6b. UI_MIRROR_LINE_RE filtering blocks spoofed [UI     ] markers (SIM_PATCHES: 30 applied, step7, phase=completed)
     spoof_host_diag = full_host_diag.replace(
-        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
-        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
     )
     fails_spoof = evaluate_v1818_markers("full", False, spoof_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
-    assert fails_spoof and any("sim_patches_29_applied" in f for f in fails_spoof)
+    assert fails_spoof and any("sim_patches_30_applied" in f for f in fails_spoof)
 
     spoof_step7_host_tl = full_host_tl.replace(
         "republicmp  [SAVE_SYNC] step7_listen_ready port=5556",
@@ -3095,9 +3180,26 @@ def _self_test_v1818_gates() -> None:
     for bad_h, exp_err in (
         (full_host_diag.replace("invalidSkips=0", "invalidSkips=1"), "smoke_net_rail_veh_verified"),
         (full_host_diag.replace("worldLoading=0", "worldLoading=1"), "smoke_post_load_host"),
+        (full_host_diag.replace("maxDelta=0.840", "maxDelta=0.000"), "smoke_terrain_raise silent no-op"),
+        (full_host_diag.replace("hostHash=0x55555555", "hostHash=0xDEADBEEF"), "Terrain heightmap parity mismatch"),
+        (full_host_diag.replace("mirrorDirty=1 mirror=1 ok=1", "mirrorDirty=1 mirror=1 ok=0"), "smoke_second_road_place_verified"),
     ):
         f_v23 = evaluate_v1818_markers("full", False, bad_h, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
         assert f_v23 and any(exp_err in x for x in f_v23), f"Expected {exp_err}, got {f_v23}"
+    bad_cli_terr = full_cli_diag.replace("maxDelta=0.760", "maxDelta=0.001")
+    f_cli_terr = evaluate_v1818_markers("full", False, full_host_diag, bad_cli_terr, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert f_cli_terr and any("CLIENT smoke_terrain_lower silent no-op" in x for x in f_cli_terr)
+    bad_c3d_tl = full_host_tl.replace("Sound3D=1", "Sound3D=0")
+    f_c3d = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=bad_c3d_tl)
+    assert f_c3d and any("c3d_guards_sound_installed" in x for x in f_c3d)
+    for new_step in (
+        ("TERRAIN_BRUSH_HOST", "HOST"),
+        ("TERRAIN_BRUSH_CLIENT", "CLIENT"),
+        ("PAUSED_TERRAIN_BRUSH_HOST", "HOST"),
+        ("NET_DEMOL_PLACE_SECOND_ROAD", "HOST"),
+    ):
+        assert new_step in req_full, f"Missing {new_step} in full"
+        assert new_step in req_one, f"Missing {new_step} in one_state"
     bad_cli_prod = full_cli_diag.replace("bldUpdated=+3", "bldUpdated=+0")
     f_cp = evaluate_v1818_markers("full", False, full_host_diag, bad_cli_prod, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert f_cp and any("smoke_softsync_bld_prod_verified" in x for x in f_cp)
@@ -3134,7 +3236,7 @@ def _self_test_v1818_gates() -> None:
 
     life_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 29 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "[SMOKE_TOOLCO] role=CLIENT phase=reconnect gen=0 groups=10 offices=0 bytes=41 ok=1",

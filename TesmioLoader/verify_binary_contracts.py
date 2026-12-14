@@ -762,6 +762,20 @@ def extract_all_contracts(tesmio_dir: Path) -> ExtractedContracts:
                 slen = resolve_expect_len(args[2], arr, env)
                 res.byte_checks.append(ByteCheck(rva, arr[:slen], exp_name, rel))
 
+        # 5b) TerrainHook_IsCallableEngineRva(rva, k*Prologue) — read-only .text check
+        for m in re.finditer(r"\bTerrainHook_IsCallableEngineRva\s*\(", clean):
+            paren_end = find_matching_paren(clean, m.end() - 1)
+            if paren_end < 0:
+                continue
+            args = split_top_level_commas(clean[m.end():paren_end])
+            if len(args) < 2:
+                continue
+            rva = eval_int_expr(args[0], env)
+            exp_name = args[1].strip()
+            if rva is not None and exp_name in arrays:
+                arr = arrays[exp_name]
+                res.byte_checks.append(ByteCheck(rva, arr[:16], exp_name, rel))
+
         # 6) TsmRoutineSig tables
         for m in re.finditer(r"\bTsmRoutineSig\s+[A-Za-z0-9_]+\s*\[\s*\d*\s*\]\s*=\s*\{", clean):
             close_idx = find_matching_brace(clean, m.end() - 1)
@@ -1248,6 +1262,8 @@ def check_3_text_bytes(pe: PeFile, contracts: ExtractedContracts) -> Tuple[bool,
         if "rand" not in sym.lower():
             errors.append(f"{rel} presentationSite @0x{site_rva:X}: IAT 0x{iat_slot:X} is '{sym}' (not rand/C3DRandom)")
 
+    if len(contracts.c3d_byte_checks) != 13:
+        errors.append(f"Expected 13 C3DDLL64.dll inline hook contracts (2 Wave/BMF + 11 Sound3D/2D), got {len(contracts.c3d_byte_checks)}")
     if contracts.c3d_byte_checks:
         c3d_path = pe.path.parent / "C3DDLL64.dll"
         if not c3d_path.is_file():
@@ -1267,6 +1283,23 @@ def check_3_text_bytes(pe: PeFile, contracts: ExtractedContracts) -> Tuple[bool,
             checked += 1
             if c3d_new_bytes != bytes.fromhex("E92F000000"):
                 errors.append(f"C3DDLL64.dll C3D_RVA_OPERATOR_NEW @0x167B3C mismatch: got {c3d_new_bytes.hex() if c3d_new_bytes else '<OOB>'}")
+            # Verify RIP-relative displacement targets in BuildRelocatedC3dRipStub hooks:
+            c3d_xaudio_init = contracts.global_env.get("C3D_RVA_XAUDIO_INIT_FLAG", 0x1DDB78)
+            c3d_sec_cookie = contracts.global_env.get("C3D_RVA_SECURITY_COOKIE", 0x1CEB98)
+            for insn_rva, pfx_hex, insn_len, disp_off, exp_target, desc in (
+                (0x0E96B6, "803d", 7, 2, c3d_xaudio_init, "SOUND3D::Play XAUDIO_INIT_FLAG"),
+                (0x0E986C, "488b05", 7, 3, c3d_sec_cookie, "SOUND3D::Refresh SECURITY_COOKIE"),
+                (0x0E9F86, "803d", 7, 2, c3d_xaudio_init, "SOUND2D::Play XAUDIO_INIT_FLAG"),
+            ):
+                insn = c3d_pe.read_rva(insn_rva, insn_len)
+                checked += 1
+                if not insn or not insn.startswith(bytes.fromhex(pfx_hex)):
+                    errors.append(f"C3DDLL64.dll {desc} @0x{insn_rva:X}: prefix mismatch ({insn.hex() if insn else '<OOB>'})")
+                else:
+                    disp = struct.unpack_from("<i", insn, disp_off)[0]
+                    target = insn_rva + insn_len + disp
+                    if target != exp_target:
+                        errors.append(f"C3DDLL64.dll {desc} @0x{insn_rva:X}: target 0x{target:X} != 0x{exp_target:X}")
 
     if errors:
         return False, "; ".join(errors[:5]) + (f" (+{len(errors) - 5} more)" if len(errors) > 5 else "")
@@ -1885,6 +1918,18 @@ def verify_check7_negative_self_test() -> Tuple[bool, str]:
     return True, f"Negative ABI self-test caught simulated bug cleanly ({err})"
 
 
+def verify_c3d_hook_negative_self_test() -> Tuple[bool, str]:
+    fake = ExtractedContracts([], [], [], [], [], [], [], [], [], set())
+    fake.c3d_write_intervals = [
+        WriteInterval(0x0E9C50, 15, "inline_hook", "C3D_SOUND3D::IsPlaying", "core/c3d_guards.cpp"),
+        WriteInterval(0x0E9C58, 15, "inline_hook", "simulated_overlap", "core/c3d_guards.cpp"),
+    ]
+    ok, msg = check_2_collisions(fake)
+    if ok or "C3D write overlap" not in msg:
+        return False, f"C3D hook collision negative self-test FAILED to detect overlap! ok={ok} msg={msg!r}"
+    return True, f"Negative C3D hook collision self-test caught simulated overlap cleanly ({msg})"
+
+
 def check_7_iat_abi(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]:
     rep_dir = tesmio_dir / "RepublicMP"
     iat_syms = {sym.split("!", 1)[1] for sym in pe.iat_map.values() if "!" in sym}
@@ -2107,6 +2152,17 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("WND_CACHE_PTR0_OFFSET",             0x17BF78, "4c89ab",     4),
         ("WND_CACHE_PTR1_OFFSET",             0x17BF7F, "4c89ab",     4),
         ("WND_CACHE_PTR2_OFFSET",             0x17BF86, "4c89ab",     4),
+        ("MIRROR_EFFECTIVE_OFFSET",           0x2D7914, "4588bd",     4),
+        ("WORLD_PRESET_CURVE_MODE_OFFSET",    0x2D791B, "4539a5",     4),
+        ("WORLD_EXCAV_POINTS_BEGIN_OFFSET",   0x3C79AA, "488b81",     4),
+        ("WORLD_EXCAV_POINTS_END_OFFSET",     0x3C79B3, "488981",     4),
+        ("WORLD_BORROWED_EXCAV_END_OFF",      0x3C79BD, "488b81",     4),
+        ("WORLD_BORROWED_EXCAV_BEGIN_OFF",    0x3C79C4, "482b81",     4),
+        ("NET_SHORTLIST_END_OFFSET",          0x58FF39, "488b81",     4),
+        ("NET_SHORTLIST_BEGIN_OFFSET",        0x58FF43, "482b81",     4),
+        ("WORLD_FOLIAGE_GRID_OFFSET",         0x3CA3E5, "498b4d",     1),
+        ("WORLD_FREE_LANDSCAPE_OFFSET",       0x3C9B86, "4538b5",     4),
+        ("VEH_RENDER_DISTANCE_OFFSET",        0x6F563F, "f30f1186",   4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:
@@ -2179,6 +2235,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         ok_st, msg_st = verify_check7_negative_self_test()
         print(f"[{'PASS' if ok_st else 'FAIL'}] Check 7 Negative Self-Test: {msg_st}")
         if not ok_st:
+            all_ok = False
+        ok_c3d, msg_c3d = verify_c3d_hook_negative_self_test()
+        print(f"[{'PASS' if ok_c3d else 'FAIL'}] C3D Hook Negative Self-Test: {msg_c3d}")
+        if not ok_c3d:
             all_ok = False
 
     ok2, msg2 = check_2_collisions(contracts)

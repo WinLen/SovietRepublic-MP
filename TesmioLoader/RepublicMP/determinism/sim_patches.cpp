@@ -86,6 +86,7 @@ static const DetPatch kPatches[] = {
     { 0x155559, 2, { 0x74, 0x1a }, { 0xeb, 0x1a }, "building pass: selected tool" },
     { 0x69BF35, 2, { 0x74, 0x27 }, { 0xEB, 0x27 }, "farm vehicle camera-distance speed gate" },
     { 0x1EC822, 2, { 0x74, 0x13 }, { 0xEB, 0x13 }, "building cat 6 (1ec7b0): LShift debug skip" },
+    { BLD_INIT_VIS_PATCH_RVA, 21, { 0xc6, 0x80, 0x5a, 0x11, 0x00, 0x00, 0x01, 0x48, 0x8b, 0x45, 0x80, 0xc7, 0x80, 0x5c, 0x11, 0x00, 0x00, 0x00, 0x00, 0x20, 0x41 }, { 0xc6, 0x80, 0x5a, 0x11, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x45, 0x80, 0xc7, 0x80, 0x5c, 0x11, 0x00, 0x00, 0x00, 0x50, 0xc3, 0x47 }, "building create/load (0x2D77C0): off-camera +0x115A/+0x115C init" },
 };
 #define PATCH_COUNT (sizeof(kPatches) / sizeof(kPatches[0]))
 
@@ -477,21 +478,33 @@ static void SanitizeWorldVisibleVector()
     g_tlsSortedStill.clear();
 }
 
-static void NormalizeAllBuildingVisibility()
+static bool ReadValidatedWorldPtrArray(BYTE* base, unsigned int vecBeginRva, BYTE*** outBegin, BYTE*** outEnd)
 {
-    if (!g_exeBase) return;
+    if (!base || !outBegin || !outEnd) return false;
+    *outBegin = nullptr;
+    *outEnd = nullptr;
     BYTE** ptrs[2] = { nullptr, nullptr };
-    if (!SafeMemcpyPod(ptrs, g_exeBase + BUILDINGS_BEGIN_RVA, sizeof(ptrs))) return;
+    if (!SafeMemcpyPod(ptrs, base + vecBeginRva, sizeof(ptrs))) return false;
     BYTE** begin = ptrs[0];
     BYTE** end = ptrs[1];
-    if (!begin || !end || end <= begin) return;
+    if (!begin || !end || end <= begin) return false;
     const uintptr_t byteSpan = (uintptr_t)end - (uintptr_t)begin;
-    if ((byteSpan % sizeof(BYTE*)) != 0) return;
+    if ((byteSpan % sizeof(BYTE*)) != 0) return false;
     const size_t count = (size_t)(byteSpan / sizeof(BYTE*));
-    if (count == 0u || count >= 200000u) return;
+    if (count == 0u || count >= 200000u) return false;
     if (!IsPointerLikeX64((uintptr_t)begin) || !IsPointerLikeX64((uintptr_t)(end - 1))) {
-        return;
+        return false;
     }
+    *outBegin = begin;
+    *outEnd = end;
+    return true;
+}
+
+static void NormalizeAllBuildingVisibilityOnBase(BYTE* base, bool logResult)
+{
+    BYTE** begin = nullptr;
+    BYTE** end = nullptr;
+    if (!ReadValidatedWorldPtrArray(base, BUILDINGS_BEGIN_RVA, &begin, &end)) return;
 
     int scanned = 0;
     int resetCount = 0;
@@ -510,10 +523,62 @@ static void NormalizeAllBuildingVisibility()
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
-    if (scanned > 0 && H && H->log) {
+    if (logResult && scanned > 0 && H && H->log) {
         Logf("republicmp  SIM_PATCHES: normalized building visibility (count=%d, reset=%d)",
              scanned, resetCount);
     }
+}
+
+static void NormalizeAllBuildingVisibility()
+{
+    NormalizeAllBuildingVisibilityOnBase(g_exeBase, true);
+}
+
+static void NormalizeAllVehicleVisibilityOnBase(BYTE* base)
+{
+    BYTE** begin = nullptr;
+    BYTE** end = nullptr;
+    if (!ReadValidatedWorldPtrArray(base, VEC_VEHICLES_BEGIN_RVA, &begin, &end)) return;
+
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (BYTE** it = begin; it < end; ++it) {
+            BYTE* v = *it;
+            if (!IsPointerLikeX64((uintptr_t)v)) continue;
+            v[VEH_RENDER_VISIBLE_OFFSET] = 0;
+            *(float*)(v + VEH_RENDER_DISTANCE_OFFSET) = 100000.0f;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static void SafeRecountPopulationOnBase(BYTE* base)
+{
+    if (!base) return;
+    BYTE* world = base + WORLD_RVA;
+    __int64* citPtrs[2] = { nullptr, nullptr };
+    if (!SafeMemcpyPod(citPtrs, world + CITIZENS_OFFSET, sizeof(citPtrs))) return;
+    if (citPtrs[0] != nullptr || citPtrs[1] != nullptr) {
+        if (!IsPointerLikeX64((uintptr_t)citPtrs[0]) || !IsPointerLikeX64((uintptr_t)citPtrs[1]) ||
+            citPtrs[1] < citPtrs[0]) {
+            return;
+        }
+        const size_t count = (size_t)(citPtrs[1] - citPtrs[0]);
+        if (count > 500000u) return;
+    }
+    DiagLog_BeginSafeSeh();
+    RecountPopulation((__int64)world);
+    DiagLog_EndSafeSeh();
+}
+
+void SimPatches_NormalizeWorldAfterLoad(unsigned char* exeBase)
+{
+    BYTE* base = exeBase ? exeBase : g_exeBase;
+    if (!base) return;
+    NormalizeAllBuildingVisibilityOnBase(base, base == g_exeBase);
+    NormalizeAllVehicleVisibilityOnBase(base);
+    SafeRecountPopulationOnBase(base);
 }
 
 void SimPatches_TestNormalizeAllBuildingVisibility()
@@ -733,6 +798,7 @@ static void HookedLate(__int64 world)
 {
     bool active = g_on && Determinism_IsActive() && !Determinism_WorldLoading() && world == (__int64)(g_exeBase + WORLD_RVA);
     if (!active) {
+        Determinism_PrivateScope privateRng;
         if (world == (__int64)(g_exeBase + WORLD_RVA) &&
             (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
             SaveSync_EnforceWaitingLobbyHold();
@@ -1325,6 +1391,7 @@ static __int64 DetUiRoutine(void* world)
     typedef __int64 (*UiFn)(void*);
     UiFn original = (UiFn)(g_exeBase + UI_ROUTINE_RVA);
     if (!g_on || !Determinism_IsActive() || Determinism_WorldLoading() || (BYTE*)world != g_exeBase + WORLD_RVA) {
+        Determinism_PrivateScope privateRng;
         if ((BYTE*)world == g_exeBase + WORLD_RVA &&
             (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
             SaveSync_EnforceWaitingLobbyHold();
@@ -1410,6 +1477,7 @@ static void DetPrepare(__int64 world)
     typedef void (*PrepareFn)(__int64);
     PrepareFn original = (PrepareFn)(g_exeBase + PREPARE_RVA);
     if (!g_on || !Determinism_IsActive() || Determinism_WorldLoading() || world != (__int64)(g_exeBase + WORLD_RVA)) {
+        Determinism_PrivateScope privateRng;
         if (world == (__int64)(g_exeBase + WORLD_RVA) &&
             (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
             SaveSync_EnforceWaitingLobbyHold();
@@ -1705,6 +1773,7 @@ static void DetHoverPick(__int64 world)
     typedef void (*HoverPickFn)(__int64);
     HoverPickFn original = (HoverPickFn)(g_exeBase + HOVER_PICK_RVA);
     if (!g_on || !Determinism_IsActive() || Determinism_WorldLoading() || world != (__int64)(g_exeBase + WORLD_RVA)) {
+        Determinism_PrivateScope privateRng;
         SanitizeWorldVisibleVector();
         original(world);
         return;
@@ -1888,6 +1957,17 @@ static bool CallTo(unsigned int site, BYTE* target, unsigned char out[5])
 static const unsigned char kBuildingRenderExpect[18] = { 0x40, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xC0, 0xCE, 0xFF, 0xFF };
 typedef void* (*BuildingRenderPassFn)(void* rcx, void* rdx, void* r8, void* r9);
 static BuildingRenderPassFn o_buildingRenderPass = nullptr;
+static SRWLOCK g_buildingVisSimLock = SRWLOCK_INIT;
+
+void SimPatches_AcquireBuildingVisSimLock(void)
+{
+    AcquireSRWLockExclusive(&g_buildingVisSimLock);
+}
+
+void SimPatches_ReleaseBuildingVisSimLock(void)
+{
+    ReleaseSRWLockExclusive(&g_buildingVisSimLock);
+}
 
 void RestoreVisibleKeptSafe(VisibleKept* kept, size_t keptCount)
 {
@@ -1910,7 +1990,17 @@ void RestoreVisibleKeptSafe(VisibleKept* kept, size_t keptCount)
     DiagLog_EndSafeSeh();
 }
 
-static void CollectAndApplyRenderPassVisible(VisibleKept* keptBuf, size_t maxCap, size_t* outKeptCount)
+static void NormalizeVisibleKeptEntries(VisibleKept* kept, size_t keptCount)
+{
+    if (!kept) return;
+    for (size_t i = 0; i < keptCount; ++i) {
+        kept[i].visible = 0;
+        kept[i].distance = 100000.0f;
+    }
+}
+
+static void CollectAndApplyRenderPassVisible(VisibleKept* keptBuf, size_t maxCap,
+                                             size_t* outKeptCount, bool enforceOffCameraRestore)
 {
     size_t keptCount = 0;
     *outKeptCount = 0;
@@ -1933,8 +2023,8 @@ static void CollectAndApplyRenderPassVisible(VisibleKept* keptBuf, size_t maxCap
                     float dist = zDistance(g_exeBase + CAMERA_RVA, at);
                     if (dist < 4000.0f && isfinite(dist)) {
                         keptBuf[keptCount].building = b;
-                        keptBuf[keptCount].visible = b[0x115A];
-                        keptBuf[keptCount].distance = *(float*)(b + 0x115C);
+                        keptBuf[keptCount].visible = enforceOffCameraRestore ? (BYTE)0 : b[0x115A];
+                        keptBuf[keptCount].distance = enforceOffCameraRestore ? 100000.0f : *(float*)(b + 0x115C);
                         keptCount++;
                         *outKeptCount = keptCount;
                         b[0x115A] = 1;
@@ -1976,11 +2066,26 @@ void SimPatches_TestBuildingRenderPassRestore(
     if (outInPassAfter) *outInPassAfter = g_tlsInBuildingRenderPass;
 }
 
-static void* HookedBuildingRenderPass(void* rcx, void* rdx, void* r8, void* r9)
+void SimPatches_RunBuildingRenderPassWithSimLockForTest(
+    VisibleKept* kept, size_t keptCount, bool enforceOffCameraRestore,
+    void (*passBody)(void*), void* ctx)
 {
-    if (Determinism_WorldLoading() || !SafeIsWorldLoaded(g_exeBase) || !o_buildingRenderPass || g_tlsInBuildingRenderPass) {
-        return o_buildingRenderPass ? o_buildingRenderPass(rcx, rdx, r8, r9) : nullptr;
+    SimPatches_AcquireBuildingVisSimLock();
+    if (enforceOffCameraRestore) {
+        NormalizeVisibleKeptEntries(kept, keptCount);
     }
+    g_tlsInBuildingRenderPass = true;
+    __try {
+        if (passBody) passBody(ctx);
+    } __finally {
+        RestoreVisibleKeptSafe(kept, keptCount);
+        g_tlsInBuildingRenderPass = false;
+        SimPatches_ReleaseBuildingVisSimLock();
+    }
+}
+
+static void* RunLockedBuildingRenderPassBody(void* rcx, void* rdx, void* r8, void* r9)
+{
     BYTE** ptrs[2] = { nullptr, nullptr };
     if (!SafeMemcpyPod(ptrs, g_exeBase + BUILDINGS_BEGIN_RVA, sizeof(ptrs)) || !ptrs[0] || ptrs[1] <= ptrs[0]) {
         return o_buildingRenderPass(rcx, rdx, r8, r9);
@@ -1989,13 +2094,31 @@ static void* HookedBuildingRenderPass(void* rcx, void* rdx, void* r8, void* r9)
     if (total == 0 || total >= 100000) {
         return o_buildingRenderPass(rcx, rdx, r8, r9);
     }
+    const bool enforceOffCamera =
+        g_on && Determinism_IsActive() && !(g_visibleIn && GetCurrentThreadId() == g_simThread);
     g_tlsRenderKept.clear();
     g_tlsRenderKept.resize(total);
     size_t keptCount = 0;
-    CollectAndApplyRenderPassVisible(g_tlsRenderKept.data(), total, &keptCount);
+    CollectAndApplyRenderPassVisible(g_tlsRenderKept.data(), total, &keptCount, enforceOffCamera);
     void* res = InvokeBuildingRenderPassWithRestore(
         rcx, rdx, r8, r9, g_tlsRenderKept.data(), keptCount, &g_tlsInBuildingRenderPass);
     g_tlsRenderKept.clear();
+    return res;
+}
+
+static void* HookedBuildingRenderPass(void* rcx, void* rdx, void* r8, void* r9)
+{
+    if (Determinism_WorldLoading() || !SafeIsWorldLoaded(g_exeBase) || !o_buildingRenderPass ||
+        g_tlsInBuildingRenderPass || (g_inPhase && GetCurrentThreadId() == g_simThread)) {
+        return o_buildingRenderPass ? o_buildingRenderPass(rcx, rdx, r8, r9) : nullptr;
+    }
+    SimPatches_AcquireBuildingVisSimLock();
+    void* res = nullptr;
+    __try {
+        res = RunLockedBuildingRenderPassBody(rcx, rdx, r8, r9);
+    } __finally {
+        SimPatches_ReleaseBuildingVisSimLock();
+    }
     return res;
 }
 
@@ -2886,4 +3009,15 @@ bool SimPatches_AllToolCallSitesUniqueForTest()
         }
     }
     return true;
+}
+
+bool SimPatches_HasBytePatchForTest(unsigned int rva, unsigned char* outSize)
+{
+    for (size_t i = 0; i < PATCH_COUNT; ++i) {
+        if (kPatches[i].rva == rva) {
+            if (outSize) *outSize = kPatches[i].size;
+            return true;
+        }
+    }
+    return false;
 }

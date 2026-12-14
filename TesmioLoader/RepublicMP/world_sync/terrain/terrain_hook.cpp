@@ -6,9 +6,13 @@
 // Recording never calls a hooked function and never lets an exception
 // escape into the game.
 #include "terrain_hook.h"
+#include "../../core/engine_rva.h"
+#include "../../core/safe_mem.h"
 #include "../../lockstep/commands.h"
 #include "../../determinism/determinism.h"
 #include "../../session/save_sync.h"
+#include "../../session/two_states.h"
+#include "../../ui/lang.h"
 #include "../../ui/native_menu.h"
 #include "../networks/road_sync.h"
 #include <vector>
@@ -16,7 +20,6 @@
 #include <intrin.h>
 #pragma intrinsic(_ReturnAddress)
 
-#define WORLD_THIS_RVA 0xA1EF20
 #define TERRAIN_HOLDER_RVA 0x9DDC88 // *(exe+0x9941F0) + 0xED8 = C3D_TERRAIN*
 #define TERRAIN_HOLDER_OFFSET 0xF78
 #define ACTIVE_TOOL_OFFSET 0xD4C8 // *(char**)(thisPtr+0xD428) = active tool name (FUN_14030d1a0 strcmp's it)
@@ -377,6 +380,11 @@ static bool BeginEdit(int method, void* returnAddress, TerrainArgs& x)
         return false;
     }
     if (!remote && Commands_TakeLocal()) {
+        if (x.hasPos && !TwoStates_CheckBuildAllowed(x.pos[0], x.pos[2], Tr("изменение рельефа", "terraforming"))) {
+            x.suppressed = 1;
+            Record(method, returnAddress, x);
+            return false;
+        }
         g_lsTerrain.push_back({ method, x });
         x.suppressed = 1;
         Record(method, returnAddress, x);
@@ -601,7 +609,25 @@ void TerrainHook_LockstepFlush()
     g_lsTerrain.clear();
 }
 
-typedef void (*ClearGroundObjectsFn)(void* world, const float* pos, float radius, char flag);
+typedef void (*ClearGroundObjectsFn)(void* world, const float* pos, float radius, unsigned char flag);
+typedef void (*ResnapFoliageGridFn)(void* grid, const float* pos, float radius);
+
+static const unsigned char kClearGroundPrologue[16] = {
+    0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x48, 0x89, 0x48, 0x08, 0x55, 0x48, 0x8D, 0x68, 0xE8
+};
+static const unsigned char kResnapFoliagePrologue[16] = {
+    0x48, 0x8B, 0xC4, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x40, 0xD8, 0xFE, 0xFF, 0xFF
+};
+
+bool TerrainHook_IsCallableEngineRva(unsigned int rva, const unsigned char expectedPrologue[16])
+{
+    if (!g_exeBase || !expectedPrologue) return false;
+    const BYTE* fn = g_exeBase + rva;
+    if (SafeBytesMatch(fn, expectedPrologue, 16)) return true;
+    BYTE b0 = 0, b1 = 0;
+    if (!SafeReadPod(fn, &b0) || !SafeReadPod(fn + 1, &b1)) return false;
+    return b0 == 0xC3u || b0 == 0xE9u || (b0 == 0x48u && b1 == 0xB8u);
+}
 
 bool TerrainHook_ApplyCommand(const void* data, size_t size)
 {
@@ -613,17 +639,27 @@ bool TerrainHook_ApplyCommand(const void* data, size_t size)
     InterlockedIncrement(&g_terrainApplyingRemote);
     bool heightOpen = false;
     bool maskOpen = false;
-    ClearGroundObjectsFn clearGround = (ClearGroundObjectsFn)(g_exeBase + 0x3CD180);
-    void* world = (void*)(g_exeBase + WORLD_THIS_RVA);
+    bool heightEdited = false;
+    bool hasLastPos = false;
+    float lastPos[3] = {};
+    const bool canClearGround = TerrainHook_IsCallableEngineRva(CLEAR_GROUND_OBJECTS_RVA, kClearGroundPrologue);
+    ClearGroundObjectsFn clearGround = (ClearGroundObjectsFn)(g_exeBase + CLEAR_GROUND_OBJECTS_RVA);
+    BYTE* world = g_exeBase + WORLD_THIS_RVA;
     for (size_t i = 0; i < n; i++) {
         int m = e[i].method;
+        if (e[i].args.hasPos) {
+            lastPos[0] = e[i].args.pos[0];
+            lastPos[1] = e[i].args.pos[1];
+            lastPos[2] = e[i].args.pos[2];
+            hasLastPos = true;
+        }
         if (m == TM_SMOOTH_LIMITS) {
             // C3D_TERRAIN::EditSmoothWithLimits opens and closes the heightmap staging buffer internally.
             if (heightOpen) {
                 TerrainHook_HeightmapClose(terrain);
                 heightOpen = false;
             }
-            TerrainHook_ApplyEdit(terrain, m, e[i].args);
+            if (TerrainHook_ApplyEdit(terrain, m, e[i].args)) heightEdited = true;
             continue;
         }
         bool wantHeight = (m != TM_MASK);
@@ -636,14 +672,27 @@ bool TerrainHook_ApplyCommand(const void* data, size_t size)
             TerrainHook_MaskOpen(terrain);
             maskOpen = true;
         }
-        if (m == TM_RAISE_LOWER && e[i].args.f[1] > 0.0f) {
+        if (canClearGround && m == TM_RAISE_LOWER && e[i].args.f[1] > 0.0f) {
             float p[3] = { e[i].args.pos[0], e[i].args.pos[1], e[i].args.pos[2] };
             clearGround(world, p, e[i].args.f[1], 0);
         }
-        TerrainHook_ApplyEdit(terrain, m, e[i].args);
+        if (TerrainHook_ApplyEdit(terrain, m, e[i].args) && wantHeight) {
+            heightEdited = true;
+        }
     }
     if (maskOpen) TerrainHook_MaskClose(terrain);
     if (heightOpen) TerrainHook_HeightmapClose(terrain);
+    if (heightEdited && hasLastPos && TerrainHook_IsCallableEngineRva(RESNAP_FOLIAGE_GRID_RVA, kResnapFoliagePrologue)) {
+        void* foliageGrid = nullptr;
+        if (SafeReadPod(world + WORLD_FOLIAGE_GRID_OFFSET, &foliageGrid) &&
+            IsPointerLikeX64((uint64_t)(uintptr_t)foliageGrid)) {
+            __try {
+                float p[3] = { lastPos[0], lastPos[1], lastPos[2] };
+                ((ResnapFoliageGridFn)(g_exeBase + RESNAP_FOLIAGE_GRID_RVA))(foliageGrid, p, 60.3f);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
     InterlockedDecrement(&g_terrainApplyingRemote);
     return true;
 }

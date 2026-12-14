@@ -636,8 +636,12 @@ static PressOutcome Capture(const CONTEXT* c, PurchaseMsg& m, const char** why, 
         Ref_ReadVehicleTypeScriptName((U64)type, m.scriptName, sizeof(m.scriptName));
         m.refill = window[0x2B8] ? 1 : 0;
         m.depot = RefOf(world, depot);
-        m.customsRub = RefOf(world, *(BYTE**)(root + 0x2C0));
-        m.customsUsd = RefOf(world, *(BYTE**)(root + 0x2C8));
+        BYTE* rubCust = *(BYTE**)(root + 0x2C0);
+        if (!rubCust) rubCust = *(BYTE**)(window + 0x2C0);
+        BYTE* usdCust = *(BYTE**)(root + 0x2C8);
+        if (!usdCust) usdCust = *(BYTE**)(window + 0x2C8);
+        m.customsRub = RefOf(world, rubCust);
+        m.customsUsd = RefOf(world, usdCust);
         m.rubles = rubles;
         m.dollars = dollars;
         m.avail = checkAvail ? avail : 0.0f;
@@ -925,6 +929,34 @@ static void ApplyUsedMarketStep(BYTE* market, BYTE* type, const PurchaseMsg& m, 
     ((UsedApplyFn)(g_exeBase + 0x688650))(rec, v);
 }
 
+static void RegisterPurchasedVehicleOwnerIfTwoStates(const BYTE* veh)
+{
+    if (!veh || !TwoStates_IsActive()) return;
+    int owner = TwoStates_GetCommandOwner();
+    if (owner != 1 && owner != 2) owner = TwoStates_LocalState();
+    if (owner != 1 && owner != 2) return;
+    int vehId = -1;
+    if (SafeReadPod(veh + VEH_ID_OFFSET, &vehId) && vehId >= 0) {
+        TwoStates_RegisterVehicleOwner(vehId, owner);
+    }
+}
+
+void Purchase_RegisterSpawnedVehicleOwnerForTest(const BYTE* veh)
+{
+    RegisterPurchasedVehicleOwnerIfTwoStates(veh);
+}
+
+static void ResetConstructionOfficeDispatchCooldown(BYTE* depot, unsigned dkind)
+{
+    if (!depot) return;
+    // Category 0x0C = Road Construction Office, 0x0E = Rail Construction Office (BUILDING::TYPE+0x368).
+    // Normalize +0xFC4 dispatch cooldown to 0 on purchase so Host and Client evaluate post-purchase
+    // CO dispatch on the exact same simulation tick in Mode=0 and Mode=1.
+    if (dkind == 0x0Cu || dkind == 0x0Eu) {
+        (void)SafeWritePod(depot + BLD_CO_DISPATCH_COOLDOWN_OFFSET, (int)0);
+    }
+}
+
 static void SpawnTrailersInSlot(BYTE* world, BYTE* type, BYTE* depot, BYTE* leadVehicle, __int64 trailers, unsigned slot)
 {
     CreateFn create = (CreateFn)(g_exeBase + 0x403E60);
@@ -932,8 +964,10 @@ static void SpawnTrailersInSlot(BYTE* world, BYTE* type, BYTE* depot, BYTE* lead
     const unsigned __int64 minusOne = 0xFFFFFFFFu;
     for (__int64 i = 1; i <= trailers; i++) {
         BYTE* t = *(BYTE**)(type + 0x7C58) + (i - 1) * 0x110;
-        create(world, *(BYTE**)(t + 0x100), depot, 1, (unsigned)i, t[0x108], 0, slot, 0, 1, 0);
-        couple(world, leadVehicle, LastVehicle(world), minusOne, 0, 1, 0);
+        BYTE* tv = create(world, *(BYTE**)(t + 0x100), depot, 1, (unsigned)i, t[0x108], 0, slot, 0, 1, 0);
+        if (!tv) tv = LastVehicle(world);
+        RegisterPurchasedVehicleOwnerIfTwoStates(tv);
+        couple(world, leadVehicle, tv, minusOne, 0, 1, 0);
     }
 }
 
@@ -1198,8 +1232,9 @@ static const char* ReplayVehicle(BYTE* world, const PurchaseMsg& m, BYTE* type, 
     *(BYTE**)(win + 0x2C8) = customsUsd;
     BYTE* customs = nullptr;
     if (realistic) {
-        if (win[0x2B8]) ((RefillFn)(g_exeBase + 0x7A76D0))(world, win);
-        customs = m.kind == 2 ? *(BYTE**)(win + 0x2C0) : *(BYTE**)(win + 0x2C8);
+        BYTE* carriedCustoms = (m.kind == 2) ? customsRub : customsUsd;
+        if (win[0x2B8] && !carriedCustoms) ((RefillFn)(g_exeBase + 0x7A76D0))(world, win);
+        customs = (m.kind == 2) ? *(BYTE**)(win + 0x2C0) : *(BYTE**)(win + 0x2C8);
     }
     int slot = -1;
     BYTE* market = nullptr;
@@ -1227,28 +1262,35 @@ static const char* ReplayVehicle(BYTE* world, const PurchaseMsg& m, BYTE* type, 
         BYTE* v = create(world, type, depot, 1, trailers ? 0 : minusOne, 0, 0, (unsigned)slot, 0, 1, 0);
         if (!v) v = LastVehicle(world);
         if (!v) return "no vehicle created";
+        RegisterPurchasedVehicleOwnerIfTwoStates(v);
         addToSlot(slotList(depot), v);
         SpawnTrailersInSlot(world, type, depot, v, trailers, (unsigned)slot);
         if (customsDepot && m.used && v) ApplyUsedMarketStep(market, type, m, v);
         slotDone(world, depot, *(BYTE**)(depot + 0x970) + (__int64)slot * 0xE0);
+        ResetConstructionOfficeDispatchCooldown(depot, dkind);
         return nullptr;
     }
     if (realistic && (cat == 1 || cat - 4 <= 1) && slot < 0) return "refused (no slot)";
     BYTE* v = create(world, type, depot, 1, trailers ? 0 : minusOne, 0, 0, minusOne, 0, 1, 0);
+    if (!v) v = LastVehicle(world);
+    RegisterPurchasedVehicleOwnerIfTwoStates(v);
     if (trailers) {
-        if (realistic) *(BYTE**)(v + 0x4F0) = *(BYTE**)(v + 0x4F8) = customs;
+        if (realistic && v) *(BYTE**)(v + 0x4F0) = *(BYTE**)(v + 0x4F8) = customs;
         for (__int64 i = 1; i <= trailers; i++) {
             BYTE* t = *(BYTE**)(type + 0x7C58) + (i - 1) * 0x110;
-            BYTE* tv = create(world, *(BYTE**)(t + 0x100), depot, 1, (unsigned)i, t[0x108], 0, minusOne, v[0x67D], 1, 0);
+            BYTE* tv = create(world, *(BYTE**)(t + 0x100), depot, 1, (unsigned)i, t[0x108], 0, minusOne, v ? v[0x67D] : 0, 1, 0);
+            if (!tv) tv = LastVehicle(world);
+            RegisterPurchasedVehicleOwnerIfTwoStates(tv);
             if (realistic && tv) {
                 *(BYTE**)(tv + 0x4F0) = customs;
-                *(BYTE**)(tv + 0x4F8) = *(BYTE**)(v + 0x4F0);
+                *(BYTE**)(tv + 0x4F8) = v ? *(BYTE**)(v + 0x4F0) : customs;
             }
-            couple(world, v, LastVehicle(world), minusOne, 0, 1, 0);
+            couple(world, v, tv, minusOne, 0, 1, 0);
         }
     }
     if (m.used && v) ApplyUsedMarketStep(market, type, m, v);
     if (realistic && v) RouteRealisticVehicleDelivery(world, m, depot, customs, slot, v);
+    ResetConstructionOfficeDispatchCooldown(depot, dkind);
     return nullptr;
 }
 
@@ -1347,7 +1389,7 @@ static const char* Replay(const PurchaseMsg& m)
             if (TwoStates_IsActive() && TwoStates_GetCommandOwner() != 0) {
                 float dx = *(const float*)(depot + OBJ_POS_OFFSET);
                 float dz = *(const float*)(depot + OBJ_POS_OFFSET + 8);
-                int depotOwner = TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(dx, dz), dx, dz);
+                int depotOwner = TwoStates_GetBuildingOwner(m.depot.id, dx, dz);
                 if (depotOwner != TwoStates_GetCommandOwner()) return "refused (foreign building)";
             }
             if (!WriteVariants(type, m)) return "the trailers differ";
@@ -1442,6 +1484,11 @@ bool Purchase_ReplayForTest(const PurchaseMsg& m)
     clean.scriptName[sizeof(clean.scriptName) - 1] = '\0';
     clean.targetScriptName[sizeof(clean.targetScriptName) - 1] = '\0';
     return Replay(clean) == nullptr;
+}
+
+int Purchase_ResolveDepotOwnerForTest(int depotId, float x, float z)
+{
+    return TwoStates_GetBuildingOwner(depotId, x, z);
 }
 
 static bool SafeCallDepotSlotOf(SlotFn slotOf, BYTE* world, BYTE* bld, BYTE* type,
@@ -1542,7 +1589,7 @@ static bool IsSmokeBuildingReady(BYTE* b, bool wantCustoms, int stateOwner, bool
         if ((dx * dx + dz * dz) > (45.0f * 45.0f)) return false;
     }
     if (!wantCustoms && twoStatesActive) {
-        if (TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(bx, bz), bx, bz) != stateOwner) return false;
+        if (TwoStates_GetBuildingOwner(bldId, bx, bz) != stateOwner) return false;
     }
     if (outBldId) *outBldId = bldId;
     return true;

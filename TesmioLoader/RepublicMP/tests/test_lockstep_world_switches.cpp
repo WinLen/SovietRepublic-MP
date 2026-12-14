@@ -6164,3 +6164,615 @@ bool Test_Perf_CommandsSboMemoAndRoadSyncAtomicQueue()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Suite V1827-B: Terraforming Brush Overhaul (Press Order, Step Latch, Level2
+// Target Lock, Paid/Free/CO-Excavator Modes, DemolishGround 4/8-Arg, Foliage
+// Resnap, Mode=0/1) & SECOND_ROAD Placement-After-Demolish Determinism
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct V1827TerrainBrushMockState {
+    float heights[5];
+    int   toolCalls;
+    int   activeDeformCalls;
+    int   lastMode;
+    bool  lastForcedPress;
+    bool  lastForcedPressOff;
+    int   lastAutoRub;
+    int   lastAutoUsd;
+    BYTE  lastFreeLandscape;
+    float lastTargetSeen;
+    int   releaseExcavCalls;
+    int   clearGroundCalls;
+    float clearGroundLastRadius;
+    int   paintGroundCalls;
+    float paintGroundLastZ;
+    int   paintGroundLastAlpha;
+    int   resnapFoliageCalls;
+    void* resnapLastGrid;
+    float resnapLastRadius;
+    int   tmRaiseCalls;
+    int   tmHeightOpenCalls;
+    int   tmHeightCloseCalls;
+    uintptr_t dummyExcavPtr;
+};
+
+static V1827TerrainBrushMockState g_v1827Terr = {};
+static BYTE* g_v1827BrushRelayPage = nullptr;
+static bool  g_v1827BrushInstalled = false;
+
+static unsigned char* MockAllocNearForBrushV1827(unsigned char* base, size_t bytes)
+{
+    if (g_v1827BrushRelayPage) return g_v1827BrushRelayPage;
+    const uintptr_t target = reinterpret_cast<uintptr_t>(base);
+    for (intptr_t delta = 0x02000000; delta < 0x70000000; delta += 0x01000000) {
+        for (int sign = -1; sign <= 1; sign += 2) {
+            const uintptr_t cand = (sign < 0 && target > static_cast<uintptr_t>(delta))
+                ? (target - static_cast<uintptr_t>(delta))
+                : (target + static_cast<uintptr_t>(delta));
+            void* mem = VirtualAlloc(reinterpret_cast<void*>(cand), bytes ? bytes : 4096u,
+                                     MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            if (mem) {
+                g_v1827BrushRelayPage = static_cast<BYTE*>(mem);
+                return g_v1827BrushRelayPage;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Mirrors C3DDLL64+0x4D530 (C3D_INPUT::GetMouseLeftPressAOff): reads [input+0x301] AND clears it to 0!
+static bool MockC3dGetMouseLeftPressAOff(void* input)
+{
+    BYTE* b = static_cast<BYTE*>(input);
+    const bool pressed = (b[0x301u] != 0u);
+    b[0x301u] = 0u;
+    return pressed;
+}
+
+// Mirrors C3DDLL64+0x4D410 (C3D_INPUT::GetMouseLeftPress): non-destructively reads [input+0x301].
+static bool MockC3dGetMouseLeftPress(void* input)
+{
+    const BYTE* b = static_cast<const BYTE*>(input);
+    return b[0x301u] != 0u;
+}
+
+static void MockReleaseExcavatorsV1827(unsigned __int64 world)
+{
+    ++g_v1827Terr.releaseExcavCalls;
+    BYTE* w = reinterpret_cast<BYTE*>(world);
+    const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(w + WORLD_BORROWED_EXCAV_BEGIN_OFF);
+    *reinterpret_cast<uintptr_t*>(w + WORLD_BORROWED_EXCAV_END_OFF) = beg;
+    const uintptr_t pb = *reinterpret_cast<const uintptr_t*>(w + WORLD_EXCAV_POINTS_BEGIN_OFFSET);
+    *reinterpret_cast<uintptr_t*>(w + WORLD_EXCAV_POINTS_END_OFFSET) = pb;
+    *reinterpret_cast<int*>(w + 0xD3D8u) = 0;
+    *reinterpret_cast<float*>(w + 0xD414u) = 0.0f;
+}
+
+static void MockClearGroundObjectsV1827(unsigned __int64 /*world*/, const float* pos, float radius, unsigned char /*flag*/)
+{
+    if (pos && isfinite(pos[0]) && isfinite(pos[2])) {
+        ++g_v1827Terr.clearGroundCalls;
+        g_v1827Terr.clearGroundLastRadius = radius;
+    }
+}
+
+static void MockPaintGroundV1827(unsigned __int64 /*world*/, const float* pos, int channel,
+                                 float /*rIn*/, float /*rOut*/, int alpha, float /*density*/, float /*scale*/)
+{
+    // Native 0x432AB0 dereferences [rdx+8] (pos[2]); passing nullptr previously crashed with 0xC0000005!
+    if (pos && channel == 2) {
+        ++g_v1827Terr.paintGroundCalls;
+        g_v1827Terr.paintGroundLastZ = pos[2];
+        g_v1827Terr.paintGroundLastAlpha = alpha;
+    }
+}
+
+static void MockResnapFoliageGridV1827(void* grid, const float* pos, float radius)
+{
+    if (grid && pos) {
+        ++g_v1827Terr.resnapFoliageCalls;
+        g_v1827Terr.resnapLastGrid = grid;
+        g_v1827Terr.resnapLastRadius = radius;
+    }
+}
+
+static unsigned __int64 MockTerrainBrushRoutineV1827(unsigned __int64 world, unsigned __int64 modeArg)
+{
+    ++g_v1827Terr.toolCalls;
+    BYTE* w = reinterpret_cast<BYTE*>(world);
+    const int mode = static_cast<int>(static_cast<unsigned>(modeArg));
+    const BYTE down = g_mockExeBuffer[0xA9EF50u];
+    const BYTE press = g_mockExeBuffer[0xA9EF51u];
+
+    // Native 0x3C7CBA..0x3C7D12: whenever *PRESS_RVA != 0 || *DOWN_RVA == 0, overwrites +0xD4F8 with cursor Y!
+    if (press != 0u || down == 0u) {
+        *reinterpret_cast<float*>(w + 0xD4F8u) = *reinterpret_cast<const float*>(w + 0xFA0u);
+    }
+    if (down == 0u) {
+        return 0ULL;
+    }
+
+    // Invoke the patched C3D_INPUT call sites at 0x3C98B0 (PressAOff) and 0x3C9AB8 (Press) through the relay!
+    using SiteCallFn = bool (*)(void*);
+    void* inputObj = g_mockExeBuffer + 0xA9EC50u;
+    int relOff = 0, relPr = 0;
+    memcpy(&relOff, g_mockExeBuffer + 0x3C98B0u + 1u, 4);
+    memcpy(&relPr, g_mockExeBuffer + 0x3C9AB8u + 1u, 4);
+    const auto fnPressOff = reinterpret_cast<SiteCallFn>(g_mockExeBuffer + 0x3C98B0u + 5u + relOff);
+    const auto fnPress = reinterpret_cast<SiteCallFn>(g_mockExeBuffer + 0x3C9AB8u + 5u + relPr);
+    g_v1827Terr.lastForcedPressOff = fnPressOff(inputObj);
+    g_v1827Terr.lastForcedPress = fnPress(inputObj);
+
+    ++g_v1827Terr.activeDeformCalls;
+    g_v1827Terr.lastMode = mode;
+    g_v1827Terr.lastAutoRub = *reinterpret_cast<const int*>(w + 0xB20u);
+    g_v1827Terr.lastAutoUsd = *reinterpret_cast<const int*>(w + 0xB24u);
+    g_v1827Terr.lastFreeLandscape = w[WORLD_FREE_LANDSCAPE_OFFSET];
+    const float target = *reinterpret_cast<const float*>(w + 0xD4F8u);
+    g_v1827Terr.lastTargetSeen = target;
+
+    const bool hasPayOrFree = (g_v1827Terr.lastAutoRub != 0 || g_v1827Terr.lastAutoUsd != 0 ||
+                               g_v1827Terr.lastFreeLandscape != 0u);
+    if (!hasPayOrFree) {
+        // Realistic CO excavator mode: only acts if GetMouseLeftPress was true to borrow excavators!
+        if (!g_v1827Terr.lastForcedPress) {
+            return 0ULL;
+        }
+        *reinterpret_cast<uintptr_t*>(w + WORLD_BORROWED_EXCAV_BEGIN_OFF) =
+            reinterpret_cast<uintptr_t>(&g_v1827Terr.dummyExcavPtr);
+        *reinterpret_cast<uintptr_t*>(w + WORLD_BORROWED_EXCAV_END_OFF) =
+            reinterpret_cast<uintptr_t>(&g_v1827Terr.dummyExcavPtr + 1);
+        *reinterpret_cast<float*>(w + 0xD414u) = 25.0f;
+    }
+
+    float prev[5] = {};
+    memcpy(prev, g_v1827Terr.heights, sizeof(prev));
+    for (int i = 0; i < 5; ++i) {
+        if (mode == 0) g_v1827Terr.heights[i] += 2.0f;
+        else if (mode == 1) g_v1827Terr.heights[i] -= 1.5f;
+        else if (mode == 2 || mode == 3) g_v1827Terr.heights[i] = target;
+        else if (mode == 4 && i > 0 && i < 4) {
+            g_v1827Terr.heights[i] = 0.5f * (prev[i - 1] + prev[i + 1]);
+        }
+    }
+    return 1ULL;
+}
+
+static void WriteE8CallAtV1827(BYTE* base, unsigned siteRva, unsigned targetRva)
+{
+    BYTE* at = base + siteRva;
+    at[0] = 0xE8u;
+    const int32_t rel = static_cast<int32_t>(targetRva) - static_cast<int32_t>(siteRva + 5u);
+    memcpy(at + 1u, &rel, 4);
+}
+
+static void WriteFF15CallAtV1827(BYTE* base, unsigned siteRva, unsigned slotRva)
+{
+    BYTE* at = base + siteRva;
+    at[0] = 0xFFu;
+    at[1] = 0x15u;
+    const int32_t rel = static_cast<int32_t>(slotRva) - static_cast<int32_t>(siteRva + 6u);
+    memcpy(at + 2u, &rel, 4);
+}
+
+static void EnsureMockBrushTerrainInstalledV1827()
+{
+    g_mockExeBuffer[0x31C090u] = 0xC3u; // LEDGER_RVA ret
+    using GetterFn = bool (*)(void*);
+    *reinterpret_cast<GetterFn*>(g_mockExeBuffer + 0x8B1950u) = &MockC3dGetMouseLeftPressAOff;
+    *reinterpret_cast<GetterFn*>(g_mockExeBuffer + 0x8B1958u) = &MockC3dGetMouseLeftPress;
+
+    WriteFF15CallAtV1827(g_mockExeBuffer, 0x3C98B0u, 0x8B1950u);
+    WriteFF15CallAtV1827(g_mockExeBuffer, 0x3C9AB8u, 0x8B1958u);
+    WriteFF15CallAtV1827(g_mockExeBuffer, 0x3C9B09u, 0x8B1958u);
+    static const unsigned kLedgerSites[6] = { 0x3C9C2Du, 0x3C9D43u, 0x2E83C4u, 0x2E84B2u, 0x53D834u, 0x53D931u };
+    for (unsigned s : kLedgerSites) {
+        WriteE8CallAtV1827(g_mockExeBuffer, s, 0x31C090u);
+    }
+
+    TsmHost brushHost = g_mockHost;
+    brushHost.allocNear = &MockAllocNearForBrushV1827;
+    BrushTools_Bind(&brushHost);
+    if (!g_v1827BrushInstalled) {
+        BrushTools_ResetStepPressForTest();
+        static const unsigned char kTerrExpect[16] = {
+            0x48, 0x8b, 0xc4, 0x55, 0x41, 0x54, 0x41, 0x55,
+            0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0xd8
+        };
+        memcpy(g_mockExeBuffer + 0x3C7AD0u, kTerrExpect, 16);
+        g_v1827BrushInstalled = BrushTools_Install() && BrushTools_Ready(0);
+    } else if (g_v1827BrushRelayPage) {
+        // Re-apply the 6-byte relay calls into freshly reset g_mockExeBuffer
+        const unsigned sites[3] = { 0x3C98B0u, 0x3C9AB8u, 0x3C9B09u };
+        const int getters[3] = { 0, 1, 1 };
+        for (int i = 0; i < 3; ++i) {
+            BYTE* at = g_mockExeBuffer + sites[i];
+            at[0] = 0xE8u;
+            const int32_t rel = static_cast<int32_t>(
+                reinterpret_cast<intptr_t>(g_v1827BrushRelayPage + getters[i] * 16) -
+                reinterpret_cast<intptr_t>(at + 5));
+            memcpy(at + 1, &rel, 4);
+            at[5] = 0x90u;
+        }
+    }
+    WriteAbsJmp12(g_mockExeBuffer + 0x3C7AD0u, reinterpret_cast<void*>(&MockTerrainBrushRoutineV1827));
+    WriteAbsJmp12(g_mockExeBuffer + RELEASE_EXCAVATORS_RVA, reinterpret_cast<void*>(&MockReleaseExcavatorsV1827));
+    WriteAbsJmp12(g_mockExeBuffer + CLEAR_GROUND_OBJECTS_RVA, reinterpret_cast<void*>(&MockClearGroundObjectsV1827));
+    WriteAbsJmp12(g_mockExeBuffer + PAINT_GROUND_RVA, reinterpret_cast<void*>(&MockPaintGroundV1827));
+    WriteAbsJmp12(g_mockExeBuffer + RESNAP_FOLIAGE_GRID_RVA, reinterpret_cast<void*>(&MockResnapFoliageGridV1827));
+}
+
+static void MockOrigTmRaiseLowerV1827(void*, const float*, float, float, float, float, bool)
+{
+    ++g_v1827Terr.tmRaiseCalls;
+}
+static void MockOrigTmHeightOpenV1827(void*) { ++g_v1827Terr.tmHeightOpenCalls; }
+static void MockOrigTmHeightCloseV1827(void*) { ++g_v1827Terr.tmHeightCloseCalls; }
+static void MockOrigTmNoopVoidV1827(void*) {}
+static void MockOrigTmNoopVec3V1827(void*, const float*, float, float, float, bool) {}
+
+static int MockPatchIatTerrainV1827(void*, const char*, const char* sym, void*, void** outOrig, const char*)
+{
+    if (!sym || !outOrig) return 0;
+    if (strstr(sym, "EditRaiseLower@") != nullptr) *outOrig = reinterpret_cast<void*>(&MockOrigTmRaiseLowerV1827);
+    else if (strstr(sym, "HeightmapTextureOpen@") != nullptr) *outOrig = reinterpret_cast<void*>(&MockOrigTmHeightOpenV1827);
+    else if (strstr(sym, "HeightmapTextureClose@") != nullptr) *outOrig = reinterpret_cast<void*>(&MockOrigTmHeightCloseV1827);
+    else if (strstr(sym, "EditSmooth@") != nullptr || strstr(sym, "EditLevel@") != nullptr)
+        *outOrig = reinterpret_cast<void*>(&MockOrigTmNoopVec3V1827);
+    else *outOrig = reinterpret_cast<void*>(&MockOrigTmNoopVoidV1827);
+    return 1;
+}
+
+static bool SubTest_V1827_TerraformingBrushModesExcavatorsAndFoliage()
+{
+    ResetMockWorldMemory();
+    g_v1827Terr = {};
+    for (int i = 0; i < 5; ++i) g_v1827Terr.heights[i] = 10.0f;
+
+    EnsureMockBrushTerrainInstalledV1827();
+    TEST_CHECK(g_v1827BrushInstalled);
+    BrushTools_ResetStepPressForTest();
+    BrushTools_SetTestTimeMs(1000ULL);
+    Commands_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    BYTE* world = g_mockExeBuffer + WORLD_THIS_RVA;
+    std::vector<BYTE> menuBuf(5u * 0x2D0u, 0u);
+    static const char* const kMenuNames[5] = {
+        "terrain_raise", "terrain_lower", "terrain_level", "terrain_level2", "terrain_level3"
+    };
+    for (int i = 0; i < 5; ++i) {
+        strncpy_s(reinterpret_cast<char*>(menuBuf.data() + static_cast<size_t>(i) * 0x2D0u),
+                  32u, kMenuNames[i], _TRUNCATE);
+    }
+    *reinterpret_cast<BYTE**>(world + 0xD320u) = menuBuf.data();
+    *reinterpret_cast<BYTE**>(world + 0xD328u) = menuBuf.data() + menuBuf.size();
+
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 1) Destructive GetMouseLeftPressAOff order + CO Realistic Excavator mode (autoPay=0, freeLandscape=0):
+    //    Set C3D_INPUT [input+0x301] = 1. Sample() MUST read GetMouseLeftPress BEFORE GetMouseLeftPressAOff
+    //    clears [input+0x301], so Replay() sees forced press == 1, borrows CO excavators, deforms terrain,
+    //    and immediately calls RELEASE_EXCAVATORS_RVA (0x3C79A0) so borrowed vector is empty after boundary!
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 0u * 0x2D0u; // terrain_raise
+    *reinterpret_cast<float*>(world + 0xF9Cu) = -800.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 10.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 300.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 12.0f;
+    *reinterpret_cast<int*>(world + 0xB20u) = 0; // no auto-pay RUB
+    *reinterpret_cast<int*>(world + 0xB24u) = 0; // no auto-pay USD
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 0u;     // Realistic CO excavator mode!
+
+    g_mockExeBuffer[0xA9EC50u + 0x301u] = 1u;
+    g_mockExeBuffer[0xA9EF50u] = 1u; // LMB down
+    g_mockExeBuffer[0xA9EF51u] = 1u; // LMB press
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(g_mockExeBuffer[0xA9EC50u + 0x301u] == 0u); // GetMouseLeftPressAOff cleared it
+    TEST_CHECK(Commands_Due(0));
+
+    Commands_Boundary(0);
+    TEST_CHECK(g_v1827Terr.lastForcedPress);
+    TEST_CHECK(g_v1827Terr.lastForcedPressOff);
+    TEST_CHECK_NEAR(g_v1827Terr.heights[2], 12.0f, 1e-4f);
+    TEST_CHECK(g_v1827Terr.releaseExcavCalls == 1);
+    TEST_CHECK(*reinterpret_cast<const uintptr_t*>(world + WORLD_BORROWED_EXCAV_BEGIN_OFF) ==
+               *reinterpret_cast<const uintptr_t*>(world + WORLD_BORROWED_EXCAV_END_OFF));
+
+    // Releasing LMB clears BrushTools_IsActive() automatically so TakeMoney suppression cannot stick
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+    TEST_CHECK(!BrushTools_IsActive());
+
+    // 2) Sim Step Frame click latching while paused/running + "Flatten from Center" (terrain_level2, mode==3)
+    //    target height preservation across Sim Step Frames and throttled Held Frames!
+    *reinterpret_cast<int*>(world + 0xB20u) = 1; // auto-pay RUB
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = nullptr;
+    Determinism_BeforePrepare();
+    TEST_CHECK(Determinism_InStepFrame());
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 3u * 0x2D0u; // terrain_level2
+    *reinterpret_cast<float*>(world + 0xFA0u) = 42.5f; // initial center height at click!
+    g_mockExeBuffer[0xA9EF50u] = 1u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 3ULL);
+    TEST_CHECK(!Commands_Due(1)); // step frame did not mutate or submit yet, latched press!
+
+    // Held frame after Late consumes latched press, locks g_stroke.target = 42.5f
+    Determinism_AfterLate();
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+    BrushTools_SetTestTimeMs(1100ULL);
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 3ULL);
+    TEST_CHECK_NEAR(BrushTools_GetLockedTargetForTest(), 42.5f, 1e-4f);
+    TEST_CHECK(Commands_Due(1));
+    Commands_Boundary(1);
+    TEST_CHECK_NEAR(g_v1827Terr.heights[2], 42.5f, 1e-4f);
+
+    // Continuing drag moves cursor onto slope Y=17.0f across a throttled Held Frame AND a Sim Step Frame:
+    // MaskAndInvokeBrushTool (*down==0) tries to overwrite +0xD4F8 with 17.0f, but g_stroke.target MUST stay 42.5f!
+    *reinterpret_cast<float*>(world + 0xF9Cu) = -792.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 17.0f;
+    BrushTools_SetTestTimeMs(1110ULL); // throttled (<33ms)
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 3ULL);
+    TEST_CHECK_NEAR(BrushTools_GetLockedTargetForTest(), 42.5f, 1e-4f);
+
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = nullptr;
+    Determinism_BeforePrepare();
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 3u * 0x2D0u;
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 3ULL);
+    Determinism_AfterLate();
+    TEST_CHECK_NEAR(BrushTools_GetLockedTargetForTest(), 42.5f, 1e-4f);
+
+    BrushTools_SetTestTimeMs(1160ULL); // unthrottled continuing sample on slope!
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 3ULL);
+    TEST_CHECK(Commands_Due(2));
+    Commands_Boundary(2);
+    TEST_CHECK_NEAR(g_v1827Terr.lastTargetSeen, 42.5f, 1e-4f);
+
+    // 3) Lower (mode==1), Level (mode==2), Smooth (mode==4) & Mode=1 (TwoStates) Host vs Client + freeLandscape flag
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    BrushTools_ResetStepPressForTest();
+    const double initRub[2] = { 500000.0, 500000.0 };
+    const double initUsd[2] = { 500000.0, 500000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 0.0f, false, initRub, initUsd); // Mode=1: Host owns State 1 (x < 0)
+
+    // Host attempting to terraform in State 2 (x = +600) MUST be blocked by TwoStates_CheckBuildAllowed
+    const float foreignPos[3] = { 600.0f, 42.5f, 200.0f };
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 1u * 0x2D0u; // terrain_lower
+    *reinterpret_cast<float*>(world + 0xF9Cu) = foreignPos[0];
+    *reinterpret_cast<float*>(world + 0xFA0u) = foreignPos[1];
+    *reinterpret_cast<float*>(world + 0xFA4u) = foreignPos[2];
+    g_mockExeBuffer[0xA9EF50u] = 1u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_SetTestTimeMs(1300ULL);
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 1ULL);
+    TEST_CHECK(!Commands_Due(3));
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+
+    // Smoke strokes for Lower (mode 1), Level (mode 2), and Smooth (mode 4) with freeLandscape propagation
+    const float ownPos[3] = { -600.0f, 42.5f, 200.0f };
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 0u; // receiver local freeLandscape is 0, sender carries 0x08!
+    TEST_CHECK(BrushTools_SubmitSmokeTerrainStroke(1, ownPos, 14.0f, 30.0f, 0x02u | 0x08u));
+    Commands_Boundary(3);
+    TEST_CHECK(g_v1827Terr.lastMode == 1 && g_v1827Terr.lastFreeLandscape == 1u);
+    TEST_CHECK(world[WORLD_FREE_LANDSCAPE_OFFSET] == 0u); // local flag restored!
+    TEST_CHECK_NEAR(g_v1827Terr.heights[2], 41.0f, 1e-4f);
+
+    TEST_CHECK(BrushTools_SubmitSmokeTerrainStroke(2, ownPos, 14.0f, 25.0f, 0x04u)); // USD auto-pay
+    Commands_Boundary(4);
+    TEST_CHECK(g_v1827Terr.lastMode == 2 && g_v1827Terr.lastAutoUsd == 1);
+    TEST_CHECK_NEAR(g_v1827Terr.heights[2], 25.0f, 1e-4f);
+
+    g_v1827Terr.heights[1] = 20.0f;
+    g_v1827Terr.heights[2] = 30.0f;
+    g_v1827Terr.heights[3] = 20.0f;
+    TEST_CHECK(BrushTools_SubmitSmokeTerrainStroke(4, ownPos, 14.0f, 25.0f, 0x02u)); // Smooth
+    Commands_Boundary(5);
+    TEST_CHECK(g_v1827Terr.lastMode == 4);
+    TEST_CHECK_NEAR(g_v1827Terr.heights[2], 20.0f, 1e-4f);
+
+    // Switch to Client (State 2, x > 0): Client terraforming in State 2 succeeds!
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 0.0f, false, initRub, initUsd);
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 0u * 0x2D0u;
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 650.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 20.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 200.0f;
+    g_mockExeBuffer[0xA9EF50u] = 1u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_SetTestTimeMs(1500ULL);
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(Commands_Due(6));
+    Commands_Boundary(6);
+    TEST_CHECK_NEAR(g_v1827Terr.heights[2], 22.0f, 1e-4f);
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+
+    // 4) KIND_DEMOLISH_GROUND (kind == 4): 4-arg 0x3CD180 & 8-arg 0x432AB0 with non-null pos + NaN/bounds rejection
+    #pragma pack(push, 1)
+    struct RawBrushWire {
+        unsigned origin, serial, sequence;
+        int kind, mode, record;
+        char name[32];
+        float cursor[3], brush, target, s374;
+        int s338;
+        unsigned char timer[16];
+        unsigned char press, pressOff, pad[2];
+        float held, cost, timers[10], tree;
+    };
+    #pragma pack(pop)
+    RawBrushWire demMsg = {};
+    demMsg.kind = 4;
+    demMsg.cursor[0] = 520.0f;
+    demMsg.cursor[1] = 18.0f;
+    demMsg.cursor[2] = -310.0f;
+    demMsg.brush = 24.0f;
+    TEST_CHECK(BrushTools_ApplyCommand(&demMsg, sizeof(demMsg)));
+    TEST_CHECK(g_v1827Terr.clearGroundCalls == 1);
+    TEST_CHECK_NEAR(g_v1827Terr.clearGroundLastRadius, 24.0f, 1e-4f);
+    TEST_CHECK(g_v1827Terr.paintGroundCalls == 1);
+    TEST_CHECK_NEAR(g_v1827Terr.paintGroundLastZ, -310.0f, 1e-4f);
+    TEST_CHECK(g_v1827Terr.paintGroundLastAlpha == 0xFF);
+
+    demMsg.brush = 999.0f; // > 512m OOB radius rejected
+    TEST_CHECK(!BrushTools_ApplyCommand(&demMsg, sizeof(demMsg)));
+    demMsg.brush = 15.0f;
+    demMsg.cursor[0] = std::numeric_limits<float>::quiet_NaN();
+    TEST_CHECK(!BrushTools_ApplyCommand(&demMsg, sizeof(demMsg)));
+
+    // 5) TerrainHook_ApplyCommand invokes 0x3CD180 on TM_RAISE_LOWER and 0x60F460 foliage resnap with [world+0x60] & 60.3f
+    TsmHost terrHost = g_mockHost;
+    terrHost.patchIat = &MockPatchIatTerrainV1827;
+    TerrainHook_Bind(&terrHost);
+    TEST_CHECK(InstallTerrainHooks());
+    TerrainHook_Bind(&g_mockHost);
+
+    alignas(16) BYTE fakeTerrainHolder[0x1000] = {};
+    alignas(16) BYTE fakeTerrainObj[64] = {};
+    alignas(16) BYTE fakeFoliageGrid[64] = {};
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + 0x9DDC88u) = fakeTerrainHolder;
+    *reinterpret_cast<BYTE**>(fakeTerrainHolder + 0xF78u) = fakeTerrainObj;
+    *reinterpret_cast<BYTE**>(world + WORLD_FOLIAGE_GRID_OFFSET) = fakeFoliageGrid;
+
+    struct RawLsTerrainEdit {
+        int method;
+        TerrainArgs args;
+    };
+    RawLsTerrainEdit edit = {};
+    edit.method = TM_RAISE_LOWER;
+    edit.args.hasPos = 1u;
+    edit.args.pos[0] = 120.0f;
+    edit.args.pos[1] = 15.0f;
+    edit.args.pos[2] = 240.0f;
+    edit.args.nf = 4u;
+    edit.args.f[0] = 2.0f;
+    edit.args.f[1] = 18.0f; // radius > 0 triggers clearGround
+    TEST_CHECK(TerrainHook_ApplyCommand(&edit, sizeof(edit)));
+    TEST_CHECK(g_v1827Terr.tmHeightOpenCalls == 1 && g_v1827Terr.tmRaiseCalls == 1 && g_v1827Terr.tmHeightCloseCalls == 1);
+    TEST_CHECK(g_v1827Terr.clearGroundCalls == 2);
+    TEST_CHECK(g_v1827Terr.resnapFoliageCalls == 1);
+    TEST_CHECK(g_v1827Terr.resnapLastGrid == fakeFoliageGrid);
+    TEST_CHECK_NEAR(g_v1827Terr.resnapLastRadius, 60.3f, 1e-4f);
+
+    Commands_SetSession(COMMANDS_OFF);
+    Determinism_SetActiveForTest(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    TwoStates_OnSessionEnded();
+    BrushTools_SetTestTimeMs(0ULL);
+    BrushTools_ResetStepPressForTest();
+    BrushTools_Bind(&g_mockHost);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1827_SecondRoadPlacementAfterDemolishParity()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    BuildSync_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_THIS_RVA;
+
+    // 1) Network manager shortlists (+0xB00..+0xB08) across ROAD, SECOND_ROAD, and secondRailMgr,
+    //    plus a 0x800-byte short mock manager (must NOT fault under ASan!).
+    std::vector<BYTE> roadMgr(0xC00u, 0u);
+    std::vector<BYTE> secondRoadMgr(0xC00u, 0u);
+    std::vector<BYTE> secondRailMgr(0xC00u, 0u);
+    std::vector<BYTE> shortPipeMgr(0x800u, 0u); // shorter than +0xB08 -> CanAccessManagerShortlist must skip safely!
+
+    __int64 staleSegs[3] = { 0x11110000LL, 0x22220000LL, 0x33330000LL };
+    auto populateShortlist = [&](std::vector<BYTE>& mgr) {
+        *reinterpret_cast<__int64**>(mgr.data() + NET_SHORTLIST_BEGIN_OFFSET) = &staleSegs[0];
+        *reinterpret_cast<__int64**>(mgr.data() + NET_SHORTLIST_END_OFFSET) = &staleSegs[3];
+    };
+    populateShortlist(roadMgr);
+    populateShortlist(secondRoadMgr);
+    populateShortlist(secondRailMgr);
+
+    const RoadSyncCategoryInfo* roadInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_ROAD);
+    const RoadSyncCategoryInfo* pipeInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_PIPE);
+    const RoadSyncCategoryInfo* secRoadInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_SECOND_ROAD);
+    TEST_CHECK(roadInfo && pipeInfo && secRoadInfo);
+
+    *reinterpret_cast<BYTE**>(world + roadInfo->managerOffset) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + pipeInfo->managerOffset) = shortPipeMgr.data();
+    *reinterpret_cast<BYTE**>(world + secRoadInfo->managerOffset) = secondRoadMgr.data();
+    *reinterpret_cast<BYTE**>(world + SECOND_RAIL_NETWORK_OFFSET) = secondRailMgr.data();
+
+    const int cleared = RoadSync_EmptyAllShortlistsForTest(reinterpret_cast<__int64>(world));
+    TEST_CHECK(cleared == 3);
+    TEST_CHECK(*reinterpret_cast<__int64* const*>(roadMgr.data() + NET_SHORTLIST_END_OFFSET) == &staleSegs[0]);
+    TEST_CHECK(*reinterpret_cast<__int64* const*>(secondRoadMgr.data() + NET_SHORTLIST_END_OFFSET) == &staleSegs[0]);
+    TEST_CHECK(*reinterpret_cast<__int64* const*>(secondRailMgr.data() + NET_SHORTLIST_END_OFFSET) == &staleSegs[0]);
+
+    // 2) PlacementCollision_ShouldSuppressShortlistForTest: nested 0x5230E0 (0x52A70D) / 0x578570 (0x5783B8)
+    //    callers are NOT in the 19 direct kToolReturnRvas, so buildApplying / roadApplying MUST suppress shortlists!
+    void* nestedDragStepRet = g_mockExeBuffer + 0x52A70Du;
+    void* directToolRet = g_mockExeBuffer + 0x2E629Cu;
+    TEST_CHECK(!PlacementCollision_ShouldSuppressShortlistForTest(nestedDragStepRet, false, false));
+    TEST_CHECK(PlacementCollision_ShouldSuppressShortlistForTest(nestedDragStepRet, true, false));
+    TEST_CHECK(PlacementCollision_ShouldSuppressShortlistForTest(nestedDragStepRet, false, true));
+    TEST_CHECK(PlacementCollision_ShouldSuppressShortlistForTest(directToolRet, false, false));
+
+    // 3) BuildSync_TestPlacementReplayContextNormalize: CAMPAIGN_RVA (0xA32150 = WORLD+0x13230) is preserved
+    //    untouched (e.g. campaign=2), while asymmetric MIRROR_EFFECTIVE_OFFSET and SNAP_TARGET_PTR_OFFSET are
+    //    normalized identically during placement replay and hover/snap globals stay cleared on exit!
+    *reinterpret_cast<int*>(g_mockExeBuffer + PRESET_CURVE_MODE_RVA) = 2; // CAMPAIGN_RVA must stay 2!
+    world[MIRROR_TOGGLE_OFFSET] = 0u;
+    world[MIRROR_EFFECTIVE_OFFSET] = 0u;
+    *reinterpret_cast<long long*>(world + SNAP_TARGET_PTR_OFFSET) = 0x77778888LL;
+
+    BuildSyncMsg msg = {};
+    msg.kind = BUILD_SYNC_KIND_PLACE;
+    msg.mirrored = 1;
+    msg.cursorX = -320.0f;
+    msg.cursorY = 18.0f;
+    msg.cursorZ = 410.0f;
+    strncpy_s(msg.typeName, "substation", _TRUNCATE);
+
+    int hostDuringCampaign = 99, cliDuringCampaign = 99;
+    unsigned char hostDuringMirrorEff = 99u, cliDuringMirrorEff = 99u;
+    long long hostDuringSnap = 99LL, cliDuringSnap = 99LL;
+
+    BuildSync_TestPlacementReplayContextNormalize(
+        reinterpret_cast<uintptr_t>(g_mockExeBuffer), reinterpret_cast<__int64>(world),
+        msg, "substation", &hostDuringCampaign, &hostDuringMirrorEff, &hostDuringSnap);
+
+    TEST_CHECK(*reinterpret_cast<const int*>(g_mockExeBuffer + PRESET_CURVE_MODE_RVA) == 2);
+    TEST_CHECK(world[MIRROR_EFFECTIVE_OFFSET] == 0u);
+    TEST_CHECK(*reinterpret_cast<const long long*>(world + SNAP_TARGET_PTR_OFFSET) == 0LL);
+
+    // Simulate Client with same save campaign (2) and opposite local mirrorEff=1, snap=0
+    world[MIRROR_EFFECTIVE_OFFSET] = 1u;
+    *reinterpret_cast<long long*>(world + SNAP_TARGET_PTR_OFFSET) = 0LL;
+
+    BuildSync_TestPlacementReplayContextNormalize(
+        reinterpret_cast<uintptr_t>(g_mockExeBuffer), reinterpret_cast<__int64>(world),
+        msg, "substation", &cliDuringCampaign, &cliDuringMirrorEff, &cliDuringSnap);
+
+    TEST_CHECK(hostDuringCampaign == 2 && cliDuringCampaign == 2);
+    TEST_CHECK(hostDuringMirrorEff == 1u && cliDuringMirrorEff == 1u);
+    TEST_CHECK(hostDuringSnap == 0LL && cliDuringSnap == 0LL);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_TerraformingBrushAndSecondRoadPlacementParity()
+{
+    printf("    [V1827-B1: Terraforming Press Order, Step-Latch, Level2 Lock, CO Excavators, DemolishGround & Foliage] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1827_TerraformingBrushModesExcavatorsAndFoliage()) return false;
+
+    printf("    [V1827-B2: SECOND_ROAD Placement-After-Demolish PresetCurve/MirrorEff/Shortlist Parity] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1827_SecondRoadPlacementAfterDemolishParity()) return false;
+
+    return true;
+}

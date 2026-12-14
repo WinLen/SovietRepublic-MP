@@ -39,6 +39,21 @@ struct SmokeRoadJoinSignStep {
     bool joinVerified;
 };
 
+struct SmokeTerrainSeqState {
+    int stage; // 0=pending_raise, 1=wait_raise, 2=wait_smooth, 3=wait_level, 4=wait_lower, 5=done
+    float pos[3];
+    float origCenterH;
+    float dRaise;
+    float dSmooth;
+    float dLevel;
+    float dLower;
+    unsigned long long stageTick;
+    unsigned long long submitMs;
+    unsigned int lastHashQ;
+    float prevHeights[25];
+    int prevValidCount;
+};
+
 struct SmokeWorldScenarios {
     int generation;
     bool camerasDiverged;
@@ -120,6 +135,40 @@ struct SmokeWorldScenarios {
     int terrainBrushPhase;
     float terrainBrushPos[3];
     unsigned long long terrainBrushStartTick;
+    bool terrainSitesCached;
+    float terrHostPos[3];
+    float terrClientPos[3];
+    float terrPausedPos[3];
+    bool terrainParityUnpausedLogged;
+    bool terrainParityPausedLogged;
+    SmokeTerrainSeqState hostTerrSeq;
+    SmokeTerrainSeqState clientTerrSeq;
+    int pausedTerrPhase; // 0=pending, 1=submitted, 2=done
+    unsigned long long pausedTerrTick;
+    unsigned long long pausedTerrSubmitMs;
+    float pausedTerrBeforeHeights[25];
+    int pausedTerrBeforeValid;
+    float pausedTerrBeforeCenter;
+    unsigned int pausedTerrBeforeHash;
+
+    int netDemolPlacePhase; // 0=pending, 1=wait_roads, 2=wait_demol, 3=wait_place, 4=wait_cleanup, 5=done
+    unsigned long long netDemolPlaceTick;
+    int netDemolRoadsBefore;
+    int netDemolRoadsBuilt;
+    int netDemolRoadsAfterDemol;
+    int netDemolSecRoadBefore;
+    int netDemolBldBefore;
+    bool netDemolSeg2Built;
+    bool netDemolSeg2Demolished;
+    bool netDemolHadPreBld;
+    float netDemolSegA[3];
+    float netDemolSegM[3];
+    float netDemolSegB[3];
+    float netDemolBldCand[3];
+    float netDemolBldPos[3];
+    int netDemolBldCat;
+    bool netDemolHasPlacedBld;
+    char netDemolBldType[64];
     int demolishAllPhase;
     int demolishBeforeBld;
     unsigned long long demolishStartTick;
@@ -267,8 +316,15 @@ void SmokeWorld_TickMultiNetworks(SmokeWorldScenarios* s, bool isHost,
                                   unsigned long long secondRoadTick = 0ULL);
 void SmokeWorld_TickOneWayTwoWay(SmokeWorldScenarios* s, bool isHost,
                                  unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_CacheTerrainSitesOnce(SmokeWorldScenarios* s, bool twoStates);
 void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost,
                                  unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_EmitTerrainParityCheck(SmokeWorldScenarios* s, bool isHost, const char* tag,
+                                       unsigned long long tick);
+void SmokeWorld_TickPausedTerrainBrush(SmokeWorldScenarios* s, bool isHost, unsigned long long tick);
+bool SmokeWorld_IsPausedTerrainBrushDone(const SmokeWorldScenarios* s);
+void SmokeWorld_TickNetDemolPlaceSecondRoad(SmokeWorldScenarios* s, bool isHost,
+                                            unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickDemolishCleanup(SmokeWorldScenarios* s, bool isHost,
                                     unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_SubmitPostResyncPaidSite(SmokeWorldScenarios* s, bool isHost,

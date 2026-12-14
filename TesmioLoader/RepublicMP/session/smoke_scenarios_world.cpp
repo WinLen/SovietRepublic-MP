@@ -299,7 +299,7 @@ void SmokeWorld_ApplyDivergentCamerasOnce(SmokeWorldScenarios* s, bool isHost, u
 }
 
 static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool payRubles,
-                              int pickModes = 0, int autoSearchOverride = -1)
+                              int pickModes = 0, int autoSearchOverride = -1, int mirrored = 0)
 {
     if (!typeName || !typeName[0] || !pos || !Commands_Capturing()) return;
     BuildSyncMsg m = {};
@@ -310,6 +310,7 @@ static void SubmitPlaceBuilding(const char* typeName, const float pos[3], bool p
     m.y = m.cursorY = pos[1];
     m.z = m.cursorZ = pos[2];
     m.cursorRot = 0.0f;
+    m.mirrored = mirrored ? 1 : 0;
     m.pickModes = pickModes;
     Commands_Submit(LS_CMD_PLACE, &m, sizeof(m));
 }
@@ -1615,32 +1616,408 @@ void SmokeWorld_TickRoadJoinConstrBmod(SmokeWorldScenarios* s, bool isHost,
     TickRoadJoinConstrBmodHost(s, startTick, tick);
 }
 
+static void CopyOffsetTerrainSite(const float base[3], float dx, float dz, float outPos[3])
+{
+    outPos[0] = base[0] + dx;
+    outPos[1] = base[1];
+    outPos[2] = base[2] + dz;
+    float h = 0.0f;
+    if (TwoStates_SampleTerrainHeight(outPos[0], outPos[2], &h) && isfinite(h)) {
+        outPos[1] = h;
+    }
+}
+
+void SmokeWorld_CacheTerrainSitesOnce(SmokeWorldScenarios* s, bool twoStates)
+{
+    if (!s || s->terrainSitesCached) return;
+    float hostCands[16][3] = {};
+    const int nHost = SmokeProbe_FindClearBuildSites(1, false, 36.0f, hostCands, nullptr, 16);
+    if (nHost <= 0) return;
+
+    s->terrainSitesCached = true;
+    memcpy(s->terrHostPos, hostCands[nHost - 1], sizeof(s->terrHostPos));
+    if (nHost >= 2) {
+        memcpy(s->terrPausedPos, hostCands[nHost - 2], sizeof(s->terrPausedPos));
+    } else {
+        CopyOffsetTerrainSite(s->terrHostPos, 38.0f, 0.0f, s->terrPausedPos);
+    }
+
+    if (twoStates) {
+        float cliCands[16][3] = {};
+        const int nCli = SmokeProbe_FindClearBuildSites(2, false, 36.0f, cliCands, nullptr, 16);
+        if (nCli > 0) {
+            memcpy(s->terrClientPos, cliCands[nCli - 1], sizeof(s->terrClientPos));
+            return;
+        }
+    }
+    if (nHost >= 3) {
+        memcpy(s->terrClientPos, hostCands[nHost - 3], sizeof(s->terrClientPos));
+    } else {
+        CopyOffsetTerrainSite(s->terrHostPos, 0.0f, 38.0f, s->terrClientPos);
+    }
+}
+
+static bool SubmitTerrainBrushBurst(int mode, const float pos[3], float radius,
+                                    float targetH, unsigned char payFlags, int count)
+{
+    bool allOk = (count > 0);
+    for (int i = 0; i < count; ++i) {
+        if (!BrushTools_SubmitSmokeTerrainStroke(mode, pos, radius, targetH, payFlags)) {
+            allOk = false;
+            break;
+        }
+    }
+    return allOk;
+}
+
+static void StoreGridSnapshotInSeq(SmokeTerrainSeqState* seq, const SmokeTerrainGridSample& grid)
+{
+    memcpy(seq->prevHeights, grid.heights, sizeof(seq->prevHeights));
+    seq->prevValidCount = grid.validCount;
+    seq->lastHashQ = grid.hashQ;
+}
+
+static float MeasureSeqGridDelta(const SmokeTerrainSeqState& seq,
+                                 const SmokeTerrainGridSample& cur, int* outChanged)
+{
+    SmokeTerrainGridSample prev = {};
+    memcpy(prev.heights, seq.prevHeights, sizeof(prev.heights));
+    prev.validCount = seq.prevValidCount;
+    return SmokeProbe_ComputeTerrainGridMaxDelta(prev, cur, outChanged);
+}
+
+static void LogSmokeTerrainOp(const char* role, const char* op, int mode, const float pos[3],
+                              float maxDelta, int changed, float centerBefore, float centerAfter,
+                              unsigned int hashBefore, unsigned int hashAfter)
+{
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_TERRAIN] role=%s op=%s mode=%d x=%.1f z=%.1f maxDelta=%.3f changed=%d "
+                   "center=%.3f->%.3f hash=0x%08X->0x%08X",
+                   role, op, mode, static_cast<double>(pos[0]), static_cast<double>(pos[2]),
+                   static_cast<double>(maxDelta), changed,
+                   static_cast<double>(centerBefore), static_cast<double>(centerAfter),
+                   hashBefore, hashAfter);
+}
+
+static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepName,
+                                   bool isClientRole, const float cachedSite[3],
+                                   int owner, unsigned long long tick, SmokeTerrainSeqState* seq)
+{
+    if (seq->stage >= 5) return;
+
+    if (seq->stage == 0) {
+        if (cachedSite[0] != 0.0f || cachedSite[2] != 0.0f) {
+            memcpy(seq->pos, cachedSite, sizeof(seq->pos));
+        } else {
+            float cands[4][3] = {};
+            if (SmokeProbe_FindClearBuildSites(owner, false, 35.0f, cands, nullptr, 4) <= 0) {
+                seq->stage = 5;
+                LogWorldAct(gen, tick, stepName, role, "FAILED", "no_clear_terrain_site");
+                return;
+            }
+            memcpy(seq->pos, cands[0], sizeof(seq->pos));
+        }
+        SmokeTerrainGridSample g0 = {};
+        if (!SmokeProbe_SampleTerrainGrid(seq->pos[0], seq->pos[2], 4.0f, &g0) ||
+            !SubmitTerrainBrushBurst(0, seq->pos, 12.0f, g0.centerH + 4.0f, 0x02u, 6)) {
+            seq->stage = 5;
+            LogWorldAct(gen, tick, stepName, role, "FAILED", "raise_submit_failed");
+            return;
+        }
+        seq->pos[1] = g0.centerH;
+        seq->origCenterH = g0.centerH;
+        StoreGridSnapshotInSeq(seq, g0);
+        seq->stageTick = tick;
+        seq->submitMs = GetTickCount64();
+        seq->stage = 1;
+        LogWorldAct(gen, tick, stepName, role, "SUBMITTED", "raise_smooth_level_lower");
+        return;
+    }
+
+    if (tick < seq->stageTick + 2ULL) return;
+    SmokeTerrainGridSample cur = {};
+    if (!SmokeProbe_SampleTerrainGrid(seq->pos[0], seq->pos[2], 4.0f, &cur)) return;
+
+    static const float kMinDelta[4] = { 0.05f, 0.015f, 0.03f, 0.05f };
+    static const char* const kOpNames[4] = { "RAISE", "SMOOTH", "LEVEL", "LOWER" };
+    static const int kOpModes[4] = { 0, 4, 3, 1 };
+
+    const int idx = seq->stage - 1;
+    int changed = 0;
+    const float delta = MeasureSeqGridDelta(*seq, cur, &changed);
+    const bool timedOut = (tick >= seq->stageTick + 24ULL);
+    if (delta < kMinDelta[idx] && !timedOut) return;
+
+    const float prevCenter = seq->prevHeights[12];
+    const unsigned int prevHash = seq->lastHashQ;
+    LogSmokeTerrainOp(role, kOpNames[idx], kOpModes[idx], seq->pos,
+                      delta, changed, prevCenter, cur.centerH, prevHash, cur.hashQ);
+    StoreGridSnapshotInSeq(seq, cur);
+
+    if (seq->stage == 1) {
+        seq->dRaise = delta;
+        if (delta < kMinDelta[0] || !SubmitTerrainBrushBurst(4, seq->pos, 16.0f, cur.centerH, 0x02u, 6)) {
+            seq->stage = 5;
+            LogWorldAct(gen, tick, stepName, role, "FAILED", "raise_noop_or_smooth_submit_fail");
+            return;
+        }
+        seq->stageTick = tick;
+        seq->stage = 2;
+        return;
+    }
+    if (seq->stage == 2) {
+        seq->dSmooth = delta;
+        if (delta < kMinDelta[1] || !SubmitTerrainBrushBurst(3, seq->pos, 14.0f, seq->origCenterH, 0x02u, 8)) {
+            seq->stage = 5;
+            LogWorldAct(gen, tick, stepName, role, "FAILED", "smooth_noop_or_level_submit_fail");
+            return;
+        }
+        seq->stageTick = tick;
+        seq->stage = 3;
+        return;
+    }
+    if (seq->stage == 3) {
+        seq->dLevel = delta;
+        if (delta < kMinDelta[2] ||
+            !SubmitTerrainBrushBurst(1, seq->pos, 12.0f, seq->origCenterH - 3.0f, 0x02u | 0x08u, 6)) {
+            seq->stage = 5;
+            LogWorldAct(gen, tick, stepName, role, "FAILED", "level_noop_or_lower_submit_fail");
+            return;
+        }
+        seq->stageTick = tick;
+        seq->stage = 4;
+        return;
+    }
+
+    seq->dLower = delta;
+    seq->stage = 5;
+    const bool allDeformed = (seq->dRaise >= kMinDelta[0]) && (seq->dSmooth >= kMinDelta[1]) &&
+                             (seq->dLevel >= kMinDelta[2]) && (seq->dLower >= kMinDelta[3]);
+    if (allDeformed && isClientRole) {
+        SmokeProbe_EmitClientLatency(stepName, role, seq->submitMs);
+    }
+    char det[128] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "dRaise=%.3f,dSmooth=%.3f,dLevel=%.3f,dLower=%.3f,hash=0x%08X",
+                static_cast<double>(seq->dRaise), static_cast<double>(seq->dSmooth),
+                static_cast<double>(seq->dLevel), static_cast<double>(seq->dLower),
+                cur.hashQ);
+    LogWorldAct(gen, tick, stepName, role, allDeformed ? "VERIFIED" : "FAILED", det);
+}
+
 void SmokeWorld_TickTerrainBrush(SmokeWorldScenarios* s, bool isHost,
                                  unsigned long long startTick, unsigned long long tick)
 {
-    if (!s || !isHost || startTick == 0ULL || s->terrainBrushPhase == SW_DONE) return;
-    if (s->terrainBrushPhase == SW_PENDING && tick >= startTick) {
-        float cands[4][3] = {};
-        if (SmokeProbe_FindClearBuildSites(1, false, 35.0f, cands, nullptr, 4) > 0 &&
-            BrushTools_SubmitSmokeTerrainLevel(cands[0])) {
-            memcpy(s->terrainBrushPos, cands[0], sizeof(s->terrainBrushPos));
-            s->terrainBrushStartTick = tick;
-            s->terrainBrushPhase = SW_SUBMITTED;
-            LogWorldAct(s->generation, tick, "TERRAIN_BRUSH_HOST", "HOST", "SUBMITTED", "level_stroke");
-        } else {
-            s->terrainBrushPhase = SW_DONE;
-            LogWorldAct(s->generation, tick, "TERRAIN_BRUSH_HOST", "HOST", "FAILED", "brush_not_ready");
-        }
+    if (!s || startTick == 0ULL || tick < startTick) return;
+    const bool twoStates = TwoStates_IsActive();
+    SmokeWorld_CacheTerrainSitesOnce(s, twoStates);
+    if (isHost) {
+        if (s->terrainBrushPhase == SW_DONE) return;
+        AdvanceTerrainBrushSeq(s->generation, "HOST", "TERRAIN_BRUSH_HOST", false,
+                               s->terrHostPos, 1, tick, &s->hostTerrSeq);
+        memcpy(s->terrainBrushPos, s->hostTerrSeq.pos, sizeof(s->terrainBrushPos));
+        s->terrainBrushStartTick = s->hostTerrSeq.stageTick;
+        s->terrainBrushPhase = (s->hostTerrSeq.stage >= 5) ? SW_DONE : SW_SUBMITTED;
+    } else {
+        AdvanceTerrainBrushSeq(s->generation, "CLIENT", "TERRAIN_BRUSH_CLIENT", true,
+                               s->terrClientPos, twoStates ? 2 : 1, tick, &s->clientTerrSeq);
+    }
+}
+
+void SmokeWorld_EmitTerrainParityCheck(SmokeWorldScenarios* s, bool isHost, const char* tag,
+                                       unsigned long long tick)
+{
+    if (!s || !tag || !s->terrainSitesCached) return;
+    const bool isPausedTag = (strcmp(tag, "PAUSED") == 0);
+    bool* loggedFlag = isPausedTag ? &s->terrainParityPausedLogged : &s->terrainParityUnpausedLogged;
+    if (*loggedFlag) return;
+
+    const float* siteA = isPausedTag ? s->terrPausedPos : s->terrHostPos;
+    const float* siteB = s->terrClientPos;
+    SmokeTerrainGridSample gA = {};
+    SmokeTerrainGridSample gB = {};
+    if (!SmokeProbe_SampleTerrainGrid(siteA[0], siteA[2], 4.0f, &gA) ||
+        !SmokeProbe_SampleTerrainGrid(siteB[0], siteB[2], 4.0f, &gB)) {
         return;
     }
-    if (s->terrainBrushPhase == SW_SUBMITTED && tick >= s->terrainBrushStartTick + 25ULL) {
-        float afterH = 0.0f;
-        const bool hOk = TwoStates_SampleTerrainHeight(s->terrainBrushPos[0], s->terrainBrushPos[2], &afterH) &&
-                         isfinite(afterH) && afterH >= 1.5f;
-        s->terrainBrushPhase = SW_DONE;
-        char det[64] = {};
-        _snprintf_s(det, sizeof(det), _TRUNCATE, "h=%.2f", afterH);
-        LogWorldAct(s->generation, tick, "TERRAIN_BRUSH_HOST", "HOST", hOk ? "VERIFIED" : "FAILED", det);
+    *loggedFlag = true;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_TERRAIN_PARITY] tag=%s role=%s tick=%llu hostHash=0x%08X hostCenter=%.2f "
+                   "cliHash=0x%08X cliCenter=%.2f",
+                   tag, isHost ? "HOST" : "CLIENT", tick,
+                   gA.hashQ, static_cast<double>(gA.centerH),
+                   gB.hashQ, static_cast<double>(gB.centerH));
+}
+
+bool SmokeWorld_IsPausedTerrainBrushDone(const SmokeWorldScenarios* s)
+{
+    return s && s->pausedTerrPhase == SW_DONE;
+}
+
+void SmokeWorld_TickPausedTerrainBrush(SmokeWorldScenarios* s, bool isHost, unsigned long long tick)
+{
+    if (!s || !isHost || s->pausedTerrPhase == SW_DONE) return;
+    SmokeWorld_CacheTerrainSitesOnce(s, TwoStates_IsActive());
+
+    if (s->pausedTerrPhase == SW_PENDING) {
+        SmokeTerrainGridSample g0 = {};
+        if (!s->terrainSitesCached ||
+            !SmokeProbe_SampleTerrainGrid(s->terrPausedPos[0], s->terrPausedPos[2], 4.0f, &g0) ||
+            !SubmitTerrainBrushBurst(0, s->terrPausedPos, 12.0f, g0.centerH + 4.0f, 0x02u, 6)) {
+            s->pausedTerrPhase = SW_DONE;
+            LogWorldAct(s->generation, tick, "PAUSED_TERRAIN_BRUSH_HOST", "HOST", "FAILED", "paused_raise_submit_fail");
+            return;
+        }
+        memcpy(s->pausedTerrBeforeHeights, g0.heights, sizeof(s->pausedTerrBeforeHeights));
+        s->pausedTerrBeforeValid = g0.validCount;
+        s->pausedTerrBeforeCenter = g0.centerH;
+        s->pausedTerrBeforeHash = g0.hashQ;
+        s->pausedTerrTick = tick;
+        s->pausedTerrSubmitMs = GetTickCount64();
+        s->pausedTerrPhase = SW_SUBMITTED;
+        LogWorldAct(s->generation, tick, "PAUSED_TERRAIN_BRUSH_HOST", "HOST", "SUBMITTED", "paused_raise");
+        return;
+    }
+
+    SmokeTerrainGridSample cur = {};
+    if (!SmokeProbe_SampleTerrainGrid(s->terrPausedPos[0], s->terrPausedPos[2], 4.0f, &cur)) return;
+    SmokeTerrainGridSample prev = {};
+    memcpy(prev.heights, s->pausedTerrBeforeHeights, sizeof(prev.heights));
+    prev.validCount = s->pausedTerrBeforeValid;
+    int changed = 0;
+    const float delta = SmokeProbe_ComputeTerrainGridMaxDelta(prev, cur, &changed);
+    const bool timedOut = (GetTickCount64() - s->pausedTerrSubmitMs >= 2200ULL);
+    if (delta < 0.05f && !timedOut) return;
+
+    s->pausedTerrPhase = SW_DONE;
+    const unsigned long long tickDelta = (tick >= s->pausedTerrTick) ? (tick - s->pausedTerrTick) : 0ULL;
+    const bool ok = (delta >= 0.05f) && (changed >= 1) && (tickDelta == 0ULL);
+    LogSmokeTerrainOp("HOST", "PAUSED_RAISE", 0, s->terrPausedPos, delta, changed,
+                      s->pausedTerrBeforeCenter, cur.centerH, s->pausedTerrBeforeHash, cur.hashQ);
+    char det[128] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "maxDelta=%.3f,changed=%d,tickDelta=%llu,whilePaused=1,hash=0x%08X",
+                static_cast<double>(delta), changed, tickDelta, cur.hashQ);
+    LogWorldAct(s->generation, tick, "PAUSED_TERRAIN_BRUSH_HOST", "HOST", ok ? "VERIFIED" : "FAILED", det);
+}
+
+void SmokeWorld_TickNetDemolPlaceSecondRoad(SmokeWorldScenarios* s, bool isHost,
+                                            unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !isHost || !s_worldExeBase || startTick == 0ULL || s->netDemolPlacePhase >= 5) return;
+
+    if (s->netDemolPlacePhase == 0 && tick >= startTick) {
+        static const char* const kDepotNames[] = {
+            "road_depot", "road_depot_small", "road_depot_medium", "depot_road"
+        };
+        float cands[10][3] = {};
+        const int nCands = SmokeProbe_FindClearBuildSites(1, false, 42.0f, cands, nullptr, 10);
+        const bool hasType = SmokeProbe_FindSmallestResidentialTypeInMenu(s->netDemolBldType, sizeof(s->netDemolBldType)) ||
+                             SmokeProbe_FindBuildingTypeInMenu(kDepotNames, 4, 0x0Eu, s->netDemolBldType, sizeof(s->netDemolBldType));
+        if (nCands <= 0 || !hasType) {
+            s->netDemolPlacePhase = 5;
+            LogWorldAct(s->generation, tick, "NET_DEMOL_PLACE_SECOND_ROAD", "HOST", "FAILED", "no_site_or_type");
+            return;
+        }
+        const float* base = cands[nCands - 1];
+        int roadType = 0, roadVar = 0;
+        RoadSyncRoadLink rSample = {};
+        (void)RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_ROAD, 1, false,
+                                              &rSample, nullptr, nullptr, &roadType, &roadVar);
+        s->netDemolSegA[0] = base[0] - 14.0f; s->netDemolSegA[1] = base[1]; s->netDemolSegA[2] = base[2] - 18.0f;
+        s->netDemolSegM[0] = base[0] + 14.0f; s->netDemolSegM[1] = base[1]; s->netDemolSegM[2] = base[2] - 18.0f;
+        s->netDemolSegB[0] = base[0];         s->netDemolSegB[1] = base[1]; s->netDemolSegB[2] = base[2] - 32.0f;
+        const float seg2A[3] = { base[0] - 12.0f, base[1], base[2] - 32.0f };
+        const float seg2B[3] = { base[0] + 12.0f, base[1], base[2] - 32.0f };
+        s->netDemolBldCand[0] = base[0];
+        s->netDemolBldCand[1] = base[1];
+        s->netDemolBldCand[2] = base[2] + 4.0f;
+
+        s->netDemolRoadsBefore = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_ROAD, s->netDemolSegA, s->netDemolSegM, roadType, roadVar, nullptr, nullptr, 4, true, 1);
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_ROAD, seg2A, seg2B, roadType, roadVar, nullptr, nullptr, 4, true, 1);
+        s->netDemolPlaceTick = tick + 14ULL;
+        s->netDemolPlacePhase = 1;
+        LogWorldAct(s->generation, tick, "NET_DEMOL_PLACE_SECOND_ROAD", "HOST", "SUBMITTED", "build_demol_place");
+        return;
+    }
+
+    if (s->netDemolPlacePhase == 1 && tick >= s->netDemolPlaceTick) {
+        s->netDemolRoadsBuilt = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        RoadSyncRoadLink seg2Link = {};
+        s->netDemolSeg2Built = RoadSync_FindSmokeSegmentNearPos(
+            ROAD_SYNC_CATEGORY_ROAD, s->netDemolSegB, 10.0f, &seg2Link, nullptr, nullptr);
+        if (s->netDemolSeg2Built) {
+            (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, seg2Link, false);
+        } else {
+            (void)SubmitHoverDemolishAtPos(ROAD_SYNC_CATEGORY_ROAD, s->netDemolSegB);
+        }
+        // Dirty Host local MIRROR_EFFECTIVE_OFFSET asymmetrically before placing mirrored building
+        (void)SafeWritePod(const_cast<unsigned char*>(s_worldExeBase) + WORLD_THIS_RVA + MIRROR_EFFECTIVE_OFFSET,
+                           static_cast<unsigned char>(0u));
+        s->netDemolPlaceTick = tick + 12ULL;
+        s->netDemolPlacePhase = 2;
+        return;
+    }
+
+    if (s->netDemolPlacePhase == 2 && tick >= s->netDemolPlaceTick) {
+        s->netDemolRoadsAfterDemol = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        s->netDemolSecRoadBefore = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_SECOND_ROAD);
+        RoadSyncRoadLink checkGone = {};
+        s->netDemolSeg2Demolished = !RoadSync_FindSmokeSegmentNearPos(
+            ROAD_SYNC_CATEGORY_ROAD, s->netDemolSegB, 6.0f, &checkGone, nullptr, nullptr);
+        float prePos[3] = {};
+        int preCat = -1;
+        s->netDemolHadPreBld = SmokeProbe_FindNewestBuildingNear(s->netDemolBldCand, 16.0f, prePos, &preCat);
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s->netDemolBldBefore = sum.buildings + sum.constructions;
+        SubmitPlaceBuilding(s->netDemolBldType, s->netDemolBldCand, true, 0, 1, 1 /*mirrored*/);
+        s->netDemolPlaceTick = tick + 16ULL;
+        s->netDemolPlacePhase = 3;
+        return;
+    }
+
+    if (s->netDemolPlacePhase == 3 && tick >= s->netDemolPlaceTick) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        const int bldTotalNow = sum.buildings + sum.constructions;
+        const int roadsNow = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        const int secRoadNow = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_SECOND_ROAD);
+        s->netDemolHasPlacedBld = SmokeProbe_FindNewestBuildingNear(
+            s->netDemolBldCand, 24.0f, s->netDemolBldPos, &s->netDemolBldCat);
+        const bool demolWorked = s->netDemolSeg2Built && s->netDemolSeg2Demolished;
+        const bool placeWorked = !s->netDemolHadPreBld && s->netDemolHasPlacedBld;
+        const bool ok = demolWorked && placeWorked;
+
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_SECOND_ROAD_PLACE] blds=%d->%d roads=%d->%d->%d->%d secRoad=%d->%d "
+                       "mirrorDirty=1 mirror=1 ok=%d",
+                       s->netDemolBldBefore, bldTotalNow,
+                       s->netDemolRoadsBefore, s->netDemolRoadsBuilt, s->netDemolRoadsAfterDemol, roadsNow,
+                       s->netDemolSecRoadBefore, secRoadNow, ok ? 1 : 0);
+
+        if (s->netDemolHasPlacedBld) {
+            SubmitDemolishBuilding(s->netDemolBldPos, s->netDemolBldCat, true);
+        }
+        const float remMid[3] = {
+            0.5f * (s->netDemolSegA[0] + s->netDemolSegM[0]),
+            s->netDemolSegA[1],
+            s->netDemolSegA[2]
+        };
+        RoadSyncRoadLink remLink = {};
+        if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, remMid, 16.0f, &remLink, nullptr, nullptr)) {
+            (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, remLink, false);
+        }
+        s->netDemolPlacePhase = 5;
+
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "blds=%d->%d,roads=%d->%d->%d->%d,secRoad=%d->%d",
+                    s->netDemolBldBefore, bldTotalNow,
+                    s->netDemolRoadsBefore, s->netDemolRoadsBuilt, s->netDemolRoadsAfterDemol, roadsNow,
+                    s->netDemolSecRoadBefore, secRoadNow);
+        LogWorldAct(s->generation, tick, "NET_DEMOL_PLACE_SECOND_ROAD", "HOST", ok ? "VERIFIED" : "FAILED", det);
     }
 }
 

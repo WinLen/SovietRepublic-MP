@@ -3540,6 +3540,242 @@ static_assert(WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET == 0xE44u &&
               WND_CACHE_PTR2_OFFSET == 0x2A0u,
               "Lockstep weather, road snow, CO & wndKind==1 offsets must match SOVIET64.exe v1.2.0.9");
 
+// ---------------------------------------------------------------------------
+// C3DDLL64.dll C3D_SOUND3D / C3D_SOUND2D Voice UAF Guards, Post-Load RNG/Vis
+// Determinism, Terraforming Excavators/Foliage, & SECOND_ROAD Placement Anchors
+// ---------------------------------------------------------------------------
+
+// 1) C3DDLL64.dll C3D_SOUND3D / C3D_SOUND2D voice RVAs, field offsets & XAudio2 vtable slots
+#ifndef C3D_RVA_SECURITY_COOKIE
+#define C3D_RVA_SECURITY_COOKIE             0x1CEB98u // uint64_t __security_cookie in C3DDLL64.dll (0x0E986C)
+#endif
+#ifndef C3D_RVA_XAUDIO_INIT_FLAG
+#define C3D_RVA_XAUDIO_INIT_FLAG            0x1DDB78u // uint8_t XAudio2 initialized flag in C3DDLL64.dll (0x0E9C54)
+#endif
+#ifndef C3D_RVA_SOUND3D_PLAY
+#define C3D_RVA_SOUND3D_PLAY                0x0E96B0u // ?Play@C3D_SOUND3D@@QEAAX_N@Z
+#endif
+#ifndef C3D_RVA_SOUND3D_STOP
+#define C3D_RVA_SOUND3D_STOP                0x0E9810u // ?Stop@C3D_SOUND3D@@QEAAXXZ
+#endif
+#ifndef C3D_RVA_SOUND3D_REFRESH
+#define C3D_RVA_SOUND3D_REFRESH             0x0E9860u // ?Refresh@C3D_SOUND3D@@QEAAXVC3DVECTOR3@@000M@Z
+#endif
+#ifndef C3D_RVA_SOUND3D_IS_PLAYING
+#define C3D_RVA_SOUND3D_IS_PLAYING          0x0E9C50u // ?IsPlaying@C3D_SOUND3D@@QEAA_NXZ
+#endif
+#ifndef C3D_RVA_SOUND3D_SET_VOLUME
+#define C3D_RVA_SOUND3D_SET_VOLUME          0x0E9C90u // ?SetVolume@C3D_SOUND3D@@QEAAXM@Z
+#endif
+#ifndef C3D_RVA_SOUND3D_UPDATE_VOLUME
+#define C3D_RVA_SOUND3D_UPDATE_VOLUME       0x0E9CD0u // ?UpdateVolume@C3D_SOUND3D@@QEAAXXZ
+#endif
+#ifndef C3D_RVA_SOUND2D_PLAY
+#define C3D_RVA_SOUND2D_PLAY                0x0E9F80u // ?Play@C3D_SOUND2D@@QEAAX_N@Z
+#endif
+#ifndef C3D_RVA_SOUND2D_STOP
+#define C3D_RVA_SOUND2D_STOP                0x0EA090u // ?Stop@C3D_SOUND2D@@QEAAXXZ
+#endif
+#ifndef C3D_RVA_SOUND2D_IS_PLAYING
+#define C3D_RVA_SOUND2D_IS_PLAYING          0x0EA0E0u // ?IsPlaying@C3D_SOUND2D@@QEAA_NXZ
+#endif
+#ifndef C3D_RVA_SOUND2D_SET_VOLUME
+#define C3D_RVA_SOUND2D_SET_VOLUME          0x0EA120u // ?SetVolume@C3D_SOUND2D@@QEAAXM@Z
+#endif
+#ifndef C3D_RVA_SOUND2D_SET_FREQ
+#define C3D_RVA_SOUND2D_SET_FREQ            0x0EA180u // ?SetFreq@C3D_SOUND2D@@QEAAXM@Z
+#endif
+
+#ifndef C3D_SOUND_VOICE_PTR_OFF
+#define C3D_SOUND_VOICE_PTR_OFF             0x00u     // IXAudio2SourceVoice* on C3D_SOUND3D & C3D_SOUND2D
+#endif
+#ifndef C3D_SOUND_BUFFER_PTR_OFF
+#define C3D_SOUND_BUFFER_PTR_OFF            0x08u     // XAUDIO2_BUFFER* (0x2C bytes) on C3D_SOUND3D & C3D_SOUND2D
+#endif
+#ifndef C3D_SOUND3D_EMITTER_PTR_OFF
+#define C3D_SOUND3D_EMITTER_PTR_OFF         0x10u     // X3DAUDIO_EMITTER* on C3D_SOUND3D
+#endif
+#ifndef C3D_SOUND3D_VOL_FACTOR_OFF
+#define C3D_SOUND3D_VOL_FACTOR_OFF          0x7Cu     // float volumeFactor on C3D_SOUND3D
+#endif
+#ifndef C3D_SOUND3D_VOLUME_OFF
+#define C3D_SOUND3D_VOLUME_OFF              0x80u     // float volume on C3D_SOUND3D
+#endif
+#ifndef C3D_SOUND3D_GLOBAL_VOL_OFF
+#define C3D_SOUND3D_GLOBAL_VOL_OFF          0x84u     // float globalVolume on C3D_SOUND3D
+#endif
+#ifndef C3D_SOUND3D_INIT_FLAG_OFF
+#define C3D_SOUND3D_INIT_FLAG_OFF           0xB8u     // uint8_t initialized flag on C3D_SOUND3D
+#endif
+#ifndef C3D_SOUND2D_INIT_FLAG_OFF
+#define C3D_SOUND2D_INIT_FLAG_OFF           0x10u     // uint8_t initialized flag on C3D_SOUND2D
+#endif
+#ifndef C3D_SOUND2D_VOL_FACTOR_OFF
+#define C3D_SOUND2D_VOL_FACTOR_OFF          0x18u     // float volumeFactor on C3D_SOUND2D
+#endif
+#ifndef C3D_SOUND2D_VOLUME_OFF
+#define C3D_SOUND2D_VOLUME_OFF              0x1Cu     // float volume on C3D_SOUND2D
+#endif
+#ifndef C3D_SOUND2D_GLOBAL_VOL_OFF
+#define C3D_SOUND2D_GLOBAL_VOL_OFF          0x20u     // float globalVolume on C3D_SOUND2D
+#endif
+
+#ifndef C3D_XAUDIO2_VTBL_SET_FILTER_OFF
+#define C3D_XAUDIO2_VTBL_SET_FILTER_OFF     0x50u     // IXAudio2SourceVoice::SetFilterParameters
+#endif
+#ifndef C3D_XAUDIO2_VTBL_SET_VOLUME_OFF
+#define C3D_XAUDIO2_VTBL_SET_VOLUME_OFF     0x60u     // IXAudio2SourceVoice::SetVolume
+#endif
+#ifndef C3D_XAUDIO2_VTBL_SET_MATRIX_OFF
+#define C3D_XAUDIO2_VTBL_SET_MATRIX_OFF     0x80u     // IXAudio2SourceVoice::SetOutputMatrix
+#endif
+#ifndef C3D_XAUDIO2_VTBL_START_OFF
+#define C3D_XAUDIO2_VTBL_START_OFF          0x98u     // IXAudio2SourceVoice::Start
+#endif
+#ifndef C3D_XAUDIO2_VTBL_STOP_OFF
+#define C3D_XAUDIO2_VTBL_STOP_OFF           0xA0u     // IXAudio2SourceVoice::Stop
+#endif
+#ifndef C3D_XAUDIO2_VTBL_SUBMIT_BUF_OFF
+#define C3D_XAUDIO2_VTBL_SUBMIT_BUF_OFF     0xA8u     // IXAudio2SourceVoice::SubmitSourceBuffer
+#endif
+#ifndef C3D_XAUDIO2_VTBL_FLUSH_BUF_OFF
+#define C3D_XAUDIO2_VTBL_FLUSH_BUF_OFF      0xB0u     // IXAudio2SourceVoice::FlushSourceBuffers
+#endif
+#ifndef C3D_XAUDIO2_VTBL_GET_STATE_OFF
+#define C3D_XAUDIO2_VTBL_GET_STATE_OFF      0xC8u     // IXAudio2SourceVoice::GetState
+#endif
+#ifndef C3D_XAUDIO2_VTBL_SET_FREQ_OFF
+#define C3D_XAUDIO2_VTBL_SET_FREQ_OFF       0xD0u     // IXAudio2SourceVoice::SetFrequencyRatio
+#endif
+
+// 2) Post-LoadWorld RNG / Static Target Cache / Off-Camera Visibility Determinism
+#ifndef FILLING_WORKER_TID_OFFSET
+#define FILLING_WORKER_TID_OFFSET           0xC8u     // DWORD Filling worker thread ID on [FILLING_OBJ_RVA]
+#endif
+#ifndef STATIC_TARGET_CACHE_SIDE_RVA
+#define STATIC_TARGET_CACHE_SIDE_RVA        0x9E039Du // uint8_t static target side cache (0x25DC2C / 0x25DF15)
+#endif
+#ifndef STATIC_TARGET_CACHE_PTR_RVA
+#define STATIC_TARGET_CACHE_PTR_RVA         0x9E03C0u // uint64_t static target ptr cache (0x25DBC4 / 0x25DBFD)
+#endif
+#ifndef STATIC_TARGET_CACHE_IDX_RVA
+#define STATIC_TARGET_CACHE_IDX_RVA         0x9E03C8u // uint64_t static target idx cache (0x25DBD8 / 0x25DBE4)
+#endif
+#ifndef VEH_RENDER_DISTANCE_OFFSET
+#define VEH_RENDER_DISTANCE_OFFSET          0x141Cu   // float camera Z-distance on VEHICLE (0x6F563F, paired with +0x1418)
+#endif
+#ifndef BLD_INIT_VIS_PATCH_RVA
+#define BLD_INIT_VIS_PATCH_RVA              0x2F2F35u // 21B patch in 0x2D77C0: init bld[0x115A]=0, bld[0x115C]=100000.0f
+#endif
+
+// 3) Terraforming CO Excavator Borrow/Release, Foliage Grid Resnap & SECOND_ROAD Placement Anchors
+#ifndef RELEASE_EXCAVATORS_RVA
+#define RELEASE_EXCAVATORS_RVA              0x3C79A0  // void __fastcall(WORLD* world) release borrowed CO excavators
+#endif
+#ifndef CLEAR_GROUND_OBJECTS_RVA
+#define CLEAR_GROUND_OBJECTS_RVA            0x3CD180u // void __fastcall(WORLD*, const float* pos, float radius, uint8_t flag)
+#endif
+#ifndef PAINT_GROUND_RVA
+#define PAINT_GROUND_RVA                    0x432AB0  // void __fastcall(WORLD*, const float* pos, int ch, float rIn, float rOut, int a, float d, float s)
+#endif
+#ifndef RESNAP_FOLIAGE_GRID_RVA
+#define RESNAP_FOLIAGE_GRID_RVA             0x60F460u // void __fastcall(void* foliageGrid, const float* pos, float radius)
+#endif
+#ifndef WORLD_FOLIAGE_GRID_OFFSET
+#define WORLD_FOLIAGE_GRID_OFFSET           0x60u     // void* foliage/tree spatial grid on WORLD (0x3CA3E5)
+#endif
+#ifndef WORLD_FREE_LANDSCAPE_OFFSET
+#define WORLD_FREE_LANDSCAPE_OFFSET         0x10C0u   // uint8_t free landscape / editor flag on WORLD (0x3C9B86)
+#endif
+#ifndef WORLD_EXCAV_POINTS_BEGIN_OFFSET
+#define WORLD_EXCAV_POINTS_BEGIN_OFFSET     0xD378u   // std::vector<vec3>::_Myfirst excavator work points (0x3C79AA)
+#endif
+#ifndef WORLD_EXCAV_POINTS_END_OFFSET
+#define WORLD_EXCAV_POINTS_END_OFFSET       0xD380u   // std::vector<vec3>::_Mylast excavator work points (0x3C79B3)
+#endif
+#ifndef WORLD_BORROWED_EXCAV_BEGIN_OFF
+#define WORLD_BORROWED_EXCAV_BEGIN_OFF      0xD390u   // std::vector<VEHICLE*>::_Myfirst borrowed CO excavators (0x3C79C4)
+#endif
+#ifndef WORLD_BORROWED_EXCAV_END_OFF
+#define WORLD_BORROWED_EXCAV_END_OFF        0xD398u   // std::vector<VEHICLE*>::_Mylast borrowed CO excavators (0x3C79BD)
+#endif
+#ifndef MIRROR_TOGGLE_OFFSET
+#define MIRROR_TOGGLE_OFFSET                0x11e68   // uint8_t player's building placement mirror toggle (0x2D7908)
+#endif
+#ifndef MIRROR_EFFECTIVE_OFFSET
+#define MIRROR_EFFECTIVE_OFFSET             0x11e69   // uint8_t effective building placement mirror flag (0x2D7914)
+#endif
+#ifndef WORLD_PRESET_CURVE_MODE_OFFSET
+#define WORLD_PRESET_CURVE_MODE_OFFSET      0x13230u  // int32 preset curve/variant mode on WORLD (-1 = off, 0x2D791B)
+#endif
+#ifndef PRESET_CURVE_MODE_RVA
+#define PRESET_CURVE_MODE_RVA               0xA32150  // WORLD_THIS_RVA (0xA1EF20) + WORLD_PRESET_CURVE_MODE_OFFSET (0x13230)
+#endif
+#ifndef NET_SHORTLIST_BEGIN_OFFSET
+#define NET_SHORTLIST_BEGIN_OFFSET          0xb00     // std::vector<SEG*>::_Myfirst per-camera network query shortlist (0x58FF43)
+#endif
+#ifndef NET_SHORTLIST_END_OFFSET
+#define NET_SHORTLIST_END_OFFSET            0xb08     // std::vector<SEG*>::_Mylast per-camera network query shortlist (0x58FF39)
+#endif
+#ifndef SECOND_RAIL_NETWORK_OFFSET
+#define SECOND_RAIL_NETWORK_OFFSET          0xF9B0    // secondary rail network manager on WORLD
+#endif
+#ifndef SNAP_TARGET_PTR_OFFSET
+#define SNAP_TARGET_PTR_OFFSET              0xf778    // drag-start snap target ptr on WORLD
+#endif
+#ifndef SNAP_MODE_A_OFFSET
+#define SNAP_MODE_A_OFFSET                  0xf6f8    // uint8_t snap mode A on WORLD
+#endif
+#ifndef SNAP_MODE_B_OFFSET
+#define SNAP_MODE_B_OFFSET                  0xf708    // uint8_t snap mode B on WORLD
+#endif
+
+static_assert(C3D_RVA_SECURITY_COOKIE == 0x1CEB98u &&
+              C3D_RVA_XAUDIO_INIT_FLAG == 0x1DDB78u &&
+              C3D_RVA_SOUND3D_PLAY == 0x0E96B0u &&
+              C3D_RVA_SOUND3D_STOP == 0x0E9810u &&
+              C3D_RVA_SOUND3D_REFRESH == 0x0E9860u &&
+              C3D_RVA_SOUND3D_IS_PLAYING == 0x0E9C50u &&
+              C3D_RVA_SOUND3D_SET_VOLUME == 0x0E9C90u &&
+              C3D_RVA_SOUND3D_UPDATE_VOLUME == 0x0E9CD0u &&
+              C3D_RVA_SOUND2D_PLAY == 0x0E9F80u &&
+              C3D_RVA_SOUND2D_STOP == 0x0EA090u &&
+              C3D_RVA_SOUND2D_IS_PLAYING == 0x0EA0E0u &&
+              C3D_RVA_SOUND2D_SET_VOLUME == 0x0EA120u &&
+              C3D_RVA_SOUND2D_SET_FREQ == 0x0EA180u &&
+              C3D_SOUND_VOICE_PTR_OFF == 0x00u &&
+              C3D_SOUND_BUFFER_PTR_OFF == 0x08u &&
+              C3D_SOUND3D_EMITTER_PTR_OFF == 0x10u &&
+              C3D_SOUND3D_VOL_FACTOR_OFF == 0x7Cu &&
+              C3D_SOUND3D_VOLUME_OFF == 0x80u &&
+              C3D_SOUND3D_GLOBAL_VOL_OFF == 0x84u &&
+              C3D_SOUND3D_INIT_FLAG_OFF == 0xB8u &&
+              C3D_SOUND2D_INIT_FLAG_OFF == 0x10u &&
+              C3D_SOUND2D_VOL_FACTOR_OFF == 0x18u &&
+              C3D_SOUND2D_VOLUME_OFF == 0x1Cu &&
+              C3D_SOUND2D_GLOBAL_VOL_OFF == 0x20u &&
+              C3D_XAUDIO2_VTBL_GET_STATE_OFF == 0xC8u &&
+              C3D_XAUDIO2_VTBL_SET_VOLUME_OFF == 0x60u &&
+              C3D_XAUDIO2_VTBL_SET_FREQ_OFF == 0xD0u &&
+              FILLING_WORKER_TID_OFFSET == 0xC8u &&
+              STATIC_TARGET_CACHE_SIDE_RVA == 0x9E039Du &&
+              STATIC_TARGET_CACHE_PTR_RVA == 0x9E03C0u &&
+              STATIC_TARGET_CACHE_IDX_RVA == 0x9E03C8u &&
+              VEH_RENDER_DISTANCE_OFFSET == static_cast<unsigned>(VEH_RENDER_VISIBLE_OFFSET) + 4u &&
+              BLD_INIT_VIS_PATCH_RVA == 0x2F2F35u &&
+              static_cast<unsigned>(RELEASE_EXCAVATORS_RVA) == 0x3C79A0u &&
+              CLEAR_GROUND_OBJECTS_RVA == 0x3CD180u &&
+              static_cast<unsigned>(PAINT_GROUND_RVA) == 0x432AB0u &&
+              RESNAP_FOLIAGE_GRID_RVA == 0x60F460u &&
+              WORLD_FOLIAGE_GRID_OFFSET == 0x60u &&
+              WORLD_FREE_LANDSCAPE_OFFSET == 0x10C0u &&
+              WORLD_EXCAV_POINTS_END_OFFSET == WORLD_EXCAV_POINTS_BEGIN_OFFSET + 8u &&
+              WORLD_BORROWED_EXCAV_END_OFF == WORLD_BORROWED_EXCAV_BEGIN_OFF + 8u &&
+              static_cast<unsigned>(MIRROR_EFFECTIVE_OFFSET) == static_cast<unsigned>(MIRROR_TOGGLE_OFFSET) + 1u &&
+              static_cast<unsigned>(PRESET_CURVE_MODE_RVA) == static_cast<unsigned>(WORLD_THIS_RVA) + WORLD_PRESET_CURVE_MODE_OFFSET &&
+              static_cast<unsigned>(NET_SHORTLIST_END_OFFSET) == static_cast<unsigned>(NET_SHORTLIST_BEGIN_OFFSET) + 8u,
+              "C3D_SOUND, post-load RNG/vis, terraforming & SECOND_ROAD RVAs must match SOVIET64.exe v1.2.0.9 & C3DDLL64.dll");
+
 
 
 

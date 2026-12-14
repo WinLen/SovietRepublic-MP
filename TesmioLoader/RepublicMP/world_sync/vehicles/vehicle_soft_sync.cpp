@@ -29,9 +29,12 @@
 #define SOFT_SYNC_BATCH_MAX 20
 #define SOFT_SYNC_BLD_BATCH_MAX 16
 #define SOFT_SYNC_BLD_NORMAL_MAX SOFT_SYNC_BLD_BATCH_MAX
+#define SOFT_SYNC_BLD_ACTIVE_PRIO_MAX 12
 #define SOFT_SYNC_BLD_SLOTS_MAX 16
 #define SOFT_SYNC_BLD_SLOT_ENTRIES_MAX 12
-#define SOFT_SYNC_INTERVAL_TICKS 180 // every 6 seconds of game simulation
+#define SOFT_SYNC_INTERVAL_TICKS 180 // base cadence (6s); scales down to 15 ticks on large cities (>256 blds)
+#define SOFT_SYNC_MIN_PERIODIC_TICKS 15
+#define SOFT_SYNC_POST_SWEEP_QUIET_TICKS 90ULL
 #define MAX_VEHICLES_SCAN 65536
 #define MAX_BUILDINGS_SCAN 131072
 
@@ -131,8 +134,10 @@ static int g_immediateSweepLeft = 0;
 static size_t g_rollingCursor = 0;
 static size_t g_parkedRollingCursor = 0;
 static size_t g_bldRollingCursor = 0;
+static size_t g_activeBldRollingCursor = 0;
 static size_t g_conRollingCursor = 0;
 static unsigned long long g_lastImmediateTick = 0;
+static unsigned long long g_lastSweepDoneTick = 0;
 static unsigned g_schedDiffLogs = 0;
 static unsigned g_catchupLogs = 0;
 static ULONGLONG g_lastCatchupLogMs = 0;
@@ -190,8 +195,10 @@ void VehicleSoftSync_Reset()
     g_rollingCursor = 0;
     g_parkedRollingCursor = 0;
     g_bldRollingCursor = 0;
+    g_activeBldRollingCursor = 0;
     g_conRollingCursor = 0;
     g_lastImmediateTick = 0;
+    g_lastSweepDoneTick = 0;
     g_schedDiffLogs = 0;
     g_catchupLogs = 0;
     g_lastCatchupLogMs = 0;
@@ -628,10 +635,39 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
     return ok;
 }
 
+// Caller MUST invoke inside an active __try block.
+static bool IsActivelyOperatingBuildingRaw(const BYTE* b)
+{
+    if (!b) return false;
+    const float progress = *(const float*)(b + BLD_PROGRESS_OFFSET);
+    if (isfinite(progress) && progress < 0.9999f) return true;
+    const float produced = *(const float*)(b + BLD_PRODUCED_OFFSET);
+    if (isfinite(produced) && produced > 0.0f) return true;
+    const float utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
+    if (isfinite(utilRatio) && utilRatio > 0.0f) return true;
+    const float prodTimer = *(const float*)(b + BLD_PRODUCED_TIMER_OFFSET);
+    if (isfinite(prodTimer) && prodTimer > 0.0f) return true;
+    const BYTE* wBeg = *(const BYTE* const*)(b + BLD_WORKERS_OFFSET);
+    const BYTE* wEnd = *(const BYTE* const*)(b + BLD_WORKERS_OFFSET + 8);
+    return wBeg && wEnd > wBeg && (((uintptr_t)(wEnd - wBeg)) & 7u) == 0u;
+}
+
+static bool BatchContainsBuildingPlace(const VehicleSoftSyncBldBatch& bldBatch,
+                                       unsigned char listKind, int place)
+{
+    for (unsigned i = 0; i < bldBatch.count; ++i) {
+        if (bldBatch.entries[i].reserved == listKind && bldBatch.entries[i].place == place) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static size_t ScanSoftSyncBuildingList(BYTE* const* begin, BYTE* const* end, unsigned char listKind,
                                        size_t& cursor, VehicleSoftSyncBldBatch& bldBatch,
                                        VehicleSoftSyncBldRolloverBatch* rollBatch,
-                                       unsigned maxTotal, size_t maxScanLimit)
+                                       unsigned maxTotal, size_t maxScanLimit,
+                                       bool requireActivelyOperating = false)
 {
     if (!begin || end <= begin || bldBatch.count >= maxTotal) return 0;
     size_t total = (size_t)(end - begin);
@@ -646,12 +682,24 @@ static size_t ScanSoftSyncBuildingList(BYTE* const* begin, BYTE* const* end, uns
         cursor = (idx + 1) % total;
         BYTE* b = begin[idx];
         if (!b) continue;
+        if (BatchContainsBuildingPlace(bldBatch, listKind, (int)idx)) continue;
+        if (requireActivelyOperating && !IsActivelyOperatingBuildingRaw(b)) continue;
         VehicleSoftSyncBldRolloverEntry* rollPtr = rollBatch ? &rollBatch->entries[bldBatch.count] : nullptr;
         if (FillBldEntrySafe(b, (int)idx, listKind, bldBatch.entries[bldBatch.count], rollPtr, true)) {
             bldBatch.count++;
         }
     }
     return scanned;
+}
+
+static unsigned ComputeImmediateConCap(size_t totalCon)
+{
+    if (totalCon == 0u) return 0u;
+    if (totalCon <= 40u) return totalCon < 2u ? (unsigned)totalCon : 2u;
+    unsigned scaled = (unsigned)((totalCon + 39u) / 40u);
+    if (scaled < 2u) scaled = 2u;
+    if (scaled > 6u) scaled = 6u;
+    return scaled;
 }
 
 static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bldBatch,
@@ -672,7 +720,7 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
     if (totalBld > MAX_BUILDINGS_SCAN) totalBld = 0;
 
     const unsigned maxTotal = immediate ? SOFT_SYNC_BLD_BATCH_MAX : SOFT_SYNC_BLD_NORMAL_MAX;
-    const unsigned conCap = (totalCon == 0) ? 0u : (immediate ? (totalCon < 2u ? (unsigned)totalCon : 2u) : 1u);
+    const unsigned conCap = (totalCon == 0) ? 0u : (immediate ? ComputeImmediateConCap(totalCon) : 1u);
     const bool boundedSweep = immediate && g_hostSweep.active;
     size_t conLimit = boundedSweep ? (g_hostSweep.conRemaining < totalCon ? g_hostSweep.conRemaining : totalCon) : MAX_BUILDINGS_SCAN;
     size_t bldLimit = boundedSweep ? (g_hostSweep.bldRemaining < totalBld ? g_hostSweep.bldRemaining : totalBld) : MAX_BUILDINGS_SCAN;
@@ -683,6 +731,17 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
         : 0;
     if (boundedSweep) {
         g_hostSweep.conRemaining = (conLimit > conScanned) ? (conLimit - conScanned) : 0u;
+    }
+
+    // On large maps (>16 buildings) during periodic sweeps, reserve up to SOFT_SYNC_BLD_ACTIVE_PRIO_MAX
+    // slots for staffed/producing/operating buildings so water/worker storage drifts heal proactively.
+    if (!immediate && totalBld > SOFT_SYNC_BLD_BATCH_MAX && bldLimit > 0u) {
+        const unsigned prioCap = bldBatch.count + SOFT_SYNC_BLD_ACTIVE_PRIO_MAX < maxTotal
+                                     ? (bldBatch.count + SOFT_SYNC_BLD_ACTIVE_PRIO_MAX)
+                                     : maxTotal;
+        const size_t activeScanBudget = totalBld < 512u ? totalBld : 512u;
+        (void)ScanSoftSyncBuildingList(beginBld, endBld, 0, g_activeBldRollingCursor,
+                                       bldBatch, rollBatch, prioCap, activeScanBudget, true);
     }
 
     if (bldLimit > 0u) {
@@ -873,6 +932,22 @@ bool VehicleSoftSync_BuildExactPacketForTest(void* outBuf, size_t maxBytes, size
     return BuildWirePacketForTest(outBuf, maxBytes, outSize, true, true);
 }
 
+static int ComputeImmediateSweepBatchesForCounts(unsigned totalBld, unsigned totalCon,
+                                                  unsigned totalVeh, bool* outHitCap = nullptr)
+{
+    const unsigned conCap = ComputeImmediateConCap(totalCon);
+    const unsigned bldPerBatch = SOFT_SYNC_BLD_BATCH_MAX - conCap;
+    const unsigned bldBatches = (totalBld + bldPerBatch - 1u) / bldPerBatch;
+    const unsigned conBatches = (conCap > 0u) ? ((totalCon + conCap - 1u) / conCap) : 0u;
+    const unsigned vehBatches = (totalVeh + SOFT_SYNC_BATCH_MAX - 1u) / SOFT_SYNC_BATCH_MAX;
+    unsigned needed = (bldBatches > vehBatches) ? bldBatches : vehBatches;
+    if (conBatches > needed) needed = conBatches;
+    if (outHitCap) *outHitCap = (needed > 2048u);
+    if (needed < 8u) return 8;
+    if (needed > 2048u) return 2048;
+    return (int)needed;
+}
+
 static int ComputeImmediateSweepBatches(const BYTE* w, unsigned* outTotalBld, unsigned* outTotalVeh,
                                         bool* outHitCap = nullptr)
 {
@@ -886,23 +961,51 @@ static int ComputeImmediateSweepBatches(const BYTE* w, unsigned* outTotalBld, un
     }
     if (outTotalBld) *outTotalBld = totalBld;
     if (outTotalVeh) *outTotalVeh = totalVeh;
-
-    const unsigned conCap = (totalCon == 0u) ? 0u : (totalCon < 2u ? totalCon : 2u);
-    const unsigned bldPerBatch = SOFT_SYNC_BLD_BATCH_MAX - conCap;
-    const unsigned bldBatches = (totalBld + bldPerBatch - 1u) / bldPerBatch;
-    const unsigned conBatches = (conCap > 0u) ? ((totalCon + conCap - 1u) / conCap) : 0u;
-    const unsigned vehBatches = (totalVeh + SOFT_SYNC_BATCH_MAX - 1u) / SOFT_SYNC_BATCH_MAX;
-    unsigned needed = (bldBatches > vehBatches) ? bldBatches : vehBatches;
-    if (conBatches > needed) needed = conBatches;
-    if (outHitCap) *outHitCap = (needed > 2048u);
-    if (needed < 8u) return 8;
-    if (needed > 2048u) return 2048;
-    return (int)needed;
+    return ComputeImmediateSweepBatchesForCounts(totalBld, totalCon, totalVeh, outHitCap);
 }
 
-static void EmitHostSweepDoneIfFinished()
+static unsigned ComputePeriodicIntervalTicks(unsigned totalBld)
+{
+    if (totalBld <= 256u) return SOFT_SYNC_INTERVAL_TICKS;
+    unsigned scaled = (SOFT_SYNC_INTERVAL_TICKS * 256u) / totalBld;
+    if (scaled < SOFT_SYNC_MIN_PERIODIC_TICKS) scaled = SOFT_SYNC_MIN_PERIODIC_TICKS;
+    if (scaled > SOFT_SYNC_INTERVAL_TICKS) scaled = SOFT_SYNC_INTERVAL_TICKS;
+    return scaled;
+}
+
+static int ComputeImmediateBatchesPerTick(bool fastSweep, int sweepBatches)
+{
+    if (!fastSweep || sweepBatches <= 20) return 1;
+    if (sweepBatches > 105) {
+        // Large cities (1721+ buildings, >105 batches): finish full sweep in <= 18..29 ticks
+        // so transient bld-storage drifts heal well inside a single 60-tick StateHash window.
+        int perTick = (sweepBatches + 17) / 18;
+        if (perTick < 5) perTick = 5;
+        if (perTick > 10) perTick = 10;
+        return perTick;
+    }
+    int perTick = (sweepBatches > 80) ? ((sweepBatches + 39) / 40) : ((sweepBatches + 15) / 16);
+    if (perTick < 2) perTick = 2;
+    if (perTick > 4) perTick = 4;
+    return perTick;
+}
+
+unsigned VehicleSoftSync_ComputePeriodicIntervalTicksForTest(unsigned totalBld)
+{
+    return ComputePeriodicIntervalTicks(totalBld);
+}
+
+int VehicleSoftSync_ComputeImmediateBatchesPerTickForTest(unsigned totalBld, unsigned totalCon, unsigned totalVeh)
+{
+    const bool fastSweep = (totalBld > 256u || totalVeh > 320u);
+    const int sweepBatches = ComputeImmediateSweepBatchesForCounts(totalBld, totalCon, totalVeh, nullptr);
+    return ComputeImmediateBatchesPerTick(fastSweep, sweepBatches);
+}
+
+static void EmitHostSweepDoneIfFinished(unsigned long long tick)
 {
     if (!g_hostSweep.active || g_immediateSweepLeft > 0) return;
+    g_lastSweepDoneTick = tick;
     g_vssDiag.sweepsCompleted++;
     g_vssDiag.lastSweepBatches = g_hostSweep.sentBatches;
     g_vssDiag.lastSweepPerTick = g_hostSweep.maxPerTick;
@@ -972,20 +1075,24 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
     bool immediate = false;
     if (g_immediateSweepLeft > 0 && (fastSweep || (tick % 2) == 0)) {
         immediate = true;
-        batchesThisTick = 1;
-        if (fastSweep && sweepBatches > 20) {
-            batchesThisTick = (sweepBatches > 80) ? ((sweepBatches + 39) / 40) : ((sweepBatches + 15) / 16);
-            if (batchesThisTick < 2) batchesThisTick = 2;
-            if (batchesThisTick > 4) batchesThisTick = 4;
-        }
+        batchesThisTick = ComputeImmediateBatchesPerTick(fastSweep, sweepBatches);
         if (batchesThisTick > g_immediateSweepLeft)
             batchesThisTick = g_immediateSweepLeft;
-    } else if ((tick % SOFT_SYNC_INTERVAL_TICKS) == 0) {
-        batchesThisTick = 1;
+    } else if (g_immediateSweepLeft <= 0 &&
+               (tick == 0ULL || g_lastSweepDoneTick == 0ULL ||
+                tick >= g_lastSweepDoneTick + SOFT_SYNC_POST_SWEEP_QUIET_TICKS)) {
+        const BYTE* w = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
+        const unsigned mapBlds = w
+            ? (unsigned)SafeCountStdVector(w + WORLD_BUILDINGS_OFFSET, sizeof(BYTE*), MAX_BUILDINGS_SCAN)
+            : 0u;
+        const unsigned intervalTicks = ComputePeriodicIntervalTicks(mapBlds);
+        if ((tick % intervalTicks) == 0ULL) {
+            batchesThisTick = 1;
+        }
     }
 
     if (batchesThisTick <= 0) {
-        EmitHostSweepDoneIfFinished();
+        EmitHostSweepDoneIfFinished(tick);
         return;
     }
 
@@ -1030,7 +1137,7 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
             break;
         }
     }
-    EmitHostSweepDoneIfFinished();
+    EmitHostSweepDoneIfFinished(tick);
 }
 
 struct ParsedSoftSyncPacket {
@@ -1374,7 +1481,21 @@ static bool SyncBuildingStorageSlot(const BYTE* w, BYTE* slot, unsigned char hos
     return changed;
 }
 
+static unsigned ComputeAdaptiveBldHealSampleCap(size_t totalBld)
+{
+    if (totalBld <= 1665u) return 5u;
+    unsigned scaled = 5u + (unsigned)((totalBld - 1665u + 99u) / 100u);
+    if (scaled > SOFT_SYNC_BLD_BATCH_MAX) scaled = SOFT_SYNC_BLD_BATCH_MAX;
+    return scaled;
+}
+
+unsigned VehicleSoftSync_ComputeBldHealSampleCapForTest(unsigned totalBld)
+{
+    return ComputeAdaptiveBldHealSampleCap((size_t)totalBld);
+}
+
 static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
+                                          size_t totalBld,
                                           float prevProg, bool progChanged,
                                           float prevProd, bool prodChanged,
                                           bool storChanged)
@@ -1383,7 +1504,7 @@ static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
     if (g_lastHealSampleMs != 0 && (now - g_lastHealSampleMs) >= 3000ULL) {
         g_healSamplesInWindow = 0;
     }
-    if (g_healSamplesInWindow >= 5u) return;
+    if (g_healSamplesInWindow >= ComputeAdaptiveBldHealSampleCap(totalBld)) return;
     ++g_healSamplesInWindow;
     g_lastHealSampleMs = now;
     if (H && H->log) {
@@ -1469,7 +1590,7 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
         }
         if (progChanged || prodChanged || storChanged) {
             g_vssDiag.bldUpdated++;
-            MaybeLogSoftSyncBldHealSample(e, prevProg, progChanged, prevProd, prodChanged, storChanged);
+            MaybeLogSoftSyncBldHealSample(e, totalBld, prevProg, progChanged, prevProd, prodChanged, storChanged);
         }
     }
     return true;

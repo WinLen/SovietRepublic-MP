@@ -4,23 +4,64 @@
 //      before XAudio2 CreateSourceVoice OOB memcpy (msvcrt.dll+0x7B289/0x7B280).
 //   2) RenderBMF_VertexBuffer (0x0239D0): guard invalid/OOB glyph.page or null page texture
 //      before SetTexture AV (C3DDLL64.dll+0x23BA4).
+//   3) C3D_SOUND3D & C3D_SOUND2D voice methods (IsPlaying, SetVolume, UpdateVolume, SetFreq,
+//      Stop, Play, Refresh): guard stale/reused C3D_SOUND* and IXAudio2SourceVoice* vtable
+//      chains against worker-thread audio UAF crashes (C3DDLL64.dll+0xE9C78 <- SOVIET64.exe+0x6D812E).
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
+#include "engine_rva.h"
 
 struct TsmHost;
 
 void C3dGuards_Bind(const TsmHost* host);
 bool C3dGuards_Install(void);
 
-// Unit test seams (exercise exact hook logic on mock buffers / MMIO handles).
+// Unit test seams (exercise exact hook logic on mock buffers / MMIO handles / XAudio2 voices).
 long C3dGuards_InvokeWaveReadMmioForTest(unsigned char* waveFile,
                                          long (__fastcall* mockOrig)(unsigned char*),
                                          void* (__fastcall* mockAlloc)(size_t));
 bool C3dGuards_InvokeRenderBmfForTest(unsigned char* mgr,
                                       unsigned char* font,
                                       void (__fastcall* mockOrig)(unsigned char*, unsigned char*));
+
+bool C3dGuards_InvokeSound3dIsPlayingForTest(unsigned char* sound,
+                                             bool (__fastcall* mockOrig)(unsigned char*));
+void C3dGuards_InvokeSound3dSetVolumeForTest(unsigned char* sound,
+                                             float volume,
+                                             void (__fastcall* mockOrig)(unsigned char*, float));
+void C3dGuards_InvokeSound3dUpdateVolumeForTest(unsigned char* sound,
+                                                void (__fastcall* mockOrig)(unsigned char*));
+void C3dGuards_InvokeSound3dStopForTest(unsigned char* sound,
+                                        void (__fastcall* mockOrig)(unsigned char*));
+void C3dGuards_InvokeSound3dPlayForTest(unsigned char* sound,
+                                        bool loop,
+                                        void (__fastcall* mockOrig)(unsigned char*, bool));
+void C3dGuards_InvokeSound3dRefreshForTest(
+    unsigned char* sound,
+    const float* v0,
+    const float* v1,
+    const float* v2,
+    const float* v3,
+    float distOrScale,
+    void (__fastcall* mockOrig)(unsigned char*, const float*, const float*, const float*, const float*, float));
+
+bool C3dGuards_InvokeSound2dIsPlayingForTest(unsigned char* sound,
+                                             bool (__fastcall* mockOrig)(unsigned char*));
+void C3dGuards_InvokeSound2dSetVolumeForTest(unsigned char* sound,
+                                             float volume,
+                                             void (__fastcall* mockOrig)(unsigned char*, float));
+void C3dGuards_InvokeSound2dSetFreqForTest(unsigned char* sound,
+                                           float freq,
+                                           void (__fastcall* mockOrig)(unsigned char*, float));
+void C3dGuards_InvokeSound2dStopForTest(unsigned char* sound,
+                                        void (__fastcall* mockOrig)(unsigned char*));
+void C3dGuards_InvokeSound2dPlayForTest(unsigned char* sound,
+                                        bool loop,
+                                        void (__fastcall* mockOrig)(unsigned char*, bool));
+
 unsigned long C3dGuards_GetWaveClampCountForTest(void);
 unsigned long C3dGuards_GetBmfSkipCountForTest(void);
+unsigned long C3dGuards_GetSoundSkipCountForTest(void);
 void C3dGuards_ResetCountersForTest(void);

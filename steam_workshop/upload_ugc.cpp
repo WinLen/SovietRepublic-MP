@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Isolate stale Two-States research/license/space slices in One-State mode (mode=0), honor city-delete refusal & close city windows, clear vehicle window caches (0x723360) on remote building demolition, and enforce Two-States ownership on line accept & factory connection direction.",
+                "v%s (Protocol %d) - Full co-op terraforming fix (raise/lower/level/smooth/clear, CO excavators & foliage resnap), C3DDLL64 XAudio2 voice UAF crash guard, clean shutdown PREV_CRASH filtering, and post-load RNG/visibility, SECOND_ROAD & large-map SoftSync desync fixes.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

@@ -102,10 +102,13 @@ static bool g_mathRedirected = false;
 // rest of the main thread's frame (camera, tools, interface) is left out.
 static volatile DWORD g_simThread = 0;
 static volatile bool g_inEarly = false;
+static volatile bool g_inCommandBoundary = false;
+static volatile bool g_inLoadWorldRng = false;
 static unsigned long long g_simDraws = 0, g_simDrawHash = 0;
 // Set while the main thread waits for the early worker inside Early: the
 // worker's draws then go to the probe's ledger too.
-static volatile bool g_workerPhase = false;
+static std::atomic<bool> g_workerPhase{ false };
+static std::atomic<DWORD> g_fillingWorkerTid{ 0 };
 static void LedgerDraw(unsigned site, int value, bool worker);
 
 // Game call sites whose numbers only feed sound and visuals and run for what
@@ -238,23 +241,38 @@ static uint32_t NextSiteCall(SiteCounters* counters, uint32_t site, LONG epoch)
     return counters->overflow[site]++;
 }
 
-static int SiteRandForSite(unsigned site)
+static inline bool IsSharedSimRngWindow(DWORD tid)
 {
-    // Held presentation and UI can call the same native routines as a tick.
-    // Separate counters keep any number of local frames out of that stream.
-    const DWORD tid = GetCachedThreadId();
-    const bool privateDraw = t_privateDepth || tid == (DWORD)g_privateWorker;
-    SiteCounters*& counters = privateDraw ? t_privateSites : t_sites;
+    if (t_privateDepth != 0u || tid == static_cast<DWORD>(g_privateWorker)) {
+        return false;
+    }
+    const DWORD simTid = g_simThread;
+    if (simTid != 0u && tid == simTid) {
+        return g_inEarly || g_inCommandBoundary || g_inLoadWorldRng;
+    }
+    if (g_workerPhase.load(std::memory_order_acquire)) {
+        const DWORD workerTid = g_fillingWorkerTid.load(std::memory_order_acquire);
+        return (workerTid != 0u) ? (tid == workerTid) : (tid != simTid);
+    }
+    return false;
+}
+
+static int SiteRandDraw(unsigned site, DWORD tid, bool sharedWindow)
+{
+    // Held presentation, waiting-lobby frames, UI, and loading screen threads can
+    // call the same native routines as a tick. Whitelisting only deterministic
+    // simulation windows keeps every non-step call out of the shared stream.
+    SiteCounters*& counters = sharedWindow ? t_sites : t_privateSites;
     if (!counters) counters = new SiteCounters();
     const uint32_t n = NextSiteCall(counters, site, g_epoch);
     unsigned long long x = SplitMix(g_seed ^ ((unsigned long long)site << 32) ^ n);
     int value = (int)((x >> 33) & 0x7FFF);
-    if (!privateDraw && g_inEarly && !IsPresentationSite(site)) {
+    if (sharedWindow && g_inEarly && !IsPresentationSite(site)) {
         if (tid == g_simThread) {
             g_simDraws++;
             g_simDrawHash = (g_simDrawHash ^ (((unsigned long long)site << 32) | (unsigned)value)) * 1099511628211ull;
             LedgerDraw(site, value, false);
-        } else if (g_workerPhase) {
+        } else if (g_workerPhase.load(std::memory_order_acquire)) {
             LedgerDraw(site, value, true);
         }
     }
@@ -309,7 +327,8 @@ static int SiteRand(void* returnAddress)
     const unsigned site = NormalizeSiteRva(reinterpret_cast<uintptr_t>(returnAddress),
                                            reinterpret_cast<uintptr_t>(g_exeBase),
                                            s_selfDllBase, s_selfDllSize);
-    return SiteRandForSite(site);
+    const DWORD tid = GetCachedThreadId();
+    return SiteRandDraw(site, tid, IsSharedSimRngWindow(tid));
 }
 
 typedef int (__cdecl* RandFn)(void);
@@ -708,13 +727,20 @@ static BOOL WINAPI H_setEvent(HANDLE h)
 {
     BYTE* waitObj = nullptr;
     const bool shouldWait = HandleSetEventFillingCheck(h, nullptr, nullptr, &waitObj);
+    if (shouldWait && waitObj != nullptr) {
+        DWORD workerTid = 0;
+        (void)SafeReadPod(waitObj + FILLING_WORKER_TID_OFFSET, &workerTid);
+        g_fillingWorkerTid.store(workerTid, std::memory_order_release);
+        g_workerPhase.store(true, std::memory_order_release);
+    }
     BOOL r = o_setEvent ? o_setEvent(h) : TRUE;
     if (shouldWait && waitObj != nullptr) {
-        volatile BYTE* done = waitObj + FILLING_DONE_OFFSET;
-        volatile BYTE* quitPtr = waitObj + FILLING_QUIT_OFFSET;
-        g_workerPhase = true;
-        while (!*done && !*quitPtr) YieldProcessor();
-        g_workerPhase = false;
+        if (r) {
+            volatile BYTE* done = waitObj + FILLING_DONE_OFFSET;
+            volatile BYTE* quitPtr = waitObj + FILLING_QUIT_OFFSET;
+            while (!*done && !*quitPtr) YieldProcessor();
+        }
+        g_workerPhase.store(false, std::memory_order_release);
     }
     return r;
 }
@@ -1056,30 +1082,37 @@ static void SetProbeStatus(const char* fmt, ...)
     Logf("republicmp  PROBE: %s", body);
 }
 
-// Frame counters and static accumulation timers outside the world/save that are never
+// Frame counters and static accumulation timers/caches outside the world/save that are never
 // reset by MasterLoad: a load otherwise starts from whatever previous frames left.
-// - 0x9E03B8: building pass mod-3 frame counter (13cb52 inc, 13dbdb read)
-// - 0x9E0400: Early pass agent-bucket counter (30cd1e..)
-// - MIDDAY_PRICE_TIMER_RVA (0x9E0828): float timer in 0x3533E0 triggering 0x319760(world, 1) price recalc
+// - 0x9E03B8: building pass mod-3 frame counter (0x155492 inc, 0x15651A read)
+// - 0x9E0400: Early pass agent-bucket counter (0x32B43E..0x32B4D8)
+// - MIDDAY_PRICE_TIMER_RVA (0x9E0828): float timer in 0x3533E0 triggering price recalc
+// - 0x9E039D / 0x9E03C0 / 0x9E03C8: static target cache in 0x25DBC4 gating C3DRandom_Int draws
 static const unsigned int kFrameCounters[] = { 0x9E03B8u, 0x9E0400u, MIDDAY_PRICE_TIMER_RVA };
 
 static void ResetFrameCounters(BYTE* exeBase, bool logChanges)
 {
     if (!exeBase) return;
+    const uint32_t zero32 = 0u;
     for (unsigned int rva : kFrameCounters) {
         if (rva == MIDDAY_PRICE_TIMER_RVA) {
             float prev = 0.0f;
-            memcpy(&prev, exeBase + rva, sizeof(prev));
-            if (logChanges) {
+            if (SafeReadPod(exeBase + rva, &prev) && logChanges) {
                 Logf("republicmp  PROBE: frame timer exe+0x%X was %.6f - set to 0.0", rva, prev);
             }
-        } else if (logChanges) {
+        } else {
             int prev = 0;
-            memcpy(&prev, exeBase + rva, sizeof(prev));
-            Logf("republicmp  PROBE: frame counter exe+0x%X was %d - set to 0", rva, prev);
+            if (SafeReadPod(exeBase + rva, &prev) && logChanges) {
+                Logf("republicmp  PROBE: frame counter exe+0x%X was %d - set to 0", rva, prev);
+            }
         }
-        memset(exeBase + rva, 0, sizeof(unsigned int));
+        (void)SafeWritePod(exeBase + rva, zero32);
     }
+    const uint8_t zero8 = 0u;
+    const uint64_t zero64 = 0ull;
+    (void)SafeWritePod(exeBase + STATIC_TARGET_CACHE_SIDE_RVA, zero8);
+    (void)SafeWritePod(exeBase + STATIC_TARGET_CACHE_PTR_RVA, zero64);
+    (void)SafeWritePod(exeBase + STATIC_TARGET_CACHE_IDX_RVA, zero64);
 }
 
 void Determinism_ResetFrameCountersForTest(unsigned char* exeBase)
@@ -1475,6 +1508,15 @@ static void HookedStopLoadingScreen(void)
     g_loadingScreenActive.store(false, std::memory_order_release);
 }
 
+static void ResetDeterministicRngAndCounters(BYTE* exeBase, bool logCounters)
+{
+    Determinism_Restart();
+    g_simDraws = 0;
+    g_simDrawHash = 1469598103934665603ull;
+    g_runStep = 0;
+    ResetFrameCounters(exeBase, logCounters);
+}
+
 static void SafeCallLoadWorld()
 {
     DiagLog_BeginSafeSeh();
@@ -1489,10 +1531,14 @@ static void SafeCallLoadWorld()
 static void HookedLoadWorld(void)
 {
     g_loadStartedCount.fetch_add(1, std::memory_order_acq_rel);
-    // A probe run starts its generator epoch exactly at the load, so the
-    // random numbers the load itself draws are the same in both runs.
+    // A probe run starts its generator epoch at the load (so the load draws the
+    // same numbers in both runs for CompareData), then resets the generator epoch,
+    // static frame counters, visibility invariants, and population count right
+    // after o_loadWorld() so asymmetric prior-world teardown or GRAPHIC_DRAWDISTANCE
+    // differences during load never offset tick 1's shared RNG stream.
     bool session = g_sessionLoadPending;
     bool isCoopLoad = Determinism_IsCoopWorldLoadPending();
+    bool deterministicLoad = false;
     Determinism_BeginCoopWorkshopConfigOverrideForLoad(g_exeBase, isCoopLoad);
     TwoStates_BeforeAnyWorldLoad();
     g_inLoadWorldCall = true;
@@ -1514,21 +1560,22 @@ static void HookedLoadWorld(void)
             g_loadCompletedCount.fetch_add(1, std::memory_order_acq_rel);
             return;
         }
+        deterministicLoad = true;
         g_simThread = GetCurrentThreadId();
-        Determinism_Restart();
-        g_simDraws = 0;
-        g_simDrawHash = 1469598103934665603ull;
-        g_runStep = 0;
-        ResetFrameCounters(g_exeBase, true);
+        ResetDeterministicRngAndCounters(g_exeBase, true);
     }
     Determinism_InvalidateFillingEventCache();
+    g_inLoadWorldRng = deterministicLoad;
     SafeCallLoadWorld();
+    g_inLoadWorldRng = false;
     QuiesceLoadingRenderAfterLoadWorld();
     Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
     Determinism_InvalidateFillingEventCache();
     (void)DemolishHook_PruneStaleSiteOfficeLinks(g_exeBase);
-    if (session || GetProbeState() == PROBE_WAIT_LOAD) {
+    if (deterministicLoad || session || GetProbeState() == PROBE_WAIT_LOAD) {
         Weather_ResetForDeterministicLoad(g_exeBase);
+        ResetDeterministicRngAndCounters(g_exeBase, false);
+        SimPatches_NormalizeWorldAfterLoad(g_exeBase);
     }
     if (session) {
         // The same start on both PCs as a probe run gets: the shared
@@ -1912,6 +1959,20 @@ void Determinism_UiSpeedEnd()
 // frames did meanwhile. They also arrive on held frames, so the timer reads
 // the same for them either way: the fixed rate and the paused byte, as on a
 // held frame (Esc menu byte cleared), put back after.
+struct CommandBoundaryRngScope {
+    bool prev;
+    explicit CommandBoundaryRngScope(bool enable) : prev(g_inCommandBoundary)
+    {
+        g_inCommandBoundary = enable;
+    }
+    ~CommandBoundaryRngScope()
+    {
+        g_inCommandBoundary = prev;
+    }
+    CommandBoundaryRngScope(const CommandBoundaryRngScope&) = delete;
+    CommandBoundaryRngScope& operator=(const CommandBoundaryRngScope&) = delete;
+};
+
 static void MakeCommands(unsigned long long completed)
 {
     if (!Commands_Due(completed)) return;
@@ -1922,7 +1983,10 @@ static void MakeCommands(unsigned long long completed)
     *(float*)&timer[1] = DETERMINISM_FIXED_FPS;
     timer[2] = (unsigned)(int)DETERMINISM_FIXED_FPS;
     timer[3] = (saved[3] & 0xFFFF0000u) | 1u;
-    Commands_Boundary(completed);
+    {
+        CommandBoundaryRngScope rngScope(!SaveSync_IsWaitingLobbyActive());
+        Commands_Boundary(completed);
+    }
     memcpy(timer, saved, sizeof(saved));
 }
 
@@ -2348,9 +2412,17 @@ static void SessionAdmission(BYTE* timer)
     }
 }
 
+struct BuildingVisSimLockScope {
+    BuildingVisSimLockScope() { SimPatches_AcquireBuildingVisSimLock(); }
+    ~BuildingVisSimLockScope() { SimPatches_ReleaseBuildingVisSimLock(); }
+    BuildingVisSimLockScope(const BuildingVisSimLockScope&) = delete;
+    BuildingVisSimLockScope& operator=(const BuildingVisSimLockScope&) = delete;
+};
+
 static void HookedSimStep(__int64 world)
 {
     if (!g_active || g_sessionLoadPending || GetProbeState() == PROBE_WAIT_LOAD) {
+        Determinism_PrivateScope privateRng;
         if (!g_active && (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
             SaveSync_EnforceWaitingLobbyHold();
             o_simStep(world);
@@ -2368,6 +2440,7 @@ static void HookedSimStep(__int64 world)
         g_framePhase = 3;
         if (GetProbeState() == PROBE_RUNNING) ++g_holdCount[g_probeRun];
         if (!g_frameFault && GetProbeState() != PROBE_WAIT_LOAD && !g_sessionLoadPending) {
+            Determinism_PrivateScope privateRng;
             const int64_t heldT0 = DiagPerf_Now();
             bool drawn = HeldFrame_Draw(g_haveStep);
             DiagPerf_Record(DIAG_PERF_HELD, DiagPerf_Now() - heldT0);
@@ -2393,7 +2466,10 @@ static void HookedSimStep(__int64 world)
     DiagPerf_Record(DIAG_PERF_TS_STEP, DiagPerf_Now() - tsBeforeT0);
     g_inEarly = true;
     const int64_t earlyT0 = DiagPerf_Now();
-    o_simStep(world);
+    {
+        BuildingVisSimLockScope bldVisLock;
+        o_simStep(world);
+    }
     DiagPerf_Record(DIAG_PERF_EARLY, DiagPerf_Now() - earlyT0);
     g_inEarly = false;
     const int64_t tsAfterT0 = DiagPerf_Now();
@@ -2422,7 +2498,7 @@ void Determinism_BeforeLate()
     }
     g_framePhase = 5;
     TakeSpeedInput();
-    g_inEarly = g_frameStep;
+    g_inEarly = (g_frameStep && g_frameEarly);
     memcpy(g_uiTimer, g_exeBase + GAME_TIMER_RVA, sizeof(g_uiTimer));
     memcpy(g_exeBase + GAME_TIMER_RVA, g_tickTimer, sizeof(g_tickTimer));
     // A tick's Late runs at the tick's speed, as the game's own running frame
@@ -2675,6 +2751,15 @@ bool Determinism_Install()
     return g_framesReady;
 }
 
+static void ClearSimRngWindowState()
+{
+    g_inEarly = false;
+    g_inCommandBoundary = false;
+    g_inLoadWorldRng = false;
+    g_workerPhase.store(false, std::memory_order_release);
+    g_fillingWorkerTid.store(0, std::memory_order_release);
+}
+
 void Determinism_SetActive(bool active, unsigned long long seed)
 {
     if (active && !g_framesReady) {
@@ -2697,6 +2782,7 @@ void Determinism_SetActive(bool active, unsigned long long seed)
         g_subTickAlpha = 0.0;
         ResetPacingTimingState();
     }
+    if (!active) ClearSimRngWindowState();
     g_active = active;
     Logf("republicmp  DETERMINISM: %s (seed %016llx)", active ? "on" : "off", seed);
 }
@@ -2713,6 +2799,7 @@ void Determinism_SetActiveForTest(bool active)
         g_tickDebt = 1.0;
         g_subTickAlpha = 0.0;
         ResetPacingTimingState();
+        ClearSimRngWindowState();
     }
     g_active = active;
 }
@@ -2758,7 +2845,43 @@ void Determinism_SetSeedForTest(unsigned long long seed)
 
 int Determinism_SiteRandForTest(unsigned siteRva)
 {
-    return SiteRandForSite(siteRva);
+    const DWORD tid = GetCachedThreadId();
+    const bool sharedWindow = (t_privateDepth == 0u) && (tid != static_cast<DWORD>(g_privateWorker));
+    return SiteRandDraw(siteRva, tid, sharedWindow);
+}
+
+int Determinism_RuntimeSiteRandForTest(unsigned siteRva)
+{
+    const DWORD tid = GetCachedThreadId();
+    return SiteRandDraw(siteRva, tid, IsSharedSimRngWindow(tid));
+}
+
+bool Determinism_IsSharedSimRngWindowForTest(void)
+{
+    return IsSharedSimRngWindow(GetCachedThreadId());
+}
+
+void Determinism_SetSimRngWindowForTest(unsigned long simTid, bool inEarly,
+                                        bool inCommandBoundary, bool workerPhase,
+                                        unsigned long fillingWorkerTid)
+{
+    g_simThread = static_cast<DWORD>(simTid);
+    g_inEarly = inEarly;
+    g_inCommandBoundary = inCommandBoundary;
+    g_inLoadWorldRng = false;
+    g_fillingWorkerTid.store(static_cast<DWORD>(fillingWorkerTid), std::memory_order_release);
+    g_workerPhase.store(workerPhase, std::memory_order_release);
+}
+
+long Determinism_GetEpochForTest(void)
+{
+    return static_cast<long>(InterlockedCompareExchange(&g_epoch, 0, 0));
+}
+
+void Determinism_ResetPostLoadStateForTest(unsigned char* exeBase)
+{
+    ResetDeterministicRngAndCounters(exeBase, false);
+    SimPatches_NormalizeWorldAfterLoad(exeBase);
 }
 
 unsigned Determinism_NormalizeSiteRvaForTest(uintptr_t retAddr, uintptr_t exeBase, uintptr_t dllBase, size_t dllSize)

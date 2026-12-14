@@ -23,6 +23,8 @@ void DiagLog_Printf(const char* category, const char* fmt, ...);
 void DiagLog_Flush(void);
 // Crash/exit-safe flush: uses TryEnterCriticalSection to avoid blocking on a frozen or loader-locked owner.
 bool DiagLog_FlushCrashSafe(void);
+// Writes an idempotent "=== RepublicMP Diagnostics Shutting Down ===" marker (unless a fatal crash was logged) and flushes crash-safely.
+void DiagLog_WriteCleanShutdownMarker(void);
 
 // Optional test sink observing DiagLog_Printf and DiagLog_CrashPrintf output (category, body).
 typedef void (*DiagLogPrintfTestSinkFn)(const char* category, const char* body, void* ctx);
@@ -61,6 +63,9 @@ bool DiagLog_DetectPrevCrashOrDesync(void);
 constexpr unsigned int DIAG_PREV_CRASH_LAST_FILE   = 1u << 0;
 constexpr unsigned int DIAG_PREV_CRASH_DIAG_PREV   = 1u << 1;
 constexpr unsigned int DIAG_PREV_CRASH_LOADER_PREV = 1u << 2;
+constexpr unsigned int DIAG_PREV_DESYNC_DIAG_PREV  = 1u << 3;
+constexpr unsigned int DIAG_PREV_CRASH_ONLY_MASK   =
+    DIAG_PREV_CRASH_LAST_FILE | DIAG_PREV_CRASH_DIAG_PREV | DIAG_PREV_CRASH_LOADER_PREV;
 unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char* baseDir);
 bool DiagLog_TryStatPrevCrashFile(const char* gameDir, const char* baseDir, unsigned int flagBit,
                                   char* outPath, size_t outPathCap, uint64_t* outWriteTime);

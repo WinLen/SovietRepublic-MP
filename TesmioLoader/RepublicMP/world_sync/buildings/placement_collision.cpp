@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See placement_collision.h.
 #include "placement_collision.h"
+#include "build_sync.h"
+#include "../../core/engine_rva.h"
+#include "../networks/road_sync.h"
 #include <intrin.h>
 #pragma intrinsic(_ReturnAddress)
 
@@ -9,9 +12,6 @@
 static const unsigned char kQueryExpect[16] = {
     0x48, 0x8B, 0xC4, 0xF3, 0x0F, 0x11, 0x58, 0x20, 0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08
 };
-
-#define NET_SHORTLIST_BEGIN_OFFSET 0xb00
-#define NET_SHORTLIST_END_OFFSET 0xb08
 
 // Return addresses (RVA) of the building tool's 19 calls: CALL + 5.
 static const unsigned int kToolReturnRvas[19] = {
@@ -38,6 +38,16 @@ static bool IsToolCall(void* ret)
     for (int i = 0; i < 19; i++)
         if (rva == kToolReturnRvas[i]) return true;
     return false;
+}
+
+static bool ShouldSuppressShortlist(void* ret, bool buildApplying, bool roadApplying)
+{
+    return buildApplying || roadApplying || IsToolCall(ret);
+}
+
+bool PlacementCollision_ShouldSuppressShortlistForTest(void* ret, bool buildApplying, bool roadApplying)
+{
+    return ShouldSuppressShortlist(ret, buildApplying, roadApplying);
 }
 
 // Empties the shortlist for the call; returns false (nothing changed) if its
@@ -74,7 +84,9 @@ static bool HookedQuery(__int64 network, __int64 position, float a3, float a4,
                         __int64 a17, __int64 a18, __int64 a19, __int64 a20)
 {
     __int64 begin = 0, savedEnd = 0;
-    if (!network || !IsToolCall(_ReturnAddress()) || !SuppressShortlist(network, &begin, &savedEnd))
+    const bool suppress = ShouldSuppressShortlist(
+        _ReturnAddress(), BuildSync_IsApplyingRemote(), RoadSync_IsApplyingSegment());
+    if (!network || !suppress || !SuppressShortlist(network, &begin, &savedEnd))
         return g_origQuery(network, position, a3, a4, a5, a6, a7, a8, a9, a10,
                            a11, a12, a13, a14, a15, a16, a17, a18, a19, a20);
 

@@ -489,7 +489,7 @@ uint64_t CrashUpload_ComputeFingerprintForFlags(const char* gameDir, const char*
 
 uint64_t CrashUpload_ComputePrevCrashFingerprint(const char* gameDir, const char* baseDir)
 {
-    const unsigned int flags = DiagLog_DetectPrevCrashFlagsForDir(gameDir, baseDir);
+    const unsigned int flags = DiagLog_DetectPrevCrashFlagsForDir(gameDir, baseDir) & DIAG_PREV_CRASH_ONLY_MASK;
     if (flags == 0) return 0;
     return CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, flags);
 }
@@ -510,6 +510,7 @@ void CrashUpload_MarkFingerprintUploaded(const char* gameDir, uint64_t fp)
 
 unsigned int CrashUpload_FilterFreshPrevCrashFlags(const char* gameDir, const char* baseDir, unsigned int flags)
 {
+    flags &= DIAG_PREV_CRASH_ONLY_MASK;
     if ((flags & DIAG_PREV_CRASH_LAST_FILE) != 0 && gameDir && gameDir[0]) {
         const uint64_t lastOnly = CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, DIAG_PREV_CRASH_LAST_FILE);
         if (lastOnly != 0 && CrashUpload_HasUploadedFingerprint(gameDir, lastOnly)) {
@@ -517,6 +518,24 @@ unsigned int CrashUpload_FilterFreshPrevCrashFlags(const char* gameDir, const ch
         }
     }
     return flags;
+}
+
+unsigned int CrashUpload_ResolvePendingPrevCrashFlags(const char* gameDir, const char* baseDir,
+                                                      uint64_t* outFingerprint)
+{
+    if (outFingerprint) *outFingerprint = 0;
+    if (!gameDir || !gameDir[0]) return 0;
+
+    const unsigned int rawFlags = DiagLog_DetectPrevCrashFlagsForDir(gameDir, baseDir);
+    const unsigned int freshFlags = CrashUpload_FilterFreshPrevCrashFlags(gameDir, baseDir, rawFlags);
+    if (freshFlags == 0) return 0;
+
+    const uint64_t fp = CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, freshFlags);
+    if (fp != 0 && CrashUpload_HasUploadedFingerprint(gameDir, fp)) {
+        return 0;
+    }
+    if (outFingerprint) *outFingerprint = fp;
+    return freshFlags;
 }
 
 bool CrashUpload_ExtractNewestFaultModuleForFlags(const char* gameDir, const char* baseDir, unsigned int activeFlags,
@@ -653,14 +672,9 @@ void CrashUpload_InitAndCheckPrevCrashAsync(void)
     const char* baseDir = DiagLog_GetLoaderBaseDir();
     if (!gameDir || !gameDir[0]) return;
 
-    const unsigned int rawFlags = DiagLog_DetectPrevCrashFlagsForDir(gameDir, baseDir);
-    const unsigned int freshFlags = CrashUpload_FilterFreshPrevCrashFlags(gameDir, baseDir, rawFlags);
+    uint64_t fp = 0;
+    const unsigned int freshFlags = CrashUpload_ResolvePendingPrevCrashFlags(gameDir, baseDir, &fp);
     if (freshFlags == 0) return;
-
-    const uint64_t fp = CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, freshFlags);
-    if (fp != 0 && CrashUpload_HasUploadedFingerprint(gameDir, fp)) {
-        return;
-    }
 
     auto job = std::make_unique<UploadWorkerJob>();
     job->gameDir = gameDir;

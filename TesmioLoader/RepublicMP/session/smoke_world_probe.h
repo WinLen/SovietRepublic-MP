@@ -64,3 +64,21 @@ bool SmokeProbe_FindMovingActivePathVehicle(float minBldDistM, unsigned long lon
                                             int* outCat = nullptr, float* outSpeed = nullptr);
 bool SmokeProbe_RunUtilityHashInvarianceCheck(char* outUtilName, size_t outUtilCap,
                                               char* outCargoName, size_t outCargoCap);
+
+struct SmokeTerrainGridSample {
+    float centerH;
+    float minH;
+    float maxH;
+    float heights[25];
+    unsigned int hashQ;
+    int validCount;
+};
+
+typedef bool (*SmokeTerrainSampleFn)(float x, float z, float* outY);
+
+bool SmokeProbe_SampleTerrainGrid(float centerX, float centerZ, float stepMeters,
+                                  SmokeTerrainGridSample* outSample,
+                                  SmokeTerrainSampleFn customFn = nullptr);
+float SmokeProbe_ComputeTerrainGridMaxDelta(const SmokeTerrainGridSample& before,
+                                            const SmokeTerrainGridSample& after,
+                                            int* outChangedPoints = nullptr);

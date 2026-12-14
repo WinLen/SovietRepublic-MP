@@ -286,7 +286,7 @@ void DiagLog_Flush(void)
 struct DiagExitFlushGuard {
     ~DiagExitFlushGuard()
     {
-        (void)DiagLog_FlushCrashSafe();
+        DiagLog_WriteCleanShutdownMarker();
     }
 };
 static DiagExitFlushGuard s_diagExitFlushGuard;
@@ -772,6 +772,26 @@ static thread_local uintptr_t t_vehLoggedAddr = 0;
 static volatile LONG g_vehLogCount = 0;
 static volatile LONG g_fatalCrashLogged = 0;
 static volatile LONG g_foreignVehLogged = 0;
+static volatile LONG g_cleanShutdownMarkerWritten = 0;
+
+void DiagLog_WriteCleanShutdownMarker(void)
+{
+    if (InterlockedCompareExchange(&g_fatalCrashLogged, 0, 0) != 0) {
+        (void)DiagLog_FlushCrashSafe();
+        return;
+    }
+    if (g_hDiagFile == INVALID_HANDLE_VALUE && g_printfTestSink == nullptr) {
+        return;
+    }
+    if (InterlockedCompareExchange(&g_cleanShutdownMarkerWritten, 1, 0) == 0) {
+        static constexpr const char* kShutdownMarker = "=== RepublicMP Diagnostics Shutting Down ===";
+        char line[256] = {};
+        FormatDiagLinePrefixBody(line, sizeof(line), "SHUTDWN", kShutdownMarker);
+        (void)WriteRawBlockCrashSafe(line, strlen(line));
+        NotifyPrintfTestSink("SHUTDWN", kShutdownMarker);
+    }
+    (void)DiagLog_FlushCrashSafe();
+}
 
 static __declspec(noinline) void LogForeignVehWithSymbolGuarded(DWORD code, uintptr_t addr)
 {
@@ -926,6 +946,7 @@ void DiagLog_ResetCrashHandlersForTest(void)
     InterlockedExchange(&g_vehCapLogged, 0);
     InterlockedExchange(&g_fatalCrashLogged, 0);
     InterlockedExchange(&g_foreignVehLogged, 0);
+    InterlockedExchange(&g_cleanShutdownMarkerWritten, 0);
     InterlockedExchange(&g_crashNetSent, 0);
     InterlockedExchange(&g_frameThreadId, 0);
 }
@@ -1029,6 +1050,7 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
         g_hDiagFile = INVALID_HANDLE_VALUE;
     }
     g_hDiagFile = hNewFile;
+    InterlockedExchange(&g_cleanShutdownMarkerWritten, 0);
     LeaveCriticalSection(&g_diagLock);
 
     if (!g_vehHandle) {
@@ -1352,6 +1374,7 @@ bool DiagLog_OpenTestFileForTest(const char* path)
     g_diagWriteFileCallsForTest = 0;
     g_diagFlushBuffersCallsForTest = 0;
     g_diagLastFlushMs = DiagCurrentTickMs();
+    InterlockedExchange(&g_cleanShutdownMarkerWritten, 0);
     const bool ok = (g_hDiagFile != INVALID_HANDLE_VALUE);
     LeaveCriticalSection(&g_diagLock);
     return ok;
@@ -1508,6 +1531,7 @@ unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char*
     if (!gameDir || !gameDir[0]) return 0;
 
     unsigned int flags = 0;
+    bool loaderPrevCleanShutdown = false;
     const char* loaderDirs[2] = { (baseDir && baseDir[0]) ? baseDir : nullptr, gameDir };
     for (int i = 0; i < 2; ++i) {
         if (!loaderDirs[i]) continue;
@@ -1518,9 +1542,12 @@ unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char*
         DiagLog_ReadFileTail(loaderLogPath, 64 * 1024, loaderTail);
         if (loaderTail.empty()) continue;
         loaderTail.push_back(0);
-        if (strstr((const char*)loaderTail.data(), "=== CRASH:") != nullptr ||
-            strstr((const char*)loaderTail.data(), "FAULT ") != nullptr) {
+        const char* loaderText = reinterpret_cast<const char*>(loaderTail.data());
+        if (strstr(loaderText, "=== CRASH:") != nullptr ||
+            strstr(loaderText, "FAULT ") != nullptr) {
             flags |= DIAG_PREV_CRASH_LOADER_PREV;
+        } else if (strstr(loaderText, "--- shutdown:") != nullptr) {
+            loaderPrevCleanShutdown = true;
         }
         break;
     }
@@ -1540,9 +1567,9 @@ unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char*
     DiagLog_ReadFileTail(prevPath, 128 * 1024, tail);
     if (!tail.empty()) {
         tail.push_back(0);
-        const char* text = (const char*)tail.data();
-        const bool hadCrashInDiagPrev =
-            (strstr(text, "[CRASH  ]") != nullptr || strstr(text, "DESYNC - ") != nullptr);
+        const char* text = reinterpret_cast<const char*>(tail.data());
+        const bool hadCrashInDiagPrev = (strstr(text, "[CRASH  ]") != nullptr);
+        const bool hadDesyncInDiagPrev = (strstr(text, "DESYNC - ") != nullptr);
         const char* lastState = nullptr;
         for (const char* p = strstr(text, "State="); p != nullptr; p = strstr(p + 6, "State=")) {
             lastState = p;
@@ -1550,10 +1577,15 @@ unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char*
         const bool endedInGame = (lastState != nullptr) &&
             (strncmp(lastState, "State=CLIENT_IN_GAME", 20) == 0 ||
              strncmp(lastState, "State=HOST_IN_GAME", 18) == 0);
-        const bool abnormalInGameExit =
-            endedInGame && (strstr(text, "=== RepublicMP Diagnostics Shutting Down ===") == nullptr);
+        const bool hasCleanShutdown =
+            loaderPrevCleanShutdown ||
+            (strstr(text, "=== RepublicMP Diagnostics Shutting Down ===") != nullptr);
+        const bool abnormalInGameExit = endedInGame && !hasCleanShutdown;
         if (hadCrashInDiagPrev || abnormalInGameExit) {
             flags |= DIAG_PREV_CRASH_DIAG_PREV;
+        }
+        if (hadDesyncInDiagPrev) {
+            flags |= DIAG_PREV_DESYNC_DIAG_PREV;
         }
     }
 
@@ -1561,15 +1593,15 @@ unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char*
 }
 
 struct PrevCrashSpec {
-    unsigned int flagBit;
+    unsigned int flagMask;
     const char*  fileName;
     bool         useLoaderDir;
 };
 
 static const PrevCrashSpec kPrevCrashSpecs[3] = {
-    { DIAG_PREV_CRASH_LAST_FILE,   "RepublicMP_LastCrash.log",        false },
-    { DIAG_PREV_CRASH_DIAG_PREV,   "RepublicMP_Diagnostics.prev.log", false },
-    { DIAG_PREV_CRASH_LOADER_PREV, "tesmioloader.prev.log",           true  }
+    { DIAG_PREV_CRASH_LAST_FILE,                                 "RepublicMP_LastCrash.log",        false },
+    { DIAG_PREV_CRASH_DIAG_PREV | DIAG_PREV_DESYNC_DIAG_PREV,    "RepublicMP_Diagnostics.prev.log", false },
+    { DIAG_PREV_CRASH_LOADER_PREV,                               "tesmioloader.prev.log",           true  }
 };
 
 static bool TryGetNonEmptyFileAttr(const char* fullPath, WIN32_FILE_ATTRIBUTE_DATA& outAttr)
@@ -1612,10 +1644,10 @@ bool DiagLog_TryStatPrevCrashFile(const char* gameDir, const char* baseDir, unsi
 {
     if (outPath && outPathCap > 0) outPath[0] = '\0';
     if (outWriteTime) *outWriteTime = 0;
-    if (!gameDir || !gameDir[0]) return false;
+    if (!gameDir || !gameDir[0] || flagBit == 0) return false;
 
     for (const PrevCrashSpec& spec : kPrevCrashSpecs) {
-        if (spec.flagBit != flagBit) continue;
+        if ((spec.flagMask & flagBit) != flagBit) continue;
         WIN32_FILE_ATTRIBUTE_DATA fad = {};
         if (!TryStatPrevCrashSpec(gameDir, baseDir, spec, outPath, outPathCap, fad)) {
             return false;
@@ -1638,7 +1670,7 @@ uint64_t DiagLog_ComputePrevCrashFingerprintForFlags(const char* gameDir, const 
     uint64_t h = 14695981039346656037ULL;
     bool anyFound = false;
     for (const PrevCrashSpec& spec : kPrevCrashSpecs) {
-        if ((flags & spec.flagBit) == 0) continue;
+        if ((flags & spec.flagMask) == 0) continue;
         WIN32_FILE_ATTRIBUTE_DATA fad = {};
         if (!TryStatPrevCrashSpec(gameDir, baseDir, spec, nullptr, 0, fad)) continue;
         anyFound = true;
