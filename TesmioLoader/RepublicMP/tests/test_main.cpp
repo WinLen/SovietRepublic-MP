@@ -301,6 +301,7 @@ int main()
         { "DllSync_IatDeterminismSandboxAndEngineIsolation (ASLR Dual-Base 1000-Tick Bit Equality, 0-Bit Engine SiteRand Drift)", &Test_DllSync_IatDeterminismSandboxAndEngineIsolation },
         { "DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution (LS_CMD_PLUGIN_OPAQUE, TwoStates Policies, RPMPPLG1 SaveDelta, DESYNC_DUMP & VEH)", &Test_DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution },
         { "DllSync_FrontlineMultiRootWipAndCustomResources (FrontlineLoader/rml Multi-Root & .ini VFS, .frontline-owned 9100000001/2 WIP, 65+ Custom Resources)", &Test_DllSync_FrontlineMultiRootWipAndCustomResources },
+        { "TesmioLoaderBackcompat_V3V4V5 (Exports v3/0.4.6, Page-Guarded v3 Host, v4 Host Fallback, Bundled v5 Interop, Sidebar Icon Self-Sync)", &Test_TesmioLoaderBackcompat_V3V4V5 },
     };
 
     for (const auto& tc : kTests) {

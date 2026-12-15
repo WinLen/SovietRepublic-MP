@@ -373,3 +373,4 @@ bool Test_DllSync_RpmpMod4FuzzAntiRceAndVirtualIni();
 bool Test_DllSync_IatDeterminismSandboxAndEngineIsolation();
 bool Test_DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution();
 bool Test_DllSync_FrontlineMultiRootWipAndCustomResources();
+bool Test_TesmioLoaderBackcompat_V3V4V5();

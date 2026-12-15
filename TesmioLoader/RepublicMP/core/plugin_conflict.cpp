@@ -704,12 +704,12 @@ bool PluginConflict_IsAddressInForeignMpModule(const void* addr)
 
 void PluginConflict_RefreshUserPluginRanges(const TsmHost* host)
 {
-    if (host && host->consume) {
-        const auto* api = static_cast<const TsmPluginManagerApiV2*>(
-            host->consume(TSM_SERVICE_PLUGINS_V2, TSM_PLUGINS_V2_VERSION));
-        if (api) {
-            g_boundPluginsV2.store(api, std::memory_order_release);
-        }
+    if (host) {
+        const TsmPluginManagerApiV2* api = host->consume
+            ? static_cast<const TsmPluginManagerApiV2*>(
+                  host->consume(TSM_SERVICE_PLUGINS_V2, TSM_PLUGINS_V2_VERSION))
+            : nullptr;
+        g_boundPluginsV2.store(api, std::memory_order_release);
     }
 
     const TsmPluginManagerApiV2* pm2 = g_boundPluginsV2.load(std::memory_order_acquire);

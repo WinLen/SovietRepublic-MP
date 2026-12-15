@@ -1058,14 +1058,30 @@ long DiagLog_GetFatalCrashLoggedForTest(void)
     return InterlockedCompareExchange(&g_fatalCrashLogged, 0, 0);
 }
 
+void DiagLog_CopyHostBounded(const TsmHost* origHost, TsmHost* outHost)
+{
+    if (!outHost) return;
+    memset(outHost, 0, sizeof(*outHost));
+    if (!origHost) return;
+
+    const size_t v3Size = offsetof(TsmHost, vfsRoot);
+    size_t copyBytes = v3Size;
+    if (origHost->structSize >= v3Size) {
+        copyBytes = (origHost->structSize < sizeof(TsmHost))
+            ? static_cast<size_t>(origHost->structSize)
+            : sizeof(TsmHost);
+    } else if (origHost->structSize > 0u) {
+        copyBytes = static_cast<size_t>(origHost->structSize);
+    }
+    memcpy(outHost, origHost, copyBytes);
+    outHost->structSize = static_cast<unsigned>(copyBytes);
+}
+
 const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
 {
     EnsureDiagLock();
     g_origHost = origHost;
-    memset(&g_wrappedHost, 0, sizeof(g_wrappedHost));
-    if (origHost) {
-        g_wrappedHost = *origHost;
-    }
+    DiagLog_CopyHostBounded(origHost, &g_wrappedHost);
     g_wrappedHost.log = &HookedHostLogf;
 
     char exePath[MAX_PATH] = {};
@@ -1125,6 +1141,20 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
     DiagLog_Printf("INIT", "Process PID: %lu | Game EXE: %s",
                    (unsigned long)GetCurrentProcessId(), exePath);
     DiagLog_Printf("INIT", "Loader baseDir: %s", origHost && origHost->baseDir ? origHost->baseDir : "(null)");
+    const bool hasOrigCode = origHost && origHost->consume &&
+        origHost->consume(TSM_SERVICE_ORIGINAL_CODE, TSM_ORIGINAL_CODE_VERSION) != nullptr;
+    const bool hasPlugV1 = origHost && origHost->consume &&
+        origHost->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION) != nullptr;
+    const bool hasPlugV2 = origHost && origHost->consume &&
+        origHost->consume(TSM_SERVICE_PLUGINS_V2, TSM_PLUGINS_V2_VERSION) != nullptr;
+    const bool hasConflicts = origHost && origHost->consume &&
+        origHost->consume(TSM_SERVICE_CONFLICTS, TSM_CONFLICTS_VERSION) != nullptr;
+    const bool hasSandbox = origHost && origHost->consume &&
+        origHost->consume(TSM_SERVICE_DET_SANDBOX, TSM_DET_SANDBOX_VERSION) != nullptr;
+    DiagLog_Printf("INIT", "Loader API: v%u (structSize=%u, services: origCode=%d plugV1=%d plugV2=%d conflicts=%d detSandbox=%d)",
+                   origHost ? origHost->apiVersion : 0u,
+                   origHost ? origHost->structSize : 0u,
+                   (int)hasOrigCode, (int)hasPlugV1, (int)hasPlugV2, (int)hasConflicts, (int)hasSandbox);
     DiagLog_Printf("INIT", "Crash hooks installed: veh=%d uef=%d terminate=%d prevUef=0x%p tid=%lu",
                    g_vehHandle != nullptr ? 1 : 0,
                    g_fatalHooksInstalled ? 1 : 0,
@@ -1189,11 +1219,13 @@ void DiagLog_LogStartupSummary(void)
 
     char rmpPath[MAX_PATH] = {};
     if (hRmp) GetModuleFileNameA(hRmp, rmpPath, MAX_PATH);
+    char ldrPath[MAX_PATH] = {};
+    if (hLdr) GetModuleFileNameA(hLdr, ldrPath, MAX_PATH);
 
     DiagLog_Printf("MODULES", "SOVIET64.exe=%p (PE TimeDateStamp=0x%08X) | C3DDLL64.dll=%p | steam_api64.dll=%p",
                    (void*)hExe, peStamp, (void*)hEng, (void*)hStm);
-    DiagLog_Printf("MODULES", "dinput8.dll=%p | tesmioloader.dll=%p | RepublicMP.dll=%p (%s)",
-                   (void*)hDin, (void*)hLdr, (void*)hRmp, rmpPath);
+    DiagLog_Printf("MODULES", "dinput8.dll=%p | tesmioloader.dll=%p (%s) | RepublicMP.dll=%p (%s)",
+                   (void*)hDin, (void*)hLdr, ldrPath[0] ? ldrPath : "?", (void*)hRmp, rmpPath);
     DiagLog_Printf("MODULES", "RepublicMP CRC32=%08X | LocalVersion=%s",
                    SaveSync_GetLocalDllCrc(), SaveSync_GetLocalVersion());
     LogGameConfigSummary();

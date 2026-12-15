@@ -11,6 +11,7 @@
 
 // Wraps TsmHost so every H->log (Logf) call across all modules is also written
 // to RepublicMP_Diagnostics.log with millisecond timestamps and Thread IDs.
+void DiagLog_CopyHostBounded(const TsmHost* origHost, TsmHost* outHost);
 const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost);
 
 // Logs system, module bases, PE timestamp, version, and CRC32 after hooks install.

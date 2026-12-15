@@ -17,6 +17,7 @@
 #include "../core/plugin_conflict.h"
 #include "../session/coop_plugin_sync.h"
 #include "../session/money.h"
+#include "../ui/native_menu.h"
 
 #include <bcrypt.h>
 #include <stdarg.h>
@@ -212,6 +213,8 @@ struct ScopedDllSyncGlobalRestore {
         TwoStates_Bind(&g_mockHost);
         StateHash_Bind(&g_mockHost);
         LockstepNet_ResetCompareForTest();
+        PluginConflict_ResetForTest();
+        TsmBind(&g_mockHost);
     }
 };
 
@@ -2485,4 +2488,195 @@ bool Test_DllSync_FrontlineMultiRootWipAndCustomResources()
     printf("    [Suite 7d: Deferred Third-Party Mod Sidecar Save Preservation (srwar.ini)] ...\n");
     if (!SubTest_Suite7d_DeferredModSidecarSavePreservation()) return false;
     return SubTest_Suite7d_DeferredContextAndAsyncSidecarWait();
+}
+
+extern "C" unsigned TsmPluginApiVersion(void);
+extern "C" const char TsmPluginTargetVersion[];
+
+namespace {
+
+struct ScopedTwoPageGuardBuffer {
+    unsigned char* base = nullptr;
+    size_t         pageSize = 0u;
+
+    ScopedTwoPageGuardBuffer()
+    {
+        SYSTEM_INFO si = {};
+        GetSystemInfo(&si);
+        pageSize = si.dwPageSize ? static_cast<size_t>(si.dwPageSize) : 4096u;
+        base = static_cast<unsigned char*>(
+            VirtualAlloc(nullptr, pageSize * 2u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (base) {
+            DWORD oldProt = 0;
+            if (!VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &oldProt)) {
+                VirtualFree(base, 0u, MEM_RELEASE);
+                base = nullptr;
+                pageSize = 0u;
+            }
+        }
+    }
+    ~ScopedTwoPageGuardBuffer()
+    {
+        if (base) {
+            VirtualFree(base, 0u, MEM_RELEASE);
+            base = nullptr;
+            pageSize = 0u;
+        }
+    }
+    ScopedTwoPageGuardBuffer(const ScopedTwoPageGuardBuffer&) = delete;
+    ScopedTwoPageGuardBuffer& operator=(const ScopedTwoPageGuardBuffer&) = delete;
+};
+
+static bool IsValidXyzTargetVersion(const char* s)
+{
+    if (!s || !s[0]) return false;
+    int dots = 0;
+    bool hasDigit = false;
+    for (size_t i = 0; i < 32u; ++i) {
+        const char ch = s[i];
+        if (ch == '\0') return dots == 2 && hasDigit;
+        if (ch >= '0' && ch <= '9') {
+            hasDigit = true;
+        } else if (ch == '.' && hasDigit && dots < 2) {
+            ++dots;
+            hasDigit = false;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool SubTest_Backcompat_ExportsAndV3PageGuardedHost()
+{
+    ScopedDllSyncGlobalRestore restore;
+
+    const unsigned reportedApi = TsmPluginApiVersion();
+    TEST_CHECK(reportedApi == TSM_API_VERSION_MIN);
+    TEST_CHECK(reportedApi >= 3u && reportedApi <= 4u);
+    TEST_CHECK(strcmp(TsmPluginTargetVersion, "0.4.6") == 0);
+    TEST_CHECK(IsValidXyzTargetVersion(TsmPluginTargetVersion));
+
+    ScopedTwoPageGuardBuffer guarded;
+    TEST_CHECK(guarded.base != nullptr && guarded.pageSize >= sizeof(TsmHost));
+
+    const size_t v3Size = offsetof(TsmHost, vfsRoot);
+    TEST_CHECK(v3Size > 0u && v3Size < sizeof(TsmHost));
+
+    TsmHost* v3Host = reinterpret_cast<TsmHost*>(guarded.base + guarded.pageSize - v3Size);
+    memcpy(v3Host, &g_mockHost, v3Size);
+    v3Host->apiVersion = 3u;
+    v3Host->structSize = static_cast<unsigned>(v3Size);
+    v3Host->consume = &MockHost_Consume;
+
+    TsmHost wrappedV3 = {};
+    wrappedV3.vfsRoot = "STALE_PTR";
+    DiagLog_CopyHostBounded(v3Host, &wrappedV3);
+    TEST_CHECK(wrappedV3.apiVersion == 3u);
+    TEST_CHECK(wrappedV3.structSize == static_cast<unsigned>(v3Size));
+    TEST_CHECK(wrappedV3.vfsRoot == nullptr);
+
+    TsmBind(&g_mockHost);
+    TEST_CHECK(g_vfsRoot == g_mockBaseDir);
+    TsmBind(&wrappedV3);
+    TEST_CHECK(g_vfsRoot == nullptr);
+
+    SafeMem_BindOriginalCode(&wrappedV3);
+    unsigned char sample[8] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83 };
+    TEST_CHECK(SafeOriginalBytesMatch(sample, sample, sizeof(sample)));
+
+    CoopPluginSync_Bind(&wrappedV3);
+    (void)CoopPluginSync_ProvideService(&wrappedV3);
+    TEST_CHECK(!Determinism_BindSandboxToHost(&wrappedV3));
+    ModSync_Bind(&wrappedV3);
+    ModSync_RefreshCatalog();
+    PluginConflict_RefreshUserPluginRanges(&wrappedV3);
+    return true;
+}
+
+static bool SubTest_Backcompat_V4HostAndBundledV5Interop()
+{
+    ScopedDllSyncGlobalRestore restore;
+
+    TsmHost v4Host = g_mockHost;
+    v4Host.apiVersion = 4u;
+    v4Host.structSize = sizeof(TsmHost);
+    v4Host.vfsRoot = "C:\\mock\\vfs";
+    v4Host.consume = &MockHost_Consume;
+
+    TsmHost wrappedV4 = {};
+    DiagLog_CopyHostBounded(&v4Host, &wrappedV4);
+    TEST_CHECK(wrappedV4.apiVersion == 4u);
+    TEST_CHECK(wrappedV4.structSize == sizeof(TsmHost));
+    TEST_CHECK(wrappedV4.vfsRoot != nullptr && strcmp(wrappedV4.vfsRoot, "C:\\mock\\vfs") == 0);
+
+    TsmBind(&wrappedV4);
+    TEST_CHECK(g_vfsRoot != nullptr && strcmp(g_vfsRoot, "C:\\mock\\vfs") == 0);
+    SafeMem_BindOriginalCode(&wrappedV4);
+    unsigned char probeBytes[6] = { 0x55, 0x48, 0x89, 0xE5, 0x90, 0xC3 };
+    TEST_CHECK(SafeOriginalBytesMatch(probeBytes, probeBytes, sizeof(probeBytes)));
+    TEST_CHECK(!Determinism_BindSandboxToHost(&wrappedV4));
+
+    ScopedTempBaseDir tmp("backcompat_v5");
+    TEST_CHECK(WriteAsciiFile(tmp.root / "tesmioloader.ini",
+                              "[tesmioloader]\nplugins=0\nversion_check=0\nmenu_patch=0\n"));
+    ScopedExecCodeArena arena(16384u);
+    TEST_CHECK(arena.base != nullptr);
+
+    ScopedTesmioLoaderRuntime loader;
+    TEST_CHECK(loader.Load() && loader.Init(tmp.root, arena.base, arena.size));
+    const TsmHost* v5Host = loader.getHost();
+    TEST_CHECK(v5Host != nullptr && v5Host->apiVersion == TSM_API_VERSION);
+
+    const unsigned rmpApi = TsmPluginApiVersion();
+    TEST_CHECK(rmpApi >= TSM_API_VERSION_MIN && rmpApi <= v5Host->apiVersion);
+    TEST_CHECK(v5Host->consume(TSM_SERVICE_ORIGINAL_CODE, TSM_ORIGINAL_CODE_VERSION) != nullptr);
+    TEST_CHECK(v5Host->consume(TSM_SERVICE_PLUGINS_V2, TSM_PLUGINS_V2_VERSION) != nullptr);
+    TEST_CHECK(v5Host->consume(TSM_SERVICE_DET_SANDBOX, TSM_DET_SANDBOX_VERSION) != nullptr);
+    return true;
+}
+
+static bool SubTest_Backcompat_SidebarIconSelfSync()
+{
+    ScopedTempBaseDir tmp("backcompat_icons");
+    const std::filesystem::path srcDir = tmp.root / "mod_root" / "media_soviet" / "editor";
+    const std::filesystem::path dstDir = tmp.root / "game_root" / "media_soviet" / "editor";
+    const std::filesystem::path missingSrc = tmp.root / "no_such_src";
+    const std::filesystem::path missingDst = tmp.root / "no_such_parent" / "no_such_dst";
+
+    TEST_CHECK(NativeMenu_SyncSidebarIconsFromDirsForTest(
+        missingSrc.string().c_str(), dstDir.string().c_str()) == 0);
+    TEST_CHECK(NativeMenu_SyncSidebarIconsFromDirsForTest(
+        srcDir.string().c_str(), missingDst.string().c_str()) == 0);
+
+    TEST_CHECK(WriteAsciiFile(srcDir / "mp_icon_coop.png", "ICON_COOP_NEW"));
+    TEST_CHECK(WriteAsciiFile(srcDir / "mp_icon_mode.png", "ICON_MODE_NEW"));
+    TEST_CHECK(WriteAsciiFile(srcDir / "other_file.png", "IGNORED"));
+    TEST_CHECK(WriteAsciiFile(dstDir / "mp_icon_coop.png", "ICON_COOP_EXISTING"));
+
+    TEST_CHECK(NativeMenu_SyncSidebarIconsFromDirsForTest(
+        srcDir.string().c_str(), dstDir.string().c_str()) == 1);
+
+    std::string coopBytes, modeBytes;
+    TEST_CHECK(ReadWholeFileBytes(dstDir / "mp_icon_coop.png", coopBytes) &&
+               coopBytes == "ICON_COOP_EXISTING");
+    TEST_CHECK(ReadWholeFileBytes(dstDir / "mp_icon_mode.png", modeBytes) &&
+               modeBytes == "ICON_MODE_NEW");
+    TEST_CHECK(!std::filesystem::exists(dstDir / "other_file.png"));
+
+    TEST_CHECK(NativeMenu_SyncSidebarIconsFromDirsForTest(
+        srcDir.string().c_str(), dstDir.string().c_str()) == 0);
+    return true;
+}
+
+} // namespace
+
+bool Test_TesmioLoaderBackcompat_V3V4V5()
+{
+    printf("    [Backcompat 1/3: Exports v3/0.4.6 & Page-Guarded v3 TsmHost] ...\n");
+    if (!SubTest_Backcompat_ExportsAndV3PageGuardedHost()) return false;
+    printf("    [Backcompat 2/3: Upstream v4 Fallback & Bundled v5 Interop] ...\n");
+    if (!SubTest_Backcompat_V4HostAndBundledV5Interop()) return false;
+    printf("    [Backcompat 3/3: Sidebar Icon Self-Sync Idempotency] ...\n");
+    return SubTest_Backcompat_SidebarIconSelfSync();
 }

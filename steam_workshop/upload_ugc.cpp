@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Step 7 single-port :5556 upgrade, 24s GNS budget & 2s load heartbeats; co-op tree planting & foliage clearing overhaul; Client & Two-States Steam achievements; and third-party DLL mod auto-sync (RPMPMOD4, HookChainSite, Co-op SDK, 65+ custom resources & Frontline 0.6.3 support).",
+                "v%s (Protocol %d) - Backwards & forwards compatibility with upstream TesmioLoader v0.3.3-v0.4.6+ and bundled v5 loader, safe v3 TsmHost wrapping, sidebar icon self-sync without dinput8.dll, and Co-op Hub diagnostic logs.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

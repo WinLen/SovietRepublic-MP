@@ -58,6 +58,7 @@ static void TsmBind(const TsmHost* host)
 
     // vfsRoot is appended after `consume`, so structSize is what tells an old
     // host's smaller TsmHost apart from one that actually has this field.
+    g_vfsRoot = nullptr;
     if (host->structSize >= offsetof(TsmHost, vfsRoot) + sizeof(host->vfsRoot))
         g_vfsRoot = host->vfsRoot;
 

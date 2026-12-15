@@ -92,3 +92,4 @@ bool NativeMenu_IsLanHostVersionCompatible(const LanHostEntry& host,
                                            uint32_t localDllCrc);
 std::vector<LanAdapterInfo> NativeMenu_SelectSidebarExtraAdapters(
     const std::vector<LanAdapterInfo>& displayAdapters, size_t maxExtra = 2);
+int NativeMenu_SyncSidebarIconsFromDirsForTest(const char* srcEditorDir, const char* dstEditorDir);

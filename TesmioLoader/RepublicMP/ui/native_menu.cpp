@@ -340,19 +340,23 @@ static void BuildCoopHubMenu(BYTE* menuObj, bool hasContinue, int clicked, int c
 {
     if (clicked == 1) {
         if (clickedIdx == 0) {
+            DiagLog_Printf("UI", "Co-op Hub: opened Host Server menu");
             SetNativeMenuPage(NATIVE_PAGE_HOST);
             BuildHostSubMenu(menuObj, hasContinue, 0, 0);
             return;
         } else if (clickedIdx == 1) {
+            DiagLog_Printf("UI", "Co-op Hub: opened Join Server menu");
             SetNativeMenuPage(NATIVE_PAGE_JOIN);
             BuildJoinSubMenu(menuObj, hasContinue, 0, 0);
             return;
         } else if (clickedIdx == 2) {
+            DiagLog_Printf("UI", "Co-op Hub: opened Co-op Settings menu");
             g_settingsReturnPage = NATIVE_PAGE_COOP_HUB;
             SetNativeMenuPage(NATIVE_PAGE_SETTINGS);
             BuildSettingsSubMenu(menuObj, hasContinue, 0, 0);
             return;
         } else if (clickedIdx == 3) {
+            DiagLog_Printf("UI", "Co-op Hub: returned to Main Menu");
             SetNativeMenuPage(NATIVE_PAGE_ROOT);
             NativeMenu_ClearHostOnNextLoad();
             *(int*)(menuObj + MENU_CLICKED_FLAG_OFF) = 0;
@@ -1973,9 +1977,107 @@ static void __fastcall Hook_SystemTabBuild(BYTE* menuObj)
     DiagLog_EndSafeSeh();
 }
 
+static int SyncSidebarIconsFromDir(const char* srcEditorDir, const char* dstEditorDir)
+{
+    if (!srcEditorDir || !srcEditorDir[0] || !dstEditorDir || !dstEditorDir[0]) return 0;
+
+    const DWORD srcAttr = GetFileAttributesA(srcEditorDir);
+    if (srcAttr == INVALID_FILE_ATTRIBUTES || (srcAttr & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        return 0;
+    }
+
+    DWORD dstAttr = GetFileAttributesA(dstEditorDir);
+    if (dstAttr == INVALID_FILE_ATTRIBUTES) {
+        if (CreateDirectoryA(dstEditorDir, nullptr) == FALSE) {
+            return 0;
+        }
+    } else if ((dstAttr & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        return 0;
+    }
+
+    char wild[MAX_PATH] = {};
+    if (_snprintf_s(wild, sizeof(wild), _TRUNCATE, "%s\\mp_icon_*.png", srcEditorDir) <= 0) {
+        return 0;
+    }
+
+    WIN32_FIND_DATAA fd = {};
+    HANDLE hFind = FindFirstFileA(wild, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return 0;
+
+    int copied = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
+        char srcFile[MAX_PATH] = {};
+        char dstFile[MAX_PATH] = {};
+        if (_snprintf_s(srcFile, sizeof(srcFile), _TRUNCATE, "%s\\%s", srcEditorDir, fd.cFileName) <= 0 ||
+            _snprintf_s(dstFile, sizeof(dstFile), _TRUNCATE, "%s\\%s", dstEditorDir, fd.cFileName) <= 0) {
+            continue;
+        }
+        if (CopyFileA(srcFile, dstFile, TRUE) != FALSE) {
+            ++copied;
+        }
+    } while (FindNextFileA(hFind, &fd) != FALSE);
+    FindClose(hFind);
+    return copied;
+}
+
+int NativeMenu_SyncSidebarIconsFromDirsForTest(const char* srcEditorDir, const char* dstEditorDir)
+{
+    return SyncSidebarIconsFromDir(srcEditorDir, dstEditorDir);
+}
+
+static bool TrimPathLastComponent(char* path)
+{
+    if (!path || !path[0]) return false;
+    char* s1 = strrchr(path, '\\');
+    char* s2 = strrchr(path, '/');
+    char* slash = (!s1) ? s2 : (!s2 ? s1 : (s1 > s2 ? s1 : s2));
+    if (!slash) return false;
+    *slash = '\0';
+    return path[0] != '\0';
+}
+
+static void SyncSidebarIconsFromOwnModRoot(void)
+{
+    char exePath[MAX_PATH] = {};
+    if (!GetModuleFileNameA(nullptr, exePath, MAX_PATH) || !TrimPathLastComponent(exePath)) return;
+
+    char dstEditorDir[MAX_PATH] = {};
+    if (_snprintf_s(dstEditorDir, sizeof(dstEditorDir), _TRUNCATE, "%s\\media_soviet\\editor", exePath) <= 0) return;
+    const DWORD dstAttr = GetFileAttributesA(dstEditorDir);
+    if (dstAttr == INVALID_FILE_ATTRIBUTES || (dstAttr & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        return;
+    }
+
+    HMODULE hSelf = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(&NativeMenu_Install), &hSelf) || !hSelf) {
+        return;
+    }
+    char dllDir[MAX_PATH] = {};
+    if (!GetModuleFileNameA(hSelf, dllDir, MAX_PATH) || !TrimPathLastComponent(dllDir)) return;
+
+    static const char* const kRelCandidates[2] = {
+        "\\..\\..\\..\\media_soviet\\editor",
+        "\\..\\media_soviet\\editor"
+    };
+    int totalCopied = 0;
+    for (const char* rel : kRelCandidates) {
+        char rawSrc[MAX_PATH] = {};
+        char normSrc[MAX_PATH] = {};
+        if (_snprintf_s(rawSrc, sizeof(rawSrc), _TRUNCATE, "%s%s", dllDir, rel) <= 0) continue;
+        if (GetFullPathNameA(rawSrc, MAX_PATH, normSrc, nullptr) == 0) continue;
+        totalCopied += SyncSidebarIconsFromDir(normSrc, dstEditorDir);
+    }
+    if (totalCopied > 0) {
+        DiagLog_Printf("UI", "Synced %d missing sidebar icon(s) into %s", totalCopied, dstEditorDir);
+    }
+}
+
 bool NativeMenu_Install(void)
 {
     if (!g_exeBase) return false;
+    SyncSidebarIconsFromOwnModRoot();
     g_origMainMenuBuild = (MainMenuBuildFn)(g_exeBase + MENU_BUILD_FN_RVA);
     g_origSystemTabBuild = (SystemTabBuildFn)(g_exeBase + SYSTAB_BUILD_FN_RVA);
 

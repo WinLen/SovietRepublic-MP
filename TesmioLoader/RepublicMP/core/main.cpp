@@ -93,9 +93,15 @@ void RepublicMP_BindForTest(const TsmHost* host)
     (void)Determinism_BindSandboxToHost(host);
 }
 
+// Upstream TesmioLoader 0.4.5+ launcher reads this export from disk without loading the DLL.
+extern "C" __declspec(dllexport) const char TsmPluginTargetVersion[] = "0.4.6";
+
+// RepublicMP only accesses v3 TsmHost fields unconditionally; v4 (vfsRoot via structSize)
+// and v5 services (original_code, plugin_manager_v2, det_sandbox via host->consume) are
+// discovered dynamically with safe fallbacks, keeping compatibility across v0.3.3–v0.4.6+.
 extern "C" __declspec(dllexport) unsigned TsmPluginApiVersion(void)
 {
-    return TSM_API_VERSION;
+    return TSM_API_VERSION_MIN;
 }
 
 // Binds every module to the loader's host API.
