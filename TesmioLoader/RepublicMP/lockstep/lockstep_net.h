@@ -37,12 +37,22 @@
 #define LOCKSTEP_HASH_TICKS 60  // ticks between state comparisons
 #define LS_MAX_PAYLOAD (16u << 20)
 
+// Per-attempt connect slice (20 s cold-SDR GNS cap + 4 s legacy reserve) so channel 5560
+// receives the full 14 s (warm SDR) / 20 s (cold SDR) Steam GNS budget instead of 3 s.
+static constexpr DWORD LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS = 24000u;
+
 void LockstepNet_Bind(const TsmHost* host);
 void LockstepNet_SetPortForTest(uint16_t port);
+
+// Pure helper computing the bounded per-attempt NetworkConnect timeout for LockstepNet_Join.
+DWORD LockstepNet_ComputeJoinAttemptTimeoutMs(DWORD totalTimeoutMs, unsigned long long elapsedMs);
 
 // Session thread. Blocks until connected, cancelled or timed out.
 bool LockstepNet_Host(DWORD timeoutMs, volatile bool* cancel);
 bool LockstepNet_Join(const char* hostIp, DWORD timeoutMs, volatile bool* cancel);
+// Upgrades/adopts an already-connected socket handle (TCP or Steam P2P virtual SOCKET)
+// directly into LockstepNet, taking ownership of `sockHandle` (closing it on failure/cancel).
+bool LockstepNet_AdoptSocket(uintptr_t sockHandle, bool host, volatile bool* cancel = nullptr);
 void LockstepNet_Close();
 // Resets session-scoped telemetry (matched tick, stalls, RTT, desync, cursor) when disconnected.
 void LockstepNet_ResetTelemetry();

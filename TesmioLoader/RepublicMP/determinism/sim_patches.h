@@ -146,7 +146,20 @@ unsigned long long SimPatches_GetTerrainPosDriftFixes();
 bool SimPatches_DrainDemolishedBuildingsInCommand(BYTE* world, __int64 bld);
 void SimPatches_SetDemolishDrainOverridesForTest(void (*pushFn)(void*, const void*), void (*refreshFn)(BYTE*));
 
-// Starts any newly planted saplings (timer == 0.0f at WORLD+0x117E0) into the render forest queue
-// deterministically at tick boundary (including while simulation is paused).
+// Starts any newly planted saplings (timer == 0.0f at WORLD+0x117E0) synchronously into C3D_FOREST
+// and refreshes WORLD+0x60 foliageGrid tree cells deterministically at tick boundary (including while minimized/paused).
 bool SimPatches_StartQueuedSaplings(__int64 world);
 bool SimPatches_TestDrainNewSaplings(BYTE* world, void (*addToForestFn)(const char*, const float[3]), bool treesLoaded);
+
+// Refreshes WORLD+0x60 foliageGrid tree-density/pollution-shielding cells around pos (0x60F980).
+bool SimPatches_RefreshFoliageGridTrees(BYTE* world, const float pos[3], float radius);
+// Removes un-grown saplings in WORLD+0x117E0 within [x-r, x+r] x [z-r, z+r] when trees are cleared.
+int SimPatches_PruneSaplingsInRadius(BYTE* world, const float pos[3], float radius);
+// Read-only probe for unit tests & live E2E (works while minimized / off-render):
+// counts alive (deleted == 0) C3D_FOREST tree instances in [x-radius, x+radius] x [z-radius, z+radius].
+int SimPatches_CountForestTreesInRadius(float x, float z, float radius,
+                                        int* outTotalAliveTrees = nullptr,
+                                        int* outActiveSaplings = nullptr);
+void SimPatches_SetFoliageAndForestOverridesForTest(
+    void (*refreshFoliageFn)(void* grid, const float* pos, float radius),
+    bool (*forestAddFn)(void* forest, const float* pos, char* name));

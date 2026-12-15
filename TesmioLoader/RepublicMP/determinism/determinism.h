@@ -216,3 +216,12 @@ bool Determinism_IsKeyDownSuppressedForTest(const void* retAddr, bool* outCacheH
 bool Determinism_SetEventFastPathForTest(HANDLE h, bool* outMatchedFilling, bool* outUsedFastSkip);
 HANDLE Determinism_CreateEventForTest(LPCWSTR name);
 void Determinism_ResetFrameCountersForTest(unsigned char* exeBase);
+
+// Tier-1 / Tier-2 isolated per-plugin PRNG & deterministic virtual clock callbacks (TSM_SERVICE_DET_SANDBOX).
+// 100% separate from SOVIET64.exe's t_sites / SiteRand so plugin RNG draws shift engine SiteRand by 0 bits.
+uint32_t           Determinism_PluginSiteRand(uint64_t pluginIdHash, uint32_t callSiteRva);
+int                Determinism_IsPluginSimWindowActive(void);
+unsigned long long Determinism_VirtualTickMs(void);
+long long          Determinism_VirtualQpcCounter(long long realFreq);
+long long          Determinism_VirtualUnixTimeSec(void);
+bool               Determinism_BindSandboxToHost(const TsmHost* host);

@@ -184,6 +184,9 @@ ULONGLONG SaveSync_GetSessionAgeMs();
 static constexpr ULONGLONG LOCKSTEP_SILENCE_TCP_MS = 20000ULL;
 static constexpr ULONGLONG LOCKSTEP_SILENCE_STEAM_MS = 20000ULL;
 static constexpr ULONGLONG LOCKSTEP_SILENCE_WARN_MS = 4000ULL;
+static constexpr DWORD SAVE_SYNC_LOAD_HEARTBEAT_INTERVAL_MS = 2000u;
+static constexpr DWORD SAVE_SYNC_STEP7_UPGRADE_ACK_TIMEOUT_MS = 15000u;
+static constexpr int SAVE_SYNC_STEP7_UPGRADE_CAPABLE = 77;
 
 // Computes the Lockstep silence timeout budget (Steam P2P allows extra time for GNS route failover).
 ULONGLONG SaveSync_ComputeLockstepSilenceTimeoutMs(bool isSteamP2P);
@@ -264,6 +267,14 @@ bool SaveSync_PersistClientToolcoSnapshot(const BYTE* exeBase, const char* world
 void SaveSync_SetActiveClientWorldFingerprintForTest(uint64_t fp);
 uint64_t SaveSync_GetActiveClientWorldFingerprintForTest();
 bool SaveSync_PreserveClientBackupForTest(const char* destDir, bool moveDir = false);
+bool SaveSync_IsModSidecarSaveFile(const char* fileName, uint64_t fileSize);
+bool SaveSync_IsDeferredModContextFile(const char* fileName, uint64_t fileSize);
+size_t SaveSync_PruneStagingKeepModSidecars(const char* saveDir, bool includeModContextFiles = false);
+size_t SaveSync_RestoreModSidecarsFromBackup(const char* backupDir, const char* destDir,
+                                             bool includeModContextFiles = false);
+bool SaveSync_WaitForDeferredModSidecarForTest(const char* saveDir, const char* fileName,
+                                              DWORD maxWaitMs, DWORD pollIntervalMs = 50u,
+                                              volatile bool* cancelFlag = nullptr);
 bool SaveSync_GetGameSaveDirForTest(char* outPath, size_t outSize, const char* saveName);
 bool SaveSync_ResolveGameSaveDir(HMODULE exeMod, const char* fallbackBaseDir,
                                  char* outPath, size_t outSize, const char* saveName);
@@ -301,6 +312,15 @@ void SaveSync_LogHostDeltaStatsForTest(const SaveDeltaStats& stats);
 bool SaveSync_HostSignalLockstepReadyOnListenForTest(uintptr_t controlSock, unsigned short lockstepPort,
                                                     DWORD timeoutMs, uintptr_t* outAcceptedSock = nullptr);
 bool SaveSync_ClientWaitHostLockstepReadyForTest(uintptr_t controlSock, DWORD timeoutMs);
+void SaveSync_FormatWorldLoadHeartbeatText(bool isHostLoader, unsigned long long elapsedSec,
+                                           bool russian, char* outBuf, size_t outCap);
+bool SaveSync_SendWorldLoadHeartbeatForTest(uintptr_t controlSock, bool isHostLoader,
+                                            unsigned long long elapsedSec);
+bool SaveSync_HostUpgradeControlSocketToLockstepForTest(uintptr_t controlSock, DWORD readyTimeoutMs,
+                                                        DWORD ackTimeoutMs = SAVE_SYNC_STEP7_UPGRADE_ACK_TIMEOUT_MS,
+                                                        bool* outPeerRequestedFallback = nullptr);
+bool SaveSync_ClientUpgradeControlSocketToLockstepForTest(uintptr_t controlSock, DWORD readyTimeoutMs,
+                                                          bool* outHostRequestedFallback = nullptr);
 
 // True when running in dual-window automation (REPUBLICMP_ROLE, CLI flags, or test-host/test-client).
 bool SaveSync_IsDualTestbed();

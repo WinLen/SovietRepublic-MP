@@ -87,6 +87,36 @@ void NetworkEnableNoDelay(SOCKET sock)
     }
 }
 
+bool NetworkPrepareLockstepSocket(SOCKET sock)
+{
+    if (sock == INVALID_SOCKET) return false;
+    if (SteamP2P_IsSteamSocket(sock)) {
+        SteamP2P_MarkSocketLowLatency(sock);
+        return !SteamP2P_PeerGone(sock);
+    }
+    u_long blocking = 0;
+    if (ioctlsocket(sock, FIONBIO, &blocking) == SOCKET_ERROR) {
+        Logf("republicmp  NETWORK: ioctlsocket(FIONBIO=0) failed, WSAGetLastError=%d", WSAGetLastError());
+        return false;
+    }
+    if (!NetworkSetSocketTimeouts(sock, 0)) return false;
+    NetworkEnableKeepalive(sock);
+    NetworkEnableNoDelay(sock);
+    return !NetworkPeerGone(sock);
+}
+
+bool NetworkSleepCancelableMs(DWORD totalMs, volatile bool* cancelFlag)
+{
+    DWORD slept = 0;
+    while (slept < totalMs) {
+        if (cancelFlag != nullptr && *cancelFlag) return false;
+        const DWORD step = std::min<DWORD>(25u, totalMs - slept);
+        Sleep(step);
+        slept += step;
+    }
+    return !(cancelFlag != nullptr && *cancelFlag);
+}
+
 namespace {
 struct ListenReadyHook {
     unsigned short port;

@@ -37,6 +37,8 @@
 #define SOFT_SYNC_POST_SWEEP_QUIET_TICKS 90ULL
 #define MAX_VEHICLES_SCAN 65536
 #define MAX_BUILDINGS_SCAN 131072
+// Upper bound for per-slot / per-vehicle cargo vectors (vanilla 61 + custom DLL resources >= 65+).
+static constexpr size_t kMaxLocalCargoEntries = 256u;
 
 #pragma pack(push, 1)
 struct VehicleSoftSyncEntry {
@@ -570,14 +572,27 @@ static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEn
         BYTE* cEnd = *(BYTE**)(v + VEH_CARGO_OFFSET + 8);
         if (cBegin && cEnd >= cBegin && (cEnd - cBegin) % CARGO_ENTRY_SIZE == 0) {
             size_t cn = (size_t)((cEnd - cBegin) / CARGO_ENTRY_SIZE);
-            if (cn <= 256) {
+            if (cn <= SOFT_SYNC_VEH_CARGO_MAX) {
                 out.cargoCount = (unsigned short)cn;
-                for (size_t k = 0; k < cn && k < SOFT_SYNC_VEH_CARGO_MAX; k++) {
+                for (size_t k = 0; k < cn; k++) {
                     BYTE* entry = cBegin + k * CARGO_ENTRY_SIZE;
                     const char* resName = *(const char**)entry;
                     out.cargoResHash[k] = HashResourceName(resName);
                     out.cargoAmount[k] = *(float*)(entry + CARGO_AMOUNT_OFFSET);
                 }
+            } else if (cn <= kMaxLocalCargoEntries) {
+                size_t nonZero = 0;
+                for (size_t k = 0; k < cn; k++) {
+                    BYTE* entry = cBegin + k * CARGO_ENTRY_SIZE;
+                    float amt = *(const float*)(entry + CARGO_AMOUNT_OFFSET);
+                    if (!isfinite(amt) || amt <= 1e-4f) continue;
+                    if (nonZero < SOFT_SYNC_VEH_CARGO_MAX) {
+                        out.cargoResHash[nonZero] = HashResourceName(*(const char**)entry);
+                        out.cargoAmount[nonZero] = amt;
+                    }
+                    ++nonZero;
+                }
+                out.cargoCount = (unsigned short)nonZero;
             }
         }
         ok = true;
@@ -619,13 +634,26 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
             BYTE* eBeg = *(BYTE**)slot;
             BYTE* eEnd = *(BYTE**)(slot + 8);
             if (!eBeg || eEnd < eBeg || (eEnd - eBeg) % CARGO_ENTRY_SIZE != 0) continue;
-            size_t en = (size_t)((eEnd - eBeg) / CARGO_ENTRY_SIZE);
-            if (en > SOFT_SYNC_BLD_SLOT_ENTRIES_MAX) en = SOFT_SYNC_BLD_SLOT_ENTRIES_MAX;
-            out.slotEntryCount[s] = (unsigned char)en;
-            for (size_t k = 0; k < en; k++) {
-                BYTE* entry = eBeg + k * CARGO_ENTRY_SIZE;
-                out.resHash[s][k] = HashResourceName(*(const char**)entry);
-                out.amount[s][k] = *(float*)(entry + CARGO_AMOUNT_OFFSET);
+            const size_t rawEn = (size_t)((eEnd - eBeg) / CARGO_ENTRY_SIZE);
+            if (rawEn <= SOFT_SYNC_BLD_SLOT_ENTRIES_MAX) {
+                out.slotEntryCount[s] = (unsigned char)rawEn;
+                for (size_t k = 0; k < rawEn; k++) {
+                    BYTE* entry = eBeg + k * CARGO_ENTRY_SIZE;
+                    out.resHash[s][k] = HashResourceName(*(const char**)entry);
+                    out.amount[s][k] = *(float*)(entry + CARGO_AMOUNT_OFFSET);
+                }
+            } else {
+                const size_t scanLimit = (rawEn <= kMaxLocalCargoEntries) ? rawEn : kMaxLocalCargoEntries;
+                size_t packed = 0;
+                for (size_t k = 0; k < scanLimit && packed < SOFT_SYNC_BLD_SLOT_ENTRIES_MAX; k++) {
+                    BYTE* entry = eBeg + k * CARGO_ENTRY_SIZE;
+                    float amt = *(const float*)(entry + CARGO_AMOUNT_OFFSET);
+                    if (!isfinite(amt) || fabsf(amt) <= 1e-4f) continue;
+                    out.resHash[s][packed] = HashResourceName(*(const char**)entry);
+                    out.amount[s][packed] = amt;
+                    ++packed;
+                }
+                out.slotEntryCount[s] = (unsigned char)packed;
             }
         }
         ok = true;
@@ -1387,7 +1415,7 @@ static bool ApplySoftSyncTreasury(BYTE* w, const BYTE* trPtr)
 static bool ClearBuildingSlotAmounts(BYTE* sBeg, size_t localCount)
 {
     bool changed = false;
-    for (size_t j = 0; j < localCount && j < 64; j++) {
+    for (size_t j = 0; j < localCount && j < kMaxLocalCargoEntries; j++) {
         float* pAmt = (float*)(sBeg + j * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
         if (fabsf(*pAmt) > 1e-4f) changed = true;
         *pAmt = 0.0f;
@@ -1416,9 +1444,9 @@ static void SyncSingleSlotResource(const BYTE* w, BYTE* slot, BYTE*& sBeg, size_
                                    size_t& capCount, unsigned resHash, float amount, bool& changed,
                                    size_t* outMatchedIdx = nullptr)
 {
-    if (outMatchedIdx) *outMatchedIdx = 64;
+    if (outMatchedIdx) *outMatchedIdx = kMaxLocalCargoEntries;
     if (!isfinite(amount) || !resHash) return;
-    for (size_t j = 0; j < localCount && j < 64; j++) {
+    for (size_t j = 0; j < localCount && j < kMaxLocalCargoEntries; j++) {
         BYTE* entry = sBeg + j * CARGO_ENTRY_SIZE;
         if (HashResourceName(*(const char**)entry) == resHash) {
             if (outMatchedIdx) *outMatchedIdx = j;
@@ -1429,7 +1457,7 @@ static void SyncSingleSlotResource(const BYTE* w, BYTE* slot, BYTE*& sBeg, size_
         }
     }
     const char* resPtr = FindResourceByHash(w, resHash);
-    if (!resPtr || localCount >= 64) return;
+    if (!resPtr || localCount >= kMaxLocalCargoEntries) return;
     if ((!sBeg || localCount >= capCount) && !TryGrowCargoEntryVector(slot, sBeg, localCount, capCount)) return;
     size_t newIdx = localCount;
     BYTE* entry = sBeg + newIdx * CARGO_ENTRY_SIZE;
@@ -1462,13 +1490,13 @@ static bool SyncBuildingStorageSlot(const BYTE* w, BYTE* slot, unsigned char hos
     if (hostCount > SOFT_SYNC_BLD_SLOT_ENTRIES_MAX) hostCount = SOFT_SYNC_BLD_SLOT_ENTRIES_MAX;
     size_t capCount = sBeg ? (size_t)((sCap - sBeg) / CARGO_ENTRY_SIZE) : 0;
     bool changed = false;
-    bool matched[64] = {};
+    bool matched[kMaxLocalCargoEntries] = {};
     for (unsigned char k = 0; k < hostCount; k++) {
-        size_t matchedIdx = 64;
+        size_t matchedIdx = kMaxLocalCargoEntries;
         SyncSingleSlotResource(w, slot, sBeg, localCount, capCount, resHashes[k], amounts[k], changed, &matchedIdx);
-        if (matchedIdx < 64) matched[matchedIdx] = true;
+        if (matchedIdx < kMaxLocalCargoEntries) matched[matchedIdx] = true;
     }
-    if (hostCount < SOFT_SYNC_BLD_SLOT_ENTRIES_MAX && sBeg && localCount <= 64) {
+    if (hostCount < SOFT_SYNC_BLD_SLOT_ENTRIES_MAX && sBeg && localCount <= kMaxLocalCargoEntries) {
         for (size_t j = 0; j < localCount; j++) {
             if (!matched[j]) {
                 float* pAmt = (float*)(sBeg + j * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
@@ -1616,20 +1644,20 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
     size_t hostCount = (e.cargoCount <= SOFT_SYNC_VEH_CARGO_MAX) ? (size_t)e.cargoCount : SOFT_SYNC_VEH_CARGO_MAX;
 
     if (hostCount == 0) {
-        if (cn > 0 && cBegin && cn <= 64) {
+        if (cn > 0 && cBegin && cn <= kMaxLocalCargoEntries) {
             for (size_t j = 0; j < cn; j++) ZeroVehicleCargoEntryIfNonZero(cBegin + j * CARGO_ENTRY_SIZE);
         }
         return;
     }
 
-    bool matched[64] = {};
+    bool matched[kMaxLocalCargoEntries] = {};
     for (size_t k = 0; k < hostCount; k++) {
         unsigned resHash = e.cargoResHash[k];
         float amt = e.cargoAmount[k];
         if (!resHash || !isfinite(amt) || amt < 0.0f) continue;
 
-        size_t foundIdx = 64;
-        if (cBegin && cn <= 64) {
+        size_t foundIdx = kMaxLocalCargoEntries;
+        if (cBegin && cn <= kMaxLocalCargoEntries) {
             for (size_t j = 0; j < cn; j++) {
                 const char* resName = *(const char**)(cBegin + j * CARGO_ENTRY_SIZE);
                 if (HashResourceName(resName) == resHash) {
@@ -1639,7 +1667,7 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
             }
         }
 
-        if (foundIdx < 64) {
+        if (foundIdx < kMaxLocalCargoEntries) {
             matched[foundIdx] = true;
             BYTE* entry = cBegin + foundIdx * CARGO_ENTRY_SIZE;
             float prevAmt = *(float*)(entry + CARGO_AMOUNT_OFFSET);
@@ -1647,19 +1675,19 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
             if (!exactCargo && stoppedAtBld && amt > 1e-4f && diff < 2.0f) continue;
             if (diff > 1e-4f) g_vssDiag.cargoUpdated++;
             *(float*)(entry + CARGO_AMOUNT_OFFSET) = amt;
-        } else if (amt > 1e-4f && cn < 64) {
+        } else if (amt > 1e-4f && cn < kMaxLocalCargoEntries) {
             bool added = false;
             size_t beforeCn = cn;
             SyncSingleSlotResource(w, slotVec, cBegin, cn, capCount, resHash, amt, added);
             if (added) {
                 g_vssDiag.cargoUpdated++;
-                if (beforeCn < 64) matched[beforeCn] = true;
+                if (beforeCn < kMaxLocalCargoEntries) matched[beforeCn] = true;
             }
         }
     }
 
     if ((stoppedAtBld || exactCargo) && cBegin && e.cargoCount <= SOFT_SYNC_VEH_CARGO_MAX &&
-        cn <= SOFT_SYNC_VEH_CARGO_MAX) {
+        cn <= kMaxLocalCargoEntries) {
         for (size_t j = 0; j < cn; j++) {
             if (!matched[j]) ZeroVehicleCargoEntryIfNonZero(cBegin + j * CARGO_ENTRY_SIZE);
         }

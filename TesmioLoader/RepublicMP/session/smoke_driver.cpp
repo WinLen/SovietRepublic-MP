@@ -18,6 +18,7 @@
 #include "../lockstep/purchase.h"
 #include "../lockstep/rename.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
+#include "../../plugins/test_probes/test_probes_abi.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -71,6 +72,30 @@ struct SmokeDisasterGuardState {
     float origD300;
     unsigned long long skipsBefore;
     int passedFrames;
+};
+
+struct SmokeDllProbeState {
+    bool gen0CmdSubmitted;
+    bool gen0PreVerified;
+    bool gen1LoadChecked;
+    bool gen1FinalVerified;
+    bool failed;
+    bool preResyncStateCaptured;
+    unsigned long long preResyncAccum;
+    unsigned long long preResyncHash;
+    unsigned long long bbHookCallsBaseline;
+    bool bbBaselineCaptured;
+    bool gen1LoadedMatchesPre;
+};
+
+struct SmokeFrontlineProbeState {
+    bool catalogVerified;
+    bool preResyncLogged;
+    bool postResyncVerified;
+    int buyPhase;
+    int beforeFlVeh;
+    int beforeAllVeh;
+    unsigned long long buySubmitTick;
 };
 
 struct SmokeParityMark {
@@ -162,6 +187,11 @@ struct SmokeSchedule {
     unsigned long long railSignal;
     unsigned long long openWinDemolSafety;
     unsigned long long factoryDirGroup;
+    unsigned long long treePlantStart;
+    unsigned long long treePlantedParity;
+    unsigned long long treeClearStart;
+    unsigned long long treeClearedParity;
+    unsigned long long achProbe;
 };
 
 struct SmokeDriverState {
@@ -209,6 +239,8 @@ struct SmokeDriverState {
     SmokeSpeedStep hostSpeed;
     SmokeSoftSyncStep softSyncStep;
     SmokeDisasterGuardState disasterGuard;
+    SmokeDllProbeState dllProbe;
+    SmokeFrontlineProbeState frontline;
     bool clientToolcoArmed;
     bool clientToolcoVerified;
     BYTE clientAutoSearchOrig;
@@ -222,6 +254,8 @@ static INIT_ONCE s_smokeCsOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION s_smokeCs;
 static bool s_smokeEnabled = false;
 static bool s_smokeResyncEnabled = false;
+static bool s_smokeDllProbeEnabled = false;
+static bool s_smokeFrontlineEnabled = false;
 static int s_smokeResyncCount = 1;
 static bool s_reconnectPhaseClient = false;
 static char s_profile[32] = "quick";
@@ -246,6 +280,14 @@ static BOOL CALLBACK InitSmokeEnvCallback(PINIT_ONCE, PVOID, PVOID*)
     buf[0] = '\0';
     if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_RECONNECT_PHASE", buf, sizeof(buf)) > 0 && strcmp(buf, "1") == 0) {
         s_reconnectPhaseClient = true;
+    }
+    buf[0] = '\0';
+    if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_DLL_PROBE", buf, sizeof(buf)) > 0 && strcmp(buf, "1") == 0) {
+        s_smokeDllProbeEnabled = true;
+    }
+    buf[0] = '\0';
+    if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_FRONTLINE", buf, sizeof(buf)) > 0 && strcmp(buf, "1") == 0) {
+        s_smokeFrontlineEnabled = true;
     }
     buf[0] = '\0';
     if (GetEnvironmentVariableA("REPUBLICMP_SMOKE_PROFILE", buf, sizeof(buf)) > 0 && buf[0] != '\0') {
@@ -342,6 +384,11 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.railSignal = 642ULL;
         sc.coSourceReorder = 735ULL;
         sc.openWinDemolSafety = 910ULL;
+        sc.achProbe = 66ULL;
+        sc.treePlantStart = 220ULL;
+        sc.treePlantedParity = 256ULL;
+        sc.treeClearStart = 264ULL;
+        sc.treeClearedParity = 300ULL;
     } else if (sc.isOneState) {
         sc.afterBlock1 = 152ULL;
         sc.block2Offset = 115ULL; // runs Block 2 at ticks 155..300
@@ -391,6 +438,17 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.coSourceReorder = 165ULL;
         sc.lineAcceptVehCopy = 317ULL;
         sc.openWinDemolSafety = 436ULL;
+        sc.achProbe = 66ULL;
+        sc.treePlantStart = 110ULL;
+        sc.treePlantedParity = 144ULL;
+        sc.treeClearStart = 150ULL;
+        sc.treeClearedParity = 180ULL;
+    } else if (sc.isLifecycle && s_smokeFrontlineEnabled && sc.wantResync) {
+        sc.preResync = 370ULL;
+        sc.liveResync = 385ULL;
+    } else if (sc.isLifecycle && s_smokeDllProbeEnabled && sc.wantResync) {
+        sc.preResync = 120ULL;
+        sc.liveResync = 135ULL;
     } else if (!sc.isChaos && !sc.isLifecycle) {
         // quick profile
         sc.afterBlock1 = 155ULL;
@@ -451,6 +509,12 @@ static void ResetPerGenSteps(bool isHost, bool twoStates)
     memset(&s_state.hostSpeed, 0, sizeof(s_state.hostSpeed));
     memset(&s_state.softSyncStep, 0, sizeof(s_state.softSyncStep));
     memset(&s_state.disasterGuard, 0, sizeof(s_state.disasterGuard));
+    s_state.dllProbe.gen0CmdSubmitted = false;
+    s_state.dllProbe.gen0PreVerified = false;
+    s_state.dllProbe.gen1LoadChecked = false;
+    s_state.dllProbe.gen1FinalVerified = false;
+    s_state.dllProbe.bbBaselineCaptured = false;
+    memset(&s_state.frontline, 0, sizeof(s_state.frontline));
 }
 
 static void LogSmokeAct(unsigned long long tick, const char* step, const char* role,
@@ -1259,6 +1323,16 @@ static void EmitParityCheckpoints(const SmokeSchedule& sc, bool isHost, unsigned
             s_state.parity.baseline = true;
             SmokeProbe_LogParity("BASELINE", role, tick);
         }
+        if ((s_smokeDllProbeEnabled || s_smokeFrontlineEnabled) && sc.wantResync) {
+            if (s_state.generation == 0 && !s_state.parity.preResync && sc.preResync > 0ULL && tick >= sc.preResync) {
+                s_state.parity.preResync = true;
+                SmokeProbe_LogParity("PRE_RESYNC", role, tick);
+            } else if (s_state.generation >= 1 && !s_state.parity.postResync && tick >= 95ULL) {
+                s_state.parity.postResync = true;
+                SmokeProbe_LogParity("POST_RESYNC", role, tick);
+            }
+            return;
+        }
         if ((s_state.generation >= 1 || s_reconnectPhaseClient) && !s_state.lifecyclePostChecked && tick >= 360ULL) {
             s_state.lifecyclePostChecked = true;
             SmokeProbe_LogParity("POST_RECONNECT", role, tick);
@@ -1314,11 +1388,13 @@ static void TickLifecycleScenario(bool isHost, unsigned long long tick)
     }
     if (s_state.generation == 0 && !s_reconnectPhaseClient) {
         SmokeWorld_TickPostLoadTransitionParity(&s_state.world, isHost, 40ULL, tick);
-        if (isHost && !s_state.lifecycleSitePlaced && tick >= 50ULL) {
+        SmokeWorld_TickAchievementsEligibilityProbe(&s_state.world, isHost, 44ULL, tick);
+        if (isHost && !s_smokeFrontlineEnabled && !s_state.lifecycleSitePlaced && tick >= 50ULL) {
             s_state.lifecycleSitePlaced = true;
             SmokeWorld_SubmitPostResyncPaidSite(&s_state.world, true, 50ULL, tick);
         }
-        if (!s_state.lifecyclePrePoisoned && tick >= 215ULL && tick < 235ULL) {
+        if (!s_smokeDllProbeEnabled && !s_smokeFrontlineEnabled &&
+            !s_state.lifecyclePrePoisoned && tick >= 215ULL && tick < 235ULL) {
             s_state.lifecyclePrePoisoned = true;
             SmokePoison_DivergePreResyncTimers(s_exeBase, isHost);
         }
@@ -1335,6 +1411,293 @@ static void TickLifecycleScenario(bool isHost, unsigned long long tick)
         char det[64] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "reconn_tick%llu_timer=%.4f", tick, curTimer);
         LogSmokeAct(tick, "RESYNC_TIMER_RESET", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+static bool ReadCoopProbeSnapshotLive(CoopProbeDiagSnapshot* outSnap)
+{
+    if (!outSnap) return false;
+    memset(outSnap, 0, sizeof(*outSnap));
+    outSnap->structSize = static_cast<unsigned>(sizeof(*outSnap));
+    HMODULE hCoop = GetModuleHandleA("coop_probe.dll");
+    if (!hCoop) return false;
+    const auto getSnap = reinterpret_cast<CoopProbeGetDiagSnapshotFn>(
+        GetProcAddress(hCoop, "CoopProbe_GetDiagSnapshot"));
+    return getSnap && (getSnap(outSnap) != 0);
+}
+
+static bool TriggerCoopProbeCommandLive(unsigned short cmdId, int delta, unsigned tag, const TsmCoopCmdMeta* meta)
+{
+    HMODULE hCoop = GetModuleHandleA("coop_probe.dll");
+    if (!hCoop) return false;
+    const auto trig = reinterpret_cast<CoopProbeTriggerCommandFn>(
+        GetProcAddress(hCoop, "CoopProbe_TriggerCommand"));
+    return trig && (trig(cmdId, delta, tag, meta) != 0);
+}
+
+static bool VerifyClientBlackboxRollbackLive(bool captureBaseline, int* outRawRolledBack,
+                                             unsigned long long* outHookDelta)
+{
+    if (outRawRolledBack) *outRawRolledBack = 0;
+    if (outHookDelta) *outHookDelta = 999999ULL;
+    HMODULE hBb = GetModuleHandleA("blackbox_probe.dll");
+    if (!hBb || !s_exeBase) return false;
+    const auto getBb = reinterpret_cast<BlackboxProbeGetDiagSnapshotFn>(
+        GetProcAddress(hBb, "BlackboxProbe_GetDiagSnapshot"));
+    if (!getBb) return false;
+    BlackboxProbeDiagSnapshot bb = {};
+    bb.structSize = static_cast<unsigned>(sizeof(bb));
+    if (!getBb(&bb) || bb.inlineHookInstalled != 1 || bb.rawPatchApplied != 1) return false;
+
+    if (captureBaseline || !s_state.dllProbe.bbBaselineCaptured) {
+        s_state.dllProbe.bbHookCallsBaseline = bb.inlineHookCalls;
+        s_state.dllProbe.bbBaselineCaptured = true;
+    }
+    const unsigned long long hookDelta = (bb.inlineHookCalls >= s_state.dllProbe.bbHookCallsBaseline)
+        ? (bb.inlineHookCalls - s_state.dllProbe.bbHookCallsBaseline) : 999999ULL;
+    if (outHookDelta) *outHookDelta = hookDelta;
+
+    unsigned char padBytes[BLACKBOX_PROBE_RAW_PATCH_LEN] = {};
+    if (!SafeMemcpyPod(padBytes, s_exeBase + BLACKBOX_PROBE_RAW_PATCH_RVA, sizeof(padBytes))) {
+        return false;
+    }
+    bool allCleanCc = true;
+    for (unsigned i = 0u; i < BLACKBOX_PROBE_RAW_PATCH_LEN; ++i) {
+        if (padBytes[i] != 0xCCu) {
+            allCleanCc = false;
+            break;
+        }
+    }
+    if (outRawRolledBack) *outRawRolledBack = allCleanCc ? 1 : 0;
+    return allCleanCc && (hookDelta == 0ULL);
+}
+
+static void TickDllPluginSyncProbeGen0Locked(bool isHost, unsigned long long tick)
+{
+    const char* role = isHost ? "HOST" : "CLIENT";
+    if (!isHost && !s_state.dllProbe.bbBaselineCaptured && tick >= 42ULL) {
+        int rawOk = 0;
+        unsigned long long delta = 0ULL;
+        (void)VerifyClientBlackboxRollbackLive(true, &rawOk, &delta);
+    }
+    if (!s_state.dllProbe.gen0CmdSubmitted && tick >= (isHost ? 55ULL : 65ULL)) {
+        s_state.dllProbe.gen0CmdSubmitted = true;
+        TsmCoopCmdMeta hostOnlyMeta = { 0.0f, 0.0f, 0.0, 0.0, TSM_COOP_CMD_HOST_ONLY };
+        bool sent = false;
+        if (isHost) {
+            sent = TriggerCoopProbeCommandLive(COOP_PROBE_CMD_SANDBOX_ACCUMULATE, 500, 101u, &hostOnlyMeta);
+        } else {
+            (void)TriggerCoopProbeCommandLive(COOP_PROBE_CMD_ACCUMULATE, 999999, 102u, &hostOnlyMeta);
+            sent = TriggerCoopProbeCommandLive(COOP_PROBE_CMD_SANDBOX_ACCUMULATE, 333, 103u, nullptr);
+        }
+        if (!sent) {
+            s_state.dllProbe.failed = true;
+            LogSmokeAct(tick, "DLL_MOD_COOP_AUTO_SYNC", role, "FAILED", "trigger_cmd_gen0_failed");
+            return;
+        }
+        LogSmokeAct(tick, "DLL_MOD_COOP_AUTO_SYNC", role, "SUBMITTED", isHost ? "host_cmd_500" : "client_cmd_333");
+    }
+    if (!s_state.dllProbe.gen0PreVerified && !s_state.dllProbe.failed && tick >= 110ULL) {
+        s_state.dllProbe.gen0PreVerified = true;
+        CoopProbeDiagSnapshot snap = {};
+        const bool snapOk = ReadCoopProbeSnapshotLive(&snap);
+        const bool iniAll77 = snapOk &&
+            (snap.iniHostConfigVal == 77) && (snap.iniCreateFileAVal == 77) &&
+            (snap.iniCreateFileWVal == 77) && (snap.iniFopenVal == 77) &&
+            (snap.iniAbsCreateFileAVal == 77) && (snap.iniProfileApiVal == 77);
+        const bool hooksOk = snapOk &&
+            (snap.coopServiceFound == 1) && (snap.coopRegistered == 1) &&
+            (snap.simStepHookInstalled == 1) && (snap.bldStepHookInstalled == 1) &&
+            (snap.totalSharedHookCalls >= 1000ULL);
+        const bool cmdsOk = snapOk && (snap.appliedCmdCount == 2u) && (snap.currentHash != 0ULL);
+        int bbRawOk = isHost ? 1 : 0;
+        unsigned long long bbHookDelta = 0ULL;
+        const bool bbOk = isHost ? true : VerifyClientBlackboxRollbackLive(false, &bbRawOk, &bbHookDelta);
+        const bool ok = iniAll77 && hooksOk && cmdsOk && bbOk;
+
+        s_state.dllProbe.preResyncStateCaptured = snapOk;
+        s_state.dllProbe.preResyncAccum = snap.accumulator;
+        s_state.dllProbe.preResyncHash = snap.currentHash;
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_DLL_SYNC] phase=PRE_RESYNC role=%s sharedHooks=%llu simHooks=%llu bldHooks=%llu "
+                       "mult=%d/%d/%d/%d cmds=%u loadCalls=%u saveCalls=%u accum=0x%016llX hash=0x%016llX "
+                       "bbRawRolledBack=%d bbHookDelta=%llu ok=%d",
+                       role, snap.totalSharedHookCalls, snap.simStepHookCalls, snap.bldStepHookCalls,
+                       snap.iniHostConfigVal, snap.iniCreateFileAVal, snap.iniFopenVal, snap.iniProfileApiVal,
+                       snap.appliedCmdCount, snap.loadStateCalls, snap.saveStateCalls,
+                       snap.accumulator, snap.currentHash, bbRawOk, bbHookDelta, ok ? 1 : 0);
+        if (!ok) {
+            s_state.dllProbe.failed = true;
+            LogSmokeAct(tick, "DLL_MOD_COOP_AUTO_SYNC", role, "FAILED", "pre_resync_probe_mismatch");
+        }
+    }
+}
+
+static void TickDllPluginSyncProbeGen1Locked(bool isHost, unsigned long long tick)
+{
+    const char* role = isHost ? "HOST" : "CLIENT";
+    if (!s_state.dllProbe.gen1LoadChecked && !s_state.dllProbe.failed && tick >= 45ULL) {
+        s_state.dllProbe.gen1LoadChecked = true;
+        CoopProbeDiagSnapshot loaded = {};
+        const bool snapOk = ReadCoopProbeSnapshotLive(&loaded);
+        s_state.dllProbe.gen1LoadedMatchesPre = snapOk && s_state.dllProbe.preResyncStateCaptured &&
+            (loaded.loadStateCalls >= 1u) &&
+            (loaded.appliedCmdCount == 2u) &&
+            (loaded.accumulator == s_state.dllProbe.preResyncAccum);
+        if (isHost) {
+            (void)TriggerCoopProbeCommandLive(COOP_PROBE_CMD_SANDBOX_ACCUMULATE, 777, 204u, nullptr);
+        }
+    }
+    if (!s_state.dllProbe.gen1FinalVerified && !s_state.dllProbe.failed && tick >= 85ULL) {
+        s_state.dllProbe.gen1FinalVerified = true;
+        CoopProbeDiagSnapshot snap = {};
+        const bool snapOk = ReadCoopProbeSnapshotLive(&snap);
+        const bool iniOk = snapOk && (snap.iniHostConfigVal == 77) && (snap.iniCreateFileAVal == 77) &&
+                           (snap.iniProfileApiVal == 77);
+        int bbRawOk = isHost ? 1 : 0;
+        unsigned long long bbHookDelta = 0ULL;
+        const bool bbOk = isHost ? true : VerifyClientBlackboxRollbackLive(false, &bbRawOk, &bbHookDelta);
+        const bool ok = snapOk && iniOk && bbOk &&
+            s_state.dllProbe.gen1LoadedMatchesPre &&
+            (snap.appliedCmdCount == 3u) &&
+            (snap.totalSharedHookCalls >= 1000ULL) &&
+            (snap.hashStateCalls >= 1u) &&
+            (!isHost || snap.saveStateCalls >= 1u);
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_DLL_SYNC] phase=POST_RESYNC role=%s sharedHooks=%llu simHooks=%llu bldHooks=%llu "
+                       "mult=%d/%d/%d/%d cmds=%u loadCalls=%u saveCalls=%u accum=0x%016llX hash=0x%016llX "
+                       "bbRawRolledBack=%d bbHookDelta=%llu ok=%d",
+                       role, snap.totalSharedHookCalls, snap.simStepHookCalls, snap.bldStepHookCalls,
+                       snap.iniHostConfigVal, snap.iniCreateFileAVal, snap.iniFopenVal, snap.iniProfileApiVal,
+                       snap.appliedCmdCount, snap.loadStateCalls, snap.saveStateCalls,
+                       snap.accumulator, snap.currentHash, bbRawOk, bbHookDelta, ok ? 1 : 0);
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "hooks=%llu,mult=%d,cmds=%u,load=%u,bbRaw=%d,bbDelta=%llu",
+                    snap.totalSharedHookCalls, snap.iniCreateFileAVal, snap.appliedCmdCount,
+                    snap.loadStateCalls, bbRawOk, bbHookDelta);
+        LogSmokeAct(tick, "DLL_MOD_COOP_AUTO_SYNC", role, ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+static bool EmitFrontlineCatalogReport(const char* phase, const char* role, int minLiveFlBlds, int minLiveFlVehs,
+                                       SmokeFrontlineCatalogSnapshot* outSnap)
+{
+    SmokeFrontlineCatalogSnapshot snap = {};
+    const bool readOk = SmokeProbe_InspectFrontlineCatalog(&snap);
+    const bool ok = readOk &&
+        (snap.resDllLoaded == 1) && (snap.flDllLoaded == 1) &&
+        (snap.totalResources >= 65) && (snap.flResourcesFound == 4) &&
+        (snap.minFlResourceIdx >= 51) && (snap.flResourcesPriced == 4) &&
+        (snap.defenceMenuCount >= 10) && (snap.factoryMenuCount >= 5) &&
+        (snap.flVehTypeCount >= 10) && (snap.flVehAllowedCount == snap.flVehTypeCount) &&
+        (snap.sessionIniPriceReport == 1) &&
+        (snap.liveFlBldCount >= minLiveFlBlds) &&
+        (snap.liveFlVehCount >= minLiveFlVehs);
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_FRONTLINE] phase=%s role=%s resDll=%d flDll=%d nRes=%d flRes=%d minFlIdx=%d "
+                   "priced=%d defMenu=%d facMenu=%d flVehTypes=%d flVehAllowed=%d "
+                   "liveFlBlds=%d liveFlVehs=%d iniPriceRep=%d ok=%d",
+                   phase, role, snap.resDllLoaded, snap.flDllLoaded,
+                   snap.totalResources, snap.flResourcesFound, snap.minFlResourceIdx,
+                   snap.flResourcesPriced, snap.defenceMenuCount, snap.factoryMenuCount,
+                   snap.flVehTypeCount, snap.flVehAllowedCount,
+                   snap.liveFlBldCount, snap.liveFlVehCount, snap.sessionIniPriceReport, ok ? 1 : 0);
+    if (outSnap) *outSnap = snap;
+    return ok;
+}
+
+static void StepFrontlineBuyMilitaryVehicleLocked(unsigned long long tick)
+{
+    if (s_state.frontline.buyPhase == SMOKE_DONE) return;
+    if (s_state.frontline.buyPhase == SMOKE_PENDING && tick >= 145ULL) {
+        if (s_state.frontline.buySubmitTick != 0ULL && tick < s_state.frontline.buySubmitTick + 10ULL) {
+            return;
+        }
+        SmokeFrontlineCatalogSnapshot pre = {};
+        (void)SmokeProbe_InspectFrontlineCatalog(&pre);
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s_state.frontline.beforeFlVeh = pre.liveFlVehCount;
+        s_state.frontline.beforeAllVeh = sum.vehicles;
+
+        unsigned typeIdx = 0u;
+        char script[64] = {};
+        double priceRub = 0.0;
+        char diag[128] = {};
+        const float* prefDepot = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
+        if (SmokeProbe_SubmitFrontlineVehiclePurchase(1, prefDepot, &typeIdx, script, sizeof(script),
+                                                      &priceRub, diag, sizeof(diag))) {
+            s_state.frontline.buySubmitTick = tick;
+            s_state.frontline.buyPhase = SMOKE_SUBMITTED;
+            char det[160] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%u,script=%s,rub=%.0f", typeIdx, script, priceRub);
+            LogSmokeAct(tick, "FRONTLINE_BUY_FL_VEHICLE", "HOST", "SUBMITTED", det);
+        } else if (tick < 330ULL) {
+            s_state.frontline.buySubmitTick = tick;
+        } else {
+            s_state.frontline.buyPhase = SMOKE_DONE;
+            LogSmokeAct(tick, "FRONTLINE_BUY_FL_VEHICLE", "HOST", "FAILED",
+                        diag[0] ? diag : "submit_fl_purchase_failed");
+        }
+        return;
+    }
+    if (s_state.frontline.buyPhase == SMOKE_SUBMITTED) {
+        SmokeFrontlineCatalogSnapshot cur = {};
+        (void)SmokeProbe_InspectFrontlineCatalog(&cur);
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        const bool flGrew = (cur.liveFlVehCount > s_state.frontline.beforeFlVeh) &&
+                            (sum.vehicles > s_state.frontline.beforeAllVeh);
+        const bool timedOut = (tick >= s_state.frontline.buySubmitTick + 30ULL);
+        if (!flGrew && !timedOut) return;
+        s_state.frontline.buyPhase = SMOKE_DONE;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "flVeh=%d->%d,allVeh=%d->%d",
+                    s_state.frontline.beforeFlVeh, cur.liveFlVehCount,
+                    s_state.frontline.beforeAllVeh, sum.vehicles);
+        LogSmokeAct(tick, "FRONTLINE_BUY_FL_VEHICLE", "HOST", flGrew ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+static void TickFrontlineProbeGen0Locked(bool isHost, bool twoStates, unsigned long long tick)
+{
+    const char* role = isHost ? "HOST" : "CLIENT";
+    if (!s_state.frontline.catalogVerified && tick >= 36ULL) {
+        s_state.frontline.catalogVerified = true;
+        SmokeFrontlineCatalogSnapshot snap = {};
+        const bool ok = EmitFrontlineCatalogReport("CATALOG", role, 0, 0, &snap);
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "nRes=%d,flRes=%d,def=%d,fac=%d,flVeh=%d,iniRep=%d",
+                    snap.totalResources, snap.flResourcesFound,
+                    snap.defenceMenuCount, snap.factoryMenuCount,
+                    snap.flVehTypeCount, snap.sessionIniPriceReport);
+        LogSmokeAct(tick, "FRONTLINE_CATALOG_PARITY", role, ok ? "VERIFIED" : "FAILED", det);
+    }
+    SmokeWorld_TickFrontlinePlacements(&s_state.world, isHost, twoStates, tick);
+    if (isHost) {
+        StepFrontlineBuyMilitaryVehicleLocked(tick);
+    }
+    if (!s_state.frontline.preResyncLogged && tick >= 365ULL) {
+        s_state.frontline.preResyncLogged = true;
+        (void)EmitFrontlineCatalogReport("PRE_RESYNC", role, 2, 1, nullptr);
+    }
+}
+
+static void TickFrontlineProbeGen1Locked(bool isHost, unsigned long long tick)
+{
+    const char* role = isHost ? "HOST" : "CLIENT";
+    if (!s_state.frontline.postResyncVerified && tick >= 80ULL) {
+        s_state.frontline.postResyncVerified = true;
+        SmokeFrontlineCatalogSnapshot snap = {};
+        const bool ok = EmitFrontlineCatalogReport("POST_RESYNC", role, 2, 1, &snap);
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "nRes=%d,flRes=%d,liveFlBlds=%d,liveFlVehs=%d,iniRep=%d",
+                    snap.totalResources, snap.flResourcesFound,
+                    snap.liveFlBldCount, snap.liveFlVehCount, snap.sessionIniPriceReport);
+        LogSmokeAct(tick, "FRONTLINE_POST_RESYNC_PARITY", role, ok ? "VERIFIED" : "FAILED", det);
     }
 }
 
@@ -1550,6 +1913,74 @@ static void TickClientGen0ScenariosLocked(const SmokeSchedule& sc, bool twoState
     }
 }
 
+static void TickWorldWaveScenariosLocked(const SmokeSchedule& sc, bool isHost, unsigned long long tick)
+{
+    if (sc.heldFrameVeh > 0ULL) {
+        SmokeWorld_TickHeldFrameVehCargoStop(&s_state.world, isHost, -1, sc.heldFrameVeh, tick);
+    }
+    if (sc.cat6Lshift > 0ULL) {
+        SmokeWorld_TickCat6LshiftProbe(&s_state.world, isHost, sc.cat6Lshift, tick);
+    }
+    if (sc.dlcPowerHigh > 0ULL) {
+        SmokeWorld_TickDlcPowerHighAndBlock(&s_state.world, isHost, sc.dlcPowerHigh, tick);
+    }
+    if (sc.activeBldScrub > 0ULL) {
+        SmokeWorld_TickActiveBldDemolishScrub(&s_state.world, isHost, sc.activeBldScrub, tick);
+    }
+    if (sc.netVehRailUpg > 0ULL) {
+        SmokeWorld_TickNetVehDemolAndRailUpg(&s_state.world, isHost, sc.netVehRailUpg, tick);
+    }
+    if (sc.softSyncBldProd > 0ULL) {
+        SmokeWorld_TickSoftSyncBldProdConverge(&s_state.world, isHost, sc.softSyncBldProd, tick);
+    }
+    if (sc.postLoadCheck > 0ULL) {
+        SmokeWorld_TickPostLoadTransitionParity(&s_state.world, isHost, sc.postLoadCheck, tick);
+    }
+    if (sc.coSourceReorder > 0ULL) {
+        SmokeWorld_TickCoSourceReorderScrub(s_state.generation, isHost, sc.coSourceReorder, tick);
+    }
+    if (sc.lineAcceptVehCopy > 0ULL) {
+        SmokeWorld_TickLineAcceptAndVehCopy(s_state.generation, isHost, s_state.world.hasHostDepot,
+                                            s_state.world.hostDepotPos, sc.lineAcceptVehCopy, tick);
+    }
+    if (sc.railSignal > 0ULL) {
+        SmokeWorld_TickRailSignalPlaceRemove(s_state.generation, isHost, sc.railSignal, tick);
+    }
+    if (sc.openWinDemolSafety > 0ULL) {
+        SmokeWorld_TickOpenWindowDemolishSafety(s_state.generation, isHost, sc.openWinDemolSafety, tick);
+    }
+    if (sc.factoryDirGroup > 0ULL) {
+        SmokeWorld_TickFactoryDirAndGroupPlan(s_state.generation, isHost, sc.factoryDirGroup, tick);
+    }
+}
+
+static void TickLifecycleDllOrFrontlineLocked(const SmokeSchedule& sc, bool isHost, bool twoStates,
+                                              unsigned long long tick, bool* outRequestResync)
+{
+    if (!s_smokeDllProbeEnabled && !s_smokeFrontlineEnabled) return;
+    if (s_state.generation == 0) {
+        if (s_smokeDllProbeEnabled) {
+            TickDllPluginSyncProbeGen0Locked(isHost, tick);
+        } else {
+            TickFrontlineProbeGen0Locked(isHost, twoStates, tick);
+        }
+        if (!isHost && sc.wantResync && sc.preResync > 0ULL && tick >= sc.preResync + 2ULL) {
+            DivergeMidDayTimerBeforeResync(false);
+        }
+    } else if (s_smokeDllProbeEnabled) {
+        TickDllPluginSyncProbeGen1Locked(isHost, tick);
+    } else {
+        TickFrontlineProbeGen1Locked(isHost, tick);
+    }
+    CheckMidDayTimerResetAfterResync(isHost, tick);
+    if (isHost) {
+        StepHostLiveResyncLocked(sc.liveResync, tick, outRequestResync);
+    } else if (sc.wantResync && !s_state.resyncTriggered && s_state.generation >= 1 &&
+               !s_state.resyncVerified && tick >= 90ULL) {
+        s_state.resyncVerified = true;
+    }
+}
+
 static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool twoStates,
                                       unsigned long long tick, bool* outRequestResync)
 {
@@ -1559,6 +1990,7 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
     StepClientToolcoAndAutoSearch(sc, isHost, tick);
     if (sc.isLifecycle) {
         TickLifecycleScenario(isHost, tick);
+        TickLifecycleDllOrFrontlineLocked(sc, isHost, twoStates, tick, outRequestResync);
         return;
     }
     if (s_state.generation == 0) {
@@ -1571,6 +2003,18 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
         }
         if ((sc.isFull || sc.isOneState) && tick >= 56ULL) {
             SmokeWorld_CacheTerrainSitesOnce(&s_state.world, twoStates);
+        }
+        if (sc.achProbe > 0ULL) {
+            SmokeWorld_TickAchievementsEligibilityProbe(&s_state.world, isHost, sc.achProbe, tick);
+        }
+        if (sc.treePlantStart > 0ULL) {
+            SmokeWorld_TickTreePlantAndClear(&s_state.world, isHost, sc.treePlantStart, sc.treeClearStart, tick);
+        }
+        if (sc.treePlantedParity > 0ULL && tick >= sc.treePlantedParity) {
+            SmokeWorld_EmitTreeParityCheck(&s_state.world, isHost, "PLANTED", tick);
+        }
+        if (sc.treeClearedParity > 0ULL && tick >= sc.treeClearedParity) {
+            SmokeWorld_EmitTreeParityCheck(&s_state.world, isHost, "CLEARED", tick);
         }
         if (sc.terrainBrush > 0ULL) {
             SmokeWorld_TickTerrainBrush(&s_state.world, isHost, sc.terrainBrush, tick);
@@ -1607,43 +2051,7 @@ static void TickCommonScenariosLocked(const SmokeSchedule& sc, bool isHost, bool
         if (sc.isFull) {
             SmokeWorld_TickMultiNetworks(&s_state.world, isHost, sc.netPower, sc.netPipe, sc.netRail, tick, sc.netSecondRoad);
         }
-        if (sc.heldFrameVeh > 0ULL) {
-            SmokeWorld_TickHeldFrameVehCargoStop(&s_state.world, isHost, -1, sc.heldFrameVeh, tick);
-        }
-        if (sc.cat6Lshift > 0ULL) {
-            SmokeWorld_TickCat6LshiftProbe(&s_state.world, isHost, sc.cat6Lshift, tick);
-        }
-        if (sc.dlcPowerHigh > 0ULL) {
-            SmokeWorld_TickDlcPowerHighAndBlock(&s_state.world, isHost, sc.dlcPowerHigh, tick);
-        }
-        if (sc.activeBldScrub > 0ULL) {
-            SmokeWorld_TickActiveBldDemolishScrub(&s_state.world, isHost, sc.activeBldScrub, tick);
-        }
-        if (sc.netVehRailUpg > 0ULL) {
-            SmokeWorld_TickNetVehDemolAndRailUpg(&s_state.world, isHost, sc.netVehRailUpg, tick);
-        }
-        if (sc.softSyncBldProd > 0ULL) {
-            SmokeWorld_TickSoftSyncBldProdConverge(&s_state.world, isHost, sc.softSyncBldProd, tick);
-        }
-        if (sc.postLoadCheck > 0ULL) {
-            SmokeWorld_TickPostLoadTransitionParity(&s_state.world, isHost, sc.postLoadCheck, tick);
-        }
-        if (sc.coSourceReorder > 0ULL) {
-            SmokeWorld_TickCoSourceReorderScrub(s_state.generation, isHost, sc.coSourceReorder, tick);
-        }
-        if (sc.lineAcceptVehCopy > 0ULL) {
-            SmokeWorld_TickLineAcceptAndVehCopy(s_state.generation, isHost, s_state.world.hasHostDepot,
-                                                s_state.world.hostDepotPos, sc.lineAcceptVehCopy, tick);
-        }
-        if (sc.railSignal > 0ULL) {
-            SmokeWorld_TickRailSignalPlaceRemove(s_state.generation, isHost, sc.railSignal, tick);
-        }
-        if (sc.openWinDemolSafety > 0ULL) {
-            SmokeWorld_TickOpenWindowDemolishSafety(s_state.generation, isHost, sc.openWinDemolSafety, tick);
-        }
-        if (sc.factoryDirGroup > 0ULL) {
-            SmokeWorld_TickFactoryDirAndGroupPlan(s_state.generation, isHost, sc.factoryDirGroup, tick);
-        }
+        TickWorldWaveScenariosLocked(sc, isHost, tick);
         const float* hostLinkSrc = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
         const float* hostLinkDst = s_state.world.hasHostRes ? s_state.world.hostResPos : nullptr;
         SmokeCapture_TickAll(&s_state.capture, s_exeBase, isHost, twoStates, tick,

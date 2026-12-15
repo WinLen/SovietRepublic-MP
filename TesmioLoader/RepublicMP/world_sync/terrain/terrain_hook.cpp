@@ -10,6 +10,7 @@
 #include "../../core/safe_mem.h"
 #include "../../lockstep/commands.h"
 #include "../../determinism/determinism.h"
+#include "../../determinism/sim_patches.h"
 #include "../../session/save_sync.h"
 #include "../../session/two_states.h"
 #include "../../ui/lang.h"
@@ -675,6 +676,8 @@ bool TerrainHook_ApplyCommand(const void* data, size_t size)
         if (canClearGround && m == TM_RAISE_LOWER && e[i].args.f[1] > 0.0f) {
             float p[3] = { e[i].args.pos[0], e[i].args.pos[1], e[i].args.pos[2] };
             clearGround(world, p, e[i].args.f[1], 0);
+            (void)SimPatches_PruneSaplingsInRadius(world, p, e[i].args.f[1]);
+            (void)SimPatches_RefreshFoliageGridTrees(world, p, e[i].args.f[1]);
         }
         if (TerrainHook_ApplyEdit(terrain, m, e[i].args) && wantHeight) {
             heightEdited = true;

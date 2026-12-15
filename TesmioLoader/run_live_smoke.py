@@ -25,6 +25,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import statistics
 import struct
 import subprocess
@@ -32,6 +33,8 @@ import sys
 import tempfile
 import threading
 import time
+import _winapi
+import winreg
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, TextIO, Tuple
 
@@ -1344,6 +1347,14 @@ def evaluate_conflict_clean_gate(state: SmokeState, allow_client_conflict: bool 
 
 
 CONFLICT_PROBE_DUMMY_NAMES = ("multiplayer.dll", "RepublicMP_dup.dll")
+TEST_PROBE_ARTIFACT_NAMES = (
+    "coop_probe.dll",
+    "coop_probe.ini",
+    "coop_probe.dll.sig",
+    "blackbox_probe.dll",
+    "blackbox_probe.ini",
+    "blackbox_probe.dll.sig",
+)
 
 
 def cleanup_stale_conflict_probe_dlls(*plugin_dirs: Path) -> None:
@@ -1352,6 +1363,657 @@ def cleanup_stale_conflict_probe_dlls(*plugin_dirs: Path) -> None:
             p = pdir / name
             if p.exists():
                 p.unlink()
+
+
+def _strip_test_probe_keys_from_loader_ini(ini_path: Path) -> None:
+    if not ini_path.is_file():
+        return
+    raw = ini_path.read_text(encoding="utf-8", errors="replace")
+    kept = [
+        ln for ln in raw.splitlines()
+        if not re.match(r"^\s*(?:coop_probe|blackbox_probe)\s*=", ln, re.IGNORECASE)
+    ]
+    updated = "\n".join(kept) + ("\n" if raw.endswith(("\n", "\r")) else "")
+    if updated != raw:
+        ini_path.write_text(updated, encoding="utf-8")
+
+
+def _set_plugin_keys_in_loader_ini(raw_text: str, entries: Sequence[Tuple[str, int]]) -> str:
+    lines = [
+        ln for ln in raw_text.splitlines()
+        if not re.match(r"^\s*(?:coop_probe|blackbox_probe)\s*=", ln, re.IGNORECASE)
+    ]
+    has_plugins_sec = any(re.match(r"^\s*\[plugins\]\s*$", ln, re.IGNORECASE) for ln in lines)
+    if not has_plugins_sec:
+        lines.append("")
+        lines.append("[plugins]")
+    for name, val in entries:
+        lines.append(f"{name} ={val}")
+    return "\n".join(lines) + "\n"
+
+
+def cleanup_stale_test_probe_artifacts(*inst_dirs: Path) -> None:
+    for inst in inst_dirs:
+        pdir = inst / "plugins"
+        for name in TEST_PROBE_ARTIFACT_NAMES:
+            p = pdir / name
+            if p.exists():
+                p.unlink()
+        sess_ini = pdir / ".mp_session_ini"
+        if sess_ini.exists():
+            shutil.rmtree(sess_ini, ignore_errors=True)
+        _strip_test_probe_keys_from_loader_ini(inst / "tesmioloader.ini")
+
+
+def ensure_test_probe_dlls_built(tesmio_dir: Path) -> Tuple[Path, Path]:
+    out_dir = tesmio_dir / "build" / "test_plugins"
+    coop_dll = out_dir / "coop_probe.dll"
+    bb_dll = out_dir / "blackbox_probe.dll"
+    coop_src = tesmio_dir / "plugins" / "test_probes" / "coop_probe.cpp"
+    bb_src = tesmio_dir / "plugins" / "test_probes" / "blackbox_probe.cpp"
+    abi_hdr = tesmio_dir / "plugins" / "test_probes" / "test_probes_abi.h"
+    src_mtime = max(
+        p.stat().st_mtime for p in (coop_src, bb_src, abi_hdr) if p.is_file()
+    )
+    if (
+        coop_dll.is_file()
+        and bb_dll.is_file()
+        and coop_dll.stat().st_mtime >= src_mtime
+        and bb_dll.stat().st_mtime >= src_mtime
+    ):
+        return coop_dll, bb_dll
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vcvars = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat")
+    if not vcvars.is_file():
+        vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
+        if vswhere.is_file():
+            r = subprocess.run(
+                [
+                    str(vswhere), "-latest", "-products", "*",
+                    "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property", "installationPath",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            inst = r.stdout.strip()
+            if inst:
+                vcvars = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+    cmd = (
+        f'call "{vcvars}" >nul && cd /d "{tesmio_dir}" && '
+        f'cl /nologo /O2 /MT /W3 /WX /EHsc /LD /D_CRT_SECURE_NO_WARNINGS '
+        f'/Fo"build\\test_plugins\\\\" /Fd"build\\test_plugins\\\\" /Fe"build\\test_plugins\\coop_probe.dll" '
+        f'plugins\\test_probes\\coop_probe.cpp /link kernel32.lib bcrypt.lib && '
+        f'cl /nologo /O2 /MT /W3 /WX /EHsc /LD /D_CRT_SECURE_NO_WARNINGS '
+        f'/Fo"build\\test_plugins\\\\" /Fd"build\\test_plugins\\\\" /Fe"build\\test_plugins\\blackbox_probe.dll" '
+        f'plugins\\test_probes\\blackbox_probe.cpp /link kernel32.lib user32.lib advapi32.lib bcrypt.lib'
+    )
+    subprocess.run(["cmd.exe", "/c", cmd], check=True)
+    return coop_dll, bb_dll
+
+
+@contextlib.contextmanager
+def stage_dll_plugin_sync_probe(
+    tesmio_dir: Path,
+    host_dir: Path,
+    client_dir: Path,
+    prebuilt_dlls: Optional[Tuple[Path, Path]] = None,
+):
+    coop_src_dll, bb_src_dll = prebuilt_dlls if prebuilt_dlls is not None else ensure_test_probe_dlls_built(tesmio_dir)
+    host_plugins = host_dir / "plugins"
+    cli_plugins = client_dir / "plugins"
+    host_plugins.mkdir(parents=True, exist_ok=True)
+    cli_plugins.mkdir(parents=True, exist_ok=True)
+
+    host_loader_ini = host_dir / "tesmioloader.ini"
+    cli_loader_ini = client_dir / "tesmioloader.ini"
+    orig_host_ini_bytes = host_loader_ini.read_bytes() if host_loader_ini.is_file() else None
+    orig_cli_ini_bytes = cli_loader_ini.read_bytes() if cli_loader_ini.is_file() else None
+
+    staged_files = [
+        host_plugins / "coop_probe.dll",
+        host_plugins / "coop_probe.ini",
+        cli_plugins / "coop_probe.dll",
+        cli_plugins / "coop_probe.ini",
+        cli_plugins / "blackbox_probe.dll",
+        cli_plugins / "blackbox_probe.ini",
+    ]
+    try:
+        shutil.copy2(coop_src_dll, host_plugins / "coop_probe.dll")
+        (host_plugins / "coop_probe.ini").write_text(
+            "[coop_probe]\nmultiplier = 77\nhook_engine = 1\n", encoding="ascii"
+        )
+        shutil.copy2(coop_src_dll, cli_plugins / "coop_probe.dll")
+        (cli_plugins / "coop_probe.ini").write_text(
+            "[coop_probe]\nmultiplier = 13\nhook_engine = 1\n", encoding="ascii"
+        )
+        shutil.copy2(bb_src_dll, cli_plugins / "blackbox_probe.dll")
+        (cli_plugins / "blackbox_probe.ini").write_text(
+            "[blackbox_probe]\npatch_byte = 144\nhook_engine = 1\n", encoding="ascii"
+        )
+
+        host_base_txt = orig_host_ini_bytes.decode("utf-8", errors="replace") if orig_host_ini_bytes else "[tesmioloader]\nplugins =1\n\n[plugins]\nRepublicMP =1\n"
+        cli_base_txt = orig_cli_ini_bytes.decode("utf-8", errors="replace") if orig_cli_ini_bytes else "[tesmioloader]\nplugins =1\n\n[plugins]\nRepublicMP =1\n"
+        host_loader_ini.write_text(
+            _set_plugin_keys_in_loader_ini(host_base_txt, (("coop_probe", 1),)),
+            encoding="utf-8",
+        )
+        cli_loader_ini.write_text(
+            _set_plugin_keys_in_loader_ini(cli_base_txt, (("coop_probe", 1), ("blackbox_probe", 1))),
+            encoding="utf-8",
+        )
+        yield (cli_plugins / "coop_probe.ini")
+    finally:
+        errors: List[str] = []
+        for p in staged_files:
+            try:
+                if p.exists():
+                    p.unlink()
+                assert not p.exists(), f"Staged test probe file still exists: {p}"
+            except Exception as exc:
+                errors.append(f"{p}: {exc}")
+        for inst in (host_dir, client_dir):
+            sess_dir = inst / "plugins" / ".mp_session_ini"
+            if sess_dir.exists():
+                shutil.rmtree(sess_dir, ignore_errors=True)
+        try:
+            if orig_host_ini_bytes is not None:
+                host_loader_ini.write_bytes(orig_host_ini_bytes)
+            elif host_loader_ini.exists():
+                host_loader_ini.unlink()
+            if orig_cli_ini_bytes is not None:
+                cli_loader_ini.write_bytes(orig_cli_ini_bytes)
+            elif cli_loader_ini.exists():
+                cli_loader_ini.unlink()
+        except Exception as exc:
+            errors.append(f"tesmioloader.ini restore: {exc}")
+        if errors:
+            raise RuntimeError("Failed to clean up staged DLL sync test probes: " + "; ".join(errors))
+
+
+SMOKE_DLL_SYNC_RE = re.compile(
+    r"\[SMOKE_DLL_SYNC\]\s+phase=(PRE_RESYNC|POST_RESYNC)\s+role=(HOST|CLIENT)\s+"
+    r"sharedHooks=(\d+)\s+simHooks=(\d+)\s+bldHooks=(\d+)\s+"
+    r"mult=(-?\d+)/(-?\d+)/(-?\d+)/(-?\d+)\s+cmds=(\d+)\s+loadCalls=(\d+)\s+saveCalls=(\d+)\s+"
+    r"accum=0x([0-9A-Fa-f]+)\s+hash=0x([0-9A-Fa-f]+)\s+"
+    r"bbRawRolledBack=(\d+)\s+bbHookDelta=(\d+)\s+ok=(\d+)"
+)
+
+
+def evaluate_dll_plugin_sync_probe_gate(
+    host_diag: str,
+    client_diag: str,
+    host_tl: str,
+    client_tl: str,
+    client_disk_ini_text: str,
+) -> List[str]:
+    failures: List[str] = []
+    det_err_re = re.compile(
+        r"Слой детерминизма недоступен|Determinism layer unavailable|DETERMINISM:\s+activation refused",
+        re.IGNORECASE,
+    )
+    for label, txt in (
+        ("HOST Diagnostics.log", host_diag),
+        ("CLIENT Diagnostics.log", client_diag),
+        ("HOST tesmioloader.log", host_tl),
+        ("CLIENT tesmioloader.log", client_tl),
+    ):
+        if det_err_re.search(txt):
+            failures.append(f"{label} reported Determinism unavailable / activation refused")
+
+    if not re.search(r"(?m)^\s*multiplier\s*=\s*13\s*$", client_disk_ini_text):
+        failures.append(f"CLIENT disk plugins\\coop_probe.ini was overwritten or missing multiplier=13: {client_disk_ini_text!r}")
+
+    if host_tl and not re.search(r"coop_probe\s+start\b.*\bsimHook=1\s+bldHook=1\s+mult=77\b", host_tl):
+        failures.append("HOST tesmioloader.log missing coop_probe start with simHook=1 bldHook=1 mult=77")
+    if client_tl and not re.search(r"coop_probe\s+start\b.*\bsimHook=1\s+bldHook=1\s+mult=13\b", client_tl):
+        failures.append("CLIENT tesmioloader.log missing initial coop_probe start with mult=13")
+    if client_tl and not re.search(r"blackbox_probe\s+start\b.*\binline=1\s+raw=1\b", client_tl):
+        failures.append("CLIENT tesmioloader.log missing blackbox_probe start with inline=1 raw=1")
+
+    parsed: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for role, diag_txt in (("HOST", host_diag), ("CLIENT", client_diag)):
+        for m in SMOKE_DLL_SYNC_RE.finditer(diag_txt):
+            if m.group(2) != role:
+                continue
+            parsed[(m.group(1), role)] = {
+                "shared_hooks": int(m.group(3)),
+                "sim_hooks": int(m.group(4)),
+                "bld_hooks": int(m.group(5)),
+                "mults": (int(m.group(6)), int(m.group(7)), int(m.group(8)), int(m.group(9))),
+                "cmds": int(m.group(10)),
+                "load_calls": int(m.group(11)),
+                "save_calls": int(m.group(12)),
+                "accum": m.group(13).upper(),
+                "hash": m.group(14).upper(),
+                "bb_raw": int(m.group(15)),
+                "bb_delta": int(m.group(16)),
+                "ok": int(m.group(17)),
+            }
+
+    for phase, exp_cmds in (("PRE_RESYNC", 2), ("POST_RESYNC", 3)):
+        for role in ("HOST", "CLIENT"):
+            rec = parsed.get((phase, role))
+            if rec is None:
+                failures.append(f"{role} Diagnostics.log missing [SMOKE_DLL_SYNC] phase={phase}")
+                continue
+            if rec["ok"] != 1:
+                failures.append(f"{role} [SMOKE_DLL_SYNC] phase={phase} reported ok={rec['ok']}")
+            if rec["shared_hooks"] < 1000:
+                failures.append(f"{role} phase={phase} sharedHooks={rec['shared_hooks']} < 1000")
+            if rec["mults"] != (77, 77, 77, 77):
+                failures.append(f"{role} phase={phase} virtual .ini mults={rec['mults']} != (77, 77, 77, 77)")
+            if rec["cmds"] != exp_cmds:
+                failures.append(f"{role} phase={phase} applied cmds={rec['cmds']} != {exp_cmds}")
+            if role == "CLIENT" and (rec["bb_raw"] != 1 or rec["bb_delta"] != 0):
+                failures.append(
+                    f"CLIENT phase={phase} blackbox_probe not rolled back (bbRaw={rec['bb_raw']}, bbDelta={rec['bb_delta']})"
+                )
+            if phase == "POST_RESYNC":
+                if rec["load_calls"] < 1:
+                    failures.append(f"{role} POST_RESYNC loadCalls={rec['load_calls']} < 1 (tesmio_plugins_state.bin not loaded)")
+                if role == "HOST" and rec["save_calls"] < 1:
+                    failures.append(f"HOST POST_RESYNC saveCalls={rec['save_calls']} < 1")
+
+        h_rec = parsed.get((phase, "HOST"))
+        c_rec = parsed.get((phase, "CLIENT"))
+        if h_rec is not None and c_rec is not None:
+            if h_rec["accum"] != c_rec["accum"] or h_rec["hash"] != c_rec["hash"]:
+                failures.append(
+                    f"Plugin state/hash mismatch at {phase}: HOST=({h_rec['accum']},{h_rec['hash']}) "
+                    f"vs CLIENT=({c_rec['accum']},{c_rec['hash']})"
+                )
+
+    return failures
+
+
+SMOKE_FRONTLINE_RE = re.compile(
+    r"\[SMOKE_FRONTLINE\]\s+phase=(CATALOG|PRE_RESYNC|POST_RESYNC)\s+role=(HOST|CLIENT)\s+"
+    r"resDll=(\d+)\s+flDll=(\d+)\s+nRes=(\d+)\s+flRes=(\d+)\s+minFlIdx=(-?\d+)\s+"
+    r"priced=(\d+)\s+defMenu=(\d+)\s+facMenu=(\d+)\s+flVehTypes=(\d+)\s+flVehAllowed=(\d+)\s+"
+    r"liveFlBlds=(\d+)\s+liveFlVehs=(\d+)\s+iniPriceRep=(-?\d+)\s+ok=(\d+)"
+)
+
+
+def _resolve_steam_workshop_784150_dir() -> Optional[Path]:
+    roots: List[Path] = []
+    for hive, subkey, val_name in (
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+    ):
+        try:
+            with winreg.OpenKey(hive, subkey) as k:
+                raw_val, _ = winreg.QueryValueEx(k, val_name)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    p = Path(raw_val.strip())
+                    if p.is_dir():
+                        roots.append(p.resolve())
+        except OSError:
+            pass
+    default_steam = Path(r"C:\Program Files (x86)\Steam")
+    if default_steam.is_dir():
+        rp = default_steam.resolve()
+        if rp not in roots:
+            roots.append(rp)
+    all_libs: List[Path] = []
+    for st_root in roots:
+        if st_root not in all_libs:
+            all_libs.append(st_root)
+        vdf = st_root / "steamapps" / "libraryfolders.vdf"
+        if vdf.is_file():
+            try:
+                txt = vdf.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'"(?:path|\d+)"\s+"([^"]+)"', txt):
+                    cand_lib = Path(m.group(1).replace("\\\\", "\\"))
+                    if cand_lib.is_dir():
+                        cp = cand_lib.resolve()
+                        if cp not in all_libs:
+                            all_libs.append(cp)
+            except OSError:
+                pass
+    for lib in all_libs:
+        ws = lib / "steamapps" / "workshop" / "content" / "784150"
+        if ws.is_dir():
+            return ws.resolve()
+    return None
+
+
+def _is_win32_reparse_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+        return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def stage_dual_testbed_workshop_bridge(
+    host_dir: Path,
+    client_dir: Path,
+    real_ws_784150: Optional[Path] = None,
+):
+    """
+    Temporarily bridges <testbed>/../../workshop/content/784150 -> Steam workshop/content/784150
+    so that on a single PC where Host connects to ISteamUGC (enumerating subscribed Workshop mods)
+    and Client is the 2nd SOVIET64.exe process (ISteamUGC offline), Client's disk fallback
+    ModSync_FindLocalModFolder sees the exact same subscribed Workshop items.
+    """
+    target_ws = real_ws_784150.resolve() if real_ws_784150 is not None else _resolve_steam_workshop_784150_dir()
+    created: List[Tuple[Path, Path, Path, Path]] = []
+    seen_two_up: set[str] = set()
+    try:
+        if target_ws is not None and target_ws.is_dir():
+            for gd in (host_dir, client_dir):
+                gd_res = Path(os.path.abspath(str(gd)))
+                if len(gd_res.parents) < 2:
+                    continue
+                two_up = gd_res.parents[1]
+                key = str(two_up).lower()
+                if key in seen_two_up:
+                    continue
+                seen_two_up.add(key)
+                ws_container = two_up / "workshop"
+                content_dir = ws_container / "content"
+                junc_dir = content_dir / "784150"
+                marker = ws_container / ".smoke-workshop-bridge"
+                if os.path.abspath(str(junc_dir)).lower() == str(target_ws).lower():
+                    continue
+                if junc_dir.exists() or _is_win32_reparse_dir(junc_dir):
+                    continue
+                ws_existed = ws_container.exists()
+                content_dir.mkdir(parents=True, exist_ok=True)
+                if not ws_existed:
+                    marker.write_text("run_live_smoke temporary workshop bridge\n", encoding="ascii")
+                _winapi.CreateJunction(str(target_ws), str(junc_dir))
+                created.append((junc_dir, content_dir, ws_container, marker))
+        yield
+    finally:
+        for junc_dir, content_dir, ws_container, marker in reversed(created):
+            try:
+                if _is_win32_reparse_dir(junc_dir):
+                    # os.rmdir (RemoveDirectoryW) unlinks ONLY the junction reparse point; NEVER target files.
+                    os.rmdir(junc_dir)
+            except OSError:
+                pass
+            if marker.is_file():
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+            for empty_cand in (content_dir, ws_container):
+                try:
+                    if empty_cand.is_dir() and not any(empty_cand.iterdir()):
+                        os.rmdir(empty_cand)
+                except OSError:
+                    pass
+
+
+def _invoke_stage_frontline_script(
+    tesmio_dir: Path,
+    action: str,
+    host_dir: Path,
+    client_dir: Path,
+    extra_args: Sequence[str] = (),
+) -> subprocess.CompletedProcess:
+    script = tesmio_dir / "stage_frontline_test.ps1"
+    ps_cmd = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        (
+            f"& '{script}' -Action {action} "
+            f"-GameDir @('{host_dir}', '{client_dir}') "
+            + " ".join(extra_args)
+        ),
+    ]
+    return subprocess.run(ps_cmd, capture_output=True, text=True, errors="replace", check=True)
+
+
+def _cleanup_frontline_tainted_coop_saves(host_dir: Path, client_dir: Path) -> None:
+    for base in (host_dir, client_dir):
+        for bank in ("save_coop", "save"):
+            bank_dir = base / "media_soviet" / bank
+            if not bank_dir.is_dir():
+                continue
+            for entry in bank_dir.iterdir():
+                if not entry.is_dir():
+                    continue
+                if entry.name in ("coop_client_backup", "coop_remote_current", "_e2e_run_tmp") or entry.name.startswith("mp_syncsave_"):
+                    shutil.rmtree(entry, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def stage_frontline_e2e(
+    tesmio_dir: Path,
+    host_dir: Path,
+    client_dir: Path,
+    runner_fn: Any = None,
+):
+    invoke = runner_fn if runner_fn is not None else _invoke_stage_frontline_script
+    try:
+        res_inst = invoke(
+            tesmio_dir,
+            "Install",
+            host_dir,
+            client_dir,
+            ("-MutateClientIni", "-RequireInstalled"),
+        )
+        if getattr(res_inst, "stdout", ""):
+            for ln in res_inst.stdout.splitlines():
+                if "[STAGE-FL]" in ln:
+                    print(ln, flush=True)
+        yield (
+            host_dir / "FrontlineLoader" / "plugins" / "FrontlineResources.ini",
+            client_dir / "FrontlineLoader" / "plugins" / "FrontlineResources.ini",
+        )
+    finally:
+        clean_errors: List[str] = []
+        try:
+            _cleanup_frontline_tainted_coop_saves(host_dir, client_dir)
+        except Exception as exc:
+            clean_errors.append(f"tainted_saves_cleanup: {exc}")
+        try:
+            res_clean = invoke(tesmio_dir, "Clean", host_dir, client_dir, ())
+            if getattr(res_clean, "stdout", ""):
+                for ln in res_clean.stdout.splitlines():
+                    if "[STAGE-FL]" in ln:
+                        print(ln, flush=True)
+        except Exception as exc:
+            clean_errors.append(f"Clean failed: {exc}")
+        try:
+            res_stat = invoke(tesmio_dir, "Status", host_dir, client_dir, ("-RequireClean",))
+            if getattr(res_stat, "stdout", ""):
+                for ln in res_stat.stdout.splitlines():
+                    if "[STAGE-FL]" in ln:
+                        print(ln, flush=True)
+        except Exception as exc:
+            clean_errors.append(f"Status -RequireClean failed: {exc}")
+        if clean_errors:
+            raise RuntimeError("Frontline staging cleanup failed: " + "; ".join(clean_errors))
+
+
+def find_client_synced_srwar_ini(client_dir: Path) -> Optional[Path]:
+    for bank in ("save_coop", "save"):
+        root = client_dir / "media_soviet" / bank
+        for sub in (
+            "mp_syncsave_incoming_received",
+            "coop_remote_current",
+            "coop_client_backup",
+            "coop_last_session",
+        ):
+            cand = root / sub / "srwar.ini"
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        if root.is_dir():
+            hits = [p / "srwar.ini" for p in root.iterdir() if p.is_dir() and (p / "srwar.ini").is_file()]
+            hits = [p for p in hits if p.stat().st_size > 0]
+            if hits:
+                hits.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                return hits[0]
+    return None
+
+
+def find_host_latest_srwar_ini(host_dir: Path) -> Optional[Path]:
+    for bank in ("save_coop", "save"):
+        root = host_dir / "media_soviet" / bank
+        if root.is_dir():
+            hits = [p / "srwar.ini" for p in root.iterdir() if p.is_dir() and (p / "srwar.ini").is_file()]
+            hits = [p for p in hits if p.stat().st_size > 0]
+            if hits:
+                hits.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                return hits[0]
+    for rel in ("SRWar/last_state.ini",):
+        p = host_dir / rel
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+    return None
+
+
+def archive_frontline_e2e_artifacts(
+    repo_root: Path,
+    host_dir: Path,
+    client_dir: Path,
+    csv_path: Optional[Path],
+) -> Path:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out_dir = repo_root / "local" / "smoke_reports" / f"frontline_e2e_{stamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pairs = [
+        (host_dir / "RepublicMP_Diagnostics.log", "HOST_RepublicMP_Diagnostics.log"),
+        (client_dir / "RepublicMP_Diagnostics.log", "CLIENT_RepublicMP_Diagnostics.log"),
+        (host_dir / "tesmioloader.log", "HOST_tesmioloader.log"),
+        (client_dir / "tesmioloader.log", "CLIENT_tesmioloader.log"),
+        (host_dir / "SRWar.log", "HOST_SRWar.log"),
+        (client_dir / "SRWar.log", "CLIENT_SRWar.log"),
+        (host_dir / "FrontlineLoader" / "plugins" / "FrontlineResources.ini", "HOST_disk_FrontlineResources.ini"),
+        (client_dir / "FrontlineLoader" / "plugins" / "FrontlineResources.ini", "CLIENT_disk_FrontlineResources.ini"),
+    ]
+    h_srwar = find_host_latest_srwar_ini(host_dir)
+    c_srwar = find_client_synced_srwar_ini(client_dir)
+    if h_srwar is not None:
+        pairs.append((h_srwar, "HOST_srwar.ini"))
+    if c_srwar is not None:
+        pairs.append((c_srwar, "CLIENT_synced_srwar.ini"))
+    if csv_path is not None and csv_path.is_file():
+        pairs.append((csv_path, csv_path.name))
+    for src, dst_name in pairs:
+        if src.is_file():
+            try:
+                shutil.copy2(src, out_dir / dst_name)
+            except OSError:
+                pass
+    print(f"[FRONTLINE_ARCHIVE] Preserved live Frontline 0.6.3 logs & srwar.ini to: {out_dir}", flush=True)
+    return out_dir
+
+
+def evaluate_frontline_e2e_gate(
+    host_diag: str,
+    client_diag: str,
+    host_tl: str,
+    client_tl: str,
+    client_disk_ini_text: str,
+    client_has_synced_srwar_ini: bool,
+    host_srwar_log: str = "",
+    client_srwar_log: str = "",
+) -> List[str]:
+    failures: List[str] = []
+    det_err_re = re.compile(
+        r"Слой детерминизма недоступен|Determinism layer unavailable|DETERMINISM:\s+activation refused",
+        re.IGNORECASE,
+    )
+    for label, txt in (
+        ("HOST Diagnostics.log", host_diag),
+        ("CLIENT Diagnostics.log", client_diag),
+        ("HOST tesmioloader.log", host_tl),
+        ("CLIENT tesmioloader.log", client_tl),
+    ):
+        if det_err_re.search(txt):
+            failures.append(f"{label} reported Determinism unavailable / activation refused")
+
+    if not re.search(r"(?m)^\s*price_report\s*=\s*0\s*$", client_disk_ini_text):
+        failures.append(
+            f"CLIENT disk FrontlineResources.ini was overwritten or missing price_report=0: {client_disk_ini_text!r}"
+        )
+
+    for role_label, tl_txt in (("HOST", host_tl), ("CLIENT", client_tl)):
+        if tl_txt:
+            if not re.search(r"(?i)frontlineresources", tl_txt):
+                failures.append(f"{role_label} tesmioloader.log missing FrontlineResources plugin load")
+            if not re.search(r"(?i)\bfrontline\b", tl_txt):
+                failures.append(f"{role_label} tesmioloader.log missing frontline plugin load")
+
+    if not re.search(r"(?i)\[MOD_SYNC\].*RPMPMOD4.*frontline", host_diag):
+        failures.append("HOST Diagnostics.log missing RPMPMOD4 manifest containing Frontline plugins")
+
+    if not client_has_synced_srwar_ini:
+        failures.append("CLIENT synced save directory missing preserved srwar.ini after Live Resync")
+
+    srwar_loaded_re = re.compile(r"state:\s+\d+\s+records\s+\(schema\s+\d+,\s+\d+\s+unknown\)\s+from\s+.*srwar\.ini", re.IGNORECASE)
+    for role_label, sr_txt in (("HOST", host_srwar_log), ("CLIENT", client_srwar_log)):
+        if sr_txt and not srwar_loaded_re.search(sr_txt):
+            failures.append(f"{role_label} SRWar.log did not reload preserved srwar.ini on deferred post-resync tick")
+
+    parsed: Dict[Tuple[str, str], Dict[str, int]] = {}
+    for role, diag_txt in (("HOST", host_diag), ("CLIENT", client_diag)):
+        for m in SMOKE_FRONTLINE_RE.finditer(diag_txt):
+            if m.group(2) != role:
+                continue
+            parsed[(m.group(1), role)] = {
+                "res_dll": int(m.group(3)),
+                "fl_dll": int(m.group(4)),
+                "n_res": int(m.group(5)),
+                "fl_res": int(m.group(6)),
+                "min_fl_idx": int(m.group(7)),
+                "priced": int(m.group(8)),
+                "def_menu": int(m.group(9)),
+                "fac_menu": int(m.group(10)),
+                "fl_veh_types": int(m.group(11)),
+                "fl_veh_allowed": int(m.group(12)),
+                "live_blds": int(m.group(13)),
+                "live_vehs": int(m.group(14)),
+                "ini_price_rep": int(m.group(15)),
+                "ok": int(m.group(16)),
+            }
+
+    for phase, min_blds, min_vehs in (("CATALOG", 0, 0), ("PRE_RESYNC", 2, 1), ("POST_RESYNC", 2, 1)):
+        for role in ("HOST", "CLIENT"):
+            rec = parsed.get((phase, role))
+            if rec is None:
+                failures.append(f"{role} Diagnostics.log missing [SMOKE_FRONTLINE] phase={phase}")
+                continue
+            if rec["ok"] != 1:
+                failures.append(f"{role} [SMOKE_FRONTLINE] phase={phase} reported ok={rec['ok']}")
+            if rec["res_dll"] != 1 or rec["fl_dll"] != 1:
+                failures.append(f"{role} phase={phase} missing loaded Frontline DLLs ({rec['res_dll']}/{rec['fl_dll']})")
+            if rec["n_res"] < 65 or rec["fl_res"] != 4 or rec["min_fl_idx"] < 51 or rec["priced"] != 4:
+                failures.append(
+                    f"{role} phase={phase} custom resources invalid "
+                    f"(nRes={rec['n_res']}, flRes={rec['fl_res']}, minIdx={rec['min_fl_idx']}, priced={rec['priced']})"
+                )
+            if rec["def_menu"] < 10 or rec["fac_menu"] < 5:
+                failures.append(f"{role} phase={phase} WIP menus low (def={rec['def_menu']}, fac={rec['fac_menu']})")
+            if rec["fl_veh_types"] < 10 or rec["fl_veh_allowed"] != rec["fl_veh_types"]:
+                failures.append(
+                    f"{role} phase={phase} [FL] vehicles invalid (types={rec['fl_veh_types']}, allowed={rec['fl_veh_allowed']})"
+                )
+            if rec["ini_price_rep"] != 1:
+                failures.append(f"{role} phase={phase} virtual .ini price_report={rec['ini_price_rep']} != 1")
+            if rec["live_blds"] < min_blds or rec["live_vehs"] < min_vehs:
+                failures.append(
+                    f"{role} phase={phase} live Frontline entities low "
+                    f"(blds={rec['live_blds']}<{min_blds}, vehs={rec['live_vehs']}<{min_vehs})"
+                )
+        h_rec = parsed.get((phase, "HOST"))
+        c_rec = parsed.get((phase, "CLIENT"))
+        if h_rec is not None and c_rec is not None:
+            for key in ("n_res", "fl_res", "def_menu", "fac_menu", "fl_veh_types", "live_blds", "live_vehs"):
+                if h_rec[key] != c_rec[key]:
+                    failures.append(
+                        f"Frontline {phase} {key} mismatch: HOST={h_rec[key]} vs CLIENT={c_rec[key]}"
+                    )
+    return failures
 
 
 @contextlib.contextmanager
@@ -1385,7 +2047,7 @@ def evaluate_conflict_probe_gate(host_diag: str, client_diag: str, client_tl: st
         ("client_loader_blocked_dup",
          r'plugin\s+CONFLICT blocked "RepublicMP_dup\.dll" \(duplicate RepublicMP DLL, ini_enabled=0\)'),
         ("client_loader_1_loaded_2_blocked",
-         r'plugin\s+1 loaded \(2 conflict\(s\) blocked\)'),
+         r'plugin\s+1 loaded(?:\s+across\s+\d+\s+root\(s\))?\s+\(2 conflict\(s\) blocked\)'),
     )
     for name, pat in client_loader_checks:
         if not re.search(pat, client_tl, re.MULTILINE):
@@ -1410,7 +2072,7 @@ def evaluate_conflict_probe_gate(host_diag: str, client_diag: str, client_tl: st
         failures.append(f"HOST Diagnostics.log missing '{CONFLICT_CLEAN_MARKER}'")
     if re.search(r'\[CONFLICT\]', host_diag):
         failures.append("HOST Diagnostics.log unexpectedly emitted [CONFLICT]")
-    if not re.search(r'\[MOD_SYNC\]\s+\[HOST\] Sending manifest: .* 0 plugin\(s\) \[\]', host_diag, re.MULTILINE):
+    if not re.search(r'\[MOD_SYNC\]\s+\[HOST\] Sending (?:RPMPMOD4 )?manifest: .* 0 plugin\(s\) \[\]', host_diag, re.MULTILINE):
         failures.append("HOST Diagnostics.log missing ModSync 0 plugin(s) [] manifest")
     if not re.search(r'\[MOD_SYNC\]\s+\[HOST\] Pre-save mod handshake complete', host_diag, re.MULTILINE):
         failures.append("HOST Diagnostics.log missing Pre-save mod handshake complete")
@@ -1433,6 +2095,12 @@ def evaluate_v1818_markers(
     host_tl: str = "",
     resync: bool = False,
     reconnect_enabled: bool = False,
+    dll_plugin_sync_probe: bool = False,
+    client_disk_ini_text: str = "",
+    frontline_e2e: bool = False,
+    client_has_synced_srwar_ini: bool = False,
+    host_srwar_log: str = "",
+    client_srwar_log: str = "",
 ) -> List[str]:
     host_diag = _strip_ui_mirror_lines(host_diag)
     client_diag = _strip_ui_mirror_lines(client_diag)
@@ -1442,6 +2110,20 @@ def evaluate_v1818_markers(
         return evaluate_conflict_probe_gate(host_diag, client_diag, client_tl)
 
     failures: List[str] = []
+    if dll_plugin_sync_probe:
+        failures.extend(
+            evaluate_dll_plugin_sync_probe_gate(
+                host_diag, client_diag, host_tl, client_tl, client_disk_ini_text
+            )
+        )
+    if frontline_e2e:
+        failures.extend(
+            evaluate_frontline_e2e_gate(
+                host_diag, client_diag, host_tl, client_tl,
+                client_disk_ini_text, client_has_synced_srwar_ini,
+                host_srwar_log, client_srwar_log,
+            )
+        )
     if profile not in ("full", "one_state", "lifecycle"):
         return failures
 
@@ -1537,17 +2219,106 @@ def evaluate_v1818_markers(
             ("determinism_load_screen_hooks", r'DETERMINISM:\s+14/14 imports redirected, sim step hook 1, load hook 1, load screen 1\b'),
             ("c3d_guards_sound_installed", r'C3D_GUARDS:\s+WaveFile::ReadMMIO=1 RenderBMF_VertexBuffer=1 Sound3D=1 Sound2D=1\b'),
             ("mod_sync_workshop_filter", r'\[MOD_SYNC\]\s+workshop_filter total=\d+ kept=\d+ skippedSelf=\d+ skippedZero=\d+ skippedMissing=\d+ keptText=\d+ skippedDup=\d+\b'),
+            ("achievements_hook_installed", r'achievements hook: 1\b'),
         )
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
             for name, pat in tl_checks:
                 if not re.search(pat, tl_text, re.MULTILINE):
                     failures.append(f"{role} tesmioloader.log missing {name}")
+        if not re.search(r'ACHIEVEMENTS:\s+restored local Steam \$ProgressIdent for co-op session\b', client_tl, re.MULTILINE):
+            failures.append("CLIENT tesmioloader.log missing achievements_progress_ident_restored")
         if not re.search(r'\[SOFT_SYNC\]\s+sweep_done\b.*\bbldSent=\d+\s+vehSent=\d+\b', host_tl, re.MULTILINE):
             failures.append("HOST tesmioloader.log missing soft_sync_sweep_done_stats")
-        if not re.search(r'\[SAVE_SYNC\]\s+step7_listen_ready\s+port=\d+', host_tl, re.MULTILINE):
-            failures.append("HOST tesmioloader.log missing save_sync_step7_listen_ready")
+        if not re.search(r'\[SAVE_SYNC\]\s+step7_socket_upgrade\s+role=HOST\s+ok=1\s+transport=(?:TCP|SteamP2P)\b', host_tl, re.MULTILINE):
+            failures.append("HOST tesmioloader.log missing save_sync_step7_socket_upgrade")
         if not re.search(r'\[SAVE_SYNC\]\s+step7_ready_wait\s+waitedMs=\d+\s+signaled=1\b', client_tl, re.MULTILINE):
             failures.append("CLIENT tesmioloader.log missing save_sync_step7_ready_wait")
+        if not re.search(r'\[SAVE_SYNC\]\s+step7_socket_upgrade\s+role=CLIENT\s+ok=1\s+transport=(?:TCP|SteamP2P)\b', client_tl, re.MULTILINE):
+            failures.append("CLIENT tesmioloader.log missing save_sync_step7_socket_upgrade")
+
+        for role, diag_text in (("HOST", host_diag), ("CLIENT", client_diag)):
+            if not re.search(
+                rf'\[SMOKE_ACH\]\s+role={role}\s+hook=1\s+hasCtrl=1\s+identSet=1\s+canUnlock=1\s+wipeRestored=1\s+spBlocked=1\s+hashInv=1\s+mask=0x[0-9A-Fa-f]+\b',
+                diag_text,
+                re.MULTILINE,
+            ):
+                failures.append(f"{role} Diagnostics.log missing smoke_ach_{role.lower()}")
+
+        # Verify genuine non-vacuous tree planting & clearing ([SMOKE_TREE]) on BOTH Host & Client
+        tree_op_re = re.compile(
+            r'\[SMOKE_TREE\]\s+role=(HOST|CLIENT)\s+x=([-\d.]+)\s+z=([-\d.]+)\s+'
+            r'before=(\d+)\s+afterPlant=(\d+)\s+afterClear=(\d+)\s+'
+            r'planted=\+(-?\d+)\s+cleared=-(-?\d+)\s+'
+            r'totalAlive=(\d+)->(\d+)->(\d+)\s+saplings=(\d+)->(\d+)->(\d+)'
+        )
+        for role, diag_text in (("HOST", host_diag), ("CLIENT", client_diag)):
+            m_tree = None
+            for cand_m in tree_op_re.finditer(diag_text):
+                if cand_m.group(1) == role:
+                    m_tree = cand_m
+            if m_tree is None:
+                failures.append(f"{role} Diagnostics.log missing smoke_tree_{role.lower()}")
+            else:
+                t_before = int(m_tree.group(4))
+                t_after_p = int(m_tree.group(5))
+                t_after_c = int(m_tree.group(6))
+                t_planted = int(m_tree.group(7))
+                t_cleared = int(m_tree.group(8))
+                tot_0 = int(m_tree.group(9))
+                tot_p = int(m_tree.group(10))
+                tot_c = int(m_tree.group(11))
+                if (
+                    t_planted < 1
+                    or t_cleared < 1
+                    or t_after_p <= t_before
+                    or t_after_c >= t_after_p
+                    or t_after_c != 0
+                    or tot_p <= tot_0
+                    or tot_c >= tot_p
+                ):
+                    failures.append(
+                        f"{role} smoke_tree_{role.lower()} vacuous/zero-delta "
+                        f"(before={t_before}, afterPlant={t_after_p}, afterClear={t_after_c}, "
+                        f"planted=+{t_planted}, cleared=-{t_cleared}, total={tot_0}->{tot_p}->{tot_c})"
+                    )
+
+        # Cross-verify HOST == CLIENT forest tree & sapling counts ([SMOKE_TREE_PARITY])
+        tree_par_re = re.compile(
+            r'\[SMOKE_TREE_PARITY\]\s+tag=(PLANTED|CLEARED)\s+role=(HOST|CLIENT)\s+tick=\d+\s+'
+            r'hostTrees=(\d+)\s+cliTrees=(\d+)\s+totalAlive=(\d+)\s+saplings=(\d+)'
+        )
+        host_tree_par: Dict[str, Tuple[int, int, int, int]] = {}
+        cli_tree_par: Dict[str, Tuple[int, int, int, int]] = {}
+        for m_trp in tree_par_re.finditer(host_diag):
+            if m_trp.group(2) == "HOST":
+                host_tree_par[m_trp.group(1)] = (
+                    int(m_trp.group(3)), int(m_trp.group(4)), int(m_trp.group(5)), int(m_trp.group(6))
+                )
+        for m_trp in tree_par_re.finditer(client_diag):
+            if m_trp.group(2) == "CLIENT":
+                cli_tree_par[m_trp.group(1)] = (
+                    int(m_trp.group(3)), int(m_trp.group(4)), int(m_trp.group(5)), int(m_trp.group(6))
+                )
+        for ptag in ("PLANTED", "CLEARED"):
+            if ptag not in host_tree_par:
+                failures.append(f"HOST Diagnostics.log missing smoke_tree_parity_{ptag.lower()}")
+            if ptag not in cli_tree_par:
+                failures.append(f"CLIENT Diagnostics.log missing smoke_tree_parity_{ptag.lower()}")
+            if ptag in host_tree_par and ptag in cli_tree_par:
+                ht_tup = host_tree_par[ptag]
+                ct_tup = cli_tree_par[ptag]
+                if ht_tup != ct_tup:
+                    failures.append(
+                        f"Tree forest parity mismatch ({ptag}): HOST={ht_tup} vs CLIENT={ct_tup}"
+                    )
+                elif ptag == "PLANTED" and (ht_tup[0] < 1 or ht_tup[1] < 1):
+                    failures.append(
+                        f"Tree forest PLANTED parity vacuous zero count: hostTrees={ht_tup[0]}, cliTrees={ht_tup[1]}"
+                    )
+                elif ptag == "CLEARED" and (ht_tup[0] != 0 or ht_tup[1] != 0):
+                    failures.append(
+                        f"Tree forest CLEARED parity residual trees: hostTrees={ht_tup[0]}, cliTrees={ht_tup[1]}"
+                    )
 
         # Verify genuine non-zero terrain deformation ([SMOKE_TERRAIN]) on BOTH Host & Client
         terrain_op_re = re.compile(
@@ -1635,6 +2406,12 @@ def evaluate_v1818_markers(
                 re.MULTILINE,
             ):
                 failures.append(f"{role} Diagnostics.log missing smoke_post_load_{role.lower()}")
+            if not re.search(
+                rf'\[SMOKE_ACH\]\s+role={role}\s+hook=1\s+hasCtrl=1\s+identSet=1\s+canUnlock=1\s+wipeRestored=1\s+spBlocked=1\s+hashInv=1\s+mask=0x[0-9A-Fa-f]+\b',
+                diag_text,
+                re.MULTILINE,
+            ):
+                failures.append(f"{role} Diagnostics.log missing smoke_ach_{role.lower()}")
         for role, tl_text in (("HOST", host_tl), ("CLIENT", client_tl)):
             if tl_text and not re.search(r'SAVE_LOAD:\s+WaitForLoadToFinish verified load completed\b', tl_text, re.MULTILINE):
                 failures.append(f"{role} tesmioloader.log missing save_load_verified_completed")
@@ -1642,10 +2419,16 @@ def evaluate_v1818_markers(
                 failures.append(f"{role} tesmioloader.log missing save_load_phase_completed")
             if tl_text and not re.search(r'DETERMINISM:\s+14/14 imports redirected, sim step hook 1, load hook 1, load screen 1\b', tl_text, re.MULTILINE):
                 failures.append(f"{role} tesmioloader.log missing determinism_load_screen_hooks")
-        if host_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_listen_ready\s+port=\d+', host_tl, re.MULTILINE):
-            failures.append("HOST tesmioloader.log missing save_sync_step7_listen_ready")
+            if tl_text and not re.search(r'achievements hook: 1\b', tl_text, re.MULTILINE):
+                failures.append(f"{role} tesmioloader.log missing achievements_hook_installed")
+        if client_tl and not re.search(r'ACHIEVEMENTS:\s+restored local Steam \$ProgressIdent for co-op session\b', client_tl, re.MULTILINE):
+            failures.append("CLIENT tesmioloader.log missing achievements_progress_ident_restored")
+        if host_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_socket_upgrade\s+role=HOST\s+ok=1\s+transport=(?:TCP|SteamP2P)\b', host_tl, re.MULTILINE):
+            failures.append("HOST tesmioloader.log missing save_sync_step7_socket_upgrade")
         if client_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_ready_wait\s+waitedMs=\d+\s+signaled=1\b', client_tl, re.MULTILINE):
             failures.append("CLIENT tesmioloader.log missing save_sync_step7_ready_wait")
+        if client_tl and not re.search(r'\[SAVE_SYNC\]\s+step7_socket_upgrade\s+role=CLIENT\s+ok=1\s+transport=(?:TCP|SteamP2P)\b', client_tl, re.MULTILINE):
+            failures.append("CLIENT tesmioloader.log missing save_sync_step7_socket_upgrade")
         if reconnect_enabled:
             if not re.search(
                 r'\[SMOKE_TOOLCO\]\s+role=CLIENT\s+phase=reconnect\b.*\bok=1\b',
@@ -2083,6 +2866,8 @@ def required_steps_for_profile(
     lan_discovery: bool = False,
     reconnect_enabled: bool = False,
     mode: Optional[int] = None,
+    dll_plugin_sync_probe: bool = False,
+    frontline_e2e: bool = False,
 ) -> Tuple[Tuple[str, str], ...]:
     if profile == "soak":
         return ()
@@ -2090,7 +2875,37 @@ def required_steps_for_profile(
         steps: List[Tuple[str, str]] = [
             ("POST_LOAD_TRANSITION_PARITY", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
+            ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "HOST"),
+            ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT"),
         ]
+        if dll_plugin_sync_probe:
+            steps.extend([
+                ("DLL_MOD_COOP_AUTO_SYNC", "HOST"),
+                ("DLL_MOD_COOP_AUTO_SYNC", "CLIENT"),
+            ])
+            if resync:
+                steps.extend([
+                    ("LIVE_RESYNC", "HOST"),
+                    ("RESYNC_TIMER_RESET", "HOST"),
+                    ("RESYNC_TIMER_RESET", "CLIENT"),
+                ])
+        if frontline_e2e:
+            steps.extend([
+                ("FRONTLINE_CATALOG_PARITY", "HOST"),
+                ("FRONTLINE_CATALOG_PARITY", "CLIENT"),
+                ("PLACE_DEPOT_HOST", "HOST"),
+                ("FRONTLINE_PLACE_DEFENCE", "HOST"),
+                ("FRONTLINE_PLACE_FACTORY", "CLIENT"),
+                ("FRONTLINE_BUY_FL_VEHICLE", "HOST"),
+            ])
+            if resync:
+                steps.extend([
+                    ("LIVE_RESYNC", "HOST"),
+                    ("RESYNC_TIMER_RESET", "HOST"),
+                    ("RESYNC_TIMER_RESET", "CLIENT"),
+                    ("FRONTLINE_POST_RESYNC_PARITY", "HOST"),
+                    ("FRONTLINE_POST_RESYNC_PARITY", "CLIENT"),
+                ])
         if lan_discovery:
             steps.append(("LAN_DISCOVERY_JOIN", "CLIENT"))
         if reconnect_enabled:
@@ -2164,6 +2979,10 @@ def required_steps_for_profile(
             ("TERRAIN_BRUSH_CLIENT", "CLIENT"),
             ("PAUSED_TERRAIN_BRUSH_HOST", "HOST"),
             ("NET_DEMOL_PLACE_SECOND_ROAD", "HOST"),
+            ("TREE_PLANT_CLEAR_HOST", "HOST"),
+            ("TREE_PLANT_CLEAR_CLIENT", "CLIENT"),
+            ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "HOST"),
+            ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT"),
             ("POST_LOAD_TRANSITION_PARITY", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
         ])
@@ -2204,6 +3023,10 @@ def required_steps_for_profile(
             ("TERRAIN_BRUSH_CLIENT", "CLIENT"),
             ("PAUSED_TERRAIN_BRUSH_HOST", "HOST"),
             ("NET_DEMOL_PLACE_SECOND_ROAD", "HOST"),
+            ("TREE_PLANT_CLEAR_HOST", "HOST"),
+            ("TREE_PLANT_CLEAR_CLIENT", "CLIENT"),
+            ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "HOST"),
+            ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT"),
             ("SAME_TICK_COLLISION_BURST", "HOST"),
             ("SAME_TICK_COLLISION_BURST", "CLIENT"),
             ("UTILITY_TRANSIENT_HASH_INVARIANCE", "CLIENT"),
@@ -2257,10 +3080,14 @@ def required_parity_tags_for_profile(
     resync: bool,
     resync_count: int = 1,
     reconnect_enabled: bool = False,
+    dll_plugin_sync_probe: bool = False,
+    frontline_e2e: bool = False,
 ) -> Tuple[str, ...]:
     if profile == "soak":
         return ()
     if profile == "lifecycle":
+        if (dll_plugin_sync_probe or frontline_e2e) and resync:
+            return ("BASELINE", "PRE_RESYNC", "POST_RESYNC")
         return ("BASELINE", "POST_RECONNECT") if reconnect_enabled else ("BASELINE",)
     if profile == "chaos":
         tags = ["BASELINE"]
@@ -2294,8 +3121,11 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
     if reconnect_enabled and not state.reconnect_done:
         return False
     effective_mode = state.runtime_mode if state.runtime_mode is not None else args.mode
+    dll_probe_on = bool(getattr(args, "dll_plugin_sync_probe", False))
+    frontline_on = bool(getattr(args, "frontline_e2e", False))
     req_steps = required_steps_for_profile(
-        args.profile, args.resync, args.lan_discovery, reconnect_enabled, effective_mode
+        args.profile, args.resync, args.lan_discovery, reconnect_enabled, effective_mode,
+        dll_probe_on, frontline_on,
     )
     if actions_enabled:
         if any(st == "SUBMITTED" for st in state.act_states.values()):
@@ -2306,7 +3136,10 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
             for key in req_steps:
                 if state.act_states.get(key) != "VERIFIED":
                     return False
-            for tag in required_parity_tags_for_profile(args.profile, args.resync, args.resync_count, reconnect_enabled):
+            for tag in required_parity_tags_for_profile(
+                args.profile, args.resync, args.resync_count, reconnect_enabled,
+                dll_probe_on, frontline_on,
+            ):
                 if tag not in state.parity_verified_tags:
                     return False
     if getattr(args, "conflict_probe", False) and "BASELINE" not in state.parity_verified_tags:
@@ -2367,6 +3200,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expect-autosave", action="store_true", help="Require COOP_META: saved and subsequent MatchedTick advancement with Desync=''")
     parser.add_argument("--conflict-probe", action="store_true",
                         help="Stage dummy conflicting DLLs in client/plugins to verify Loader & Conflict Guard E2E")
+    parser.add_argument("--dll-plugin-sync-probe", action="store_true",
+                        help="Stage coop_probe.dll (Host mult=77, Client mult=13) + Client-only blackbox_probe.dll for [E2E 5/5]")
+    parser.add_argument("--frontline-e2e", action="store_true",
+                        help="Stage Frontline 0.6.3 (3835680832) via stage_frontline_test.ps1, run full Co-op E2E + Live Resync, and clean in try/finally")
     return parser
 
 
@@ -2939,13 +3776,13 @@ def _self_test_delta_perf_and_shutdown() -> None:
 def _self_test_v1818_gates() -> None:
     clean_host_diag = "\n".join([
         f"[2026-12-04] [INIT   ] {CONFLICT_CLEAN_MARKER}",
-        "[MOD_SYNC] [HOST] Sending manifest: 0 host mod(s) (saveMods=0, packMode=0), 0 plugin(s) []",
+        "[MOD_SYNC] [HOST] Sending RPMPMOD4 manifest: 0 host mod(s) (saveMods=0, packMode=0), 0 plugin(s) []",
         "[MOD_SYNC] [HOST] Pre-save mod handshake complete: 0 active session mods enabled",
     ])
     good_cli_loader = "\n".join([
         'plugin   CONFLICT blocked "multiplayer.dll" (conflicting multiplayer plugin, ini_enabled=0) at C:\\c\\multiplayer.dll',
         'plugin   CONFLICT blocked "RepublicMP_dup.dll" (duplicate RepublicMP DLL, ini_enabled=0) at C:\\c\\RepublicMP_dup.dll',
-        "plugin   1 loaded (2 conflict(s) blocked)",
+        "plugin   1 loaded across 1 root(s) (2 conflict(s) blocked)",
     ])
     good_cli_diag = "\n".join([
         "[2026-12-04] [CONFLICT] Detected 2 conflicting DLL(s) (loaded=0, blocked=2, disk=0)",
@@ -3022,6 +3859,10 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_TERRAIN] role=HOST op=PAUSED_RAISE mode=0 x=-800.0 z=340.0 maxDelta=0.810 changed=12 center=18.000->18.810 hash=0x66666666->0x77777777",
         "[SMOKE_TERRAIN_PARITY] tag=UNPAUSED role=HOST tick=420 hostHash=0x55555555 hostCenter=17.57 cliHash=0x99999999 cliCenter=21.40",
         "[SMOKE_TERRAIN_PARITY] tag=PAUSED role=HOST tick=940 hostHash=0x77777777 hostCenter=18.81 cliHash=0x99999999 cliCenter=21.40",
+        "[SMOKE_ACH] role=HOST hook=1 hasCtrl=1 identSet=1 canUnlock=1 wipeRestored=1 spBlocked=1 hashInv=1 mask=0x1",
+        "[SMOKE_TREE] role=HOST x=-620.0 z=240.0 before=0 afterPlant=5 afterClear=0 planted=+5 cleared=-5 totalAlive=1200->1205->1200 saplings=0->5->0",
+        "[SMOKE_TREE_PARITY] tag=PLANTED role=HOST tick=256 hostTrees=5 cliTrees=4 totalAlive=1209 saplings=9",
+        "[SMOKE_TREE_PARITY] tag=CLEARED role=HOST tick=300 hostTrees=0 cliTrees=0 totalAlive=1200 saplings=0",
     ])
     full_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
@@ -3039,10 +3880,15 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_TERRAIN] role=CLIENT op=LOWER mode=1 x=720.0 z=340.0 maxDelta=0.760 changed=13 center=22.160->21.400 hash=0xDDDDDDDD->0x99999999",
         "[SMOKE_TERRAIN_PARITY] tag=UNPAUSED role=CLIENT tick=420 hostHash=0x55555555 hostCenter=17.57 cliHash=0x99999999 cliCenter=21.40",
         "[SMOKE_TERRAIN_PARITY] tag=PAUSED role=CLIENT tick=940 hostHash=0x77777777 hostCenter=18.81 cliHash=0x99999999 cliCenter=21.40",
+        "[SMOKE_ACH] role=CLIENT hook=1 hasCtrl=1 identSet=1 canUnlock=1 wipeRestored=1 spBlocked=1 hashInv=1 mask=0x1",
+        "[SMOKE_TREE] role=CLIENT x=620.0 z=240.0 before=0 afterPlant=4 afterClear=0 planted=+4 cleared=-4 totalAlive=1205->1209->1200 saplings=5->9->0",
+        "[SMOKE_TREE_PARITY] tag=PLANTED role=CLIENT tick=256 hostTrees=5 cliTrees=4 totalAlive=1209 saplings=9",
+        "[SMOKE_TREE_PARITY] tag=CLEARED role=CLIENT tick=300 hostTrees=0 cliTrees=0 totalAlive=1200 saplings=0",
     ])
     common_tl_lines = [
         "republicmp  DETERMINISM: 14/14 imports redirected, sim step hook 1, load hook 1, load screen 1",
         "republicmp  C3D_GUARDS: WaveFile::ReadMMIO=1 RenderBMF_VertexBuffer=1 Sound3D=1 Sound2D=1 (C3DDLL64=00007FF800000000)",
+        "republicmp  achievements hook: 1",
         "republicmp  [MOD_SYNC] workshop_filter total=4 kept=1 skippedSelf=1 skippedZero=0 skippedMissing=0 keptText=1 skippedDup=1",
         "republicmp  GAME CALL: invite_citizens skipped (not ready: progress=0.00 demol=0)",
         "republicmp  ROUTE: worker relocate (this PC): building under construction or demolishing",
@@ -3051,10 +3897,14 @@ def _self_test_v1818_gates() -> None:
         "republicmp  [SAVE_LOAD] phase=completed totalMs=2100 rearms=0",
     ]
     full_host_tl = "\n".join(common_tl_lines + [
-        "republicmp  [SAVE_SYNC] step7_listen_ready port=5556",
+        "republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=1 transport=TCP",
         "republicmp  [SOFT_SYNC] sweep_done blds=84 vehs=45 batches=8 perTick=1 ticks=8 bldUpdated=0 vehUpdated=0 hitCap=0 bldSent=12 vehSent=45",
     ])
-    full_cli_tl = "\n".join(common_tl_lines + ["republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=42 signaled=1"])
+    full_cli_tl = "\n".join(common_tl_lines + [
+        "republicmp  ACHIEVEMENTS: restored local Steam $ProgressIdent for co-op session (cheats=0, settingsChanged=0)",
+        "republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=42 signaled=1 code=6",
+        "republicmp  [SAVE_SYNC] step7_socket_upgrade role=CLIENT ok=1 transport=TCP",
+    ])
     assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl) == []
 
     # 6b. UI_MIRROR_LINE_RE filtering blocks spoofed [UI     ] markers (SIM_PATCHES: 30 applied, step7, phase=completed)
@@ -3066,11 +3916,11 @@ def _self_test_v1818_gates() -> None:
     assert fails_spoof and any("sim_patches_30_applied" in f for f in fails_spoof)
 
     spoof_step7_host_tl = full_host_tl.replace(
-        "republicmp  [SAVE_SYNC] step7_listen_ready port=5556",
-        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] [SAVE_SYNC] step7_listen_ready port=5556",
+        "republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=1 transport=TCP",
+        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] [SAVE_SYNC] step7_socket_upgrade role=HOST ok=1 transport=TCP",
     )
     fails_step7_h = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=spoof_step7_host_tl)
-    assert fails_step7_h and any("save_sync_step7_listen_ready" in f for f in fails_step7_h)
+    assert fails_step7_h and any("save_sync_step7_socket_upgrade" in f for f in fails_step7_h)
 
     spoof_phase_cli_tl = full_cli_tl.replace(
         "republicmp  [SAVE_LOAD] phase=completed totalMs=2100 rearms=0",
@@ -3082,6 +3932,10 @@ def _self_test_v1818_gates() -> None:
     no_step7_cli_tl = full_cli_tl.replace("signaled=1", "signaled=0")
     fails_step7_c = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_step7_cli_tl, host_tl=full_host_tl)
     assert fails_step7_c and any("save_sync_step7_ready_wait" in f for f in fails_step7_c)
+
+    no_upg_cli_tl = full_cli_tl.replace("step7_socket_upgrade role=CLIENT ok=1", "step7_socket_upgrade role=CLIENT ok=0")
+    fails_upg_c = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_upg_cli_tl, host_tl=full_host_tl)
+    assert fails_upg_c and any("CLIENT tesmioloader.log missing save_sync_step7_socket_upgrade" in f for f in fails_upg_c)
 
     # 6c. New v1.8.22 scenario diagnostic markers allow minimized drawn=+0 and reject missing/bad values
     min_hf_host_diag = full_host_diag.replace("drawn=+4", "drawn=+0")
@@ -3197,9 +4051,46 @@ def _self_test_v1818_gates() -> None:
         ("TERRAIN_BRUSH_CLIENT", "CLIENT"),
         ("PAUSED_TERRAIN_BRUSH_HOST", "HOST"),
         ("NET_DEMOL_PLACE_SECOND_ROAD", "HOST"),
+        ("TREE_PLANT_CLEAR_HOST", "HOST"),
+        ("TREE_PLANT_CLEAR_CLIENT", "CLIENT"),
+        ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "HOST"),
+        ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT"),
     ):
         assert new_step in req_full, f"Missing {new_step} in full"
         assert new_step in req_one, f"Missing {new_step} in one_state"
+    assert ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "HOST") in required_steps_for_profile("lifecycle", resync=False)
+    assert ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT") in required_steps_for_profile("lifecycle", resync=False)
+
+    # 9c. Reject vacuous/zero-delta tree planting, residual trees after clear, tree parity mismatch, or bad achievements
+    for bad_h_tree, exp_tree_err in (
+        (full_host_diag.replace("planted=+5", "planted=+0"), "HOST smoke_tree_host vacuous/zero-delta"),
+        (full_host_diag.replace("cleared=-5", "cleared=-0"), "HOST smoke_tree_host vacuous/zero-delta"),
+        (full_host_diag.replace("afterClear=0", "afterClear=1"), "HOST smoke_tree_host vacuous/zero-delta"),
+        (full_host_diag.replace("totalAlive=1200->1205->1200", "totalAlive=1200->1200->1200"), "HOST smoke_tree_host vacuous/zero-delta"),
+        (full_host_diag.replace("hostTrees=5 cliTrees=4", "hostTrees=3 cliTrees=4"), "Tree forest parity mismatch (PLANTED)"),
+        (full_host_diag.replace("canUnlock=1", "canUnlock=0"), "HOST Diagnostics.log missing smoke_ach_host"),
+    ):
+        f_tr = evaluate_v1818_markers("full", False, bad_h_tree, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
+        assert f_tr and any(exp_tree_err in x for x in f_tr), f"Expected {exp_tree_err}, got {f_tr}"
+    for bad_c_tree, exp_cli_err in (
+        (full_cli_diag.replace("planted=+4", "planted=+0"), "CLIENT smoke_tree_client vacuous/zero-delta"),
+        (full_cli_diag.replace("wipeRestored=1", "wipeRestored=0"), "CLIENT Diagnostics.log missing smoke_ach_client"),
+        (full_cli_diag.replace("spBlocked=1", "spBlocked=0"), "CLIENT Diagnostics.log missing smoke_ach_client"),
+        (full_cli_diag.replace("hashInv=1", "hashInv=0"), "CLIENT Diagnostics.log missing smoke_ach_client"),
+    ):
+        f_ctr = evaluate_v1818_markers("full", False, full_host_diag, bad_c_tree, client_tl=full_cli_tl, host_tl=full_host_tl)
+        assert f_ctr and any(exp_cli_err in x for x in f_ctr), f"Expected {exp_cli_err}, got {f_ctr}"
+    vac_planted_h = full_host_diag.replace("hostTrees=5 cliTrees=4", "hostTrees=0 cliTrees=4")
+    vac_planted_c = full_cli_diag.replace("hostTrees=5 cliTrees=4", "hostTrees=0 cliTrees=4")
+    f_vp = evaluate_v1818_markers("full", False, vac_planted_h, vac_planted_c, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert f_vp and any("Tree forest PLANTED parity vacuous zero count" in x for x in f_vp)
+    res_cleared_h = full_host_diag.replace("tag=CLEARED role=HOST tick=300 hostTrees=0 cliTrees=0", "tag=CLEARED role=HOST tick=300 hostTrees=0 cliTrees=1")
+    res_cleared_c = full_cli_diag.replace("tag=CLEARED role=CLIENT tick=300 hostTrees=0 cliTrees=0", "tag=CLEARED role=CLIENT tick=300 hostTrees=0 cliTrees=1")
+    f_rc = evaluate_v1818_markers("full", False, res_cleared_h, res_cleared_c, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert f_rc and any("Tree forest CLEARED parity residual trees" in x for x in f_rc)
+    no_ach_tl = full_cli_tl.replace("achievements hook: 1", "achievements hook: 0")
+    f_atl = evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=no_ach_tl, host_tl=full_host_tl)
+    assert f_atl and any("CLIENT tesmioloader.log missing achievements_hook_installed" in x for x in f_atl)
     bad_cli_prod = full_cli_diag.replace("bldUpdated=+3", "bldUpdated=+0")
     f_cp = evaluate_v1818_markers("full", False, full_host_diag, bad_cli_prod, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert f_cp and any("smoke_softsync_bld_prod_verified" in x for x in f_cp)
@@ -3241,12 +4132,16 @@ def _self_test_v1818_gates() -> None:
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "[SMOKE_TOOLCO] role=CLIENT phase=reconnect gen=0 groups=10 offices=0 bytes=41 ok=1",
         "[SMOKE_POST_LOAD] role=CLIENT worldLoading=0 loadScreen=0 inLoad=0 session=1 loadCompleted=1",
+        "[SMOKE_ACH] role=CLIENT hook=1 hasCtrl=1 identSet=1 canUnlock=1 wipeRestored=1 spBlocked=1 hashInv=1 mask=0x1",
     ])
     life_cli_tl = "\n".join([
         "republicmp  DETERMINISM: 14/14 imports redirected, sim step hook 1, load hook 1, load screen 1",
+        "republicmp  achievements hook: 1",
+        "republicmp  ACHIEVEMENTS: restored local Steam $ProgressIdent for co-op session (cheats=0, settingsChanged=0)",
         "republicmp  SAVE_LOAD: WaitForLoadToFinish verified load completed (waited=2000 ms, rearms=0)",
         "republicmp  [SAVE_LOAD] phase=completed totalMs=2000 rearms=0",
-        "republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=25 signaled=1",
+        "republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=25 signaled=1 code=6",
+        "republicmp  [SAVE_SYNC] step7_socket_upgrade role=CLIENT ok=1 transport=TCP",
         "republicmp  CLIENT_SETTINGS: captured live client toolco.bin (groups=10 offices=0 bytes=41 fp=0123456789abcdef)",
         "republicmp  CLIENT_SETTINGS: restored client toolco.bin from world cache on join (fp=0123456789abcdef)",
     ])
@@ -3443,6 +4338,161 @@ def _self_test_resolve_auto_heavy() -> None:
         assert picked_name == "3_vanilla_coop" and picked_dir == vanilla, (picked_name, picked_dir)
 
 
+def _self_test_dll_plugin_sync_probe() -> None:
+    with tempfile.TemporaryDirectory() as tmpd:
+        root = Path(tmpd)
+        host_dir = root / "host"
+        cli_dir = root / "client"
+        (host_dir / "plugins").mkdir(parents=True)
+        (cli_dir / "plugins").mkdir(parents=True)
+        orig_h_ini = "[tesmioloader]\nplugins =1\n\n[plugins]\nRepublicMP =1\n"
+        orig_c_ini = "[tesmioloader]\nplugins =1\n\n[plugins]\nRepublicMP =1\nwalking =0\n"
+        (host_dir / "tesmioloader.ini").write_text(orig_h_ini, encoding="utf-8")
+        (cli_dir / "tesmioloader.ini").write_text(orig_c_ini, encoding="utf-8")
+
+        fake_coop = root / "fake_coop.dll"
+        fake_bb = root / "fake_bb.dll"
+        fake_coop.write_bytes(b"MZ_FAKE_COOP")
+        fake_bb.write_bytes(b"MZ_FAKE_BB")
+
+        caught = False
+        try:
+            with stage_dll_plugin_sync_probe(root, host_dir, cli_dir, prebuilt_dlls=(fake_coop, fake_bb)) as cli_ini:
+                assert (host_dir / "plugins" / "coop_probe.dll").is_file()
+                assert not (host_dir / "plugins" / "blackbox_probe.dll").exists()
+                assert (cli_dir / "plugins" / "coop_probe.dll").is_file()
+                assert (cli_dir / "plugins" / "blackbox_probe.dll").is_file()
+                assert "multiplier = 77" in (host_dir / "plugins" / "coop_probe.ini").read_text(encoding="ascii")
+                assert "multiplier = 13" in cli_ini.read_text(encoding="ascii")
+                assert "coop_probe =1" in (host_dir / "tesmioloader.ini").read_text(encoding="utf-8")
+                assert "blackbox_probe =1" in (cli_dir / "tesmioloader.ini").read_text(encoding="utf-8")
+                ((cli_dir / "plugins" / ".mp_session_ini")).mkdir(parents=True)
+                ((cli_dir / "plugins" / ".mp_session_ini" / "coop_probe.ini")).write_text("multiplier=77\n", encoding="ascii")
+                raise ValueError("simulated_mid_run_error")
+        except ValueError:
+            caught = True
+        assert caught
+        assert not (host_dir / "plugins" / "coop_probe.dll").exists()
+        assert not (cli_dir / "plugins" / "coop_probe.dll").exists()
+        assert not (cli_dir / "plugins" / "blackbox_probe.dll").exists()
+        assert not (cli_dir / "plugins" / ".mp_session_ini").exists()
+        assert (host_dir / "tesmioloader.ini").read_text(encoding="utf-8") == orig_h_ini
+        assert (cli_dir / "tesmioloader.ini").read_text(encoding="utf-8") == orig_c_ini
+
+    h_tl = "coop_probe  start (coopSvc=1 reg=1 simHook=1 bldHook=1 mult=77)\n"
+    c_tl = (
+        "coop_probe  start (coopSvc=1 reg=1 simHook=1 bldHook=1 mult=13)\n"
+        "blackbox_probe  start (inline=1 raw=1 patchByte=144)\n"
+    )
+    h_diag = (
+        "[SMOKE_DLL_SYNC] phase=PRE_RESYNC role=HOST sharedHooks=4250 simHooks=110 bldHooks=4140 "
+        "mult=77/77/77/77 cmds=2 loadCalls=0 saveCalls=0 accum=0x1122334455667788 hash=0xAABBCCDDEEFF0011 "
+        "bbRawRolledBack=1 bbHookDelta=0 ok=1\n"
+        "[SMOKE_DLL_SYNC] phase=POST_RESYNC role=HOST sharedHooks=3800 simHooks=85 bldHooks=3715 "
+        "mult=77/77/77/77 cmds=3 loadCalls=1 saveCalls=1 accum=0x9988776655443322 hash=0xFFEEDDCCBBAA0099 "
+        "bbRawRolledBack=1 bbHookDelta=0 ok=1\n"
+    )
+    c_diag = (
+        "[SMOKE_DLL_SYNC] phase=PRE_RESYNC role=CLIENT sharedHooks=4250 simHooks=110 bldHooks=4140 "
+        "mult=77/77/77/77 cmds=2 loadCalls=0 saveCalls=0 accum=0x1122334455667788 hash=0xAABBCCDDEEFF0011 "
+        "bbRawRolledBack=1 bbHookDelta=0 ok=1\n"
+        "[SMOKE_DLL_SYNC] phase=POST_RESYNC role=CLIENT sharedHooks=3800 simHooks=85 bldHooks=3715 "
+        "mult=77/77/77/77 cmds=3 loadCalls=1 saveCalls=0 accum=0x9988776655443322 hash=0xFFEEDDCCBBAA0099 "
+        "bbRawRolledBack=1 bbHookDelta=0 ok=1\n"
+    )
+    assert evaluate_dll_plugin_sync_probe_gate(h_diag, c_diag, h_tl, c_tl, "[coop_probe]\nmultiplier = 13\n") == []
+    assert evaluate_dll_plugin_sync_probe_gate(h_diag, c_diag, h_tl, c_tl, "[coop_probe]\nmultiplier = 77\n") != []
+    assert evaluate_dll_plugin_sync_probe_gate(
+        h_diag + "Слой детерминизма недоступен\n", c_diag, h_tl, c_tl, "[coop_probe]\nmultiplier = 13\n"
+    ) != []
+    assert evaluate_dll_plugin_sync_probe_gate(
+        h_diag, c_diag.replace("bbRawRolledBack=1", "bbRawRolledBack=0"), h_tl, c_tl, "[coop_probe]\nmultiplier = 13\n"
+    ) != []
+
+
+def _self_test_frontline_e2e() -> None:
+    calls: List[Tuple[str, Tuple[str, ...]]] = []
+
+    def fake_runner(_tesmio: Path, action: str, _hdir: Path, _cdir: Path, extra: Sequence[str] = ()) -> Any:
+        calls.append((action, tuple(extra)))
+        return subprocess.CompletedProcess(args=[action], returncode=0, stdout=f"[STAGE-FL] {action} OK\n", stderr="")
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        root = Path(tmpd)
+        hdir = root / "test-host"
+        cdir = root / "test-client"
+        (cdir / "media_soviet" / "save_coop" / "coop_remote_current").mkdir(parents=True)
+        (cdir / "media_soviet" / "save_coop" / "coop_remote_current" / "srwar.ini").write_text("[srwar]\nera=1975\n", encoding="utf-8")
+        assert find_client_synced_srwar_ini(cdir) is not None
+        caught = False
+        try:
+            with stage_frontline_e2e(root, hdir, cdir, runner_fn=fake_runner):
+                raise RuntimeError("simulated_frontline_failure")
+        except RuntimeError as exc:
+            caught = ("simulated_frontline_failure" in str(exc))
+        assert caught
+        assert calls == [
+            ("Install", ("-MutateClientIni", "-RequireInstalled")),
+            ("Clean", ()),
+            ("Status", ("-RequireClean",)),
+        ], f"Unexpected stage_frontline_e2e try/finally sequence: {calls}"
+        assert not (cdir / "media_soviet" / "save_coop" / "coop_remote_current").exists()
+
+    h_tl = "plugin FrontlineResources loaded\nplugin frontline loaded\n"
+    c_tl = "plugin FrontlineResources loaded\nplugin frontline loaded\n"
+    h_diag = (
+        "[MOD_SYNC] [HOST] Sending RPMPMOD4 manifest: 2 host mod(s), 2 plugin(s) [FrontlineResources,frontline]\n"
+        "[SMOKE_FRONTLINE] phase=CATALOG role=HOST resDll=1 flDll=1 nRes=65 flRes=4 minFlIdx=61 priced=4 "
+        "defMenu=28 facMenu=9 flVehTypes=42 flVehAllowed=42 liveFlBlds=0 liveFlVehs=0 iniPriceRep=1 ok=1\n"
+        "[SMOKE_FRONTLINE] phase=PRE_RESYNC role=HOST resDll=1 flDll=1 nRes=65 flRes=4 minFlIdx=61 priced=4 "
+        "defMenu=28 facMenu=9 flVehTypes=42 flVehAllowed=42 liveFlBlds=2 liveFlVehs=1 iniPriceRep=1 ok=1\n"
+        "[SMOKE_FRONTLINE] phase=POST_RESYNC role=HOST resDll=1 flDll=1 nRes=65 flRes=4 minFlIdx=61 priced=4 "
+        "defMenu=28 facMenu=9 flVehTypes=42 flVehAllowed=42 liveFlBlds=2 liveFlVehs=1 iniPriceRep=1 ok=1\n"
+    )
+    c_diag = h_diag.replace("role=HOST", "role=CLIENT")
+    c_ini = "[resources]\nprice_report = 0\n"
+    h_sr = "[22:15:38.404] state: 35 records (schema 3, 0 unknown) from media_soviet/save/mp_syncsave_0b098dbc/srwar.ini, 0 units, 0 reservists\n"
+    c_sr = "[22:15:39.586] state: 35 records (schema 3, 0 unknown) from media_soviet/save/mp_syncsave_incoming_received/srwar.ini, 0 units, 0 reservists\n"
+    assert evaluate_frontline_e2e_gate(h_diag, c_diag, h_tl, c_tl, c_ini, True, h_sr, c_sr) == []
+    assert evaluate_frontline_e2e_gate(h_diag, c_diag, h_tl, c_tl, c_ini, True, h_sr, "state: no srwar.ini\n") != []
+    assert evaluate_frontline_e2e_gate(h_diag, c_diag, h_tl, c_tl, "[resources]\nprice_report = 1\n", True, h_sr, c_sr) != []
+    assert evaluate_frontline_e2e_gate(h_diag, c_diag, h_tl, c_tl, c_ini, False, h_sr, c_sr) != []
+    assert evaluate_frontline_e2e_gate(
+        h_diag + "Слой детерминизма недоступен\n", c_diag, h_tl, c_tl, c_ini, True
+    ) != []
+    assert evaluate_frontline_e2e_gate(
+        h_diag, c_diag.replace("liveFlBlds=2", "liveFlBlds=1"), h_tl, c_tl, c_ini, True
+    ) != []
+
+
+def _self_test_dual_testbed_workshop_bridge() -> None:
+    with tempfile.TemporaryDirectory(prefix="rmp_ws_bridge_test_") as td:
+        root = Path(td)
+        fake_steam_ws = root / "fake_steam_784150"
+        mod_dir = fake_steam_ws / "2215572749"
+        mod_dir.mkdir(parents=True)
+        cfg = mod_dir / "workshopconfig.ini"
+        cfg.write_text("$ITEM_ID 2215572749\n", encoding="ascii")
+
+        workspace = root / "repo"
+        h_dir = workspace / "local" / "test-host"
+        c_dir = workspace / "local" / "test-client"
+        h_dir.mkdir(parents=True)
+        c_dir.mkdir(parents=True)
+        bridge_junc = workspace / "workshop" / "content" / "784150"
+
+        try:
+            with stage_dual_testbed_workshop_bridge(h_dir, c_dir, real_ws_784150=fake_steam_ws):
+                assert _is_win32_reparse_dir(bridge_junc)
+                assert (bridge_junc / "2215572749" / "workshopconfig.ini").is_file()
+                raise RuntimeError("simulated run error")
+        except RuntimeError:
+            pass
+
+        assert not (workspace / "workshop").exists()
+        assert cfg.is_file()
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -3453,6 +4503,9 @@ def run_self_test() -> int:
         _self_test_lockstep_net_and_prev_crash_gates()
         _self_test_minimized_mode()
         _self_test_resolve_auto_heavy()
+        _self_test_dll_plugin_sync_probe()
+        _self_test_frontline_e2e()
+        _self_test_dual_testbed_workshop_bridge()
     print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash, minimized, save-filter & shutdown gate checks PASSED.", flush=True)
     return 0
 
@@ -3468,7 +4521,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    actions_enabled = bool(args.actions or args.resync or args.profile != "quick")
+    if args.frontline_e2e:
+        if "--profile" not in argv_list:
+            args.profile = "lifecycle"
+        args.resync = True
+        args.strict_actions = True
+        if "--ticks" not in argv_list and args.ticks < 590:
+            args.ticks = 590
+        if "--timeout" not in argv_list and args.timeout < 480:
+            args.timeout = 480
+
+    actions_enabled = bool(args.actions or args.resync or args.frontline_e2e or args.profile != "quick")
     minimize_windows = bool(args.minimize and not args.foreground_ui)
     effective_seed = args.seed if args.seed > 0 else (int(time.time()) & 0x7FFFFFFF)
     if args.resync_count > 1 and not args.resync:
@@ -3492,6 +4555,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     cleanup_stale_conflict_probe_dlls(host_dir / "plugins")
     if not args.conflict_probe:
         cleanup_stale_conflict_probe_dlls(client_dir / "plugins")
+    cleanup_stale_test_probe_artifacts(host_dir, client_dir)
 
     if not args.no_sync:
         sync_testbed_binaries(repo_root, host_dir, client_dir)
@@ -3575,6 +4639,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.poison:
         host_env["REPUBLICMP_SMOKE_POISON"] = "1"
         client_env["REPUBLICMP_SMOKE_POISON"] = "1"
+    if args.dll_plugin_sync_probe:
+        host_env["REPUBLICMP_SMOKE_DLL_PROBE"] = "1"
+        client_env["REPUBLICMP_SMOKE_DLL_PROBE"] = "1"
+    if args.frontline_e2e:
+        host_env["REPUBLICMP_SMOKE_FRONTLINE"] = "1"
+        client_env["REPUBLICMP_SMOKE_FRONTLINE"] = "1"
 
     t0 = time.monotonic()
     host_pi: Optional[PROCESS_INFORMATION] = None
@@ -3591,8 +4661,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     failure_reason: Optional[str] = None
     dump_diag_tails = False
 
-    stage_ctx = stage_conflict_probe_dlls(client_dir / "plugins") if args.conflict_probe else contextlib.nullcontext()
-    with stage_ctx:
+    tesmio_dir = Path(__file__).resolve().parent
+    if args.conflict_probe:
+        stage_ctx: Any = stage_conflict_probe_dlls(client_dir / "plugins")
+    elif args.dll_plugin_sync_probe:
+        stage_ctx = stage_dll_plugin_sync_probe(tesmio_dir, host_dir, client_dir)
+    elif args.frontline_e2e:
+        stage_ctx = stage_frontline_e2e(tesmio_dir, host_dir, client_dir)
+    else:
+        stage_ctx = contextlib.nullcontext()
+    ws_bridge_ctx: Any = (
+        contextlib.nullcontext()
+        if args.frontline_e2e
+        else stage_dual_testbed_workshop_bridge(host_dir, client_dir)
+    )
+    with ws_bridge_ctx, stage_ctx:
         try:
             show_cmd = window_show_command(minimize_windows)
             host_pi = launch_game_process(host_dir / "SOVIET64.exe", host_dir, host_env, show_cmd=show_cmd)
@@ -3821,6 +4904,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cli_diag_txt = _read_diag_combined(logs["CLI_DIAG"])
                     host_tl_txt = logs["HOST_LOAD"].read_text(encoding="utf-8", errors="replace") if logs["HOST_LOAD"].is_file() else ""
                     cli_tl_txt = _read_diag_combined(logs["CLI_LOAD"])
+                    cli_disk_ini_txt = ""
+                    cli_has_srwar_ini = False
+                    host_srwar_txt = ""
+                    cli_srwar_txt = ""
+                    if args.dll_plugin_sync_probe:
+                        cli_ini_p = client_dir / "plugins" / "coop_probe.ini"
+                        if cli_ini_p.is_file():
+                            cli_disk_ini_txt = cli_ini_p.read_text(encoding="utf-8", errors="replace")
+                    elif args.frontline_e2e:
+                        cli_ini_p = client_dir / "FrontlineLoader" / "plugins" / "FrontlineResources.ini"
+                        if cli_ini_p.is_file():
+                            cli_disk_ini_txt = cli_ini_p.read_text(encoding="utf-8", errors="replace")
+                        cli_has_srwar_ini = find_client_synced_srwar_ini(client_dir) is not None
+                        h_sr_p = host_dir / "SRWar.log"
+                        c_sr_p = client_dir / "SRWar.log"
+                        if h_sr_p.is_file():
+                            host_srwar_txt = h_sr_p.read_text(encoding="utf-8", errors="replace")
+                        if c_sr_p.is_file():
+                            cli_srwar_txt = c_sr_p.read_text(encoding="utf-8", errors="replace")
                     marker_failures = evaluate_v1818_markers(
                         args.profile,
                         args.conflict_probe,
@@ -3831,6 +4933,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         host_tl=host_tl_txt,
                         resync=args.resync,
                         reconnect_enabled=(args.reconnect_at > 0),
+                        dll_plugin_sync_probe=args.dll_plugin_sync_probe,
+                        client_disk_ini_text=cli_disk_ini_txt,
+                        frontline_e2e=args.frontline_e2e,
+                        client_has_synced_srwar_ini=cli_has_srwar_ini,
+                        host_srwar_log=host_srwar_txt,
+                        client_srwar_log=cli_srwar_txt,
                     )
                     if marker_failures:
                         failure_reason = "[V1818_MARKERS] " + "; ".join(marker_failures)
@@ -3852,8 +4960,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 missing_parity = []
                 if actions_enabled and args.strict_actions:
                     eff_mode = state.runtime_mode if state.runtime_mode is not None else args.mode
-                    req_steps = required_steps_for_profile(args.profile, args.resync, args.lan_discovery, args.reconnect_at > 0, eff_mode)
-                    req_tags = required_parity_tags_for_profile(args.profile, args.resync, args.resync_count, args.reconnect_at > 0)
+                    req_steps = required_steps_for_profile(
+                        args.profile, args.resync, args.lan_discovery, args.reconnect_at > 0, eff_mode,
+                        args.dll_plugin_sync_probe, args.frontline_e2e,
+                    )
+                    req_tags = required_parity_tags_for_profile(
+                        args.profile, args.resync, args.resync_count, args.reconnect_at > 0,
+                        args.dll_plugin_sync_probe, args.frontline_e2e,
+                    )
                     missing_acts = [f"{s}({r})" for s, r in req_steps if state.act_states.get((s, r)) != "VERIFIED"]
                     missing_parity = [t for t in req_tags if t not in state.parity_verified_tags]
                 failure_reason = (
@@ -3953,6 +5067,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     lockstep_net_summary=lockstep_net_summary,
                     prev_crash_summary=prev_crash_summary,
                 )
+            if args.frontline_e2e:
+                try:
+                    archive_frontline_e2e_artifacts(repo_root, host_dir, client_dir, csv_path)
+                except Exception as exc:
+                    print(f"[WARN] Failed to archive Frontline E2E artifacts: {exc}", flush=True)
             if ephemeral_dir is not None and ephemeral_dir.exists():
                 shutil.rmtree(ephemeral_dir, ignore_errors=True)
 

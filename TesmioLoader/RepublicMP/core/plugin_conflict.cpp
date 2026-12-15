@@ -18,6 +18,7 @@
 namespace {
 
 constexpr size_t kMaxForeignRanges = 8;
+constexpr size_t kMaxUserPluginRanges = 32;
 constexpr size_t kMaxConflictEntries = 32;
 
 struct ForeignModuleRange {
@@ -25,14 +26,23 @@ struct ForeignModuleRange {
     uintptr_t end;
 };
 
+struct UserPluginModuleRange {
+    uintptr_t base;
+    uintptr_t end;
+    char      file[64];
+};
+
 struct InternalConflictRecord {
     PluginConflictEntry entry;
     std::wstring        normPathKey;
 };
 
-ForeignModuleRange g_foreignRanges[kMaxForeignRanges] = {};
-std::atomic<int>   g_foreignRangeCount{0};
-std::atomic<int>   g_conflictCount{0};
+ForeignModuleRange    g_foreignRanges[kMaxForeignRanges] = {};
+std::atomic<int>      g_foreignRangeCount{0};
+UserPluginModuleRange g_userPluginRanges[kMaxUserPluginRanges] = {};
+std::atomic<int>      g_userPluginRangeCount{0};
+std::atomic<const TsmPluginManagerApiV2*> g_boundPluginsV2{nullptr};
+std::atomic<int>      g_conflictCount{0};
 
 INIT_ONCE                g_conflictLockOnce = INIT_ONCE_STATIC_INIT;
 CRITICAL_SECTION         g_conflictLock;
@@ -59,6 +69,30 @@ const char* BaseFileNamePtr(const char* path)
     const char* s2 = strrchr(path, '/');
     const char* sep = (!s1) ? s2 : (!s2 ? s1 : (s1 > s2 ? s1 : s2));
     return sep ? (sep + 1) : path;
+}
+
+void CopyAsciiLockFree(char* dst, size_t dstCap, const char* src)
+{
+    if (!dst || dstCap == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; src[i] != '\0' && i + 1 < dstCap; ++i) {
+            dst[i] = src[i];
+        }
+    }
+    dst[i] = '\0';
+}
+
+bool IsRepublicMpFileLockFree(const char* file)
+{
+    static const char kTarget[] = "republicmp.dll";
+    if (!file) return false;
+    for (size_t i = 0; ; ++i) {
+        char c = file[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if (c != kTarget[i]) return false;
+        if (c == '\0') return true;
+    }
 }
 
 std::wstring Utf8OrAcpToWide(const char* s)
@@ -503,6 +537,7 @@ void RunScanInternal(const TsmHost* host, bool scanProcessModules,
         g_conflictCount.store(static_cast<int>(g_conflicts.size()), std::memory_order_release);
         EmitConflictScanLogsLocked(host);
     }
+    PluginConflict_RefreshUserPluginRanges(host);
 }
 
 std::wstring ResolveRuntimeGameDirW()
@@ -667,6 +702,101 @@ bool PluginConflict_IsAddressInForeignMpModule(const void* addr)
     return false;
 }
 
+void PluginConflict_RefreshUserPluginRanges(const TsmHost* host)
+{
+    if (host && host->consume) {
+        const auto* api = static_cast<const TsmPluginManagerApiV2*>(
+            host->consume(TSM_SERVICE_PLUGINS_V2, TSM_PLUGINS_V2_VERSION));
+        if (api) {
+            g_boundPluginsV2.store(api, std::memory_order_release);
+        }
+    }
+
+    const TsmPluginManagerApiV2* pm2 = g_boundPluginsV2.load(std::memory_order_acquire);
+    if (!pm2 || !pm2->count || !pm2->getExtInfo) return;
+
+    UserPluginModuleRange staged[kMaxUserPluginRanges] = {};
+    int stagedCount = 0;
+    int total = pm2->count();
+    if (total > static_cast<int>(kMaxUserPluginRanges)) {
+        total = static_cast<int>(kMaxUserPluginRanges);
+    }
+    for (int i = 0; i < total && stagedCount < static_cast<int>(kMaxUserPluginRanges); ++i) {
+        TsmPluginExtInfo ext = {};
+        ext.structSize = static_cast<unsigned>(sizeof(ext));
+        if (!pm2->getExtInfo(i, &ext)) continue;
+        if (!ext.moduleBase || ext.moduleSize == 0) continue;
+        const char* baseFile = BaseFileNamePtr(ext.file[0] ? ext.file : ext.id);
+        if (!baseFile[0] || IsRepublicMpFileLockFree(baseFile)) continue;
+
+        const uintptr_t modBase = reinterpret_cast<uintptr_t>(ext.moduleBase);
+        const uintptr_t modEnd = (modBase <= UINTPTR_MAX - ext.moduleSize)
+            ? (modBase + ext.moduleSize)
+            : UINTPTR_MAX;
+        if (modEnd <= modBase) continue;
+
+        staged[stagedCount].base = modBase;
+        staged[stagedCount].end = modEnd;
+        CopyAsciiLockFree(staged[stagedCount].file, sizeof(staged[stagedCount].file), baseFile);
+        ++stagedCount;
+    }
+
+    g_userPluginRangeCount.store(0, std::memory_order_release);
+    for (int i = 0; i < stagedCount; ++i) {
+        g_userPluginRanges[i] = staged[i];
+    }
+    for (int i = stagedCount; i < static_cast<int>(kMaxUserPluginRanges); ++i) {
+        g_userPluginRanges[i] = {};
+    }
+    g_userPluginRangeCount.store(stagedCount, std::memory_order_release);
+}
+
+bool PluginConflict_FindUserPluginAtAddress(const void* addr, char* outFile, size_t outFileCap, uint32_t* outRva)
+{
+    if (outFile && outFileCap > 0) outFile[0] = '\0';
+    if (outRva) *outRva = 0;
+    if (!addr) return false;
+
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    int n = g_userPluginRangeCount.load(std::memory_order_acquire);
+    if (n > static_cast<int>(kMaxUserPluginRanges)) n = static_cast<int>(kMaxUserPluginRanges);
+    for (int i = 0; i < n; ++i) {
+        const uintptr_t b = g_userPluginRanges[i].base;
+        const uintptr_t e = g_userPluginRanges[i].end;
+        if (b != 0 && e > b && p >= b && p < e) {
+            CopyAsciiLockFree(outFile, outFileCap, g_userPluginRanges[i].file);
+            if (outRva) {
+                const uintptr_t off = p - b;
+                *outRva = (off <= 0xFFFFFFFFULL) ? static_cast<uint32_t>(off) : 0xFFFFFFFFu;
+            }
+            return true;
+        }
+    }
+
+    const TsmPluginManagerApiV2* pm2 = g_boundPluginsV2.load(std::memory_order_acquire);
+    if (!pm2 || !pm2->count || !pm2->getExtInfo) return false;
+
+    int total = pm2->count();
+    if (total > static_cast<int>(kMaxUserPluginRanges)) total = static_cast<int>(kMaxUserPluginRanges);
+    for (int i = 0; i < total; ++i) {
+        TsmPluginExtInfo ext = {};
+        ext.structSize = static_cast<unsigned>(sizeof(ext));
+        if (!pm2->getExtInfo(i, &ext) || !ext.moduleBase || ext.moduleSize == 0) continue;
+        if (IsRepublicMpFileLockFree(ext.file)) continue;
+        const uintptr_t b = reinterpret_cast<uintptr_t>(ext.moduleBase);
+        const uintptr_t e = (b <= UINTPTR_MAX - ext.moduleSize) ? (b + ext.moduleSize) : UINTPTR_MAX;
+        if (p >= b && p < e) {
+            CopyAsciiLockFree(outFile, outFileCap, ext.file);
+            if (outRva) {
+                const uintptr_t off = p - b;
+                *outRva = (off <= 0xFFFFFFFFULL) ? static_cast<uint32_t>(off) : 0xFFFFFFFFu;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string PluginConflict_FormatSummary(size_t maxEntries)
 {
     const std::vector<PluginConflictEntry> entries = PluginConflict_GetEntries();
@@ -766,9 +896,14 @@ std::wstring PluginConflict_Utf8ToWide(const char* s)
 void PluginConflict_ResetForTest(void)
 {
     g_foreignRangeCount.store(0, std::memory_order_release);
+    g_userPluginRangeCount.store(0, std::memory_order_release);
+    g_boundPluginsV2.store(nullptr, std::memory_order_release);
     g_conflictCount.store(0, std::memory_order_release);
     for (auto& r : g_foreignRanges) {
         r = {};
+    }
+    for (auto& ur : g_userPluginRanges) {
+        ur = {};
     }
     TsmScopedCsLock lock(&g_conflictLockOnce, &g_conflictLock);
     g_conflicts.clear();
@@ -784,6 +919,24 @@ void PluginConflict_RegisterForeignRangeForTest(uintptr_t base, size_t size)
     g_foreignRanges[cur].base = base;
     g_foreignRanges[cur].end = end;
     g_foreignRangeCount.store(cur + 1, std::memory_order_release);
+}
+
+void PluginConflict_RegisterUserPluginRangeForTest(uintptr_t base, size_t size, const char* fileName)
+{
+    if (base == 0 || size == 0 || !fileName || !fileName[0]) return;
+    const char* baseFile = BaseFileNamePtr(fileName);
+    if (!baseFile[0] || IsRepublicMpFileLockFree(baseFile)) return;
+
+    int slot = g_userPluginRangeCount.load(std::memory_order_acquire);
+    if (slot < 0) slot = 0;
+    if (slot >= static_cast<int>(kMaxUserPluginRanges)) return;
+
+    UserPluginModuleRange entry = {};
+    entry.base = base;
+    entry.end = (base <= UINTPTR_MAX - size) ? (base + size) : UINTPTR_MAX;
+    CopyAsciiLockFree(entry.file, sizeof(entry.file), baseFile);
+    g_userPluginRanges[slot] = entry;
+    g_userPluginRangeCount.store(slot + 1, std::memory_order_release);
 }
 
 void PluginConflict_ScanDirectoriesForTest(const char* pluginDirUtf8,

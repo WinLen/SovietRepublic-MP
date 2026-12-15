@@ -30,6 +30,37 @@ static bool FileExistsA(const char* path)
     return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+static bool IsUnderSteamAppsCommon(const char* gameDir)
+{
+    if (!gameDir || !gameDir[0]) return false;
+    char norm[MAX_PATH] = {};
+    size_t j = 0;
+    for (size_t i = 0; gameDir[i] && j + 1 < sizeof(norm); ++i, ++j) {
+        char c = gameDir[i];
+        if (c == '/') c = '\\';
+        else if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        norm[j] = c;
+    }
+    norm[j] = '\0';
+    return strstr(norm, "\\steamapps\\common\\") != nullptr;
+}
+
+static void AppendCandidateDirUnique(char candidates[][MAX_PATH], int maxCandidates,
+                                     int* ioCount, const char* dir)
+{
+    if (!dir || !dir[0] || !ioCount || *ioCount >= maxCandidates) return;
+    char fullDir[MAX_PATH] = {};
+    const char* cmpDir = GetFullPathNameA(dir, MAX_PATH, fullDir, nullptr) ? fullDir : dir;
+    for (int i = 0; i < *ioCount; ++i) {
+        char existingFull[MAX_PATH] = {};
+        const char* cmpExisting = GetFullPathNameA(candidates[i], MAX_PATH, existingFull, nullptr)
+            ? existingFull : candidates[i];
+        if (_stricmp(cmpDir, cmpExisting) == 0) return;
+    }
+    strncpy_s(candidates[*ioCount], MAX_PATH, cmpDir, _TRUNCATE);
+    ++(*ioCount);
+}
+
 static bool IsSoviet64Process()
 {
     char exePath[MAX_PATH] = {};
@@ -113,24 +144,67 @@ static void EnsureTesmioLoaderLoaded()
 
     BootLogf(gameDir, true, "dinput8.dll: Direct Steam launch detected for %s", exePath);
 
-    char candidateBuildDirs[8][MAX_PATH] = {};
+    char candidateBuildDirs[10][MAX_PATH] = {};
     int numCandidates = 0;
 
+    char envLoaderDir[MAX_PATH] = {};
+    DWORD envLen = GetEnvironmentVariableA("REPUBLICMP_LOADER_DIR", envLoaderDir, MAX_PATH);
+    if (envLen > 0 && envLen < MAX_PATH) {
+        AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, envLoaderDir);
+    }
+
+    char preferLocalEnv[16] = {};
+    const bool forceLocalFirst =
+        (GetEnvironmentVariableA("REPUBLICMP_PREFER_LOCAL_LOADER", preferLocalEnv, sizeof(preferLocalEnv)) > 0 &&
+         preferLocalEnv[0] == '1');
+
+    char localFlatLoader[MAX_PATH] = {}, localFlatRmp[MAX_PATH] = {};
+    _snprintf_s(localFlatLoader, sizeof(localFlatLoader), _TRUNCATE, "%s\\tesmioloader.dll", gameDir);
+    _snprintf_s(localFlatRmp, sizeof(localFlatRmp), _TRUNCATE, "%s\\plugins\\RepublicMP.dll", gameDir);
+    const bool hasCompleteFlatTestbed = FileExistsA(localFlatLoader) && FileExistsA(localFlatRmp);
+
+    // In isolated non-SteamApps testbeds (e.g. local\test-host & local\test-client) that carry both
+    // tesmioloader.dll and plugins\RepublicMP.dll, prefer the testbed's own binaries even when
+    // ..\..\workshop\content\784150 is junctioned for third-party Workshop asset resolution.
+    if (forceLocalFirst || (hasCompleteFlatTestbed && !IsUnderSteamAppsCommon(gameDir))) {
+        char localBuildDir[MAX_PATH] = {};
+        _snprintf_s(localBuildDir, sizeof(localBuildDir), _TRUNCATE, "%s\\TesmioLoader\\build", gameDir);
+        char localBuildRmp[MAX_PATH] = {};
+        _snprintf_s(localBuildRmp, sizeof(localBuildRmp), _TRUNCATE, "%s\\plugins\\RepublicMP.dll", localBuildDir);
+        if (FileExistsA(localBuildRmp)) {
+            AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, localBuildDir);
+        }
+        AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, gameDir);
+    }
+
     // 1. Primary public Steam Workshop item 3823543010 (steamapps\workshop\content\784150\3823543010\TesmioLoader\build)
-    _snprintf_s(candidateBuildDirs[numCandidates++], MAX_PATH, _TRUNCATE,
-                "%s\\..\\..\\workshop\\content\\784150\\3823543010\\TesmioLoader\\build", gameDir);
+    {
+        char wsPrimary[MAX_PATH] = {};
+        _snprintf_s(wsPrimary, sizeof(wsPrimary), _TRUNCATE,
+                    "%s\\..\\..\\workshop\\content\\784150\\3823543010\\TesmioLoader\\build", gameDir);
+        AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, wsPrimary);
+    }
 
     // 2. Friends-Only mirror Steam Workshop item 3834234182
-    _snprintf_s(candidateBuildDirs[numCandidates++], MAX_PATH, _TRUNCATE,
-                "%s\\..\\..\\workshop\\content\\784150\\3834234182\\TesmioLoader\\build", gameDir);
+    {
+        char wsMirror[MAX_PATH] = {};
+        _snprintf_s(wsMirror, sizeof(wsMirror), _TRUNCATE,
+                    "%s\\..\\..\\workshop\\content\\784150\\3834234182\\TesmioLoader\\build", gameDir);
+        AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, wsMirror);
+    }
 
-    // 2. Local TesmioLoader\build inside game directory
-    _snprintf_s(candidateBuildDirs[numCandidates++], MAX_PATH, _TRUNCATE,
-                "%s\\TesmioLoader\\build", gameDir);
+    // 3. Local TesmioLoader\build inside game directory
+    {
+        char localBuild[MAX_PATH] = {};
+        _snprintf_s(localBuild, sizeof(localBuild), _TRUNCATE, "%s\\TesmioLoader\\build", gameDir);
+        AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, localBuild);
+    }
 
-    // 3. Game root directory itself (if tesmioloader.dll + plugins\RepublicMP.dll were placed flat in game root)
-    _snprintf_s(candidateBuildDirs[numCandidates++], MAX_PATH, _TRUNCATE,
-                "%s", gameDir);
+    // 4. Game root directory itself (only if plugins\RepublicMP.dll is present, so a legacy
+    //    foreign tesmioloader.dll without RepublicMP is not mistaken for a RepublicMP build)
+    if (hasCompleteFlatTestbed) {
+        AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, gameDir);
+    }
 
     // Also scan any other folder inside workshop\content\784150\*
     char wsWildcard[MAX_PATH] = {};
@@ -144,15 +218,20 @@ static void EnsureTesmioLoaderLoaded()
                 _snprintf_s(extraWs, sizeof(extraWs), _TRUNCATE,
                             "%s\\..\\..\\workshop\\content\\784150\\%s\\TesmioLoader\\build\\tesmioloader.dll",
                             gameDir, fd.cFileName);
-                if (FileExistsA(extraWs) && numCandidates < 8) {
-                    _snprintf_s(candidateBuildDirs[numCandidates++], MAX_PATH, _TRUNCATE,
+                if (FileExistsA(extraWs)) {
+                    char extraDir[MAX_PATH] = {};
+                    _snprintf_s(extraDir, sizeof(extraDir), _TRUNCATE,
                                 "%s\\..\\..\\workshop\\content\\784150\\%s\\TesmioLoader\\build",
                                 gameDir, fd.cFileName);
+                    AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, extraDir);
                 }
             }
         } while (FindNextFileA(hFind, &fd));
         FindClose(hFind);
     }
+
+    // Final fallback: bare gameDir if nothing else matched
+    AppendCandidateDirUnique(candidateBuildDirs, 10, &numCandidates, gameDir);
 
     for (int i = 0; i < numCandidates; ++i) {
         char dllPath[MAX_PATH] = {};

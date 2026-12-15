@@ -1001,13 +1001,27 @@ static bool SubTest_LanM1_ConcurrentLifecycleAndShutdownStress()
     LanDiscovery_SetPortForTest(testPort);
     LanDiscovery_SetSelfPidOverrideForTest(GetCurrentProcessId() ^ 1u, true);
 
-    // Warm up Winsock / internal OS handle baseline once before measuring handle stability.
+    // Warm up Winsock + worker-thread TLS / ASan OS handle baseline before measuring handle stability.
     LanDiscovery_Init();
-    LanDiscovery_SetHosting(true, 5556u, 0u, "WarmupHost", "WarmupMap");
-    LanDiscovery_StartScan();
-    LanDiscovery_ProbeNow();
+    {
+        std::vector<std::thread> warmThreads;
+        for (int t = 0; t < 4; ++t) {
+            warmThreads.emplace_back([t]() {
+                if ((t & 1) == 0) {
+                    LanDiscovery_SetHosting(true, 5556u, 0u, "WarmupHost", "WarmupMap");
+                } else {
+                    LanDiscovery_StartScan();
+                    LanDiscovery_ProbeNow();
+                }
+            });
+        }
+        for (auto& wt : warmThreads) {
+            wt.join();
+        }
+    }
     Sleep(20);
     LanDiscovery_Shutdown();
+    Sleep(20);
 
     DWORD handlesAfterWarmup = 0;
     TEST_CHECK(GetProcessHandleCount(GetCurrentProcess(), &handlesAfterWarmup) != 0);
@@ -1072,8 +1086,17 @@ static bool SubTest_LanM1_ConcurrentLifecycleAndShutdownStress()
     LanDiscovery_Shutdown();
 
     DWORD handlesAfterShutdown = 0;
-    TEST_CHECK(GetProcessHandleCount(GetCurrentProcess(), &handlesAfterShutdown) != 0);
-    TEST_CHECK(handlesAfterShutdown <= handlesAfterWarmup + 4);
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr DWORD kMaxHandleSlack = 8u;
+#else
+    constexpr DWORD kMaxHandleSlack = 4u;
+#endif
+    for (int settle = 0; settle < 10; ++settle) {
+        TEST_CHECK(GetProcessHandleCount(GetCurrentProcess(), &handlesAfterShutdown) != 0);
+        if (handlesAfterShutdown <= handlesAfterWarmup + kMaxHandleSlack) break;
+        Sleep(15);
+    }
+    TEST_CHECK(handlesAfterShutdown <= handlesAfterWarmup + kMaxHandleSlack);
 
     // Verify no zombie responder remains bound to testPort after Shutdown().
     {

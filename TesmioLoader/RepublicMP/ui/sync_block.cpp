@@ -27,6 +27,7 @@ static int g_percent = -1;
 static int64_t g_queuedBytes = 0;
 static int64_t g_totalBytes = 0;
 static float g_speedMbSec = 0.0f;
+static ULONGLONG g_stepStartTick = 0;
 
 void SyncBlock_SetActive(bool active, const char* reason)
 {
@@ -34,6 +35,9 @@ void SyncBlock_SetActive(bool active, const char* reason)
     g_active.store(active, std::memory_order_release);
     if (active) {
         g_mapInspectMode.store(false, std::memory_order_release);
+        if (g_stepStartTick == 0) {
+            g_stepStartTick = GetTickCount64();
+        }
         if (reason && reason[0]) {
             _snprintf_s(g_text, sizeof(g_text), _TRUNCATE, "%s", reason);
         }
@@ -43,12 +47,16 @@ void SyncBlock_SetActive(bool active, const char* reason)
         g_queuedBytes = 0;
         g_totalBytes = 0;
         g_speedMbSec = 0.0f;
+        g_stepStartTick = 0;
     }
 }
 
 void SyncBlock_SetStep(int step, int totalSteps, const char* text, int percent)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (step != g_step || g_stepStartTick == 0) {
+        g_stepStartTick = GetTickCount64();
+    }
     g_step = step;
     g_totalSteps = totalSteps;
     g_percent = percent;
@@ -95,6 +103,59 @@ void SyncBlock_GetTransferStats(int* outPercent, int* outQueuedBytes, int* outTo
     SyncBlock_GetTransferStats(outPercent, &q, &t, outSpeedMbSec);
     if (outQueuedBytes) *outQueuedBytes = (int)q;
     if (outTotalBytes) *outTotalBytes = (int)t;
+}
+
+unsigned long long SyncBlock_GetCurrentStepElapsedMs()
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_active.load(std::memory_order_acquire) || g_stepStartTick == 0) {
+        return 0ULL;
+    }
+    const ULONGLONG now = GetTickCount64();
+    return (now >= g_stepStartTick) ? static_cast<unsigned long long>(now - g_stepStartTick) : 0ULL;
+}
+
+static bool TextAlreadyHasElapsedSeconds(const char* s)
+{
+    if (!s || !s[0]) return false;
+    const char* lp = strrchr(s, '(');
+    if (!lp) return false;
+    const char* rp = strchr(lp + 1, ')');
+    if (!rp || rp <= lp + 1) return false;
+    bool hasDigit = false;
+    for (const char* p = lp + 1; p < rp; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            hasDigit = true;
+            break;
+        }
+    }
+    if (!hasDigit) return false;
+    return (strstr(lp, " с)") != nullptr) || (strstr(lp, "s)") != nullptr);
+}
+
+void SyncBlock_FormatStepLine(int step, int totalSteps, const char* text,
+                              unsigned long long stepElapsedSec, bool russian,
+                              char* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return;
+    outBuf[0] = '\0';
+    const char* rawText = (text && text[0]) ? text : "Syncing...";
+    const char* dispText = (strcmp(rawText, "Syncing...") == 0)
+        ? (russian ? "Синхронизация..." : "Syncing...")
+        : rawText;
+    if (totalSteps > 0) {
+        if (step >= totalSteps && !TextAlreadyHasElapsedSeconds(dispText)) {
+            _snprintf_s(outBuf, outCap, _TRUNCATE,
+                        russian ? "Этап %d/%d: %s (%llu с)" : "Stage %d/%d: %s (%llus)",
+                        step, totalSteps, dispText, stepElapsedSec);
+        } else {
+            _snprintf_s(outBuf, outCap, _TRUNCATE,
+                        russian ? "Этап %d/%d: %s" : "Stage %d/%d: %s",
+                        step, totalSteps, dispText);
+        }
+    } else {
+        _snprintf_s(outBuf, outCap, _TRUNCATE, "%s", dispText);
+    }
 }
 
 bool SyncBlock_IsActive()
@@ -432,7 +493,7 @@ static void DrawLobbyPlayersBox(SessionState st, bool isReconnect, float winW)
 
 static void DrawLobbySyncProgressBox(int step, int totalSteps, int percent,
                                      int64_t queuedBytes, int64_t totalBytes, float speedMbSec,
-                                     const char* text, float winW)
+                                     unsigned long long stepElapsedSec, const char* text, float winW)
 {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.08f, 0.95f));
     ImGui::BeginChild("##lobby_sync_progress", ImVec2(winW - 40.0f, 138.0f), true);
@@ -466,15 +527,9 @@ static void DrawLobbySyncProgressBox(int step, int totalSteps, int percent,
         }
 
         ImGui::Spacing();
-        const char* dispText = (strcmp(text, "Syncing...") == 0) ? Tr("Синхронизация...", "Syncing...") : text;
-        char stepLine[220];
-        if (totalSteps > 0) {
-            _snprintf_s(stepLine, sizeof(stepLine), _TRUNCATE,
-                        Tr("Этап %d/%d: %s", "Stage %d/%d: %s"),
-                        step, totalSteps, dispText);
-        } else {
-            _snprintf_s(stepLine, sizeof(stepLine), _TRUNCATE, "%s", dispText);
-        }
+        char stepLine[240] = {};
+        SyncBlock_FormatStepLine(step, totalSteps, text, stepElapsedSec,
+                                 Lang_Get() == MP_LANG_RU, stepLine, sizeof(stepLine));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.93f, 0.86f, 1.0f));
         ImGui::TextUnformatted(stepLine);
         ImGui::PopStyleColor();
@@ -509,9 +564,8 @@ static void DrawLobbySyncProgressBox(int step, int totalSteps, int percent,
             float wave = 0.12f * (0.5f + 0.5f * sinf((float)GetTickCount64() * 0.006f));
             barFraction = base + wave;
             if (barFraction > 0.95f) barFraction = 0.95f;
-            unsigned long long elapsedSec = SaveSync_GetSessionAgeMs() / 1000ULL;
             _snprintf_s(barOverlay, sizeof(barOverlay), _TRUNCATE,
-                        Tr("Выполняется (%llus)...", "In progress (%llus)..."), elapsedSec);
+                        Tr("Выполняется (%llu с)...", "In progress (%llus)..."), stepElapsedSec);
         }
 
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.76f, 0.56f, 0.16f, 1.0f));
@@ -1166,6 +1220,7 @@ void SyncBlock_Draw()
     int step, totalSteps, percent;
     int64_t queuedBytes, totalBytes;
     float speedMbSec;
+    unsigned long long stepElapsedSec = 0ULL;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         _snprintf_s(text, sizeof(text), _TRUNCATE, "%s", g_text);
@@ -1175,6 +1230,10 @@ void SyncBlock_Draw()
         queuedBytes = g_queuedBytes;
         totalBytes = g_totalBytes;
         speedMbSec = g_speedMbSec;
+        const ULONGLONG now = GetTickCount64();
+        if (g_stepStartTick != 0 && now >= g_stepStartTick) {
+            stepElapsedSec = static_cast<unsigned long long>((now - g_stepStartTick) / 1000ULL);
+        }
     }
 
     DrawFullscreenDimmer(io, "##republicmp_lobby_dimmer");
@@ -1206,7 +1265,8 @@ void SyncBlock_Draw()
         DrawLobbyPlayersBox(st, isReconnect, winW);
 
         if (syncActive || st == SESSION_HOST_JOINING || st == SESSION_CLIENT_JOINING) {
-            DrawLobbySyncProgressBox(step, totalSteps, percent, queuedBytes, totalBytes, speedMbSec, text, winW);
+            DrawLobbySyncProgressBox(step, totalSteps, percent, queuedBytes, totalBytes,
+                                     speedMbSec, stepElapsedSec, text, winW);
         } else {
             DrawLobbyHostSettingsBox(isReconnect, winW);
         }

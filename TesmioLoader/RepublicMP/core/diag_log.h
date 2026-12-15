@@ -49,6 +49,9 @@ void DiagLog_EndSafeSeh(void);
 int  DiagLog_GetSafeSehDepthForTest(void);
 extern "C" __declspec(dllexport) int DiagLog_IsInSafeSeh(void);
 
+// Lock-free, allocation-free third-party user plugin crash attribution formatter (VEH-safe).
+bool DiagLog_FormatThirdPartyPluginFault(const void* exceptionAddr, char* outLine, size_t outCap);
+
 // Lock-free positive page cache for low (<1 TB) pointer probes in IsPointerLikeX64().
 bool SafeMem_IsLowPtrValidCached(uint64_t v);
 void SafeMem_InvalidatePointerCache(void);

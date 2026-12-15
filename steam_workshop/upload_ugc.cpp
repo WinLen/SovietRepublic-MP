@@ -548,7 +548,7 @@ int main(int argc, char** argv)
                 "- Lockstep + 1-click Steam P2P\n"
                 "- Full LAN auto-discovery (Radmin VPN / Hamachi / ZeroTier) & Steam-free offline mode\n"
                 "- One State / Two States on One Map\n"
-                "- Automatic Steam Workshop Mod Sync & DLC Guard";
+                "- Automatic Steam Workshop & DLL Mod Sync (RPMPMOD4) & DLC Guard";
         } else {
             titleToSet = "RepublicMP v" REPUBLICMP_VERSION " - Кооператив мультиплеер 1 или 2 государства на одной карте";
             descToSet = ReadFileUtf8(descFile.c_str());
@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Full co-op terraforming fix (raise/lower/level/smooth/clear, CO excavators & foliage resnap), C3DDLL64 XAudio2 voice UAF crash guard, clean shutdown PREV_CRASH filtering, and post-load RNG/visibility, SECOND_ROAD & large-map SoftSync desync fixes.",
+                "v%s (Protocol %d) - Step 7 single-port :5556 upgrade, 24s GNS budget & 2s load heartbeats; co-op tree planting & foliage clearing overhaul; Client & Two-States Steam achievements; and third-party DLL mod auto-sync (RPMPMOD4, HookChainSite, Co-op SDK, 65+ custom resources & Frontline 0.6.3 support).",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

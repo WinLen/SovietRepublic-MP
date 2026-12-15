@@ -3,6 +3,7 @@
 // Verifies refactored modules and all critical invariants from AGENTS.md without launching SOVIET64.exe.
 
 #include "test_harness.h"
+#include "../../src/tesmio_crypto.h"
 #include "../core/version.h"
 #include "../core/crash_upload.h"
 #include "../transport/lan_discovery.h"
@@ -32,6 +33,46 @@ struct TestCase {
     bool (*fn)();
 };
 
+// Names the faulting module + RVA and a short unwound call chain for any uncaught fault,
+// so a CI crash log points straight at the culprit (e.g. a test probe DLL vs. RepublicMP).
+static void PrintCodeAddress(const char* tag, DWORD64 pc)
+{
+    HMODULE mod = nullptr;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(pc), &mod) != FALSE && mod) {
+        (void)GetModuleFileNameA(mod, path, MAX_PATH);
+    }
+    const char* base = strrchr(path, '\\');
+    printf("[CRASH] %s %s+0x%llX\n", tag, base ? base + 1 : path,
+           static_cast<unsigned long long>(pc - reinterpret_cast<DWORD64>(mod)));
+}
+
+static LONG WINAPI ReportUnhandledTestFault(EXCEPTION_POINTERS* ep)
+{
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    printf("[CRASH] code=0x%08lX\n", static_cast<unsigned long>(ep->ExceptionRecord->ExceptionCode));
+    CONTEXT ctx = *ep->ContextRecord;
+    PrintCodeAddress("at", ctx.Rip);
+    for (int frame = 0; frame < 12 && ctx.Rip != 0; ++frame) {
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
+        if (!fn) break;
+        void* handlerData = nullptr;
+        DWORD64 establisher = 0;
+        (void)RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx, &handlerData, &establisher, nullptr);
+        if (ctx.Rip != 0) PrintCodeAddress("by", ctx.Rip);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static bool TestMatchesFilter(const char* name)
+{
+    char filter[128] = {};
+    const DWORD n = GetEnvironmentVariableA("REPUBLICMP_TEST_FILTER", filter, sizeof(filter));
+    return n == 0 || n >= sizeof(filter) || strstr(name, filter) != nullptr;
+}
+
 bool Test_PacingAndHeldFrameSmoothness();
 bool Test_V1818_ConflictDeterminismAndDesyncDumps();
 bool Test_V1818_SteamGnsSaveTransferE2E();
@@ -49,6 +90,7 @@ int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
+    SetUnhandledExceptionFilter(&ReportUnhandledTestFault);
     printf("================================================================\n");
     printf(" RepublicMP Automated Unit & Integration Test Suite (v%s)\n", REPUBLICMP_VERSION);
     printf("================================================================\n");
@@ -114,6 +156,26 @@ int main()
         if (hWarm) {
             (void)mmioClose(hWarm, 0);
         }
+        (void)timeBeginPeriod(1);
+        (void)timeEndPeriod(1);
+    }
+    {
+        // Warm up Windows CNG (\Device\CNG) one-time provider handles before baseline handle count.
+        unsigned char warmSha[32] = {};
+        unsigned char warmPub[64] = {};
+        unsigned char warmSig[64] = {};
+        unsigned warmRng = 0u;
+        (void)TsmCrypto_Sha256Buffer("warmup", 6u, warmSha);
+        (void)TsmCrypto_GenerateTestKeyAndSignSha256(warmSha, warmPub, warmSig);
+        (void)TsmCrypto_VerifyEcdsaP256Sha256(warmPub, warmSha, warmSig);
+        (void)BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&warmRng), sizeof(warmRng),
+                              BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        // Warm up KERNELBASE!BaseDllInitializeIniFileMappings one-time \Registry\...\IniFileMapping handles.
+        const std::string warmIniPath = (std::filesystem::path(g_mockBaseDir) / "warmup_ini_map.ini").string();
+        char warmIniBuf[16] = {};
+        (void)GetPrivateProfileIntA("warmup", "k", 0, warmIniPath.c_str());
+        (void)GetPrivateProfileStringA("warmup", "k", "", warmIniBuf,
+                                       static_cast<DWORD>(sizeof(warmIniBuf)), warmIniPath.c_str());
     }
     DWORD handlesBefore = 0;
     const bool hasBaselineHandles = (GetProcessHandleCount(GetCurrentProcess(), &handlesBefore) != FALSE);
@@ -229,9 +291,20 @@ int main()
         { "V1827_AudioUafPrevCrashAndPostLoadRngVis (C3D_SOUND3D/2D Voice UAF, CleanShutdown & Desync PrevFilter, Whitelist SiteRand & OffCam Vis)", &Test_AudioUafAndPrevCrashCleanShutdown },
         { "V1827_TerraformingBrushAndSecondRoadParity (PressOrder, StepLatch, Level2Lock, ExcavatorRelease, DemolishGround, FoliageResnap, SecondRoad)", &Test_TerraformingBrushAndSecondRoadPlacementParity },
         { "V1827_LargeMapSoftSyncAndMode1DepotPurchase (1721-Bld Adaptive Sweep/Cadence Convergence, Mode=1 ID-Owned CO/Depot Purchase)", &Test_LargeMapSoftSyncHealAndMode1DepotPurchase },
+        { "V1828_Step7StartupAndHandoff (24s Join/GNS Budget, Load Heartbeats Sliding Deadline, Single-Port Upgrade/Fallback, Live Step7 UI)", &Test_V1828_Step7StartupAndHandoff },
+        { "V1828_TreePlantingAndFoliageSync (TreeBrush Species/Radius/66ms Timer/StepTap, C3D_FOREST SimThread Sync, FoliageGrid 0x60F980, Clearing)", &Test_V1828_TreePlantingAndFoliageSync },
+        { "V1828_ClientSteamAchievements ($ProgressIdent Client Wipe Restore, SP/Cheat Isolation, Mode=0 Parity & Mode=1 West/East Entity/Trabi/Space Eval)", &Test_V1828_ClientSteamAchievements },
+        { "DllSync_OriginalCodeAndHookChainPermutations (Snapshot RO, RIP Relocator, 6-Arg Chain, 3! SHA-256 Perms, 200x Toggle Fuzz)", &Test_DllSync_OriginalCodeAndHookChainPermutations },
+        { "DllSync_RawTextPatchTrackingAndRollback (blackbox_probe VirtualProtect Patch, Disable/Quarantine Rollback, Hook Overlap)", &Test_DllSync_RawTextPatchTrackingAndRollback },
+        { "DllSync_CryptoSha256AndEcdsaSignatureSecurity (NIST FIPS 180-4 SHA-256, >128KB Stream, CNG ECDSA P-256 Tamper Matrix)", &Test_DllSync_CryptoSha256AndEcdsaSignatureSecurity },
+        { "DllSync_RpmpMod4FuzzAntiRceAndVirtualIni (500+ RPMPMOD4 Fuzz, Anti-RCE, SHA-256 Mismatch, coop_probe Virtual .ini VFS)", &Test_DllSync_RpmpMod4FuzzAntiRceAndVirtualIni },
+        { "DllSync_IatDeterminismSandboxAndEngineIsolation (ASLR Dual-Base 1000-Tick Bit Equality, 0-Bit Engine SiteRand Drift)", &Test_DllSync_IatDeterminismSandboxAndEngineIsolation },
+        { "DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution (LS_CMD_PLUGIN_OPAQUE, TwoStates Policies, RPMPPLG1 SaveDelta, DESYNC_DUMP & VEH)", &Test_DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution },
+        { "DllSync_FrontlineMultiRootWipAndCustomResources (FrontlineLoader/rml Multi-Root & .ini VFS, .frontline-owned 9100000001/2 WIP, 65+ Custom Resources)", &Test_DllSync_FrontlineMultiRootWipAndCustomResources },
     };
 
     for (const auto& tc : kTests) {
+        if (!TestMatchesFilter(tc.name)) continue;
         ++g_totalTests;
         DWORD hStart = 0;
         const bool hasHStart = (GetProcessHandleCount(GetCurrentProcess(), &hStart) != FALSE);

@@ -3,6 +3,7 @@
 #include "state_hash.h"
 #include "determinism.h"
 #include "../lockstep/world_refs.h"
+#include "../session/coop_plugin_sync.h"
 #include "../session/two_states.h"
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
@@ -641,7 +642,7 @@ bool StateHash_Compute(StateSummary* out)
     const unsigned long long seed = 0xcbf29ce484222325ull;
     out->hashClock = out->hashBuildings = out->hashConstructions = out->hashVehicles =
         out->hashVehiclesPos = out->hashCitizens = out->hashNetworks = out->hashLines =
-        out->hashLoans = out->hashResearch = out->hashSpace = seed;
+        out->hashLoans = out->hashResearch = out->hashSpace = out->hashPlugins = seed;
     BYTE* w = g_exeBase + WORLD_RVA;
     bool ok = false;
     int utilSkipped = 0;
@@ -745,6 +746,9 @@ bool StateHash_Compute(StateSummary* out)
         ok = false;
     }
     DiagLog_EndSafeSeh();
+    if (ok) {
+        out->hashPlugins = CoopPluginSync_ComputeCombinedStateHash();
+    }
     static bool s_loggedUtilFilter = false;
     static unsigned long long s_prevUtilStep = 0;
     const unsigned long long curStep = Determinism_StepCount();
@@ -1712,20 +1716,55 @@ static void LogDesyncMoneyPrices(BYTE* w, unsigned long long tick)
     (void)SafeReadPod(g_exeBase + MIDDAY_PRICE_TIMER_RVA, &midTimer);
     double prices[10] = {};
     int count = 0;
+    long long totalRes = 0;
+    unsigned long long allPricesH = 0xcbf29ce484222325ull;
+    char customTail[256] = {};
+    size_t tailPos = 0;
+    int tailShown = 0;
     DiagLog_BeginSafeSeh();
     __try {
         const BYTE* rb = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET);
         const BYTE* re = *(const BYTE* const*)(w + WORLD_RESOURCES_OFFSET + 8);
-        if (rb && re > rb && IsPointerLikeX64((uint64_t)(uintptr_t)rb)) {
-            long long n = (long long)((re - rb) / WORLD_RESOURCE_STRIDE);
-            if (n > 10) n = 10;
-            for (long long i = 0; i < n; ++i) {
-                float p = *(const float*)(rb + (size_t)i * WORLD_RESOURCE_STRIDE + WORLD_RESOURCE_RUB_PRICE_OFF);
-                prices[count++] = isfinite(p) ? (double)p : -1.0;
+        if (rb && re > rb && IsPointerLikeX64((uint64_t)(uintptr_t)rb) &&
+            ((uintptr_t)(re - rb) % WORLD_RESOURCE_STRIDE) == 0) {
+            totalRes = (long long)((re - rb) / WORLD_RESOURCE_STRIDE);
+            if (totalRes > 4096) totalRes = 4096;
+            for (long long i = 0; i < totalRes; ++i) {
+                const BYTE* resRec = rb + (size_t)i * WORLD_RESOURCE_STRIDE;
+                constexpr unsigned kWorldResourceUsdPriceOff = 0x58u; // USD price right before +0x5C RUB price
+                float pUsd = *(const float*)(resRec + kWorldResourceUsdPriceOff);
+                float pRub = *(const float*)(resRec + WORLD_RESOURCE_RUB_PRICE_OFF);
+                if (i < 10) {
+                    prices[count++] = isfinite(pRub) ? (double)pRub : -1.0;
+                }
+                MixInt(allPricesH, static_cast<int>(i));
+                MixName(allPricesH, reinterpret_cast<const char*>(resRec));
+                MixQuantizedFloat(allPricesH, pRub);
+                MixQuantizedFloat(allPricesH, pUsd);
+                if (i >= 51 && tailShown < 8 && resRec[0] >= 0x20u && resRec[0] < 0x7Fu &&
+                    tailPos + 16 < sizeof(customTail)) {
+                    char nameBuf[32] = {};
+                    size_t nLen = 0;
+                    while (nLen + 1 < sizeof(nameBuf) && resRec[nLen] >= 0x20u && resRec[nLen] < 0x7Fu) {
+                        nameBuf[nLen] = static_cast<char>(resRec[nLen]);
+                        ++nLen;
+                    }
+                    nameBuf[nLen] = '\0';
+                    const double safeRub = isfinite(pRub) ? static_cast<double>(pRub) : -1.0;
+                    const double safeUsd = isfinite(pUsd) ? static_cast<double>(pUsd) : -1.0;
+                    int wr = _snprintf_s(customTail + tailPos, sizeof(customTail) - tailPos, _TRUNCATE,
+                                         "%s#%lld:%s=%.3f/%.3f", tailShown > 0 ? "," : "",
+                                         i, nameBuf, safeRub, safeUsd);
+                    if (wr > 0) {
+                        tailPos += static_cast<size_t>(wr);
+                        ++tailShown;
+                    }
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         count = 0;
+        totalRes = 0;
     }
     DiagLog_EndSafeSeh();
     char buf[256] = {};
@@ -1736,10 +1775,18 @@ static void LogDesyncMoneyPrices(BYTE* w, unsigned long long tick)
         pos += (size_t)written;
     }
     Logf("republicmp  DESYNC_DUMP[money] t=%llu midDayTimer=%.6f rubPrices(%d)=[%s]", tick, midTimer, count, buf);
+    if (totalRes > 10) {
+        Logf("republicmp  DESYNC_DUMP[res_prices] t=%llu totalRes=%lld priceH=%016llX customTail=[%s]",
+             tick, totalRes, allPricesH, customTail);
+    }
 }
 
 void StateHash_LogDesyncBreakdown(const char* what, unsigned long long tick)
 {
+    if ((H && H->log) &&
+        (!what || strstr(what, "plugins") != nullptr || CoopPluginSync_GetActiveRegisteredCount() > 0u)) {
+        CoopPluginSync_LogDesyncBreakdown(tick);
+    }
     if (!g_exeBase || !H || !H->log) return;
     BYTE* w = g_exeBase + WORLD_RVA;
     if (!what || strstr(what, "money") != nullptr) {
@@ -1781,5 +1828,6 @@ unsigned long long StateHash_All(const StateSummary& s)
     Mix(h, &s.hashLoans, 8);
     Mix(h, &s.hashResearch, 8);
     Mix(h, &s.hashSpace, 8);
+    Mix(h, &s.hashPlugins, 8);
     return h;
 }

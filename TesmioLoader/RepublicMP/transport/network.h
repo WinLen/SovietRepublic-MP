@@ -19,6 +19,14 @@ void Network_SetLoopbackOnlyForTest(bool enabled);
 // safe no-op on INVALID_SOCKET and Steam P2P virtual sockets.
 void NetworkEnableNoDelay(SOCKET sock);
 
+// Configures an already-connected socket (Winsock TCP or Steam P2P virtual socket)
+// for low-latency Lockstep framing (blocking mode, 0 I/O timeout, keepalive, TCP_NODELAY,
+// and Steam P2P low-latency non-bulk promotion). Returns false if invalid or peer gone.
+bool NetworkPrepareLockstepSocket(SOCKET sock);
+
+// Sleeps up to `totalMs` in short slices, returning false immediately if `*cancelFlag` becomes true.
+bool NetworkSleepCancelableMs(DWORD totalMs, volatile bool* cancelFlag);
+
 // Normalizes a target address entered by the user or from a host list:
 // trims leading/trailing ASCII whitespace, validates and preserves steam:<id>
 // or raw >=15-digit SteamID64 (without modifying *outPort), or validates IPv4

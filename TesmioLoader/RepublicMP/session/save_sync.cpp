@@ -9,6 +9,7 @@
 #include "sync_check.h"
 #include "two_states.h"
 #include "mod_sync.h"
+#include "coop_plugin_sync.h"
 #include "../game/save_load.h"
 #include "../save/save_zip.h"
 #include "../save/save_delta.h"
@@ -406,12 +407,14 @@ struct SessionHello {
 
 // Step reports in both directions after the hello.
 enum SessionMsgCode {
-    MSG_STEP = 0,        // step/percent/text update
-    MSG_FILE_FOLLOWS = 1, // host -> client: the save file comes next
-    MSG_READY = 2,       // client -> host: world loaded
-    MSG_ABORT = 3,       // either way: giving up, text says why
-    MSG_MOD_SYNC = 4,    // host -> client: ModSync handshake begins now
-    MSG_CLIENT_LOGS = 5, // client -> host: compressed diagnostic log bundle follows (step = byte count)
+    MSG_STEP = 0,             // step/percent/text update (and periodic world-load heartbeats)
+    MSG_FILE_FOLLOWS = 1,     // host -> client: the save file comes next
+    MSG_READY = 2,            // client -> host: world loaded (or legacy host -> client listen ready)
+    MSG_ABORT = 3,            // either way: giving up, text says why
+    MSG_MOD_SYNC = 4,         // host -> client: ModSync handshake begins now
+    MSG_CLIENT_LOGS = 5,      // either way: compressed diagnostic log bundle follows (step = byte count)
+    MSG_LOCKSTEP_UPGRADE = 6, // host -> client: upgrade this control socket directly into LockstepNet
+    MSG_LOCKSTEP_ACK = 7,     // client -> host: all SessionMsg frames drained; switching stream to LsHeader
 };
 struct SessionMsg {
     int code;
@@ -1238,6 +1241,277 @@ static void KeepOnlyNewestHostSave(const char* newSaveDir)
     if (deleted) Logf("republicmp  SESSION: deleted %d old join save(s)", deleted);
 }
 
+static constexpr uint64_t kMaxModSidecarSaveBytes = 4ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kMaxModContextSaveBytes = 512ULL * 1024ULL;
+
+static const char* ExtractSafeSidecarLeafName(const char* fileName)
+{
+    if (!fileName || fileName[0] == '\0') return nullptr;
+    if (fileName[0] == '/' || fileName[0] == '\\') return nullptr;
+
+    const char* segStart = fileName;
+    for (const char* p = fileName;; ++p) {
+        const unsigned char ch = static_cast<unsigned char>(*p);
+        if (ch == ':') return nullptr;
+        if (ch != '\0' && ch < 0x20u) return nullptr;
+        if (ch == '/' || ch == '\\' || ch == '\0') {
+            const size_t segLen = static_cast<size_t>(p - segStart);
+            if (segLen == 0u || segStart[0] == '.') return nullptr;
+            if (ch == '\0') return segStart;
+            segStart = p + 1;
+        }
+    }
+}
+
+static bool IsEngineOrRepublicMpSaveTextFile(const char* leaf)
+{
+    if (_strnicmp(leaf, "republicmp_", 11) == 0) return true;
+    static const char* const kEngineTextFiles[] = {
+        "script.ini",
+        "stats.ini",
+        "settinglock.ini",
+        "city_names.txt",
+    };
+    for (const char* name : kEngineTextFiles) {
+        if (_stricmp(leaf, name) == 0) return true;
+    }
+    return false;
+}
+
+static bool HasModSidecarExtension(const char* leaf)
+{
+    const char* dot = strrchr(leaf, '.');
+    if (!dot || dot == leaf) return false;
+    static const char* const kSidecarExts[] = {
+        ".ini",
+        ".cfg",
+        ".json",
+        ".txt",
+        ".xml",
+        ".toml",
+    };
+    for (const char* ext : kSidecarExts) {
+        if (_stricmp(dot, ext) == 0) return true;
+    }
+    return false;
+}
+
+bool SaveSync_IsModSidecarSaveFile(const char* fileName, uint64_t fileSize)
+{
+    if (fileSize > kMaxModSidecarSaveBytes) return false;
+    const char* leaf = ExtractSafeSidecarLeafName(fileName);
+    if (!leaf || IsEngineOrRepublicMpSaveTextFile(leaf)) return false;
+    return HasModSidecarExtension(leaf);
+}
+
+bool SaveSync_IsDeferredModContextFile(const char* fileName, uint64_t fileSize)
+{
+    if (fileSize > kMaxModContextSaveBytes) return false;
+    const char* leaf = ExtractSafeSidecarLeafName(fileName);
+    if (!leaf || leaf != fileName) return false;
+    return (_stricmp(leaf, "script.ini") == 0 || _stricmp(leaf, "namepoints.bin") == 0);
+}
+
+static bool ShouldPreserveStagingFile(const char* relStr, uint64_t fileSize, bool includeModContextFiles)
+{
+    if (SaveSync_IsModSidecarSaveFile(relStr, fileSize)) return true;
+    return includeModContextFiles && SaveSync_IsDeferredModContextFile(relStr, fileSize);
+}
+
+static bool ProbeNonEmptyRegularFile(const std::filesystem::path& filePath,
+                                     uint64_t* outSize,
+                                     std::filesystem::file_time_type* outMtime)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(filePath, ec) || ec) return false;
+    const uintmax_t sz = std::filesystem::file_size(filePath, ec);
+    if (ec || sz == 0u) return false;
+    const auto mtime = std::filesystem::last_write_time(filePath, ec);
+    if (ec) return false;
+    if (outSize) *outSize = static_cast<uint64_t>(sz);
+    if (outMtime) *outMtime = mtime;
+    return true;
+}
+
+bool SaveSync_WaitForDeferredModSidecarForTest(const char* saveDir, const char* fileName,
+                                              DWORD maxWaitMs, DWORD pollIntervalMs,
+                                              volatile bool* cancelFlag)
+{
+    if (!saveDir || !saveDir[0] || !SaveSync_IsModSidecarSaveFile(fileName, 1ULL)) return false;
+    const std::filesystem::path targetPath = std::filesystem::path(saveDir) / fileName;
+    const DWORD step = (pollIntervalMs > 0u) ? pollIntervalMs : 50u;
+    const ULONGLONG startTick = GetTickCount64();
+
+    bool havePrev = false;
+    uint64_t prevSize = 0ULL;
+    std::filesystem::file_time_type prevMtime{};
+
+    for (;;) {
+        if (cancelFlag && *cancelFlag) return false;
+        uint64_t curSize = 0ULL;
+        std::filesystem::file_time_type curMtime{};
+        if (ProbeNonEmptyRegularFile(targetPath, &curSize, &curMtime)) {
+            if (havePrev && curSize == prevSize && curMtime == prevMtime) {
+                return true;
+            }
+            havePrev = true;
+            prevSize = curSize;
+            prevMtime = curMtime;
+        } else {
+            havePrev = false;
+        }
+
+        const ULONGLONG elapsed = GetTickCount64() - startTick;
+        if (elapsed >= static_cast<ULONGLONG>(maxWaitMs)) {
+            return havePrev;
+        }
+        const ULONGLONG rem = static_cast<ULONGLONG>(maxWaitMs) - elapsed;
+        const DWORD sleepMs = (rem > static_cast<ULONGLONG>(step)) ? step : static_cast<DWORD>(rem);
+        Sleep(sleepMs > 0u ? sleepMs : 1u);
+    }
+}
+
+size_t SaveSync_PruneStagingKeepModSidecars(const char* saveDir, bool includeModContextFiles)
+{
+    if (!saveDir || !saveDir[0]) return 0u;
+    std::error_code ec;
+    const std::filesystem::path root(saveDir);
+    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) return 0u;
+
+    std::vector<std::filesystem::path> filesToDelete;
+    std::vector<std::filesystem::path> subDirs;
+    size_t keptCount = 0u;
+
+    std::filesystem::recursive_directory_iterator it(root, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const std::filesystem::path entryPath = it->path();
+        if (it->is_directory(ec)) {
+            ec.clear();
+            subDirs.push_back(entryPath);
+            continue;
+        }
+        bool keepFile = false;
+        if (!ec && it->is_regular_file(ec)) {
+            const uint64_t sz = static_cast<uint64_t>(it->file_size(ec));
+            if (!ec) {
+                const std::string rel = entryPath.lexically_relative(root).generic_string();
+                keepFile = ShouldPreserveStagingFile(rel.c_str(), sz, includeModContextFiles);
+            }
+        }
+        ec.clear();
+        if (keepFile) {
+            ++keptCount;
+        } else {
+            filesToDelete.push_back(entryPath);
+        }
+    }
+    ec.clear();
+
+    if (keptCount == 0u) {
+        std::filesystem::remove_all(root, ec);
+        return 0u;
+    }
+
+    for (const std::filesystem::path& filePath : filesToDelete) {
+        std::filesystem::remove(filePath, ec);
+        ec.clear();
+    }
+    std::sort(subDirs.begin(), subDirs.end(),
+              [](const std::filesystem::path& a, const std::filesystem::path& b) {
+                  return a.native().size() > b.native().size();
+              });
+    for (const std::filesystem::path& dirPath : subDirs) {
+        if (std::filesystem::is_empty(dirPath, ec) && !ec) {
+            std::filesystem::remove(dirPath, ec);
+        }
+        ec.clear();
+    }
+    return keptCount;
+}
+
+size_t SaveSync_RestoreModSidecarsFromBackup(const char* backupDir, const char* destDir, bool includeModContextFiles)
+{
+    if (!backupDir || !backupDir[0] || !destDir || !destDir[0]) return 0u;
+    std::error_code ec;
+    const std::filesystem::path srcRoot(backupDir);
+    const std::filesystem::path dstRoot(destDir);
+    if (!std::filesystem::exists(srcRoot, ec) || !std::filesystem::is_directory(srcRoot, ec)) return 0u;
+    if (std::filesystem::exists(dstRoot, ec) && !ec && std::filesystem::equivalent(srcRoot, dstRoot, ec)) {
+        return 0u;
+    }
+    ec.clear();
+
+    std::vector<std::filesystem::path> relSidecars;
+    std::filesystem::recursive_directory_iterator it(srcRoot, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || ec) {
+            ec.clear();
+            continue;
+        }
+        const uint64_t sz = static_cast<uint64_t>(it->file_size(ec));
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        const std::filesystem::path relPath = it->path().lexically_relative(srcRoot);
+        const std::string relStr = relPath.generic_string();
+        if (ShouldPreserveStagingFile(relStr.c_str(), sz, includeModContextFiles)) {
+            relSidecars.push_back(relPath);
+        }
+    }
+    ec.clear();
+    if (relSidecars.empty()) return 0u;
+
+    size_t restoredCount = 0u;
+    for (const std::filesystem::path& relPath : relSidecars) {
+        const std::filesystem::path srcFile = srcRoot / relPath;
+        const std::filesystem::path dstFile = dstRoot / relPath;
+        std::filesystem::create_directories(dstFile.parent_path(), ec);
+        ec.clear();
+        std::filesystem::copy_file(srcFile, dstFile, std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) {
+            ++restoredCount;
+        } else {
+            ec.clear();
+        }
+    }
+    return restoredCount;
+}
+
+static bool IsSyncSaveStagingEntryName(const std::string& name)
+{
+    if (IsHostJoinSaveName(name)) return true;
+    if (_stricmp(name.c_str(), SAVE_SYNC_CLIENT_STAGING_NAME SAVE_SYNC_RECEIVED_SUFFIX) == 0) return true;
+    if (name.size() > 15u &&
+        _strnicmp(name.c_str(), "mp_syncsave_", 12) == 0 &&
+        _stricmp(name.c_str() + name.size() - 15u, ".republicmp.zip") == 0) {
+        return true;
+    }
+    return false;
+}
+
+static void CleanupSyncSaveStagingDirsOnShutdown()
+{
+    char stagingPath[MAX_PATH] = {};
+    if (!GetGameSaveDir(stagingPath, sizeof(stagingPath), SAVE_SYNC_CLIENT_STAGING_NAME)) return;
+    std::error_code ec;
+    const std::filesystem::path saveBankDir = std::filesystem::path(stagingPath).parent_path();
+    if (!std::filesystem::exists(saveBankDir, ec) || !std::filesystem::is_directory(saveBankDir, ec)) return;
+
+    std::vector<std::filesystem::path> staleEntries;
+    std::filesystem::directory_iterator it(saveBankDir, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (IsSyncSaveStagingEntryName(name)) {
+            staleEntries.push_back(it->path());
+        }
+    }
+    for (const std::filesystem::path& p : staleEntries) {
+        std::error_code rmEc;
+        std::filesystem::remove_all(p, rmEc);
+    }
+}
+
 static void PeerIpOf(SOCKET sock, char* out, size_t outSize)
 {
     NetworkGetPeerName(sock, out, outSize);
@@ -1405,42 +1679,273 @@ static bool WaitForReadableMsgWithTimeout(SOCKET sock, ULONGLONG deadlineTick)
     }
 }
 
-static bool WaitForJoinControlMsg(SOCKET sock, int targetCode, bool isHost,
-                                  const char* disconnectErr, const char* abortFmt, const char* stepFmt,
-                                  DWORD timeoutMs = 0)
+static bool WaitForJoinControlMsgEx(SOCKET sock, int targetCodeA, int targetCodeB, bool isHost,
+                                    const char* disconnectErr, const char* abortFmt, const char* stepFmt,
+                                    DWORD timeoutMs = 0, SessionMsg* outMatchedMsg = nullptr,
+                                    bool setSessionErrors = true)
 {
-    const ULONGLONG deadlineTick = (timeoutMs > 0) ? (GetTickCount64() + static_cast<ULONGLONG>(timeoutMs)) : 0ULL;
+    ULONGLONG deadlineTick = (timeoutMs > 0) ? (GetTickCount64() + static_cast<ULONGLONG>(timeoutMs)) : 0ULL;
+    int lastLoggedPeerStep = -1;
     for (;;) {
         if (timeoutMs > 0 && !WaitForReadableMsgWithTimeout(sock, deadlineTick)) {
-            if (!g_disconnectRequested) {
+            if (setSessionErrors && !g_disconnectRequested && disconnectErr && disconnectErr[0]) {
                 SetSessionError("%s", disconnectErr);
             }
             return false;
         }
-        SessionMsg m;
+        SessionMsg m = {};
         if (!RecvMsg(sock, &m)) {
-            if (!g_disconnectRequested) {
+            if (setSessionErrors && !g_disconnectRequested && disconnectErr && disconnectErr[0]) {
                 SetSessionError("%s", disconnectErr);
             }
             return false;
         }
-        if (m.code == targetCode) return true;
+        if (m.code == targetCodeA || m.code == targetCodeB) {
+            if (outMatchedMsg != nullptr) *outMatchedMsg = m;
+            return true;
+        }
         if (m.code == MSG_ABORT) {
-            SetSessionError(abortFmt, m.text);
-            if (isHost) SaveStatus("[HOST] the player gave up: %s", m.text);
+            if (setSessionErrors && abortFmt && abortFmt[0]) {
+                SetSessionError(abortFmt, m.text);
+                if (isHost) SaveStatus("[HOST] the player gave up: %s", m.text);
+            }
             return false;
         }
         if (m.code == MSG_CLIENT_LOGS) {
             if (!TryRecvJoinLogBundle(sock, m.step)) return false;
+            if (timeoutMs > 0) {
+                deadlineTick = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+            }
             continue;
         }
         if (m.code == MSG_STEP) {
-            char text[96];
-            _snprintf_s(text, sizeof(text), _TRUNCATE, stepFmt, m.text);
-            if (isHost && m.step != 5) HostStep(sock, m.step, text, m.percent);
-            else SyncBlock_SetStep(isHost ? 5 : m.step, JOIN_STEPS, text, m.percent);
+            if (timeoutMs > 0) {
+                deadlineTick = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+            }
+            char text[160] = {};
+            _snprintf_s(text, sizeof(text), _TRUNCATE, stepFmt ? stepFmt : "%s", m.text);
+            const int uiStep = isHost ? ((m.step < 5) ? 5 : m.step) : m.step;
+            if (setSessionErrors && isHost && m.step != 5 && m.step != lastLoggedPeerStep) {
+                lastLoggedPeerStep = m.step;
+                HostStep(sock, uiStep, text, m.percent);
+            } else {
+                SyncBlock_SetStep(uiStep, JOIN_STEPS, text, m.percent);
+            }
         }
     }
+}
+
+static bool WaitForJoinControlMsg(SOCKET sock, int targetCode, bool isHost,
+                                  const char* disconnectErr, const char* abortFmt, const char* stepFmt,
+                                  DWORD timeoutMs = 0)
+{
+    return WaitForJoinControlMsgEx(sock, targetCode, targetCode, isHost,
+                                   disconnectErr, abortFmt, stepFmt, timeoutMs, nullptr, true);
+}
+
+void SaveSync_FormatWorldLoadHeartbeatText(bool isHostLoader, unsigned long long elapsedSec,
+                                           bool russian, char* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return;
+    if (isHostLoader) {
+        _snprintf_s(outBuf, outCap, _TRUNCATE,
+                    russian ? "загрузка карты у хоста (%llu с)" : "host loading world (%llus)",
+                    elapsedSec);
+    } else {
+        _snprintf_s(outBuf, outCap, _TRUNCATE,
+                    russian ? "загрузка мира (%llu с)" : "loading the world (%llus)",
+                    elapsedSec);
+    }
+}
+
+bool SaveSync_SendWorldLoadHeartbeatForTest(uintptr_t controlSockHandle, bool isHostLoader,
+                                            unsigned long long elapsedSec)
+{
+    const SOCKET sock = static_cast<SOCKET>(controlSockHandle);
+    if (sock == INVALID_SOCKET) return false;
+    char hbText[64] = {};
+    SaveSync_FormatWorldLoadHeartbeatText(
+        isHostLoader, elapsedSec, Lang_Get() == MP_LANG_RU, hbText, sizeof(hbText));
+    return SendMsg(sock, MSG_STEP, isHostLoader ? 7 : 6, -1, hbText);
+}
+
+struct WorldLoadHeartbeatCtx {
+    SOCKET sock = INVALID_SOCKET;
+    bool isHostLoader = true;
+    bool checkPeerGone = false;
+    bool sendFailed = false;
+    ULONGLONG startTick = 0;
+    ULONGLONG lastHeartbeatTick = 0;
+};
+
+static void TickWorldLoadHeartbeat(WorldLoadHeartbeatCtx* ctx)
+{
+    if (!ctx || g_disconnectRequested) return;
+    const ULONGLONG now = GetTickCount64();
+    if (ctx->startTick == 0) {
+        ctx->startTick = now;
+        ctx->lastHeartbeatTick = now;
+    }
+    if ((now - ctx->lastHeartbeatTick) < static_cast<ULONGLONG>(SAVE_SYNC_LOAD_HEARTBEAT_INTERVAL_MS)) {
+        return;
+    }
+    ctx->lastHeartbeatTick = now;
+    const unsigned long long elapsedSec =
+        static_cast<unsigned long long>((now >= ctx->startTick) ? ((now - ctx->startTick) / 1000ULL) : 0ULL);
+    char localText[128] = {};
+    if (ctx->isHostLoader) {
+        _snprintf_s(localText, sizeof(localText), _TRUNCATE,
+                    Tr("Загрузка общего мира (%llu с)...", "Loading the shared world (%llus)..."),
+                    elapsedSec);
+        SyncBlock_SetStep(5, JOIN_STEPS, localText, -1);
+    } else {
+        _snprintf_s(localText, sizeof(localText), _TRUNCATE,
+                    Tr("Загрузка мира (%llu с)...", "Loading the world (%llus)..."),
+                    elapsedSec);
+        SyncBlock_SetStep(6, JOIN_STEPS, localText, -1);
+    }
+    if (ctx->sock != INVALID_SOCKET && !ctx->sendFailed) {
+        if (!SaveSync_SendWorldLoadHeartbeatForTest(
+                static_cast<uintptr_t>(ctx->sock), ctx->isHostLoader, elapsedSec)) {
+            ctx->sendFailed = true;
+        }
+    }
+}
+
+static bool WorldLoadPollAbortAndHeartbeatCb(void* rawCtx)
+{
+    WorldLoadHeartbeatCtx* ctx = static_cast<WorldLoadHeartbeatCtx*>(rawCtx);
+    if (!ctx) return false;
+    if (ctx->checkPeerGone && NetworkPeerGone(ctx->sock)) {
+        return true;
+    }
+    TickWorldLoadHeartbeat(ctx);
+    return false;
+}
+
+static bool DetachAndAdoptActiveSockIntoLockstep(SOCKET* ioSock, bool isHost)
+{
+    if (!ioSock || *ioSock == INVALID_SOCKET) return false;
+    SOCKET toAdopt = INVALID_SOCKET;
+    TsmEnsureCriticalSection(&g_activeSockLockOnce, &g_activeSockLock);
+    EnterCriticalSection(&g_activeSockLock);
+    if (!g_disconnectRequested) {
+        toAdopt = *ioSock;
+        if (g_activeSock == toAdopt) {
+            g_activeSock = INVALID_SOCKET;
+        }
+        *ioSock = INVALID_SOCKET;
+    }
+    LeaveCriticalSection(&g_activeSockLock);
+    if (toAdopt == INVALID_SOCKET) return false;
+    return LockstepNet_AdoptSocket(static_cast<uintptr_t>(toAdopt), isHost, &g_disconnectRequested);
+}
+
+static bool HostUpgradeSocketForLockstep(SOCKET controlSock, DWORD readyTimeoutMs, DWORD ackTimeoutMs,
+                                         bool setSessionErrors, bool* outPeerRequestedFallback)
+{
+    if (outPeerRequestedFallback) *outPeerRequestedFallback = false;
+    if (controlSock == INVALID_SOCKET) return false;
+
+    const char* dropErr = setSessionErrors
+        ? Tr("Второй игрок отключился во время загрузки мира", "the player dropped while loading")
+        : "";
+    const char* abortFmt = setSessionErrors
+        ? Tr("Второй игрок отменил подключение: %s", "the player gave up: %s")
+        : "";
+    SessionMsg readyMsg = {};
+    if (!WaitForJoinControlMsgEx(
+            controlSock, MSG_READY, MSG_READY, true,
+            dropErr, abortFmt,
+            Tr("Ожидание игрока — %s", "Waiting for the player - %s"),
+            readyTimeoutMs, &readyMsg, setSessionErrors)) {
+        return false;
+    }
+    if (readyMsg.percent != SAVE_SYNC_STEP7_UPGRADE_CAPABLE) {
+        if (outPeerRequestedFallback) *outPeerRequestedFallback = true;
+        Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=0 reason=legacy_peer_fallback");
+        return false;
+    }
+    if (!SendMsg(controlSock, MSG_LOCKSTEP_UPGRADE, 7, 100, "lockstep upgrade")) {
+        if (setSessionErrors && !g_disconnectRequested) {
+            SetSessionError("%s", dropErr);
+        }
+        Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=0 reason=send_upgrade_failed");
+        return false;
+    }
+    SessionMsg ackMsg = {};
+    if (!WaitForJoinControlMsgEx(
+            controlSock, MSG_LOCKSTEP_ACK, MSG_LOCKSTEP_ACK, true,
+            dropErr, abortFmt,
+            Tr("Запуск Lockstep — %s", "Starting Lockstep - %s"),
+            ackTimeoutMs, &ackMsg, setSessionErrors)) {
+        Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=0 reason=ack_timeout_or_drop");
+        return false;
+    }
+    if (!NetworkPrepareLockstepSocket(controlSock)) {
+        if (setSessionErrors && !g_disconnectRequested) {
+            SetSessionError("%s", dropErr);
+        }
+        Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=0 reason=prepare_failed");
+        return false;
+    }
+    Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=1 transport=%s",
+         SteamP2P_IsSteamSocket(controlSock) ? "SteamP2P" : "TCP");
+    return true;
+}
+
+static bool ClientUpgradeSocketForLockstep(SOCKET controlSock, DWORD readyTimeoutMs,
+                                           bool setSessionErrors, bool* outHostRequestedFallback)
+{
+    if (outHostRequestedFallback) *outHostRequestedFallback = false;
+    if (controlSock == INVALID_SOCKET) return false;
+
+    const char* dropErr = setSessionErrors
+        ? Tr("Хост отключился во время загрузки общего мира", "the host dropped while loading the shared world")
+        : "";
+    const char* abortFmt = setSessionErrors
+        ? Tr("Хост прервал загрузку: %s", "the host gave up: %s")
+        : "";
+    if (!SendMsg(controlSock, MSG_READY, 7, SAVE_SYNC_STEP7_UPGRADE_CAPABLE, "client ready")) {
+        if (setSessionErrors && !g_disconnectRequested) {
+            SetSessionError("%s", dropErr);
+        }
+        return false;
+    }
+
+    const ULONGLONG waitStart = GetTickCount64();
+    SessionMsg reply = {};
+    const bool signaled = WaitForJoinControlMsgEx(
+        controlSock, MSG_LOCKSTEP_UPGRADE, MSG_READY, false,
+        dropErr, abortFmt,
+        Tr("Ожидание хоста — %s", "Waiting for the host - %s"),
+        readyTimeoutMs, &reply, setSessionErrors);
+    const ULONGLONG waitedMs = GetTickCount64() - waitStart;
+    Logf("republicmp  [SAVE_SYNC] step7_ready_wait waitedMs=%llu signaled=%d code=%d",
+         static_cast<unsigned long long>(waitedMs), signaled ? 1 : 0, signaled ? reply.code : -1);
+    if (!signaled) {
+        return false;
+    }
+    if (reply.code == MSG_READY) {
+        if (outHostRequestedFallback) *outHostRequestedFallback = true;
+        Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=CLIENT ok=0 reason=host_listen_fallback");
+        return false;
+    }
+
+    SyncBlock_SetStep(7, JOIN_STEPS,
+                      Tr("Переключение канала в режим Lockstep...", "Activating Lockstep simulation channel..."),
+                      -1);
+    if (!SendMsg(controlSock, MSG_LOCKSTEP_ACK, 7, 100, "lockstep ack") ||
+        !NetworkPrepareLockstepSocket(controlSock)) {
+        if (setSessionErrors && !g_disconnectRequested) {
+            SetSessionError("%s", dropErr);
+        }
+        Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=CLIENT ok=0 reason=ack_or_prepare_failed");
+        return false;
+    }
+    Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=CLIENT ok=1 transport=%s",
+         SteamP2P_IsSteamSocket(controlSock) ? "SteamP2P" : "TCP");
+    return true;
 }
 
 struct Step7ListenReadyCtx {
@@ -1648,8 +2153,32 @@ static bool HostPerformHandshake(SOCKET sock, const char* activeName, SessionHel
     return true;
 }
 
+static void WaitHostDeferredModSidecars(const char* saveDir, const char* activeSaveName, bool rejoin)
+{
+    if (GetModuleHandleA("frontline.dll") == nullptr) return;
+    bool activeHasSrwar = false;
+    if (activeSaveName && activeSaveName[0]) {
+        char activeDir[MAX_PATH] = {};
+        if (GetGameSaveDir(activeDir, sizeof(activeDir), activeSaveName)) {
+            activeHasSrwar = ProbeNonEmptyRegularFile(std::filesystem::path(activeDir) / "srwar.ini", nullptr, nullptr);
+        }
+    }
+    const bool expectSrwar = (rejoin || g_hadPartnerInSession || activeHasSrwar);
+    const DWORD maxWaitMs = expectSrwar ? 4000u : 500u;
+    const ULONGLONG waitStart = GetTickCount64();
+    const bool ready = SaveSync_WaitForDeferredModSidecarForTest(
+        saveDir, "srwar.ini", maxWaitMs, 50u, &g_disconnectRequested);
+    Logf("republicmp  [SAVE_SYNC] host_mod_sidecar_wait file=srwar.ini ready=%d waitedMs=%llu expect=%d maxWaitMs=%lu rejoin=%d",
+         ready ? 1 : 0,
+         static_cast<unsigned long long>(GetTickCount64() - waitStart),
+         expectSrwar ? 1 : 0,
+         static_cast<unsigned long>(maxWaitMs),
+         rejoin ? 1 : 0);
+}
+
 static bool HostSaveAndPackWorld(SOCKET sock, const char* liveSaveName,
                                  const SaveDeltaManifest* clientManifest,
+                                 const char* activeSaveName, bool rejoin,
                                  char* outSaveDir, size_t saveDirCap,
                                  char* outZipPath, size_t zipPathCap,
                                  bool* outUsedDelta)
@@ -1681,6 +2210,8 @@ static bool HostSaveAndPackWorld(SOCKET sock, const char* liveSaveName,
     if (TwoStates_GetExpandBorders()) {
         TwoStates_PatchSaveScriptIni(saveDir, 0.0f);
     }
+    (void)CoopPluginSync_SaveToDir(saveDir);
+    WaitHostDeferredModSidecars(saveDir, activeSaveName, rejoin);
 
     const char* hostLogReason = DiagLog_HasPrevCrashOrDesyncLog() ? "HOST_PREV_CRASH" : "HOST_JOIN";
     SendJoinDiagLogBundleIfEnabled(sock, hostLogReason);
@@ -1739,17 +2270,18 @@ static bool HostSendWorldZip(SOCKET sock, const char* zipPath, bool rejoin, bool
     return sendOk;
 }
 
-static void WaitForWorldLoadToClear(DWORD timeoutMs = 30000)
+static void WaitForWorldLoadToClear(DWORD timeoutMs = 30000, WorldLoadHeartbeatCtx* hbCtx = nullptr)
 {
     ULONGLONG start = GetTickCount64();
     while (SaveSync_IsWorldLoadInProgress() &&
            !g_processShuttingDown.load() &&
            (GetTickCount64() - start) < timeoutMs) {
+        TickWorldLoadHeartbeat(hbCtx);
         Sleep(50);
     }
 }
 
-static bool HostLoadSharedWorld(const SessionHello& mine, const char* liveSaveName, bool rejoin)
+static bool HostLoadSharedWorld(SOCKET sock, const SessionHello& mine, const char* liveSaveName, bool rejoin)
 {
     if (!g_lockstep) return true;
     HostStep(INVALID_SOCKET, 5, Tr("Загрузка общего мира...", "Loading the shared world while the player loads it"));
@@ -1764,10 +2296,22 @@ static bool HostLoadSharedWorld(const SessionHello& mine, const char* liveSaveNa
     if (rejoin) {
         TwoStates_CapturePreResyncCamera();
     }
+    WorldLoadHeartbeatCtx hbCtx = {};
+    hbCtx.sock = sock;
+    hbCtx.isHostLoader = true;
+    hbCtx.checkPeerGone = false;
+    hbCtx.startTick = GetTickCount64();
+    hbCtx.lastHeartbeatTick = hbCtx.startTick;
     TriggerLoadSave(liveSaveName);
-    const bool loadFinished = WaitForLoadToFinish(0, &g_disconnectRequested);
+    const bool loadFinished = WaitForLoadToFinish(
+        0, &g_disconnectRequested, &WorldLoadPollAbortAndHeartbeatCb, &hbCtx);
     if (loadFinished) {
-        WaitForWorldLoadToClear();
+        WaitForWorldLoadToClear(30000u, &hbCtx);
+        char liveSaveDir[MAX_PATH] = {};
+        if (GetGameSaveDir(liveSaveDir, sizeof(liveSaveDir), liveSaveName) &&
+            CoopPluginSync_HasSavedStateInDir(liveSaveDir)) {
+            (void)CoopPluginSync_LoadFromDir(liveSaveDir);
+        }
     } else {
         Determinism_EndSession();
     }
@@ -1783,14 +2327,39 @@ static bool HostLoadSharedWorld(const SessionHello& mine, const char* liveSaveNa
     return true;
 }
 
+static bool HostFallbackListenLockstep(SOCKET controlSock)
+{
+    HostStep(controlSock, 7, Tr("Запуск синхронной симуляции Lockstep...", "Waiting for the player's lockstep connection"));
+    Step7ListenReadyCtx readyCtx = { controlSock, static_cast<unsigned short>(LOCKSTEP_PORT) };
+    NetworkSetNextListenReadyCallback(0, &NotifyClientLockstepListening, &readyCtx);
+    const bool lockstepHosted = LockstepNet_Host(LOCKSTEP_CONNECT_TIMEOUT_MS, &g_disconnectRequested);
+    NetworkSetNextListenReadyCallback(0, nullptr, nullptr);
+    if (!lockstepHosted && !g_disconnectRequested) {
+        SetSessionError(Tr("Соединение Lockstep от игрока не пришло — порт TCP %d должен быть открыт у хоста",
+                           "the player's lockstep connection didn't arrive - TCP port %d must reach the host"),
+                        LOCKSTEP_PORT);
+    }
+    return lockstepHosted;
+}
+
 static void CleanupHostStaging(const char* madeZip, const char* madeSaveDir,
-                               const char* origSaveField, const char* origSaveDat)
+                               const char* origSaveField, const char* origSaveDat,
+                               bool keepModSidecars)
 {
     if (madeZip[0]) DeleteFileA(madeZip);
     if (madeSaveDir[0]) {
         KeepOnlyNewestHostSave(madeSaveDir);
-        std::error_code rmEc;
-        std::filesystem::remove_all(madeSaveDir, rmEc);
+        if (keepModSidecars) {
+            const bool includeModContext = (GetModuleHandleA("frontline.dll") != nullptr);
+            const size_t kept = SaveSync_PruneStagingKeepModSidecars(madeSaveDir, includeModContext);
+            if (kept > 0u) {
+                Logf("republicmp  [SAVE_SYNC] host_staging_sidecars_kept dir=[%s] files=%zu context=%d",
+                     madeSaveDir, kept, includeModContext ? 1 : 0);
+            }
+        } else {
+            std::error_code rmEc;
+            std::filesystem::remove_all(madeSaveDir, rmEc);
+        }
     }
     SafeRestoreHostWorldSaveNames(origSaveField, origSaveDat);
 }
@@ -1827,23 +2396,31 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
         char liveSaveName[64];
         GenerateRandomSaveName(liveSaveName, sizeof(liveSaveName));
         bool usedDelta = false;
-        if (!HostSaveAndPackWorld(sock, liveSaveName, &clientManifest,
+        if (!HostSaveAndPackWorld(sock, liveSaveName, &clientManifest, activeSaveName, rejoin,
                                   madeSaveDir, sizeof(madeSaveDir), madeZip, sizeof(madeZip), &usedDelta)) break;
         if (!HostSendWorldZip(sock, madeZip, rejoin, usedDelta)) break;
-        if (!HostLoadSharedWorld(mine, liveSaveName, rejoin)) {
+        if (!HostLoadSharedWorld(sock, mine, liveSaveName, rejoin)) {
             SendMsg(sock, MSG_ABORT, 0, -1, "host world load failed");
             fatalHostError = true;
             break;
         }
 
-        HostStep(sock, 5, Tr("Ожидание второго игрока — распаковка", "Waiting for the player - unpacking"), 0);
-        bool ready = WaitForJoinControlMsg(
-            sock, MSG_READY, true,
-            Tr("Второй игрок отключился во время загрузки мира", "the player dropped while loading"),
-            Tr("Второй игрок отменил подключение: %s", "the player gave up: %s"),
-            Tr("Ожидание игрока — %s", "Waiting for the player - %s"),
-            LOCKSTEP_CONNECT_TIMEOUT_MS);
-        if (!ready) {
+        HostStep(sock, 6, Tr("Ожидание второго игрока — загрузка мира", "Waiting for the player - loading world"), 0);
+        bool usePortFallback = false;
+        const bool upgraded = HostUpgradeSocketForLockstep(
+            sock, LOCKSTEP_CONNECT_TIMEOUT_MS, SAVE_SYNC_STEP7_UPGRADE_ACK_TIMEOUT_MS, true, &usePortFallback);
+        bool lockstepReady = false;
+        if (upgraded) {
+            HostStep(sock, 7, Tr("Запуск синхронной симуляции Lockstep...", "Starting synchronous Lockstep simulation"));
+            lockstepReady = DetachAndAdoptActiveSockIntoLockstep(&sock, true);
+            if (!lockstepReady && !g_disconnectRequested) {
+                SetSessionError(Tr("Не удалось переключить соединение в режим Lockstep",
+                                   "couldn't activate the lockstep simulation channel"));
+            }
+        } else if (usePortFallback) {
+            lockstepReady = HostFallbackListenLockstep(sock);
+        }
+        if (!lockstepReady) {
             if (!g_disconnectRequested) {
                 SetState(SESSION_HOST_LISTENING);
                 EnsureGamePaused();
@@ -1851,23 +2428,6 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
             if (g_lockstep) {
                 ResetChannels();
             }
-            break;
-        }
-
-        HostStep(sock, 7, Tr("Запуск синхронной симуляции Lockstep...", "Waiting for the player's lockstep connection"));
-        Step7ListenReadyCtx readyCtx = { sock, static_cast<unsigned short>(LOCKSTEP_PORT) };
-        NetworkSetNextListenReadyCallback(0, &NotifyClientLockstepListening, &readyCtx);
-        const bool lockstepHosted = LockstepNet_Host(LOCKSTEP_CONNECT_TIMEOUT_MS, &g_disconnectRequested);
-        NetworkSetNextListenReadyCallback(0, nullptr, nullptr);
-        if (!lockstepHosted) {
-            if (!g_disconnectRequested) {
-                SetSessionError(Tr("Соединение Lockstep от игрока не пришло — порт TCP %d должен быть открыт у хоста",
-                                   "the player's lockstep connection didn't arrive - TCP port %d must reach the host"),
-                                LOCKSTEP_PORT);
-                SetState(SESSION_HOST_LISTENING);
-                EnsureGamePaused();
-            }
-            ResetChannels();
             break;
         }
         joined = true;
@@ -1881,7 +2441,7 @@ static bool RunHostJoin(SOCKET sock, bool rejoin = false, bool* outFatalHostErro
         }
     }
 
-    CleanupHostStaging(madeZip, madeSaveDir, origSaveField, origSaveDat);
+    CleanupHostStaging(madeZip, madeSaveDir, origSaveField, origSaveDat, joined);
     ClearAndCloseActiveSock(sock);
     if (!joined && !g_disconnectRequested && !fatalHostError) {
         SetState(SESSION_HOST_LISTENING);
@@ -2720,6 +3280,31 @@ static bool ClientReceiveAndUnpackWorld(SOCKET sock, const char* zipPath, const 
     return true;
 }
 
+static void FinalizeClientStagingAfterLoad(const char* destDir, bool keepSidecarsForLiveWorld)
+{
+    const bool backupOk = SaveSync_PreserveClientBackup(destDir, true);
+    if (!keepSidecarsForLiveWorld) {
+        std::error_code rmEc;
+        std::filesystem::remove_all(destDir, rmEc);
+        return;
+    }
+    const bool includeModContext = (GetModuleHandleA("frontline.dll") != nullptr);
+    if (backupOk) {
+        std::error_code rmEc;
+        std::filesystem::remove_all(destDir, rmEc);
+        char backupDir[MAX_PATH] = {};
+        if (GetGameSaveDir(backupDir, sizeof(backupDir), "coop_client_backup")) {
+            const size_t restored = SaveSync_RestoreModSidecarsFromBackup(backupDir, destDir, includeModContext);
+            if (restored > 0u) {
+                Logf("republicmp  [SAVE_SYNC] client_staging_sidecars_restored dir=[%s] files=%zu context=%d",
+                     destDir, restored, includeModContext ? 1 : 0);
+            }
+        }
+    } else {
+        (void)SaveSync_PruneStagingKeepModSidecars(destDir, includeModContext);
+    }
+}
+
 static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, const char* destDir,
                                       bool rejoin, bool fromHostLostReconnect = false)
 {
@@ -2756,10 +3341,20 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
         TwoStates_OnSessionJoined(false, theirs.twoStatesMode, theirs.borderHalfWidth, theirs.expandBorders != 0,
                                   theirs.stateRub, theirs.stateUsd);
     }
+    WorldLoadHeartbeatCtx clientHbCtx = {};
+    clientHbCtx.sock = sock;
+    clientHbCtx.isHostLoader = false;
+    clientHbCtx.checkPeerGone = true;
+    clientHbCtx.startTick = GetTickCount64();
+    clientHbCtx.lastHeartbeatTick = clientHbCtx.startTick;
     TriggerLoadSave(receivedSaveName);
-    bool loadFinished = WaitForLoadToFinish(0, &g_disconnectRequested, JoinHostGone, &sock);
+    bool loadFinished = WaitForLoadToFinish(
+        0, &g_disconnectRequested, &WorldLoadPollAbortAndHeartbeatCb, &clientHbCtx);
     if (loadFinished) {
-        WaitForWorldLoadToClear();
+        WaitForWorldLoadToClear(30000u, &clientHbCtx);
+        if (CoopPluginSync_HasSavedStateInDir(destDir)) {
+            (void)CoopPluginSync_LoadFromDir(destDir);
+        }
     } else if (g_lockstep) {
         Determinism_EndSession();
     }
@@ -2782,11 +3377,7 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
         }
     }
 
-    SaveSync_PreserveClientBackup(destDir, true);
-    {
-        std::error_code rmEc;
-        std::filesystem::remove_all(destDir, rmEc);
-    }
+    FinalizeClientStagingAfterLoad(destDir, loadFinished && sessionReady);
     if (!loadFinished || !sessionReady) {
         if (g_disconnectRequested) {
             SendMsg(sock, MSG_ABORT, 0, -1, "the player cancelled while loading");
@@ -2805,32 +3396,8 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
     return true;
 }
 
-static bool ClientConnectLockstep(SOCKET sock)
+static bool ClientFallbackJoinLockstep(SOCKET controlSock)
 {
-    ClientStep(7, Tr("Ожидание загрузки мира у хоста...", "Waiting for the host to load the shared world"));
-    if (!SendMsg(sock, MSG_READY, 7, -1, "")) {
-        if (!g_disconnectRequested) {
-            SetSessionError(Tr("Хост отключился во время загрузки общего мира", "the host dropped while loading the shared world"));
-        }
-        TwoStates_OnSessionEnded();
-        return false;
-    }
-    if (!Determinism_SessionRunning()) {
-        SetSessionError(Tr("Ошибка загрузки общего мира", "loading the shared world failed"));
-        TwoStates_OnSessionEnded();
-        return false;
-    }
-
-    if (!WaitForStep7HostReady(
-            sock,
-            Tr("Хост отключился во время загрузки общего мира", "the host dropped while loading the shared world"),
-            Tr("Хост прервал загрузку: %s", "the host gave up: %s"),
-            Tr("Ожидание хоста — %s", "Waiting for the host - %s"),
-            LOCKSTEP_CONNECT_TIMEOUT_MS)) {
-        TwoStates_OnSessionEnded();
-        return false;
-    }
-
     char targetCopy[64] = {};
     ReadProtectedString(g_targetIp, targetCopy, sizeof(targetCopy));
     char lockstepHost[64] = {};
@@ -2838,21 +3405,61 @@ static bool ClientConnectLockstep(SOCKET sock)
         strncpy_s(lockstepHost, sizeof(lockstepHost), targetCopy, _TRUNCATE);
     }
 
-    ULONGLONG joinStart = GetTickCount64();
-    bool lockstepUp = false, hostGone = false;
-    while (!g_disconnectRequested && GetTickCount64() - joinStart < LOCKSTEP_CONNECT_TIMEOUT_MS) {
-        if (LockstepNet_Join(lockstepHost, 6000, &g_disconnectRequested)) {
+    SyncBlock_SetStep(7, JOIN_STEPS,
+                      Tr("Подключение канала Lockstep...", "Connecting Lockstep channel..."),
+                      -1);
+    const ULONGLONG joinStart = GetTickCount64();
+    bool lockstepUp = false;
+    bool hostGone = false;
+    while (!g_disconnectRequested) {
+        const ULONGLONG elapsed = GetTickCount64() - joinStart;
+        const DWORD sliceMs = LockstepNet_ComputeJoinAttemptTimeoutMs(LOCKSTEP_CONNECT_TIMEOUT_MS, elapsed);
+        if (sliceMs == 0u) break;
+        if (LockstepNet_Join(lockstepHost, sliceMs, &g_disconnectRequested)) {
             lockstepUp = true;
             break;
         }
-        if (JoinHostGone(&sock)) {
+        if (JoinHostGone(&controlSock)) {
             hostGone = true;
             break;
         }
     }
     if (!lockstepUp) {
-        if (hostGone) SetSessionError(Tr("Хост отключился во время загрузки общего мира", "the host dropped while loading the shared world"));
-        else if (!g_disconnectRequested) SetSessionError(Tr("Не удалось открыть Lockstep-канал к %s:%d", "couldn't open the lockstep connection to %s:%d"), lockstepHost, LOCKSTEP_PORT);
+        if (hostGone) {
+            SetSessionError(Tr("Хост отключился во время загрузки общего мира",
+                               "the host dropped while loading the shared world"));
+        } else if (!g_disconnectRequested) {
+            SetSessionError(Tr("Не удалось открыть Lockstep-канал к %s:%d",
+                               "couldn't open the lockstep connection to %s:%d"),
+                            lockstepHost, LOCKSTEP_PORT);
+        }
+    }
+    return lockstepUp;
+}
+
+static bool ClientConnectLockstep(SOCKET* ioSock)
+{
+    if (!ioSock || *ioSock == INVALID_SOCKET) return false;
+    if (!Determinism_SessionRunning()) {
+        SetSessionError(Tr("Ошибка загрузки общего мира", "loading the shared world failed"));
+        SendMsg(*ioSock, MSG_ABORT, 0, -1, "client determinism session inactive");
+        TwoStates_OnSessionEnded();
+        return false;
+    }
+
+    ClientStep(7, Tr("Ожидание загрузки мира у хоста...", "Waiting for the host to load the shared world"));
+    bool usePortFallback = false;
+    bool lockstepUp = false;
+    if (ClientUpgradeSocketForLockstep(*ioSock, LOCKSTEP_CONNECT_TIMEOUT_MS, true, &usePortFallback)) {
+        lockstepUp = DetachAndAdoptActiveSockIntoLockstep(ioSock, false);
+        if (!lockstepUp && !g_disconnectRequested) {
+            SetSessionError(Tr("Не удалось переключить соединение в режим Lockstep",
+                               "couldn't activate the lockstep simulation channel"));
+        }
+    } else if (usePortFallback) {
+        lockstepUp = ClientFallbackJoinLockstep(*ioSock);
+    }
+    if (!lockstepUp) {
         TwoStates_OnSessionEnded();
         return false;
     }
@@ -2905,7 +3512,7 @@ static bool RunClientJoin(bool rejoin, bool holdPauseOnFailure = false, bool fro
 
         if (!ClientReceiveAndUnpackWorld(sock, zipPath, destDir, rejoin)) break;
         if (!ClientPrepareAndLoadWorld(sock, theirs, destDir, rejoin, fromHostLostReconnect)) break;
-        if (!ClientConnectLockstep(sock)) break;
+        if (!ClientConnectLockstep(&sock)) break;
         joined = true;
     } while (false);
 
@@ -3235,6 +3842,9 @@ void SaveSync_Shutdown(DWORD waitMs)
     g_processShuttingDown.store(true);
     SaveSync_RequestDisconnect();
     JoinAndCloseSessionThread(waitMs);
+    if (g_state == SESSION_IDLE && !SaveSync_IsWorldLoadInProgress()) {
+        CleanupSyncSaveStagingDirsOnShutdown();
+    }
 }
 
 bool SaveSync_IsShuttingDown()
@@ -3399,6 +4009,22 @@ void SaveSync_Tick()
     SteamP2P_FrameTick();
     DiagLog_FrameTick();
     const bool worldLoaded = SaveSync_IsWorldLoaded();
+    static unsigned long long s_lastObservedCompletedSaves = 0ULL;
+    const unsigned long long completedSaves = TwoStates_GetCompletedSaveCount();
+    if (completedSaves != s_lastObservedCompletedSaves) {
+        s_lastObservedCompletedSaves = completedSaves;
+        if (worldLoaded &&
+            g_state != SESSION_HOST_JOINING &&
+            g_state != SESSION_CLIENT_JOINING &&
+            CoopPluginSync_GetActiveRegisteredCount() > 0u) {
+            char curRel[128] = {};
+            char curSaveDir[MAX_PATH] = {};
+            if (SafeGetCurrentWorldSaveRel(curRel, sizeof(curRel)) &&
+                GetGameSaveDir(curSaveDir, sizeof(curSaveDir), curRel + 5)) {
+                (void)CoopPluginSync_SaveToDir(curSaveDir);
+            }
+        }
+    }
     if (!worldLoaded && SaveSync_IsClientHostLost()) {
         ClearClientHostLost();
     }
@@ -3822,4 +4448,18 @@ bool SaveSync_ClientWaitHostLockstepReadyForTest(uintptr_t controlSockHandle, DW
     if (!SendMsg(controlSock, MSG_READY, 7, -1, "")) return false;
     return WaitForStep7HostReady(controlSock, "host dropped", "host aborted: %s",
                                  "waiting: %s", timeoutMs);
+}
+
+bool SaveSync_HostUpgradeControlSocketToLockstepForTest(uintptr_t controlSockHandle, DWORD readyTimeoutMs,
+                                                        DWORD ackTimeoutMs, bool* outPeerRequestedFallback)
+{
+    return HostUpgradeSocketForLockstep(
+        static_cast<SOCKET>(controlSockHandle), readyTimeoutMs, ackTimeoutMs, false, outPeerRequestedFallback);
+}
+
+bool SaveSync_ClientUpgradeControlSocketToLockstepForTest(uintptr_t controlSockHandle, DWORD readyTimeoutMs,
+                                                          bool* outHostRequestedFallback)
+{
+    return ClientUpgradeSocketForLockstep(
+        static_cast<SOCKET>(controlSockHandle), readyTimeoutMs, false, outHostRequestedFallback);
 }

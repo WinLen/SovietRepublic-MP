@@ -93,6 +93,10 @@ DWORD SteamP2P_ComputeGnsConnectBudgetMs(DWORD connectTimeoutMs, bool legacyAvai
 
 bool SteamP2P_SendExact(SOCKET s, const void* data, size_t size);
 void SteamP2P_SetBulkMode(SOCKET s, bool enabled);
+// Permanently promotes a virtual Steam P2P socket (e.g. upgraded from channel 5556)
+// to low-latency Lockstep mode (disables bulk buffering, ignores future SetBulkMode(true),
+// clears I/O timeout, and prioritizes per-frame callback/packet pumping).
+void SteamP2P_MarkSocketLowLatency(SOCKET s);
 bool SteamP2P_FlushSend(SOCKET s, DWORD timeoutMs);
 bool SteamP2P_RecvExact(SOCKET s, void* data, size_t size, volatile bool* cancelFlag = nullptr);
 int SteamP2P_RecvSome(SOCKET s, void* data, size_t maxBytes, volatile bool* cancelFlag = nullptr);

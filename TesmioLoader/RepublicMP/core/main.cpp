@@ -30,8 +30,10 @@
 #include "../session/sync_check.h"
 #include "../session/settings_sync.h"
 #include "../session/weather.h"
+#include "../session/achievements.h"
 #include "../session/two_states.h"
 #include "../session/mod_sync.h"
+#include "../session/coop_plugin_sync.h"
 #include "../session/updater.h"
 #include "../ui/native_menu.h"
 #include "diag_log.h"
@@ -85,6 +87,10 @@ bool RepublicMP_ShouldProceedWithStartup(bool peSupported, bool okUniversal)
 void RepublicMP_BindForTest(const TsmHost* host)
 {
     TsmBind(host);
+    SafeMem_BindOriginalCode(host);
+    CoopPluginSync_Bind(host);
+    (void)CoopPluginSync_ProvideService(host);
+    (void)Determinism_BindSandboxToHost(host);
 }
 
 extern "C" __declspec(dllexport) unsigned TsmPluginApiVersion(void)
@@ -97,6 +103,9 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* origHost, TsmP
 {
     const TsmHost* host = DiagLog_InitAndWrapHost(origHost);
     TsmBind(host);
+    SafeMem_BindOriginalCode(host);
+    CoopPluginSync_Bind(host);
+    (void)CoopPluginSync_ProvideService(host);
     C3dGuards_Bind(host);
     LocalBuilds_Bind(host);
     PresentHook_Bind(host);
@@ -127,9 +136,11 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* origHost, TsmP
     ProbeWatch_Bind(host);
     SyncCheck_Bind(host);
     Weather_Bind(host);
+    Achievements_Bind(host);
     SettingsSync_Bind(host);
     Updater_Bind(host);
     NativeMenu_Bind(host);
+    (void)Determinism_BindSandboxToHost(host);
     info->name    = "republicmp";
     info->version = REPUBLICMP_VERSION;
     return 0;
@@ -203,10 +214,12 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
 
     // Fixed timer, call-site random numbers, pinned math - inactive until used.
     bool okDeterminism = Determinism_Install();
+    (void)Determinism_BindSandboxToHost(H);
     Logf("republicmp  determinism layer: %d%s", okDeterminism, okDeterminism ? "" : " - the determinism probe is unavailable");
     SyncCheck_Install();
     SettingsSync_InstallHooks();
     Weather_Install();
+    Achievements_Install();
     TwoStates_Install();
     ModSync_Init();
     NativeMenu_Install();

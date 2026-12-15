@@ -12,6 +12,7 @@
 #include "../lockstep/vehicle_switches.h"
 #include "../game/save_load.h"
 #include "../session/game_speed.h"
+#include "../session/coop_plugin_sync.h"
 #include "../session/mod_sync.h"
 #include "../session/save_sync.h" // SaveSync_IsBusy - no probe during a session
 #include "../session/smoke_driver.h"
@@ -21,6 +22,7 @@
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
 #include "../world_sync/buildings/demolish_hook.h"
 #include "../core/safe_mem.h"
+#include "../core/plugin_conflict.h"
 #include "../core/engine_rva.h"
 #include "../core/diag_log.h"
 #include <intrin.h>           // _ReturnAddress
@@ -312,6 +314,32 @@ static inline void EnsureSelfDllBounds()
     }
 }
 
+static uint64_t HashUserPluginFileStem(const char* fileName)
+{
+    uint64_t h = 0xCBF29CE484222325ULL;
+    if (!fileName) return h;
+    size_t len = 0u;
+    while (fileName[len] != '\0' && len < 63u) {
+        ++len;
+    }
+    if (len > 4u &&
+        (fileName[len - 4u] == '.') &&
+        (fileName[len - 3u] == 'd' || fileName[len - 3u] == 'D') &&
+        (fileName[len - 2u] == 'l' || fileName[len - 2u] == 'L') &&
+        (fileName[len - 1u] == 'l' || fileName[len - 1u] == 'L')) {
+        len -= 4u;
+    }
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(fileName[i]);
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<unsigned char>(c - 'A' + 'a');
+        }
+        h ^= static_cast<uint64_t>(c);
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
 static unsigned NormalizeSiteRva(uintptr_t retAddr, uintptr_t exeBase, uintptr_t dllBase, size_t dllSize)
 {
     if (dllBase != 0 && dllSize != 0 && retAddr >= dllBase && retAddr < (dllBase + dllSize)) {
@@ -321,14 +349,171 @@ static unsigned NormalizeSiteRva(uintptr_t retAddr, uintptr_t exeBase, uintptr_t
 }
 
 // 0..32767, like the CRT's rand(). site = return address RVA of caller (exe RVA, or 0x80000000 | dllRVA).
+// Callers inside loaded third-party user plugin DLLs (e.g. frontline.dll / FrontlineResources.dll)
+// route to Determinism_PluginSiteRand by normalized plugin stem + RVA so ASLR never shifts site keys
+// and third-party draws stay 100% isolated from engine t_sites / g_simDraws.
 static int SiteRand(void* returnAddress)
 {
     EnsureSelfDllBounds();
-    const unsigned site = NormalizeSiteRva(reinterpret_cast<uintptr_t>(returnAddress),
-                                           reinterpret_cast<uintptr_t>(g_exeBase),
-                                           s_selfDllBase, s_selfDllSize);
+    const uintptr_t retAddr = reinterpret_cast<uintptr_t>(returnAddress);
+    const uintptr_t exeAddr = reinterpret_cast<uintptr_t>(g_exeBase);
+    constexpr size_t kMaxExeSpanBytes = 0x04000000u; // 64 MB (> SOVIET64.exe image size)
+    const bool inSelfDll = (s_selfDllBase != 0 && s_selfDllSize != 0 &&
+                            retAddr >= s_selfDllBase && retAddr < (s_selfDllBase + s_selfDllSize));
+    const bool inExeSpan = (exeAddr != 0 && retAddr >= exeAddr && retAddr < (exeAddr + kMaxExeSpanBytes));
+    if (!inExeSpan && !inSelfDll) {
+        char plugFile[64] = {};
+        uint32_t plugRva = 0u;
+        if (PluginConflict_FindUserPluginAtAddress(returnAddress, plugFile, sizeof(plugFile), &plugRva)) {
+            return static_cast<int>(Determinism_PluginSiteRand(HashUserPluginFileStem(plugFile), plugRva) & 0x7FFFu);
+        }
+    }
+    const unsigned site = NormalizeSiteRva(retAddr, exeAddr, s_selfDllBase, s_selfDllSize);
     const DWORD tid = GetCachedThreadId();
     return SiteRandDraw(site, tid, IsSharedSimRngWindow(tid));
+}
+
+// ---------------------------------------------------------------------------
+// Isolated Per-Plugin RNG & Virtual Clocks (TSM_SERVICE_DET_SANDBOX / Co-op SDK)
+// 100% disjoint from t_sites / t_privateSites / g_simDraws / LedgerDraw.
+// ---------------------------------------------------------------------------
+
+static constexpr uint32_t kPluginSiteTableSize = 2048u;
+static constexpr uint32_t kPluginSiteTableMask = kPluginSiteTableSize - 1u;
+static constexpr uint64_t kPluginSiteEmptyKey  = 0ULL;
+static constexpr uint32_t kPluginSiteMaxLoad   = 1536u;
+static constexpr uint32_t kPluginSiteProbeLim  = 32u;
+
+struct PluginSiteSlot {
+    uint64_t key;
+    uint32_t calls;
+    uint32_t _pad;
+};
+
+struct PluginSiteTable {
+    LONG epoch = 0;
+    uint32_t count = 0;
+    uint32_t dirtyIndices[kPluginSiteMaxLoad] = {};
+    PluginSiteSlot slots[kPluginSiteTableSize] = {};
+    std::unordered_map<uint64_t, uint32_t> overflow;
+};
+
+static SRWLOCK g_sharedPluginRandLock  = SRWLOCK_INIT;
+static SRWLOCK g_privatePluginRandLock = SRWLOCK_INIT;
+static PluginSiteTable g_sharedPluginSites;
+static PluginSiteTable g_privatePluginSites;
+
+static uint32_t NextPluginSiteCall(PluginSiteTable* table, uint64_t streamKey, LONG epoch)
+{
+    if (table->epoch != epoch) {
+        for (uint32_t i = 0u; i < table->count; ++i) {
+            const uint32_t dirtyIdx = table->dirtyIndices[i];
+            table->slots[dirtyIdx].key = kPluginSiteEmptyKey;
+            table->slots[dirtyIdx].calls = 0u;
+        }
+        table->count = 0u;
+        table->overflow.clear();
+        table->epoch = epoch;
+    }
+    const uint32_t baseIdx = static_cast<uint32_t>(streamKey) & kPluginSiteTableMask;
+    for (uint32_t step = 0u; step < kPluginSiteProbeLim; ++step) {
+        const uint32_t idx = (baseIdx + step) & kPluginSiteTableMask;
+        PluginSiteSlot& slot = table->slots[idx];
+        if (slot.key == streamKey) {
+            return slot.calls++;
+        }
+        if (slot.key == kPluginSiteEmptyKey) {
+            if (table->count < kPluginSiteMaxLoad) {
+                slot.key = streamKey;
+                slot.calls = 1u;
+                table->dirtyIndices[table->count++] = idx;
+                return 0u;
+            }
+            break;
+        }
+    }
+    return table->overflow[streamKey]++;
+}
+
+uint32_t Determinism_PluginSiteRand(uint64_t pluginIdHash, uint32_t callSiteRva)
+{
+    const DWORD tid = GetCachedThreadId();
+    const bool inPrivate = (t_privateDepth != 0u) || (tid == static_cast<DWORD>(g_privateWorker));
+    const bool useShared = !inPrivate && (!g_active || IsSharedSimRngWindow(tid) || Commands_IsApplying());
+
+    uint64_t streamKey = SplitMix(pluginIdHash ^ (static_cast<uint64_t>(callSiteRva) * 0x9E3779B97F4A7C15ULL));
+    if (streamKey == kPluginSiteEmptyKey) {
+        streamKey = 0xCBF29CE484222325ULL;
+    }
+    const LONG curEpoch = InterlockedCompareExchange(&g_epoch, 0, 0);
+    uint32_t callOrdinal = 0u;
+    if (useShared) {
+        AcquireSRWLockExclusive(&g_sharedPluginRandLock);
+        callOrdinal = NextPluginSiteCall(&g_sharedPluginSites, streamKey, curEpoch);
+        ReleaseSRWLockExclusive(&g_sharedPluginRandLock);
+    } else {
+        AcquireSRWLockExclusive(&g_privatePluginRandLock);
+        callOrdinal = NextPluginSiteCall(&g_privatePluginSites, streamKey, curEpoch);
+        ReleaseSRWLockExclusive(&g_privatePluginRandLock);
+    }
+    const uint64_t mixed = SplitMix(g_seed ^ streamKey ^ (static_cast<uint64_t>(callOrdinal) * 0xD6E8FEB86659FD93ULL));
+    return static_cast<uint32_t>((mixed >> 32) ^ (mixed & 0xFFFFFFFFULL));
+}
+
+static unsigned Determinism_SandboxPluginRandU32(unsigned long long pluginIdHash, unsigned callSiteRva)
+{
+    return static_cast<unsigned>(Determinism_PluginSiteRand(static_cast<uint64_t>(pluginIdHash),
+                                                            static_cast<uint32_t>(callSiteRva)));
+}
+
+int Determinism_IsPluginSimWindowActive(void)
+{
+    if (!g_active) return 0;
+    const DWORD tid = GetCachedThreadId();
+    if (IsSharedSimRngWindow(tid)) return 1;
+    if (t_privateDepth == 0u && tid != static_cast<DWORD>(g_privateWorker) && Commands_IsApplying()) {
+        return 1;
+    }
+    return 0;
+}
+
+unsigned long long Determinism_VirtualTickMs(void)
+{
+    const unsigned long long stepCount = static_cast<unsigned long long>(g_stepCount);
+    return 1000ULL + (stepCount * 1000ULL) / 30ULL;
+}
+
+long long Determinism_VirtualQpcCounter(long long realFreq)
+{
+    const long long freq = (realFreq > 0LL) ? realFreq : 10000000LL;
+    const unsigned long long stepCount = static_cast<unsigned long long>(g_stepCount);
+    const unsigned long long wholeSec = stepCount / 30ULL;
+    const unsigned long long remSteps = stepCount % 30ULL;
+    return freq + static_cast<long long>(wholeSec) * freq +
+           (static_cast<long long>(remSteps) * freq) / 30LL;
+}
+
+long long Determinism_VirtualUnixTimeSec(void)
+{
+    const unsigned long long stepCount = static_cast<unsigned long long>(g_stepCount);
+    return 1704067200LL + static_cast<long long>(stepCount / 30ULL);
+}
+
+bool Determinism_BindSandboxToHost(const TsmHost* host)
+{
+    static const TsmDetSandboxCallbacks kSandboxCallbacks = {
+        sizeof(TsmDetSandboxCallbacks),
+        &Determinism_IsPluginSimWindowActive,
+        &Determinism_SandboxPluginRandU32,
+        &Determinism_VirtualTickMs,
+        &Determinism_VirtualQpcCounter,
+        &Determinism_VirtualUnixTimeSec,
+    };
+    if (!host || !host->consume) return false;
+    const TsmDetSandboxApi* api = static_cast<const TsmDetSandboxApi*>(
+        host->consume(TSM_SERVICE_DET_SANDBOX, TSM_DET_SANDBOX_VERSION));
+    if (!api || !api->setCallbacks) return false;
+    return api->setCallbacks(&kSandboxCallbacks) != 0;
 }
 
 typedef int (__cdecl* RandFn)(void);
@@ -1589,6 +1774,7 @@ static void HookedLoadWorld(void)
         g_stepCount = 0;
         g_postLoadInitPending = true;
         TwoStates_OnAnyWorldLoaded(true);
+        CoopPluginSync_TryLoadPostWorldLoad(g_exeBase);
         Commands_SetSession(g_sessionHost ? COMMANDS_HOST : COMMANDS_PLAYER);
         g_sessionRunning = true;
         g_sessionLoadPending = false;
@@ -1598,6 +1784,7 @@ static void HookedLoadWorld(void)
         return;
     }
     TwoStates_OnAnyWorldLoaded(false);
+    CoopPluginSync_TryLoadPostWorldLoad(g_exeBase);
     g_inLoadWorldCall = false;
     if (NativeMenu_IsHostOnNextLoad() || SaveSync_IsWaitingLobbyActive()) {
         SaveSync_EnforceWaitingLobbyHold();
@@ -2640,10 +2827,10 @@ static void* H_malloc(size_t size)
 static bool InstallLoadingScreenHooks()
 {
     if (!g_exeBase) return false;
-    if (!SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL1_RVA, kStopLoadingCall1Expect, sizeof(kStopLoadingCall1Expect)) ||
-        !SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL2_RVA, kStopLoadingCall2Expect, sizeof(kStopLoadingCall2Expect)) ||
-        !SafeBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL3_RVA, kStopLoadingCall3Expect, sizeof(kStopLoadingCall3Expect)) ||
-        !SafeBytesMatch(g_exeBase + LOADING_LOOP_TIMER_START_CALL_RVA, kLoadingLoopTimerStartCallExpect, sizeof(kLoadingLoopTimerStartCallExpect))) {
+    if (!SafeOriginalBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL1_RVA, kStopLoadingCall1Expect, sizeof(kStopLoadingCall1Expect)) ||
+        !SafeOriginalBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL2_RVA, kStopLoadingCall2Expect, sizeof(kStopLoadingCall2Expect)) ||
+        !SafeOriginalBytesMatch(g_exeBase + STOP_LOADING_SCREEN_CALL3_RVA, kStopLoadingCall3Expect, sizeof(kStopLoadingCall3Expect)) ||
+        !SafeOriginalBytesMatch(g_exeBase + LOADING_LOOP_TIMER_START_CALL_RVA, kLoadingLoopTimerStartCallExpect, sizeof(kLoadingLoopTimerStartCallExpect))) {
         return false;
     }
     if (!g_loadingQuiescedEvent) g_loadingQuiescedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -2834,6 +3021,8 @@ void Determinism_Restart()
 {
     Determinism_InvalidateFillingEventCache();
     InterlockedIncrement(&g_epoch);
+    const bool isCoop = g_sessionArmed || g_sessionLoadPending || g_sessionRunning || SaveSync_IsLockstepSession();
+    CoopPluginSync_NotifySessionReset(static_cast<uint64_t>(g_seed), isCoop, TwoStates_GetMode());
 }
 unsigned long long Determinism_StepCount() { return g_stepCount; }
 
@@ -2992,6 +3181,7 @@ static void CompareRuns()
         if (a.hashVehicles != b.hashVehicles) strcat_s(parts, "vehicles ");
         if (a.hashCitizens != b.hashCitizens) strcat_s(parts, "citizens ");
         if (a.hashSpace != b.hashSpace) strcat_s(parts, "space ");
+        if (a.hashPlugins != b.hashPlugins) strcat_s(parts, "plugins ");
         SetProbeStatus("DIFFERENT from step %llu (sample %d/%d): %s- draws %llu/%llu, vehicles %d/%d, citizens %d/%d, "
                        "storage %.1f/%.1f", g_samples[0][i].step, i + 1, n, parts, pa.draws, pb.draws, a.vehicles,
                        b.vehicles, a.citizens, b.citizens, a.storageTotal, b.storageTotal);

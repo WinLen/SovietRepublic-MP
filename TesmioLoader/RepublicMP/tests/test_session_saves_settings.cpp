@@ -26,27 +26,6 @@
 //         Pack Modes, Download Consent/Stall/Throttle, and Offline Refusal
 // ---------------------------------------------------------------------------
 
-static std::vector<BYTE> MakeV1209WorkshopItem(uint64_t id, int itemType, bool isSubscribed,
-                                               bool isDisabled, const wchar_t* titleW, int32_t visibility = 2)
-{
-    std::vector<BYTE> item(0x4900, 0);
-    *(uint8_t*)(item.data() + ITEM_IS_SUBSCRIBED_OFF) = isSubscribed ? 1u : 0u;
-    *(uint8_t*)(item.data() + ITEM_IS_DISABLED_OFF)   = isDisabled ? 1u : 0u;
-    *(int32_t*)(item.data() + ITEM_TYPE_OFF)          = itemType;
-    *(int32_t*)(item.data() + ITEM_VISIBILITY_OFF)    = visibility;
-    if (titleW) {
-        wcsncpy_s((wchar_t*)(item.data() + ITEM_NAME_OFF), 256, titleW, _TRUNCATE);
-    }
-    *(uint64_t*)(item.data() + ITEM_ID_QWORD_OFF) = id;
-    _snprintf_s((char*)(item.data() + ITEM_FOLDER_STR_OFF), 0x400, _TRUNCATE,
-                "%s/%llu", isSubscribed ? "workshop_subscribed" : "workshop_wip",
-                (unsigned long long)id);
-    _snprintf_s((char*)(item.data() + ITEM_PREVIEW_STR_OFF), 0x400, _TRUNCATE,
-                "%s/%llu/previewimage.png", isSubscribed ? "workshop_subscribed" : "workshop_wip",
-                (unsigned long long)id);
-    return item;
-}
-
 static bool SubTest_ModSync_HeaderBinThreeSectionsAndConfig()
 {
     // 1. Legacy 0-count header.bin fallback (synthetic buffer with 0x80 records after 0x260)
@@ -466,7 +445,7 @@ static bool SubTest_ModSync_LoopbackVanillaTelemetryAndRestartGate()
         struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
         struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
 #pragma pack(pop)
-        memcpy(hdr.magic, "RPMPMOD3", 8);
+        memcpy(hdr.magic, "RPMPMOD4", 8);
         hdr.packMode = (uint32_t)MOD_PACK_VANILLA_ONLY;
         if (NetworkSendExact(srv, &hdr, sizeof(hdr))) {
             (void)NetworkRecvExact(srv, &resp, sizeof(resp));
@@ -491,7 +470,7 @@ static bool SubTest_ModSync_LoopbackVanillaTelemetryAndRestartGate()
         struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
         struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
 #pragma pack(pop)
-        memcpy(hdr.magic, "RPMPMOD3", 8);
+        memcpy(hdr.magic, "RPMPMOD4", 8);
         if (NetworkSendExact(srv, &hdr, sizeof(hdr)) && NetworkRecvExact(srv, &resp, sizeof(resp))) {
             restartRespStatus = resp.status;
         }
@@ -958,7 +937,7 @@ static bool SubTest_ModSync_WireEntryNonNulTitle64OverLoopback()
         struct RawMod { uint64_t id; uint8_t isWip; uint8_t itemType; char title[64]; } m = {};
         struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
 #pragma pack(pop)
-        memcpy(hdr.magic, "RPMPMOD3", 8);
+        memcpy(hdr.magic, "RPMPMOD4", 8);
         hdr.packMode = (uint32_t)MOD_PACK_HOST_ONLY;
         hdr.modCount = 1;
         m.id = 2900000099ULL;
@@ -4974,7 +4953,7 @@ static bool SubTest_V1823_ModSyncImmediateDlcMaskAndLoadClear()
         struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
         struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
 #pragma pack(pop)
-        memcpy(hdr.magic, "RPMPMOD3", 8);
+        memcpy(hdr.magic, "RPMPMOD4", 8);
         hdr.packMode = static_cast<uint32_t>(MOD_PACK_VANILLA_ONLY);
         if (NetworkSendExact(srv, &hdr, sizeof(hdr))) {
             (void)NetworkRecvExact(srv, &resp, sizeof(resp));

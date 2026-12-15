@@ -49,10 +49,13 @@ void BrushTools_ReleaseBorrowedExcavators();
 // Test helper to mock time for rate limiting verification (0 = use real GetTickCount64).
 void BrushTools_SetTestTimeMs(unsigned long long t);
 
-// Smoke testbed helpers: submit deterministic single-sample terrain brush strokes (modes 0..4).
+// Smoke testbed helpers: submit deterministic single-sample terrain/tree brush strokes.
 bool BrushTools_SubmitSmokeTerrainStroke(int mode, const float pos[3], float radius,
                                          float targetHeight, unsigned char payFlags);
 bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3]);
+bool BrushTools_SubmitSmokeTreePlant(const float pos[3], float brushSize = 4.0f,
+                                     const char* preferredToolName = nullptr);
+bool BrushTools_SubmitSmokeTreeDemolish(const float pos[3], float radius = 15.0f);
 
 // Populates the 16-byte GAME_TIMER_RVA payload with deterministic fixed FPS (used by PowerTime).
 void BrushTools_FillFixedTimer(unsigned char timerBytes[16], float fixedFps);

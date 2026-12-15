@@ -1597,6 +1597,45 @@ static void DrawSidebarActiveCoopStatus(SessionState st, float leftX, float& cur
             currentY += textStep;
         }
     }
+
+    int nonSdkDlls = 0;
+    uint32_t dllRiskFlags = 0u;
+    const int totalThirdPartyDlls = ModSync_GetActiveThirdPartyPluginCount(&nonSdkDlls, &dllRiskFlags);
+    if (totalThirdPartyDlls > 0) {
+        wchar_t dllLine[112] = {};
+        if (nonSdkDlls > 0) {
+            _snwprintf_s(dllLine, _TRUNCATE,
+                         TrW(L"DLL-моды: %d (без SDK: %d%s)", L"DLL Mods: %d (no SDK: %d%s)"),
+                         totalThirdPartyDlls, nonSdkDlls,
+                         dllRiskFlags != 0u ? TrW(L", риск", L", risk") : L"");
+            const char* desync = LockstepNet_Desync();
+            const unsigned int col = (desync && desync[0]) ? 0xFF881818 : 0xFF995500;
+            DrawSidebarText(leftX, currentY, col, false, dllLine);
+        } else {
+            _snwprintf_s(dllLine, _TRUNCATE,
+                         TrW(L"DLL-моды Co-op SDK: %d", L"Co-op SDK DLLs: %d"),
+                         totalThirdPartyDlls);
+            DrawSidebarText(leftX, currentY, 0xFF155518, false, dllLine);
+        }
+        currentY += textStep;
+    }
+}
+
+static void ExecuteUiNonSdkDllQuarantine(SessionState st)
+{
+    const int quarantined = ModSync_QuarantineNonSdkSessionPlugins();
+    if (quarantined > 0) {
+        char msg[224] = {};
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    Tr("Отключено сторонних DLL без Co-op SDK на эту сессию: %d",
+                       "Quarantined %d non-SDK third-party DLL plugin(s) for this session"),
+                    quarantined);
+        TwoStates_AddToast(msg, 1);
+        const char* desync = LockstepNet_Desync();
+        if (st == SESSION_HOST_IN_GAME && desync && desync[0]) {
+            SaveSync_RequestResync();
+        }
+    }
 }
 
 static void DrawSidebarCopyAdapterButton(BYTE* menuObj, const wchar_t* label, const char* copyText,
@@ -1723,6 +1762,20 @@ static void DrawSidebarActiveCoopSection(BYTE* menuObj, SessionState st, float l
                                   TrW(L"Синхронизировать мир", L"Re-sync World"),
                                   "editor/mp_icon_sync.png")) {
                 SaveSync_RequestResync();
+            }
+            currentY += btnStep;
+        }
+
+        int nonSdkDlls = 0;
+        (void)ModSync_GetActiveThirdPartyPluginCount(&nonSdkDlls, nullptr);
+        if (nonSdkDlls > 0) {
+            wchar_t qLabel[96] = {};
+            _snwprintf_s(qLabel, _TRUNCATE,
+                         TrW(L"Карантин DLL без SDK (%d)", L"Quarantine DLLs (%d)"),
+                         nonSdkDlls);
+            if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF883315,
+                                  qLabel, "editor/mp_icon_sync.png")) {
+                ExecuteUiNonSdkDllQuarantine(st);
             }
             currentY += btnStep;
         }
@@ -2362,14 +2415,14 @@ static bool EnsureConflictBannerCacheAndLog()
     return true;
 }
 
-static void DrawPluginConflictBanner(ImVec2 displaySize)
-{
-    if (!EnsureConflictBannerCacheAndLog()) return;
+static bool g_dllQuarantineBannerDismissed = false;
 
-    const bool critical = g_conflictBannerCache.critical;
+static bool BeginTopSovietAlertBanner(const char* windowId, ImVec2 displaySize, bool critical, float* outMaxW)
+{
     const float maxW = (displaySize.x > 460.0f)
         ? ((displaySize.x - 40.0f < 780.0f) ? (displaySize.x - 40.0f) : 780.0f)
         : 420.0f;
+    if (outMaxW) *outMaxW = maxW;
 
     ImGui::SetNextWindowPos(ImVec2(displaySize.x * 0.5f, 18.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
     ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f, 0.0f), ImVec2(maxW, 340.0f));
@@ -2385,11 +2438,30 @@ static void DrawPluginConflictBanner(ImVec2 displaySize)
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
 
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-                             ImGuiWindowFlags_NoNav;
-    if (ImGui::Begin("##RepublicMP_ConflictBanner", nullptr, flags)) {
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoNav;
+    return ImGui::Begin(windowId, nullptr, flags);
+}
+
+static void EndTopSovietAlertBanner()
+{
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+        g_overlayHovered = true;
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(4);
+}
+
+static void DrawPluginConflictBanner(ImVec2 displaySize)
+{
+    if (!EnsureConflictBannerCacheAndLog()) return;
+
+    const bool critical = g_conflictBannerCache.critical;
+    float maxW = 420.0f;
+    if (BeginTopSovietAlertBanner("##RepublicMP_ConflictBanner", displaySize, critical, &maxW)) {
         ImGui::TextColored(critical ? ImVec4(1.0f, 0.45f, 0.40f, 1.0f)
                                     : ImVec4(0.98f, 0.82f, 0.35f, 1.0f),
                            "%s", g_conflictBannerCache.title.c_str());
@@ -2414,13 +2486,48 @@ static void DrawPluginConflictBanner(ImVec2 displaySize)
             DiagLog_Printf("CONFLICT", "Banner action=dismiss count=%zu",
                            g_conflictBannerCache.entryCount);
         }
-        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
-            g_overlayHovered = true;
+    }
+    EndTopSovietAlertBanner();
+}
+
+static void DrawNonSdkDllDesyncBanner(ImVec2 displaySize, SessionState st)
+{
+    if (g_dllQuarantineBannerDismissed) return;
+    const char* desync = LockstepNet_Desync();
+    if (!desync || !desync[0]) return;
+
+    int nonSdkDlls = 0;
+    uint32_t riskFlags = 0u;
+    (void)ModSync_GetActiveThirdPartyPluginCount(&nonSdkDlls, &riskFlags);
+    if (nonSdkDlls <= 0) return;
+
+    float maxW = 420.0f;
+    if (BeginTopSovietAlertBanner("##RepublicMP_DllQuarantineBanner", displaySize, true, &maxW)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "%s",
+                           Tr("РАССИНХРОН ПРИ АКТИВНЫХ СТОРОННИХ DLL БЕЗ CO-OP SDK",
+                              "DESYNC DETECTED WITH NON-SDK THIRD-PARTY DLL PLUGINS"));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + maxW - 28.0f);
+        ImGui::TextColored(ImVec4(0.92f, 0.89f, 0.84f, 1.0f),
+                           Tr("Активно %d сторонних DLL без Co-op SDK (флаги риска: 0x%X). "
+                              "Вы можете отключить их только на текущую кооп-сессию в 1 клик (файлы игрока сохранятся).",
+                              "%d active third-party DLL plugin(s) do not use the Co-op SDK (risk flags: 0x%X). "
+                              "You can quarantine them for this session in 1 click without modifying files on disk."),
+                           nonSdkDlls, riskFlags);
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+
+        const char* btnLabel = (st == SESSION_HOST_IN_GAME)
+            ? Tr("Карантин DLL без SDK и ресинк", "Quarantine Non-SDK DLLs & Resync")
+            : Tr("Карантин DLL без SDK на сессию", "Quarantine Non-SDK DLLs for Session");
+        if (ImGui::SmallButton(btnLabel)) {
+            ExecuteUiNonSdkDllQuarantine(st);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(Tr("Скрыть", "Dismiss"))) {
+            g_dllQuarantineBannerDismissed = true;
         }
     }
-    ImGui::End();
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(4);
+    EndTopSovietAlertBanner();
 }
 
 static void ShowStartupConflictToastOnce()
@@ -2522,6 +2629,13 @@ void NativeMenu_DrawOverlay(void)
 
     if (!worldLoaded && screenId == 1 && PluginConflict_HasConflicts() && !g_conflictBannerDismissed) {
         DrawPluginConflictBanner(displaySize);
+    }
+
+    const SessionState sessionSt = SaveSync_GetState();
+    if (sessionSt == SESSION_IDLE) {
+        g_dllQuarantineBannerDismissed = false;
+    } else if (worldLoaded && (sessionSt == SESSION_HOST_IN_GAME || sessionSt == SESSION_CLIENT_IN_GAME)) {
+        DrawNonSdkDllDesyncBanner(displaySize, sessionSt);
     }
 
     if (g_showManualJoinModal) {

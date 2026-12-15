@@ -102,6 +102,9 @@
     <ClCompile Include="session\settings_sync.cpp">
       <Filter>session</Filter>
     </ClCompile>
+    <ClCompile Include="session\achievements.cpp">
+      <Filter>session</Filter>
+    </ClCompile>
     <ClCompile Include="determinism\state_hash.cpp">
       <Filter>determinism</Filter>
     </ClCompile>
@@ -133,6 +136,9 @@
       <Filter>transport</Filter>
     </ClCompile>
     <ClCompile Include="session\save_sync.cpp">
+      <Filter>session</Filter>
+    </ClCompile>
+    <ClCompile Include="session\coop_plugin_sync.cpp">
       <Filter>session</Filter>
     </ClCompile>
     <ClCompile Include="session\two_states\two_states_core.cpp">
@@ -353,6 +359,9 @@
     <ClInclude Include="session\settings_sync.h">
       <Filter>session</Filter>
     </ClInclude>
+    <ClInclude Include="session\achievements.h">
+      <Filter>session</Filter>
+    </ClInclude>
     <ClInclude Include="session\sync_check.h">
       <Filter>session</Filter>
     </ClInclude>
@@ -375,6 +384,9 @@
       <Filter>transport</Filter>
     </ClInclude>
     <ClInclude Include="session\save_sync.h">
+      <Filter>session</Filter>
+    </ClInclude>
+    <ClInclude Include="session\coop_plugin_sync.h">
       <Filter>session</Filter>
     </ClInclude>
     <ClInclude Include="session\two_states\two_states_internal.h">

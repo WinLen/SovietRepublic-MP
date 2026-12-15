@@ -82,3 +82,24 @@ bool SmokeProbe_SampleTerrainGrid(float centerX, float centerZ, float stepMeters
 float SmokeProbe_ComputeTerrainGridMaxDelta(const SmokeTerrainGridSample& before,
                                             const SmokeTerrainGridSample& after,
                                             int* outChangedPoints = nullptr);
+
+struct SmokeFrontlineCatalogSnapshot {
+    int resDllLoaded;
+    int flDllLoaded;
+    int totalResources;
+    int flResourcesFound;
+    int minFlResourceIdx;
+    int flResourcesPriced;
+    int defenceMenuCount;
+    int factoryMenuCount;
+    int flVehTypeCount;
+    int flVehAllowedCount;
+    int liveFlBldCount;
+    int liveFlVehCount;
+    int sessionIniPriceReport;
+};
+
+bool SmokeProbe_InspectFrontlineCatalog(SmokeFrontlineCatalogSnapshot* outSnap);
+bool SmokeProbe_SubmitFrontlineVehiclePurchase(int stateOwner, const float* preferredDepotPos,
+                                               unsigned* outTypeIdx, char* outScript, size_t outScriptCap,
+                                               double* outPriceRub, char* outDiag, size_t outDiagCap);

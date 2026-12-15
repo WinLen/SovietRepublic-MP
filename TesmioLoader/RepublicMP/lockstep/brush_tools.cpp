@@ -23,8 +23,8 @@ typedef unsigned __int64 U64;
 #define PRESS_RVA 0xA9EF51
 #define INPUT_RVA 0xA9EC50      // C3D_INPUT
 #define SELECTED_OFFSET 0xD4C8
-#define MENU_OFFSET 0xD320      // the build menu's records: begin, end
-#define MENU_STRIDE 0x2D0       // name at +0
+#define MENU_OFFSET WORLD_BUILD_MENU_BEGIN_OFFSET // the build menu's records: begin, end
+#define MENU_STRIDE BUILD_MENU_RECORD_STRIDE      // name at +0
 #define NAME_BYTES 32
 static const unsigned kMenus[3] = { 0xFEC, 0xFEE, 0xFF3 };
 
@@ -37,7 +37,7 @@ static const unsigned kMenus[3] = { 0xFEC, 0xFEE, 0xFF3 };
 #define SETTING338_OFFSET 0xD3D8
 #define TARGET_OFFSET 0xD4F8    // the level height
 #define TIMERS_OFFSET 0xD4FC    // ten sound timers
-#define TREE_OFFSET 0x117F8     // the tree tool's accumulator
+#define TREE_OFFSET WORLD_TREE_BRUSH_ACCUM_OFFSET // the tree tool's accumulator
 
 #define KINDS 4
 #define TREE_KIND 3
@@ -459,16 +459,31 @@ struct Stroke {
     int kind, mode, record;
     float target;
 };
+struct DeferredStepClick {
+    bool hasSnapshot;
+    float cursor[3];
+    float brush;
+    U64 selectedRecord;
+};
+// Per clicking PC: the stroke the replays are on and the state they left.
+struct StrokeIn {
+    unsigned origin, serial, next;
+    BrushState state;
+};
 static Stroke g_stroke = {};
+static StrokeIn g_in[4] = {};
 static unsigned g_serials = 0;
 static ULONGLONG g_lastSampleTime = 0;
 static float g_lastSamplePos[2] = { -1e9f, -1e9f };
 static ULONGLONG g_testCurrentTimeMs = 0;
 static bool g_deferredStepPress[KINDS] = {};
+static DeferredStepClick g_deferredStepClick[KINDS] = {};
 
 void BrushTools_ResetStepPressForTest()
 {
     memset(g_deferredStepPress, 0, sizeof(g_deferredStepPress));
+    memset(g_deferredStepClick, 0, sizeof(g_deferredStepClick));
+    memset(g_in, 0, sizeof(g_in));
     g_stroke = {};
     g_lastSampleTime = 0;
     g_lastSamplePos[0] = -1e9f;
@@ -522,25 +537,65 @@ static ULONGLONG BrushCurrentTimeMs()
     return g_testCurrentTimeMs != 0 ? g_testCurrentTimeMs : GetTickCount64();
 }
 
-static bool BrushShouldThrottle(bool first, BYTE keptPress, const BrushMsg& m, ULONGLONG nowMs)
+static float ComputeTreeBrushWorldRadius(float brushUi)
 {
-    if (first || keptPress) return false;
-    float dx = m.sample.cursor[0] - g_lastSamplePos[0];
-    float dz = m.sample.cursor[2] - g_lastSamplePos[1];
-    float distSq = dx * dx + dz * dz;
-    bool timeGate = (nowMs >= g_lastSampleTime && (nowMs - g_lastSampleTime >= 33));
-    bool spaceGate = (distSq >= 0.25f);
-    return !timeGate || (!spaceGate && (nowMs - g_lastSampleTime < 100));
+    const float t = (brushUi - 1.0f) * 0.125f;
+    const float r = t * t * 50.0f + 1.0f;
+    return (isfinite(r) && r >= 1.0f) ? r : 1.0f;
 }
 
-static bool Sample(int kind, U64 world, int mode, BrushMsg& m, BYTE down, BYTE press)
+static float ComputeRealtimeBrushSampleFps(ULONGLONG prevMs, ULONGLONG nowMs)
+{
+    if (prevMs == 0 || nowMs <= prevMs) return 30.0f;
+    ULONGLONG dtMs = nowMs - prevMs;
+    if (dtMs < 16ULL) dtMs = 16ULL;
+    if (dtMs > 200ULL) dtMs = 200ULL;
+    return 1000.0f / (float)dtMs;
+}
+
+static bool BrushShouldThrottle(int kind, bool first, BYTE keptPress, const BrushMsg& m, ULONGLONG nowMs)
+{
+    if (first || keptPress) return false;
+    if (nowMs < g_lastSampleTime) return true;
+    const ULONGLONG elapsedMs = nowMs - g_lastSampleTime;
+    if (kind == TREE_KIND) {
+        // 0x317A50 plants on continuation frames every 65ms (including stationary hold to fill forest density).
+        return elapsedMs < 66ULL;
+    }
+    const float dx = m.sample.cursor[0] - g_lastSamplePos[0];
+    const float dz = m.sample.cursor[2] - g_lastSamplePos[1];
+    const bool spaceGate = (dx * dx + dz * dz >= 0.25f);
+    const ULONGLONG moveGateMs = (kind == 1) ? 55ULL : 33ULL;
+    return elapsedMs < moveGateMs || (!spaceGate && elapsedMs < 100ULL);
+}
+
+static void CaptureDeferredStepClick(int kind, const BYTE* w)
+{
+    if (kind < 0 || kind >= KINDS || !w) return;
+    DeferredStepClick& snap = g_deferredStepClick[kind];
+    snap.hasSnapshot = SafeMemcpyPod(snap.cursor, w + CURSOR_OFFSET, 12) &&
+                       SafeReadPod(w + BRUSH_OFFSET, &snap.brush) &&
+                       SafeReadPod(w + SELECTED_OFFSET, &snap.selectedRecord) &&
+                       snap.selectedRecord != 0;
+}
+
+static bool Sample(int kind, U64 world, int mode, BrushMsg& m, BYTE down, BYTE press,
+                   const DeferredStepClick* releasedTapSnap)
 {
     BYTE* w = (BYTE*)world;
     memset(&m, 0, sizeof(m));
     __try {
-        m.record = RecordPlace(*(U64*)(w + SELECTED_OFFSET), m.name);
+        U64 selectedRec = *(U64*)(w + SELECTED_OFFSET);
+        if (!selectedRec && releasedTapSnap && releasedTapSnap->hasSnapshot) {
+            selectedRec = releasedTapSnap->selectedRecord;
+        }
+        m.record = RecordPlace(selectedRec, m.name);
         if (m.record < 0) return false;
         ReadSample(w, m.sample);
+        if (down == 0 && releasedTapSnap && releasedTapSnap->hasSnapshot) {
+            memcpy(m.sample.cursor, releasedTapSnap->cursor, 12);
+            m.sample.brush = releasedTapSnap->brush;
+        }
         m.sample.pad[0] = (unsigned char)(BRUSH_PAD_VALID |
                                           (*(int*)(w + 0xB20) != 0 ? BRUSH_PAD_AUTOPAY_RUB : 0u) |
                                           (*(int*)(w + 0xB24) != 0 ? BRUSH_PAD_AUTOPAY_USD : 0u) |
@@ -558,7 +613,6 @@ static bool Sample(int kind, U64 world, int mode, BrushMsg& m, BYTE down, BYTE p
             m.sample.press = press ? 1 : 0; // the tree tool reads the byte itself
         }
         (void)mode;
-        (void)down;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -586,6 +640,70 @@ static U64 MaskAndInvokeBrushTool(ToolFn tool, U64 world, U64 a2, BYTE* down, BY
     return r;
 }
 
+static bool CheckBrushTerritoryAllowed(int kind, const float cursor[3])
+{
+    if (kind == 1) {
+        return TwoStates_CheckDemolishAllowed(cursor[0], cursor[2],
+                                              Tr("снос деревьев/объектов", "tree/object clearing"));
+    }
+    return TwoStates_CheckBuildAllowed(cursor[0], cursor[2],
+                                       Tr("изменение рельефа/деревьев", "terraforming/planting trees"));
+}
+
+static void PrimeSampleTimingAndTrigger(int kind, bool first, BYTE effectivePress,
+                                        ULONGLONG prevTimeMs, ULONGLONG nowMs, BrushMsg& m)
+{
+    if (kind == TREE_KIND) {
+        if (first || effectivePress) {
+            m.sample.press = 1;
+        } else {
+            BrushTools_FillFixedTimer(m.sample.timer, ComputeRealtimeBrushSampleFps(prevTimeMs, nowMs));
+        }
+    } else if (kind == 1) {
+        if (first || effectivePress) {
+            // 0x3CCFE0 ignores PRESS_RVA and requires held + PowerTime > 0.05f before firing 0x3CD180.
+            m.sample.state.held = 0.055f;
+        } else {
+            BrushTools_FillFixedTimer(m.sample.timer, ComputeRealtimeBrushSampleFps(prevTimeMs, nowMs));
+        }
+    }
+}
+
+static bool TryHandleLobbyOrStepBrushGate(int kind, ToolFn tool, U64 world, U64 a2,
+                                          BYTE* down, BYTE* press, bool acting, bool menus,
+                                          bool sameActiveStroke, U64* outRet)
+{
+    BYTE* w = (BYTE*)world;
+    if (acting && !menus &&
+        (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
+        ClearActiveLocalStroke();
+        g_deferredStepPress[kind] = false;
+        g_deferredStepClick[kind] = {};
+        SaveSync_NotifyWaitingLobbyActionBlocked();
+        *outRet = MaskAndInvokeBrushTool(tool, world, a2, down, press, false);
+        return true;
+    }
+    if (!Commands_Capturing()) {
+        g_deferredStepPress[kind] = false;
+        g_deferredStepClick[kind] = {};
+        return false;
+    }
+    if (!Commands_IsApplying() && !Commands_TakeLocal()) {
+        // Simulation step frame: never let local input mutate world state (saplings/terrain) outside lockstep.
+        if ((acting || g_deferredStepPress[kind]) && !menus && BrushTools_Ready(kind)) {
+            if (*press) {
+                g_deferredStepPress[kind] = true;
+                CaptureDeferredStepClick(kind, w);
+            }
+            *outRet = MaskAndInvokeBrushTool(tool, world, a2, down, press, sameActiveStroke && !*press);
+        } else {
+            *outRet = tool(world, a2);
+        }
+        return true;
+    }
+    return false;
+}
+
 static U64 Run(int kind, U64 world, U64 a2)
 {
     ToolFn tool = (ToolFn)(g_exeBase + kRoutines[kind]);
@@ -594,27 +712,20 @@ static U64 Run(int kind, U64 world, U64 a2)
     BYTE* press = g_exeBase + PRESS_RVA;
     const int mode = kind == 0 ? (int)(unsigned)a2 : 0;
     const bool sameActiveStroke = g_stroke.active && g_stroke.kind == kind && g_stroke.mode == mode;
-    bool menus = w[kMenus[0]] || w[kMenus[1]] || w[kMenus[2]];
-    bool acting = *down || (kind == TREE_KIND && *press);
-    if (acting && !menus &&
-        (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded()))) {
-        ClearActiveLocalStroke();
-        g_deferredStepPress[kind] = false;
-        SaveSync_NotifyWaitingLobbyActionBlocked();
-        return MaskAndInvokeBrushTool(tool, world, a2, down, press, false);
+    const bool menus = w[kMenus[0]] || w[kMenus[1]] || w[kMenus[2]];
+    const bool acting = *down || ((kind == TREE_KIND || kind == 1) && *press);
+
+    U64 gatedRet = 0;
+    if (TryHandleLobbyOrStepBrushGate(kind, tool, world, a2, down, press, acting, menus, sameActiveStroke, &gatedRet)) {
+        return gatedRet;
     }
-    if (!Commands_Capturing()) {
-        g_deferredStepPress[kind] = false;
-    } else if (!Commands_IsApplying() && !Commands_TakeLocal()) {
-        // Simulation step frame: never let local input mutate world state (saplings/terrain) outside lockstep.
-        if ((acting || g_deferredStepPress[kind]) && !menus && BrushTools_Ready(kind)) {
-            if (*press) g_deferredStepPress[kind] = true;
-            return MaskAndInvokeBrushTool(tool, world, a2, down, press, sameActiveStroke && !*press);
-        }
-        return tool(world, a2);
-    }
+
     const bool deferredPress = !menus && g_deferredStepPress[kind];
-    if (!menus) g_deferredStepPress[kind] = false;
+    const DeferredStepClick latchedTap = deferredPress ? g_deferredStepClick[kind] : DeferredStepClick{};
+    if (!menus) {
+        g_deferredStepPress[kind] = false;
+        g_deferredStepClick[kind] = {};
+    }
     const bool effectiveActing = acting || deferredPress;
     if (!effectiveActing || menus || !Commands_TakeLocal() || !BrushTools_Ready(kind)) {
         if (!effectiveActing) {
@@ -628,34 +739,31 @@ static U64 Run(int kind, U64 world, U64 a2)
         *(float*)(w + TARGET_OFFSET) = g_stroke.target;
     }
     BrushMsg m;
-    bool ok = Sample(kind, world, mode, m, *down, effectivePress);
-    // Another tool or mode: a new stroke.
+    bool ok = Sample(kind, world, mode, m, *down, effectivePress, deferredPress ? &latchedTap : nullptr);
     const bool keepLockedTarget = ok && continuingStroke && g_stroke.record == m.record;
-    // This PC: the tool with the button hidden (the brush preview; nothing is edited).
     U64 r = MaskAndInvokeBrushTool(tool, world, a2, down, press, keepLockedTarget);
     if (!ok) {
         Logf("republicmp  BRUSH: the selected tool is not a build menu record - nothing is done");
         return r;
     }
-    if (!TwoStates_CheckBuildAllowed(m.sample.cursor[0], m.sample.cursor[2], Tr("изменение рельефа/деревьев", "terraforming/planting trees"))) {
+    if (!CheckBrushTerritoryAllowed(kind, m.sample.cursor)) {
         ClearActiveLocalStroke();
         return r;
     }
     if (g_stroke.active && (g_stroke.kind != kind || g_stroke.mode != mode || g_stroke.record != m.record)) {
         g_stroke.active = false;
     }
-    bool first = !g_stroke.active;
-    // The level height: taken at the stroke's press (the hidden run computed it from the cursor), then kept
-    // even across throttled frames and step frames where 0x3C7AD0(*down == 0) would overwrite +0xD4F8.
+    const bool first = !g_stroke.active;
     if (first || effectivePress) {
         g_stroke.target = *(float*)(w + TARGET_OFFSET);
     }
     *(float*)(w + TARGET_OFFSET) = g_stroke.target;
     m.sample.target = g_stroke.target;
-    ULONGLONG nowMs = BrushCurrentTimeMs();
-    if (BrushShouldThrottle(first, effectivePress, m, nowMs)) {
+    const ULONGLONG nowMs = BrushCurrentTimeMs();
+    if (BrushShouldThrottle(kind, first, effectivePress, m, nowMs)) {
         return r;
     }
+    PrimeSampleTimingAndTrigger(kind, first, effectivePress, g_lastSampleTime, nowMs, m);
     if (first) {
         g_stroke.active = true;
         g_stroke.serial = ++g_serials;
@@ -684,13 +792,6 @@ U64 BrushTools_Tree(U64 world, U64 a2) { return Run(3, world, a2); }
 // ---------------------------------------------------------------------------
 // Every PC, at the boundary
 // ---------------------------------------------------------------------------
-
-// Per clicking PC: the stroke the replays are on and the state they left.
-struct StrokeIn {
-    unsigned origin, serial, next;
-    BrushState state;
-};
-static StrokeIn g_in[4];
 
 static StrokeIn& InFor(unsigned origin)
 {
@@ -775,6 +876,8 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
         __try {
             if (canClear) {
                 ((ClearTreesFn)(g_exeBase + CLEAR_GROUND_OBJECTS_RVA))(world, m.sample.cursor, m.sample.brush, 0);
+                (void)SimPatches_PruneSaplingsInRadius((BYTE*)world, m.sample.cursor, m.sample.brush);
+                (void)SimPatches_RefreshFoliageGridTrees((BYTE*)world, m.sample.cursor, m.sample.brush);
             }
             if (canPaint) {
                 ((PaintGroundFn)(g_exeBase + PAINT_GROUND_RVA))(world, m.sample.cursor, 2, 0.0f,
@@ -800,13 +903,21 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
     StrokeIn& in = InFor(m.origin);
     bool sameStroke = m.sequence > 0 && in.serial == m.serial;
     bool chained = sameStroke && in.next == m.sequence;
-    BrushState state = (chained || (sameStroke && in.state.held > 0.0f)) ? in.state : m.sample.state;
+    BrushState state = (chained || (sameStroke && (in.state.held > 0.0f || m.kind == TREE_KIND)))
+                           ? in.state
+                           : m.sample.state;
     bool ok = Replay(m, record, state);
     in.serial = m.serial;
     in.next = m.sequence + 1;
     in.state = state;
     if (ok && m.kind == TREE_KIND) {
-        (void)SimPatches_StartQueuedSaplings((__int64)World());
+        BYTE* w = World();
+        (void)SimPatches_StartQueuedSaplings((__int64)w);
+        (void)SimPatches_RefreshFoliageGridTrees(w, m.sample.cursor, ComputeTreeBrushWorldRadius(m.sample.brush));
+    } else if (ok && m.kind == 1) {
+        BYTE* w = World();
+        (void)SimPatches_PruneSaplingsInRadius(w, m.sample.cursor, 15.0f);
+        (void)SimPatches_RefreshFoliageGridTrees(w, m.sample.cursor, 15.0f);
     }
     if (!ok) Logf("republicmp  BRUSH: %s (%s) faulted", kKindText[m.kind], m.name);
     return ok;
@@ -889,4 +1000,153 @@ bool BrushTools_SubmitSmokeTerrainLevel(const float pos[3])
     return BrushTools_SubmitSmokeTerrainStroke(
         0, pos, 10.0f, pos[1] + 2.5f,
         (unsigned char)(BRUSH_PAD_AUTOPAY_RUB | BRUSH_PAD_FREE_LANDSCAPE));
+}
+
+static int ReadCurrentMapBiomeIndex()
+{
+    if (!g_exeBase) return -1;
+    uintptr_t engine = 0;
+    if (!SafeReadPod(g_exeBase + 0x9DDC88u, &engine) || !IsPointerLikeX64(engine)) return -1;
+    uintptr_t terrain = 0;
+    if (!SafeReadPod((const void*)(engine + 0xF78u), &terrain) || !IsPointerLikeX64(terrain)) return -1;
+    int biomeIdx = -1;
+    if (!SafeReadPod((const void*)(terrain + C3D_TERRAIN_BIOME_INDEX_OFFSET), &biomeIdx)) return -1;
+    return (biomeIdx >= 0 && biomeIdx < 8) ? biomeIdx : -1;
+}
+
+static bool IsCandidateTreeMenuRecord(const BYTE* rec, int biomeIdx)
+{
+    if (!rec) return false;
+    char nameBuf[NAME_BYTES] = {};
+    if (!SafeMemcpyPod(nameBuf, rec, NAME_BYTES - 1)) return false;
+    if (!nameBuf[0]) return false;
+    const bool isTree = Commands_HasBuildMenuTreeSpeciesForTest(rec) || Commands_IsTreeToolForTest(nameBuf);
+    if (!isTree) return false;
+    if (biomeIdx >= 0 && biomeIdx < 8) {
+        uint8_t allowFlag = 0;
+        if (!SafeReadPod(rec + BUILD_MENU_BIOME_FLAGS_OFF + (size_t)biomeIdx, &allowFlag) || allowFlag == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool SelectSmokeTreeRecord(const BYTE* world, const char* preferredToolName, int* outIdx, char outName[NAME_BYTES])
+{
+    if (!world || !outIdx || !outName) return false;
+    *outIdx = -1;
+    outName[0] = '\0';
+    U64 beg = 0, end = 0;
+    if (!SafeReadPod(world + MENU_OFFSET, &beg) || !SafeReadPod(world + MENU_OFFSET + 8, &end) ||
+        !beg || end <= beg || ((end - beg) % MENU_STRIDE) != 0u) {
+        return false;
+    }
+    const int count = (int)((end - beg) / MENU_STRIDE);
+    if (count <= 0 || count > 16384) return false;
+    const int biomeIdx = ReadCurrentMapBiomeIndex();
+
+    for (int relaxBiome = 0; relaxBiome < 2; ++relaxBiome) {
+        const int checkBiome = (relaxBiome == 0) ? biomeIdx : -1;
+        int fallbackIdx = -1;
+        for (int i = 0; i < count; ++i) {
+            const BYTE* rec = (const BYTE*)(uintptr_t)(beg + (U64)i * MENU_STRIDE);
+            if (!IsCandidateTreeMenuRecord(rec, checkBiome)) continue;
+            if (fallbackIdx < 0) fallbackIdx = i;
+            if (preferredToolName && preferredToolName[0] != '\0') {
+                char entryName[NAME_BYTES] = {};
+                if (SafeMemcpyPod(entryName, rec, NAME_BYTES - 1) && strcmp(entryName, preferredToolName) == 0) {
+                    *outIdx = i;
+                    strncpy_s(outName, NAME_BYTES, entryName, _TRUNCATE);
+                    return true;
+                }
+            } else {
+                char entryName[NAME_BYTES] = {};
+                if (SafeMemcpyPod(entryName, rec, NAME_BYTES - 1)) {
+                    *outIdx = i;
+                    strncpy_s(outName, NAME_BYTES, entryName, _TRUNCATE);
+                    return true;
+                }
+            }
+        }
+        if (fallbackIdx >= 0) {
+            const BYTE* rec = (const BYTE*)(uintptr_t)(beg + (U64)fallbackIdx * MENU_STRIDE);
+            char entryName[NAME_BYTES] = {};
+            if (SafeMemcpyPod(entryName, rec, NAME_BYTES - 1)) {
+                *outIdx = fallbackIdx;
+                strncpy_s(outName, NAME_BYTES, entryName, _TRUNCATE);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool BrushTools_SubmitSmokeTreePlant(const float pos[3], float brushSize, const char* preferredToolName)
+{
+    if (!pos || !g_exeBase || !isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2]) ||
+        !BrushTools_Ready(TREE_KIND) || !Commands_Capturing()) {
+        return false;
+    }
+    int recIdx = -1;
+    char recName[NAME_BYTES] = {};
+    if (!SelectSmokeTreeRecord(World(), preferredToolName, &recIdx, recName)) return false;
+
+    float clampedBrush = isfinite(brushSize) ? brushSize : 4.0f;
+    if (clampedBrush < 1.0f) clampedBrush = 1.0f;
+    if (clampedBrush > 9.0f) clampedBrush = 9.0f;
+
+    BrushMsg m = {};
+    m.origin = g_origin;
+    m.serial = ++g_serials;
+    m.sequence = 0;
+    m.kind = TREE_KIND;
+    m.mode = 0;
+    m.record = recIdx;
+    strncpy_s(m.name, recName, _TRUNCATE);
+    memcpy(m.sample.cursor, pos, 12);
+    m.sample.brush = clampedBrush;
+    m.sample.target = pos[1];
+    BrushTools_FillFixedTimer(m.sample.timer, 30.0f);
+    m.sample.press = 1u;
+    m.sample.pad[0] = BRUSH_PAD_VALID;
+    Commands_Submit(LS_CMD_BRUSH, &m, sizeof(m));
+    return true;
+}
+
+bool BrushTools_SubmitSmokeTreeDemolish(const float pos[3], float radius)
+{
+    if (!pos || !g_exeBase || !isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2]) ||
+        !Commands_Capturing()) {
+        return false;
+    }
+    const float cleanRadius = (isfinite(radius) && radius > 0.0f && radius <= 512.0f) ? radius : 15.0f;
+    int recIdx = -1;
+    char recName[NAME_BYTES] = {};
+    if (fabsf(cleanRadius - 15.0f) < 0.01f && BrushTools_Ready(1) &&
+        FindTerrainMenuRecord(World(), "terrain_demolish_trees", &recIdx, recName)) {
+        BrushMsg m = {};
+        m.origin = g_origin;
+        m.serial = ++g_serials;
+        m.sequence = 0;
+        m.kind = 1;
+        m.mode = 0;
+        m.record = recIdx;
+        strncpy_s(m.name, recName, _TRUNCATE);
+        memcpy(m.sample.cursor, pos, 12);
+        m.sample.brush = 15.0f;
+        m.sample.target = pos[1];
+        BrushTools_FillFixedTimer(m.sample.timer, 30.0f);
+        m.sample.pad[0] = BRUSH_PAD_VALID;
+        m.sample.state.held = 0.055f;
+        Commands_Submit(LS_CMD_BRUSH, &m, sizeof(m));
+        return true;
+    }
+
+    BrushMsg m = {};
+    m.origin = g_origin;
+    m.kind = KIND_DEMOLISH_GROUND;
+    memcpy(m.sample.cursor, pos, 12);
+    m.sample.brush = cleanRadius;
+    Commands_Submit(LS_CMD_BRUSH, &m, sizeof(m));
+    return true;
 }

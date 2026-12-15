@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See smoke_scenarios_world.h.
 #include "smoke_scenarios_world.h"
+#include "achievements.h"
 #include "smoke_driver.h"
 #include "smoke_world_probe.h"
 #include "smoke_chaos_poison.h"
@@ -346,25 +347,29 @@ void SmokeWorld_SubmitSetting(const float pos[3], int category, int fieldIdx, un
     Commands_Submit(LS_CMD_SETTING, &w, sizeof(w));
 }
 
-static void StepPlaceRoleBuilding(int gen, int stateOwner, const char* stepName, const char* role,
-                                  unsigned long long submitTick, unsigned long long tick,
-                                  bool residential, int* phase, int* tryIdx, int* bldBefore,
-                                  float cands[4][3], int* candCount,
-                                  unsigned long long* clientSubmitMs,
-                                  bool* outPlaced, float outPos[3], int* outCat, char outType[64])
+static void StepPlaceNamedBuilding(int gen, int stateOwner, const char* stepName, const char* role,
+                                   unsigned long long submitTick, unsigned long long tick,
+                                   bool residential, const char* const* customNames, int customCount,
+                                   int* phase, int* tryIdx, int* bldBefore,
+                                   float cands[4][3], int* candCount,
+                                   unsigned long long* clientSubmitMs,
+                                   bool* outPlaced, float outPos[3], int* outCat, char outType[64])
 {
     if (*phase == SW_DONE) return;
     if (*phase == SW_PENDING && tick >= submitTick) {
         static const char* const kDepotNames[] = {
             "road_depot", "road_depot_small", "road_depot_medium", "depot_road"
         };
-        const bool foundType = residential
-            ? SmokeProbe_FindResidentialTypeInMenu(outType, 64u)
-            : SmokeProbe_FindBuildingTypeInMenu(kDepotNames, 4, 0x0Eu, outType, 64u);
+        const bool foundType = customNames
+            ? SmokeProbe_FindBuildingTypeInMenu(customNames, customCount, 0xFFFFFFFFu, outType, 64u)
+            : (residential
+                ? SmokeProbe_FindResidentialTypeInMenu(outType, 64u)
+                : SmokeProbe_FindBuildingTypeInMenu(kDepotNames, 4, 0x0Eu, outType, 64u));
         if (!foundType) {
             *phase = SW_DONE;
             LogWorldAct(gen, tick, stepName, role, "FAILED",
-                        residential ? "no_res_type_in_menu" : "no_depot_type_in_menu");
+                        customNames ? "no_frontline_type_in_menu"
+                                    : (residential ? "no_res_type_in_menu" : "no_depot_type_in_menu"));
             return;
         }
         *candCount = SmokeProbe_FindClearBuildSites(stateOwner, false, residential ? 45.0f : 36.0f,
@@ -415,6 +420,52 @@ static void StepPlaceRoleBuilding(int gen, int stateOwner, const char* stepName,
             _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,bld=%d->%d", outType, *bldBefore, s.buildings);
             LogWorldAct(gen, tick, stepName, role, "FAILED", det);
         }
+    }
+}
+
+static void StepPlaceRoleBuilding(int gen, int stateOwner, const char* stepName, const char* role,
+                                  unsigned long long submitTick, unsigned long long tick,
+                                  bool residential, int* phase, int* tryIdx, int* bldBefore,
+                                  float cands[4][3], int* candCount,
+                                  unsigned long long* clientSubmitMs,
+                                  bool* outPlaced, float outPos[3], int* outCat, char outType[64])
+{
+    StepPlaceNamedBuilding(gen, stateOwner, stepName, role, submitTick, tick, residential,
+                           nullptr, 0, phase, tryIdx, bldBefore, cands, candCount,
+                           clientSubmitMs, outPlaced, outPos, outCat, outType);
+}
+
+void SmokeWorld_TickFrontlinePlacements(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                        unsigned long long tick)
+{
+    if (!s) return;
+    if (isHost) {
+        StepPlaceRoleBuilding(s->generation, 1, "PLACE_DEPOT_HOST", "HOST", 48ULL, tick, false,
+                              &s->placeHostPhase, &s->placeHostTryIdx, &s->placeHostBldBefore,
+                              s->placeHostCand, &s->placeHostCandCount, nullptr,
+                              &s->hasHostDepot, s->hostDepotPos, &s->hostDepotCat, s->hostDepotType);
+        if (s->placeHostPhase == SW_DONE) {
+            static const char* const kFlDefenceNames[] = {
+                "srwar_barracks_small", "srwar_barracks", "srwar_hq_tank",
+                "srwar_hq_motor", "srwar_fob", "srwar_fort_dzot"
+            };
+            StepPlaceNamedBuilding(s->generation, 1, "FRONTLINE_PLACE_DEFENCE", "HOST", 78ULL, tick, false,
+                                   kFlDefenceNames, 6,
+                                   &s->flDefPhase, &s->flDefTryIdx, &s->flDefBldBefore,
+                                   s->flDefCand, &s->flDefCandCount, nullptr,
+                                   &s->hasFlDef, s->flDefPos, &s->flDefCat, s->flDefType);
+        }
+    } else {
+        static const char* const kFlFactoryNames[] = {
+            "frontline_equipment_factory_small", "frontline_ammo_light_factory_small",
+            "frontline_ammo_heavy_factory_small", "frontline_steel_composite_factory_small",
+            "frontline_equipment_factory"
+        };
+        StepPlaceNamedBuilding(s->generation, twoStates ? 2 : 1, "FRONTLINE_PLACE_FACTORY", "CLIENT", 84ULL, tick, false,
+                               kFlFactoryNames, 5,
+                               &s->flFacPhase, &s->flFacTryIdx, &s->flFacBldBefore,
+                               s->flFacCand, &s->flFacCandCount, &s->flFacSubmitMs,
+                               &s->hasFlFac, s->flFacPos, &s->flFacCat, s->flFacType);
     }
 }
 
@@ -1627,11 +1678,55 @@ static void CopyOffsetTerrainSite(const float base[3], float dx, float dz, float
     }
 }
 
+static bool IsSiteFarFromXZ(const float cand[3], const float other[3], float minDist)
+{
+    if (other[0] == 0.0f && other[2] == 0.0f) return true;
+    const float dx = cand[0] - other[0];
+    const float dz = cand[2] - other[2];
+    return (dx * dx + dz * dz) >= (minDist * minDist);
+}
+
+static void PickDistinctTreeSite(const float cands[][3], int candCount, const float anchor[3],
+                                 int owner, const float avoid0[3], const float avoid1[3],
+                                 const float avoid2[3], const float avoid3[3], float outPos[3])
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        const int minIdx = (pass == 0) ? 4 : 0;
+        for (int i = candCount - 1; i >= minIdx; --i) {
+            if (IsSiteFarFromXZ(cands[i], avoid0, 44.0f) &&
+                IsSiteFarFromXZ(cands[i], avoid1, 44.0f) &&
+                IsSiteFarFromXZ(cands[i], avoid2, 44.0f) &&
+                (!avoid3 || IsSiteFarFromXZ(cands[i], avoid3, 44.0f))) {
+                memcpy(outPos, cands[i], 12);
+                return;
+            }
+        }
+    }
+    static const float kOffsets[8][2] = {
+        { -48.0f, 48.0f }, { 48.0f, -48.0f }, { -52.0f, 0.0f }, { 52.0f, 0.0f },
+        { 0.0f, 52.0f }, { 0.0f, -52.0f }, { 48.0f, 48.0f }, { -48.0f, -48.0f }
+    };
+    for (int k = 0; k < 8; ++k) {
+        float cand[3] = {};
+        CopyOffsetTerrainSite(anchor, kOffsets[k][0], kOffsets[k][1], cand);
+        if (cand[1] < 2.2f) continue;
+        if (TwoStates_IsActive() && TwoStates_GetZoneAt(cand[0], cand[2]) != owner) continue;
+        if (IsSiteFarFromXZ(cand, avoid0, 40.0f) &&
+            IsSiteFarFromXZ(cand, avoid1, 40.0f) &&
+            IsSiteFarFromXZ(cand, avoid2, 40.0f) &&
+            (!avoid3 || IsSiteFarFromXZ(cand, avoid3, 40.0f))) {
+            memcpy(outPos, cand, 12);
+            return;
+        }
+    }
+    CopyOffsetTerrainSite(anchor, -48.0f, 48.0f, outPos);
+}
+
 void SmokeWorld_CacheTerrainSitesOnce(SmokeWorldScenarios* s, bool twoStates)
 {
     if (!s || s->terrainSitesCached) return;
-    float hostCands[16][3] = {};
-    const int nHost = SmokeProbe_FindClearBuildSites(1, false, 36.0f, hostCands, nullptr, 16);
+    float hostCands[20][3] = {};
+    const int nHost = SmokeProbe_FindClearBuildSites(1, false, 36.0f, hostCands, nullptr, 20);
     if (nHost <= 0) return;
 
     s->terrainSitesCached = true;
@@ -1642,18 +1737,30 @@ void SmokeWorld_CacheTerrainSitesOnce(SmokeWorldScenarios* s, bool twoStates)
         CopyOffsetTerrainSite(s->terrHostPos, 38.0f, 0.0f, s->terrPausedPos);
     }
 
+    float cliCands[20][3] = {};
+    int nCli = 0;
     if (twoStates) {
-        float cliCands[16][3] = {};
-        const int nCli = SmokeProbe_FindClearBuildSites(2, false, 36.0f, cliCands, nullptr, 16);
+        nCli = SmokeProbe_FindClearBuildSites(2, false, 36.0f, cliCands, nullptr, 20);
         if (nCli > 0) {
             memcpy(s->terrClientPos, cliCands[nCli - 1], sizeof(s->terrClientPos));
-            return;
         }
     }
-    if (nHost >= 3) {
-        memcpy(s->terrClientPos, hostCands[nHost - 3], sizeof(s->terrClientPos));
+    if (!twoStates || nCli <= 0) {
+        if (nHost >= 3) {
+            memcpy(s->terrClientPos, hostCands[nHost - 3], sizeof(s->terrClientPos));
+        } else {
+            CopyOffsetTerrainSite(s->terrHostPos, 0.0f, 38.0f, s->terrClientPos);
+        }
+    }
+
+    PickDistinctTreeSite(hostCands, nHost, s->terrHostPos, 1,
+                         s->terrHostPos, s->terrPausedPos, s->terrClientPos, nullptr, s->treeHostPos);
+    if (twoStates && nCli > 0) {
+        PickDistinctTreeSite(cliCands, nCli, s->terrClientPos, 2,
+                             s->terrHostPos, s->terrPausedPos, s->terrClientPos, s->treeHostPos, s->treeClientPos);
     } else {
-        CopyOffsetTerrainSite(s->terrHostPos, 0.0f, 38.0f, s->terrClientPos);
+        PickDistinctTreeSite(hostCands, nHost, s->terrClientPos, 1,
+                             s->terrHostPos, s->terrPausedPos, s->terrClientPos, s->treeHostPos, s->treeClientPos);
     }
 }
 
@@ -4996,4 +5103,278 @@ bool SmokeWorld_SubmitChaosSourceOrOfficeOp(int stateOwner, unsigned long long* 
     }
     const unsigned long long coPtr = SmokeProbe_FindOwnedConstructionOfficePtr(stateOwner, nullptr, nullptr);
     return coPtr ? GameCalls_SubmitSmokeOfficeReorder(coPtr) : false;
+}
+
+static constexpr float kSmokeTreeProbeRadius = 12.5f;
+
+static bool SubmitTreeCrossPlantBurst(const float center[3])
+{
+    if (!BrushTools_SubmitSmokeTreePlant(center, 1.0f)) return false;
+    static const float kCross[4][2] = {
+        { 5.5f, 0.0f }, { -5.5f, 0.0f }, { 0.0f, 5.5f }, { 0.0f, -5.5f }
+    };
+    int submitted = 1;
+    for (int i = 0; i < 4; ++i) {
+        float pt[3] = { center[0] + kCross[i][0], center[1], center[2] + kCross[i][1] };
+        float h = 0.0f;
+        if (TwoStates_SampleTerrainHeight(pt[0], pt[2], &h) && isfinite(h)) pt[1] = h;
+        if (BrushTools_SubmitSmokeTreePlant(pt, 4.0f)) ++submitted;
+    }
+    return submitted >= 3;
+}
+
+static bool BeginTreePlantStage(int gen, const char* role, const char* stepName,
+                                unsigned long long tick, SmokeTreeSeqState* seq)
+{
+    seq->beforeCount = SimPatches_CountForestTreesInRadius(
+        seq->pos[0], seq->pos[2], kSmokeTreeProbeRadius, &seq->totalBefore, &seq->sapBefore);
+    seq->submitMs = GetTickCount64();
+    if (!SubmitTreeCrossPlantBurst(seq->pos)) {
+        seq->stage = 5;
+        LogWorldAct(gen, tick, stepName, role, "FAILED", "plant_submit_failed");
+        return false;
+    }
+    seq->stageTick = tick;
+    seq->stage = 2;
+    return true;
+}
+
+static void FinishTreePlantClearSeq(int gen, const char* role, const char* stepName,
+                                    bool isClientRole, unsigned long long tick,
+                                    SmokeTreeSeqState* seq, int curTrees, int curTotal, int curSap)
+{
+    seq->afterClear = curTrees;
+    seq->totalAfterClear = curTotal;
+    seq->sapAfterClear = curSap;
+    seq->stage = 5;
+
+    const int planted = seq->afterPlant - seq->beforeCount;
+    const int cleared = seq->afterPlant - seq->afterClear;
+    const bool ok = (planted >= 1) && (cleared >= 1) &&
+                    (seq->afterPlant > seq->beforeCount) &&
+                    (seq->afterClear < seq->afterPlant) &&
+                    (seq->afterClear == 0) &&
+                    (seq->totalAfterPlant > seq->totalBefore) &&
+                    (seq->totalAfterClear < seq->totalAfterPlant);
+    if (ok && isClientRole) {
+        SmokeProbe_EmitClientLatency(stepName, role, seq->submitMs);
+    }
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_TREE] role=%s x=%.1f z=%.1f before=%d afterPlant=%d afterClear=%d "
+                   "planted=+%d cleared=-%d totalAlive=%d->%d->%d saplings=%d->%d->%d",
+                   role, static_cast<double>(seq->pos[0]), static_cast<double>(seq->pos[2]),
+                   seq->beforeCount, seq->afterPlant, seq->afterClear,
+                   planted, cleared,
+                   seq->totalBefore, seq->totalAfterPlant, seq->totalAfterClear,
+                   seq->sapBefore, seq->sapAfterPlant, seq->sapAfterClear);
+    char det[128] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "trees=%d->%d->%d,planted=+%d,cleared=-%d",
+                seq->beforeCount, seq->afterPlant, seq->afterClear, planted, cleared);
+    LogWorldAct(gen, tick, stepName, role, ok ? "VERIFIED" : "FAILED", det);
+}
+
+static void AdvanceTreePlantClearSeq(int gen, const char* role, const char* stepName,
+                                     bool isClientRole, const float cachedSite[3], int owner,
+                                     unsigned long long clearStartTick, unsigned long long tick,
+                                     SmokeTreeSeqState* seq)
+{
+    if (seq->stage >= 5) return;
+
+    if (seq->stage == 0) {
+        if (cachedSite[0] != 0.0f || cachedSite[2] != 0.0f) {
+            memcpy(seq->pos, cachedSite, sizeof(seq->pos));
+        } else {
+            float cands[4][3] = {};
+            if (SmokeProbe_FindClearBuildSites(owner, false, 30.0f, cands, nullptr, 4) <= 0) {
+                seq->stage = 5;
+                LogWorldAct(gen, tick, stepName, role, "FAILED", "no_clear_tree_site");
+                return;
+            }
+            memcpy(seq->pos, cands[0], sizeof(seq->pos));
+        }
+        LogWorldAct(gen, tick, stepName, role, "SUBMITTED", "single_and_brush_plant_then_clear");
+        const int wild = SimPatches_CountForestTreesInRadius(seq->pos[0], seq->pos[2], kSmokeTreeProbeRadius);
+        if (wild > 0) {
+            if (!BrushTools_SubmitSmokeTreeDemolish(seq->pos, 15.0f)) {
+                seq->stage = 5;
+                LogWorldAct(gen, tick, stepName, role, "FAILED", "preclear_submit_failed");
+                return;
+            }
+            seq->stageTick = tick;
+            seq->stage = 1;
+            return;
+        }
+        (void)BeginTreePlantStage(gen, role, stepName, tick, seq);
+        return;
+    }
+
+    if (seq->stage == 1) {
+        const int rem = SimPatches_CountForestTreesInRadius(seq->pos[0], seq->pos[2], kSmokeTreeProbeRadius);
+        if (rem > 0 && tick < seq->stageTick + 14ULL) return;
+        (void)BeginTreePlantStage(gen, role, stepName, tick, seq);
+        return;
+    }
+
+    if (seq->stage == 2) {
+        int tot = 0, sap = 0;
+        const int cur = SimPatches_CountForestTreesInRadius(
+            seq->pos[0], seq->pos[2], kSmokeTreeProbeRadius, &tot, &sap);
+        if (cur <= seq->beforeCount) {
+            if (tick >= seq->stageTick + 20ULL) {
+                seq->stage = 5;
+                LogWorldAct(gen, tick, stepName, role, "FAILED", "plant_zero_delta_timeout");
+            }
+            return;
+        }
+        seq->afterPlant = cur;
+        seq->totalAfterPlant = tot;
+        seq->sapAfterPlant = sap;
+        seq->stage = 3;
+        return;
+    }
+
+    if (seq->stage == 3) {
+        if (tick < clearStartTick) return;
+        seq->submitMs = GetTickCount64();
+        if (!BrushTools_SubmitSmokeTreeDemolish(seq->pos, 15.0f)) {
+            seq->stage = 5;
+            LogWorldAct(gen, tick, stepName, role, "FAILED", "clear_submit_failed");
+            return;
+        }
+        seq->stageTick = tick;
+        seq->stage = 4;
+        return;
+    }
+
+    if (tick < seq->stageTick + 2ULL) return;
+    int tot = 0, sap = 0;
+    const int cur = SimPatches_CountForestTreesInRadius(
+        seq->pos[0], seq->pos[2], kSmokeTreeProbeRadius, &tot, &sap);
+    if (cur > 0 && tick < seq->stageTick + 20ULL) return;
+    FinishTreePlantClearSeq(gen, role, stepName, isClientRole, tick, seq, cur, tot, sap);
+}
+
+void SmokeWorld_TickTreePlantAndClear(SmokeWorldScenarios* s, bool isHost,
+                                      unsigned long long plantStartTick,
+                                      unsigned long long clearStartTick,
+                                      unsigned long long tick)
+{
+    if (!s || plantStartTick == 0ULL || tick < plantStartTick) return;
+    const bool twoStates = TwoStates_IsActive();
+    SmokeWorld_CacheTerrainSitesOnce(s, twoStates);
+    if (isHost) {
+        AdvanceTreePlantClearSeq(s->generation, "HOST", "TREE_PLANT_CLEAR_HOST", false,
+                                 s->treeHostPos, 1, clearStartTick, tick, &s->hostTreeSeq);
+    } else {
+        AdvanceTreePlantClearSeq(s->generation, "CLIENT", "TREE_PLANT_CLEAR_CLIENT", true,
+                                 s->treeClientPos, twoStates ? 2 : 1, clearStartTick, tick, &s->clientTreeSeq);
+    }
+}
+
+void SmokeWorld_EmitTreeParityCheck(SmokeWorldScenarios* s, bool isHost, const char* tag,
+                                    unsigned long long tick)
+{
+    if (!s || !tag || !s->terrainSitesCached) return;
+    const bool isCleared = (strcmp(tag, "CLEARED") == 0);
+    bool* logged = isCleared ? &s->treeParityClearedLogged : &s->treeParityPlantedLogged;
+    if (*logged) return;
+
+    int totalAlive = 0;
+    int saplings = 0;
+    const int hostTrees = SimPatches_CountForestTreesInRadius(
+        s->treeHostPos[0], s->treeHostPos[2], kSmokeTreeProbeRadius, &totalAlive, &saplings);
+    const int cliTrees = SimPatches_CountForestTreesInRadius(
+        s->treeClientPos[0], s->treeClientPos[2], kSmokeTreeProbeRadius);
+    if (hostTrees < 0 || cliTrees < 0) return;
+
+    *logged = true;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_TREE_PARITY] tag=%s role=%s tick=%llu hostTrees=%d cliTrees=%d "
+                   "totalAlive=%d saplings=%d",
+                   tag, isHost ? "HOST" : "CLIENT", tick,
+                   hostTrees, cliTrees, totalAlive, saplings);
+}
+
+static bool RunClientProgressIdentWipeRestoreProbe(unsigned char* world, const AchievementEligibilityProbe& p0,
+                                                   bool* outSpBlocked, bool* outWipeRestored, bool* outHashInv)
+{
+    *outSpBlocked = false;
+    *outWipeRestored = false;
+    *outHashInv = false;
+    if (!world) return false;
+
+    StateSummary sum0 = {};
+    const bool h0Ok = SmokeProbe_ReadSummary(&sum0);
+    char origIdent[WORLD_PROGRESS_IDENT_BYTES] = {};
+    if (!SafeMemcpyPod(origIdent, world + WORLD_PROGRESS_IDENT_OFFSET, sizeof(origIdent))) return false;
+
+    const unsigned char nulByte = 0u;
+    if (!SafeWritePod(world + WORLD_PROGRESS_IDENT_OFFSET, nulByte)) return false;
+
+    AchievementEligibilityProbe pWiped = {};
+    const bool wipedOk = Achievements_ReadEligibilityProbe(world, &pWiped) &&
+                         !pWiped.progressIdentSet && !pWiped.canUnlockGeneral;
+
+    StatsIniProgressIdentInfo identInfo = {};
+    identInfo.present = true;
+    identInfo.cheatsUsed = p0.cheatsUsed ? 1u : 0u;
+    identInfo.settingsChanged = p0.settingsChanged ? 1u : 0u;
+    strncpy_s(identInfo.decodedSteamId, "76561198000000001", _TRUNCATE);
+
+    AchievementEligibilityProbe pSp = {};
+    const bool spRejected = !Achievements_ApplyWorldLoadEligibility(world, &identInfo, true, true, false) &&
+                            Achievements_ReadEligibilityProbe(world, &pSp) && !pSp.canUnlockGeneral;
+    *outSpBlocked = wipedOk && spRejected;
+
+    AchievementEligibilityProbe pCoop = {};
+    const bool coopApplied = Achievements_ApplyWorldLoadEligibility(world, &identInfo, true, true, true) &&
+                             Achievements_ReadEligibilityProbe(world, &pCoop) &&
+                             pCoop.progressIdentSet && pCoop.canUnlockGeneral;
+    if (!coopApplied) {
+        (void)SafeMemcpyPod(world + WORLD_PROGRESS_IDENT_OFFSET, origIdent, sizeof(origIdent));
+    }
+    *outWipeRestored = coopApplied;
+
+    StateSummary sum1 = {};
+    const bool h1Ok = SmokeProbe_ReadSummary(&sum1);
+    *outHashInv = h0Ok && h1Ok && (StateHash_All(sum0) == StateHash_All(sum1));
+    return *outSpBlocked && *outWipeRestored && *outHashInv;
+}
+
+void SmokeWorld_TickAchievementsEligibilityProbe(SmokeWorldScenarios* s, bool isHost,
+                                                 unsigned long long startTick,
+                                                 unsigned long long tick)
+{
+    if (!s || !s_worldExeBase || startTick == 0ULL || s->achProbeDone || tick < startTick) return;
+    s->achProbeDone = true;
+
+    const char* const role = isHost ? "HOST" : "CLIENT";
+    const bool hookOk = Achievements_IsInstalled();
+    AchievementEligibilityProbe p0 = {};
+    const bool readOk = Achievements_ReadEligibilityProbe(nullptr, &p0);
+    bool spBlocked = true;
+    bool wipeRestored = true;
+    bool hashInv = true;
+    if (!isHost && readOk) {
+        unsigned char* const world = const_cast<unsigned char*>(s_worldExeBase) + WORLD_RVA;
+        (void)RunClientProgressIdentWipeRestoreProbe(world, p0, &spBlocked, &wipeRestored, &hashInv);
+    }
+
+    const bool ok = hookOk && readOk && p0.hasAchCtrl && p0.progressIdentSet &&
+                    !p0.freeLandscapeMode && p0.canUnlockGeneral &&
+                    spBlocked && wipeRestored && hashInv;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_ACH] role=%s hook=%d hasCtrl=%d identSet=%d canUnlock=%d "
+                   "wipeRestored=%d spBlocked=%d hashInv=%d mask=0x%X",
+                   role, hookOk ? 1 : 0, p0.hasAchCtrl ? 1 : 0, p0.progressIdentSet ? 1 : 0,
+                   p0.canUnlockGeneral ? 1 : 0, wipeRestored ? 1 : 0, spBlocked ? 1 : 0,
+                   hashInv ? 1 : 0, p0.unlockedMask);
+    char det[128] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "hook=%d,hasCtrl=%d,canUnlock=%d,wipeRestored=%d,spBlocked=%d,hashInv=%d",
+                hookOk ? 1 : 0, p0.hasAchCtrl ? 1 : 0, p0.canUnlockGeneral ? 1 : 0,
+                wipeRestored ? 1 : 0, spBlocked ? 1 : 0, hashInv ? 1 : 0);
+    LogWorldAct(s->generation, tick, "ACHIEVEMENTS_ELIGIBILITY_PROBE", role,
+                ok ? "VERIFIED" : "FAILED", det);
 }

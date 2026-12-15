@@ -14,6 +14,9 @@
 #include "../core/plugin_conflict.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
+#include "../../src/tesmio_crypto.h"
+#include "../../src/tesmio_coop_api.h"
+#include "coop_plugin_sync.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,8 +77,9 @@ static Fn_ISteamUGC_GetItemDownloadInfo   pUGC_GetItemDownloadInfo   = nullptr;
 static Fn_ISteamUGC_SubscribeItem         pUGC_SubscribeItem         = nullptr;
 static Fn_ISteamUGC_DownloadItem          pUGC_DownloadItem          = nullptr;
 
-// TesmioLoader plugin manager service
-static const TsmPluginManagerApi* g_pluginMgr = nullptr;
+// TesmioLoader plugin manager services (v2 preferred, v1 fallback)
+static const TsmPluginManagerApi*   g_pluginMgr   = nullptr;
+static const TsmPluginManagerApiV2* g_pluginMgrV2 = nullptr;
 
 // ---------------------------------------------------------------------------
 // State
@@ -95,9 +99,27 @@ struct LocalModEntry {
 };
 
 struct InternalPluginEntry {
-    char id[64];
-    char iniPath[260];
-    bool localEnabled;
+    char     id[48];
+    char     file[64];
+    char     iniPath[260];
+    uint8_t  dllSha256[32];
+    uint32_t apiVersion;
+    uint32_t riskFlags;
+    bool     hasValidSig;
+    bool     localEnabled;
+    bool     effectiveEnabled;
+};
+
+static constexpr int kMaxAllowedGenWipFolders = 32;
+struct AllowedGenWipSnapshotPod {
+    int  count;
+    char names[kMaxAllowedGenWipFolders][64];
+};
+
+struct PendingWorkshopPluginVerifyEntry {
+    uint64_t workshopFileId;
+    char     pluginId[48];
+    uint8_t  expectedSha256[32];
 };
 
 static ModPackMode g_packMode = MOD_PACK_HOST_ONLY;
@@ -107,6 +129,11 @@ static bool        g_engineMgrSeen = false;
 static std::vector<LocalModEntry> g_mods;
 static std::vector<uint64_t> g_lastSaveUsedIds;
 static std::vector<InternalPluginEntry> g_plugins;
+static AllowedGenWipSnapshotPod g_allowedGeneratedWipSnap = {};
+static AllowedGenWipSnapshotPod g_manualAllowedGeneratedWipSnap = {};
+static AllowedGenWipSnapshotPod g_autoPluginGeneratedWipSnap = {};
+static std::vector<PendingWorkshopPluginVerifyEntry> g_pendingWorkshopPluginChecks;
+static ModSync_CoopRegisteredCsvProviderFn g_testCoopRegisteredCsvProvider = nullptr;
 
 // Active Co-op session filter state
 enum PendingWorkshopMgrAction {
@@ -124,8 +151,13 @@ static char g_lastOfflineWarning[256] = {};
 // Deferred main-thread plugin override state (never patch .text from network thread)
 static bool        g_pendingPluginOverride = false;
 static bool        g_pendingPluginClear = false;
+static bool        g_sessionPluginsOverridden = false;
+static bool        g_directMainThreadOverrideActive = false;
 static std::string g_pendingPluginIniDir;
 static std::string g_pendingPluginEnabledCsv;
+static std::string g_activeSessionIniDir;
+static std::string g_activeSessionPluginsCsv;
+static std::string g_pendingClearSessionIniDir;
 static std::atomic<bool> g_hasPendingMainThreadWork{false};
 
 static void UpdatePendingMainThreadWorkLocked()
@@ -175,7 +207,36 @@ static const TsmHost* g_host = nullptr;
 void ModSync_Bind(const TsmHost* host)
 {
     g_host = host;
+    g_pluginMgr = nullptr;
+    g_pluginMgrV2 = nullptr;
     TsmBind(host);
+}
+
+static void EnsurePluginManagerServices()
+{
+    if (!g_host || !g_host->consume) return;
+    if (!g_pluginMgrV2) {
+        g_pluginMgrV2 = static_cast<const TsmPluginManagerApiV2*>(
+            g_host->consume(TSM_SERVICE_PLUGINS_V2, TSM_PLUGINS_V2_VERSION));
+    }
+    if (!g_pluginMgr) {
+        g_pluginMgr = static_cast<const TsmPluginManagerApi*>(
+            g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION));
+    }
+}
+
+static bool CopyTrimmedDir(const char* srcDir, char* outDir, size_t outSize)
+{
+    if (!srcDir || !srcDir[0] || !outDir || outSize == 0) return false;
+    size_t len = strlen(srcDir);
+    while (len > 0 && (srcDir[len - 1] == '\\' || srcDir[len - 1] == '/')) {
+        if (len == 3 && srcDir[1] == ':') break;
+        --len;
+    }
+    if (len == 0 || len >= outSize) return false;
+    memcpy(outDir, srcDir, len);
+    outDir[len] = '\0';
+    return true;
 }
 
 static bool TryModuleExeDir(HMODULE mod, char* outDir, size_t outSize)
@@ -199,19 +260,93 @@ static bool GetExeRootDir(char* outDir, size_t outSize)
     if (!outDir || outSize == 0) return false;
     outDir[0] = '\0';
     if (g_exe && TryModuleExeDir(g_exe, outDir, outSize)) return true;
-    if (g_baseDir && g_baseDir[0]) {
-        size_t len = strlen(g_baseDir);
-        while (len > 0 && (g_baseDir[len - 1] == '\\' || g_baseDir[len - 1] == '/')) {
-            if (len == 3 && g_baseDir[1] == ':') break;
-            --len;
-        }
-        if (len > 0 && len < outSize) {
-            memcpy(outDir, g_baseDir, len);
-            outDir[len] = '\0';
+    if (CopyTrimmedDir(g_baseDir, outDir, outSize)) return true;
+    return TryModuleExeDir(nullptr, outDir, outSize);
+}
+
+static bool ResolvePluginBaseDir(const char* baseDirOverride, char* outDir, size_t outSize)
+{
+    if (!outDir || outSize == 0) return false;
+    outDir[0] = '\0';
+    if (CopyTrimmedDir(baseDirOverride, outDir, outSize)) return true;
+    if (g_host && CopyTrimmedDir(g_host->baseDir, outDir, outSize)) return true;
+    if (CopyTrimmedDir(g_baseDir, outDir, outSize)) return true;
+    return GetExeRootDir(outDir, outSize);
+}
+
+static bool ResolvePluginDllDir(const char* baseDirOverride, char* outPluginDir, size_t outSize)
+{
+    if (!outPluginDir || outSize == 0) return false;
+    outPluginDir[0] = '\0';
+    if (!baseDirOverride || !baseDirOverride[0]) {
+        if (g_host && CopyTrimmedDir(g_host->pluginDir, outPluginDir, outSize)) {
             return true;
         }
     }
-    return TryModuleExeDir(nullptr, outDir, outSize);
+    char baseDir[MAX_PATH] = {};
+    if (!ResolvePluginBaseDir(baseDirOverride, baseDir, sizeof(baseDir))) return false;
+    const int n = _snprintf_s(outPluginDir, outSize, _TRUNCATE, "%s\\plugins", baseDir);
+    return n > 0 && outPluginDir[0] != '\0';
+}
+
+static bool IsRegularFile(const std::filesystem::path& p)
+{
+    const DWORD attr = GetFileAttributesA(p.string().c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool ResolveEffectiveGameRootDir(const char* baseDirOverride, char* outDir, size_t outSize)
+{
+    if (!outDir || outSize == 0) return false;
+    outDir[0] = '\0';
+    if (CopyTrimmedDir(baseDirOverride, outDir, outSize)) return true;
+    return GetExeRootDir(outDir, outSize);
+}
+
+static void AppendUniquePluginDir(std::vector<std::filesystem::path>& ioDirs,
+                                  const std::filesystem::path& candidate)
+{
+    const std::string normStr = candidate.lexically_normal().string();
+    if (normStr.empty()) return;
+    for (const auto& existing : ioDirs) {
+        if (_stricmp(existing.string().c_str(), normStr.c_str()) == 0) return;
+    }
+    ioDirs.emplace_back(normStr);
+}
+
+static void CollectCandidatePluginDirs(const char* baseDirOverride,
+                                       std::vector<std::filesystem::path>& outDirs)
+{
+    outDirs.clear();
+    char primaryPluginDir[MAX_PATH] = {};
+    if (ResolvePluginDllDir(baseDirOverride, primaryPluginDir, sizeof(primaryPluginDir)) &&
+        primaryPluginDir[0]) {
+        AppendUniquePluginDir(outDirs, std::filesystem::path(primaryPluginDir));
+    }
+    char gameRoot[MAX_PATH] = {};
+    if (ResolveEffectiveGameRootDir(baseDirOverride, gameRoot, sizeof(gameRoot)) && gameRoot[0]) {
+        const std::filesystem::path rootPath(gameRoot);
+        AppendUniquePluginDir(outDirs, rootPath / "plugins");
+        AppendUniquePluginDir(outDirs, rootPath / "FrontlineLoader" / "plugins");
+        AppendUniquePluginDir(outDirs, rootPath / "rml" / "plugins");
+    }
+}
+
+static bool FindPluginFileAcrossRoots(const char* baseDirOverride,
+                                      const char* fileName,
+                                      std::filesystem::path* outFoundPath)
+{
+    if (!fileName || !fileName[0]) return false;
+    std::vector<std::filesystem::path> dirs;
+    CollectCandidatePluginDirs(baseDirOverride, dirs);
+    for (const auto& dir : dirs) {
+        const std::filesystem::path cand = dir / fileName;
+        if (IsRegularFile(cand)) {
+            if (outFoundPath) *outFoundPath = cand;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void ClearSteamUgcPointersLocked()
@@ -749,12 +884,102 @@ static bool IsIdInArray(uint64_t id, const uint64_t* ids, int count)
     return false;
 }
 
+static bool ExtractWipFolderLeafPod(const char* rawStr, bool allowBareStem, char* outLeaf, size_t outCap)
+{
+    if (outLeaf && outCap > 0) outLeaf[0] = '\0';
+    if (!rawStr || !rawStr[0] || !outLeaf || outCap == 0) return false;
+
+    const char* p = rawStr;
+    if (_strnicmp(p, "MIRRORZ_", 8) == 0) p += 8;
+    if (_strnicmp(p, "media_soviet/", 13) == 0 || _strnicmp(p, "media_soviet\\", 13) == 0) p += 13;
+
+    if (_strnicmp(p, "workshop_wip/", 13) == 0 || _strnicmp(p, "workshop_wip\\", 13) == 0) {
+        p += 13;
+    } else if (!allowBareStem ||
+               _strnicmp(p, "workshop_subscribed/", 20) == 0 ||
+               _strnicmp(p, "workshop_subscribed\\", 20) == 0 ||
+               _strnicmp(p, "workshop/", 9) == 0 ||
+               _strnicmp(p, "workshop\\", 9) == 0) {
+        return false;
+    }
+
+    const char* s1 = strchr(p, '/');
+    const char* s2 = strchr(p, '\\');
+    const char* slash = (!s1) ? s2 : (!s2 ? s1 : (s1 < s2 ? s1 : s2));
+    const size_t len = slash ? static_cast<size_t>(slash - p) : strlen(p);
+    if (len == 0 || len >= outCap) return false;
+    memcpy(outLeaf, p, len);
+    outLeaf[len] = '\0';
+    return true;
+}
+
+static bool IsLeafInAllowedGenWipPod(const char* leaf, const AllowedGenWipSnapshotPod* snap)
+{
+    if (!leaf || !leaf[0] || !snap || snap->count <= 0) return false;
+    for (int i = 0; i < snap->count && i < kMaxAllowedGenWipFolders; ++i) {
+        if (_stricmp(leaf, snap->names[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool SafeReadRawItemFolderPod(BYTE* item, char* outFolder, size_t outCap, bool* outIsWip)
+{
+    if (outFolder && outCap > 0) outFolder[0] = '\0';
+    if (outIsWip) *outIsWip = false;
+    if (!item || !outFolder || outCap == 0) return false;
+    bool ok = false;
+    bool isWip = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        isWip = (*(const uint8_t*)(item + ITEM_IS_SUBSCRIBED_OFF) == 0);
+        const char* fstr = (const char*)(item + ITEM_FOLDER_STR_OFF);
+        for (size_t i = 0; i + 1 < outCap && fstr[i]; ++i) {
+            outFolder[i] = fstr[i];
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outFolder[0] = '\0';
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (ok && outIsWip) *outIsWip = isWip;
+    return ok;
+}
+
 static bool IsWorkshopIdInRange(BYTE* const* begin, int count, uint64_t id)
 {
     for (int k = 0; k < count; ++k) {
         if (SafeGetRawItemId(begin[k]) == id) return true;
     }
     return false;
+}
+
+static bool IsGeneratedWipLeafInRange(BYTE* const* begin, int count, const char* leaf)
+{
+    if (!leaf || !leaf[0]) return false;
+    for (int k = 0; k < count; ++k) {
+        char existingFolder[128] = {};
+        char existingLeaf[64] = {};
+        bool existingWip = false;
+        if (SafeReadRawItemFolderPod(begin[k], existingFolder, sizeof(existingFolder), &existingWip) &&
+            ExtractWipFolderLeafPod(existingFolder, existingWip, existingLeaf, sizeof(existingLeaf)) &&
+            _stricmp(existingLeaf, leaf) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool SafeWorkshopItemSortsAfter(BYTE* a, BYTE* b)
+{
+    const uint64_t idA = SafeGetRawItemId(a);
+    const uint64_t idB = SafeGetRawItemId(b);
+    if (idA != idB) return idA > idB;
+    char fa[128] = {};
+    char fb[128] = {};
+    (void)SafeReadRawItemFolderPod(a, fa, sizeof(fa), nullptr);
+    (void)SafeReadRawItemFolderPod(b, fb, sizeof(fb), nullptr);
+    return _stricmp(fa, fb) > 0;
 }
 
 struct WorkshopFilterCounts {
@@ -768,13 +993,15 @@ struct WorkshopFilterCounts {
 };
 
 // Partitions and sorts the SOVIET_WORKSHOP_MANAGER vector in-place so only
-// allowedIds (plus subscribed localization items, WORKSHOP_ITEMTYPE_TEXT == 0)
-// remain in [begin .. begin + kept) in ascending ID order, excluding disabled,
+// allowedIds (plus subscribed localization items, WORKSHOP_ITEMTYPE_TEXT == 0,
+// and explicitly whitelisted plugin-generated workshop_wip folders) remain in
+// [begin .. begin + kept) in deterministic ascending order, excluding disabled,
 // duplicate, unsubscribed WIP text, and DLC-incompatible items, while excluded
 // items are preserved in [kept .. total).
 static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedIds, int allowedCount,
                                           int* ioHiddenTail, BYTE* exeBase,
                                           uint32_t commonDlcMask, bool dlcMaskActive,
+                                          const AllowedGenWipSnapshotPod* allowedWipSnap,
                                           WorkshopFilterCounts* outCounts = nullptr)
 {
     if (outCounts) *outCounts = {};
@@ -799,28 +1026,39 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
                     if (!item) continue;
                     if (SafeGetRawItemDisabled(item)) continue;
 
+                    char folderBuf[128] = {};
+                    char wipLeaf[64] = {};
+                    bool isWip = false;
+                    (void)SafeReadRawItemFolderPod(item, folderBuf, sizeof(folderBuf), &isWip);
+                    const bool isWhitelistedGenWip =
+                        isWip &&
+                        ExtractWipFolderLeafPod(folderBuf, true, wipLeaf, sizeof(wipLeaf)) &&
+                        IsLeafInAllowedGenWipPod(wipLeaf, allowedWipSnap);
+
                     const uint64_t id = SafeGetRawItemId(item);
-                    if (id == 0) {
+                    if (id == 0 && !isWhitelistedGenWip) {
                         ++skippedZero;
                         continue;
                     }
-                    if (IsRepublicMpSelfId(id)) {
+                    if (id != 0 && IsRepublicMpSelfId(id)) {
                         ++skippedSelf;
                         continue;
                     }
-                    if (!SafeIsWorkshopItemAllowedByCommonDlc(exeBase, id, commonDlcMask, dlcMaskActive)) {
+                    if (id != 0 && !SafeIsWorkshopItemAllowedByCommonDlc(exeBase, id, commonDlcMask, dlcMaskActive)) {
                         continue;
                     }
                     const int itemType = SafeGetRawItemType(item);
-                    const bool inAllowed = IsIdInArray(id, allowedIds, allowedCount);
-                    const bool isWip = (*(const uint8_t*)(item + ITEM_IS_SUBSCRIBED_OFF) == 0);
+                    const bool inAllowed = (id != 0) && IsIdInArray(id, allowedIds, allowedCount);
                     const bool isSubscribedText = (itemType == WORKSHOP_ITEMTYPE_TEXT) && !isWip;
-                    if (!inAllowed && !isSubscribedText) continue;
-                    if (IsWorkshopIdInRange(begin, kept, id)) {
+                    if (!inAllowed && !isSubscribedText && !isWhitelistedGenWip) continue;
+                    const bool isDup = (id != 0)
+                        ? IsWorkshopIdInRange(begin, kept, id)
+                        : IsGeneratedWipLeafInRange(begin, kept, wipLeaf);
+                    if (isDup) {
                         ++skippedDup;
                         continue;
                     }
-                    if (!inAllowed) ++keptText;
+                    if (!inAllowed && isSubscribedText) ++keptText;
                     if (kept != i) {
                         BYTE* tmp = begin[kept];
                         begin[kept] = begin[i];
@@ -829,13 +1067,12 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
                     ++kept;
                 }
 
-                // Insertion sort [0 .. kept - 1] by Workshop ID so Host and Client register
-                // building and vehicle types in the exact same deterministic order.
+                // Insertion sort [0 .. kept - 1] by (Workshop ID, folder stem) so Host and Client
+                // register building and vehicle types in the exact same deterministic order.
                 for (int i = 1; i < kept; ++i) {
                     BYTE* keyItem = begin[i];
-                    uint64_t keyId = SafeGetRawItemId(keyItem);
                     int j = i - 1;
-                    while (j >= 0 && SafeGetRawItemId(begin[j]) > keyId) {
+                    while (j >= 0 && SafeWorkshopItemSortsAfter(begin[j], keyItem)) {
                         begin[j + 1] = begin[j];
                         --j;
                     }
@@ -866,9 +1103,10 @@ static int SafeFilterAndSortWorkshopMgrEx(void* mgrPtr, const uint64_t* allowedI
 static int SafeFilterAndSortWorkshopMgr(void* mgrPtr, const uint64_t* allowedIds, int allowedCount,
                                         int* ioHiddenTail, WorkshopFilterCounts* outCounts = nullptr)
 {
+    const AllowedGenWipSnapshotPod wipSnap = g_allowedGeneratedWipSnap;
     return SafeFilterAndSortWorkshopMgrEx(mgrPtr, allowedIds, allowedCount, ioHiddenTail,
                                           g_exeBase, g_lastAppliedDlcCommonMask, g_sessionDlcMaskApplied,
-                                          outCounts);
+                                          &wipSnap, outCounts);
 }
 
 // ---------------------------------------------------------------------------
@@ -1738,25 +1976,73 @@ static void ModSync_RefreshCatalogInternal(bool allowEngineMgr)
         }
     }
 
-    // 3. Refresh TesmioLoader plugins (for transparent ini sync if any are enabled in tesmioloader.ini)
+    // 3. Refresh TesmioLoader plugins (preferring TSM_SERVICE_PLUGINS_V2 with v1 + SHA-256 fallback)
     g_plugins.clear();
     std::vector<std::string> filteredCatalogIds;
-    if (!g_pluginMgr && g_host && g_host->consume) {
-        g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
-    }
-    if (g_pluginMgr) {
-        int n = g_pluginMgr->count();
+    EnsurePluginManagerServices();
+    char pluginDir[MAX_PATH] = {};
+    ResolvePluginDllDir(nullptr, pluginDir, sizeof(pluginDir));
+
+    if (g_pluginMgrV2) {
+        const int n = g_pluginMgrV2->count();
         for (int i = 0; i < n; ++i) {
-            InternalPluginEntry pe = {};
-            int locEn = 0, effEn = 0;
-            if (g_pluginMgr->getInfo(i, pe.id, sizeof(pe.id), pe.iniPath, sizeof(pe.iniPath), &locEn, &effEn)) {
-                if (PluginConflict_IsBlockedPluginId(pe.id)) {
-                    filteredCatalogIds.emplace_back(pe.id);
-                    continue;
-                }
-                pe.localEnabled = (locEn != 0);
-                g_plugins.push_back(pe);
+            TsmPluginExtInfo ext = {};
+            ext.structSize = sizeof(ext);
+            if (!g_pluginMgrV2->getExtInfo(i, &ext) || !ext.id[0]) continue;
+            if (PluginConflict_IsBlockedPluginId(ext.id)) {
+                filteredCatalogIds.emplace_back(ext.id);
+                continue;
             }
+            if (_stricmp(ext.id, "RepublicMP") == 0) continue;
+            InternalPluginEntry pe = {};
+            strncpy_s(pe.id, sizeof(pe.id), ext.id, _TRUNCATE);
+            strncpy_s(pe.file, sizeof(pe.file), ext.file, _TRUNCATE);
+            strncpy_s(pe.iniPath, sizeof(pe.iniPath), ext.iniPath, _TRUNCATE);
+            memcpy(pe.dllSha256, ext.dllSha256, sizeof(pe.dllSha256));
+            pe.apiVersion = ext.apiVersion ? ext.apiVersion : TSM_API_VERSION;
+            pe.riskFlags = ext.riskFlags;
+            pe.hasValidSig = (ext.hasValidSig != 0);
+            pe.localEnabled = (ext.localEnabled != 0);
+            pe.effectiveEnabled = (ext.effectiveEnabled != 0);
+            g_plugins.push_back(pe);
+        }
+    } else if (g_pluginMgr) {
+        const int n = g_pluginMgr->count();
+        for (int i = 0; i < n; ++i) {
+            char rawId[64] = {};
+            char rawIni[260] = {};
+            int locEn = 0, effEn = 0;
+            if (!g_pluginMgr->getInfo(i, rawId, sizeof(rawId), rawIni, sizeof(rawIni), &locEn, &effEn) || !rawId[0]) {
+                continue;
+            }
+            if (PluginConflict_IsBlockedPluginId(rawId)) {
+                filteredCatalogIds.emplace_back(rawId);
+                continue;
+            }
+            if (_stricmp(rawId, "RepublicMP") == 0) continue;
+            InternalPluginEntry pe = {};
+            strncpy_s(pe.id, sizeof(pe.id), rawId, _TRUNCATE);
+            _snprintf_s(pe.file, sizeof(pe.file), _TRUNCATE, "%s.dll", pe.id);
+            strncpy_s(pe.iniPath, sizeof(pe.iniPath), rawIni, _TRUNCATE);
+            std::filesystem::path foundDll;
+            if (FindPluginFileAcrossRoots(nullptr, pe.file, &foundDll)) {
+                (void)TsmCrypto_Sha256FileA(foundDll.string().c_str(), pe.dllSha256);
+            } else if (pluginDir[0]) {
+                char dllPath[MAX_PATH] = {};
+                _snprintf_s(dllPath, sizeof(dllPath), _TRUNCATE, "%s\\%s", pluginDir, pe.file);
+                (void)TsmCrypto_Sha256FileA(dllPath, pe.dllSha256);
+            }
+            if (!pe.iniPath[0]) {
+                std::filesystem::path foundIni;
+                const std::string iniName = std::string(pe.id) + ".ini";
+                if (FindPluginFileAcrossRoots(nullptr, iniName.c_str(), &foundIni)) {
+                    strncpy_s(pe.iniPath, sizeof(pe.iniPath), foundIni.string().c_str(), _TRUNCATE);
+                }
+            }
+            pe.apiVersion = TSM_API_VERSION;
+            pe.localEnabled = (locEn != 0);
+            pe.effectiveEnabled = (effEn != 0);
+            g_plugins.push_back(pe);
         }
     }
 
@@ -1778,9 +2064,7 @@ void ModSync_RequestCatalogRefresh()
 
 void ModSync_Init()
 {
-    if (g_host && g_host->consume) {
-        g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
-    }
+    EnsurePluginManagerServices();
 
     if (g_exeBase && !o_workshopRefresh) {
         BYTE* target = g_exeBase + RVA_WORKSHOP_REFRESH;
@@ -1886,49 +2170,8 @@ void ModSync_SaveSettingsToIni(const char* iniPath)
 }
 
 // ---------------------------------------------------------------------------
-// Wire Protocol for Bidirectional Auto-Sync Handshake (Host <-> Client)
+// Wire Protocol for Bidirectional Auto-Sync Handshake (RPMPMOD4, see mod_sync.h)
 // ---------------------------------------------------------------------------
-
-#pragma pack(push, 1)
-struct WireModManifestHeader {
-    char     magic[8];       // "RPMPMOD3"
-    uint32_t packMode;       // ModPackMode (0=HostOnly, 1=SaveOnly, 2=VanillaOnly)
-    uint32_t modCount;       // Number of WireModEntry records from Host
-    uint32_t pluginCount;    // Number of WirePluginIniHeader records from Host
-    char     enabledPluginsCsv[256];
-};
-
-struct WireModEntry {
-    uint64_t id;
-    uint8_t  isWip;
-    uint8_t  itemType;
-    char     title[64];
-};
-
-struct WirePluginIniHeader {
-    char     id[64];
-    uint32_t byteSize;
-};
-
-enum ModSyncStatus : uint32_t {
-    MOD_SYNC_STATUS_OK      = 0,
-    MOD_SYNC_STATUS_MISSING = 1,
-    MOD_SYNC_STATUS_ERROR   = 2,
-};
-
-struct WireModSyncResponse {
-    char     magic[8];       // "RPMPRESP"
-    uint32_t status;        // ModSyncStatus
-    uint32_t missingCount;  // N missing mods
-    char     details[64];
-};
-#pragma pack(pop)
-
-static bool IsRegularFile(const std::filesystem::path& p)
-{
-    DWORD attr = GetFileAttributesA(p.string().c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
-}
 
 static bool TryCopyPathChecked(const std::string& src, char* outPath, size_t outPathCap)
 {
@@ -2098,11 +2341,188 @@ static bool IsModEligibleForHostManifestLocked(const LocalModEntry& m, uint32_t 
     return true;
 }
 
+struct PluginOwnedWipItem {
+    char     folderName[64];
+    char     matchedPluginId[48];
+    uint64_t numericId;
+    int      itemType;
+    char     title[64];
+};
+
+static void AppendGenWipNamesIntoPod(AllowedGenWipSnapshotPod* dst,
+                                     const AllowedGenWipSnapshotPod& src)
+{
+    for (int i = 0; i < src.count && i < kMaxAllowedGenWipFolders; ++i) {
+        if (!src.names[i][0] || IsLeafInAllowedGenWipPod(src.names[i], dst)) continue;
+        if (dst->count >= kMaxAllowedGenWipFolders) break;
+        const int slot = dst->count++;
+        strncpy_s(dst->names[slot], sizeof(dst->names[slot]), src.names[i], _TRUNCATE);
+    }
+}
+
+static void RebuildCombinedAllowedGenWipLocked()
+{
+    AllowedGenWipSnapshotPod merged = {};
+    AppendGenWipNamesIntoPod(&merged, g_manualAllowedGeneratedWipSnap);
+    AppendGenWipNamesIntoPod(&merged, g_autoPluginGeneratedWipSnap);
+    g_allowedGeneratedWipSnap = merged;
+}
+
+static void ReplaceAutoAllowedGenWipLocked(const std::vector<std::string>& folderStems)
+{
+    memset(&g_autoPluginGeneratedWipSnap, 0, sizeof(g_autoPluginGeneratedWipSnap));
+    for (const auto& stem : folderStems) {
+        if (!ModSync_IsSafePluginId(stem.c_str())) continue;
+        if (IsLeafInAllowedGenWipPod(stem.c_str(), &g_autoPluginGeneratedWipSnap)) continue;
+        if (g_autoPluginGeneratedWipSnap.count >= kMaxAllowedGenWipFolders) break;
+        const int slot = g_autoPluginGeneratedWipSnap.count++;
+        strncpy_s(g_autoPluginGeneratedWipSnap.names[slot],
+                  sizeof(g_autoPluginGeneratedWipSnap.names[slot]),
+                  stem.c_str(), _TRUNCATE);
+    }
+    RebuildCombinedAllowedGenWipLocked();
+}
+
+static bool TryExtractOwnedMarkerStem(const std::string& fileName, char* outStem, size_t outCap)
+{
+    if (!outStem || outCap == 0) return false;
+    outStem[0] = '\0';
+    static constexpr size_t kSuffixLen = 6u; // "-owned"
+    if (fileName.size() <= kSuffixLen + 1u) return false;
+    const size_t suffixPos = fileName.size() - kSuffixLen;
+    if (_stricmp(fileName.c_str() + suffixPos, "-owned") != 0) return false;
+    const size_t lastDot = fileName.rfind('.', suffixPos);
+    if (lastDot == std::string::npos || lastDot + 1u >= suffixPos) return false;
+    const size_t stemLen = suffixPos - (lastDot + 1u);
+    if (stemLen >= outCap) return false;
+    memcpy(outStem, fileName.c_str() + lastDot + 1u, stemLen);
+    outStem[stemLen] = '\0';
+    return ModSync_IsSafePluginId(outStem);
+}
+
+static bool DoesPluginMatchOwnedMarkerStem(const char* pluginId, const char* markerStem)
+{
+    if (!ModSync_IsSafePluginId(pluginId) || !ModSync_IsSafePluginId(markerStem)) return false;
+    if (_stricmp(pluginId, markerStem) == 0) return true;
+    const size_t markerLen = strlen(markerStem);
+    return markerLen >= 4u && _strnicmp(pluginId, markerStem, markerLen) == 0;
+}
+
+static bool TryMatchWipDirToActivePluginsCsv(const std::filesystem::path& wipDir,
+                                             const char* activePluginsCsv,
+                                             char* outMatchedPlugin, size_t outPluginCap)
+{
+    if (outMatchedPlugin && outPluginCap > 0) outMatchedPlugin[0] = '\0';
+    if (!activePluginsCsv || !activePluginsCsv[0]) return false;
+    std::error_code ec;
+    for (const auto& fileEntry : std::filesystem::directory_iterator(wipDir, ec)) {
+        if (!fileEntry.is_regular_file(ec)) continue;
+        char markerStem[48] = {};
+        if (!TryExtractOwnedMarkerStem(fileEntry.path().filename().string(), markerStem, sizeof(markerStem))) {
+            continue;
+        }
+        const char* p = activePluginsCsv;
+        while (*p) {
+            while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+            const char* start = p;
+            while (*p && *p != ',' && *p != ' ' && *p != '\t') ++p;
+            const size_t tokLen = static_cast<size_t>(p - start);
+            if (tokLen == 0u || tokLen >= 48u) continue;
+            char tok[48] = {};
+            memcpy(tok, start, tokLen);
+            tok[tokLen] = '\0';
+            if (PluginConflict_IsBlockedPluginId(tok) || _stricmp(tok, "RepublicMP") == 0) continue;
+            if (DoesPluginMatchOwnedMarkerStem(tok, markerStem)) {
+                if (outMatchedPlugin && outPluginCap > 0) {
+                    strncpy_s(outMatchedPlugin, outPluginCap, tok, _TRUNCATE);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static uint64_t TryParseAllDigitsModId(const std::string& s)
+{
+    if (s.empty()) return 0ULL;
+    for (unsigned char ch : s) {
+        if (ch < '0' || ch > '9') return 0ULL;
+    }
+    char* endPtr = nullptr;
+    errno = 0;
+    const uint64_t id = _strtoui64(s.c_str(), &endPtr, 10);
+    if (errno == ERANGE || !endPtr || *endPtr != '\0' || !IsValidWorkshopModId(id)) return 0ULL;
+    return id;
+}
+
+static void DiscoverPluginOwnedWipItemsAtRoot(const char* gameRootDir,
+                                              const char* activePluginsCsv,
+                                              std::vector<PluginOwnedWipItem>& outItems)
+{
+    outItems.clear();
+    if (!gameRootDir || !gameRootDir[0] || !activePluginsCsv || !activePluginsCsv[0]) return;
+    std::error_code ec;
+    const std::filesystem::path wipRoot = std::filesystem::path(gameRootDir) / "media_soviet" / "workshop_wip";
+    if (!std::filesystem::exists(wipRoot, ec) || !std::filesystem::is_directory(wipRoot, ec)) return;
+
+    for (const auto& entry : std::filesystem::directory_iterator(wipRoot, ec)) {
+        if (!entry.is_directory(ec)) continue;
+        const std::string folderName = entry.path().filename().string();
+        if (folderName.empty() || folderName.size() >= sizeof(PluginOwnedWipItem::folderName) ||
+            !ModSync_IsSafePluginId(folderName.c_str())) {
+            continue;
+        }
+        const std::filesystem::path cfgPath = entry.path() / "workshopconfig.ini";
+        if (!IsRegularFile(cfgPath)) continue;
+
+        char matchedPlugin[48] = {};
+        if (!TryMatchWipDirToActivePluginsCsv(entry.path(), activePluginsCsv, matchedPlugin, sizeof(matchedPlugin))) {
+            continue;
+        }
+
+        PluginOwnedWipItem item = {};
+        strncpy_s(item.folderName, sizeof(item.folderName), folderName.c_str(), _TRUNCATE);
+        strncpy_s(item.matchedPluginId, sizeof(item.matchedPluginId), matchedPlugin, _TRUNCATE);
+        item.numericId = TryParseAllDigitsModId(folderName);
+        item.itemType = WORKSHOP_ITEMTYPE_UNKNOWN;
+        _snprintf_s(item.title, sizeof(item.title), _TRUNCATE, "%s WIP (%s)", matchedPlugin, folderName.c_str());
+        ReadWorkshopConfigBasic(cfgPath.string().c_str(), item.title, sizeof(item.title), &item.itemType);
+        outItems.push_back(item);
+    }
+
+    std::sort(outItems.begin(), outItems.end(),
+              [](const PluginOwnedWipItem& a, const PluginOwnedWipItem& b) {
+                  if (a.numericId != b.numericId) return a.numericId < b.numericId;
+                  return _stricmp(a.folderName, b.folderName) < 0;
+              });
+}
+
+static void BuildEnabledHostPluginsCsvLocked(std::string& outCsv)
+{
+    outCsv.clear();
+    if (g_sessionPluginsOverridden && !g_activeSessionPluginsCsv.empty()) {
+        outCsv = g_activeSessionPluginsCsv;
+        return;
+    }
+    for (const auto& pe : g_plugins) {
+        const bool enabledNow = g_sessionPluginsOverridden ? pe.effectiveEnabled : pe.localEnabled;
+        if (!enabledNow) continue;
+        if (PluginConflict_IsBlockedPluginId(pe.id) || _stricmp(pe.id, "RepublicMP") == 0 ||
+            !ModSync_IsSafePluginId(pe.id)) {
+            continue;
+        }
+        if (!outCsv.empty()) outCsv += ",";
+        outCsv += pe.id;
+    }
+}
+
 static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, std::vector<uint64_t>& outActiveIds,
                                          uint32_t commonDlcMask, bool dlcMaskActive)
 {
     outActiveIds.clear();
     if (g_packMode == MOD_PACK_VANILLA_ONLY) {
+        ReplaceAutoAllowedGenWipLocked({});
         return; // Vanilla: 0 Workshop gameplay mods (only TEXT localization kept by filter)
     }
 
@@ -2123,6 +2543,27 @@ static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, s
             }
         }
     }
+
+    std::string hostPluginsCsv;
+    BuildEnabledHostPluginsCsvLocked(hostPluginsCsv);
+    char rootDir[MAX_PATH] = {};
+    std::vector<std::string> autoWipStems;
+    if (!hostPluginsCsv.empty() && GetExeRootDir(rootDir, sizeof(rootDir)) && rootDir[0]) {
+        std::vector<PluginOwnedWipItem> ownedWips;
+        DiscoverPluginOwnedWipItemsAtRoot(rootDir, hostPluginsCsv.c_str(), ownedWips);
+        for (const auto& w : ownedWips) {
+            if (w.numericId != 0 && IsModDisabledInCatalogLocked(w.numericId)) continue;
+            if (w.numericId != 0 && !SafeIsWorkshopItemAllowedByCommonDlc(g_exeBase, w.numericId, commonDlcMask, dlcMaskActive)) {
+                continue;
+            }
+            autoWipStems.emplace_back(w.folderName);
+            if (w.numericId != 0 && !IsRepublicMpSelfId(w.numericId) &&
+                std::find(outActiveIds.begin(), outActiveIds.end(), w.numericId) == outActiveIds.end()) {
+                outActiveIds.push_back(w.numericId);
+            }
+        }
+    }
+    ReplaceAutoAllowedGenWipLocked(autoWipStems);
     std::sort(outActiveIds.begin(), outActiveIds.end());
 }
 
@@ -2510,6 +2951,9 @@ bool ModSync_GetDownloadProgress(ModDownloadProgress* outProgress)
     return outProgress->active;
 }
 
+static bool VerifyPendingDownloadedWorkshopPluginDllsLocked(uint64_t workshopId,
+                                                            char* outFailReason, size_t failCap);
+
 static bool TickDownloadProgressInternal(ULONGLONG nowMs, bool useMock,
                                          uint32_t (*mockStateFn)(uint64_t),
                                          bool (*mockDlInfoFn)(uint64_t, uint64_t*, uint64_t*))
@@ -2565,21 +3009,26 @@ static bool TickDownloadProgressInternal(ULONGLONG nowMs, bool useMock,
         const bool activeTransfer = (st & (k_EItemStateDownloading | k_EItemStateDownloadPending)) != 0;
         const bool needsUpdate = (st & k_EItemStateNeedsUpdate) != 0;
 
-        if (ModSync_IsUgcStateInstalledAndCurrent(st) && !activeTransfer) {
+        const bool readyViaUgc = ModSync_IsUgcStateInstalledAndCurrent(st) && !activeTransfer;
+        const bool readyViaEngineDir = !readyViaUgc && !useMock && !needsUpdate &&
+                                       !activeTransfer && HasEngineSubscribedFolder(item.id);
+        if (readyViaUgc || readyViaEngineDir) {
+            if (!VerifyPendingDownloadedWorkshopPluginDllsLocked(item.id, item.failReason, sizeof(item.failReason))) {
+                item.failed = true;
+                batchMadeProgress = true;
+                ++failedCount;
+                DiagLog_Printf("MOD_SYNC", "Workshop DLL plugin verification FAILED for #%llu (%s): %s",
+                               (unsigned long long)item.id, item.title, item.failReason);
+                continue;
+            }
             item.installed = true;
             g_restartRequiredAfterModDownload = true;
             batchMadeProgress = true;
             ++finishedCount;
-            DiagLog_Printf("MOD_SYNC", "Workshop mod downloaded & installed: #%llu (%s)",
-                           (unsigned long long)item.id, item.title);
-            continue;
-        }
-
-        if (!useMock && !needsUpdate && !activeTransfer && HasEngineSubscribedFolder(item.id)) {
-            item.installed = true;
-            g_restartRequiredAfterModDownload = true;
-            batchMadeProgress = true;
-            ++finishedCount;
+            if (readyViaUgc) {
+                DiagLog_Printf("MOD_SYNC", "Workshop mod downloaded & installed: #%llu (%s)",
+                               (unsigned long long)item.id, item.title);
+            }
             continue;
         }
 
@@ -2833,57 +3282,17 @@ void ModSync_SetDownloadStateForTest(int totalCount, int completedCount, bool ac
 }
 
 // ---------------------------------------------------------------------------
-// Plugin config serialization helpers
+// RPMPMOD4 Plugin Manifest, SHA-256 / Anti-RCE Verification, Virtual .ini & Quarantine
 // ---------------------------------------------------------------------------
 
-struct PluginPayload {
-    WirePluginIniHeader hdr;
-    std::vector<BYTE>   data;
-};
+static constexpr const char* kRpmpMod4MismatchMsg =
+    "mod manifest protocol mismatch (expected RPMPMOD4 — update RepublicMP)";
 
-static void CollectPluginPayloads(std::string& outEnabledCsv, std::vector<PluginPayload>& outPayloads,
-                                  std::vector<std::string>& outFilteredIds)
+static void SetModErrOut(char* errOut, size_t errSize, const char* msg)
 {
-    outEnabledCsv.clear();
-    outPayloads.clear();
-    outFilteredIds.clear();
-    for (const auto& pe : g_plugins) {
-        if (!pe.localEnabled) continue;
-        if (PluginConflict_IsBlockedPluginId(pe.id)) {
-            outFilteredIds.emplace_back(pe.id);
-            continue;
-        }
-        if (!outEnabledCsv.empty()) outEnabledCsv += ",";
-        outEnabledCsv += pe.id;
-
-        FILE* f = nullptr;
-        if (pe.iniPath[0] && fopen_s(&f, pe.iniPath, "rb") == 0 && f) {
-            fseek(f, 0, SEEK_END);
-            long sz = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (sz > 0 && sz <= 256 * 1024) {
-                PluginPayload pp = {};
-                strncpy_s(pp.hdr.id, sizeof(pp.hdr.id), pe.id, _TRUNCATE);
-                pp.hdr.byteSize = (uint32_t)sz;
-                pp.data.resize((size_t)sz);
-                fread(pp.data.data(), 1, (size_t)sz, f);
-                outPayloads.push_back(std::move(pp));
-            }
-            fclose(f);
-        }
+    if (errOut && errSize > 0) {
+        strncpy_s(errOut, errSize, msg ? msg : "", _TRUNCATE);
     }
-}
-
-static bool SendPluginPayloads(SOCKET sock, const std::vector<PluginPayload>& payloads, char* errOut, size_t errSize)
-{
-    for (const auto& pp : payloads) {
-        if (!NetworkSendExact(sock, &pp.hdr, sizeof(pp.hdr)) ||
-            (pp.hdr.byteSize > 0 && !NetworkSendExact(sock, pp.data.data(), pp.hdr.byteSize))) {
-            _snprintf_s(errOut, errSize, _TRUNCATE, "lost connection sending plugin configs");
-            return false;
-        }
-    }
-    return true;
 }
 
 static bool IsWindowsReservedDeviceStem(const char* s, size_t stemLen)
@@ -2898,164 +3307,1150 @@ static bool IsWindowsReservedDeviceStem(const char* s, size_t stemLen)
     return false;
 }
 
-static bool IsSafePluginId(const char* id)
+bool ModSync_IsSafePluginId(const char* id)
 {
     if (!id || !id[0] || id[0] == '.') return false;
     size_t len = 0;
     char prev = '\0';
     for (const char* p = id; *p; ++p) {
-        unsigned char c = (unsigned char)*p;
-        bool okChar = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        const unsigned char c = static_cast<unsigned char>(*p);
+        const bool okChar = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
         if (!okChar) return false;
         if (c == '.' && prev == '.') return false;
-        prev = (char)c;
+        prev = static_cast<char>(c);
         ++len;
-        if (len >= 64) return false;
+        if (len >= sizeof(WirePluginEntryV4::id)) return false;
     }
     if (prev == '.') return false;
     const char* dot = strchr(id, '.');
-    size_t stemLen = dot ? (size_t)(dot - id) : len;
+    const size_t stemLen = dot ? static_cast<size_t>(dot - id) : len;
     return !IsWindowsReservedDeviceStem(id, stemLen);
 }
 
-static void SetModErrOut(char* errOut, size_t errSize, const char* msg)
+static bool IsNonZeroSha256(const uint8_t sha[32])
 {
-    if (errOut && errSize > 0) {
-        strncpy_s(errOut, errSize, msg ? msg : "", _TRUNCATE);
+    if (!sha) return false;
+    uint8_t acc = 0;
+    for (size_t i = 0; i < 32u; ++i) {
+        acc |= sha[i];
     }
+    return acc != 0u;
+}
+
+static bool ContainsCaseInsensitiveId(const std::vector<std::string>& list, const char* id)
+{
+    if (!id || !id[0]) return false;
+    for (const auto& existing : list) {
+        if (_stricmp(existing.c_str(), id) == 0) return true;
+    }
+    return false;
+}
+
+static bool CsvContainsPluginId(const char* csv, const char* targetId)
+{
+    if (!csv || !csv[0] || !targetId || !targetId[0]) return false;
+    const size_t targetLen = strlen(targetId);
+    const char* p = csv;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        const char* start = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') ++p;
+        const size_t len = static_cast<size_t>(p - start);
+        if (len == targetLen && _strnicmp(start, targetId, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ModSync_SetCoopRegisteredCsvProviderForTest(ModSync_CoopRegisteredCsvProviderFn fn)
+{
+    LockMods();
+    g_testCoopRegisteredCsvProvider = fn;
+    UnlockMods();
+}
+
+static void QueryCoopRegisteredPluginsCsv(char* outCsv, size_t maxLen)
+{
+    if (!outCsv || maxLen == 0) return;
+    outCsv[0] = '\0';
+    ModSync_CoopRegisteredCsvProviderFn testFn = nullptr;
+    LockMods();
+    testFn = g_testCoopRegisteredCsvProvider;
+    UnlockMods();
+    if (testFn) {
+        testFn(outCsv, maxLen);
+        outCsv[maxLen - 1] = '\0';
+        return;
+    }
+    (void)CoopPluginSync_BuildRegisteredCsv(outCsv, maxLen);
+    outCsv[maxLen - 1] = '\0';
+}
+
+bool ModSync_RegisterAllowedGeneratedWipFolder(const char* folderName)
+{
+    if (!ModSync_IsSafePluginId(folderName)) return false;
+    LockMods();
+    if (IsLeafInAllowedGenWipPod(folderName, &g_manualAllowedGeneratedWipSnap)) {
+        UnlockMods();
+        return true;
+    }
+    if (g_manualAllowedGeneratedWipSnap.count >= kMaxAllowedGenWipFolders) {
+        UnlockMods();
+        return false;
+    }
+    const int slot = g_manualAllowedGeneratedWipSnap.count++;
+    strncpy_s(g_manualAllowedGeneratedWipSnap.names[slot],
+              sizeof(g_manualAllowedGeneratedWipSnap.names[slot]),
+              folderName, _TRUNCATE);
+    RebuildCombinedAllowedGenWipLocked();
+    UnlockMods();
+    return true;
+}
+
+void ModSync_ClearAllowedGeneratedWipFolders(void)
+{
+    LockMods();
+    memset(&g_manualAllowedGeneratedWipSnap, 0, sizeof(g_manualAllowedGeneratedWipSnap));
+    memset(&g_autoPluginGeneratedWipSnap, 0, sizeof(g_autoPluginGeneratedWipSnap));
+    memset(&g_allowedGeneratedWipSnap, 0, sizeof(g_allowedGeneratedWipSnap));
+    UnlockMods();
+}
+
+bool ModSync_IsGeneratedWipFolderAllowed(const char* folderOrTypeName)
+{
+    char leaf[64] = {};
+    if (!ExtractWipFolderLeafPod(folderOrTypeName, true, leaf, sizeof(leaf))) {
+        return false;
+    }
+    LockMods();
+    const bool allowed = IsLeafInAllowedGenWipPod(leaf, &g_allowedGeneratedWipSnap);
+    UnlockMods();
+    return allowed;
+}
+
+static std::string FormatModIdSample(const std::vector<WireModEntry>& mods, size_t maxShown);
+
+static void FormatMissingClientWipModsError(const char* activePluginsCsv,
+                                            const std::vector<WireModEntry>& missingWips,
+                                            char* outMsg, size_t outCap)
+{
+    if (!outMsg || outCap == 0) return;
+    outMsg[0] = '\0';
+    const std::string wipIds = FormatModIdSample(missingWips, 6);
+    if (activePluginsCsv && activePluginsCsv[0]) {
+        _snprintf_s(outMsg, outCap, _TRUNCATE,
+                    Tr("Отсутствуют сгенерированные файлы DLL-мода [%s] в media_soviet\\workshop_wip: [%s] — запустите установщик мода на клиенте",
+                       "Missing generated workshop_wip folders [%s] in media_soviet\\workshop_wip required by active DLL plugin(s) [%s] — run the mod installer on Client"),
+                    Tr(activePluginsCsv, wipIds.c_str()),
+                    Tr(wipIds.c_str(), activePluginsCsv));
+    } else {
+        _snprintf_s(outMsg, outCap, _TRUNCATE,
+                    Tr("У хоста включены локальные WIP-моды, недоступные в Steam Workshop: [%s]",
+                       "Host has local WIP mods unavailable on Steam Workshop: [%s]"),
+                    wipIds.c_str());
+    }
+}
+
+int ModSync_CollectPluginOwnedWipModsAtRoot(const char* gameRootDir,
+                                            const char* activePluginsCsv,
+                                            WireModEntry* outMods,
+                                            int maxOut,
+                                            bool registerAllowedWip)
+{
+    char resolvedRoot[MAX_PATH] = {};
+    if (!ResolveEffectiveGameRootDir(gameRootDir, resolvedRoot, sizeof(resolvedRoot)) || !resolvedRoot[0]) {
+        if (registerAllowedWip) {
+            LockMods();
+            ReplaceAutoAllowedGenWipLocked({});
+            UnlockMods();
+        }
+        return 0;
+    }
+
+    std::vector<PluginOwnedWipItem> items;
+    DiscoverPluginOwnedWipItemsAtRoot(resolvedRoot, activePluginsCsv, items);
+    if (registerAllowedWip) {
+        std::vector<std::string> stems;
+        stems.reserve(items.size());
+        for (const auto& it : items) {
+            stems.emplace_back(it.folderName);
+        }
+        LockMods();
+        ReplaceAutoAllowedGenWipLocked(stems);
+        UnlockMods();
+    }
+
+    int written = 0;
+    for (const auto& it : items) {
+        if (outMods && written < maxOut) {
+            WireModEntry wm = {};
+            wm.id = it.numericId;
+            wm.isWip = 1;
+            wm.itemType = static_cast<uint8_t>(it.itemType);
+            strncpy_s(wm.title, sizeof(wm.title), it.title, _TRUNCATE);
+            outMods[written] = wm;
+        }
+        ++written;
+    }
+    return written;
+}
+
+bool ModSync_VerifyClientRequiredPluginWipModsAtRoot(const char* clientGameRootDir,
+                                                     const char* activePluginsCsv,
+                                                     const WireModEntry* requiredMods,
+                                                     size_t requiredCount,
+                                                     char* errOut,
+                                                     size_t errSize,
+                                                     bool registerAllowedWip)
+{
+    SetModErrOut(errOut, errSize, "");
+    char resolvedRoot[MAX_PATH] = {};
+    if (!ResolveEffectiveGameRootDir(clientGameRootDir, resolvedRoot, sizeof(resolvedRoot)) || !resolvedRoot[0]) {
+        SetModErrOut(errOut, errSize, "failed to resolve Client game root directory");
+        return false;
+    }
+
+    std::vector<WireModEntry> missingWips;
+    std::vector<std::string> allowedStems;
+    if (requiredMods && requiredCount > 0) {
+        for (size_t i = 0; i < requiredCount; ++i) {
+            const WireModEntry& wm = requiredMods[i];
+            if (wm.isWip == 0 || wm.id == 0 || IsRepublicMpSelfId(wm.id)) continue;
+            char folder[MAX_PATH] = {};
+            bool isWip = false;
+            if (!FindLocalModFolderAtRootEx(wm.id, resolvedRoot, false, folder, sizeof(folder), &isWip)) {
+                missingWips.push_back(wm);
+                continue;
+            }
+            char idStem[32] = {};
+            _snprintf_s(idStem, sizeof(idStem), _TRUNCATE, "%llu", static_cast<unsigned long long>(wm.id));
+            allowedStems.emplace_back(idStem);
+        }
+    }
+
+    if (!missingWips.empty()) {
+        char msg[256] = {};
+        FormatMissingClientWipModsError(activePluginsCsv, missingWips, msg, sizeof(msg));
+        SetModErrOut(errOut, errSize, msg);
+        return false;
+    }
+
+    if (registerAllowedWip) {
+        std::vector<PluginOwnedWipItem> localOwned;
+        DiscoverPluginOwnedWipItemsAtRoot(resolvedRoot, activePluginsCsv, localOwned);
+        for (const auto& it : localOwned) {
+            if (!ContainsCaseInsensitiveId(allowedStems, it.folderName)) {
+                allowedStems.emplace_back(it.folderName);
+            }
+        }
+        LockMods();
+        ReplaceAutoAllowedGenWipLocked(allowedStems);
+        UnlockMods();
+    }
+    return true;
+}
+
+static bool DoesWorkshopModRequireExternalInstaller(const char* wsFolder)
+{
+    if (!wsFolder || !wsFolder[0]) return false;
+    const std::filesystem::path wsRoot(wsFolder);
+    return IsRegularFile(wsRoot / "tools" / "install.ps1") ||
+           IsRegularFile(wsRoot / "install.bat") ||
+           IsRegularFile(wsRoot / "install.ps1");
+}
+
+static void FormatWorkshopInstallerRequiredError(const char* pluginId, uint64_t workshopId,
+                                                 char* outMsg, size_t outCap)
+{
+    if (!outMsg || outCap == 0) return;
+    _snprintf_s(outMsg, outCap, _TRUNCATE,
+                Tr("Мод %s скачан из Мастерской (#%llu), но не установлен — запустите установщик мода (install.bat / tools\\install.ps1) и перезапустите игру",
+                   "Workshop mod %s (#%llu) is downloaded but not installed — run the mod installer (install.bat / tools\\install.ps1) and restart the game"),
+                pluginId ? pluginId : "?",
+                static_cast<unsigned long long>(workshopId));
+}
+
+bool ModSync_VerifyWorkshopPluginDllSha256(const char* workshopFolder, const char* pluginId,
+                                           const uint8_t expectedSha256[32],
+                                           char* outDllPath, size_t outDllPathCap,
+                                           char* errOut, size_t errSize)
+{
+    if (outDllPath && outDllPathCap > 0) outDllPath[0] = '\0';
+    SetModErrOut(errOut, errSize, "");
+    if (!workshopFolder || !workshopFolder[0] || !ModSync_IsSafePluginId(pluginId) ||
+        !IsNonZeroSha256(expectedSha256)) {
+        SetModErrOut(errOut, errSize, "invalid workshop DLL verification parameters");
+        return false;
+    }
+
+    const std::filesystem::path wsRoot(workshopFolder);
+    const std::string dllFile = std::string(pluginId) + ".dll";
+    const std::filesystem::path candidates[3] = {
+        wsRoot / dllFile,
+        wsRoot / "plugins" / dllFile,
+        wsRoot / "TesmioLoader" / "build" / "plugins" / dllFile,
+    };
+
+    std::filesystem::path foundDll;
+    for (const auto& cand : candidates) {
+        if (IsRegularFile(cand)) {
+            foundDll = cand;
+            break;
+        }
+    }
+    if (foundDll.empty()) {
+        char msg[240] = {};
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    Tr("В предмете Steam Workshop отсутствует обязательный DLL-мод: %s.dll",
+                       "Steam Workshop item does not contain required DLL plugin: %s.dll"),
+                    pluginId);
+        SetModErrOut(errOut, errSize, msg);
+        return false;
+    }
+
+    uint8_t actualSha[32] = {};
+    if (!TsmCrypto_Sha256FileA(foundDll.string().c_str(), actualSha)) {
+        SetModErrOut(errOut, errSize, "failed hashing Workshop DLL plugin file");
+        return false;
+    }
+    if (memcmp(actualSha, expectedSha256, 32u) != 0) {
+        char hostHex[65] = {};
+        char wsHex[65] = {};
+        (void)TsmCrypto_FormatSha256Hex(expectedSha256, hostHex, sizeof(hostHex));
+        (void)TsmCrypto_FormatSha256Hex(actualSha, wsHex, sizeof(wsHex));
+        char msg[256] = {};
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    Tr("Несовпадение SHA-256 DLL-мода %s.dll из Steam Workshop (Хост: %.8s..., Мастерская: %.8s...)",
+                       "Workshop DLL plugin SHA-256 mismatch for %s.dll (Host: %.8s..., Workshop: %.8s...)"),
+                    pluginId, hostHex, wsHex);
+        SetModErrOut(errOut, errSize, msg);
+        return false;
+    }
+
+    if (outDllPath && outDllPathCap > 0) {
+        (void)TryCopyPathChecked(foundDll.string(), outDllPath, outDllPathCap);
+    }
+    return true;
+}
+
+static bool StageVerifiedWorkshopDllToPluginDir(const char* verifiedDllPath,
+                                                const char* pluginDir,
+                                                const char* pluginId)
+{
+    if (!verifiedDllPath || !verifiedDllPath[0] || !pluginDir || !pluginDir[0] ||
+        !ModSync_IsSafePluginId(pluginId)) {
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path dstDir(pluginDir);
+    std::filesystem::create_directories(dstDir, ec);
+    const std::filesystem::path dstDll = dstDir / (std::string(pluginId) + ".dll");
+    if (IsRegularFile(dstDll)) {
+        return true; // Never overwrite an existing DLL in plugins folder
+    }
+    if (!std::filesystem::copy_file(std::filesystem::path(verifiedDllPath), dstDll,
+                                    std::filesystem::copy_options::none, ec) || ec) {
+        return false;
+    }
+    const std::filesystem::path srcSig(std::string(verifiedDllPath) + ".sig");
+    const std::filesystem::path dstSig(dstDll.string() + ".sig");
+    if (IsRegularFile(srcSig) && !IsRegularFile(dstSig)) {
+        (void)std::filesystem::copy_file(srcSig, dstSig, std::filesystem::copy_options::none, ec);
+    }
+    return true;
+}
+
+static bool VerifyPendingDownloadedWorkshopPluginDllsLocked(uint64_t workshopId,
+                                                            char* outFailReason, size_t failCap)
+{
+    bool hasAnyCheck = false;
+    for (const auto& chk : g_pendingWorkshopPluginChecks) {
+        if (chk.workshopFileId == workshopId) {
+            hasAnyCheck = true;
+            break;
+        }
+    }
+    if (!hasAnyCheck) return true;
+
+    char wsFolder[MAX_PATH] = {};
+    bool wsIsWip = false;
+    if (!FindLocalModFolder(workshopId, wsFolder, sizeof(wsFolder), &wsIsWip) || !wsFolder[0]) {
+        SetModErrOut(outFailReason, failCap, "downloaded Workshop folder not found for DLL verification");
+        return false;
+    }
+
+    char pluginDir[MAX_PATH] = {};
+    (void)ResolvePluginDllDir(nullptr, pluginDir, sizeof(pluginDir));
+
+    for (const auto& chk : g_pendingWorkshopPluginChecks) {
+        if (chk.workshopFileId != workshopId) continue;
+        char verifiedDll[MAX_PATH] = {};
+        if (!ModSync_VerifyWorkshopPluginDllSha256(wsFolder, chk.pluginId, chk.expectedSha256,
+                                                   verifiedDll, sizeof(verifiedDll),
+                                                   outFailReason, failCap)) {
+            return false;
+        }
+        if (DoesWorkshopModRequireExternalInstaller(wsFolder)) {
+            FormatWorkshopInstallerRequiredError(chk.pluginId, workshopId, outFailReason, failCap);
+            return false;
+        }
+        if (pluginDir[0]) {
+            (void)StageVerifiedWorkshopDllToPluginDir(verifiedDll, pluginDir, chk.pluginId);
+        }
+    }
+
+    g_pendingWorkshopPluginChecks.erase(
+        std::remove_if(g_pendingWorkshopPluginChecks.begin(), g_pendingWorkshopPluginChecks.end(),
+                       [workshopId](const PendingWorkshopPluginVerifyEntry& e) {
+                           return e.workshopFileId == workshopId;
+                       }),
+        g_pendingWorkshopPluginChecks.end());
+    return true;
+}
+
+static uint64_t ResolveHostPluginWorkshopFileIdLocked(const char* pluginId, const uint8_t dllSha256[32])
+{
+    if (!ModSync_IsSafePluginId(pluginId) || !IsNonZeroSha256(dllSha256)) return 0ULL;
+    for (const auto& m : g_mods) {
+        if (m.isWip || m.isDisabled || !IsValidWorkshopModId(m.id) || IsRepublicMpSelfId(m.id)) continue;
+        char folder[MAX_PATH] = {};
+        if (m.folderPath[0]) {
+            strncpy_s(folder, sizeof(folder), m.folderPath, _TRUNCATE);
+        } else {
+            bool isWip = false;
+            if (!FindLocalModFolder(m.id, folder, sizeof(folder), &isWip) || isWip) continue;
+        }
+        if (folder[0] && ModSync_VerifyWorkshopPluginDllSha256(folder, pluginId, dllSha256,
+                                                               nullptr, 0, nullptr, 0)) {
+            return m.id;
+        }
+    }
+    return 0ULL;
+}
+
+static bool ReadHostPluginIniBytes(const char* iniPath, std::vector<uint8_t>& outBytes,
+                                   char* errOut, size_t errSize)
+{
+    outBytes.clear();
+    if (!iniPath || !iniPath[0]) return true;
+    const DWORD attr = GetFileAttributesA(iniPath);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return true; // Optional .ini not present -> 0-byte entry
+    }
+    FILE* f = nullptr;
+    if (fopen_s(&f, iniPath, "rb") != 0 || !f) {
+        SetModErrOut(errOut, errSize, "failed opening host plugin .ini file");
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    const long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > static_cast<long>(MODSYNC_MAX_PLUGIN_INI_BYTES * 2u)) {
+        fclose(f);
+        SetModErrOut(errOut, errSize, "host plugin .ini exceeds 64 KB limit");
+        return false;
+    }
+    if (sz == 0) {
+        fclose(f);
+        return true;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    const size_t got = fread(raw.data(), 1, raw.size(), f);
+    fclose(f);
+    if (got != raw.size()) {
+        SetModErrOut(errOut, errSize, "failed reading host plugin .ini file");
+        return false;
+    }
+    if (raw.size() <= MODSYNC_MAX_PLUGIN_INI_BYTES) {
+        outBytes = std::move(raw);
+        return true;
+    }
+    // Normalize CRLF -> LF if raw size slightly exceeded 64 KB due to CRLF line endings
+    outBytes.reserve(MODSYNC_MAX_PLUGIN_INI_BYTES);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+        outBytes.push_back(raw[i]);
+    }
+    if (outBytes.size() > MODSYNC_MAX_PLUGIN_INI_BYTES) {
+        outBytes.clear();
+        SetModErrOut(errOut, errSize, "host plugin .ini exceeds 64 KB limit");
+        return false;
+    }
+    return true;
+}
+
+static bool CollectHostPluginsV4Locked(std::string& outEnabledCsv,
+                                       std::vector<ModSyncPluginManifestItem>& outItems,
+                                       std::vector<std::string>& outFilteredIds,
+                                       char* errOut, size_t errSize)
+{
+    outEnabledCsv.clear();
+    outItems.clear();
+    outFilteredIds.clear();
+
+    char coopRegisteredCsv[2048] = {};
+    QueryCoopRegisteredPluginsCsv(coopRegisteredCsv, sizeof(coopRegisteredCsv));
+    char pluginDir[MAX_PATH] = {};
+    (void)ResolvePluginDllDir(nullptr, pluginDir, sizeof(pluginDir));
+    char baseDir[MAX_PATH] = {};
+    (void)ResolvePluginBaseDir(nullptr, baseDir, sizeof(baseDir));
+
+    size_t totalIniBytes = 0;
+    for (const auto& pe : g_plugins) {
+        const bool enabledNow = g_sessionPluginsOverridden ? pe.effectiveEnabled : pe.localEnabled;
+        if (!enabledNow) continue;
+        if (PluginConflict_IsBlockedPluginId(pe.id)) {
+            outFilteredIds.emplace_back(pe.id);
+            continue;
+        }
+        if (_stricmp(pe.id, "RepublicMP") == 0 || !ModSync_IsSafePluginId(pe.id)) continue;
+        if (outItems.size() >= MODSYNC_MAX_PLUGIN_COUNT) {
+            SetModErrOut(errOut, errSize, "enabled host plugin count exceeds RPMPMOD4 limit (32)");
+            return false;
+        }
+
+        ModSyncPluginManifestItem item = {};
+        strncpy_s(item.entry.id, sizeof(item.entry.id), pe.id, _TRUNCATE);
+        memcpy(item.entry.dllSha256, pe.dllSha256, sizeof(item.entry.dllSha256));
+        if (!IsNonZeroSha256(item.entry.dllSha256)) {
+            const std::string dllFile = pe.file[0] ? std::string(pe.file) : (std::string(pe.id) + ".dll");
+            std::filesystem::path foundDll;
+            if (FindPluginFileAcrossRoots(nullptr, dllFile.c_str(), &foundDll)) {
+                (void)TsmCrypto_Sha256FileA(foundDll.string().c_str(), item.entry.dllSha256);
+            } else if (pluginDir[0]) {
+                char dllPath[MAX_PATH] = {};
+                _snprintf_s(dllPath, sizeof(dllPath), _TRUNCATE, "%s\\%s", pluginDir, dllFile.c_str());
+                (void)TsmCrypto_Sha256FileA(dllPath, item.entry.dllSha256);
+            }
+        }
+        if (!IsNonZeroSha256(item.entry.dllSha256)) {
+            // Skip synthetic v1 mock entries that have no backing DLL file on disk
+            continue;
+        }
+
+        item.entry.workshopFileId = ResolveHostPluginWorkshopFileIdLocked(pe.id, item.entry.dllSha256);
+        item.entry.tesmioApiVersion = pe.apiVersion ? pe.apiVersion : TSM_API_VERSION;
+        uint32_t caps = 0u;
+        if (CsvContainsPluginId(coopRegisteredCsv, pe.id)) caps |= MODSYNC_PLUGIN_CAP_COOP_SYNC;
+        if (pe.hasValidSig) caps |= MODSYNC_PLUGIN_CAP_VALID_SIG;
+        item.entry.capabilityFlags = caps;
+        item.entry.riskFlags = pe.riskFlags;
+
+        char resolvedIniPath[MAX_PATH] = {};
+        if (pe.iniPath[0] && IsRegularFile(std::filesystem::path(pe.iniPath))) {
+            strncpy_s(resolvedIniPath, sizeof(resolvedIniPath), pe.iniPath, _TRUNCATE);
+        } else {
+            const std::string iniName = std::string(pe.id) + ".ini";
+            std::filesystem::path foundIni;
+            if (FindPluginFileAcrossRoots(nullptr, iniName.c_str(), &foundIni)) {
+                strncpy_s(resolvedIniPath, sizeof(resolvedIniPath), foundIni.string().c_str(), _TRUNCATE);
+            } else if (pe.iniPath[0]) {
+                strncpy_s(resolvedIniPath, sizeof(resolvedIniPath), pe.iniPath, _TRUNCATE);
+            } else if (baseDir[0]) {
+                _snprintf_s(resolvedIniPath, sizeof(resolvedIniPath), _TRUNCATE, "%s\\plugins\\%s.ini", baseDir, pe.id);
+            }
+        }
+        if (!ReadHostPluginIniBytes(resolvedIniPath, item.iniBytes, errOut, errSize)) {
+            return false;
+        }
+        totalIniBytes += item.iniBytes.size();
+        if (totalIniBytes > MODSYNC_MAX_TOTAL_PLUGIN_INI_BYTES) {
+            SetModErrOut(errOut, errSize, "total host plugin .ini payload exceeds 512 KB limit");
+            return false;
+        }
+        item.entry.iniByteSize = static_cast<uint32_t>(item.iniBytes.size());
+
+        if (!outEnabledCsv.empty()) outEnabledCsv += ",";
+        outEnabledCsv += pe.id;
+        outItems.push_back(std::move(item));
+    }
+    return true;
 }
 
 static bool IsValidEnabledPluginsCsv(const char* csv)
 {
     if (!csv || !csv[0]) return true;
+    std::vector<std::string> seen;
     const char* p = csv;
     for (;;) {
         const char* comma = strchr(p, ',');
-        const size_t tokLen = comma ? (size_t)(comma - p) : strlen(p);
-        if (tokLen == 0 || tokLen >= 64) return false;
-        char tok[64] = {};
+        const size_t tokLen = comma ? static_cast<size_t>(comma - p) : strlen(p);
+        if (tokLen == 0 || tokLen >= sizeof(WirePluginEntryV4::id)) return false;
+        char tok[48] = {};
         memcpy(tok, p, tokLen);
         tok[tokLen] = '\0';
-        if (!IsSafePluginId(tok)) return false;
+        if (!ModSync_IsSafePluginId(tok)) return false;
+        if (ContainsCaseInsensitiveId(seen, tok)) return false;
+        seen.emplace_back(tok);
         if (!comma) break;
         p = comma + 1;
     }
     return true;
 }
 
-static bool VerifyRequiredPluginsInstalled(const char* enabledCsv, char* missingOut, size_t missingCap)
+static bool ValidateRpmpMod4Header(const WireModManifestHeader& hdr, char* errOut, size_t errSize)
 {
-    if (missingOut && missingCap > 0) missingOut[0] = '\0';
-    if (!enabledCsv || !enabledCsv[0]) return true;
-    if (!g_pluginMgr && g_host && g_host->consume) {
-        g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
-    }
-    if (!g_pluginMgr) return true; // no plugin manager service active (e.g., standalone test harness)
-
-    std::vector<std::string> installedIds;
-    const int n = g_pluginMgr->count();
-    for (int i = 0; i < n; ++i) {
-        char id[64] = {};
-        char ini[260] = {};
-        int locEn = 0, effEn = 0;
-        if (g_pluginMgr->getInfo(i, id, sizeof(id), ini, sizeof(ini), &locEn, &effEn) && id[0]) {
-            installedIds.emplace_back(id);
-        }
-    }
-
-    const char* p = enabledCsv;
-    for (;;) {
-        const char* comma = strchr(p, ',');
-        const char* tokStart = p;
-        const char* tokEnd = comma ? comma : (p + strlen(p));
-        while (tokStart < tokEnd && (*tokStart == ' ' || *tokStart == '\t')) ++tokStart;
-        while (tokEnd > tokStart && (tokEnd[-1] == ' ' || tokEnd[-1] == '\t')) --tokEnd;
-        std::string req(tokStart, static_cast<size_t>(tokEnd - tokStart));
-        if (PluginConflict_IsBlockedPluginId(req.c_str())) {
-            LogBlockedModSyncPluginOnce("required", req.c_str());
-            if (!comma) break;
-            p = comma + 1;
-            continue;
-        }
-        bool found = false;
-        for (const auto& inst : installedIds) {
-            if (_stricmp(inst.c_str(), req.c_str()) == 0) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            if (missingOut && missingCap > 0) {
-                strncpy_s(missingOut, missingCap, req.c_str(), _TRUNCATE);
-            }
-            return false;
-        }
-        if (!comma) break;
-        p = comma + 1;
-    }
-    return true;
-}
-
-static bool ReceivePluginPayloads(SOCKET sock, uint32_t pluginCount, const char* enabledCsv,
-                                  std::filesystem::path& outSessionIniDir, char* errOut, size_t errSize)
-{
-    char rootDir[MAX_PATH] = {};
-    if (!GetExeRootDir(rootDir, sizeof(rootDir)) || !rootDir[0]) {
-        SetModErrOut(errOut, errSize, "failed to resolve game root directory");
+    if (memcmp(hdr.magic, "RPMPMOD4", 8u) != 0) {
+        SetModErrOut(errOut, errSize, kRpmpMod4MismatchMsg);
         return false;
     }
-    if (!IsValidEnabledPluginsCsv(enabledCsv)) {
+    if (hdr.modCount > MODSYNC_MAX_MOD_COUNT || hdr.pluginCount > MODSYNC_MAX_PLUGIN_COUNT) {
+        SetModErrOut(errOut, errSize, "invalid or out-of-bounds RPMPMOD4 manifest counts");
+        return false;
+    }
+    if (memchr(hdr.enabledPluginsCsv, '\0', sizeof(hdr.enabledPluginsCsv)) == nullptr ||
+        !IsValidEnabledPluginsCsv(hdr.enabledPluginsCsv)) {
         SetModErrOut(errOut, errSize, "invalid enabled plugin list");
         return false;
     }
+    return true;
+}
+
+static bool ValidateNextPluginEntryV4(const WirePluginEntryV4& entry,
+                                      std::vector<std::string>& ioSeenIds,
+                                      size_t* ioTotalIniBytes,
+                                      char* errOut, size_t errSize)
+{
+    if (memchr(entry.id, '\0', sizeof(entry.id)) == nullptr || !ModSync_IsSafePluginId(entry.id)) {
+        SetModErrOut(errOut, errSize, "invalid plugin config identifier");
+        return false;
+    }
+    if (ContainsCaseInsensitiveId(ioSeenIds, entry.id)) {
+        SetModErrOut(errOut, errSize, "duplicate plugin identifier in RPMPMOD4 manifest");
+        return false;
+    }
+    if (entry.iniByteSize > MODSYNC_MAX_PLUGIN_INI_BYTES) {
+        SetModErrOut(errOut, errSize, "plugin .ini payload exceeds 64 KB limit");
+        return false;
+    }
+    if (ioTotalIniBytes) {
+        if (*ioTotalIniBytes + static_cast<size_t>(entry.iniByteSize) > MODSYNC_MAX_TOTAL_PLUGIN_INI_BYTES) {
+            SetModErrOut(errOut, errSize, "total plugin .ini payload exceeds 512 KB limit");
+            return false;
+        }
+        *ioTotalIniBytes += static_cast<size_t>(entry.iniByteSize);
+    }
+    ioSeenIds.emplace_back(entry.id);
+    return true;
+}
+
+static bool ValidateEnabledCsvAgainstPluginEntries(const char* explicitCsv,
+                                                   const std::vector<ModSyncPluginManifestItem>& items,
+                                                   std::string& outCanonicalCsv,
+                                                   char* errOut, size_t errSize)
+{
+    outCanonicalCsv.clear();
+    if (explicitCsv && explicitCsv[0] && !IsValidEnabledPluginsCsv(explicitCsv)) {
+        SetModErrOut(errOut, errSize, "invalid enabled plugin list");
+        return false;
+    }
+
+    std::vector<std::string> entryIds;
+    entryIds.reserve(items.size());
+    for (const auto& item : items) {
+        if (PluginConflict_IsBlockedPluginId(item.entry.id)) {
+            LogBlockedModSyncPluginOnce("required", item.entry.id);
+            continue;
+        }
+        if (_stricmp(item.entry.id, "RepublicMP") == 0) continue;
+        entryIds.emplace_back(item.entry.id);
+        if (!outCanonicalCsv.empty()) outCanonicalCsv += ",";
+        outCanonicalCsv += item.entry.id;
+    }
+
+    bool sawExplicitSelfOnly = false;
+    if (explicitCsv && explicitCsv[0]) {
+        const char* p = explicitCsv;
+        for (;;) {
+            const char* comma = strchr(p, ',');
+            const size_t tokLen = comma ? static_cast<size_t>(comma - p) : strlen(p);
+            char tok[48] = {};
+            memcpy(tok, p, tokLen);
+            tok[tokLen] = '\0';
+            if (PluginConflict_IsBlockedPluginId(tok)) {
+                LogBlockedModSyncPluginOnce("required", tok);
+            } else if (_stricmp(tok, "RepublicMP") == 0) {
+                sawExplicitSelfOnly = true;
+            } else if (!ContainsCaseInsensitiveId(entryIds, tok)) {
+                SetModErrOut(errOut, errSize, "enabled plugin missing RPMPMOD4 SHA-256 entry");
+                return false;
+            }
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+    if (outCanonicalCsv.empty() && sawExplicitSelfOnly) {
+        outCanonicalCsv = "RepublicMP";
+    }
+    return true;
+}
+
+static bool TryComputeClientInstalledPluginSha256(const char* pluginId,
+                                                  const char* baseDirOverride,
+                                                  const char* pluginDir,
+                                                  bool allowServiceLookup, uint8_t outSha256[32])
+{
+    memset(outSha256, 0, 32u);
+    const std::string dllFile = std::string(pluginId) + ".dll";
+    if (pluginDir && pluginDir[0]) {
+        const std::filesystem::path dllPath = std::filesystem::path(pluginDir) / dllFile;
+        if (IsRegularFile(dllPath) && TsmCrypto_Sha256FileA(dllPath.string().c_str(), outSha256)) {
+            return true;
+        }
+    }
+    std::filesystem::path foundAcrossRoots;
+    if (FindPluginFileAcrossRoots(baseDirOverride, dllFile.c_str(), &foundAcrossRoots) &&
+        TsmCrypto_Sha256FileA(foundAcrossRoots.string().c_str(), outSha256)) {
+        return true;
+    }
+    if (allowServiceLookup) {
+        EnsurePluginManagerServices();
+        if (g_pluginMgrV2) {
+            const int n = g_pluginMgrV2->count();
+            for (int i = 0; i < n; ++i) {
+                TsmPluginExtInfo ext = {};
+                ext.structSize = sizeof(ext);
+                if (!g_pluginMgrV2->getExtInfo(i, &ext)) continue;
+                if (_stricmp(ext.id, pluginId) != 0) continue;
+                if (IsNonZeroSha256(ext.dllSha256)) {
+                    memcpy(outSha256, ext.dllSha256, 32u);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static ModSyncClientResult VerifySingleClientPluginItem(
+    const WirePluginEntryV4& hostEntry,
+    const char* baseDir,
+    const char* baseDirOverride,
+    const char* pluginDir,
+    bool allowServiceLookup,
+    std::vector<WireModEntry>& ioMissingWorkshopMods,
+    std::vector<PendingWorkshopPluginVerifyEntry>& ioPendingChecks,
+    char* errOut, size_t errSize)
+{
+    if (!IsNonZeroSha256(hostEntry.dllSha256)) {
+        SetModErrOut(errOut, errSize, "invalid zero SHA-256 in RPMPMOD4 plugin entry");
+        return MOD_SYNC_CLIENT_ERROR;
+    }
+
+    uint8_t clientSha[32] = {};
+    if (TryComputeClientInstalledPluginSha256(hostEntry.id, baseDirOverride, pluginDir, allowServiceLookup, clientSha)) {
+        if (memcmp(clientSha, hostEntry.dllSha256, 32u) != 0) {
+            char hostHex[65] = {};
+            char cliHex[65] = {};
+            (void)TsmCrypto_FormatSha256Hex(hostEntry.dllSha256, hostHex, sizeof(hostHex));
+            (void)TsmCrypto_FormatSha256Hex(clientSha, cliHex, sizeof(cliHex));
+            char msg[256] = {};
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        Tr("Несовпадение версии DLL-мода %s.dll (SHA-256 Хоста: %.8s..., у вас: %.8s...)",
+                           "DLL plugin SHA-256 mismatch for %s.dll (Host: %.8s..., Client: %.8s...)"),
+                        hostEntry.id, hostHex, cliHex);
+            SetModErrOut(errOut, errSize, msg);
+            return MOD_SYNC_CLIENT_ERROR;
+        }
+        return MOD_SYNC_CLIENT_OK;
+    }
+
+    // DLL is missing from Client's plugins\ folder
+    char hostHex[65] = {};
+    (void)TsmCrypto_FormatSha256Hex(hostEntry.dllSha256, hostHex, sizeof(hostHex));
+
+    if (hostEntry.workshopFileId != 0ULL) {
+        const bool ugcOnline = IsEffectiveUgcOnline();
+        char wsFolder[MAX_PATH] = {};
+        bool wsIsWip = false;
+        bool foundWsFolder = FindLocalModFolderAtRootEx(
+            hostEntry.workshopFileId, baseDir, ugcOnline, wsFolder, sizeof(wsFolder), &wsIsWip) && !wsIsWip;
+        if (!foundWsFolder) {
+            wsIsWip = false;
+            foundWsFolder = FindLocalModFolder(hostEntry.workshopFileId, wsFolder, sizeof(wsFolder), &wsIsWip) && !wsIsWip;
+        }
+        if (foundWsFolder && wsFolder[0]) {
+            char verifiedDllPath[MAX_PATH] = {};
+            if (!ModSync_VerifyWorkshopPluginDllSha256(wsFolder, hostEntry.id, hostEntry.dllSha256,
+                                                       verifiedDllPath, sizeof(verifiedDllPath),
+                                                       errOut, errSize)) {
+                return MOD_SYNC_CLIENT_ERROR;
+            }
+            if (DoesWorkshopModRequireExternalInstaller(wsFolder)) {
+                char msg[256] = {};
+                FormatWorkshopInstallerRequiredError(hostEntry.id, hostEntry.workshopFileId, msg, sizeof(msg));
+                SetModErrOut(errOut, errSize, msg);
+                return MOD_SYNC_CLIENT_ERROR;
+            }
+            if (!StageVerifiedWorkshopDllToPluginDir(verifiedDllPath, pluginDir, hostEntry.id)) {
+                SetModErrOut(errOut, errSize, "failed staging verified Workshop DLL plugin");
+                return MOD_SYNC_CLIENT_ERROR;
+            }
+            return MOD_SYNC_CLIENT_OK;
+        }
+
+        if (ugcOnline && IsValidWorkshopModId(hostEntry.workshopFileId)) {
+            WireModEntry wm = {};
+            wm.id = hostEntry.workshopFileId;
+            wm.isWip = 0;
+            wm.itemType = WORKSHOP_ITEMTYPE_SCRIPT;
+            _snprintf_s(wm.title, sizeof(wm.title), _TRUNCATE, "DLL: %s.dll", hostEntry.id);
+            ioMissingWorkshopMods.push_back(wm);
+
+            PendingWorkshopPluginVerifyEntry chk = {};
+            chk.workshopFileId = hostEntry.workshopFileId;
+            strncpy_s(chk.pluginId, sizeof(chk.pluginId), hostEntry.id, _TRUNCATE);
+            memcpy(chk.expectedSha256, hostEntry.dllSha256, 32u);
+            ioPendingChecks.push_back(chk);
+            return MOD_SYNC_CLIENT_MISSING;
+        }
+    }
+
+    // Anti-RCE invariant: custom local unsigned / offline DLLs are NEVER transferred raw!
+    char msg[256] = {};
+    _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                Tr("Отсутствует DLL-мод Хоста: %s.dll (SHA-256: %.8s...)",
+                   "Missing required Host DLL plugin: %s.dll (SHA-256: %.8s...)"),
+                hostEntry.id, hostHex);
+    SetModErrOut(errOut, errSize, msg);
+    return MOD_SYNC_CLIENT_ERROR;
+}
+
+static bool StageVerifiedClientPluginInis(const std::vector<ModSyncPluginManifestItem>& items,
+                                          const std::filesystem::path& sessionIniDir,
+                                          char* errOut, size_t errSize)
+{
     std::error_code ec;
-    std::filesystem::path sessionIniDir = std::filesystem::path(rootDir) / "plugins" / ".mp_session_ini";
-    std::filesystem::path normSessionIniDir = sessionIniDir.lexically_normal();
+    const std::filesystem::path normSessionIniDir = sessionIniDir.lexically_normal();
     std::filesystem::remove_all(sessionIniDir, ec);
     std::filesystem::create_directories(sessionIniDir, ec);
-
-    auto failCleanup = [&](const char* errMsg) -> bool {
-        SetModErrOut(errOut, errSize, errMsg);
-        std::filesystem::remove_all(sessionIniDir, ec);
+    if (!std::filesystem::is_directory(sessionIniDir, ec)) {
+        SetModErrOut(errOut, errSize, "failed creating .mp_session_ini directory");
         return false;
-    };
+    }
 
-    for (uint32_t i = 0; i < pluginCount; ++i) {
-        WirePluginIniHeader ph = {};
-        if (!NetworkRecvExact(sock, &ph, sizeof(ph)) || ph.byteSize > 256 * 1024) {
-            return failCleanup("lost connection receiving plugin config header");
+    for (const auto& item : items) {
+        if (PluginConflict_IsBlockedPluginId(item.entry.id) ||
+            _stricmp(item.entry.id, "RepublicMP") == 0) {
+            continue;
         }
-        ph.id[sizeof(ph.id) - 1] = '\0';
-        if (!IsSafePluginId(ph.id)) {
-            return failCleanup("invalid plugin config identifier");
-        }
-        std::vector<BYTE> data(ph.byteSize);
-        if (ph.byteSize > 0 && !NetworkRecvExact(sock, data.data(), ph.byteSize)) {
-            return failCleanup("lost connection receiving plugin config data");
-        }
-        std::filesystem::path iniFile = sessionIniDir / (std::string(ph.id) + ".ini");
+        const std::filesystem::path iniFile = sessionIniDir / (std::string(item.entry.id) + ".ini");
         if (iniFile.lexically_normal().parent_path() != normSessionIniDir) {
-            return failCleanup("invalid plugin config path");
+            std::filesystem::remove_all(sessionIniDir, ec);
+            SetModErrOut(errOut, errSize, "invalid plugin config path");
+            return false;
         }
         FILE* f = nullptr;
         if (fopen_s(&f, iniFile.string().c_str(), "wb") != 0 || !f) {
-            return failCleanup("failed writing plugin config file");
+            std::filesystem::remove_all(sessionIniDir, ec);
+            SetModErrOut(errOut, errSize, "failed writing plugin config file");
+            return false;
         }
-        bool writeOk = data.empty() || (fwrite(data.data(), 1, data.size(), f) == data.size());
+        const bool writeOk = item.iniBytes.empty() ||
+                             (fwrite(item.iniBytes.data(), 1, item.iniBytes.size(), f) == item.iniBytes.size());
         if (fclose(f) != 0 || !writeOk) {
-            return failCleanup("failed flushing plugin config file");
+            std::filesystem::remove_all(sessionIniDir, ec);
+            SetModErrOut(errOut, errSize, "failed flushing plugin config file");
+            return false;
+        }
+    }
+    return true;
+}
+
+static ModSyncClientResult VerifyAndStageClientPluginItems(
+    const std::vector<ModSyncPluginManifestItem>& items,
+    const char* explicitEnabledCsv,
+    const char* baseDirOverride,
+    std::filesystem::path& outSessionIniDir,
+    std::string& outCanonicalEnabledCsv,
+    std::vector<WireModEntry>& outMissingPluginWorkshopMods,
+    char* errOut, size_t errSize)
+{
+    outSessionIniDir.clear();
+    outCanonicalEnabledCsv.clear();
+    outMissingPluginWorkshopMods.clear();
+
+    char baseDir[MAX_PATH] = {};
+    char pluginDir[MAX_PATH] = {};
+    if (!ResolvePluginBaseDir(baseDirOverride, baseDir, sizeof(baseDir)) ||
+        !ResolvePluginDllDir(baseDirOverride, pluginDir, sizeof(pluginDir))) {
+        SetModErrOut(errOut, errSize, "failed to resolve plugin base directory");
+        return MOD_SYNC_CLIENT_ERROR;
+    }
+
+    const std::filesystem::path sessionIniDir = std::filesystem::path(baseDir) / "plugins" / ".mp_session_ini";
+    std::error_code ec;
+    auto cleanupSessionIni = [&]() {
+        std::filesystem::remove_all(sessionIniDir, ec);
+    };
+
+    if (items.size() > MODSYNC_MAX_PLUGIN_COUNT) {
+        cleanupSessionIni();
+        SetModErrOut(errOut, errSize, "plugin count exceeds RPMPMOD4 maximum (32)");
+        return MOD_SYNC_CLIENT_ERROR;
+    }
+
+    std::vector<std::string> seenIds;
+    size_t totalIniBytes = 0;
+    for (const auto& item : items) {
+        if (!ValidateNextPluginEntryV4(item.entry, seenIds, &totalIniBytes, errOut, errSize)) {
+            cleanupSessionIni();
+            return MOD_SYNC_CLIENT_ERROR;
+        }
+        if (item.iniBytes.size() != static_cast<size_t>(item.entry.iniByteSize)) {
+            cleanupSessionIni();
+            SetModErrOut(errOut, errSize, "plugin .ini byte vector length mismatch");
+            return MOD_SYNC_CLIENT_ERROR;
         }
     }
 
-    char missingPlugin[64] = {};
-    if (!VerifyRequiredPluginsInstalled(enabledCsv, missingPlugin, sizeof(missingPlugin))) {
-        char msg[160] = {};
-        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "missing required host plugin: %s", missingPlugin);
-        return failCleanup(msg);
+    if (!ValidateEnabledCsvAgainstPluginEntries(explicitEnabledCsv, items, outCanonicalEnabledCsv, errOut, errSize)) {
+        cleanupSessionIni();
+        return MOD_SYNC_CLIENT_ERROR;
     }
 
+    const bool allowServiceLookup = (baseDirOverride == nullptr || baseDirOverride[0] == '\0');
+    std::vector<PendingWorkshopPluginVerifyEntry> newPendingChecks;
+    for (const auto& item : items) {
+        if (PluginConflict_IsBlockedPluginId(item.entry.id) ||
+            _stricmp(item.entry.id, "RepublicMP") == 0) {
+            continue;
+        }
+        const ModSyncClientResult vres = VerifySingleClientPluginItem(
+            item.entry, baseDir, baseDirOverride, pluginDir, allowServiceLookup,
+            outMissingPluginWorkshopMods, newPendingChecks, errOut, errSize);
+        if (vres == MOD_SYNC_CLIENT_ERROR) {
+            cleanupSessionIni();
+            return MOD_SYNC_CLIENT_ERROR;
+        }
+    }
+
+    if (!outMissingPluginWorkshopMods.empty()) {
+        cleanupSessionIni();
+        LockMods();
+        g_pendingWorkshopPluginChecks = std::move(newPendingChecks);
+        UnlockMods();
+        return MOD_SYNC_CLIENT_MISSING;
+    }
+
+    if (!StageVerifiedClientPluginInis(items, sessionIniDir, errOut, errSize)) {
+        return MOD_SYNC_CLIENT_ERROR;
+    }
     outSessionIniDir = sessionIniDir;
+    return MOD_SYNC_CLIENT_OK;
+}
+
+static bool SendPluginEntriesV4(SOCKET sock, const std::vector<ModSyncPluginManifestItem>& items,
+                                char* errOut, size_t errSize)
+{
+    for (const auto& item : items) {
+        if (!NetworkSendExact(sock, &item.entry, sizeof(item.entry)) ||
+            (item.entry.iniByteSize > 0 &&
+             !NetworkSendExact(sock, item.iniBytes.data(), item.entry.iniByteSize))) {
+            SetModErrOut(errOut, errSize, "lost connection sending RPMPMOD4 plugin entries");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ReceivePluginEntriesV4FromSocket(SOCKET sock, uint32_t pluginCount,
+                                             std::vector<ModSyncPluginManifestItem>& outItems,
+                                             char* errOut, size_t errSize)
+{
+    outItems.clear();
+    if (pluginCount > MODSYNC_MAX_PLUGIN_COUNT) {
+        SetModErrOut(errOut, errSize, "plugin count exceeds RPMPMOD4 maximum (32)");
+        return false;
+    }
+    outItems.reserve(pluginCount);
+    std::vector<std::string> seenIds;
+    size_t totalIniBytes = 0;
+    for (uint32_t i = 0; i < pluginCount; ++i) {
+        ModSyncPluginManifestItem item = {};
+        if (!NetworkRecvExact(sock, &item.entry, sizeof(item.entry))) {
+            SetModErrOut(errOut, errSize, "lost connection receiving RPMPMOD4 plugin header");
+            return false;
+        }
+        if (!ValidateNextPluginEntryV4(item.entry, seenIds, &totalIniBytes, errOut, errSize)) {
+            return false;
+        }
+        item.iniBytes.resize(item.entry.iniByteSize);
+        if (item.entry.iniByteSize > 0 &&
+            !NetworkRecvExact(sock, item.iniBytes.data(), item.entry.iniByteSize)) {
+            SetModErrOut(errOut, errSize, "lost connection receiving RPMPMOD4 plugin .ini payload");
+            return false;
+        }
+        outItems.push_back(std::move(item));
+    }
+    return true;
+}
+
+bool ModSync_SerializeRpmpMod4PluginsForTest(uint32_t packMode,
+                                             const WireModEntry* mods, uint32_t modCount,
+                                             const ModSyncPluginManifestItem* plugins, uint32_t pluginCount,
+                                             std::vector<uint8_t>& outFrame,
+                                             char* errOut, size_t errSize)
+{
+    outFrame.clear();
+    SetModErrOut(errOut, errSize, "");
+    if (modCount > MODSYNC_MAX_MOD_COUNT || (modCount > 0 && !mods)) {
+        SetModErrOut(errOut, errSize, "invalid modCount in RPMPMOD4 serializer");
+        return false;
+    }
+    if (pluginCount > MODSYNC_MAX_PLUGIN_COUNT || (pluginCount > 0 && !plugins)) {
+        SetModErrOut(errOut, errSize, "invalid pluginCount in RPMPMOD4 serializer");
+        return false;
+    }
+
+    std::vector<std::string> seenIds;
+    size_t totalIniBytes = 0;
+    std::string enabledCsv;
+    for (uint32_t i = 0; i < pluginCount; ++i) {
+        WirePluginEntryV4 normalized = plugins[i].entry;
+        if (normalized.iniByteSize == 0 && !plugins[i].iniBytes.empty()) {
+            if (plugins[i].iniBytes.size() > MODSYNC_MAX_PLUGIN_INI_BYTES) {
+                SetModErrOut(errOut, errSize, "plugin .ini payload exceeds 64 KB limit");
+                return false;
+            }
+            normalized.iniByteSize = static_cast<uint32_t>(plugins[i].iniBytes.size());
+        }
+        if (plugins[i].iniBytes.size() != static_cast<size_t>(normalized.iniByteSize)) {
+            SetModErrOut(errOut, errSize, "plugin .ini size mismatch in RPMPMOD4 serializer");
+            return false;
+        }
+        if (!ValidateNextPluginEntryV4(normalized, seenIds, &totalIniBytes, errOut, errSize)) {
+            return false;
+        }
+        if (!PluginConflict_IsBlockedPluginId(normalized.id)) {
+            if (!enabledCsv.empty()) enabledCsv += ",";
+            enabledCsv += normalized.id;
+        }
+    }
+    if (enabledCsv.size() >= sizeof(WireModManifestHeader::enabledPluginsCsv)) {
+        SetModErrOut(errOut, errSize, "enabledPluginsCsv exceeds 255 bytes");
+        return false;
+    }
+
+    WireModManifestHeader hdr = {};
+    memcpy(hdr.magic, "RPMPMOD4", 8u);
+    hdr.packMode = packMode;
+    hdr.modCount = modCount;
+    hdr.pluginCount = pluginCount;
+    strncpy_s(hdr.enabledPluginsCsv, sizeof(hdr.enabledPluginsCsv), enabledCsv.c_str(), _TRUNCATE);
+
+    const size_t totalBytes = sizeof(hdr) +
+                              static_cast<size_t>(modCount) * sizeof(WireModEntry) +
+                              static_cast<size_t>(pluginCount) * sizeof(WirePluginEntryV4) +
+                              totalIniBytes;
+    outFrame.resize(totalBytes);
+    uint8_t* dst = outFrame.data();
+    memcpy(dst, &hdr, sizeof(hdr));
+    dst += sizeof(hdr);
+    if (modCount > 0) {
+        memcpy(dst, mods, static_cast<size_t>(modCount) * sizeof(WireModEntry));
+        dst += static_cast<size_t>(modCount) * sizeof(WireModEntry);
+    }
+    for (uint32_t i = 0; i < pluginCount; ++i) {
+        WirePluginEntryV4 entry = plugins[i].entry;
+        entry.iniByteSize = static_cast<uint32_t>(plugins[i].iniBytes.size());
+        memcpy(dst, &entry, sizeof(entry));
+        dst += sizeof(entry);
+        if (!plugins[i].iniBytes.empty()) {
+            memcpy(dst, plugins[i].iniBytes.data(), plugins[i].iniBytes.size());
+            dst += plugins[i].iniBytes.size();
+        }
+    }
+    return true;
+}
+
+bool ModSync_ParseAndValidateRpmpMod4PluginsForTest(const void* frameData, size_t frameLen,
+                                                    WireModManifestHeader* outHdr,
+                                                    std::vector<WireModEntry>* outMods,
+                                                    std::vector<ModSyncPluginManifestItem>& outPlugins,
+                                                    char* errOut, size_t errSize)
+{
+    outPlugins.clear();
+    if (outMods) outMods->clear();
+    SetModErrOut(errOut, errSize, "");
+    if (!frameData || frameLen < sizeof(WireModManifestHeader)) {
+        SetModErrOut(errOut, errSize, "truncated RPMPMOD4 manifest header");
+        return false;
+    }
+
+    const uint8_t* cur = static_cast<const uint8_t*>(frameData);
+    size_t rem = frameLen;
+
+    WireModManifestHeader hdr = {};
+    memcpy(&hdr, cur, sizeof(hdr));
+    cur += sizeof(hdr);
+    rem -= sizeof(hdr);
+
+    if (!ValidateRpmpMod4Header(hdr, errOut, errSize)) {
+        return false;
+    }
+
+    const size_t modsBytes = static_cast<size_t>(hdr.modCount) * sizeof(WireModEntry);
+    if (rem < modsBytes) {
+        SetModErrOut(errOut, errSize, "truncated RPMPMOD4 mod entries");
+        return false;
+    }
+    if (outMods && hdr.modCount > 0) {
+        outMods->resize(hdr.modCount);
+        memcpy(outMods->data(), cur, modsBytes);
+        for (auto& wm : *outMods) {
+            wm.title[sizeof(wm.title) - 1] = '\0';
+        }
+    }
+    cur += modsBytes;
+    rem -= modsBytes;
+
+    outPlugins.reserve(hdr.pluginCount);
+    std::vector<std::string> seenIds;
+    size_t totalIniBytes = 0;
+    for (uint32_t i = 0; i < hdr.pluginCount; ++i) {
+        if (rem < sizeof(WirePluginEntryV4)) {
+            outPlugins.clear();
+            SetModErrOut(errOut, errSize, "truncated RPMPMOD4 plugin entry header");
+            return false;
+        }
+        ModSyncPluginManifestItem item = {};
+        memcpy(&item.entry, cur, sizeof(item.entry));
+        cur += sizeof(item.entry);
+        rem -= sizeof(item.entry);
+
+        if (!ValidateNextPluginEntryV4(item.entry, seenIds, &totalIniBytes, errOut, errSize)) {
+            outPlugins.clear();
+            return false;
+        }
+        if (rem < static_cast<size_t>(item.entry.iniByteSize)) {
+            outPlugins.clear();
+            SetModErrOut(errOut, errSize, "truncated RPMPMOD4 plugin .ini payload");
+            return false;
+        }
+        item.iniBytes.resize(item.entry.iniByteSize);
+        if (item.entry.iniByteSize > 0) {
+            memcpy(item.iniBytes.data(), cur, item.entry.iniByteSize);
+            cur += item.entry.iniByteSize;
+            rem -= item.entry.iniByteSize;
+        }
+        outPlugins.push_back(std::move(item));
+    }
+
+    if (rem != 0) {
+        outPlugins.clear();
+        SetModErrOut(errOut, errSize, "unexpected trailing bytes after RPMPMOD4 manifest");
+        return false;
+    }
+
+    std::string canonicalCsv;
+    if (!ValidateEnabledCsvAgainstPluginEntries(hdr.enabledPluginsCsv, outPlugins, canonicalCsv, errOut, errSize)) {
+        outPlugins.clear();
+        return false;
+    }
+    if (outHdr) *outHdr = hdr;
     return true;
 }
 
@@ -3094,25 +4489,62 @@ static std::string FilterBlockedPluginsCsv(const std::string& csv, std::vector<s
     return out;
 }
 
+static void ExecutePluginOverrideCall(const std::string& iniDir, const std::string& enabledCsv)
+{
+    EnsurePluginManagerServices();
+    if (g_pluginMgrV2) {
+        g_pluginMgrV2->setSessionOverrideV2(iniDir.c_str(), enabledCsv.c_str());
+        if (g_pluginMgrV2->reloadActiveSessionPlugins) {
+            g_pluginMgrV2->reloadActiveSessionPlugins();
+        }
+        PluginConflict_RefreshUserPluginRanges(g_host);
+    } else if (g_pluginMgr) {
+        g_pluginMgr->setSessionOverride(iniDir.c_str(), enabledCsv.c_str());
+    }
+}
+
+static void ExecutePluginClearCall(const std::string& clearIniDir)
+{
+    EnsurePluginManagerServices();
+    if (g_pluginMgrV2) {
+        g_pluginMgrV2->clearSessionOverrideV2();
+        PluginConflict_RefreshUserPluginRanges(g_host);
+    } else if (g_pluginMgr) {
+        g_pluginMgr->clearSessionOverride();
+    }
+    if (!clearIniDir.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(clearIniDir), ec);
+    }
+}
+
 static void ApplyPendingPluginOverrideOnMainThread()
 {
     bool doClear = false;
     bool doApply = false;
     std::string iniDir;
+    std::string clearIniDir;
     std::string enabledCsv;
     std::vector<std::string> filteredOverrideIds;
 
     LockMods();
     if (g_pendingPluginClear) {
         doClear = true;
+        clearIniDir = g_pendingClearSessionIniDir;
+        g_pendingClearSessionIniDir.clear();
         g_pendingPluginClear = false;
         g_pendingPluginOverride = false;
+        g_sessionPluginsOverridden = false;
+        g_directMainThreadOverrideActive = false;
         g_pendingPluginIniDir.clear();
         g_pendingPluginEnabledCsv.clear();
     } else if (g_pendingPluginOverride && g_sessionFilterActive) {
         doApply = true;
         iniDir = g_pendingPluginIniDir;
         enabledCsv = FilterBlockedPluginsCsv(g_pendingPluginEnabledCsv, &filteredOverrideIds);
+        g_activeSessionIniDir = iniDir;
+        g_activeSessionPluginsCsv = enabledCsv;
+        g_sessionPluginsOverridden = true;
         g_pendingPluginOverride = false;
     }
     UpdatePendingMainThreadWorkLocked();
@@ -3120,16 +4552,188 @@ static void ApplyPendingPluginOverrideOnMainThread()
 
     LogBlockedModSyncPluginList("override", filteredOverrideIds);
 
-    if (!doClear && !doApply) return;
-    if (!g_pluginMgr && g_host && g_host->consume) {
-        g_pluginMgr = (const TsmPluginManagerApi*)g_host->consume(TSM_SERVICE_PLUGINS, TSM_PLUGINS_VERSION);
-    }
-    if (!g_pluginMgr) return;
     if (doClear) {
-        g_pluginMgr->clearSessionOverride();
+        ExecutePluginClearCall(clearIniDir);
     } else if (doApply) {
-        g_pluginMgr->setSessionOverride(iniDir.c_str(), enabledCsv.c_str());
+        ExecutePluginOverrideCall(iniDir, enabledCsv);
     }
+}
+
+ModSyncClientResult ModSync_VerifyClientPluginManifestForTest(const ModSyncPluginManifestItem* plugins,
+                                                              size_t pluginCount,
+                                                              const char* clientBaseDir,
+                                                              char* errOut, size_t errSize,
+                                                              bool applySessionOverride)
+{
+    SetModErrOut(errOut, errSize, "");
+    if (pluginCount > 0 && !plugins) {
+        SetModErrOut(errOut, errSize, "null plugins pointer with non-zero count");
+        return MOD_SYNC_CLIENT_ERROR;
+    }
+
+    std::vector<ModSyncPluginManifestItem> items;
+    if (pluginCount > 0) {
+        items.assign(plugins, plugins + pluginCount);
+    }
+    std::filesystem::path sessionIniDir;
+    std::string canonicalCsv;
+    std::vector<WireModEntry> missingWsMods;
+    const ModSyncClientResult res = VerifyAndStageClientPluginItems(
+        items, nullptr, clientBaseDir, sessionIniDir, canonicalCsv, missingWsMods, errOut, errSize);
+    if (res == MOD_SYNC_CLIENT_MISSING) {
+        ModSync_QueueDownloadConsent(missingWsMods, 0, false);
+        if (errOut && errSize > 0 && !errOut[0]) {
+            _snprintf_s(errOut, errSize, _TRUNCATE, "%zu", missingWsMods.size());
+        }
+        return MOD_SYNC_CLIENT_MISSING;
+    }
+    if (res != MOD_SYNC_CLIENT_OK) {
+        return res;
+    }
+
+    std::vector<std::string> filteredOverrideIds;
+    const std::string cleanCsv = FilterBlockedPluginsCsv(canonicalCsv, &filteredOverrideIds);
+    LogBlockedModSyncPluginList("override", filteredOverrideIds);
+    (void)ModSync_CollectPluginOwnedWipModsAtRoot(clientBaseDir, cleanCsv.c_str(), nullptr, 0, true);
+
+    LockMods();
+    g_activeSessionIniDir = sessionIniDir.string();
+    g_activeSessionPluginsCsv = cleanCsv;
+    g_sessionPluginsOverridden = true;
+    g_pendingPluginClear = false;
+    if (applySessionOverride) {
+        g_directMainThreadOverrideActive = true;
+        g_pendingPluginOverride = false;
+    } else {
+        g_sessionFilterActive = true;
+        g_pendingPluginOverride = true;
+        g_pendingPluginIniDir = sessionIniDir.string();
+        g_pendingPluginEnabledCsv = cleanCsv;
+    }
+    UpdatePendingMainThreadWorkLocked();
+    UnlockMods();
+
+    if (applySessionOverride) {
+        ExecutePluginOverrideCall(sessionIniDir.string(), cleanCsv);
+    }
+    return MOD_SYNC_CLIENT_OK;
+}
+
+void ModSync_GetActiveSessionPluginsCsvForTest(char* outCsv, size_t outCap)
+{
+    if (!outCsv || outCap == 0) return;
+    outCsv[0] = '\0';
+    LockMods();
+    strncpy_s(outCsv, outCap, g_activeSessionPluginsCsv.c_str(), _TRUNCATE);
+    UnlockMods();
+}
+
+int ModSync_GetActiveThirdPartyPluginCount(int* outNonSdkCount, uint32_t* outCombinedRiskFlags)
+{
+    if (outNonSdkCount) *outNonSdkCount = 0;
+    if (outCombinedRiskFlags) *outCombinedRiskFlags = 0u;
+
+    char coopCsv[2048] = {};
+    QueryCoopRegisteredPluginsCsv(coopCsv, sizeof(coopCsv));
+    EnsurePluginManagerServices();
+
+    int totalActive = 0;
+    int nonSdkActive = 0;
+    uint32_t combinedRisk = 0u;
+
+    if (g_pluginMgrV2) {
+        const int n = g_pluginMgrV2->count();
+        for (int i = 0; i < n; ++i) {
+            TsmPluginExtInfo ext = {};
+            ext.structSize = sizeof(ext);
+            if (!g_pluginMgrV2->getExtInfo(i, &ext) || !ext.id[0]) continue;
+            if (_stricmp(ext.id, "RepublicMP") == 0 || PluginConflict_IsBlockedPluginId(ext.id)) continue;
+            if (ext.effectiveEnabled == 0) continue;
+            ++totalActive;
+            if (!CsvContainsPluginId(coopCsv, ext.id)) {
+                ++nonSdkActive;
+                combinedRisk |= ext.riskFlags;
+            }
+        }
+    } else if (g_pluginMgr) {
+        const int n = g_pluginMgr->count();
+        for (int i = 0; i < n; ++i) {
+            char id[64] = {};
+            char ini[260] = {};
+            int locEn = 0, effEn = 0;
+            if (!g_pluginMgr->getInfo(i, id, sizeof(id), ini, sizeof(ini), &locEn, &effEn) || !id[0]) continue;
+            if (_stricmp(id, "RepublicMP") == 0 || PluginConflict_IsBlockedPluginId(id)) continue;
+            if (effEn == 0) continue;
+            ++totalActive;
+            if (!CsvContainsPluginId(coopCsv, id)) {
+                ++nonSdkActive;
+            }
+        }
+    }
+
+    if (outNonSdkCount) *outNonSdkCount = nonSdkActive;
+    if (outCombinedRiskFlags) *outCombinedRiskFlags = combinedRisk;
+    return totalActive;
+}
+
+int ModSync_QuarantineNonSdkSessionPlugins(void)
+{
+    char coopCsv[2048] = {};
+    QueryCoopRegisteredPluginsCsv(coopCsv, sizeof(coopCsv));
+    EnsurePluginManagerServices();
+
+    int quarantined = 0;
+    if (g_pluginMgrV2 && g_pluginMgrV2->quarantineNonCoopPlugins) {
+        quarantined = g_pluginMgrV2->quarantineNonCoopPlugins(coopCsv);
+        PluginConflict_RefreshUserPluginRanges(g_host);
+    } else if (g_pluginMgr) {
+        std::string keptCsv;
+        const int n = g_pluginMgr->count();
+        for (int i = 0; i < n; ++i) {
+            char id[64] = {};
+            char ini[260] = {};
+            int locEn = 0, effEn = 0;
+            if (!g_pluginMgr->getInfo(i, id, sizeof(id), ini, sizeof(ini), &locEn, &effEn) || !id[0]) continue;
+            if (_stricmp(id, "RepublicMP") == 0 || PluginConflict_IsBlockedPluginId(id) || effEn == 0) continue;
+            if (CsvContainsPluginId(coopCsv, id)) {
+                if (!keptCsv.empty()) keptCsv += ",";
+                keptCsv += id;
+            } else {
+                ++quarantined;
+            }
+        }
+        if (quarantined > 0) {
+            char baseDir[MAX_PATH] = {};
+            std::string iniDir;
+            if (ResolvePluginBaseDir(nullptr, baseDir, sizeof(baseDir))) {
+                iniDir = (std::filesystem::path(baseDir) / "plugins" / ".mp_session_ini").string();
+            }
+            g_pluginMgr->setSessionOverride(iniDir.c_str(), keptCsv.c_str());
+        }
+    }
+
+    if (quarantined > 0) {
+        LockMods();
+        g_sessionPluginsOverridden = true;
+        std::string filteredActive;
+        const std::string prevCsv = g_activeSessionPluginsCsv;
+        size_t pos = 0;
+        while (pos <= prevCsv.size()) {
+            const size_t comma = prevCsv.find(',', pos);
+            const std::string tok = prevCsv.substr(pos, (comma == std::string::npos) ? std::string::npos : (comma - pos));
+            if (!tok.empty() && CsvContainsPluginId(coopCsv, tok.c_str())) {
+                if (!filteredActive.empty()) filteredActive += ",";
+                filteredActive += tok;
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        g_activeSessionPluginsCsv = filteredActive;
+        UnlockMods();
+        DiagLog_Printf("MOD_SYNC", "Quarantined %d non-SDK third-party DLL plugin(s) for active session (SDK=[%s])",
+                       quarantined, coopCsv);
+    }
+    return quarantined;
 }
 
 bool ModSync_HasPendingMainThreadWork()
@@ -3382,8 +4986,10 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
         wm.itemType = (uint8_t)WORKSHOP_ITEMTYPE_UNKNOWN;
         _snprintf_s(wm.title, sizeof(wm.title), _TRUNCATE, "Mod #%llu", (unsigned long long)id);
         bool authoritativeNonWip = false;
+        bool matchedCatalog = false;
         for (const auto& m : g_mods) {
             if (m.id == id) {
+                matchedCatalog = true;
                 wm.isWip = m.isWip ? 1 : 0;
                 wm.itemType = (uint8_t)m.itemType;
                 strncpy_s(wm.title, sizeof(wm.title), m.title, _TRUNCATE);
@@ -3397,27 +5003,38 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
         char folder[MAX_PATH] = {};
         if (!authoritativeNonWip && FindLocalModFolder(id, folder, sizeof(folder), &diskWip)) {
             wm.isWip = diskWip ? 1 : 0;
+            if (!matchedCatalog && folder[0]) {
+                int parsedType = WORKSHOP_ITEMTYPE_UNKNOWN;
+                const std::filesystem::path cfgPath = std::filesystem::path(folder) / "workshopconfig.ini";
+                ReadWorkshopConfigBasic(cfgPath.string().c_str(), wm.title, sizeof(wm.title), &parsedType);
+                if (parsedType != WORKSHOP_ITEMTYPE_UNKNOWN) {
+                    wm.itemType = static_cast<uint8_t>(parsedType);
+                }
+            }
         }
         hostWireMods.push_back(wm);
     }
 
     std::string enabledCsv;
-    std::vector<PluginPayload> pluginPayloads;
+    std::vector<ModSyncPluginManifestItem> pluginItems;
     std::vector<std::string> filteredPayloadIds;
-    CollectPluginPayloads(enabledCsv, pluginPayloads, filteredPayloadIds);
+    if (!CollectHostPluginsV4Locked(enabledCsv, pluginItems, filteredPayloadIds, errOut, errSize)) {
+        UnlockMods();
+        return MOD_SYNC_HOST_ERROR;
+    }
     ModPackMode packMode = g_packMode;
     UnlockMods();
     LogBlockedModSyncPluginList("payload", filteredPayloadIds);
     LogLoadedWorkshopPlugins("HOST");
 
-    DiagLog_Printf("MOD_SYNC", "[HOST] Sending manifest: %zu host mod(s) (saveMods=%zu, packMode=%d), %zu plugin(s) [%s]",
-                   hostWireMods.size(), saveIds.size(), (int)packMode, pluginPayloads.size(), enabledCsv.c_str());
+    DiagLog_Printf("MOD_SYNC", "[HOST] Sending RPMPMOD4 manifest: %zu host mod(s) (saveMods=%zu, packMode=%d), %zu plugin(s) [%s]",
+                   hostWireMods.size(), saveIds.size(), (int)packMode, pluginItems.size(), enabledCsv.c_str());
 
     WireModManifestHeader hdr = {};
-    memcpy(hdr.magic, "RPMPMOD3", 8);
+    memcpy(hdr.magic, "RPMPMOD4", 8u);
     hdr.packMode = (uint32_t)packMode;
     hdr.modCount = (uint32_t)hostWireMods.size();
-    hdr.pluginCount = (uint32_t)pluginPayloads.size();
+    hdr.pluginCount = (uint32_t)pluginItems.size();
     strncpy_s(hdr.enabledPluginsCsv, sizeof(hdr.enabledPluginsCsv), enabledCsv.c_str(), _TRUNCATE);
 
     if (!NetworkSendExact(sock, &hdr, sizeof(hdr))) {
@@ -3428,7 +5045,7 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
         SetModErrOut(errOut, errSize, "lost connection while sending mod entries");
         return MOD_SYNC_HOST_ERROR;
     }
-    if (!SendPluginPayloads(sock, pluginPayloads, errOut, errSize)) {
+    if (!SendPluginEntriesV4(sock, pluginItems, errOut, errSize)) {
         return MOD_SYNC_HOST_ERROR;
     }
 
@@ -3454,6 +5071,7 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
 
     LockMods();
     ScheduleSessionWorkshopFilterLocked(hostActiveIds);
+    g_activeSessionPluginsCsv = enabledCsv;
     size_t allowedCount = g_sessionAllowedIds.size();
     UnlockMods();
 
@@ -3482,12 +5100,14 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
     UnlockMods();
 
     WireModManifestHeader hdr = {};
-    if (!NetworkRecvExact(sock, &hdr, sizeof(hdr)) || memcmp(hdr.magic, "RPMPMOD3", 8) != 0 ||
-        hdr.modCount > 4096 || hdr.pluginCount > 64) {
-        SetModErrOut(errOut, errSize, "invalid or incompatible mod manifest from host");
+    if (!NetworkRecvExact(sock, &hdr, sizeof(hdr))) {
+        SetModErrOut(errOut, errSize, "lost connection receiving mod manifest header from host");
         return MOD_SYNC_CLIENT_ERROR;
     }
-    hdr.enabledPluginsCsv[sizeof(hdr.enabledPluginsCsv) - 1] = '\0';
+    if (!ValidateRpmpMod4Header(hdr, errOut, errSize)) {
+        SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, 0, errOut);
+        return MOD_SYNC_CLIENT_ERROR;
+    }
 
     std::vector<WireModEntry> hostWireMods(hdr.modCount);
     if (hdr.modCount > 0 && !NetworkRecvExact(sock, hostWireMods.data(), hdr.modCount * sizeof(WireModEntry))) {
@@ -3498,11 +5118,23 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
         wm.title[sizeof(wm.title) - 1] = '\0';
     }
 
-    DiagLog_Printf("MOD_SYNC", "[CLIENT] Received manifest from host: %u mod(s), packMode=%u, %u plugin config(s)",
+    DiagLog_Printf("MOD_SYNC", "[CLIENT] Received RPMPMOD4 manifest from host: %u mod(s), packMode=%u, %u plugin(s)",
                    hdr.modCount, hdr.packMode, hdr.pluginCount);
 
+    std::vector<ModSyncPluginManifestItem> pluginItems;
+    if (!ReceivePluginEntriesV4FromSocket(sock, hdr.pluginCount, pluginItems, errOut, errSize)) {
+        SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, 0, errOut);
+        return MOD_SYNC_CLIENT_ERROR;
+    }
+
     std::filesystem::path sessionIniDir;
-    if (!ReceivePluginPayloads(sock, hdr.pluginCount, hdr.enabledPluginsCsv, sessionIniDir, errOut, errSize)) {
+    std::string canonicalEnabledCsv;
+    std::vector<WireModEntry> missingPluginWorkshopMods;
+    const ModSyncClientResult plugRes = VerifyAndStageClientPluginItems(
+        pluginItems, hdr.enabledPluginsCsv, nullptr,
+        sessionIniDir, canonicalEnabledCsv, missingPluginWorkshopMods,
+        errOut, errSize);
+    if (plugRes == MOD_SYNC_CLIENT_ERROR) {
         SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, 0, errOut);
         return MOD_SYNC_CLIENT_ERROR;
     }
@@ -3566,6 +5198,15 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
         missingMods.push_back(wm);
     }
 
+    for (const auto& pwm : missingPluginWorkshopMods) {
+        const bool alreadyListed = std::any_of(
+            missingMods.begin(), missingMods.end(),
+            [&pwm](const WireModEntry& existing) { return existing.id == pwm.id; });
+        if (!alreadyListed) {
+            missingMods.push_back(pwm);
+        }
+    }
+
     if (!missingMods.empty() || !unavailableWipMods.empty()) {
         cleanupStagedPlugins();
         const uint32_t totalMissing = (uint32_t)(missingMods.size() + unavailableWipMods.size());
@@ -3586,15 +5227,17 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
             return MOD_SYNC_CLIENT_MISSING;
         }
 
-        if (ugcOnline && missingMods.empty() && !unavailableWipMods.empty()) {
-            const std::string wipIds = FormatModIdSample(unavailableWipMods, 6);
+        if (missingMods.empty() && !unavailableWipMods.empty()) {
+            if (!ugcOnline) {
+                RecordOfflineMissingModsWarning(unavailableWipMods, "CLIENT");
+            }
             char msg[256] = {};
-            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
-                        Tr("У хоста включены локальные WIP-моды, недоступные в Steam Workshop: [%s]",
-                           "Host has local WIP mods unavailable on Steam Workshop: [%s]"),
-                        wipIds.c_str());
+            FormatMissingClientWipModsError(canonicalEnabledCsv.c_str(), unavailableWipMods, msg, sizeof(msg));
             SetModErrOut(errOut, errSize, msg);
-            SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, totalMissing, "host local WIP mods unavailable");
+            SendClientModResponse(sock, MOD_SYNC_STATUS_ERROR, totalMissing,
+                                  canonicalEnabledCsv.empty()
+                                      ? "host local WIP mods unavailable"
+                                      : "client missing required DLL generated workshop_wip folders");
             return MOD_SYNC_CLIENT_ERROR;
         }
 
@@ -3628,6 +5271,22 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
         return MOD_SYNC_CLIENT_ERROR;
     }
 
+    const std::string cleanClientCsv = FilterBlockedPluginsCsv(canonicalEnabledCsv, nullptr);
+    (void)ModSync_VerifyClientRequiredPluginWipModsAtRoot(
+        nullptr, cleanClientCsv.c_str(), hostWireMods.data(), hostWireMods.size(), nullptr, 0, true);
+    if (!cleanClientCsv.empty() && hdr.packMode != static_cast<uint32_t>(MOD_PACK_VANILLA_ONLY)) {
+        WireModEntry localOwnedWips[kMaxAllowedGenWipFolders] = {};
+        const int localOwnedCount = ModSync_CollectPluginOwnedWipModsAtRoot(
+            nullptr, cleanClientCsv.c_str(), localOwnedWips, kMaxAllowedGenWipFolders, false);
+        for (int i = 0; i < localOwnedCount && i < kMaxAllowedGenWipFolders; ++i) {
+            const uint64_t wipId = localOwnedWips[i].id;
+            if (wipId != 0 && !IsRepublicMpSelfId(wipId) &&
+                std::find(locallyAvailableIds.begin(), locallyAvailableIds.end(), wipId) == locallyAvailableIds.end()) {
+                locallyAvailableIds.push_back(wipId);
+            }
+        }
+    }
+
     const ModPackMode hostPackMode = IsValidPackModeValue((int)hdr.packMode)
                                      ? (ModPackMode)hdr.packMode : MOD_PACK_HOST_ONLY;
     LockMods();
@@ -3636,8 +5295,11 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
     ScheduleSessionWorkshopFilterLocked(locallyAvailableIds);
     g_pendingPluginClear = false;
     g_pendingPluginOverride = true;
+    g_directMainThreadOverrideActive = false;
     g_pendingPluginIniDir = sessionIniDir.string();
-    g_pendingPluginEnabledCsv = hdr.enabledPluginsCsv;
+    g_pendingPluginEnabledCsv = canonicalEnabledCsv;
+    g_activeSessionIniDir = sessionIniDir.string();
+    g_activeSessionPluginsCsv = canonicalEnabledCsv;
     UpdatePendingMainThreadWorkLocked();
     size_t allowedCount = g_sessionAllowedIds.size();
     UnlockMods();
@@ -3659,28 +5321,60 @@ void ModSync_OnPartnerDisconnected()
 void ModSync_EndSession()
 {
     bool wasActive = false;
+    bool executeImmediatePluginClear = false;
+    std::string immediateClearIniDir;
+
+    EnsurePluginManagerServices();
+
     LockMods();
     SetOfflineWarningLocked(nullptr);
+    g_pendingWorkshopPluginChecks.clear();
+    const bool hasPluginSessionState = g_pendingPluginOverride || g_sessionPluginsOverridden ||
+                                       !g_activeSessionIniDir.empty() || !g_activeSessionPluginsCsv.empty() ||
+                                       (g_autoPluginGeneratedWipSnap.count > 0);
     const bool alreadyRestoring = (!g_sessionFilterActive &&
                                    g_pendingMgrAction == MGR_ACTION_RESTORE &&
-                                   !g_sessionDlcMaskApplied);
+                                   !g_sessionDlcMaskApplied &&
+                                   !hasPluginSessionState);
     if (!alreadyRestoring &&
         (g_sessionFilterActive || g_hiddenTailCount > 0 ||
          g_pendingMgrAction == MGR_ACTION_APPLY || g_sessionDlcMaskApplied ||
-         g_hasSessionPackMode || g_pendingPluginOverride)) {
+         g_hasSessionPackMode || hasPluginSessionState)) {
         wasActive = true;
         g_sessionFilterActive = false;
         g_hasSessionPackMode = false;
         g_sessionAllowedIds.clear();
+        memset(&g_autoPluginGeneratedWipSnap, 0, sizeof(g_autoPluginGeneratedWipSnap));
+        RebuildCombinedAllowedGenWipLocked();
         g_pendingMgrAction = MGR_ACTION_RESTORE;
+
+        std::string iniDirToClear = !g_activeSessionIniDir.empty()
+                                    ? g_activeSessionIniDir
+                                    : g_pendingPluginIniDir;
+        g_activeSessionIniDir.clear();
+        g_activeSessionPluginsCsv.clear();
         g_pendingPluginOverride = false;
-        g_pendingPluginClear = true;
         g_pendingPluginIniDir.clear();
         g_pendingPluginEnabledCsv.clear();
+
+        if (g_directMainThreadOverrideActive || (!g_pluginMgrV2 && !g_pluginMgr)) {
+            executeImmediatePluginClear = true;
+            immediateClearIniDir = std::move(iniDirToClear);
+            g_pendingPluginClear = false;
+            g_sessionPluginsOverridden = false;
+            g_directMainThreadOverrideActive = false;
+        } else {
+            g_pendingPluginClear = true;
+            g_pendingClearSessionIniDir = std::move(iniDirToClear);
+        }
         UpdatePendingMainThreadWorkLocked();
     }
     UnlockMods();
     ResetBlockedPluginLogCache();
+
+    if (executeImmediatePluginClear) {
+        ExecutePluginClearCall(immediateClearIniDir);
+    }
 
     if (!Determinism_WorldLoading()) {
         ModSync_RestoreSessionDlcMask(g_exeBase);
@@ -3742,6 +5436,7 @@ bool ModSync_IsModIdAllowedInSession(uint64_t modId)
 bool ModSync_CheckBuildingTypeAllowed(const char* typeName)
 {
     if (!g_sessionFilterActive) return true;
+    if (ModSync_IsGeneratedWipFolderAllowed(typeName)) return true;
     uint64_t wsId = ParseWorkshopIdFromTypeName(typeName);
     if (wsId == 0) return true;
 
@@ -3764,10 +5459,16 @@ bool ModSync_CheckVehicleTypeAllowed(const void* vehicleTypePtr)
         return false;
     }
     if (!vehicleTypePtr || !g_sessionFilterActive) return true;
-    char typeName[64] = {};
-    if (!SafeReadAsciiDirect((const char*)vehicleTypePtr + 0x200, typeName, sizeof(typeName)) || !typeName[0]) {
+    char pathName[64] = {};
+    if (SafeReadAsciiDirect((const char*)vehicleTypePtr, pathName, sizeof(pathName)) &&
+        pathName[0] && ModSync_IsGeneratedWipFolderAllowed(pathName)) {
         return true;
     }
+    char typeName[64] = {};
+    if (!SafeReadAsciiDirect((const char*)vehicleTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET, typeName, sizeof(typeName)) || !typeName[0]) {
+        return true;
+    }
+    if (ModSync_IsGeneratedWipFolderAllowed(typeName)) return true;
 
     uint64_t wsId = ParseWorkshopIdFromTypeName(typeName);
     if (wsId == 0) return true;

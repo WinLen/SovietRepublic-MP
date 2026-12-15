@@ -2,6 +2,7 @@
 // See steam_p2p.h.
 #include "steam_p2p.h"
 #include "steam_gns_abi.h"
+#include "network.h"
 #include "../session/save_sync.h"
 #include "../lockstep/lockstep_net.h"
 #include <mmsystem.h>
@@ -1235,6 +1236,7 @@ struct SteamSocketSlot {
     bool remoteFin;
     bool localClosed;
     bool bulkMode;
+    bool lowLatency;
     bool isGns;
     bool gnsUsingRelay;
     uint32_t gen;
@@ -1755,6 +1757,7 @@ static int AllocateSteamSlotLocked(uint64_t remoteSteamId, unsigned short port,
             slot.remoteFin = false;
             slot.localClosed = false;
             slot.bulkMode = false;
+            slot.lowLatency = (port == static_cast<unsigned short>(LOCKSTEP_PORT));
             slot.isGns = false;
             slot.gnsUsingRelay = false;
             slot.gnsConn = steam_gns::kInvalidConnection;
@@ -1971,6 +1974,7 @@ static bool ChannelHasBulkSlotLocked(int channel)
     if (channel == LOCKSTEP_PORT) return false;
     for (int i = 0; i < MAX_STEAM_SOCKETS; ++i) {
         if (s_slots[i].inUse && !s_slots[i].localClosed && s_slots[i].bulkMode &&
+            !s_slots[i].lowLatency &&
             static_cast<int>(s_slots[i].port) == channel) {
             return true;
         }
@@ -2566,18 +2570,6 @@ DWORD SteamP2P_ComputeGnsConnectBudgetMs(DWORD connectTimeoutMs, bool legacyAvai
     return std::min<DWORD>(maxForGns, capMs);
 }
 
-static bool SleepCancelableMs(DWORD totalMs, volatile bool* cancelFlag)
-{
-    DWORD slept = 0;
-    while (slept < totalMs) {
-        if (cancelFlag != nullptr && *cancelFlag) return false;
-        const DWORD step = std::min<DWORD>(25u, totalMs - slept);
-        Sleep(step);
-        slept += step;
-    }
-    return !(cancelFlag != nullptr && *cancelFlag);
-}
-
 SOCKET SteamP2P_Connect(uint64_t remoteSteamId, unsigned short port,
                         DWORD connectTimeoutMs, DWORD ioTimeoutMs,
                         volatile bool* cancelFlag)
@@ -2624,7 +2616,7 @@ SOCKET SteamP2P_Connect(uint64_t remoteSteamId, unsigned short port,
             if (gnsBudgetMs != 0 && (afterAttempt + kGnsRetryBackoffMs) >= gnsBudgetMs) {
                 break;
             }
-            if (!SleepCancelableMs(kGnsRetryBackoffMs, cancelFlag)) {
+            if (!NetworkSleepCancelableMs(kGnsRetryBackoffMs, cancelFlag)) {
                 LogSteamP2PConnectResult(remoteSteamId, port, "gns", gnsInfo, GetTickCount64() - tStart);
                 return INVALID_SOCKET;
             }
@@ -2656,7 +2648,8 @@ static void ResolveSendPolicyForSlot(const SteamSocketSlot& slot, uint32_t paylo
                                      uint32_t* outChunk, int32_t* outQueueCap, int* outSendType)
 {
     (void)payloadBytes;
-    const bool useBulk = slot.bulkMode && (slot.port != static_cast<unsigned short>(LOCKSTEP_PORT));
+    const bool useBulk = slot.bulkMode && !slot.lowLatency &&
+                         (slot.port != static_cast<unsigned short>(LOCKSTEP_PORT));
     if (slot.isGns) {
         if (outChunk)    *outChunk    = useBulk ? P2P_GNS_BULK_CHUNK : P2P_GNS_MAX_CHUNK;
         if (outQueueCap) *outQueueCap = useBulk ? P2P_GNS_BULK_SEND_QUEUE_CAP : P2P_GNS_SEND_QUEUE_CAP;
@@ -2675,7 +2668,8 @@ void SteamP2P_SetBulkMode(SOCKET s, bool enabled)
     EnsureLock();
     EnterCriticalSection(&s_lock);
     SteamSocketSlot* slot = ResolveSlotLocked(s);
-    if (slot && !slot->localClosed && slot->port != static_cast<unsigned short>(LOCKSTEP_PORT)) {
+    if (slot && !slot->localClosed && !slot->lowLatency &&
+        slot->port != static_cast<unsigned short>(LOCKSTEP_PORT)) {
         if (enabled) {
             if (!slot->bulkMode) {
                 slot->bulkMode = true;
@@ -2687,6 +2681,22 @@ void SteamP2P_SetBulkMode(SOCKET s, bool enabled)
         } else {
             TakeBulkSummaryLocked(*slot, &summary);
         }
+    }
+    LeaveCriticalSection(&s_lock);
+    LogBulkSummary(summary);
+}
+
+void SteamP2P_MarkSocketLowLatency(SOCKET s)
+{
+    if (!DecodeSteamSocket(s, nullptr, nullptr)) return;
+    SteamBulkSummaryEmit summary = {};
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    SteamSocketSlot* slot = ResolveSlotLocked(s);
+    if (slot && !slot->localClosed) {
+        TakeBulkSummaryLocked(*slot, &summary);
+        slot->lowLatency = true;
+        slot->ioTimeoutMs = 0u;
     }
     LeaveCriticalSection(&s_lock);
     LogBulkSummary(summary);
@@ -3304,7 +3314,7 @@ void SteamP2P_GetPerfStats(bool* outConnected, bool* outUsingRelay, int32_t* out
         const SteamSocketSlot& slot = s_slots[i];
         if (!slot.inUse || slot.localClosed || slot.remoteFin || slot.remoteSteamId == 0) continue;
         chosen = &slot;
-        if (slot.port == static_cast<unsigned short>(LOCKSTEP_PORT)) break;
+        if (slot.lowLatency || slot.port == static_cast<unsigned short>(LOCKSTEP_PORT)) break;
     }
     if (chosen != nullptr) {
         if (chosen->isGns && chosen->gnsConn != steam_gns::kInvalidConnection && IsGnsReadyLocked()) {

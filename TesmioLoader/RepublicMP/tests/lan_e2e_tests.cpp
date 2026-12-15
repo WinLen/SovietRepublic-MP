@@ -2738,7 +2738,7 @@ static bool T2_F7_05_CorruptedModManifestHeaderRejected() {
     std::thread sender([&]() {
         // 276-byte WireModManifestHeader with modCount = 99999 (> 4096 cap).
         std::vector<uint8_t> hdr(276, 0);
-        std::memcpy(hdr.data(), "RPMPMOD3", 8);
+        std::memcpy(hdr.data(), "RPMPMOD4", 8);
         const uint32_t badCount = 99999u;
         std::memcpy(hdr.data() + 12, &badCount, sizeof(badCount));
         (void)NetworkSendExact(srvGuard.sock, hdr.data(), hdr.size());
@@ -4202,7 +4202,12 @@ struct TestWireModEntry {
     char     title[64];
 };
 struct TestWirePluginIniHeader {
-    char     id[64];
+    char     id[48];
+    uint8_t  dllSha256[32];
+    uint64_t workshopFileId;
+    uint32_t tesmioApiVersion;
+    uint32_t capabilityFlags;
+    uint32_t riskFlags;
     uint32_t byteSize;
 };
 struct TestWireModSyncResponse {
@@ -4228,7 +4233,7 @@ static bool T5_08_ModSyncTruncatedEntryAndOversizedPluginIni() {
 
         std::thread txTh([&]() {
             TestWireModManifestHeader hdr = {};
-            std::memcpy(hdr.magic, "RPMPMOD3", 8);
+            std::memcpy(hdr.magic, "RPMPMOD4", 8);
             hdr.packMode = 1u;
             hdr.modCount = 2u;
             TestWireModEntry entry = {};
@@ -4253,7 +4258,7 @@ static bool T5_08_ModSyncTruncatedEntryAndOversizedPluginIni() {
 
         std::thread txTh([&]() {
             TestWireModManifestHeader hdr = {};
-            std::memcpy(hdr.magic, "RPMPMOD3", 8);
+            std::memcpy(hdr.magic, "RPMPMOD4", 8);
             hdr.packMode = 1u;
             hdr.modCount = 0u;
             hdr.pluginCount = 1u;

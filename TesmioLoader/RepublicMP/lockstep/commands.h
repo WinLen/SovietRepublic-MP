@@ -131,6 +131,7 @@ enum LockstepCommandKind {
     LS_CMD_RESEARCH = 30,       // two_states.cpp: independent state research program selection
     LS_CMD_OFFICE_REORDER = 31, // game_calls.cpp: construction/rail office queue reorder popup (0x7707E0)
     LS_CMD_SPACE_ACTION = 32,   // game_calls.cpp: space reentry / deorbit / abort (0x819293, 0x819544)
+    LS_CMD_PLUGIN_OPAQUE = 33,  // coop_plugin_sync.cpp: third-party Tier-2 plugin command (TSM_SERVICE_COOP_SYNC)
 };
 
 // Money a local action changed on this PC (an interface purchase, a terrain
@@ -208,6 +209,7 @@ void Commands_ProbeEnd(size_t* recorded, size_t* replayed);
 // 2 player. Capture is on while a session runs.
 enum { COMMANDS_OFF = 0, COMMANDS_HOST = 1, COMMANDS_PLAYER = 2 };
 void Commands_SetSession(int role);
+int  Commands_GetSession();
 // Host, game thread: a command the player sent; ordered at the next boundary.
 void Commands_SubmitRemote(int kind, const void* data, size_t size);
 // Player, game thread: a command the host made after `afterTick`.
@@ -242,9 +244,23 @@ struct LsResearchCommand {
     int32_t techId;              // tech ID (0 = cancel/idle, 1..31)
     float   progressDelta;       // incremental progress delta from research tick (0.0f for select/cancel)
 };
+
+struct LsPluginOpaqueHeader {
+    uint64_t pluginIdHash;       // 64-bit FNV-1a hash of canonical lowercase ASCII pluginId
+    uint16_t cmdId;              // plugin-defined command identifier
+    uint16_t flags;              // TSM_COOP_CMD_* bitmask (HOST_ONLY, CHECK_TERRITORY, CHARGE_TREASURY)
+    int32_t  senderRole;         // 0 = Host, 1 = Client
+    int32_t  senderStateIdx;     // 0 = West/Shared, 1 = East (in TwoStates Mode=1)
+    float    worldX;             // world X coordinate for TSM_COOP_CMD_CHECK_TERRITORY
+    float    worldZ;             // world Z coordinate for TSM_COOP_CMD_CHECK_TERRITORY
+    double   costRub;            // RUB cost for TSM_COOP_CMD_CHARGE_TREASURY
+    double   costUsd;            // USD cost for TSM_COOP_CMD_CHARGE_TREASURY
+    uint32_t payloadLen;         // trailing payload byte count (<= TSM_COOP_MAX_CMD_PAYLOAD == 4096)
+};
 #pragma pack(pop)
 static_assert(sizeof(StateResearchTree) == 144, "StateResearchTree size must be 144 bytes");
 static_assert(sizeof(LsResearchCommand) == 12, "LsResearchCommand wire size must be 12 bytes");
+static_assert(sizeof(LsPluginOpaqueHeader) == 48, "LsPluginOpaqueHeader wire size must be 48 bytes");
 
 // Independent State Research Trees (R14 & R15)
 bool  TwoStates_IsTechUnlocked(int stateOwner, int techId);
@@ -260,6 +276,7 @@ bool  TwoStates_ApplyResearchCommand(const LsResearchCommand& cmd);
 void  TwoStates_ResetResearch();
 bool  Commands_IsToolCarriedForTest(const char* name);
 bool  Commands_IsTreeToolForTest(const char* name);
+bool  Commands_HasBuildMenuTreeSpeciesForTest(const void* recordPtr);
 bool  Commands_IsAreaCloneToolBlockedForTest(const char* name);
 bool  Commands_IsEditorBrushToolBlockedForTest(const char* name);
 void  Commands_PutAwayUncarriedToolForTest();

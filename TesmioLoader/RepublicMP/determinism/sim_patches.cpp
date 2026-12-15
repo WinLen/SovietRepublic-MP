@@ -13,6 +13,7 @@
 #include "../lockstep/hover_tools.h"
 #include "../lockstep/cargo_settings.h"
 #include "../lockstep/source_slots.h"
+#include "../world_sync/terrain/terrain_hook.h"
 #include "../session/save_sync.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <functional>
 #include <atomic>
+#include <math.h>
 
 #define WORLD_RVA 0xA1EF20
 
@@ -154,22 +156,26 @@ static void* DetGetNode(void* tree, int index)
 #define SAPLING_GROWTH_RVA 0x3174B0
 #define SAPLING_RENDER_CALL 0xAC48
 #define SAPLING_LATE_CALL 0x32C1C5
-#define SAPLING_ENGINE_RVA 0x9DDC88  // engine object
-#define SAPLING_ENGINE_MAP 0xF80     // +f80 map, its trees +2f8..+300
-#define SAPLING_ENGINE_FOREST 0x1060 // +1060 forest
-#define SAPLING_ADD_IMPORT 0x8B22B0  // C3D_FOREST::EditorAddCursorTreesSoviet
-#define SAPLING_LIST 0x117E0
-#define SAPLING_ENTRY 0x34
-#define SAPLING_TIMER 0x20
-#define SAPLING_NAME 0x20
-#define SAPLING_POSITION 0x28
+#define SAPLING_ENGINE_RVA 0x9DDC88            // engine object
+#define SAPLING_ENGINE_MAP C3D_ENGINE_MAP_OFFSET
+#define SAPLING_ENGINE_FOREST C3D_ENGINE_FOREST_OFFSET
+#define SAPLING_ADD_IMPORT 0x8B22B0            // C3D_FOREST::EditorAddCursorTreesSoviet
+#define SAPLING_LIST WORLD_SAPLING_LIST_BEGIN_OFFSET
+#define SAPLING_ENTRY SAPLING_ENTRY_STRIDE
+#define SAPLING_TIMER SAPLING_TIMER_OFFSET
+#define SAPLING_NAME SAPLING_NAME_BYTES
+#define SAPLING_POSITION SAPLING_POS_OFFSET
 #define SAPLING_START_BITS 0x3a83126f // 0.001f
 static const unsigned char kSaplingRenderOriginal[5] = { 0xe8, 0x53, 0xc7, 0x30, 0x00 };
 static const unsigned char kSaplingLateOriginal[5] = { 0xe8, 0xe6, 0xb2, 0xfe, 0xff };
+static const unsigned char kRefreshFoliageTreesPrologue[16] = {
+    0x48, 0x8B, 0xC4, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x40, 0xD8, 0xFE, 0xFF, 0xFF
+};
 
 typedef void (*SaplingStartFn)(__int64, __int64, __int64, __int64);
 typedef void (*SaplingGrowthFn)(__int64 world);
 typedef bool (*ForestAddFn)(void* forest, const float* position, char* name);
+typedef void (__fastcall* RefreshFoliageGridTreesFn)(void* foliageGrid, const float* pos, float radius);
 
 struct QueuedSapling {
     char name[SAPLING_NAME + 1];
@@ -177,18 +183,209 @@ struct QueuedSapling {
 };
 static SRWLOCK g_saplingLock = SRWLOCK_INIT;
 static std::vector<QueuedSapling> g_saplingQueue;
+static void (*g_testRefreshFoliageFn)(void* grid, const float* pos, float radius) = nullptr;
+static bool (*g_testForestAddFn)(void* forest, const float* pos, char* name) = nullptr;
+
+void SimPatches_SetFoliageAndForestOverridesForTest(
+    void (*refreshFoliageFn)(void* grid, const float* pos, float radius),
+    bool (*forestAddFn)(void* forest, const float* pos, char* name))
+{
+    g_testRefreshFoliageFn = refreshFoliageFn;
+    g_testForestAddFn = forestAddFn;
+}
 
 static bool TreesLoaded()
 {
+    if (g_testForestAddFn != nullptr) return true;
+    if (!g_exeBase) return false;
+    uintptr_t engine = 0;
+    if (!SafeReadPod(g_exeBase + SAPLING_ENGINE_RVA, &engine) || !IsPointerLikeX64(engine)) return false;
+    uintptr_t map = 0;
+    if (!SafeReadPod((const void*)(engine + SAPLING_ENGINE_MAP), &map) || !IsPointerLikeX64(map)) return false;
+    uintptr_t begin = 0, end = 0;
+    if (!SafeReadPod((const void*)(map + 0x2f8u), &begin) ||
+        !SafeReadPod((const void*)(map + 0x300u), &end)) {
+        return false;
+    }
+    return end > begin && ((end - begin) >> 4) != 0;
+}
+
+static bool InvokeRefreshFoliageGridTreesSeh(void* foliageGrid, const float pos[3], float radius)
+{
     __try {
-        __int64 engine = *(__int64*)(g_exeBase + SAPLING_ENGINE_RVA);
-        if (!engine) return false;
-        __int64 map = *(__int64*)(engine + SAPLING_ENGINE_MAP);
-        if (!map) return false;
-        __int64 begin = *(__int64*)(map + 0x2f8), end = *(__int64*)(map + 0x300);
-        return ((end - begin) >> 4) != 0;
+        ((RefreshFoliageGridTreesFn)(g_exeBase + REFRESH_FOLIAGE_GRID_TREES_RVA))(foliageGrid, pos, radius);
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+bool SimPatches_RefreshFoliageGridTrees(BYTE* world, const float pos[3], float radius)
+{
+    if (!world || !pos || !isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2]) ||
+        !isfinite(radius) || radius <= 0.0f) {
+        return false;
+    }
+    void* foliageGrid = nullptr;
+    if (!SafeReadPod(world + WORLD_FOLIAGE_GRID_OFFSET, &foliageGrid) || !foliageGrid) return false;
+    float p[3] = { pos[0], pos[1], pos[2] };
+    if (g_testRefreshFoliageFn != nullptr) {
+        g_testRefreshFoliageFn(foliageGrid, p, radius);
+        return true;
+    }
+    if (!g_exeBase || !IsPointerLikeX64((uint64_t)(uintptr_t)foliageGrid) ||
+        !TerrainHook_IsCallableEngineRva(REFRESH_FOLIAGE_GRID_TREES_RVA, kRefreshFoliageTreesPrologue)) {
+        return false;
+    }
+    Determinism_PrivateScope privateRng;
+    return InvokeRefreshFoliageGridTreesSeh(foliageGrid, p, radius);
+}
+
+int SimPatches_PruneSaplingsInRadius(BYTE* world, const float pos[3], float radius)
+{
+    if (!world || !pos || !isfinite(pos[0]) || !isfinite(pos[2]) || !isfinite(radius) || radius <= 0.0f) {
+        return 0;
+    }
+    BYTE* begin = nullptr;
+    BYTE* end = nullptr;
+    if (!SafeReadPod(world + WORLD_SAPLING_LIST_BEGIN_OFFSET, &begin) ||
+        !SafeReadPod(world + WORLD_SAPLING_LIST_END_OFFSET, &end) ||
+        !begin || end <= begin || !IsPointerLikeX64((uint64_t)(uintptr_t)begin)) {
+        return 0;
+    }
+    const size_t totalBytes = (size_t)(end - begin);
+    if ((totalBytes % SAPLING_ENTRY) != 0u || (totalBytes / SAPLING_ENTRY) > 65536u) return 0;
+
+    BYTE* writePtr = begin;
+    int removed = 0;
+    BYTE entryBuf[SAPLING_ENTRY];
+    for (BYTE* e = begin; e < end; e += SAPLING_ENTRY) {
+        float sPos[3] = {};
+        if (!SafeReadPod(e + SAPLING_POSITION, &sPos)) return 0;
+        if (isfinite(sPos[0]) && isfinite(sPos[2]) &&
+            fabsf(sPos[0] - pos[0]) <= radius && fabsf(sPos[2] - pos[2]) <= radius) {
+            ++removed;
+            continue;
+        }
+        if (writePtr != e) {
+            if (!SafeMemcpyPod(entryBuf, e, SAPLING_ENTRY) ||
+                !SafeMemcpyPod(writePtr, entryBuf, SAPLING_ENTRY)) {
+                return removed;
+            }
+        }
+        writePtr += SAPLING_ENTRY;
+    }
+    if (removed > 0) {
+        (void)SafeWritePod(world + WORLD_SAPLING_LIST_END_OFFSET, writePtr);
+    }
+    return removed;
+}
+
+static int CountActiveSaplingsInWorld(const BYTE* world)
+{
+    if (!world) return 0;
+    BYTE* sapBeg = nullptr;
+    BYTE* sapEnd = nullptr;
+    if (!SafeReadPod(world + WORLD_SAPLING_LIST_BEGIN_OFFSET, &sapBeg) ||
+        !SafeReadPod(world + WORLD_SAPLING_LIST_END_OFFSET, &sapEnd) ||
+        !sapBeg || sapEnd < sapBeg || !IsPointerLikeX64((uint64_t)(uintptr_t)sapBeg)) {
+        return 0;
+    }
+    const size_t sapBytes = (size_t)(sapEnd - sapBeg);
+    if ((sapBytes % SAPLING_ENTRY) != 0u || (sapBytes / SAPLING_ENTRY) > 65536u) return 0;
+    return (int)(sapBytes / SAPLING_ENTRY);
+}
+
+static int CountAliveTreesInForestType(uintptr_t typeBase, float x, float z, float radius, int* ioTotalAlive)
+{
+    uintptr_t instBeg = 0, instEnd = 0;
+    if (!SafeReadPod((const void*)(typeBase + C3D_FOREST_INST_BEGIN_OFF), &instBeg) ||
+        !SafeReadPod((const void*)(typeBase + C3D_FOREST_INST_END_OFF), &instEnd) ||
+        !instBeg || instEnd <= instBeg || !IsPointerLikeX64(instBeg)) {
+        return 0;
+    }
+    const uintptr_t instBytes = instEnd - instBeg;
+    if ((instBytes % C3D_FOREST_INST_STRIDE) != 0u || (instBytes / C3D_FOREST_INST_STRIDE) > 2000000u) {
+        return 0;
+    }
+    int inRadius = 0;
+    for (uintptr_t inst = instBeg; inst < instEnd; inst += C3D_FOREST_INST_STRIDE) {
+        uint8_t deleted = 1u;
+        if (!SafeReadPod((const void*)(inst + C3D_FOREST_INST_DELETED_OFF), &deleted) || deleted != 0u) {
+            continue;
+        }
+        ++(*ioTotalAlive);
+        float pos[3] = {};
+        if (SafeReadPod((const void*)inst, &pos) && isfinite(pos[0]) && isfinite(pos[2]) &&
+            fabsf(pos[0] - x) <= radius && fabsf(pos[2] - z) <= radius) {
+            ++inRadius;
+        }
+    }
+    return inRadius;
+}
+
+int SimPatches_CountForestTreesInRadius(float x, float z, float radius,
+                                        int* outTotalAliveTrees,
+                                        int* outActiveSaplings)
+{
+    if (outTotalAliveTrees) *outTotalAliveTrees = 0;
+    if (outActiveSaplings) *outActiveSaplings = 0;
+    if (!g_exeBase || !isfinite(x) || !isfinite(z) || !isfinite(radius) || radius < 0.0f) return 0;
+
+    if (outActiveSaplings) {
+        *outActiveSaplings = CountActiveSaplingsInWorld(g_exeBase + WORLD_RVA);
+    }
+
+    uintptr_t engine = 0;
+    if (!SafeReadPod(g_exeBase + SAPLING_ENGINE_RVA, &engine) || !IsPointerLikeX64(engine)) return 0;
+    uintptr_t forest = 0;
+    if (!SafeReadPod((const void*)(engine + SAPLING_ENGINE_FOREST), &forest) || !IsPointerLikeX64(forest)) return 0;
+    uintptr_t typesBeg = 0, typesEnd = 0;
+    if (!SafeReadPod((const void*)(forest + C3D_FOREST_TYPES_BEGIN_OFF), &typesBeg) ||
+        !SafeReadPod((const void*)(forest + C3D_FOREST_TYPES_END_OFF), &typesEnd) ||
+        !typesBeg || typesEnd <= typesBeg || !IsPointerLikeX64(typesBeg)) {
+        return 0;
+    }
+    const uintptr_t typesBytes = typesEnd - typesBeg;
+    if ((typesBytes % C3D_FOREST_TYPE_STRIDE) != 0u || (typesBytes / C3D_FOREST_TYPE_STRIDE) > 512u) return 0;
+
+    int totalAlive = 0;
+    int inRadius = 0;
+    for (uintptr_t t = typesBeg; t < typesEnd; t += C3D_FOREST_TYPE_STRIDE) {
+        inRadius += CountAliveTreesInForestType(t, x, z, radius, &totalAlive);
+    }
+    if (outTotalAliveTrees) *outTotalAliveTrees = totalAlive;
+    return inRadius;
+}
+
+static void AddToForest(const QueuedSapling* q, size_t n)
+{
+    if (!q || n == 0) return;
+    if (g_testForestAddFn != nullptr) {
+        void* mockForest = nullptr;
+        if (g_exeBase) {
+            uintptr_t engine = 0;
+            if (SafeReadPod(g_exeBase + SAPLING_ENGINE_RVA, &engine) && IsPointerLikeX64(engine)) {
+                (void)SafeReadPod((const void*)(engine + SAPLING_ENGINE_FOREST), &mockForest);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            QueuedSapling copy = q[i];
+            (void)g_testForestAddFn(mockForest, copy.position, copy.name);
+        }
+        return;
+    }
+    if (!g_exeBase) return;
+    __try {
+        __int64 engine = *(__int64*)(g_exeBase + SAPLING_ENGINE_RVA);
+        void* forest = engine ? *(void**)(engine + SAPLING_ENGINE_FOREST) : nullptr;
+        ForestAddFn add = *(ForestAddFn*)(g_exeBase + SAPLING_ADD_IMPORT);
+        if (!forest || !add) return;
+        for (size_t i = 0; i < n; i++) {
+            QueuedSapling copy = q[i]; // the engine takes a writable name
+            add(forest, copy.position, copy.name);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -215,16 +412,46 @@ static int CollectSaplings(__int64 world, QueuedSapling* out, int cap)
     return n;
 }
 
+static void DrainPendingSaplingQueueOnSimThread(BYTE* world)
+{
+    std::vector<QueuedSapling> pending;
+    AcquireSRWLockExclusive(&g_saplingLock);
+    if (!g_saplingQueue.empty()) pending.swap(g_saplingQueue);
+    ReleaseSRWLockExclusive(&g_saplingLock);
+    if (pending.empty()) return;
+    Determinism_PrivateScope privateRng;
+    AddToForest(pending.data(), pending.size());
+    for (const QueuedSapling& item : pending) {
+        (void)SimPatches_RefreshFoliageGridTrees(world, item.position, 4.0f);
+    }
+}
+
 static int StartSaplings(__int64 world)
 {
+    const bool onSimThread = (g_simThread == 0 || GetCurrentThreadId() == g_simThread);
+    if (onSimThread) {
+        DrainPendingSaplingQueueOnSimThread((BYTE*)world);
+    }
     int total = 0;
     QueuedSapling found[SAPLING_BATCH];
     for (int pass = 0; pass < 64; ++pass) {
         int n = CollectSaplings(world, found, SAPLING_BATCH);
         if (!n) break;
-        AcquireSRWLockExclusive(&g_saplingLock);
-        g_saplingQueue.insert(g_saplingQueue.end(), found, found + n);
-        ReleaseSRWLockExclusive(&g_saplingLock);
+        if (onSimThread) {
+            // C3D_FOREST::EditorAddCursorTreesSoviet (0x180065090) is pure CPU quadtree + vector insertion
+            // (zero D3D11 calls) and the render thread is already parked during Commands_Boundary and HookedLate.
+            // Adding synchronously ensures spacing queries (0x318069), SaplingGrowth (0x317679), Woodcutting Posts,
+            // foliageGrid pollution shielding (+0x11), and minimized (Minimize=1) windows stay 100% identical.
+            Determinism_PrivateScope privateRng;
+            AddToForest(found, (size_t)n);
+            for (int i = 0; i < n; ++i) {
+                (void)SimPatches_RefreshFoliageGridTrees((BYTE*)world, found[i].position, 4.0f);
+            }
+        } else {
+            AcquireSRWLockExclusive(&g_saplingLock);
+            g_saplingQueue.insert(g_saplingQueue.end(), found, found + n);
+            ReleaseSRWLockExclusive(&g_saplingLock);
+        }
         total += n;
         if (n < SAPLING_BATCH) break;
     }
@@ -233,7 +460,7 @@ static int StartSaplings(__int64 world)
 
 bool SimPatches_StartQueuedSaplings(__int64 world)
 {
-    if (!g_on || !world || !TreesLoaded()) return false;
+    if ((!g_on && g_testForestAddFn == nullptr) || !world || !TreesLoaded()) return false;
     return StartSaplings(world) > 0;
 }
 
@@ -254,21 +481,6 @@ bool SimPatches_TestDrainNewSaplings(BYTE* world, void (*addToForestFn)(const ch
         if (n < SAPLING_BATCH) break;
     }
     return any;
-}
-
-static void AddToForest(const QueuedSapling* q, size_t n)
-{
-    __try {
-        __int64 engine = *(__int64*)(g_exeBase + SAPLING_ENGINE_RVA);
-        void* forest = engine ? *(void**)(engine + SAPLING_ENGINE_FOREST) : nullptr;
-        ForestAddFn add = *(ForestAddFn*)(g_exeBase + SAPLING_ADD_IMPORT);
-        if (!forest || !add) return;
-        for (size_t i = 0; i < n; i++) {
-            QueuedSapling copy = q[i]; // the engine takes a writable name
-            add(forest, copy.position, copy.name);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
 }
 
 // Late, at its growth call (rcx = world).
@@ -1383,6 +1595,9 @@ void SimPatches_ResetSearches()
     // but no pointer to a search result from the previous city. (by SoylentGreed)
     for (BYTE* workspace : { g_privateSearch, g_privateToolSearch })
         for (int i = 0; i < 3; i++) memcpy(workspace + i * 24 + 8, workspace + i * 24, 8);
+    AcquireSRWLockExclusive(&g_saplingLock);
+    g_saplingQueue.clear();
+    ReleaseSRWLockExclusive(&g_saplingLock);
     NormalizeAllBuildingVisibility();
 }
 

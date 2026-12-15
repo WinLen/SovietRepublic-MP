@@ -14,6 +14,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include "../../src/tesmio_crypto.h"
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/version.h"
@@ -447,26 +448,16 @@ static bool VerifyRejectedPluginListOverLoopback(const char* const* pluginIds, s
     char cliErr[256] = {};
     bool sentEvil = false;
     std::thread evilHost([&]() {
-#pragma pack(push, 1)
-        struct RawHdr {
-            char magic[8];
-            uint32_t packMode;
-            uint32_t modCount;
-            uint32_t pluginCount;
-            char csv[256];
-        } hdr = {};
-        struct RawPlug {
-            char id[64];
-            uint32_t byteSize;
-        } plug = {};
-#pragma pack(pop)
-        memcpy(hdr.magic, "RPMPMOD3", 8);
+        WireModManifestHeader hdr = {};
+        WirePluginEntryV4 plug = {};
+        memcpy(hdr.magic, "RPMPMOD4", 8);
         hdr.pluginCount = (uint32_t)pluginCount;
         sentEvil = NetworkSendExact(hostSock, &hdr, sizeof(hdr));
         for (size_t i = 0; sentEvil && i < pluginCount; ++i) {
             memset(&plug, 0, sizeof(plug));
             strncpy_s(plug.id, sizeof(plug.id), pluginIds[i], _TRUNCATE);
-            plug.byteSize = 7;
+            plug.tesmioApiVersion = TSM_API_VERSION;
+            plug.iniByteSize = 7u;
             sentEvil = NetworkSendExact(hostSock, &plug, sizeof(plug)) &&
                        NetworkSendExact(hostSock, "pwned=1", 7);
         }
@@ -584,7 +575,7 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
             char details[64];
         } resp = {};
 #pragma pack(pop)
-        memcpy(hdr.magic, "RPMPMOD3", 8);
+        memcpy(hdr.magic, "RPMPMOD4", 8);
         hdr.modCount = 2;
         mods[0].id = kPresentModId;
         mods[0].isWip = 1;
@@ -624,7 +615,7 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
     TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
     std::thread mockHostPresent([&]() {
         uint8_t hdrBuf[8 + 12 + 256] = {};
-        memcpy(hdrBuf, "RPMPMOD3", 8);
+        memcpy(hdrBuf, "RPMPMOD4", 8);
         uint32_t oneMod = 1;
         memcpy(hdrBuf + 12, &oneMod, 4);
 #pragma pack(push, 1)
@@ -665,7 +656,7 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
     TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
     std::thread mockHost2([&]() {
         uint8_t hdrBuf[8 + 12 + 256] = {};
-        memcpy(hdrBuf, "RPMPMOD3", 8);
+        memcpy(hdrBuf, "RPMPMOD4", 8);
         uint32_t oneMod = 1;
         memcpy(hdrBuf + 12, &oneMod, 4);
 #pragma pack(push, 1)
@@ -818,16 +809,28 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
     TEST_CHECK(!std::filesystem::exists(std::filesystem::current_path(cwdEc) / "x.ini", cwdEc));
     TEST_CHECK(!std::filesystem::exists(std::filesystem::current_path(cwdEc) / "evil.ini", cwdEc));
 
-    // 5. Reject pluginCount > 64, invalid enabledPluginsCsv tokens, and verify valid .ini sync roundtrip
+    // 5. Reject pluginCount > 32, invalid enabledPluginsCsv tokens, legacy RPMPMOD3 magic, and verify valid .ini sync roundtrip
     {
-        // pluginCount > 64 rejection
+        // Legacy RPMPMOD3 magic rejection with actionable protocol-mismatch diagnostic
+        TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
+        std::thread hostLegacyMagic([&]() {
+            WireModManifestHeader hdr = {};
+            memcpy(hdr.magic, "RPMPMOD3", 8);
+            NetworkSendExact(hostSock, &hdr, sizeof(hdr));
+        });
+        cliRes = ModSync_ClientHandshake(clientSock, cliErr, sizeof(cliErr));
+        hostLegacyMagic.join();
+        NetworkCloseSocket(hostSock);
+        NetworkCloseSocket(clientSock);
+        TEST_CHECK(cliRes == MOD_SYNC_CLIENT_ERROR);
+        TEST_CHECK(strstr(cliErr, "RPMPMOD4") != nullptr);
+
+        // pluginCount > 32 rejection
         TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
         std::thread hostTooMany([&]() {
-#pragma pack(push, 1)
-            struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
-#pragma pack(pop)
-            memcpy(hdr.magic, "RPMPMOD3", 8);
-            hdr.pluginCount = 65;
+            WireModManifestHeader hdr = {};
+            memcpy(hdr.magic, "RPMPMOD4", 8);
+            hdr.pluginCount = 33;
             NetworkSendExact(hostSock, &hdr, sizeof(hdr));
         });
         cliRes = ModSync_ClientHandshake(clientSock, cliErr, sizeof(cliErr));
@@ -841,11 +844,9 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
         for (const char* badCsv : kBadCsvs) {
             TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
             std::thread hostBadCsv([&]() {
-#pragma pack(push, 1)
-                struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
-#pragma pack(pop)
-                memcpy(hdr.magic, "RPMPMOD3", 8);
-                strncpy_s(hdr.csv, sizeof(hdr.csv), badCsv, _TRUNCATE);
+                WireModManifestHeader hdr = {};
+                memcpy(hdr.magic, "RPMPMOD4", 8);
+                strncpy_s(hdr.enabledPluginsCsv, sizeof(hdr.enabledPluginsCsv), badCsv, _TRUNCATE);
                 NetworkSendExact(hostSock, &hdr, sizeof(hdr));
             });
             cliRes = ModSync_ClientHandshake(clientSock, cliErr, sizeof(cliErr));
@@ -855,23 +856,27 @@ static bool SubTest_M2_F7_OfflineGuardsAndLoopbackHandshake(M2LoopbackEnvGuard& 
             TEST_CHECK(cliRes == MOD_SYNC_CLIENT_ERROR);
         }
 
-        // Valid plugin .ini sync roundtrip into <g_baseDir>/plugins/.mp_session_ini
+        // Valid plugin .ini + verified SHA-256 sync roundtrip into <g_baseDir>/plugins/.mp_session_ini
+        const std::filesystem::path goodDllPath = mockRoot / "plugins" / "good_plugin.dll";
+        TEST_CHECK(WriteTextFile(goodDllPath, "MZ_DUMMY_GOOD_PLUGIN_BINARY_FOR_SHA256_VERIFY"));
+        uint8_t goodSha256[32] = {};
+        TEST_CHECK(TsmCrypto_Sha256FileA(goodDllPath.string().c_str(), goodSha256) != 0);
         TEST_CHECK(CreateLoopbackTcpPair(&hostSock, &clientSock));
         std::thread hostValidIni([&]() {
-#pragma pack(push, 1)
-            struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
-            struct RawIniHdr { char id[64]; uint32_t byteSize; } ih = {};
-            struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
-#pragma pack(pop)
+            WireModManifestHeader hdr = {};
+            WirePluginEntryV4 ih = {};
+            WireModSyncResponse resp = {};
             const char kIniBody[] = "[general]\nenabled=1\n";
-            memcpy(hdr.magic, "RPMPMOD3", 8);
+            memcpy(hdr.magic, "RPMPMOD4", 8);
             hdr.pluginCount = 1;
-            strncpy_s(hdr.csv, sizeof(hdr.csv), "good_plugin", _TRUNCATE);
+            strncpy_s(hdr.enabledPluginsCsv, sizeof(hdr.enabledPluginsCsv), "good_plugin", _TRUNCATE);
             strncpy_s(ih.id, sizeof(ih.id), "good_plugin", _TRUNCATE);
-            ih.byteSize = (uint32_t)(sizeof(kIniBody) - 1);
+            memcpy(ih.dllSha256, goodSha256, 32);
+            ih.tesmioApiVersion = TSM_API_VERSION;
+            ih.iniByteSize = (uint32_t)(sizeof(kIniBody) - 1);
             if (NetworkSendExact(hostSock, &hdr, sizeof(hdr)) &&
                 NetworkSendExact(hostSock, &ih, sizeof(ih)) &&
-                NetworkSendExact(hostSock, kIniBody, ih.byteSize)) {
+                NetworkSendExact(hostSock, kIniBody, ih.iniByteSize)) {
                 NetworkRecvExact(hostSock, &resp, sizeof(resp));
             }
         });

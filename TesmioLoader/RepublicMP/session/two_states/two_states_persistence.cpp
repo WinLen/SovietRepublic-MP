@@ -1330,6 +1330,16 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
         }
     }
 
+    bool achEligible = false;
+    int32_t trabiSold1 = 0;
+    int32_t trabiSold2 = 0;
+    Achievements_GetCoopMetaForSave(world, &achEligible, &trabiSold1, &trabiSold2);
+    out << "ach_eligible=" << (achEligible ? 1 : 0) << "\r\n";
+    if (mode == COOP_MODE_TWO_STATES || trabiSold1 > 0 || trabiSold2 > 0) {
+        out << "trabi_sold1=" << trabiSold1 << "\r\n";
+        out << "trabi_sold2=" << trabiSold2 << "\r\n";
+    }
+
     // Feature 35: Demographic Trackers Persistence
     out << "tracker_cur1=" << SerializeStateTrackerSlice(g_stateTrackerCur[0]) << "\r\n";
     out << "tracker_cur2=" << SerializeStateTrackerSlice(g_stateTrackerCur[1]) << "\r\n";
@@ -1678,6 +1688,62 @@ static bool ParseCoopMetaResearchKey(const std::string& key, const std::string& 
     return false;
 }
 
+struct CoopAchMetaParseState {
+    bool    haveEligible = false;
+    int     eligible     = 0;
+    int32_t trabiSold1   = 0;
+    int32_t trabiSold2   = 0;
+};
+
+static bool ParseCoopMetaAchievementsKey(const std::string& key, const std::string& val, CoopAchMetaParseState& st)
+{
+    if (key == "ach_eligible") {
+        st.eligible = atoi(val.c_str());
+        st.haveEligible = true;
+        return true;
+    }
+    if (key == "trabi_sold1") {
+        st.trabiSold1 = static_cast<int32_t>(atoi(val.c_str()));
+        return true;
+    }
+    if (key == "trabi_sold2") {
+        st.trabiSold2 = static_cast<int32_t>(atoi(val.c_str()));
+        return true;
+    }
+    return false;
+}
+
+struct CoopCoreMetaParseState {
+    int       mode = COOP_MODE_ONE_STATE;
+    int       bw = 250;
+    int       expB = 0;
+    long long rubCents[2] = { 0, 0 };
+    long long usdCents[2] = { 0, 0 };
+    long long tradeRubCents[2] = { 0, 0 };
+    long long tradeUsdCents[2] = { 0, 0 };
+    bool      haveRub = false;
+    bool      haveUsd = false;
+    bool      hadPoisonedZero = false;
+};
+
+static bool ParseCoopMetaCoreKey(const std::string& key, const std::string& val, CoopCoreMetaParseState& st)
+{
+    if (key == "coop_mode")              { st.mode = atoi(val.c_str()); return true; }
+    if (key == "border_half_width_m")    { st.bw = atoi(val.c_str()); return true; }
+    if (key == "expand_borders")         { st.expB = atoi(val.c_str()); return true; }
+    if (key == "state1_rub_cents")       { st.rubCents[0] = _strtoi64(val.c_str(), nullptr, 10); st.haveRub = true; return true; }
+    if (key == "state2_rub_cents")       { st.rubCents[1] = _strtoi64(val.c_str(), nullptr, 10); st.haveRub = true; return true; }
+    if (key == "state1_usd_cents")       { st.usdCents[0] = _strtoi64(val.c_str(), nullptr, 10); st.haveUsd = true; return true; }
+    if (key == "state2_usd_cents")       { st.usdCents[1] = _strtoi64(val.c_str(), nullptr, 10); st.haveUsd = true; return true; }
+    if (key == "net_trade1_rub_cents")   { st.tradeRubCents[0] = _strtoi64(val.c_str(), nullptr, 10); return true; }
+    if (key == "net_trade2_rub_cents")   { st.tradeRubCents[1] = _strtoi64(val.c_str(), nullptr, 10); return true; }
+    if (key == "net_trade1_usd_cents")   { st.tradeUsdCents[0] = _strtoi64(val.c_str(), nullptr, 10); return true; }
+    if (key == "net_trade2_usd_cents")   { st.tradeUsdCents[1] = _strtoi64(val.c_str(), nullptr, 10); return true; }
+    if (key == "building_owners")        { ParseOwnersList(val, g_buildingOwners, 1, &st.hadPoisonedZero); return true; }
+    if (key == "vehicle_owners")         { ParseOwnersList(val, g_vehicleOwners, 0, nullptr); return true; }
+    return false;
+}
+
 static void FinalizeSavedCameraMeta(const CoopCamParseState& st)
 {
     if (st.havePos1 && st.haveLook1 && IsValidCameraPair(st.pos1, st.look1)) {
@@ -1782,6 +1848,7 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
 {
     ResetSavedCameraState();
     TwoStates_ResetResearch();
+    Achievements_ResetSessionMeta();
     if (!fullSaveDir || !fullSaveDir[0]) return false;
 
     bool loadedR1 = false;
@@ -1804,18 +1871,13 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     fread(&content[0], 1, (size_t)sz, f);
     fclose(f);
 
-    int mode = (int)g_chosenMode;
-    int bw = (int)lroundf(g_borderHalfWidth);
-    int expB = g_expandBorders ? 1 : 0;
-    long long rubCents[2] = { 0, 0 };
-    long long usdCents[2] = { 0, 0 };
-    long long tradeRubCents[2] = { 0, 0 };
-    long long tradeUsdCents[2] = { 0, 0 };
-    bool haveRub = false, haveUsd = false;
+    CoopCoreMetaParseState coreState;
+    coreState.mode = (int)g_chosenMode;
+    coreState.bw   = (int)lroundf(g_borderHalfWidth);
+    coreState.expB = g_expandBorders ? 1 : 0;
     bool haveEconCur[2] = { false, false };
     bool haveTrackerCur[2] = { false, false };
     bool haveTrackerOld[2] = { false, false };
-    bool hadPoisonedZero = false;
     std::string curSection = "republicmp_coop";
     const BYTE* world = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
 
@@ -1829,6 +1891,7 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     TwoStates_InvalidateUiHistBackupCache();
 
     CoopCamParseState camState;
+    CoopAchMetaParseState achState;
 
     EnsureOwnerLock();
     EnterCriticalSection(&g_ownerLock);
@@ -1850,21 +1913,10 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
         std::string val = line.substr(eq + 1);
 
         if (ParseCoopMetaTrackerKey(curSection, key, val, haveTrackerCur, haveTrackerOld)) { /* parsed tracker key */ }
-        else if (key == "coop_mode") mode = atoi(val.c_str());
-        else if (key == "border_half_width_m") bw = atoi(val.c_str());
-        else if (key == "expand_borders") expB = atoi(val.c_str());
-        else if (key == "state1_rub_cents") { rubCents[0] = _strtoi64(val.c_str(), nullptr, 10); haveRub = true; }
-        else if (key == "state2_rub_cents") { rubCents[1] = _strtoi64(val.c_str(), nullptr, 10); haveRub = true; }
-        else if (key == "state1_usd_cents") { usdCents[0] = _strtoi64(val.c_str(), nullptr, 10); haveUsd = true; }
-        else if (key == "state2_usd_cents") { usdCents[1] = _strtoi64(val.c_str(), nullptr, 10); haveUsd = true; }
-        else if (key == "net_trade1_rub_cents") tradeRubCents[0] = _strtoi64(val.c_str(), nullptr, 10);
-        else if (key == "net_trade2_rub_cents") tradeRubCents[1] = _strtoi64(val.c_str(), nullptr, 10);
-        else if (key == "net_trade1_usd_cents") tradeUsdCents[0] = _strtoi64(val.c_str(), nullptr, 10);
-        else if (key == "net_trade2_usd_cents") tradeUsdCents[1] = _strtoi64(val.c_str(), nullptr, 10);
-        else if (key == "building_owners") ParseOwnersList(val, g_buildingOwners, 1, &hadPoisonedZero);
-        else if (key == "vehicle_owners")  ParseOwnersList(val, g_vehicleOwners, 0, nullptr);
+        else if (ParseCoopMetaCoreKey(key, val, coreState)) { /* parsed core budget/mode/owners key */ }
         else if (ParseCoopMetaCameraKey(key, val, camState)) { /* parsed camera key */ }
         else if (ParseCoopMetaResearchKey(key, val, loadedR1, loadedR2)) { /* parsed research key */ }
+        else if (ParseCoopMetaAchievementsKey(key, val, achState)) { /* parsed achievements key */ }
         else ParseCoopMetaEconKey(world, key, val, haveEconCur);
     }
     size_t bldCount = g_buildingOwners.size();
@@ -1885,7 +1937,8 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     } else {
         ResetStateTrackerSlices();
     }
-    HealLoadedCoopMetaTradeStats(hadPoisonedZero, rubCents, usdCents, tradeRubCents, tradeUsdCents);
+    HealLoadedCoopMetaTradeStats(coreState.hadPoisonedZero, coreState.rubCents, coreState.usdCents,
+                                 coreState.tradeRubCents, coreState.tradeUsdCents);
     if (g_stateEconInitialized && world) {
         SafeReadStatScalars(world + WORLD_STAT_CURRENT_OFFSET, &g_lastWorldScalars);
         memset(&g_unattributedScalars, 0, sizeof(g_unattributedScalars));
@@ -1893,16 +1946,23 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     }
 
     const int effectiveMode = updateBudgetsAndMode
-        ? ((mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE)
+        ? ((coreState.mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE)
         : TwoStates_GetMode();
+    Achievements_SetCoopMetaHint(
+        achState.haveEligible,
+        achState.eligible != 0,
+        (effectiveMode == COOP_MODE_TWO_STATES) ? achState.trabiSold1 : 0,
+        (effectiveMode == COOP_MODE_TWO_STATES) ? achState.trabiSold2 : 0);
 
-    g_netTradeRub[0] = (double)tradeRubCents[0] / 100.0;
-    g_netTradeRub[1] = (double)tradeRubCents[1] / 100.0;
-    g_netTradeUsd[0] = (double)tradeUsdCents[0] / 100.0;
-    g_netTradeUsd[1] = (double)tradeUsdCents[1] / 100.0;
+    g_netTradeRub[0] = (double)coreState.tradeRubCents[0] / 100.0;
+    g_netTradeRub[1] = (double)coreState.tradeRubCents[1] / 100.0;
+    g_netTradeUsd[0] = (double)coreState.tradeUsdCents[0] / 100.0;
+    g_netTradeUsd[1] = (double)coreState.tradeUsdCents[1] / 100.0;
 
     if (updateBudgetsAndMode) {
-        ApplyLoadedCoopBudgetsAndMode(mode, bw, expB, haveRub, haveUsd, rubCents, usdCents);
+        ApplyLoadedCoopBudgetsAndMode(coreState.mode, coreState.bw, coreState.expB,
+                                      coreState.haveRub, coreState.haveUsd,
+                                      coreState.rubCents, coreState.usdCents);
     }
 
     if (effectiveMode == COOP_MODE_TWO_STATES) {
@@ -1965,6 +2025,7 @@ void TwoStates_BeforeAnyWorldLoad()
     ResetEngineResearchSlices();
     ResetEngineVehLicenseSlices();
     ResetSpaceStateSlices();
+    Achievements_ResetSessionMeta();
     g_stateEconInitialized = false;
     ClearStateEconPeriod(&g_stateCurEcon[0], 0, 0);
     ClearStateEconPeriod(&g_stateCurEcon[1], 0, 0);
@@ -2159,8 +2220,10 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
             ReadCoopSaveMetaInternal(fullSaveDir, false);
         } else {
             ResetSavedCameraState();
+            Achievements_ResetSessionMeta();
         }
         TwoStates_OnWorldLoaded();
+        Achievements_OnWorldLoaded(g_exeBase + WORLD_RVA, hasSaveDir ? fullSaveDir : nullptr, true);
         RestoreOrFrameCoopCamera(g_isHost, false);
         return;
     }
@@ -2172,6 +2235,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
     const bool coopMetaExists = hasSaveDir && (GetFileAttributesA(coopMetaPath) != INVALID_FILE_ATTRIBUTES);
 
     const bool inCoop = g_inSession || NativeMenu_IsHostOnNextLoad() || SaveSync_IsBusy();
+    const bool isCoopContext = inCoop || coopMetaExists || TwoStates_IsCoopBankMounted();
     if ((inCoop || coopMetaExists) && hasSaveDir && ReadCoopSaveMetaInternal(fullSaveDir, true)) {
         g_haveLobbyBaseMoney = false;
         g_loadedFromCoopSave = true;
@@ -2192,9 +2256,11 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
             TwoStates_AddToast(Tr("Загружен кооп-сейв «Одно государство»",
                                   "Loaded 'One State' Co-op save"), 1);
         }
+        Achievements_OnWorldLoaded(g_exeBase + WORLD_RVA, fullSaveDir, true);
         RestoreOrFrameCoopCamera(g_isHost, false);
     } else {
         TwoStates_ResetResearch();
+        Achievements_ResetSessionMeta();
         g_loadedFromCoopSave = false;
         g_treasuryInitialized = false;
         g_haveLobbyBaseMoney = false;
@@ -2221,6 +2287,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
         TwoStates_BumpHistSwapGen();
         TwoStates_InvalidateUiHistBackupCache();
         ResetSavedCameraState();
+        Achievements_OnWorldLoaded(g_exeBase + WORLD_RVA, hasSaveDir ? fullSaveDir : nullptr, isCoopContext);
         if (inCoop) {
             RestoreOrFrameCoopCamera(g_isHost, false);
         }

@@ -1526,13 +1526,13 @@ struct LsHash_M9_4 {
     StateSummary s;
 };
 #pragma pack(pop)
-static_assert(sizeof(LsHash_M9_4) == 216, "LsHash_M9_4 must be exactly 216 bytes");
+static_assert(sizeof(LsHash_M9_4) == 224, "LsHash_M9_4 must be exactly 224 bytes");
 
 static bool SubTest_M9_4_StateSummaryAndHashing()
 {
-    // Feature 37: StateSummary struct layout and expanded hashing (208 bytes, 8-byte aligned)
-    TEST_CHECK(sizeof(StateSummary) == 208);
-    TEST_CHECK(sizeof(LsHash_M9_4) == 216);
+    // Feature 37 + Tier-2 Co-op Plugin SDK: StateSummary struct layout (216 bytes, 8-byte aligned)
+    TEST_CHECK(sizeof(StateSummary) == 216);
+    TEST_CHECK(sizeof(LsHash_M9_4) == 224);
 
     ResetMockWorldMemory();
     TwoStates_OnSessionEnded();
@@ -7027,7 +7027,7 @@ static bool SubTest_V1818_CrashUploadCp1251ZipAndModSyncDedup()
                 struct RawHdr { char magic[8]; uint32_t packMode; uint32_t modCount; uint32_t pluginCount; char csv[256]; } hdr = {};
                 struct RawResp { char magic[8]; uint32_t status; uint32_t missingCount; char details[64]; } resp = {};
 #pragma pack(pop)
-                memcpy(hdr.magic, "RPMPMOD3", 8);
+                memcpy(hdr.magic, "RPMPMOD4", 8);
                 hdr.packMode = static_cast<uint32_t>(MOD_PACK_VANILLA_ONLY);
                 strncpy_s(hdr.csv, "multiplayer,RepublicMP", _TRUNCATE);
                 if (NetworkSendExact(srv, &hdr, sizeof(hdr))) {
@@ -7043,7 +7043,9 @@ static bool SubTest_V1818_CrashUploadCp1251ZipAndModSyncDedup()
             ModSync_TickMainThread();
         }
         TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'multiplayer' (stage=required)") == 1);
-        TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'multiplayer' (stage=override)") == 1);
+        // RPMPMOD4: blocked IDs are dropped while building the canonical enabled CSV (stage=required),
+        // so a conflicting plugin can never reach the main-thread override stage at all.
+        TEST_CHECK(logs.CountMatch("MOD_SYNC", "Filtered conflicting plugin 'multiplayer' (stage=override)") == 0);
         TEST_CHECK(g_v1818LastOverrideCsv == "RepublicMP");
 
         ModSync_EndSession();

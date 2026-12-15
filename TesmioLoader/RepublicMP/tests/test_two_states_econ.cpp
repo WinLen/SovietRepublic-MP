@@ -3841,3 +3841,381 @@ bool Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery()
 
     return true;
 }
+
+namespace {
+
+struct MockAchEvalStateV1828 {
+    uint32_t triggeredMask = 0u;
+    int triggerCalls = 0;
+    size_t lastCablewayBldCount = 0;
+    float lastCablewayFirstX = 0.0f;
+    size_t lastSpaceMirVehCount = 0;
+    float lastSpaceMirFirstX = 0.0f;
+    size_t lastAirwaysLine0Count = 0;
+    size_t lastVisLine1Count = 0;
+    uint8_t lastResearchUnlock3 = 0u;
+};
+
+static MockAchEvalStateV1828 g_v1828Ach;
+
+static void __fastcall MockOrigAchCheckOrTriggerV1828(BYTE* achCtrl, int achId)
+{
+    if (!achCtrl || achId < 0 || achId >= ACH_ID_TOTAL_COUNT) return;
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    if (world[WORLD_PROGRESS_IDENT_OFFSET] == '\0' || world[WORLD_FREE_LANDSCAPE_OFFSET] != 0u) {
+        return;
+    }
+    ++g_v1828Ach.triggerCalls;
+    g_v1828Ach.triggeredMask |= (1u << static_cast<unsigned>(achId));
+
+    if (achId == ACH_ID_MASTER_OF_RESEARCH) {
+        g_v1828Ach.lastResearchUnlock3 = world[WORLD_RESEARCH_UNLOCKS_OFFSET + 3u];
+    } else if (achId == ACH_ID_CABLEWAY_LOVER) {
+        BYTE* const* b0 = *reinterpret_cast<BYTE* const* const*>(world + WORLD_BUILDINGS_OFFSET);
+        BYTE* const* b1 = *reinterpret_cast<BYTE* const* const*>(world + WORLD_BUILDINGS_OFFSET + 8u);
+        g_v1828Ach.lastCablewayBldCount = (b0 && b1 >= b0) ? static_cast<size_t>(b1 - b0) : 0u;
+        g_v1828Ach.lastCablewayFirstX = (g_v1828Ach.lastCablewayBldCount > 0u)
+            ? *reinterpret_cast<const float*>(b0[0] + OBJ_POS_OFFSET)
+            : 0.0f;
+    } else if (achId == ACH_ID_SPACE_MIR) {
+        BYTE* const* v0 = *reinterpret_cast<BYTE* const* const*>(world + WORLD_VEHICLES_OFFSET);
+        BYTE* const* v1 = *reinterpret_cast<BYTE* const* const*>(world + WORLD_VEHICLES_OFFSET + 8u);
+        g_v1828Ach.lastSpaceMirVehCount = (v0 && v1 >= v0) ? static_cast<size_t>(v1 - v0) : 0u;
+        g_v1828Ach.lastSpaceMirFirstX = (g_v1828Ach.lastSpaceMirVehCount > 0u)
+            ? *reinterpret_cast<const float*>(v0[0] + VEH_POS_OFFSET)
+            : 0.0f;
+    } else if (achId == ACH_ID_SOVIET_AIRWAYS) {
+        BYTE* linesMgr = *reinterpret_cast<BYTE**>(world + WORLD_LINES_OFFSET);
+        if (linesMgr) {
+            BYTE* const* l0 = *reinterpret_cast<BYTE* const* const*>(linesMgr + LINES_MGR_EXPLICIT_BEGIN_OFF);
+            BYTE* const* l1 = *reinterpret_cast<BYTE* const* const*>(linesMgr + LINES_MGR_EXPLICIT_BEGIN_OFF + 8u);
+            g_v1828Ach.lastAirwaysLine0Count = (l0 && l1 >= l0) ? static_cast<size_t>(l1 - l0) : 0u;
+        }
+    } else if (achId == ACH_ID_VERY_IMPORTANT_SOVIETS) {
+        BYTE* linesMgr = *reinterpret_cast<BYTE**>(world + WORLD_LINES_OFFSET);
+        if (linesMgr) {
+            BYTE* const* l0 = *reinterpret_cast<BYTE* const* const*>(linesMgr + LINES_MGR_IMPLICIT_BEGIN_OFF);
+            BYTE* const* l1 = *reinterpret_cast<BYTE* const* const*>(linesMgr + LINES_MGR_IMPLICIT_BEGIN_OFF + 8u);
+            g_v1828Ach.lastVisLine1Count = (l0 && l1 >= l0) ? static_cast<size_t>(l1 - l0) : 0u;
+        }
+    }
+
+    BYTE* entriesBeg = *reinterpret_cast<BYTE**>(achCtrl + ACH_CTRL_ENTRIES_BEGIN_OFF);
+    if (entriesBeg) {
+        entriesBeg[static_cast<size_t>(achId) * ACH_ENTRY_STRIDE] = 1u;
+    }
+}
+
+static bool SubTest_V1828_ProgressIdentCipherClientRestoreAndSingleplayerCheatGuards()
+{
+    ResetMockWorldMemory();
+    Achievements_Bind(&g_mockHost);
+    Achievements_ResetForTest();
+
+    // 1. $ProgressIdent cipher roundtrip across all 4 suffix states ('a'..'d') + malformed rejection
+    const char* const kHostSteamId = "76561198012345678";
+    for (int mask = 0; mask < 4; ++mask) {
+        const bool cheats = (mask & 1) != 0;
+        const bool settings = (mask & 2) != 0;
+        char tok[64] = {};
+        TEST_CHECK(Achievements_EncodeProgressIdentToken(kHostSteamId, cheats, settings, tok, sizeof(tok)));
+        char iniBuf[256] = {};
+        _snprintf_s(iniBuf, sizeof(iniBuf), _TRUNCATE, "$SomeHeader 1\r\n  $ProgressIdent\t%s\r\n$End\r\n", tok);
+        StatsIniProgressIdentInfo parsed = {};
+        TEST_CHECK(Achievements_ParseStatsIniProgressIdent(iniBuf, strlen(iniBuf), &parsed));
+        TEST_CHECK(parsed.present);
+        TEST_CHECK(strcmp(parsed.decodedSteamId, kHostSteamId) == 0);
+        TEST_CHECK(parsed.cheatsUsed == (cheats ? 1u : 0u));
+        TEST_CHECK(parsed.settingsChanged == (settings ? 1u : 0u));
+    }
+    StatsIniProgressIdentInfo badInfo = {};
+    const char kNoIdent[] = "$Time 123.4\n$Day 10\n";
+    TEST_CHECK(!Achievements_ParseStatsIniProgressIdent(kNoIdent, strlen(kNoIdent), &badInfo));
+    TEST_CHECK(!badInfo.present);
+    const char kBadSuffix[] = "$ProgressIdent stutyyqrztzszryurz\n";
+    TEST_CHECK(!Achievements_ParseStatsIniProgressIdent(kBadSuffix, strlen(kBadSuffix), &badInfo));
+
+    // 2. Mock SOVIET_AchievementControl on WORLD + 0xD450
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    alignas(16) BYTE fakeAchCtrl[0x100] = {};
+    std::vector<BYTE> achEntries(ACH_TOTAL_COUNT * ACH_ENTRY_STRIDE, 0u);
+    *reinterpret_cast<BYTE**>(fakeAchCtrl + ACH_CTRL_ENTRIES_BEGIN_OFF) = achEntries.data();
+    *reinterpret_cast<BYTE**>(fakeAchCtrl + ACH_CTRL_ENTRIES_END_OFF) = achEntries.data() + achEntries.size();
+    fakeAchCtrl[ACH_CTRL_STATS_VALID_OFFSET] = 1u;
+    *reinterpret_cast<BYTE**>(world + WORLD_ACHIEVEMENT_CTRL_PTR_OFF) = fakeAchCtrl;
+
+    // Simulate Client after LoadWorld (0x2A19A8 sets world[0xD498] = 1 on EVERY loaded save!)
+    // + LoadStatsIni ("mp_syncsave_incoming_received") wiped world[0xD458] = '\0'
+    // because Client SteamID (76561198999888777) != Host creator SteamID (76561198012345678):
+    memset(world + WORLD_PROGRESS_IDENT_OFFSET, 0, WORLD_PROGRESS_IDENT_BYTES);
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 0u;
+    world[WORLD_PROGRESS_IDENT_NEWGAME_OFF] = 1u; // real LoadWorld 0x2A19A8 invariant!
+    world[WORLD_CHEATS_USED_OFFSET] = 0u;
+    world[WORLD_SETTINGS_CHANGED_OFFSET] = 0u;
+    Achievements_SetLocalSteamIdOverrideForTest(true, 76561198999888777ULL);
+
+    AchievementEligibilityProbe probeBefore = {};
+    TEST_CHECK(Achievements_ReadEligibilityProbe(world, &probeBefore));
+    TEST_CHECK(probeBefore.hasAchCtrl && probeBefore.statsValid);
+    TEST_CHECK(!probeBefore.progressIdentSet && !probeBefore.canUnlockGeneral);
+
+    StatsIniProgressIdentInfo cleanHostIdent = {};
+    cleanHostIdent.present = true;
+    cleanHostIdent.cheatsUsed = 0u;
+    cleanHostIdent.settingsChanged = 0u;
+    strncpy_s(cleanHostIdent.decodedSteamId, kHostSteamId, _TRUNCATE);
+
+    // 2a. Singleplayer isolation: isCoopContext == false MUST NOT restore wiped $ProgressIdent!
+    g_v1828Ach = {};
+    TEST_CHECK(!Achievements_ApplyWorldLoadEligibility(
+        world, &cleanHostIdent, true, true, /*isCoopContext=*/false, &MockOrigAchCheckOrTriggerV1828));
+    TEST_CHECK(world[WORLD_PROGRESS_IDENT_OFFSET] == '\0');
+    TEST_CHECK(g_v1828Ach.triggerCalls == 0);
+
+    // 2b. Sandbox / Free-Landscape & tutorial/template saves (no $ProgressIdent in stats.ini and metaEligible == false)
+    //     MUST refuse restoration even in co-op, whereas loaded saves (world[0xD498] == 1 from 0x2A19A8) with
+    //     valid stats.ini $ProgressIdent / metaEligible == true MUST succeed!
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 1u;
+    TEST_CHECK(!Achievements_ApplyWorldLoadEligibility(
+        world, &cleanHostIdent, true, true, /*isCoopContext=*/true, &MockOrigAchCheckOrTriggerV1828));
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 0u;
+
+    // Tutorial/template save that never had $ProgressIdent and has metaEligible == false MUST stay ineligible!
+    TEST_CHECK(!Achievements_ApplyWorldLoadEligibility(
+        world, nullptr, true, false, /*isCoopContext=*/true, &MockOrigAchCheckOrTriggerV1828));
+    TEST_CHECK(!Achievements_ApplyWorldLoadEligibility(
+        world, nullptr, false, false, /*isCoopContext=*/true, &MockOrigAchCheckOrTriggerV1828));
+    TEST_CHECK(world[WORLD_PROGRESS_IDENT_OFFSET] == '\0');
+
+    // 2c. Legitimate Co-op Client join (with real LoadWorld world[0xD498] == 1!) restores Client's own SteamID
+    //     into world+0xD458, unlocks #0 (NoviceOfPlanedEconomy), enables canUnlockGeneral, and preserves
+    //     monotonic cheat/settings flags!
+    StatsIniProgressIdentInfo settingsChangedHostIdent = cleanHostIdent;
+    settingsChangedHostIdent.cheatsUsed = 1u;
+    settingsChangedHostIdent.settingsChanged = 1u;
+    TEST_CHECK(Achievements_ApplyWorldLoadEligibility(
+        world, &settingsChangedHostIdent, false, false, /*isCoopContext=*/true, &MockOrigAchCheckOrTriggerV1828));
+
+    AchievementEligibilityProbe probeAfter = {};
+    TEST_CHECK(Achievements_ReadEligibilityProbe(world, &probeAfter));
+    TEST_CHECK(probeAfter.progressIdentSet && probeAfter.canUnlockGeneral);
+    TEST_CHECK(strcmp(probeAfter.progressIdent, "76561198999888777") == 0);
+    TEST_CHECK(probeAfter.cheatsUsed && probeAfter.settingsChanged); // never launders genuine cheats/rule changes!
+    TEST_CHECK((probeAfter.unlockedMask & (1u << ACH_ID_NOVICE_PLANNED_ECONOMY)) != 0u);
+
+    bool metaElig = false;
+    int32_t metaT1 = -1, metaT2 = -1;
+    Achievements_SetStateTrabiSold(1, 7);
+    Achievements_SetStateTrabiSold(2, 19);
+    Achievements_GetCoopMetaForSave(world, &metaElig, &metaT1, &metaT2);
+    TEST_CHECK(metaElig && metaT1 == 7 && metaT2 == 19);
+
+    Achievements_ResetForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1828_Mode0VsMode1WestEastEvalWithoutRngOrStateHashDrift()
+{
+    ResetMockWorldMemory();
+    Achievements_Bind(&g_mockHost);
+    Achievements_ResetForTest();
+    TwoStates_OnSessionEnded();
+    TwoStates_ResetResearch();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    alignas(16) BYTE fakeAchCtrl[0x100] = {};
+    std::vector<BYTE> achEntries(ACH_TOTAL_COUNT * ACH_ENTRY_STRIDE, 0u);
+    *reinterpret_cast<BYTE**>(fakeAchCtrl + ACH_CTRL_ENTRIES_BEGIN_OFF) = achEntries.data();
+    *reinterpret_cast<BYTE**>(fakeAchCtrl + ACH_CTRL_ENTRIES_END_OFF) = achEntries.data() + achEntries.size();
+    fakeAchCtrl[ACH_CTRL_STATS_VALID_OFFSET] = 1u;
+    *reinterpret_cast<BYTE**>(world + WORLD_ACHIEVEMENT_CTRL_PTR_OFF) = fakeAchCtrl;
+    strncpy_s(reinterpret_cast<char*>(world + WORLD_PROGRESS_IDENT_OFFSET),
+              WORLD_PROGRESS_IDENT_BYTES, "76561198999888777", _TRUNCATE);
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 0u;
+
+    // Build 1 West building (-700) + 2 East buildings (+700, +760), 1 West vehicle + 1 East vehicle,
+    // and 1 West line + 2 East lines in LINES_MGR (+0x00 & +0x18).
+    std::vector<BYTE> btypeRes(0x400u, 0u);
+    *reinterpret_cast<int32_t*>(btypeRes.data() + BLD_TYPE_CAT_OFF) = BLD_CAT_RESIDENTIAL;
+    std::vector<BYTE> bldW(BUILDING_STRUCT_BYTES, 0u), bldE1(BUILDING_STRUCT_BYTES, 0u), bldE2(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(bldW.data()) = 11;
+    *reinterpret_cast<float*>(bldW.data() + OBJ_POS_OFFSET) = -700.0f;
+    *reinterpret_cast<BYTE**>(bldW.data() + BLD_TYPE_OFFSET) = btypeRes.data();
+    *reinterpret_cast<int*>(bldE1.data()) = 21;
+    *reinterpret_cast<float*>(bldE1.data() + OBJ_POS_OFFSET) = 700.0f;
+    *reinterpret_cast<BYTE**>(bldE1.data() + BLD_TYPE_OFFSET) = btypeRes.data();
+    *reinterpret_cast<int*>(bldE2.data()) = 22;
+    *reinterpret_cast<float*>(bldE2.data() + OBJ_POS_OFFSET) = 760.0f;
+    *reinterpret_cast<BYTE**>(bldE2.data() + BLD_TYPE_OFFSET) = btypeRes.data();
+    std::vector<BYTE*> allBlds = { bldW.data(), bldE1.data(), bldE2.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, allBlds);
+
+    std::vector<BYTE> trabiVt(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    strncpy_s(reinterpret_cast<char*>(trabiVt.data() + VEH_TYPE_SCRIPT_NAME_OFFSET), 64u, "personal_trabi", _TRUNCATE);
+    *reinterpret_cast<int32_t*>(trabiVt.data() + VEH_TYPE_SOLD_AT_BORDER_OFFSET) = 100;
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET) = trabiVt.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET + 8u) = trabiVt.data() + WORLD_VEHICLE_TYPE_STRIDE;
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET + 16u) = trabiVt.data() + WORLD_VEHICLE_TYPE_STRIDE;
+
+    std::vector<BYTE> vehW(VEHICLE_STRUCT_BYTES, 0u), vehE(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(vehW.data() + VEH_ID_OFFSET) = 101;
+    *reinterpret_cast<float*>(vehW.data() + VEH_POS_OFFSET) = -680.0f;
+    *reinterpret_cast<BYTE**>(vehW.data() + VEH_CUR_BLD_OFFSET) = bldW.data();
+    *reinterpret_cast<BYTE**>(vehW.data() + VEH_TYPE_PTR_OFFSET) = trabiVt.data();
+    *reinterpret_cast<int32_t*>(vehW.data() + VEH_BUILT_IN_FACTORY_OFFSET) = 1;
+    *reinterpret_cast<int32_t*>(vehW.data() + VEH_ORBIT_INDEX_OFFSET) = 0;
+
+    *reinterpret_cast<int*>(vehE.data() + VEH_ID_OFFSET) = 202;
+    *reinterpret_cast<float*>(vehE.data() + VEH_POS_OFFSET) = 720.0f;
+    *reinterpret_cast<BYTE**>(vehE.data() + VEH_CUR_BLD_OFFSET) = bldE1.data();
+    *reinterpret_cast<BYTE**>(vehE.data() + VEH_TYPE_PTR_OFFSET) = trabiVt.data();
+    *reinterpret_cast<int32_t*>(vehE.data() + VEH_BUILT_IN_FACTORY_OFFSET) = 1;
+    *reinterpret_cast<int32_t*>(vehE.data() + VEH_ORBIT_INDEX_OFFSET) = 1;
+    std::vector<BYTE*> allVehs = { vehW.data(), vehE.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, allVehs);
+
+    std::vector<BYTE*> lineWStops = { bldW.data() };
+    std::vector<BYTE*> lineE1Vehs = { vehE.data() };
+    std::vector<BYTE*> lineE2Stops = { bldE2.data() };
+    std::vector<BYTE> lineW(0x280u, 0u), lineE1(0x280u, 0u), lineE2(0x280u, 0u);
+    WriteMockVectorHeader(lineW.data() + LINE_STOPS_BLD_VEC_BEGIN_OFF, lineWStops);
+    WriteMockVectorHeader(lineE1.data() + LINE_VEHICLES_VEC_BEGIN_OFF, lineE1Vehs);
+    WriteMockVectorHeader(lineE2.data() + LINE_STOPS_BLD_VEC_BEGIN_OFF, lineE2Stops);
+
+    alignas(16) BYTE linesMgr[0x40] = {};
+    std::vector<BYTE*> explicitLines = { lineW.data(), lineE1.data(), lineE2.data() };
+    std::vector<BYTE*> implicitLines = { lineW.data(), lineE2.data() };
+    WriteMockVectorHeader(linesMgr + LINES_MGR_EXPLICIT_BEGIN_OFF, explicitLines);
+    WriteMockVectorHeader(linesMgr + LINES_MGR_IMPLICIT_BEGIN_OFF, implicitLines);
+    *reinterpret_cast<BYTE**>(world + WORLD_LINES_OFFSET) = linesMgr;
+
+    // 1. Mode=0 (One State): sim triggers pass straight through AND UI sweep sees all 3 buildings, 2 vehicles, 3 lines
+    const double initRub[2] = { 250000.0, 350000.0 };
+    const double initUsd[2] = { 50000.0, 75000.0 };
+    TwoStates_OnSessionJoined(false, COOP_MODE_ONE_STATE, 0.0f, false, initRub, initUsd);
+    g_v1828Ach = {};
+    memset(achEntries.data(), 0, achEntries.size());
+    Achievements_ForceRunUiPhaseEvalForTest(world, false, &MockOrigAchCheckOrTriggerV1828);
+    TEST_CHECK(g_v1828Ach.lastCablewayBldCount == 3u);
+    TEST_CHECK(g_v1828Ach.lastSpaceMirVehCount == 2u);
+    TEST_CHECK(g_v1828Ach.lastAirwaysLine0Count == 3u);
+    TEST_CHECK(g_v1828Ach.lastVisLine1Count == 2u);
+
+    // 2. Pure policy table verification for Mode=1 (West Host = 1 vs East Client = 2):
+    //    - Deferred UI achievements (#4, #6..#16, #19) set deferToUi=true and return false during sim step;
+    //    - #5 TrabiMaker requires inEconHook && econOwner == localState;
+    //    - #17 SpaceLaika requires spaceActiveOwner == localState;
+    //    - #18 SpaceSpy requires fromOrbitStepCallSite && orbitOwner == localState.
+    bool defer = false;
+    TEST_CHECK(!Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_CABLEWAY_LOVER,
+                                                   1, false, 0, 0, false, &defer) && defer);
+    TEST_CHECK(!Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_TRABI_MAKER,
+                                                   1, true, 0, 0, false, &defer) && !defer);
+    TEST_CHECK(Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_TRABI_MAKER,
+                                                  2, true, 0, 0, false, &defer) && !defer);
+    TEST_CHECK(!Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_SPACE_LAIKA,
+                                                   0, false, 1, 0, false, &defer));
+    TEST_CHECK(Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_SPACE_LAIKA,
+                                                  0, false, 2, 0, false, &defer));
+    TEST_CHECK(!Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_SPACE_SPY,
+                                                   0, false, 0, 1, true, &defer));
+    TEST_CHECK(!Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_SPACE_SPY,
+                                                   0, false, 0, 2, false, &defer));
+    TEST_CHECK(Achievements_ShouldAllowSimTrigger(COOP_MODE_TWO_STATES, true, 2, ACH_ID_SPACE_SPY,
+                                                  0, false, 0, 2, true, &defer));
+
+    // 3. Live Mode=1 Client (East, localState == 2) evaluation + StateHash invariance proof:
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 0.0f, false, initRub, initUsd);
+    TEST_CHECK(TwoStates_LocalState() == 2);
+
+    StateSummary hashBefore = {};
+    TEST_CHECK(StateHash_Compute(&hashBefore));
+
+    memset(achEntries.data(), 0, achEntries.size());
+    g_v1828Ach = {};
+
+    // Sim-step trigger for deferred achievement (#8 Cableway) queues into pending mask without firing yet
+    Achievements_InvokeCheckOrTriggerForTest(world, fakeAchCtrl, ACH_ID_CABLEWAY_LOVER, 0, false,
+                                             &MockOrigAchCheckOrTriggerV1828);
+    TEST_CHECK(g_v1828Ach.triggerCalls == 0);
+    TEST_CHECK((Achievements_GetPendingUiEvalMaskForTest() & (1u << ACH_ID_CABLEWAY_LOVER)) != 0u);
+
+    // Sim-step SpaceSpy (#18): orbit 0 belongs to vehW (West=1 -> blocked on Client!), orbit 1 belongs to vehE (East=2 -> fires!)
+    Achievements_InvokeCheckOrTriggerForTest(world, fakeAchCtrl, ACH_ID_SPACE_SPY, /*orbitIdx=*/0, true,
+                                             &MockOrigAchCheckOrTriggerV1828);
+    TEST_CHECK((g_v1828Ach.triggeredMask & (1u << ACH_ID_SPACE_SPY)) == 0u);
+    Achievements_InvokeCheckOrTriggerForTest(world, fakeAchCtrl, ACH_ID_SPACE_SPY, /*orbitIdx=*/1, true,
+                                             &MockOrigAchCheckOrTriggerV1828);
+    TEST_CHECK((g_v1828Ach.triggeredMask & (1u << ACH_ID_SPACE_SPY)) != 0u);
+
+    // UI-phase evaluation on Client (localState == 2) sees ONLY East's 2 buildings (+700, +760), East's 1 vehicle (+720),
+    // East's 2 explicit lines & 1 implicit line, then restores all WORLD vector headers bit-identically!
+    Achievements_ForceRunUiPhaseEvalForTest(world, /*uiEconSwapped=*/true, &MockOrigAchCheckOrTriggerV1828);
+    TEST_CHECK(g_v1828Ach.lastCablewayBldCount == 2u);
+    TEST_CHECK_NEAR(g_v1828Ach.lastCablewayFirstX, 700.0f, 1e-4f);
+    TEST_CHECK(g_v1828Ach.lastSpaceMirVehCount == 1u);
+    TEST_CHECK_NEAR(g_v1828Ach.lastSpaceMirFirstX, 720.0f, 1e-4f);
+    TEST_CHECK(g_v1828Ach.lastAirwaysLine0Count == 2u);
+    TEST_CHECK(g_v1828Ach.lastVisLine1Count == 1u);
+
+    // 4. Mode=1 Trabant factory-built border sale scope isolates West (1) vs East (2) sold counters
+    //    and restores VEH_TYPE + 0x9CE0 cleanly:
+    TEST_CHECK(Achievements_IsTrabantScriptName("personal_trabi") &&
+               Achievements_IsTrabantScriptName("personal_trabicombi500") &&
+               !Achievements_IsTrabantScriptName("skoda_1203"));
+    Achievements_SetStateTrabiSold(1, 3);
+    Achievements_SetStateTrabiSold(2, 14);
+    {
+        AchievementsVehicleSaleScope saleScope(world, vehE.data(), 2);
+        TEST_CHECK(*reinterpret_cast<const int32_t*>(trabiVt.data() + VEH_TYPE_SOLD_AT_BORDER_OFFSET) == 14);
+        *reinterpret_cast<int32_t*>(trabiVt.data() + VEH_TYPE_SOLD_AT_BORDER_OFFSET) += 1; // engine increments sold count
+    }
+    TEST_CHECK(Achievements_GetStateTrabiSold(1) == 3);
+    TEST_CHECK(Achievements_GetStateTrabiSold(2) == 15);
+    TEST_CHECK(*reinterpret_cast<const int32_t*>(trabiVt.data() + VEH_TYPE_SOLD_AT_BORDER_OFFSET) == 101);
+
+    // Verify WORLD vector headers and full StateHash are 100% unchanged after all Mode=1 evaluations!
+    StateSummary hashAfter = {};
+    TEST_CHECK(StateHash_Compute(&hashAfter));
+    TEST_CHECK(StateHash_All(hashBefore) == StateHash_All(hashAfter));
+
+    // Switch to Host (West, localState == 1) on the exact same WORLD -> UI-phase evaluation sees ONLY West's 1 building (-700),
+    // West's 1 vehicle (-680), and West's 1 explicit/implicit line, and STILL leaves StateHash identical to Client!
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 0.0f, false, initRub, initUsd);
+    TEST_CHECK(TwoStates_LocalState() == 1);
+    memset(achEntries.data(), 0, achEntries.size());
+    g_v1828Ach = {};
+    Achievements_ForceRunUiPhaseEvalForTest(world, /*uiEconSwapped=*/true, &MockOrigAchCheckOrTriggerV1828);
+    TEST_CHECK(g_v1828Ach.lastCablewayBldCount == 1u);
+    TEST_CHECK_NEAR(g_v1828Ach.lastCablewayFirstX, -700.0f, 1e-4f);
+    TEST_CHECK(g_v1828Ach.lastSpaceMirVehCount == 1u);
+    TEST_CHECK_NEAR(g_v1828Ach.lastSpaceMirFirstX, -680.0f, 1e-4f);
+    TEST_CHECK(g_v1828Ach.lastAirwaysLine0Count == 1u);
+    TEST_CHECK(g_v1828Ach.lastVisLine1Count == 1u);
+
+    StateSummary hashHostAfter = {};
+    TEST_CHECK(StateHash_Compute(&hashHostAfter));
+    TEST_CHECK(StateHash_All(hashHostAfter) == StateHash_All(hashBefore));
+
+    TwoStates_OnSessionEnded();
+    TwoStates_ResetResearch();
+    Achievements_ResetForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_V1828_ClientSteamAchievements()
+{
+    printf("    [V1828-A1: $ProgressIdent Cipher, Client Wipe Restore, Singleplayer & Cheat-Gate Preservation] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_ProgressIdentCipherClientRestoreAndSingleplayerCheatGuards()) return false;
+
+    printf("    [V1828-A2: Mode=0 Parity & Mode=1 West/East Entity/Trabi/Space Evaluation with 0 StateHash Drift] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_Mode0VsMode1WestEastEvalWithoutRngOrStateHashDrift()) return false;
+
+    return true;
+}

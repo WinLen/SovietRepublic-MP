@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../two_states.h"
+#include "../achievements.h"
 #include "../save_sync.h"
 #include "../mod_sync.h"
 #include "../../core/diag_log.h"

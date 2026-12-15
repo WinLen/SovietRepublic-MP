@@ -10,6 +10,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <atomic>
+#include "tesmio_api.h"
 #include "diag_log.h"
 
 // ---------------------------------------------------------------------------
@@ -80,6 +82,34 @@ inline bool SafeBytesMatch(const void* addr, const void* expected, size_t bytes)
     return match;
 }
 
+inline std::atomic<const TsmOriginalCodeApi*>& SafeMem_OriginalCodeApiSlot()
+{
+    static std::atomic<const TsmOriginalCodeApi*> s_origCodeApi{nullptr};
+    return s_origCodeApi;
+}
+
+inline void SafeMem_BindOriginalCode(const TsmHost* host)
+{
+    const TsmOriginalCodeApi* api = nullptr;
+    if (host && host->consume) {
+        api = static_cast<const TsmOriginalCodeApi*>(
+            host->consume(TSM_SERVICE_ORIGINAL_CODE, TSM_ORIGINAL_CODE_VERSION));
+    }
+    SafeMem_OriginalCodeApiSlot().store(api, std::memory_order_release);
+}
+
+inline bool SafeOriginalBytesMatch(const void* addr, const void* expected, size_t bytes)
+{
+    if (bytes == 0) return true;
+    if (!addr || !expected) return false;
+    const TsmOriginalCodeApi* origApi = SafeMem_OriginalCodeApiSlot().load(std::memory_order_acquire);
+    if (origApi && origApi->matchOriginalBytes &&
+        origApi->matchOriginalBytes(addr, expected, bytes) != 0) {
+        return true;
+    }
+    return SafeBytesMatch(addr, expected, bytes);
+}
+
 struct TsmRoutineSig {
     unsigned rva;
     unsigned char entry[16];
@@ -95,7 +125,7 @@ inline bool TsmCheckRoutineTable(const uint8_t* exeBase, int* readyState,
         *readyState = 1;
         for (size_t i = 0; i < count; ++i) {
             size_t len = table[i].size ? table[i].size : 16u;
-            if (!SafeBytesMatch(exeBase + table[i].rva, table[i].entry, len)) {
+            if (!SafeOriginalBytesMatch(exeBase + table[i].rva, table[i].entry, len)) {
                 if (outFailedRva) *outFailedRva = table[i].rva;
                 *readyState = 0;
                 break;

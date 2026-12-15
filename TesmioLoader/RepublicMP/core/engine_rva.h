@@ -3776,6 +3776,230 @@ static_assert(C3D_RVA_SECURITY_COOKIE == 0x1CEB98u &&
               static_cast<unsigned>(NET_SHORTLIST_END_OFFSET) == static_cast<unsigned>(NET_SHORTLIST_BEGIN_OFFSET) + 8u,
               "C3D_SOUND, post-load RNG/vis, terraforming & SECOND_ROAD RVAs must match SOVIET64.exe v1.2.0.9 & C3DDLL64.dll");
 
+// ---------------------------------------------------------------------------
+// Tree Planting, Sapling Queue, Foliage Grid Refresh & C3D_FOREST Live Storage
+// ---------------------------------------------------------------------------
+
+#ifndef REFRESH_FOLIAGE_GRID_TREES_RVA
+#define REFRESH_FOLIAGE_GRID_TREES_RVA      0x60F980u // void __fastcall(void* foliageGrid, const float* pos, float radius) (0x31818F, 0x1CD91A)
+#endif
+#ifndef WORLD_SAPLING_LIST_BEGIN_OFFSET
+#define WORLD_SAPLING_LIST_BEGIN_OFFSET     0x117E0u  // std::vector<Sapling>::_Myfirst on WORLD (0x3174CD)
+#endif
+#ifndef WORLD_SAPLING_LIST_END_OFFSET
+#define WORLD_SAPLING_LIST_END_OFFSET       0x117E8u  // std::vector<Sapling>::_Mylast on WORLD (0x3174BC)
+#endif
+#ifndef SAPLING_ENTRY_STRIDE
+#define SAPLING_ENTRY_STRIDE                0x34u     // sizeof(Sapling): char name[0x20], float timer, int32_t stage, float pos[3]
+#endif
+#ifndef SAPLING_NAME_BYTES
+#define SAPLING_NAME_BYTES                  0x20u     // char name[0x20] at +0x00 on Sapling
+#endif
+#ifndef SAPLING_TIMER_OFFSET
+#define SAPLING_TIMER_OFFSET                0x20u     // float growth timer on Sapling
+#endif
+#ifndef SAPLING_STAGE_OFFSET
+#define SAPLING_STAGE_OFFSET                0x24u     // int32_t growth stage on Sapling
+#endif
+#ifndef SAPLING_POS_OFFSET
+#define SAPLING_POS_OFFSET                  0x28u     // float pos[3] on Sapling
+#endif
+#ifndef WORLD_TREE_BRUSH_ACCUM_OFFSET
+#define WORLD_TREE_BRUSH_ACCUM_OFFSET       0x117F8u  // float tree brush repeat accumulator on WORLD (0x317B25)
+#endif
+#ifndef WORLD_BUILD_MENU_BEGIN_OFFSET
+#define WORLD_BUILD_MENU_BEGIN_OFFSET       0xD320u   // BuildMenuRecord* _Myfirst on WORLD (0x3313B8)
+#endif
+#ifndef WORLD_BUILD_MENU_END_OFFSET
+#define WORLD_BUILD_MENU_END_OFFSET         0xD328u   // BuildMenuRecord* _Mylast on WORLD
+#endif
+#ifndef BUILD_MENU_RECORD_STRIDE
+#define BUILD_MENU_RECORD_STRIDE            0x2D0u    // sizeof(BuildMenuRecord) (char name[32] at +0x00)
+#endif
+#ifndef BUILD_MENU_SPECIES_BEGIN_OFF
+#define BUILD_MENU_SPECIES_BEGIN_OFF        0x98u     // std::vector<TreeSpecies>::_Myfirst on 0x2D0 build-menu record (0x3313FD)
+#endif
+#ifndef BUILD_MENU_SPECIES_END_OFF
+#define BUILD_MENU_SPECIES_END_OFF          0xA0u     // std::vector<TreeSpecies>::_Mylast on 0x2D0 build-menu record (0x3313F6)
+#endif
+#ifndef BUILD_MENU_SPECIES_STRIDE
+#define BUILD_MENU_SPECIES_STRIDE           0x40u     // sizeof(TreeSpecies) entry in build-menu record (0x331404: sar rax, 6)
+#endif
+#ifndef BUILD_MENU_BIOME_FLAGS_OFF
+#define BUILD_MENU_BIOME_FLAGS_OFF          0xB0u     // uint8_t[8] biome availability flags on build-menu record (0x317B4A)
+#endif
+#ifndef C3D_TERRAIN_BIOME_INDEX_OFFSET
+#define C3D_TERRAIN_BIOME_INDEX_OFFSET      0x8ECu    // int32_t active map biome index on C3D_TERRAIN (0x317B43)
+#endif
+#ifndef C3D_ENGINE_MAP_OFFSET
+#define C3D_ENGINE_MAP_OFFSET               0xF80u    // void* C3D map object on [ENGINE_RVA]
+#endif
+#ifndef C3D_ENGINE_FOREST_OFFSET
+#define C3D_ENGINE_FOREST_OFFSET            0x1060u   // C3D_FOREST* on [ENGINE_RVA] (0x317458)
+#endif
+#ifndef C3D_FOREST_TYPES_BEGIN_OFF
+#define C3D_FOREST_TYPES_BEGIN_OFF          0x1E0u    // ForestType* begin on C3D_FOREST (C3DDLL64.dll)
+#endif
+#ifndef C3D_FOREST_TYPES_END_OFF
+#define C3D_FOREST_TYPES_END_OFF            0x1E8u    // ForestType* end on C3D_FOREST (C3DDLL64.dll)
+#endif
+#ifndef C3D_FOREST_TYPE_STRIDE
+#define C3D_FOREST_TYPE_STRIDE              0xEA0u    // sizeof(ForestType) on C3D_FOREST (char name[...] at +0x00)
+#endif
+#ifndef C3D_FOREST_INST_BEGIN_OFF
+#define C3D_FOREST_INST_BEGIN_OFF           0xD18u    // TreeInstance* begin on ForestType
+#endif
+#ifndef C3D_FOREST_INST_END_OFF
+#define C3D_FOREST_INST_END_OFF             0xD20u    // TreeInstance* end on ForestType
+#endif
+#ifndef C3D_FOREST_INST_STRIDE
+#define C3D_FOREST_INST_STRIDE              0x24u     // sizeof(TreeInstance): float pos[3], float normal[3], uint8 scaleShrink, uint8 deleted
+#endif
+#ifndef C3D_FOREST_INST_SCALE_OFF
+#define C3D_FOREST_INST_SCALE_OFF           0x20u     // uint8_t scaleShrink on TreeInstance
+#endif
+#ifndef C3D_FOREST_INST_DELETED_OFF
+#define C3D_FOREST_INST_DELETED_OFF         0x21u     // uint8_t deleted flag on TreeInstance
+#endif
+
+static_assert(REFRESH_FOLIAGE_GRID_TREES_RVA == 0x60F980u &&
+              WORLD_SAPLING_LIST_BEGIN_OFFSET == 0x117E0u &&
+              WORLD_SAPLING_LIST_END_OFFSET == WORLD_SAPLING_LIST_BEGIN_OFFSET + 8u &&
+              SAPLING_ENTRY_STRIDE == 0x34u &&
+              SAPLING_NAME_BYTES == 0x20u &&
+              SAPLING_TIMER_OFFSET == 0x20u &&
+              SAPLING_STAGE_OFFSET == 0x24u &&
+              SAPLING_POS_OFFSET == 0x28u &&
+              WORLD_TREE_BRUSH_ACCUM_OFFSET == 0x117F8u &&
+              WORLD_BUILD_MENU_BEGIN_OFFSET == 0xD320u &&
+              WORLD_BUILD_MENU_END_OFFSET == WORLD_BUILD_MENU_BEGIN_OFFSET + 8u &&
+              BUILD_MENU_RECORD_STRIDE == 0x2D0u &&
+              BUILD_MENU_SPECIES_BEGIN_OFF == 0x98u &&
+              BUILD_MENU_SPECIES_END_OFF == BUILD_MENU_SPECIES_BEGIN_OFF + 8u &&
+              BUILD_MENU_SPECIES_STRIDE == 0x40u &&
+              BUILD_MENU_BIOME_FLAGS_OFF == 0xB0u &&
+              C3D_TERRAIN_BIOME_INDEX_OFFSET == 0x8ECu &&
+              C3D_ENGINE_MAP_OFFSET == 0xF80u &&
+              C3D_ENGINE_FOREST_OFFSET == 0x1060u &&
+              C3D_FOREST_TYPES_END_OFF == C3D_FOREST_TYPES_BEGIN_OFF + 8u &&
+              C3D_FOREST_TYPE_STRIDE == 0xEA0u &&
+              C3D_FOREST_INST_END_OFF == C3D_FOREST_INST_BEGIN_OFF + 8u &&
+              C3D_FOREST_INST_STRIDE == 0x24u &&
+              C3D_FOREST_INST_SCALE_OFF == 0x20u &&
+              C3D_FOREST_INST_DELETED_OFF == 0x21u,
+              "Tree planting, sapling queue, foliage grid & C3D_FOREST offsets must match SOVIET64.exe v1.2.0.9 & C3DDLL64.dll");
+
+// ---------------------------------------------------------------------------
+// Steam Achievements (SOVIET_AchievementControl, LoadStatsIni $ProgressIdent)
+// ---------------------------------------------------------------------------
+
+#ifndef RVA_ACH_CTRL_TICK_TIMERS
+#define RVA_ACH_CTRL_TICK_TIMERS            0x053760u // void __fastcall(BYTE* achCtrl, float dt)
+#endif
+#ifndef RVA_ACH_CTRL_UNLOCK_DIRECT
+#define RVA_ACH_CTRL_UNLOCK_DIRECT          0x053810u // void __fastcall(BYTE* achCtrl, int achId)
+#endif
+#ifndef RVA_ACH_CTRL_CHECK_OR_TRIGGER
+#define RVA_ACH_CTRL_CHECK_OR_TRIGGER       0x053860u // void __fastcall(BYTE* achCtrl, int achId) (16B prologue)
+#endif
+#ifndef RVA_ACH_SPACE_SPY_CALL_RET
+#define RVA_ACH_SPACE_SPY_CALL_RET          0x41D9E8u // return addr after `call 0x053860` at 0x41D9E3 (r15d == orbitIdx)
+#endif
+#ifndef WORLD_ACHIEVEMENT_CTRL_PTR_OFF
+#define WORLD_ACHIEVEMENT_CTRL_PTR_OFF      0xD450u   // SOVIET_AchievementControl* on WORLD (0x140A2C370)
+#endif
+#ifndef WORLD_PROGRESS_IDENT_OFFSET
+#define WORLD_PROGRESS_IDENT_OFFSET         0xD458u   // char[64] creator SteamID decimal string (0x140A2C378)
+#endif
+#ifndef WORLD_PROGRESS_IDENT_BYTES
+#define WORLD_PROGRESS_IDENT_BYTES          0x40u     // 64-byte buffer 0xD458..0xD497 (0x31D980)
+#endif
+#ifndef WORLD_PROGRESS_IDENT_NEWGAME_OFF
+#define WORLD_PROGRESS_IDENT_NEWGAME_OFF    0xD498u   // uint8_t unstarted/tutorial flag (0x27A177, 0x458405)
+#endif
+#ifndef WORLD_CHEATS_USED_OFFSET
+#define WORLD_CHEATS_USED_OFFSET            0xD499u   // uint8_t cheats/free-landscape/add-money used (0x053979, 0x35AF6E)
+#endif
+#ifndef WORLD_SETTINGS_CHANGED_OFFSET
+#define WORLD_SETTINGS_CHANGED_OFFSET       0xD49Au   // uint8_t mid-game rules modified (0x0541D3, 0x355EBA)
+#endif
+#ifndef ACH_CTRL_APP_ID_OFFSET
+#define ACH_CTRL_APP_ID_OFFSET              0x40u     // uint64_t AppID on SOVIET_AchievementControl (0x05470C)
+#endif
+#ifndef ACH_CTRL_STEAM_USER_PTR_OFF
+#define ACH_CTRL_STEAM_USER_PTR_OFF         0x48u     // ISteamUser* on SOVIET_AchievementControl (0x31FE5F)
+#endif
+#ifndef ACH_CTRL_STEAM_STATS_PTR_OFF
+#define ACH_CTRL_STEAM_STATS_PTR_OFF        0x50u     // ISteamUserStats* on SOVIET_AchievementControl (0x053839)
+#endif
+#ifndef ACH_CTRL_TIMER_WASTE_OFFSET
+#define ACH_CTRL_TIMER_WASTE_OFFSET         0x58u     // float timer for #10 WasteIncinerator (0x053793)
+#endif
+#ifndef ACH_CTRL_TIMER_NATURE_OFFSET
+#define ACH_CTRL_TIMER_NATURE_OFFSET        0x5Cu     // float timer for #9 NatureLover (0x0537CB)
+#endif
+#ifndef ACH_CTRL_ENTRIES_BEGIN_OFF
+#define ACH_CTRL_ENTRIES_BEGIN_OFF          0x60u     // AchEntry* _Myfirst (20 entries, stride 0x88) (0x053827)
+#endif
+#ifndef ACH_CTRL_ENTRIES_END_OFF
+#define ACH_CTRL_ENTRIES_END_OFF            0x68u     // AchEntry* _Mylast
+#endif
+#ifndef ACH_CTRL_STATS_VALID_OFFSET
+#define ACH_CTRL_STATS_VALID_OFFSET         0x78u     // uint8_t bStatsValid set in OnUserStatsReceived (0x054724)
+#endif
+#ifndef ACH_ENTRY_STRIDE
+#define ACH_ENTRY_STRIDE                    0x88u     // 136B: +0x00 uint8_t achieved, +0x01 char[128] name, +0x84 int32_t id
+#endif
+#ifndef ACH_TOTAL_COUNT
+#define ACH_TOTAL_COUNT                     20u       // 0..19 achievements (0x053810: cmp edx, 14h)
+#endif
+#ifndef VEH_BUILT_IN_FACTORY_OFFSET
+#define VEH_BUILT_IN_FACTORY_OFFSET         0x182Cu   // int32_t domestic factory-built flag on VEHICLE (0x400214)
+#endif
+#ifndef VEH_TYPE_SOLD_AT_BORDER_OFFSET
+#define VEH_TYPE_SOLD_AT_BORDER_OFFSET      0x9CE0u   // int32_t $VEHICLE_SOLD count on VEHICLE_TYPE (0x400231, 0x400322)
+#endif
+#ifndef LINES_MGR_EXPLICIT_BEGIN_OFF
+#define LINES_MGR_EXPLICIT_BEGIN_OFF        0x00u     // std::vector<LINE*> #0 on [WORLD + WORLD_LINES_OFFSET] (0x053F35)
+#endif
+#ifndef LINES_MGR_IMPLICIT_BEGIN_OFF
+#define LINES_MGR_IMPLICIT_BEGIN_OFF        0x18u     // std::vector<LINE*> #1 on [WORLD + WORLD_LINES_OFFSET] (0x053F42)
+#endif
+#ifndef LINE_STOPS_BLD_VEC_BEGIN_OFF
+#define LINE_STOPS_BLD_VEC_BEGIN_OFF        0x210u    // std::vector<BUILDING*> stops on LINE (0x053FCC)
+#endif
+#ifndef LINE_VEHICLES_VEC_BEGIN_OFF
+#define LINE_VEHICLES_VEC_BEGIN_OFF         0x240u    // std::vector<VEHICLE*> vehicles on LINE (0x05414A)
+#endif
+
+static_assert(RVA_ACH_CTRL_TICK_TIMERS == 0x053760u &&
+              RVA_ACH_CTRL_UNLOCK_DIRECT == 0x053810u &&
+              RVA_ACH_CTRL_CHECK_OR_TRIGGER == 0x053860u &&
+              RVA_ACH_SPACE_SPY_CALL_RET == 0x41D9E8u &&
+              WORLD_ACHIEVEMENT_CTRL_PTR_OFF == 0xD450u &&
+              WORLD_PROGRESS_IDENT_OFFSET == 0xD458u &&
+              WORLD_PROGRESS_IDENT_BYTES == 0x40u &&
+              WORLD_PROGRESS_IDENT_NEWGAME_OFF == WORLD_PROGRESS_IDENT_OFFSET + WORLD_PROGRESS_IDENT_BYTES &&
+              WORLD_CHEATS_USED_OFFSET == 0xD499u &&
+              WORLD_SETTINGS_CHANGED_OFFSET == 0xD49Au &&
+              ACH_CTRL_APP_ID_OFFSET == 0x40u &&
+              ACH_CTRL_STEAM_USER_PTR_OFF == 0x48u &&
+              ACH_CTRL_STEAM_STATS_PTR_OFF == 0x50u &&
+              ACH_CTRL_TIMER_WASTE_OFFSET == 0x58u &&
+              ACH_CTRL_TIMER_NATURE_OFFSET == 0x5Cu &&
+              ACH_CTRL_ENTRIES_BEGIN_OFF == 0x60u &&
+              ACH_CTRL_ENTRIES_END_OFF == ACH_CTRL_ENTRIES_BEGIN_OFF + 8u &&
+              ACH_CTRL_STATS_VALID_OFFSET == 0x78u &&
+              ACH_ENTRY_STRIDE == 0x88u &&
+              ACH_TOTAL_COUNT == 20u &&
+              VEH_BUILT_IN_FACTORY_OFFSET == 0x182Cu &&
+              VEH_TYPE_SOLD_AT_BORDER_OFFSET == 0x9CE0u &&
+              LINES_MGR_EXPLICIT_BEGIN_OFF == 0x00u &&
+              LINES_MGR_IMPLICIT_BEGIN_OFF == 0x18u &&
+              LINE_STOPS_BLD_VEC_BEGIN_OFF == 0x210u &&
+              LINE_VEHICLES_VEC_BEGIN_OFF == 0x240u,
+              "Steam achievement RVAs & offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

@@ -3,6 +3,7 @@
 #include "lockstep_net.h"
 #include "commands.h"
 #include "../core/diag_log.h"
+#include "../session/coop_plugin_sync.h"
 #include "../session/two_states.h"
 #include "../determinism/determinism.h"
 #include "../determinism/state_hash.h"
@@ -60,7 +61,7 @@ struct LsHeader { unsigned type; unsigned size; };
 struct LsGrant { unsigned long long tick; int speed; };
 struct LsCommandHead { unsigned long long afterTick; int kind; };
 struct LsHash { unsigned long long tick; StateSummary s; };
-static_assert(sizeof(LsHash) == 216u, "LsHash wire size must equal 8 + sizeof(StateSummary) == 216");
+static_assert(sizeof(LsHash) == 224u, "LsHash wire size must equal 8 + sizeof(StateSummary) == 224");
 struct LsState { int paused; int speed; };
 struct LsPing { ULONGLONG sentMs; unsigned char reply; };
 struct LsCursorLegacy { float x, y, z; float camX, camZ; unsigned char isPing; };
@@ -417,8 +418,11 @@ static DWORD WINAPI RecvThread(LPVOID lpParam)
             const BYTE* dp = m.Data();
             Locks();
             EnterCriticalSection(&g_inLock);
-            for (size_t i = 0; i < n; ++i) g_desync[i] = static_cast<char>(dp[i]);
-            g_desync[n] = '\0';
+            size_t copyIdx = 0u;
+            for (; copyIdx < n && dp[copyIdx] != 0u; ++copyIdx) {
+                g_desync[copyIdx] = static_cast<char>(dp[copyIdx]);
+            }
+            g_desync[copyIdx] = '\0';
             strncpy_s(desyncBuf, sizeof(desyncBuf), g_desync, _TRUNCATE);
             LeaveCriticalSection(&g_inLock);
             Logf("republicmp  LOCKSTEP: the host reports - %s", desyncBuf);
@@ -509,6 +513,18 @@ static bool Started(SOCKET s, bool host)
     return true;
 }
 
+DWORD LockstepNet_ComputeJoinAttemptTimeoutMs(DWORD totalTimeoutMs, unsigned long long elapsedMs)
+{
+    if (totalTimeoutMs == 0u) {
+        return LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS;
+    }
+    if (elapsedMs >= static_cast<unsigned long long>(totalTimeoutMs)) {
+        return 0u;
+    }
+    const DWORD remainingMs = static_cast<DWORD>(static_cast<unsigned long long>(totalTimeoutMs) - elapsedMs);
+    return std::min<DWORD>(remainingMs, LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS);
+}
+
 bool LockstepNet_Host(DWORD timeoutMs, volatile bool* cancel)
 {
     Locks();
@@ -522,14 +538,50 @@ bool LockstepNet_Join(const char* hostIp, DWORD timeoutMs, volatile bool* cancel
     Locks();
     LockstepNet_Close();
     if (!NetworkInit()) return false;
-    ULONGLONG start = GetTickCount64();
+    const ULONGLONG start = GetTickCount64();
     const uint16_t port = EffectiveLockstepPort();
     for (;;) {
-        SOCKET s = NetworkConnect(hostIp, port, 5000, 0, cancel);
+        if (cancel != nullptr && *cancel) return false;
+        const ULONGLONG elapsed = GetTickCount64() - start;
+        const DWORD attemptMs = LockstepNet_ComputeJoinAttemptTimeoutMs(timeoutMs, elapsed);
+        if (attemptMs == 0u) return false;
+        const SOCKET s = NetworkConnect(hostIp, port, attemptMs, 0, cancel);
         if (s != INVALID_SOCKET) return Started(s, false);
-        if ((cancel && *cancel) || GetTickCount64() - start > timeoutMs) return false;
-        Sleep(500); // the host listens once its own load is done
+        if (cancel != nullptr && *cancel) return false;
+        const ULONGLONG afterElapsed = GetTickCount64() - start;
+        if (timeoutMs == 0u || afterElapsed >= static_cast<ULONGLONG>(timeoutMs)) return false;
+        const DWORD retryWaitMs = std::min<DWORD>(
+            500u, static_cast<DWORD>(static_cast<ULONGLONG>(timeoutMs) - afterElapsed));
+        if (!NetworkSleepCancelableMs(retryWaitMs, cancel)) return false;
     }
+}
+
+bool LockstepNet_AdoptSocket(uintptr_t sockHandle, bool host, volatile bool* cancel)
+{
+    const SOCKET s = static_cast<SOCKET>(sockHandle);
+    if (s == INVALID_SOCKET) return false;
+    Locks();
+    const SOCKET prevSock = static_cast<SOCKET>(
+        InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(&g_sock), 0, 0));
+    if (prevSock != s) {
+        LockstepNet_Close();
+    }
+    if ((cancel != nullptr && *cancel) || !NetworkInit() || !NetworkPrepareLockstepSocket(s)) {
+        if (prevSock != s) {
+            NetworkCloseSocket(s);
+        } else {
+            LockstepNet_Close();
+        }
+        return false;
+    }
+    if (!Started(s, host)) {
+        return false;
+    }
+    if (cancel != nullptr && *cancel) {
+        LockstepNet_Close();
+        return false;
+    }
+    return true;
 }
 
 void LockstepNet_Close()
@@ -660,6 +712,7 @@ static void EvaluateStateSummaryDiff(const StateSummary& a, const StateSummary& 
     bool loanDiff     = (a.loans != b.loans || a.hashLoans != b.hashLoans);
     bool researchDiff = (a.hashResearch != b.hashResearch);
     bool spaceDiff    = (a.hashSpace != b.hashSpace);
+    bool pluginsDiff  = (a.hashPlugins != b.hashPlugins);
     moneyDiff    = (fabs(a.rub - b.rub) > 0.05 || fabs(a.usd - b.usd) > 0.05 ||
                     fabs(a.rubState[0] - b.rubState[0]) > 0.05 || fabs(a.rubState[1] - b.rubState[1]) > 0.05 ||
                     fabs(a.usdState[0] - b.usdState[0]) > 0.05 || fabs(a.usdState[1] - b.usdState[1]) > 0.05);
@@ -675,6 +728,7 @@ static void EvaluateStateSummaryDiff(const StateSummary& a, const StateSummary& 
     if (loanDiff)                   strcat_s(what, whatSize, "loans ");
     if (researchDiff)               strcat_s(what, whatSize, "research ");
     if (spaceDiff)                  strcat_s(what, whatSize, "space ");
+    if (pluginsDiff)                strcat_s(what, whatSize, "plugins ");
     if (fabs(a.rub - b.rub) > 1.0 || fabs(a.usd - b.usd) > 1.0 ||
         fabs(a.rubState[0] - b.rubState[0]) > 1.0 || fabs(a.rubState[1] - b.rubState[1]) > 1.0 ||
         fabs(a.usdState[0] - b.usdState[0]) > 1.0 || fabs(a.usdState[1] - b.usdState[1]) > 1.0) {
@@ -703,9 +757,9 @@ static void LogDesyncSummaryLines(const StateSummary& a, const StateSummary& b)
     Logf("republicmp  LOCKSTEP:   money host(rub=%.2f usd=%.2f W_rub=%.2f E_rub=%.2f) vs player(rub=%.2f usd=%.2f W_rub=%.2f E_rub=%.2f)",
          a.rub, a.usd, a.rubState[0], a.rubState[1],
          b.rub, b.usd, b.rubState[0], b.rubState[1]);
-    Logf("republicmp  LOCKSTEP:   hashes host(clk=%016llX bld=%016llX con=%016llX veh=%016llX cit=%016llX net=%016llX line=%016llX loan=%016llX res=%016llX spc=%016llX) vs player(clk=%016llX bld=%016llX con=%016llX veh=%016llX cit=%016llX net=%016llX line=%016llX loan=%016llX res=%016llX spc=%016llX)",
-         a.hashClock, a.hashBuildings, a.hashConstructions, a.hashVehicles, a.hashCitizens, a.hashNetworks, a.hashLines, a.hashLoans, a.hashResearch, a.hashSpace,
-         b.hashClock, b.hashBuildings, b.hashConstructions, b.hashVehicles, b.hashCitizens, b.hashNetworks, b.hashLines, b.hashLoans, b.hashResearch, b.hashSpace);
+    Logf("republicmp  LOCKSTEP:   hashes host(clk=%016llX bld=%016llX con=%016llX veh=%016llX cit=%016llX net=%016llX line=%016llX loan=%016llX res=%016llX spc=%016llX plg=%016llX) vs player(clk=%016llX bld=%016llX con=%016llX veh=%016llX cit=%016llX net=%016llX line=%016llX loan=%016llX res=%016llX spc=%016llX plg=%016llX)",
+         a.hashClock, a.hashBuildings, a.hashConstructions, a.hashVehicles, a.hashCitizens, a.hashNetworks, a.hashLines, a.hashLoans, a.hashResearch, a.hashSpace, a.hashPlugins,
+         b.hashClock, b.hashBuildings, b.hashConstructions, b.hashVehicles, b.hashCitizens, b.hashNetworks, b.hashLines, b.hashLoans, b.hashResearch, b.hashSpace, b.hashPlugins);
 }
 
 static void CompareSummaryPair(unsigned long long tick, const StateSummary& a, const StateSummary& b)
@@ -774,7 +828,15 @@ static void CompareSummaryPair(unsigned long long tick, const StateSummary& a, c
     }
     LogDesyncSummaryLines(a, b);
     StateHash_LogDesyncBreakdown(what, tick);
-    Send(LS_DESYNC, desyncBuf, strlen(desyncBuf)); // the player shows it too
+    if (CoopPluginSync_GetActiveRegisteredCount() > 0u) {
+        const size_t msgLen = strlen(desyncBuf);
+        std::vector<uint8_t> desyncWire(msgLen + 1u);
+        memcpy(desyncWire.data(), desyncBuf, msgLen + 1u);
+        CoopPluginSync_AppendDesyncPeerTail(desyncWire);
+        Send(LS_DESYNC, desyncWire.data(), desyncWire.size());
+    } else {
+        Send(LS_DESYNC, desyncBuf, strlen(desyncBuf)); // the player shows it too
+    }
     Determinism_DumpMoneyTrace(tick);
     DiagLog_Flush();
     CrashUpload_NotifyDesyncAsync(desyncBuf, tick);
@@ -888,12 +950,17 @@ void LockstepNet_Poll()
             break;
         case LS_DESYNC: {
             char desyncBuf[256] = "";
-            size_t copyLen = n < sizeof(desyncBuf) - 1 ? n : sizeof(desyncBuf) - 1;
-            if (copyLen > 0) memcpy(desyncBuf, p, copyLen);
+            size_t textLen = 0u;
+            while (textLen < n && p[textLen] != 0u) ++textLen;
+            const size_t copyLen = textLen < sizeof(desyncBuf) - 1u ? textLen : sizeof(desyncBuf) - 1u;
+            if (copyLen > 0u) memcpy(desyncBuf, p, copyLen);
             desyncBuf[copyLen] = '\0';
             unsigned long long tick = 0;
             sscanf_s(desyncBuf, "the games differ after tick %llu", &tick);
             StateHash_LogDesyncBreakdown(desyncBuf, tick);
+            if (textLen + 1u < n) {
+                CoopPluginSync_LogPeerDesyncComparison(tick, p + textLen + 1u, n - (textLen + 1u));
+            }
             DiagLog_Flush();
             LockstepNet_SendClientLogs("DESYNC");
             CrashUpload_NotifyDesyncAsync(desyncBuf, tick);

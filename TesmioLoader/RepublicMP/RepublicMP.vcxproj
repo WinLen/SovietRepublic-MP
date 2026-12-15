@@ -218,9 +218,11 @@
     <ClCompile Include="session\two_states\two_states_persistence.cpp" />
     <ClCompile Include="session\two_states\two_states_space.cpp" />
     <ClCompile Include="session\mod_sync.cpp" />
+    <ClCompile Include="session\coop_plugin_sync.cpp" />
     <ClCompile Include="session\updater.cpp" />
     <ClCompile Include="session\settings_sync.cpp" />
     <ClCompile Include="session\weather.cpp" />
+    <ClCompile Include="session\achievements.cpp" />
     <ClCompile Include="game\imgui_hook.cpp" />
     <ClCompile Include="world_sync\terrain\terrain_hook.cpp" />
     <ClCompile Include="world_sync\buildings\demolish_hook.cpp" />
@@ -297,9 +299,11 @@
     <ClInclude Include="session\two_states.h" />
     <ClInclude Include="session\two_states\two_states_internal.h" />
     <ClInclude Include="session\mod_sync.h" />
+    <ClInclude Include="session\coop_plugin_sync.h" />
     <ClInclude Include="session\updater.h" />
     <ClInclude Include="session\settings_sync.h" />
     <ClInclude Include="session\weather.h" />
+    <ClInclude Include="session\achievements.h" />
     <ClInclude Include="game\window_focus.h" />
     <ClInclude Include="game\save_load.h" />
     <ClInclude Include="game\imgui_hook.h" />

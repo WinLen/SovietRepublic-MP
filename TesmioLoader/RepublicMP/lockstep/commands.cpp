@@ -26,6 +26,7 @@
 #include "cargo_settings.h"
 #include "source_slots.h"
 #include "rename.h"
+#include "../session/coop_plugin_sync.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
 #include "../core/diag_log.h"
@@ -65,6 +66,7 @@ void Commands_Bind(const TsmHost* host)
     SourceSlots_Bind(host);
     Rename_Bind(host);
     VehicleSoftSync_Bind(host);
+    CoopPluginSync_Bind(host);
 }
 
 struct CommandData {
@@ -180,6 +182,7 @@ static const char* const kCmdKindNames[] = {
     "research program",               // LS_CMD_RESEARCH (30)
     "office queue reorder",           // LS_CMD_OFFICE_REORDER (31)
     "space action",                   // LS_CMD_SPACE_ACTION (32)
+    "plugin command",                 // LS_CMD_PLUGIN_OPAQUE (33)
 };
 
 static const char* KindName(int kind)
@@ -214,7 +217,9 @@ void Commands_Submit(int kind, const void* data, size_t size)
     if (!g_capturing) return;
     Command c;
     c.kind = kind;
-    c.owner = (g_session == COMMANDS_PLAYER) ? 2 : 1;
+    const bool clientOwner = (g_session == COMMANDS_PLAYER) ||
+                             (kind == LS_CMD_PLUGIN_OPAQUE && TwoStates_IsActive() && TwoStates_LocalState() == 2);
+    c.owner = clientOwner ? 2 : 1;
     c.afterTick = 0;
     c.seq = 0;
     c.data.Assign(data, size);
@@ -309,7 +314,7 @@ static const RawCmdHandlerEntry kRawCmdHandlers[] = {
     { LS_CMD_SPACE_ACTION, GameCalls_ApplySpaceActionCommand },
 };
 
-static bool DispatchCommandPayload(int kind, const void* p, size_t n)
+static bool DispatchCommandPayload(int kind, const void* p, size_t n, int owner = 0)
 {
     for (const RawCmdHandlerEntry& entry : kRawCmdHandlers) {
         if (entry.kind == kind) return entry.fn(p, n);
@@ -335,6 +340,8 @@ static bool DispatchCommandPayload(int kind, const void* p, size_t n)
         return n == sizeof(LsStateTransfer) && TwoStates_ApplyTransferCommand(*(const LsStateTransfer*)p);
     case LS_CMD_LOAN:
         return n == sizeof(LsLoanCommand) && TwoStates_ApplyLoanCommand(*(const LsLoanCommand*)p);
+    case LS_CMD_PLUGIN_OPAQUE:
+        return CoopPluginSync_ApplyOpaqueCommand(p, n, owner);
     default:
         return false;
     }
@@ -477,7 +484,7 @@ static void Apply(const Command& c)
     BuildSync_ClearLastDemolishedBuilding();
     (void)BuildingSwitches_TakeLastCancelDemolishTarget();
     if (isRemote) Commands_BeginRemoteReplayScope();
-    bool ok = DispatchCommandPayload(c.kind, p, n);
+    bool ok = DispatchCommandPayload(c.kind, p, n, owner);
     if (world) {
         if (ok) {
             DrainCommandDemolishAndCancel(world, c.kind);
@@ -711,6 +718,21 @@ bool Commands_IsTreeToolForTest(const char* name)
     return IsTreeToolName(name);
 }
 
+bool Commands_HasBuildMenuTreeSpeciesForTest(const void* recordPtr)
+{
+    if (!recordPtr || !IsPointerLikeX64((uint64_t)(uintptr_t)recordPtr)) return false;
+    uintptr_t spBeg = 0, spEnd = 0;
+    const BYTE* rec = static_cast<const BYTE*>(recordPtr);
+    if (!SafeReadPod(rec + BUILD_MENU_SPECIES_BEGIN_OFF, &spBeg) ||
+        !SafeReadPod(rec + BUILD_MENU_SPECIES_END_OFF, &spEnd)) {
+        return false;
+    }
+    if (!spBeg || spEnd <= spBeg || !IsPointerLikeX64((uint64_t)spBeg)) return false;
+    const uintptr_t bytes = spEnd - spBeg;
+    return (bytes % BUILD_MENU_SPECIES_STRIDE) == 0u &&
+           (bytes / BUILD_MENU_SPECIES_STRIDE) <= 256u;
+}
+
 enum ToolReadyKind : unsigned char {
     TOOL_READY_NONE = 0,
     TOOL_READY_ROUTE,
@@ -731,8 +753,27 @@ static bool IsToolReadyKindSatisfied(ToolReadyKind kind)
     }
 }
 
+static bool IsRecordInsideWorldBuildMenu(const void* recordPtr)
+{
+    if (!recordPtr || !g_exeBase) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(recordPtr);
+    if (!IsPointerLikeX64(static_cast<uint64_t>(addr))) return false;
+    static constexpr uintptr_t kStride = static_cast<uintptr_t>(BUILD_MENU_RECORD_STRIDE);
+    uintptr_t menuBeg = 0, menuEnd = 0;
+    const BYTE* world = g_exeBase + WORLD_RVA;
+    if (!SafeReadPod(world + WORLD_BUILD_MENU_BEGIN_OFFSET, &menuBeg) ||
+        !SafeReadPod(world + WORLD_BUILD_MENU_END_OFFSET, &menuEnd)) {
+        return false;
+    }
+    if (!menuBeg || menuEnd <= menuBeg || addr < menuBeg || addr > menuEnd - kStride) {
+        return false;
+    }
+    return ((addr - menuBeg) % kStride) == 0u;
+}
+
 static bool ShouldPutAwayTool(const char* name, __int64* tool, ToolReadyKind* outReadyKind)
 {
+    if (!name || !tool || !outReadyKind) return false;
     *outReadyKind = TOOL_READY_NONE;
     if (strcmp(name, "area_copy") == 0 || strcmp(name, "area_paste") == 0) {
         *tool = 0;
@@ -769,7 +810,12 @@ static bool ShouldPutAwayTool(const char* name, __int64* tool, ToolReadyKind* ou
         *outReadyKind = TOOL_READY_SOURCE;
         return false; // source_slots.cpp
     }
-    if (IsTreeToolName(name)) {
+    __int64 rawToolPtr = 0;
+    const void* curRecordPtr = SafeReadPod(tool, &rawToolPtr)
+                                   ? reinterpret_cast<const void*>((uintptr_t)rawToolPtr)
+                                   : nullptr;
+    if (IsTreeToolName(name) ||
+        (IsRecordInsideWorldBuildMenu(curRecordPtr) && Commands_HasBuildMenuTreeSpeciesForTest(curRecordPtr))) {
         if (!BrushTools_Ready(3)) {
             *tool = 0;
             Logf("republicmp  LOCKSTEP: tool [%s] put away - the game's routine for it differs", name);
@@ -1149,6 +1195,11 @@ void Commands_SetSession(int role)
                                               : role == COMMANDS_PLAYER ? "ordered by the host" : "off");
 }
 
+int Commands_GetSession()
+{
+    return g_session;
+}
+
 void Commands_SubmitRemote(int kind, const void* data, size_t size)
 {
     if (g_session != COMMANDS_HOST) return;
@@ -1159,6 +1210,10 @@ void Commands_SubmitRemote(int kind, const void* data, size_t size)
     c.afterTick = 0;
     c.seq = 0;
     c.data.Assign(data, size);
+    if (cleanKind == LS_CMD_PLUGIN_OPAQUE &&
+        !CoopPluginSync_SanitizeRemoteOpaqueCommand(c.data.MutableData(), c.data.Size(), 2)) {
+        return;
+    }
     Lock();
     g_outbox.push_back(std::move(c));
     Unlock();
@@ -1240,7 +1295,7 @@ struct BrushSoundSnapshotItem {
     uint8_t   active;
 };
 
-static constexpr int MAX_BRUSH_SOUND_SNAPSHOT = 32;
+static constexpr int MAX_BRUSH_SOUND_SNAPSHOT = 64;
 
 struct RemoteReplaySnapshot {
     bool                   valid;

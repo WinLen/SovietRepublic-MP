@@ -20,6 +20,15 @@ void SyncBlock_SetPercentEx(int percent, int queuedBytes, int totalBytes, float 
 void SyncBlock_GetTransferStats(int* outPercent, int64_t* outQueuedBytes, int64_t* outTotalBytes, float* outSpeedMbSec);
 void SyncBlock_GetTransferStats(int* outPercent, int* outQueuedBytes, int* outTotalBytes, float* outSpeedMbSec);
 
+// Milliseconds elapsed since the current join step began (0 when inactive).
+unsigned long long SyncBlock_GetCurrentStepElapsedMs();
+
+// Pure formatter for the join progress caption ("Этап N/M: ..."), appending live elapsed
+// seconds on final Step 7/7 whenever `text` does not already embed a live "(X с)"/"(Xs)" timer.
+void SyncBlock_FormatStepLine(int step, int totalSteps, const char* text,
+                              unsigned long long stepElapsedSec, bool russian,
+                              char* outBuf, size_t outCap);
+
 bool SyncBlock_IsActive();
 
 // Map Inspection Mode ([Tab] while Host is waiting in SESSION_HOST_LISTENING):

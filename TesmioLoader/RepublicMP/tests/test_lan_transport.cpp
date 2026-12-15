@@ -4552,3 +4552,365 @@ bool Test_Perf_LsMessageSsoBulkAndSaveDeltaSinglePass()
 
     return true;
 }
+
+namespace {
+
+static bool SubTest_V1828_JoinGnsConnectBudgetShortTimeoutClampAndCancelSleep()
+{
+    // 1. LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS (>= 24000 ms) grants channel 5560 the full 14 s (warm SDR) /
+    //    20 s (cold SDR) Steam GNS connect budget instead of the truncated 3000 ms budget from 5000 ms.
+    TEST_CHECK(LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS >= 24000u);
+    TEST_CHECK(LockstepNet_ComputeJoinAttemptTimeoutMs(0u, 0ULL) == LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS);
+    const DWORD firstSlice = LockstepNet_ComputeJoinAttemptTimeoutMs(180000u, 0ULL);
+    TEST_CHECK(firstSlice == LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(firstSlice, true, true) >= 14000u);
+    TEST_CHECK(SteamP2P_ComputeGnsConnectBudgetMs(firstSlice, true, false) >= 20000u);
+
+    // 2. Short unit-test timeoutMs budgets are strictly respected without stretching to 24 s.
+    TEST_CHECK(LockstepNet_ComputeJoinAttemptTimeoutMs(350u, 0ULL) == 350u);
+    TEST_CHECK(LockstepNet_ComputeJoinAttemptTimeoutMs(350u, 200ULL) == 150u);
+    TEST_CHECK(LockstepNet_ComputeJoinAttemptTimeoutMs(350u, 350ULL) == 0u);
+    TEST_CHECK(LockstepNet_ComputeJoinAttemptTimeoutMs(350u, 1500ULL) == 0u);
+    TEST_CHECK(LockstepNet_ComputeJoinAttemptTimeoutMs(180000u, 175000ULL) == 5000u);
+
+    // 3. Real short-timeout LockstepNet_Join returns within < 1200 ms when no Host is listening.
+    TEST_CHECK(NetworkInit());
+    Network_SetLoopbackOnlyForTest(true);
+    const uint16_t deadPort = ReserveEphemeralTcpPort();
+    TEST_CHECK(deadPort != 0u);
+    LockstepNet_SetPortForTest(deadPort);
+    volatile bool joinCancel = false;
+    const ULONGLONG tJoin0 = GetTickCount64();
+    TEST_CHECK(!LockstepNet_Join("127.0.0.1", 180u, &joinCancel));
+    const ULONGLONG joinElapsed = GetTickCount64() - tJoin0;
+    TEST_CHECK(joinElapsed < 1500ULL);
+    LockstepNet_SetPortForTest(0u);
+
+    // 4. NetworkSleepCancelableMs wakes immediately when cancelFlag flips true.
+    volatile bool sleepCancel = false;
+    TEST_CHECK(NetworkSleepCancelableMs(20u, &sleepCancel));
+    std::thread cancelTh([&]() {
+        Sleep(35);
+        sleepCancel = true;
+    });
+    const ULONGLONG tSleep0 = GetTickCount64();
+    const bool completedFull = NetworkSleepCancelableMs(3000u, &sleepCancel);
+    const ULONGLONG sleepElapsed = GetTickCount64() - tSleep0;
+    cancelTh.join();
+    TEST_CHECK(!completedFull);
+    TEST_CHECK(sleepElapsed < 800ULL);
+    return true;
+}
+
+static bool SubTest_V1828_HostLoadHeartbeatsSlidingDeadlineAndDeadSocketAbort()
+{
+    SaveSync_ResetDisconnectForTest();
+    TEST_CHECK(SAVE_SYNC_LOAD_HEARTBEAT_INTERVAL_MS == 2000u);
+
+    // 1. World-load heartbeat text formatting (RU & EN, Host & Client)
+    char hbRuHost[128] = {}, hbEnHost[128] = {}, hbRuCli[128] = {}, hbEnCli[128] = {};
+    SaveSync_FormatWorldLoadHeartbeatText(true, 42ULL, true, hbRuHost, sizeof(hbRuHost));
+    SaveSync_FormatWorldLoadHeartbeatText(true, 42ULL, false, hbEnHost, sizeof(hbEnHost));
+    SaveSync_FormatWorldLoadHeartbeatText(false, 9ULL, true, hbRuCli, sizeof(hbRuCli));
+    SaveSync_FormatWorldLoadHeartbeatText(false, 9ULL, false, hbEnCli, sizeof(hbEnCli));
+    TEST_CHECK(strstr(hbRuHost, "(42") != nullptr);
+    TEST_CHECK(strcmp(hbEnHost, "host loading world (42s)") == 0);
+    TEST_CHECK(strstr(hbRuCli, "(9") != nullptr);
+    TEST_CHECK(strcmp(hbEnCli, "loading the world (9s)") == 0);
+
+    // INVALID_SOCKET heartbeat send fails gracefully without faulting
+    TEST_CHECK(!SaveSync_SendWorldLoadHeartbeatForTest(static_cast<uintptr_t>(INVALID_SOCKET), true, 4ULL));
+
+    // 2. Host MSG_STEP heartbeats extend Client Step 7 wait well past initial readyTimeoutMs (240 ms):
+    //    Host sends 6 heartbeats every 75 ms (450 ms total > 240 ms initial deadline) before upgrading.
+    //    Without sliding deadline refresh in WaitForJoinControlMsgEx, Client would fail at 240 ms!
+    {
+        ScopedWinSocket ctrlHost, ctrlCli;
+        TEST_CHECK(OpenLoopbackTcpPair(&ctrlHost.s, &ctrlCli.s));
+        SyncBlock_SetActive(true, "Step7 heartbeat test");
+
+        bool hostUpgraded = false;
+        bool peerFallback = true;
+        std::thread hostTh([&]() {
+            for (unsigned long long i = 1ULL; i <= 6ULL; ++i) {
+                Sleep(75);
+                if (!SaveSync_SendWorldLoadHeartbeatForTest(static_cast<uintptr_t>(ctrlHost.s), true, i * 2ULL)) {
+                    return;
+                }
+            }
+            hostUpgraded = SaveSync_HostUpgradeControlSocketToLockstepForTest(
+                static_cast<uintptr_t>(ctrlHost.s), 2000u, 2000u, &peerFallback);
+        });
+
+        bool hostFallback = true;
+        const ULONGLONG t0 = GetTickCount64();
+        const bool cliUpgraded = SaveSync_ClientUpgradeControlSocketToLockstepForTest(
+            static_cast<uintptr_t>(ctrlCli.s), 240u, &hostFallback);
+        const ULONGLONG waitedMs = GetTickCount64() - t0;
+        hostTh.join();
+        SyncBlock_SetActive(false, nullptr);
+
+        TEST_CHECK(cliUpgraded && hostUpgraded);
+        TEST_CHECK(!peerFallback && !hostFallback);
+        TEST_CHECK(waitedMs >= 380ULL);
+    }
+
+    // 3. Silent/frozen Host (0 heartbeats) MUST still time out cleanly near readyTimeoutMs (180 ms)
+    {
+        ScopedWinSocket ctrlHost, ctrlCli;
+        TEST_CHECK(OpenLoopbackTcpPair(&ctrlHost.s, &ctrlCli.s));
+        bool hostFallback = false;
+        const ULONGLONG t0 = GetTickCount64();
+        const bool cliOk = SaveSync_ClientUpgradeControlSocketToLockstepForTest(
+            static_cast<uintptr_t>(ctrlCli.s), 180u, &hostFallback);
+        const ULONGLONG elapsed = GetTickCount64() - t0;
+        TEST_CHECK(!cliOk && !hostFallback);
+        TEST_CHECK(elapsed >= 140ULL && elapsed < 1500ULL);
+    }
+
+    // 4. Dead/dropped Host socket after 1 heartbeat aborts immediately without hanging
+    {
+        ScopedWinSocket ctrlHost, ctrlCli;
+        TEST_CHECK(OpenLoopbackTcpPair(&ctrlHost.s, &ctrlCli.s));
+        std::thread dropTh([&]() {
+            Sleep(40);
+            (void)SaveSync_SendWorldLoadHeartbeatForTest(static_cast<uintptr_t>(ctrlHost.s), true, 2ULL);
+            Sleep(40);
+            closesocket(ctrlHost.s);
+            ctrlHost.s = INVALID_SOCKET;
+        });
+        const ULONGLONG t0 = GetTickCount64();
+        const bool cliOk = SaveSync_ClientUpgradeControlSocketToLockstepForTest(
+            static_cast<uintptr_t>(ctrlCli.s), 5000u, nullptr);
+        const ULONGLONG elapsed = GetTickCount64() - t0;
+        dropTh.join();
+        TEST_CHECK(!cliOk);
+        TEST_CHECK(elapsed < 1500ULL);
+    }
+
+    return true;
+}
+
+static bool SubTest_V1828_SinglePortSocketUpgradeFallbackAndLowLatencySteamP2P()
+{
+    SaveSync_ResetDisconnectForTest();
+    LockstepNet_Close();
+    LockstepNet_ResetTelemetry();
+
+    // 1. Single-port TCP control-socket upgrade + LockstepNet_AdoptSocket with 0 residual SessionMsg bytes
+    {
+        ScopedNetLogSink netSink(&V1822NetLogSink);
+        {
+            std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+            g_v1822NetLogBuf.clear();
+        }
+        ScopedWinSocket ctrlHost, ctrlCli;
+        TEST_CHECK(OpenLoopbackTcpPair(&ctrlHost.s, &ctrlCli.s));
+
+        bool hostOk = false;
+        bool peerFallback = true;
+        std::thread hostTh([&]() {
+            hostOk = SaveSync_HostUpgradeControlSocketToLockstepForTest(
+                static_cast<uintptr_t>(ctrlHost.s), 2000u, 2000u, &peerFallback);
+        });
+        bool hostFallback = true;
+        const bool cliOk = SaveSync_ClientUpgradeControlSocketToLockstepForTest(
+            static_cast<uintptr_t>(ctrlCli.s), 2000u, &hostFallback);
+        hostTh.join();
+        TEST_CHECK(hostOk && cliOk && !peerFallback && !hostFallback);
+
+        {
+            std::lock_guard<std::mutex> lk(g_v1822NetLogMutex);
+            TEST_CHECK(g_v1822NetLogBuf.find("[SAVE_SYNC] step7_socket_upgrade role=HOST ok=1 transport=TCP") != std::string::npos);
+            TEST_CHECK(g_v1822NetLogBuf.find("[SAVE_SYNC] step7_socket_upgrade role=CLIENT ok=1 transport=TCP") != std::string::npos);
+        }
+
+        // Detach ctrlHost from ScopedWinSocket and adopt directly into LockstepNet (Host side)
+        const SOCKET adoptedHostSock = ctrlHost.s;
+        ctrlHost.s = INVALID_SOCKET;
+        TEST_CHECK(LockstepNet_AdoptSocket(static_cast<uintptr_t>(adoptedHostSock), true));
+        TEST_CHECK(LockstepNet_IsConnected() && LockstepNet_IsHost() && !LockstepNet_IsSteamP2P());
+
+        // Exchange real LsHeader frames between LockstepNet (Host) and raw ctrlCli (Client):
+        // proves zero leftover SessionMsg bytes remained in flight in either direction!
+#pragma pack(push, 1)
+        struct RawLsHdr { unsigned type; unsigned size; };
+        struct RawLsGrant { unsigned long long tick; int speed; };
+#pragma pack(pop)
+        LockstepNet_Grant(77ULL, 2);
+        RawLsHdr gotHdr = {};
+        RawLsGrant gotGrant = {};
+        TEST_CHECK(NetworkRecvExact(ctrlCli.s, &gotHdr, sizeof(gotHdr)));
+        TEST_CHECK(gotHdr.type == 1u /* LS_GRANT */ && gotHdr.size == sizeof(gotGrant));
+        TEST_CHECK(NetworkRecvExact(ctrlCli.s, &gotGrant, sizeof(gotGrant)));
+        TEST_CHECK(gotGrant.tick == 77ULL && gotGrant.speed == 2);
+
+        const unsigned long long ackTick = 77ULL;
+        const RawLsHdr ackHdr = { 4u /* LS_ACK */, static_cast<unsigned>(sizeof(ackTick)) };
+        TEST_CHECK(NetworkSendExact(ctrlCli.s, &ackHdr, sizeof(ackHdr)));
+        TEST_CHECK(NetworkSendExact(ctrlCli.s, &ackTick, sizeof(ackTick)));
+
+        bool ackApplied = false;
+        for (int i = 0; i < 60 && !ackApplied; ++i) {
+            LockstepNet_Poll();
+            if (LockstepNet_Flow().behind == 0ULL) ackApplied = true;
+            else Sleep(10);
+        }
+        TEST_CHECK(ackApplied);
+        LockstepNet_Close();
+    }
+
+    // 2. Fallback negotiation:
+    //    (a) Legacy Client sends MSG_READY(percent=-1) -> Host sets outPeerRequestedFallback=true
+    //    (b) Legacy Host replies MSG_READY(percent=-1) -> Client sets outHostRequestedFallback=true
+    {
+#pragma pack(push, 1)
+        struct RawSessionMsg { int code; int step; int percent; char text[64]; };
+#pragma pack(pop)
+        static_assert(sizeof(RawSessionMsg) == 76u, "RawSessionMsg must match SessionMsg");
+
+        ScopedWinSocket hA, cA;
+        TEST_CHECK(OpenLoopbackTcpPair(&hA.s, &cA.s));
+        RawSessionMsg legacyReady = {};
+        legacyReady.code = 2 /* MSG_READY */;
+        legacyReady.step = 7;
+        legacyReady.percent = -1;
+        TEST_CHECK(NetworkSendExact(cA.s, &legacyReady, sizeof(legacyReady)));
+        bool peerReqFb = false;
+        TEST_CHECK(!SaveSync_HostUpgradeControlSocketToLockstepForTest(
+            static_cast<uintptr_t>(hA.s), 1000u, 1000u, &peerReqFb));
+        TEST_CHECK(peerReqFb);
+
+        ScopedWinSocket hB, cB;
+        TEST_CHECK(OpenLoopbackTcpPair(&hB.s, &cB.s));
+        std::thread legacyHostTh([&]() {
+            RawSessionMsg cliReady = {};
+            if (NetworkRecvExact(hB.s, &cliReady, sizeof(cliReady)) &&
+                cliReady.code == 2 && cliReady.percent == SAVE_SYNC_STEP7_UPGRADE_CAPABLE) {
+                RawSessionMsg listenReady = {};
+                listenReady.code = 2 /* MSG_READY */;
+                listenReady.step = 7;
+                listenReady.percent = -1;
+                (void)NetworkSendExact(hB.s, &listenReady, sizeof(listenReady));
+            }
+        });
+        bool hostReqFb = false;
+        TEST_CHECK(!SaveSync_ClientUpgradeControlSocketToLockstepForTest(
+            static_cast<uintptr_t>(cB.s), 1500u, &hostReqFb));
+        legacyHostTh.join();
+        TEST_CHECK(hostReqFb);
+    }
+
+    // 3. Steam P2P channel 5556 upgrade: SteamP2P_MarkSocketLowLatency disables bulk mode permanently
+    //    (matching LOCKSTEP_PORT 5560 policy) and LockstepNet_AdoptSocket works over MockGnsConnectedPair!
+    {
+        ScopedSteamTestSocket legacy5556, legacy5560;
+        legacy5556.s = SteamP2P_CreateTestSocketForTest(76561198000018281ULL, SAVE_SYNC_PORT, 18281u, 5000u, true);
+        legacy5560.s = SteamP2P_CreateTestSocketForTest(76561198000018282ULL, LOCKSTEP_PORT, 18282u, 0u, true);
+        TEST_CHECK(legacy5556.s != INVALID_SOCKET && legacy5560.s != INVALID_SOCKET);
+
+        uint32_t chunkBulk = 0, chunkLow = 0, chunkRef = 0;
+        int32_t qBulk = 0, qLow = 0, qRef = 0;
+        int stBulk = 0, stLow = 0, stRef = 0, pumpBulk = 0, pumpLow = 0, pumpRef = 0;
+        SteamP2P_SetBulkMode(legacy5556.s, true);
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(legacy5556.s, &chunkBulk, &qBulk, &stBulk, 65536u, &pumpBulk));
+        TEST_CHECK(pumpBulk == 256);
+
+        TEST_CHECK(NetworkPrepareLockstepSocket(legacy5556.s));
+        SteamP2P_SetBulkMode(legacy5556.s, true); // MUST be ignored once marked low-latency!
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(legacy5556.s, &chunkLow, &qLow, &stLow, 65536u, &pumpLow));
+        TEST_CHECK(SteamP2P_GetEffectiveSendPolicyForTest(legacy5560.s, &chunkRef, &qRef, &stRef, 65536u, &pumpRef));
+        TEST_CHECK(chunkLow == chunkRef && qLow == qRef && stLow == stRef && pumpLow == 64 && pumpLow == pumpRef);
+
+        ScopedMockGnsEnv env(5u, 1024u * 1024u);
+        ScopedSteamTestSocket gnsHost, gnsCli;
+        TEST_CHECK(OpenMockGnsConnectedPair(&env.hub, &gnsHost.s, &gnsCli.s));
+        bool gnsHostOk = false;
+        std::thread gnsTh([&]() {
+            gnsHostOk = SaveSync_HostUpgradeControlSocketToLockstepForTest(
+                static_cast<uintptr_t>(gnsHost.s), 2000u, 2000u, nullptr);
+        });
+        const bool gnsCliOk = SaveSync_ClientUpgradeControlSocketToLockstepForTest(
+            static_cast<uintptr_t>(gnsCli.s), 2000u, nullptr);
+        gnsTh.join();
+        TEST_CHECK(gnsHostOk && gnsCliOk);
+
+        const SOCKET adoptedGnsCli = gnsCli.s;
+        gnsCli.s = INVALID_SOCKET;
+        TEST_CHECK(LockstepNet_AdoptSocket(static_cast<uintptr_t>(adoptedGnsCli), false));
+        TEST_CHECK(LockstepNet_IsConnected() && !LockstepNet_IsHost() && LockstepNet_IsSteamP2P());
+        LockstepNet_Close();
+    }
+
+    SaveSync_Bind(&g_mockHost);
+    Network_Bind(&g_mockHost);
+    SteamP2P_Bind(&g_mockHost);
+    LockstepNet_Bind(&g_mockHost);
+    return true;
+}
+
+static bool SubTest_V1828_SyncBlockLiveStep7StatusAndElapsedSeconds()
+{
+    SyncBlock_SetActive(false, nullptr);
+    TEST_CHECK(SyncBlock_GetCurrentStepElapsedMs() == 0ULL);
+
+    // 1. Pure formatting: Step < 7 omits elapsed seconds; Step 7/7 appends elapsed seconds unless already embedded
+    char buf[256] = {};
+    SyncBlock_FormatStepLine(4, 7, "Sending the world to the player", 19ULL, false, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "Stage 4/7: Sending the world to the player") == 0);
+
+    SyncBlock_FormatStepLine(7, 7, "Starting synchronous Lockstep simulation", 14ULL, false, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "Stage 7/7: Starting synchronous Lockstep simulation (14s)") == 0);
+
+    SyncBlock_FormatStepLine(7, 7, "\xD0\x97\xD0\xB0\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA Lockstep...", 14ULL, true, buf, sizeof(buf));
+    TEST_CHECK(strstr(buf, "(14 \xD1\x81)") != nullptr);
+
+    // Embedded heartbeat timer "(42s)" / "(42 с)" MUST NOT duplicate elapsed suffix!
+    SyncBlock_FormatStepLine(7, 7, "Waiting for the host - host loading world (42s)", 45ULL, false, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "Stage 7/7: Waiting for the host - host loading world (42s)") == 0);
+
+    char ruEmbedded[160] = {};
+    char ruHb[96] = {};
+    SaveSync_FormatWorldLoadHeartbeatText(true, 42ULL, true, ruHb, sizeof(ruHb));
+    _snprintf_s(ruEmbedded, sizeof(ruEmbedded), _TRUNCATE, "Waiting - %s", ruHb);
+    SyncBlock_FormatStepLine(7, 7, ruEmbedded, 45ULL, true, buf, sizeof(buf));
+    TEST_CHECK(strstr(buf, "(45") == nullptr);
+
+    // 2. Live step elapsed timer lifecycle
+    SyncBlock_SetActive(true, "Connecting...");
+    SyncBlock_SetStep(6, 7, "Loading world", -1);
+    Sleep(30);
+    const unsigned long long step6Ms = SyncBlock_GetCurrentStepElapsedMs();
+    TEST_CHECK(step6Ms >= 15ULL && step6Ms < 2000ULL);
+
+    SyncBlock_SetStep(7, 7, "Starting Lockstep", -1);
+    const unsigned long long step7ResetMs = SyncBlock_GetCurrentStepElapsedMs();
+    TEST_CHECK(step7ResetMs <= step6Ms + 15ULL);
+
+    SyncBlock_SetActive(false, nullptr);
+    TEST_CHECK(SyncBlock_GetCurrentStepElapsedMs() == 0ULL);
+    return true;
+}
+
+} // namespace
+
+bool Test_V1828_Step7StartupAndHandoff()
+{
+    printf("    [V1828-S7a: 24s Join Slice -> Full 14s/20s GNS Budget, Short Timeout Clamp & Cancelable Sleep] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_JoinGnsConnectBudgetShortTimeoutClampAndCancelSleep()) return false;
+
+    printf("    [V1828-S7b: Host MSG_STEP World-Load Heartbeats Sliding Deadline & Silent/Dead Socket Aborts] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_HostLoadHeartbeatsSlidingDeadlineAndDeadSocketAbort()) return false;
+
+    printf("    [V1828-S7c: Single-Port :5556->LockstepNet Upgrade, 0 Residual Bytes, Fallback & LowLatency P2P] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_SinglePortSocketUpgradeFallbackAndLowLatencySteamP2P()) return false;
+
+    printf("    [V1828-S7d: SyncBlock Live Step 7/7 Sub-Phase Status & Non-Duplicated Elapsed Seconds] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_SyncBlockLiveStep7StatusAndElapsedSeconds()) return false;
+
+    return true;
+}

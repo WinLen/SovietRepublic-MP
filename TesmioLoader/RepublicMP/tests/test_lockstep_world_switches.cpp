@@ -6776,3 +6776,535 @@ bool Test_TerraformingBrushAndSecondRoadPlacementParity()
 
     return true;
 }
+
+namespace {
+
+struct MockTreeForestHarnessV1828 {
+    std::vector<BYTE> saplingPool;
+    size_t saplingCount = 0;
+    std::vector<BYTE> forestTypes;
+    std::vector<BYTE> pineInsts;
+    std::vector<BYTE> birchInsts;
+    std::vector<BYTE> sakuraInsts;
+    size_t pineCount = 0;
+    size_t birchCount = 0;
+    size_t sakuraCount = 0;
+    int treeBrushCalls = 0;
+    int demolishBrushCalls = 0;
+    int refreshFoliageCalls = 0;
+    int forestAddCalls = 0;
+    float lastTreeBrushSize = 0.0f;
+    float lastTreeCursor[3] = {};
+    float lastTreeAccumSeen = 0.0f;
+    float lastTreeFpsSeen = 0.0f;
+    float lastRefreshRadius = 0.0f;
+    float lastDemolishHeldSeen = 0.0f;
+    char lastPlantedToolName[32] = {};
+
+    void Reset(BYTE* world)
+    {
+        saplingPool.assign(64u * SAPLING_ENTRY_STRIDE, 0u);
+        saplingCount = 0;
+        forestTypes.assign(3u * C3D_FOREST_TYPE_STRIDE, 0u);
+        pineInsts.assign(64u * C3D_FOREST_INST_STRIDE, 0u);
+        birchInsts.assign(64u * C3D_FOREST_INST_STRIDE, 0u);
+        sakuraInsts.assign(64u * C3D_FOREST_INST_STRIDE, 0u);
+        pineCount = birchCount = sakuraCount = 0;
+        treeBrushCalls = demolishBrushCalls = refreshFoliageCalls = forestAddCalls = 0;
+        lastTreeBrushSize = lastTreeAccumSeen = lastTreeFpsSeen = lastRefreshRadius = lastDemolishHeldSeen = 0.0f;
+        memset(lastTreeCursor, 0, sizeof(lastTreeCursor));
+        memset(lastPlantedToolName, 0, sizeof(lastPlantedToolName));
+
+        strncpy_s(reinterpret_cast<char*>(forestTypes.data() + 0u * C3D_FOREST_TYPE_STRIDE), 32u, "tree_pine", _TRUNCATE);
+        strncpy_s(reinterpret_cast<char*>(forestTypes.data() + 1u * C3D_FOREST_TYPE_STRIDE), 32u, "tree_birch", _TRUNCATE);
+        strncpy_s(reinterpret_cast<char*>(forestTypes.data() + 2u * C3D_FOREST_TYPE_STRIDE), 32u, "workshop_custom_sakura", _TRUNCATE);
+        SyncPointers(world);
+    }
+
+    void SyncPointers(BYTE* world)
+    {
+        *reinterpret_cast<BYTE**>(world + WORLD_SAPLING_LIST_BEGIN_OFFSET) = saplingPool.data();
+        *reinterpret_cast<BYTE**>(world + WORLD_SAPLING_LIST_END_OFFSET) =
+            saplingPool.data() + saplingCount * SAPLING_ENTRY_STRIDE;
+
+        BYTE* t0 = forestTypes.data() + 0u * C3D_FOREST_TYPE_STRIDE;
+        BYTE* t1 = forestTypes.data() + 1u * C3D_FOREST_TYPE_STRIDE;
+        BYTE* t2 = forestTypes.data() + 2u * C3D_FOREST_TYPE_STRIDE;
+        *reinterpret_cast<BYTE**>(t0 + C3D_FOREST_INST_BEGIN_OFF) = pineInsts.data();
+        *reinterpret_cast<BYTE**>(t0 + C3D_FOREST_INST_END_OFF) = pineInsts.data() + pineCount * C3D_FOREST_INST_STRIDE;
+        *reinterpret_cast<BYTE**>(t1 + C3D_FOREST_INST_BEGIN_OFF) = birchInsts.data();
+        *reinterpret_cast<BYTE**>(t1 + C3D_FOREST_INST_END_OFF) = birchInsts.data() + birchCount * C3D_FOREST_INST_STRIDE;
+        *reinterpret_cast<BYTE**>(t2 + C3D_FOREST_INST_BEGIN_OFF) = sakuraInsts.data();
+        *reinterpret_cast<BYTE**>(t2 + C3D_FOREST_INST_END_OFF) = sakuraInsts.data() + sakuraCount * C3D_FOREST_INST_STRIDE;
+    }
+
+    void AppendSapling(BYTE* world, const char* name, const float pos[3])
+    {
+        BYTE* curEnd = *reinterpret_cast<BYTE**>(world + WORLD_SAPLING_LIST_END_OFFSET);
+        saplingCount = (curEnd >= saplingPool.data())
+            ? static_cast<size_t>((curEnd - saplingPool.data()) / SAPLING_ENTRY_STRIDE)
+            : 0u;
+        if (saplingCount >= 64u) return;
+        BYTE* e = saplingPool.data() + saplingCount * SAPLING_ENTRY_STRIDE;
+        memset(e, 0, SAPLING_ENTRY_STRIDE);
+        strncpy_s(reinterpret_cast<char*>(e), SAPLING_NAME_BYTES, name, _TRUNCATE);
+        *reinterpret_cast<float*>(e + SAPLING_TIMER_OFFSET) = 0.0f;
+        memcpy(e + SAPLING_POS_OFFSET, pos, 12u);
+        ++saplingCount;
+        SyncPointers(world);
+    }
+
+    void InsertForestInstance(const char* name, const float pos[3])
+    {
+        std::vector<BYTE>* vec = &pineInsts;
+        size_t* cnt = &pineCount;
+        if (strcmp(name, "tree_birch") == 0) {
+            vec = &birchInsts;
+            cnt = &birchCount;
+        } else if (strcmp(name, "workshop_custom_sakura") == 0) {
+            vec = &sakuraInsts;
+            cnt = &sakuraCount;
+        }
+        if (*cnt >= 64u) return;
+        BYTE* inst = vec->data() + (*cnt) * C3D_FOREST_INST_STRIDE;
+        memset(inst, 0, C3D_FOREST_INST_STRIDE);
+        memcpy(inst, pos, 12u);
+        inst[C3D_FOREST_INST_DELETED_OFF] = 0u;
+        ++(*cnt);
+        SyncPointers(g_mockExeBuffer + WORLD_THIS_RVA);
+    }
+
+    void MarkDeletedInRadius(float cx, float cz, float r)
+    {
+        std::vector<BYTE>* vecs[3] = { &pineInsts, &birchInsts, &sakuraInsts };
+        const size_t counts[3] = { pineCount, birchCount, sakuraCount };
+        for (int t = 0; t < 3; ++t) {
+            for (size_t i = 0; i < counts[t]; ++i) {
+                BYTE* inst = vecs[t]->data() + i * C3D_FOREST_INST_STRIDE;
+                const float x = *reinterpret_cast<const float*>(inst + 0u);
+                const float z = *reinterpret_cast<const float*>(inst + 8u);
+                if (fabsf(x - cx) <= r && fabsf(z - cz) <= r) {
+                    inst[C3D_FOREST_INST_DELETED_OFF] = 1u;
+                }
+            }
+        }
+    }
+};
+
+static MockTreeForestHarnessV1828 g_v1828Tree;
+
+static void MockRefreshFoliageTreesV1828(void*, const float*, float radius)
+{
+    ++g_v1828Tree.refreshFoliageCalls;
+    g_v1828Tree.lastRefreshRadius = radius;
+}
+
+static bool MockForestAddV1828(void*, const float* pos, char* name)
+{
+    if (!pos || !name) return false;
+    ++g_v1828Tree.forestAddCalls;
+    g_v1828Tree.InsertForestInstance(name, pos);
+    return true;
+}
+
+// Emulates SOVIET64.exe 0x317A50:
+// - returns immediately when DOWN_RVA == 0 && PRESS_RVA == 0;
+// - otherwise advances WORLD+0x117F8 by dt = 1.0f / timerFps (or triggers immediately when PRESS_RVA != 0),
+//   and whenever PRESS_RVA != 0 or accum > 0.065f resets accum = 0.0f, deducts 15 RUB when freeLandscape == 0,
+//   and appends a sapling named after the selected build-menu record at WORLD+0xD4C8!
+static unsigned __int64 __fastcall MockTreeBrushRoutineV1828(unsigned __int64 worldAddr, unsigned __int64)
+{
+    BYTE* w = reinterpret_cast<BYTE*>(worldAddr);
+    const BYTE down = g_mockExeBuffer[0xA9EF50u];
+    const BYTE press = g_mockExeBuffer[0xA9EF51u];
+    if (down == 0u && press == 0u) return 0ULL;
+
+    ++g_v1828Tree.treeBrushCalls;
+    float fps = 30.0f;
+    memcpy(&fps, g_mockExeBuffer + 0xA1EEF0u, sizeof(float));
+    const float dt = (fps > 0.1f) ? (1.0f / fps) : (1.0f / 30.0f);
+    g_v1828Tree.lastTreeFpsSeen = fps;
+
+    float accum = *reinterpret_cast<const float*>(w + WORLD_TREE_BRUSH_ACCUM_OFFSET) + dt;
+    g_v1828Tree.lastTreeAccumSeen = accum;
+    const BYTE* rec = *reinterpret_cast<BYTE* const*>(w + 0xD4C8u);
+    g_v1828Tree.lastTreeBrushSize = *reinterpret_cast<const float*>(w + 0xFC8u);
+    memcpy(g_v1828Tree.lastTreeCursor, w + 0xF9Cu, 12u);
+
+    if ((press != 0u || accum > 0.065f) && rec != nullptr) {
+        accum = 0.0f;
+        char recName[32] = {};
+        strncpy_s(recName, reinterpret_cast<const char*>(rec), _TRUNCATE);
+        strncpy_s(g_v1828Tree.lastPlantedToolName, recName, _TRUNCATE);
+        float plantPos[3] = {
+            g_v1828Tree.lastTreeCursor[0] + static_cast<float>(g_v1828Tree.saplingCount) * 1.5f,
+            g_v1828Tree.lastTreeCursor[1],
+            g_v1828Tree.lastTreeCursor[2],
+        };
+        g_v1828Tree.AppendSapling(w, recName, plantPos);
+        if (w[WORLD_FREE_LANDSCAPE_OFFSET] == 0u && *reinterpret_cast<const int*>(w + 0xB20u) != 0) {
+            *reinterpret_cast<double*>(w + WORLD_RUB_OFFSET) -= 15.0;
+        }
+    }
+    *reinterpret_cast<float*>(w + WORLD_TREE_BRUSH_ACCUM_OFFSET) = accum;
+    return 1ULL;
+}
+
+// Emulates SOVIET64.exe 0x3CCFE0 (terrain_demolish_trees):
+// ignores PRESS_RVA, requires DOWN_RVA != 0 and (held + dt) > 0.05f before clearing trees within 15m!
+static unsigned __int64 __fastcall MockDemolishTreesRoutineV1828(unsigned __int64 worldAddr, unsigned __int64)
+{
+    BYTE* w = reinterpret_cast<BYTE*>(worldAddr);
+    if (g_mockExeBuffer[0xA9EF50u] == 0u) return 0ULL;
+    ++g_v1828Tree.demolishBrushCalls;
+    float fps = 30.0f;
+    memcpy(&fps, g_mockExeBuffer + 0xA1EEF0u, sizeof(float));
+    const float dt = (fps > 0.1f) ? (1.0f / fps) : (1.0f / 30.0f);
+    float held = *reinterpret_cast<const float*>(w + 0xD35Cu) + dt;
+    g_v1828Tree.lastDemolishHeldSeen = held;
+    if (held > 0.05f) {
+        const float cx = *reinterpret_cast<const float*>(w + 0xF9Cu);
+        const float cz = *reinterpret_cast<const float*>(w + 0xFA4u);
+        g_v1828Tree.MarkDeletedInRadius(cx, cz, 15.0f);
+        held = 0.0f;
+    }
+    *reinterpret_cast<float*>(w + 0xD35Cu) = held;
+    return 1ULL;
+}
+
+static void SetupMockEngineForestAndTreeMenuV1828(BYTE* world,
+                                                  BYTE* fakeEngine,
+                                                  BYTE* fakeTerrain,
+                                                  BYTE* fakeForest,
+                                                  BYTE* fakeFoliageGrid,
+                                                  std::vector<BYTE>& menuBuf,
+                                                  std::vector<BYTE>& speciesBuf,
+                                                  int activeBiome)
+{
+    EnsureMockBrushTerrainInstalledV1827();
+    static const unsigned char kDemTreesExpect[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xec, 0x50, 0x80, 0xb9, 0xec, 0x0f, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xd9
+    };
+    static const unsigned char kTreeExpect[16] = {
+        0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x8d, 0xa8, 0xd8, 0xfe, 0xff, 0xff
+    };
+    memcpy(g_mockExeBuffer + 0x3CCFE0u, kDemTreesExpect, 16u);
+    memcpy(g_mockExeBuffer + 0x317A50u, kTreeExpect, 16u);
+    (void)BrushTools_Ready(1);
+    (void)BrushTools_Ready(3);
+    WriteAbsJmp12(g_mockExeBuffer + 0x3CCFE0u, reinterpret_cast<void*>(&MockDemolishTreesRoutineV1828));
+    WriteAbsJmp12(g_mockExeBuffer + 0x317A50u, reinterpret_cast<void*>(&MockTreeBrushRoutineV1828));
+
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + ENGINE_RVA) = fakeEngine;
+    *reinterpret_cast<BYTE**>(fakeEngine + ENGINE_TERRAIN_OFFSET) = fakeTerrain;
+    *reinterpret_cast<BYTE**>(fakeEngine + C3D_ENGINE_FOREST_OFFSET) = fakeForest;
+    *reinterpret_cast<int*>(fakeTerrain + C3D_TERRAIN_BIOME_INDEX_OFFSET) = activeBiome;
+    *reinterpret_cast<BYTE**>(fakeForest + C3D_FOREST_TYPES_BEGIN_OFF) = g_v1828Tree.forestTypes.data();
+    *reinterpret_cast<BYTE**>(fakeForest + C3D_FOREST_TYPES_END_OFF) =
+        g_v1828Tree.forestTypes.data() + g_v1828Tree.forestTypes.size();
+    *reinterpret_cast<BYTE**>(world + WORLD_FOLIAGE_GRID_OFFSET) = fakeFoliageGrid;
+
+    speciesBuf.assign(3u * BUILD_MENU_SPECIES_STRIDE, 0u);
+    menuBuf.assign(5u * BUILD_MENU_RECORD_STRIDE, 0u);
+    static const char* const kRecNames[5] = {
+        "tree_pine", "tree_birch", "workshop_custom_sakura", "terrain_demolish_trees", "substation_10kv"
+    };
+    for (size_t i = 0; i < 5u; ++i) {
+        BYTE* rec = menuBuf.data() + i * BUILD_MENU_RECORD_STRIDE;
+        strncpy_s(reinterpret_cast<char*>(rec), 32u, kRecNames[i], _TRUNCATE);
+        memset(rec + BUILD_MENU_BIOME_FLAGS_OFF, 1, 8u);
+        if (i < 3u) {
+            BYTE* sp = speciesBuf.data() + i * BUILD_MENU_SPECIES_STRIDE;
+            *reinterpret_cast<BYTE**>(rec + BUILD_MENU_SPECIES_BEGIN_OFF) = sp;
+            *reinterpret_cast<BYTE**>(rec + BUILD_MENU_SPECIES_END_OFF) = sp + BUILD_MENU_SPECIES_STRIDE;
+        }
+    }
+    *reinterpret_cast<BYTE**>(world + WORLD_BUILD_MENU_BEGIN_OFFSET) = menuBuf.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_BUILD_MENU_END_OFFSET) = menuBuf.data() + menuBuf.size();
+}
+
+static bool SubTest_V1828_TreeBrushDragSpeciesRadiusTimerAndSimStepTap()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_THIS_RVA;
+    g_v1828Tree.Reset(world);
+
+    alignas(16) BYTE fakeEngine[0x1200] = {};
+    alignas(16) BYTE fakeTerrain[0x1000] = {};
+    alignas(16) BYTE fakeForest[0x400] = {};
+    alignas(16) BYTE fakeFoliageGrid[128] = {};
+    std::vector<BYTE> menuBuf;
+    std::vector<BYTE> speciesBuf;
+    SetupMockEngineForestAndTreeMenuV1828(world, fakeEngine, fakeTerrain, fakeForest,
+                                          fakeFoliageGrid, menuBuf, speciesBuf, 0);
+    TEST_CHECK(BrushTools_Ready(1) && BrushTools_Ready(3));
+
+    SimPatches_Bind(&g_mockHost);
+    SimPatches_SetFoliageAndForestOverridesForTest(&MockRefreshFoliageTreesV1828, &MockForestAddV1828);
+    BrushTools_ResetStepPressForTest();
+    BrushTools_SetTestTimeMs(2000ULL);
+    Commands_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 1. Drag-onto-terrain start (*down=1, *press=0) primes press=1, syncs sender's species ("tree_pine") &
+    //    brush radius (5.0f -> world radius 13.5m) even when receiver's local UI has "tree_birch" / brush=1.0f,
+    //    inserts into C3D_FOREST synchronously on sim thread, and refreshes WORLD+0x60 foliageGrid!
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 0u * 0x2D0u; // tree_pine
+    *reinterpret_cast<float*>(world + 0xF9Cu) = -520.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 18.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 220.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 5.0f;
+    *reinterpret_cast<int*>(world + 0xB20u) = 1;
+    *reinterpret_cast<double*>(world + WORLD_RUB_OFFSET) = 1000.0;
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 0u;
+
+    g_mockExeBuffer[0xA9EF50u] = 1u; // LMB already held (drag-onto-terrain)
+    g_mockExeBuffer[0xA9EF51u] = 0u; // *press == 0
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(Commands_Due(0));
+
+    // Mutate local UI to simulate asymmetric receiver local UI ("tree_birch", brush=1.0f, cursor=(800,18,-400))
+    BYTE* receiverTool = menuBuf.data() + 1u * 0x2D0u;
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = receiverTool;
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 800.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = -400.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 1.0f;
+
+    Commands_Boundary(0);
+    TEST_CHECK(strcmp(g_v1828Tree.lastPlantedToolName, "tree_pine") == 0);
+    TEST_CHECK_NEAR(g_v1828Tree.lastTreeBrushSize, 5.0f, 1e-4f);
+    TEST_CHECK_NEAR(g_v1828Tree.lastTreeCursor[0], -520.0f, 1e-4f);
+    int totalAlive = 0, activeSaplings = 0;
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(-520.0f, 220.0f, 20.0f, &totalAlive, &activeSaplings) == 1);
+    TEST_CHECK(totalAlive == 1 && activeSaplings == 1);
+    TEST_CHECK(g_v1828Tree.pineCount == 1u && g_v1828Tree.birchCount == 0u);
+    TEST_CHECK(g_v1828Tree.refreshFoliageCalls >= 2);
+    TEST_CHECK_NEAR(g_v1828Tree.lastRefreshRadius, 13.5f, 1e-4f); // ((5-1)*0.125)^2 * 50 + 1 == 13.5
+    TEST_CHECK_NEAR(*reinterpret_cast<const double*>(world + WORLD_RUB_OFFSET), 985.0, 1e-4);
+    // Receiver's own UI tool/cursor/brush restored cleanly!
+    TEST_CHECK(*reinterpret_cast<BYTE* const*>(world + 0xD4C8u) == receiverTool);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(world + 0xF9Cu), 800.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(world + 0xFC8u), 1.0f, 1e-4f);
+
+    // 2. Stationary hold throttle (< 66 ms throttled) & continuation sample (>= 66 ms, same XZ!) advancing
+    //    TREE_OFFSET (+0x117F8) with real-time dt = 0.080s (fps = 12.5 > 0.065s threshold) to fill density!
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 0u * 0x2D0u;
+    *reinterpret_cast<float*>(world + 0xF9Cu) = -520.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 220.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 5.0f;
+
+    BrushTools_SetTestTimeMs(2030ULL); // +30 ms < 66 ms -> throttled!
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(!Commands_Due(1));
+
+    BrushTools_SetTestTimeMs(2080ULL); // +80 ms >= 66 ms, stationary cursor -> plants!
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(Commands_Due(1));
+    Commands_Boundary(1);
+    TEST_CHECK_NEAR(g_v1828Tree.lastTreeFpsSeen, 12.5f, 1e-3f); // 1000 / 80ms == 12.5 FPS -> dt == 0.080s > 0.065s
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(-520.0f, 220.0f, 20.0f, &totalAlive, &activeSaplings) == 2);
+    TEST_CHECK(totalAlive == 2 && activeSaplings == 2);
+
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+    TEST_CHECK(!BrushTools_IsActive());
+
+    // 3. Fast 1-frame tap on a Simulation Step Frame (DeferredStepClick snapshot):
+    //    Tap lands during BeforePrepare..AfterLate, then player releases LMB, moves cursor away, and deselects tool
+    //    before the next Held Frame -> latched snapshot still plants "tree_birch" at (-540, 18, 250)!
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = nullptr;
+    Determinism_BeforePrepare();
+    TEST_CHECK(Determinism_InStepFrame());
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 1u * 0x2D0u; // tree_birch
+    *reinterpret_cast<float*>(world + 0xF9Cu) = -540.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 18.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 250.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 3.0f;
+    g_mockExeBuffer[0xA9EF50u] = 1u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_SetTestTimeMs(2200ULL);
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(!Commands_Due(2)); // masked on sim-step frame
+
+    Determinism_AfterLate();
+    g_mockExeBuffer[0xA9EF50u] = 0u; // button already released!
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = nullptr; // tool already deselected!
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 0.0f;     // cursor moved elsewhere!
+    *reinterpret_cast<float*>(world + 0xFA4u) = 0.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 1.0f;
+    BrushTools_SetTestTimeMs(2216ULL);
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(Commands_Due(2));
+    Commands_Boundary(2);
+    TEST_CHECK(strcmp(g_v1828Tree.lastPlantedToolName, "tree_birch") == 0);
+    TEST_CHECK_NEAR(g_v1828Tree.lastTreeBrushSize, 3.0f, 1e-4f);
+    TEST_CHECK_NEAR(g_v1828Tree.lastTreeCursor[0], -540.0f, 1e-4f);
+    TEST_CHECK(g_v1828Tree.birchCount == 1u);
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(-540.0f, 250.0f, 10.0f) == 1);
+
+    SimPatches_SetFoliageAndForestOverridesForTest(nullptr, nullptr);
+    Commands_SetSession(COMMANDS_OFF);
+    Determinism_SetActiveForTest(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    BrushTools_SetTestTimeMs(0ULL);
+    BrushTools_ResetStepPressForTest();
+    BrushTools_Bind(&g_mockHost);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1828_ModdedSpeciesMode0Mode1TerritoryAndTreeClearing()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_THIS_RVA;
+    g_v1828Tree.Reset(world);
+
+    alignas(16) BYTE fakeEngine[0x1200] = {};
+    alignas(16) BYTE fakeTerrain[0x1000] = {};
+    alignas(16) BYTE fakeForest[0x400] = {};
+    alignas(16) BYTE fakeFoliageGrid[128] = {};
+    std::vector<BYTE> menuBuf;
+    std::vector<BYTE> speciesBuf;
+    SetupMockEngineForestAndTreeMenuV1828(world, fakeEngine, fakeTerrain, fakeForest,
+                                          fakeFoliageGrid, menuBuf, speciesBuf, 3 /* biome 3 */);
+
+    SimPatches_Bind(&g_mockHost);
+    SimPatches_SetFoliageAndForestOverridesForTest(&MockRefreshFoliageTreesV1828, &MockForestAddV1828);
+    BrushTools_ResetStepPressForTest();
+    BrushTools_SetTestTimeMs(3000ULL);
+    Commands_Bind(&g_mockHost);
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 1. Custom Workshop single-tree record detection via [record + 0x98..+0xA0] species vector (stride 0x40)
+    BYTE* recPine = menuBuf.data() + 0u * 0x2D0u;
+    BYTE* recBirch = menuBuf.data() + 1u * 0x2D0u;
+    BYTE* recSakura = menuBuf.data() + 2u * 0x2D0u;
+    BYTE* recDemolish = menuBuf.data() + 3u * 0x2D0u;
+    BYTE* recSubstation = menuBuf.data() + 4u * 0x2D0u;
+    TEST_CHECK(!Commands_IsTreeToolForTest("workshop_custom_sakura")); // name prefix not in hardcoded list
+    TEST_CHECK(Commands_HasBuildMenuTreeSpeciesForTest(recSakura));    // detected via species vector!
+    TEST_CHECK(!Commands_HasBuildMenuTreeSpeciesForTest(recSubstation));
+    TEST_CHECK(!Commands_HasBuildMenuTreeSpeciesForTest(nullptr));
+    // Corrupted non-0x40-multiple species vector is rejected safely
+    *reinterpret_cast<BYTE**>(recSubstation + BUILD_MENU_SPECIES_BEGIN_OFF) = speciesBuf.data();
+    *reinterpret_cast<BYTE**>(recSubstation + BUILD_MENU_SPECIES_END_OFF) = speciesBuf.data() + 0x20u;
+    TEST_CHECK(!Commands_HasBuildMenuTreeSpeciesForTest(recSubstation));
+    *reinterpret_cast<BYTE**>(recSubstation + BUILD_MENU_SPECIES_BEGIN_OFF) = nullptr;
+    *reinterpret_cast<BYTE**>(recSubstation + BUILD_MENU_SPECIES_END_OFF) = nullptr;
+
+    // Commands_PutAwayUncarriedToolForTest MUST keep custom Workshop tree record selected
+    // when inside [WORLD_BUILD_MENU_BEGIN_OFFSET..END_OFFSET), without reading past short non-menu tool strings!
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = recSakura;
+    Commands_PutAwayUncarriedToolForTest();
+    TEST_CHECK(*reinterpret_cast<BYTE* const*>(world + 0xD4C8u) == recSakura);
+    const char* kShortNonMenuLiteral = "orbital_attach";
+    *reinterpret_cast<const char**>(world + 0xD4C8u) = kShortNonMenuLiteral;
+    Commands_PutAwayUncarriedToolForTest();
+    TEST_CHECK(*reinterpret_cast<const char* const*>(world + 0xD4C8u) == kShortNonMenuLiteral);
+
+    // 2. Mode=1 (TwoStates: Host=West x<0, Client=East x>0) vs Mode=0 territory & clearing enforcement
+    const double initRub[2] = { 100000.0, 100000.0 };
+    const double initUsd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 0.0f, false, initRub, initUsd);
+
+    // Host attempting tree plant OR tree demolish in East (x = +620) MUST be blocked!
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = recSakura;
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 620.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 16.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = -180.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 4.0f;
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_Tree(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(!Commands_Due(0));
+
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = recDemolish;
+    BrushTools_DemolishTrees(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    TEST_CHECK(!Commands_Due(0));
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+
+    // Switch to Client (East, State 2): biome-aware SmokeTreePlant falls back from biome-3-disallowed
+    // "tree_pine" to biome-3-allowed "tree_birch", then Client single-click BrushTools_DemolishTrees
+    // (*down=0, *press=1 -> primes held=0.055f > 0.05f!) clears C3D_FOREST + prunes saplings!
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 0.0f, false, initRub, initUsd);
+    recPine[BUILD_MENU_BIOME_FLAGS_OFF + 3u] = 0u;  // disallowed in biome 3
+    recBirch[BUILD_MENU_BIOME_FLAGS_OFF + 3u] = 1u; // allowed in biome 3
+
+    const float eastPos[3] = { 620.0f, 16.0f, -180.0f };
+    TEST_CHECK(BrushTools_SubmitSmokeTreePlant(eastPos, 4.0f, "tree_pine"));
+    TEST_CHECK(Commands_Due(1));
+    Commands_Boundary(1);
+    TEST_CHECK(strcmp(g_v1828Tree.lastPlantedToolName, "tree_birch") == 0);
+    int totalAlive = 0, activeSaplings = 0;
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(620.0f, -180.0f, 15.0f, &totalAlive, &activeSaplings) == 1);
+    TEST_CHECK(totalAlive == 1 && activeSaplings == 1);
+
+    // Single-click tree demolish (*down=0, *press=1) on Client in East territory
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = recDemolish;
+    *reinterpret_cast<float*>(world + 0xF9Cu) = eastPos[0];
+    *reinterpret_cast<float*>(world + 0xFA0u) = eastPos[1];
+    *reinterpret_cast<float*>(world + 0xFA4u) = eastPos[2];
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_SetTestTimeMs(3200ULL);
+    BrushTools_DemolishTrees(reinterpret_cast<unsigned __int64>(world), 0ULL);
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+    TEST_CHECK(Commands_Due(2));
+    Commands_Boundary(2);
+    TEST_CHECK(g_v1828Tree.demolishBrushCalls >= 1);
+    TEST_CHECK(g_v1828Tree.lastDemolishHeldSeen > 0.05f);
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(620.0f, -180.0f, 15.0f, &totalAlive, &activeSaplings) == 0);
+    TEST_CHECK(totalAlive == 0 && activeSaplings == 0);
+
+    // 3. Mode=0 (One State): plant at (+620, -180) and (-620, +180), then clear only (+620, -180) via
+    //    BrushTools_SubmitSmokeTreeDemolish -> (-620, +180) tree & sapling survive untouched!
+    TwoStates_OnSessionJoined(true, COOP_MODE_ONE_STATE, 0.0f, false, initRub, initUsd);
+    const float westPos[3] = { -620.0f, 16.0f, 180.0f };
+    TEST_CHECK(BrushTools_SubmitSmokeTreePlant(eastPos, 4.0f, "workshop_custom_sakura"));
+    TEST_CHECK(BrushTools_SubmitSmokeTreePlant(westPos, 4.0f, "workshop_custom_sakura"));
+    Commands_Boundary(3);
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(620.0f, -180.0f, 15.0f, &totalAlive, &activeSaplings) == 1);
+    TEST_CHECK(totalAlive == 2 && activeSaplings == 2);
+
+    const int refreshBeforeDemol = g_v1828Tree.refreshFoliageCalls;
+    TEST_CHECK(BrushTools_SubmitSmokeTreeDemolish(eastPos, 15.0f));
+    Commands_Boundary(4);
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(620.0f, -180.0f, 15.0f, &totalAlive, &activeSaplings) == 0);
+    TEST_CHECK(SimPatches_CountForestTreesInRadius(-620.0f, 180.0f, 15.0f) == 1);
+    TEST_CHECK(totalAlive == 1 && activeSaplings == 1);
+    TEST_CHECK(g_v1828Tree.refreshFoliageCalls > refreshBeforeDemol);
+
+    SimPatches_SetFoliageAndForestOverridesForTest(nullptr, nullptr);
+    Commands_SetSession(COMMANDS_OFF);
+    Determinism_SetActiveForTest(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    TwoStates_OnSessionEnded();
+    BrushTools_SetTestTimeMs(0ULL);
+    BrushTools_ResetStepPressForTest();
+    BrushTools_Bind(&g_mockHost);
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_V1828_TreePlantingAndFoliageSync()
+{
+    printf("    [V1828-T1: Tree Brush Species/Radius Sync, 66ms Stationary Fill Timer, C3D_FOREST & Step-Frame Tap] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_TreeBrushDragSpeciesRadiusTimerAndSimStepTap()) return false;
+
+    printf("    [V1828-T2: Workshop Species Vector, Mode=0/Mode=1 Territory, Biome Fallback & Tree/Sapling Clearing] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1828_ModdedSpeciesMode0Mode1TerritoryAndTreeClearing()) return false;
+
+    return true;
+}

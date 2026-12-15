@@ -31,7 +31,7 @@
 #define SETTINGS_CLICK_WINDOW_MS 1500
 #define SETTINGS_FLOOD_LIMIT 40
 #define SETTINGS_FLOOD_WINDOW_MS 10000
-#define SETTINGS_MAX_SLOT_ENTRIES 32
+#define SETTINGS_MAX_SLOT_ENTRIES 74
 #define SETTINGS_WIRE_DATA_FLOATS 224 // 32 * 7 for citizen destinations (kMax=32, kStride=7), and 32 * 3 for slot entries
 #define SETTINGS_RETRY_MS 15000      // receiver: how long a setting waits for its building
 
@@ -45,6 +45,8 @@ struct SettingWire {
     int count;      // SETTINGS_FIELD_SLOT: entries
     float data[SETTINGS_WIRE_DATA_FLOATS]; // slot: resIdx, share, enabled; composite: sliders; destinations: endpoints
 };
+static_assert(SETTINGS_MAX_SLOT_ENTRIES * 3 <= SETTINGS_WIRE_DATA_FLOATS,
+              "SETTINGS_MAX_SLOT_ENTRIES triplets must fit inside SettingWire::data");
 #define SETTINGS_FIELD_SLOT        1000
 #define SETTINGS_FIELD_UPBRINGING  1002
 #define SETTINGS_FIELD_BROADCAST   1003

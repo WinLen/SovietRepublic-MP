@@ -1896,7 +1896,7 @@ bool HeldFrame_Verify()
         { 0x6AE79E, { 0x48, 0x8b, 0xb1, 0xa0, 0x04, 0x00, 0x00, 0x49, 0x8b, 0xd8, 0x44, 0x0f, 0xb6, 0xe2, 0x4c, 0x8b, 0xf1, 0x80, 0xbe, 0x18, 0x14, 0x00, 0x00, 0x00 }, 24 },
     };
     for (const auto& s : sites) {
-        if (memcmp(g_exeBase + s.rva, s.bytes, s.size) != 0) {
+        if (!SafeOriginalBytesMatch(g_exeBase + s.rva, s.bytes, s.size)) {
             Logf("republicmp  HELD FRAME: unexpected bytes at exe+0x%X", s.rva);
             return false;
         }

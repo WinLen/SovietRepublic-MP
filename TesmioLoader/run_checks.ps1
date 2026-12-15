@@ -56,8 +56,20 @@ for ($retry = 0; $retry -lt 5; $retry++) {
 }
 New-Item -ItemType Directory -Path $testsObjDir -Force | Out-Null
 
+$testPluginsDir = Join-Path $buildDir "test_plugins"
+New-Item -ItemType Directory -Path $testPluginsDir -Force | Out-Null
+
 $testCompileCmd = @"
 call "$vcvars" >nul
+if errorlevel 1 exit /b 1
+cd /d "$tesmioDir"
+cl /nologo /O2 /MT /W3 /WX /EHsc /LD /D "_CRT_SECURE_NO_WARNINGS" ^
+   /Fo"$testPluginsDir\\" /Fd"$testPluginsDir\\" /Fe"$testPluginsDir\coop_probe.dll" ^
+   plugins\test_probes\coop_probe.cpp /link kernel32.lib bcrypt.lib
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /MT /W3 /WX /EHsc /LD /D "_CRT_SECURE_NO_WARNINGS" ^
+   /Fo"$testPluginsDir\\" /Fd"$testPluginsDir\\" /Fe"$testPluginsDir\blackbox_probe.dll" ^
+   plugins\test_probes\blackbox_probe.cpp /link kernel32.lib user32.lib advapi32.lib bcrypt.lib
 if errorlevel 1 exit /b 1
 cd /d "$repDir"
 cl /nologo /c /O2 /MT /W3 /EHsc /std:c++20 /utf-8 ^
@@ -74,11 +86,12 @@ cl /nologo /c /O2 /MT /W3 /EHsc /std:c++20 /utf-8 ^
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
    tests\test_chaos_property_fuzz.cpp ^
+   tests\test_dll_mod_sync.cpp ^
    tests\test_main.cpp
 if errorlevel 1 exit /b 1
 link /nologo /LTCG /SUBSYSTEM:CONSOLE /OUT:"$buildDir\republicmp_tests.exe" ^
    "$testsObjDir\*.obj" "$repDir\obj\Release\x64\*.obj" ^
-   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib winmm.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib
+   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib winmm.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib bcrypt.lib
 "@
 
 $tempBat = Join-Path $buildDir "compile_tests.bat"
@@ -127,6 +140,8 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    session\two_states\two_states_overlay.cpp ^
    session\two_states\two_states_persistence.cpp ^
    session\two_states\two_states_space.cpp ^
+   session\achievements.cpp ^
+   session\coop_plugin_sync.cpp ^
    session\mod_sync.cpp ^
    session\updater.cpp ^
    session\settings_sync.cpp ^
@@ -189,9 +204,15 @@ cl /nologo /analyze:only /WX /W3 /EHsc /std:c++20 /utf-8 /MT ^
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
    tests\test_chaos_property_fuzz.cpp ^
+   tests\test_dll_mod_sync.cpp ^
    tests\test_main.cpp
+if errorlevel 1 exit /b 1
+cl /nologo /analyze:only /WX /W3 /EHsc /MT ^
+   /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL" /D "_CRT_SECURE_NO_WARNINGS" /D "NOMINMAX" ^
+   /wd28159 ^
+   ..\plugins\test_probes\coop_probe.cpp ^
+   ..\plugins\test_probes\blackbox_probe.cpp
 "@
-
 $analyzeBat = Join-Path $buildDir "run_msvc_analyze.bat"
 Set-Content -Path $analyzeBat -Value $analyzeCmd -Encoding ASCII
 $prevEap = $ErrorActionPreference
@@ -209,7 +230,7 @@ if ($analyzeExit -ne 0 -or $warns.Count -gt 0) {
     Write-Error "MSVC /analyze failed with exit code $analyzeExit and $($warns.Count) warning(s)"
     exit 1
 }
-Write-Host "[PASS] MSVC /analyze completed cleanly across all 83 compilation units (0 warnings)." -ForegroundColor Green
+Write-Host "[PASS] MSVC /analyze completed cleanly across all 86 compilation units + 2 test probe DLLs (0 warnings)." -ForegroundColor Green
 
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host " [4/7] Running LLVM clang-tidy Static Analyzer" -ForegroundColor Cyan
@@ -257,6 +278,8 @@ cd /d "$repDir"
    session\two_states\two_states_overlay.cpp ^
    session\two_states\two_states_persistence.cpp ^
    session\two_states\two_states_space.cpp ^
+   session\achievements.cpp ^
+   session\coop_plugin_sync.cpp ^
    session\mod_sync.cpp ^
    session\save_sync.cpp ^
    session\smoke_driver.cpp ^
@@ -284,6 +307,7 @@ cd /d "$repDir"
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
    tests\test_chaos_property_fuzz.cpp ^
+   tests\test_dll_mod_sync.cpp ^
    tests\test_main.cpp ^
    -- $tidyStd -fms-extensions -fms-compatibility -D_MT -DNDEBUG -D_WINDOWS -D_USRDLL -D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -Wno-microsoft-include -Wno-pragma-pack -I..\src -Ithird_party\imgui -Ithird_party\imgui\backends
 "@
@@ -345,7 +369,12 @@ if ($LASTEXITCODE -ne 0) {
     Write-Error "run_live_smoke.py --self-test failed with exit code $LASTEXITCODE"
     exit 1
 }
-Write-Host "[PASS] Binary contracts & live smoke harness self-test completed cleanly." -ForegroundColor Green
+& powershell -NoProfile -ExecutionPolicy Bypass -File "$tesmioDir\stage_frontline_test.ps1" -Action Status -RequireClean
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "stage_frontline_test.ps1 -Action Status -RequireClean failed with exit code $LASTEXITCODE"
+    exit 1
+}
+Write-Host "[PASS] Binary contracts, live smoke harness self-test & Frontline clean-status gate completed cleanly." -ForegroundColor Green
 
 if (-not $SkipAsan) {
     Write-Host "================================================================" -ForegroundColor Cyan
@@ -398,6 +427,8 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    session\two_states\two_states_overlay.cpp ^
    session\two_states\two_states_persistence.cpp ^
    session\two_states\two_states_space.cpp ^
+   session\achievements.cpp ^
+   session\coop_plugin_sync.cpp ^
    session\mod_sync.cpp ^
    session\updater.cpp ^
    session\settings_sync.cpp ^
@@ -460,6 +491,7 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W3 /EHsc /std:c++20 /utf-8 ^
    tests\test_audit_and_rco_bugs.cpp ^
    tests\test_lan_transport.cpp ^
    tests\test_chaos_property_fuzz.cpp ^
+   tests\test_dll_mod_sync.cpp ^
    tests\test_main.cpp
 if errorlevel 1 exit /b 1
 cl /nologo /c /fsanitize=address /Zi /Od /MD /W0 /EHsc /std:c++20 /utf-8 ^
@@ -485,7 +517,7 @@ cl /nologo /c /fsanitize=address /Zi /Od /MD /W0 /TC /utf-8 ^
 if errorlevel 1 exit /b 1
 link /nologo /DEBUG /INCREMENTAL:NO /SUBSYSTEM:CONSOLE /OUT:"$asanExe" ^
    "$asanObjDir\*.obj" ^
-   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib winmm.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib
+   kernel32.lib user32.lib gdi32.lib ws2_32.lib iphlpapi.lib winhttp.lib winmm.lib d3d11.lib dxgi.lib imm32.lib advapi32.lib shell32.lib bcrypt.lib
 if errorlevel 1 exit /b 1
 copy /Y "%VCToolsInstallDir%bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll" "$buildDir\clang_rt.asan_dynamic-x86_64.dll" >nul
 "@

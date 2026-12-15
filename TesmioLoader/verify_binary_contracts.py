@@ -747,8 +747,8 @@ def extract_all_contracts(tesmio_dir: Path) -> ExtractedContracts:
                 res.write_intervals.append(WriteInterval(rva, len(arr), "patch", lbl, rel))
                 res.byte_checks.append(ByteCheck(rva, arr, lbl, rel))
 
-        # 5) SafeBytesMatch(g_exeBase + rva, k*Expect, sizeof(...)) — read-only .text check
-        for m in re.finditer(r"\bSafeBytesMatch\s*\(", clean):
+        # 5) SafeBytesMatch / SafeOriginalBytesMatch(g_exeBase + rva, k*Expect, sizeof(...)) — read-only .text check
+        for m in re.finditer(r"\bSafe(?:Original)?BytesMatch\s*\(", clean):
             paren_end = find_matching_paren(clean, m.end() - 1)
             if paren_end < 0:
                 continue
@@ -1301,6 +1301,27 @@ def check_3_text_bytes(pe: PeFile, contracts: ExtractedContracts) -> Tuple[bool,
                     if target != exp_target:
                         errors.append(f"C3DDLL64.dll {desc} @0x{insn_rva:X}: target 0x{target:X} != 0x{exp_target:X}")
 
+    # Verify companion test probe & Frontline 0.6.3 (3835680832) third-party hook/splice .text contracts
+    for probe_rva, probe_hex, probe_desc in (
+        (0x32AEB0, "488BC4574883EC60488958104889681848897020", "coop_probe SimStep shared RVA"),
+        (0x1D6680, "4053574881ECB800000083B9D805000000", "coop_probe BldStepPrePost shared RVA"),
+        (0x1D5360, "488BC448895810488970184889782055", "blackbox_probe LivingTick shared RVA"),
+        (0x0221F0, "C3CCCCCCCCCCCCCCCC", "blackbox_probe RET + 8B 0xCC .text alignment pad"),
+        (0x2C6380, "4055574156488BEC4883EC4048C745E0FEFFFFFF", "FrontlineResources ResourceGet 20B prologue"),
+        (0x2C4E90, "48896C241857415641574883EC30", "FrontlineResources resource price pass 14B prologue"),
+        (0x19E190, "488BC448895818564881EC90000000", "FrontlineResources+RMP shared customhouse tick 15B prologue"),
+        (0x419EC0, "488BC45541564157488BEC4883EC70", "frontline.dll vehicle_materials 15B prologue"),
+        (0x418830, "40565741574883EC10410FB6F9410FB6F0", "frontline.dll vehicle_price 17B prologue"),
+        (0x32B0A3, "E80873E2FF", "frontline.dll SimStep+0x1F3 CALL 0x1523B0 splice site"),
+    ):
+        exp_b = bytes.fromhex(probe_hex)
+        act_b = pe.read_rva(probe_rva, len(exp_b))
+        checked += 1
+        if act_b != exp_b:
+            errors.append(
+                f"test_probes {probe_desc} @0x{probe_rva:X}: expected {exp_b.hex()}, got {act_b.hex() if act_b else '<OOB>'}"
+            )
+
     if errors:
         return False, "; ".join(errors[:5]) + (f" (+{len(errors) - 5} more)" if len(errors) > 5 else "")
     return True, f"All {checked} .text byte/call/signature/presentation sites matched (0 mismatches)"
@@ -1584,6 +1605,9 @@ def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]
         (0x806528, 0x420960, "CALL_DEPOT_ROW_COUPLE -> 0x420960"),
         (0x4A8D15, 0x0000D7B0, "RENDER_WORLD_CALL_RVA -> RENDER_WORLD_FN_RVA"),
         (0x32BEF0, 0x150420, "Late -> RVA_REFRESH_SYNC_BUILDINGS"),
+        (0x31818F, 0x60F980, "BrushTools_Tree -> REFRESH_FOLIAGE_GRID_TREES_RVA"),
+        (0x1CD91A, 0x60F980, "WoodcuttingPost -> REFRESH_FOLIAGE_GRID_TREES_RVA"),
+        (0x41D9E3, 0x053860, "OrbitManagerStep SpaceSpy -> RVA_ACH_CTRL_CHECK_OR_TRIGGER"),
     ]
     _verify_ff15_iat(pe, 0x0000E069, 0x8B1090, "RenderWorld wireframe GetPosition (pre)", errs)
     _verify_ff15_iat(pe, 0x0000E0A9, 0x8B1098, "RenderWorld wireframe SetPosition (pre)", errs)
@@ -1625,6 +1649,7 @@ def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]
         (0x73553B, bytes.fromhex("498BD4"),               "InviteCitizens(tut) mov rdx,r12"),
         (0x735757, bytes.fromhex("498BD4"),               "InviteCitizens(RUB) mov rdx,r12"),
         (0x735C85, bytes.fromhex("498BD4"),               "InviteCitizens(exp) mov rdx,r12"),
+        (0x41D9E8, bytes.fromhex("488B4E2841FFC7"),       "OrbitManagerStep SpaceSpy ret + inc r15d"),
     ]
     for rva, exp, desc in border_checks:
         if pe.read_rva(rva, len(exp)) != exp:
@@ -2163,6 +2188,26 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("WORLD_FOLIAGE_GRID_OFFSET",         0x3CA3E5, "498b4d",     1),
         ("WORLD_FREE_LANDSCAPE_OFFSET",       0x3C9B86, "4538b5",     4),
         ("VEH_RENDER_DISTANCE_OFFSET",        0x6F563F, "f30f1186",   4),
+        ("WORLD_SAPLING_LIST_BEGIN_OFFSET",   0x3174CD, "482b91",     4),
+        ("WORLD_SAPLING_LIST_END_OFFSET",     0x3174BC, "488b91",     4),
+        ("WORLD_TREE_BRUSH_ACCUM_OFFSET",     0x317B25, "f30f5887",   4),
+        ("BUILD_MENU_SPECIES_BEGIN_OFF",      0x3313FD, "482b83",     4),
+        ("BUILD_MENU_SPECIES_END_OFF",        0x3313F6, "488b83",     4),
+        ("BUILD_MENU_BIOME_FLAGS_OFF",        0x317B4A, "4038b402",   4),
+        ("C3D_TERRAIN_BIOME_INDEX_OFFSET",    0x317B43, "486391",     4),
+        ("C3D_ENGINE_FOREST_OFFSET",          0x317458, "488b89",     4),
+        ("ACH_CTRL_APP_ID_OFFSET",            0x05470C, "483941",     1),
+        ("ACH_CTRL_STEAM_USER_PTR_OFF",       0x31FE5F, "488b48",     1),
+        ("ACH_CTRL_STEAM_STATS_PTR_OFF",      0x053839, "488b49",     1),
+        ("ACH_CTRL_TIMER_WASTE_OFFSET",       0x053793, "f30f1041",   1),
+        ("ACH_CTRL_TIMER_NATURE_OFFSET",      0x0537CB, "f30f1043",   1),
+        ("ACH_CTRL_ENTRIES_BEGIN_OFF",        0x053827, "480351",     1),
+        ("ACH_CTRL_STATS_VALID_OFFSET",       0x054724, "c641",       1),
+        ("ACH_ENTRY_STRIDE",                  0x053820, "4869d0",     4),
+        ("VEH_BUILT_IN_FACTORY_OFFSET",       0x400214, "83bf",       4),
+        ("VEH_TYPE_SOLD_AT_BORDER_OFFSET",    0x400231, "ff80",       4),
+        ("LINE_STOPS_BLD_VEC_BEGIN_OFF",      0x053FD3, "482b9f",     4),
+        ("LINE_VEHICLES_VEC_BEGIN_OFF",       0x054151, "492b90",     4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

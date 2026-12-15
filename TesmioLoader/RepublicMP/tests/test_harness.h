@@ -39,6 +39,7 @@
 #include "../determinism/held_frame.h"
 #include "../session/game_speed.h"
 #include "../session/two_states.h"
+#include "../session/achievements.h"
 #include "../session/save_sync.h"
 #include "../session/mod_sync.h"
 #include "../save/save_zip.h"
@@ -341,3 +342,34 @@ bool Test_Perf_TwoStatesOverlayCacheAndZeroVirtualQuery();
 bool Test_AudioUafAndPrevCrashCleanShutdown();
 bool Test_TerraformingBrushAndSecondRoadPlacementParity();
 bool Test_LargeMapSoftSyncHealAndMode1DepotPurchase();
+bool Test_V1828_Step7StartupAndHandoff();
+bool Test_V1828_TreePlantingAndFoliageSync();
+bool Test_V1828_ClientSteamAchievements();
+inline std::vector<BYTE> MakeV1209WorkshopItem(uint64_t id, int itemType, bool isSubscribed,
+                                               bool isDisabled, const wchar_t* titleW, int32_t visibility = 2)
+{
+    std::vector<BYTE> item(0x4900, 0);
+    *(uint8_t*)(item.data() + ITEM_IS_SUBSCRIBED_OFF) = isSubscribed ? 1u : 0u;
+    *(uint8_t*)(item.data() + ITEM_IS_DISABLED_OFF)   = isDisabled ? 1u : 0u;
+    *(int32_t*)(item.data() + ITEM_TYPE_OFF)          = itemType;
+    *(int32_t*)(item.data() + ITEM_VISIBILITY_OFF)    = visibility;
+    if (titleW) {
+        wcsncpy_s((wchar_t*)(item.data() + ITEM_NAME_OFF), 256, titleW, _TRUNCATE);
+    }
+    *(uint64_t*)(item.data() + ITEM_ID_QWORD_OFF) = id;
+    _snprintf_s((char*)(item.data() + ITEM_FOLDER_STR_OFF), 0x400, _TRUNCATE,
+                "%s/%llu", isSubscribed ? "workshop_subscribed" : "workshop_wip",
+                (unsigned long long)id);
+    _snprintf_s((char*)(item.data() + ITEM_PREVIEW_STR_OFF), 0x400, _TRUNCATE,
+                "%s/%llu/previewimage.png", isSubscribed ? "workshop_subscribed" : "workshop_wip",
+                (unsigned long long)id);
+    return item;
+}
+
+bool Test_DllSync_OriginalCodeAndHookChainPermutations();
+bool Test_DllSync_RawTextPatchTrackingAndRollback();
+bool Test_DllSync_CryptoSha256AndEcdsaSignatureSecurity();
+bool Test_DllSync_RpmpMod4FuzzAntiRceAndVirtualIni();
+bool Test_DllSync_IatDeterminismSandboxAndEngineIsolation();
+bool Test_DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution();
+bool Test_DllSync_FrontlineMultiRootWipAndCustomResources();

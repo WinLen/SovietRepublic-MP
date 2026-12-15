@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See smoke_world_probe.h.
 #include "smoke_world_probe.h"
+#include "mod_sync.h"
 #include "two_states.h"
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
+#include "../lockstep/commands.h"
+#include "../lockstep/purchase.h"
+#include "../lockstep/world_refs.h"
 #include "../world_sync/networks/road_sync.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
+#include "../../src/tesmio_api.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -1328,4 +1333,406 @@ float SmokeProbe_ComputeTerrainGridMaxDelta(const SmokeTerrainGridSample& before
     }
     if (outChangedPoints) *outChangedPoints = changed;
     return maxDelta;
+}
+
+static int ReadFrontlineIniPriceReportVfs()
+{
+    typedef const TsmHost* (*GetHostFn)(void);
+    HMODULE hLoader = GetModuleHandleA("tesmioloader.dll");
+    if (hLoader) {
+        const auto getHost = reinterpret_cast<GetHostFn>(
+            GetProcAddress(hLoader, "TsmLoader_TestGetHost"));
+        const TsmHost* host = getHost ? getHost() : nullptr;
+        if (host && host->configInt) {
+            return host->configInt("plugins\\FrontlineResources.ini", "resources", "price_report", -1);
+        }
+    }
+    return GetPrivateProfileIntA("resources", "price_report", -1,
+                                 "plugins\\.mp_session_ini\\FrontlineResources.ini");
+}
+
+static void InspectFrontlineResourcesTable(const BYTE* world, SmokeFrontlineCatalogSnapshot* out)
+{
+    static const char* const kFlResNames[4] = {
+        "frontline_equipment",
+        "frontline_ammo_light",
+        "frontline_ammo_heavy",
+        "frontline_steel_composite",
+    };
+    uintptr_t range[2] = {};
+    if (!SafeMemcpyPod(range, world + WORLD_RESOURCES_OFFSET, sizeof(range))) return;
+    if (!IsPointerLikeX64(range[0]) || range[1] <= range[0] ||
+        ((range[1] - range[0]) % WORLD_RESOURCE_STRIDE) != 0u) {
+        return;
+    }
+    const size_t nRes = static_cast<size_t>((range[1] - range[0]) / WORLD_RESOURCE_STRIDE);
+    if (nRes > 4096u) return;
+    out->totalResources = static_cast<int>(nRes);
+    int minIdx = -1;
+    bool seen[4] = {};
+    for (size_t i = 0; i < nRes; ++i) {
+        const uintptr_t rec = range[0] + i * WORLD_RESOURCE_STRIDE;
+        char rname[64] = {};
+        if (!SafeMemcpyPod(rname, reinterpret_cast<const void*>(rec), sizeof(rname) - 1u) || !rname[0]) {
+            continue;
+        }
+        rname[sizeof(rname) - 1u] = '\0';
+        for (int k = 0; k < 4; ++k) {
+            if (!seen[k] && strcmp(rname, kFlResNames[k]) == 0) {
+                seen[k] = true;
+                ++out->flResourcesFound;
+                if (minIdx < 0 || static_cast<int>(i) < minIdx) minIdx = static_cast<int>(i);
+                float rubP = 0.0f;
+                float usdP = 0.0f;
+                if (SafeReadPod(reinterpret_cast<const float*>(rec + RES_PRICE_RUB_OFFSET), &rubP) &&
+                    SafeReadPod(reinterpret_cast<const float*>(rec + RES_PRICE_USD_OFFSET), &usdP) &&
+                    isfinite(rubP) && isfinite(usdP) && rubP > 0.0f && usdP > 0.0f) {
+                    ++out->flResourcesPriced;
+                }
+                break;
+            }
+        }
+    }
+    out->minFlResourceIdx = minIdx;
+}
+
+static void InspectFrontlineMenusAndLiveBuildings(const BYTE* world, SmokeFrontlineCatalogSnapshot* out)
+{
+    uintptr_t mBeg = 0;
+    size_t mCount = 0;
+    if (!ReadMenuRange(&mBeg, &mCount)) return;
+
+    uintptr_t flBtypes[256] = {};
+    size_t flBtypeCount = 0;
+    constexpr size_t kMenuStride = 0x2D0u;
+    for (size_t i = 0; i < mCount; ++i) {
+        const uintptr_t rec = mBeg + i * kMenuStride;
+        char cand[64] = {};
+        uintptr_t btype = 0;
+        if (!SafeMemcpyPod(cand, reinterpret_cast<const void*>(rec), sizeof(cand) - 1u) || !cand[0] ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(rec + 0x48u), &btype) ||
+            !IsPointerLikeX64(btype)) {
+            continue;
+        }
+        cand[sizeof(cand) - 1u] = '\0';
+        const bool isDef = ContainsInsensitiveAscii(cand, "9100000001") ||
+                           ContainsInsensitiveAscii(cand, "srwar_");
+        const bool isFac = ContainsInsensitiveAscii(cand, "9100000002") ||
+                           (ContainsInsensitiveAscii(cand, "frontline_") &&
+                            ContainsInsensitiveAscii(cand, "factory"));
+        if (!isDef && !isFac) continue;
+        if (!ModSync_CheckBuildingTypeAllowed(cand)) continue;
+        if (isDef) ++out->defenceMenuCount;
+        if (isFac) ++out->factoryMenuCount;
+        if (flBtypeCount < (sizeof(flBtypes) / sizeof(flBtypes[0]))) {
+            flBtypes[flBtypeCount++] = btype;
+        }
+    }
+
+    uintptr_t bBeg = 0;
+    size_t bCount = 0;
+    if (!ReadPtrVecSeh(world + WORLD_BUILDINGS_OFFSET, &bBeg, &bCount)) return;
+    for (size_t i = 0; i < bCount; ++i) {
+        uintptr_t bld = 0;
+        uintptr_t btype = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bBeg + i * sizeof(uintptr_t)), &bld) ||
+            !IsPointerLikeX64(bld) ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_TYPE_OFFSET), &btype)) {
+            continue;
+        }
+        for (size_t k = 0; k < flBtypeCount; ++k) {
+            if (flBtypes[k] == btype) {
+                ++out->liveFlBldCount;
+                break;
+            }
+        }
+    }
+}
+
+static void InspectFrontlineVehicleTypesAndLive(const BYTE* world, SmokeFrontlineCatalogSnapshot* out)
+{
+    uintptr_t tRange[2] = {};
+    if (SafeMemcpyPod(tRange, world + WORLD_VEHICLE_TYPES_OFFSET, sizeof(tRange)) &&
+        IsPointerLikeX64(tRange[0]) && tRange[1] > tRange[0]) {
+        for (uintptr_t t = tRange[0]; t + WORLD_VEHICLE_TYPE_STRIDE <= tRange[1]; t += WORLD_VEHICLE_TYPE_STRIDE) {
+            char script[64] = {};
+            Ref_ReadVehicleTypeScriptName(static_cast<U64>(t), script, sizeof(script));
+            if (!ContainsInsensitiveAscii(script, "srwar_fl_")) continue;
+            ++out->flVehTypeCount;
+            if (Purchase_CheckVehicleModAllowed(reinterpret_cast<const void*>(t))) {
+                ++out->flVehAllowedCount;
+            }
+        }
+    }
+
+    uintptr_t vBeg = 0;
+    size_t vCount = 0;
+    if (!ReadPtrVecSeh(world + WORLD_VEHICLES_OFFSET, &vBeg, &vCount)) return;
+    for (size_t i = 0; i < vCount; ++i) {
+        uintptr_t veh = 0;
+        uintptr_t vtype = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(vBeg + i * sizeof(uintptr_t)), &veh) ||
+            !IsPointerLikeX64(veh) ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_TYPE_PTR_OFFSET), &vtype) ||
+            !IsPointerLikeX64(vtype)) {
+            continue;
+        }
+        char script[64] = {};
+        Ref_ReadVehicleTypeScriptName(static_cast<U64>(vtype), script, sizeof(script));
+        if (ContainsInsensitiveAscii(script, "srwar_fl_")) {
+            ++out->liveFlVehCount;
+        }
+    }
+}
+
+bool SmokeProbe_InspectFrontlineCatalog(SmokeFrontlineCatalogSnapshot* outSnap)
+{
+    if (!outSnap) return false;
+    memset(outSnap, 0, sizeof(*outSnap));
+    outSnap->minFlResourceIdx = -1;
+    outSnap->sessionIniPriceReport = -1;
+    if (!s_probeExeBase) return false;
+
+    outSnap->resDllLoaded = (GetModuleHandleA("FrontlineResources.dll") != nullptr) ? 1 : 0;
+    outSnap->flDllLoaded  = (GetModuleHandleA("frontline.dll") != nullptr) ? 1 : 0;
+    outSnap->sessionIniPriceReport = ReadFrontlineIniPriceReportVfs();
+
+    const BYTE* world = s_probeExeBase + WORLD_RVA;
+    InspectFrontlineResourcesTable(world, outSnap);
+    InspectFrontlineMenusAndLiveBuildings(world, outSnap);
+    InspectFrontlineVehicleTypesAndLive(world, outSnap);
+    return true;
+}
+
+typedef unsigned char (*ProbeDepotSlotFn)(BYTE* world, BYTE* depot, BYTE* type,
+                                          unsigned __int64 zero, int* outSlot);
+
+static bool ProbeDepotAcceptsTypeSeh(uintptr_t fnAddr, uintptr_t worldAddr, uintptr_t bldAddr,
+                                     uintptr_t typeAddr, bool requireNonNegSlot)
+{
+    int slot = -1;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const auto fn = reinterpret_cast<ProbeDepotSlotFn>(fnAddr);
+        ok = (fn(reinterpret_cast<BYTE*>(worldAddr), reinterpret_cast<BYTE*>(bldAddr),
+                 reinterpret_cast<BYTE*>(typeAddr), 0, &slot) != 0) &&
+             (!requireNonNegSlot || slot >= 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool SelectOwnedRoadDepotForFlType(const BYTE* world, uintptr_t slotFnAddr, uintptr_t vehType,
+                                          int stateOwner, const float* preferredPos,
+                                          int* outPlace, int* outDepotId)
+{
+    uintptr_t bBeg = 0;
+    size_t bCount = 0;
+    if (!ReadPtrVecSeh(world + WORLD_BUILDINGS_OFFSET, &bBeg, &bCount)) return false;
+    const bool twoStates = TwoStates_IsActive();
+    for (int pass = 0; pass < 2; ++pass) {
+        const float* reqPos = (pass == 0) ? preferredPos : nullptr;
+        if (pass == 0 && !reqPos) continue;
+        for (size_t i = 0; i < bCount; ++i) {
+            uintptr_t bld = 0;
+            uintptr_t btype = 0;
+            uintptr_t resSpec = 0;
+            float progress = 0.0f;
+            unsigned cat = 0xFFFFFFFFu;
+            int bldId = 0;
+            float pos[3] = {};
+            if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bBeg + i * sizeof(uintptr_t)), &bld) ||
+                !IsPointerLikeX64(bld) ||
+                !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_PROGRESS_OFFSET), &progress) ||
+                progress < 1.0f ||
+                !SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_TYPE_OFFSET), &btype) ||
+                !IsPointerLikeX64(btype) ||
+                !SafeReadPod(reinterpret_cast<const unsigned*>(btype + 0x368u), &cat) ||
+                cat == 0x14u || cat == 0x28u || cat == 0x2Fu ||
+                (SafeReadPod(reinterpret_cast<const uintptr_t*>(btype + BLD_TYPE_RES_SPEC_PTR_OFF), &resSpec) &&
+                 resSpec != 0u) ||
+                !SafeReadPod(reinterpret_cast<const int*>(bld), &bldId) ||
+                !SafeMemcpyPod(pos, reinterpret_cast<const void*>(bld + OBJ_POS_OFFSET), sizeof(pos))) {
+                continue;
+            }
+            if (reqPos) {
+                const float dx = pos[0] - reqPos[0];
+                const float dz = pos[2] - reqPos[2];
+                if ((dx * dx + dz * dz) > (60.0f * 60.0f)) continue;
+            }
+            if (twoStates && TwoStates_GetBuildingOwner(bldId, pos[0], pos[2]) != stateOwner) continue;
+            if (!ProbeDepotAcceptsTypeSeh(slotFnAddr, reinterpret_cast<uintptr_t>(world), bld, vehType, false)) {
+                continue;
+            }
+            *outPlace = static_cast<int>(i);
+            *outDepotId = bldId;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool SelectReadyCustomsRefForFlType(const BYTE* world, uintptr_t slotFnAddr, uintptr_t vehType,
+                                           PurchaseBuildingRef* outRef)
+{
+    outRef->place = -1;
+    outRef->id = 0;
+    uintptr_t bBeg = 0;
+    size_t bCount = 0;
+    if (!ReadPtrVecSeh(world + WORLD_BUILDINGS_OFFSET, &bBeg, &bCount)) return false;
+    for (size_t i = 0; i < bCount; ++i) {
+        uintptr_t bld = 0;
+        uintptr_t btype = 0;
+        uintptr_t slots = 0;
+        float progress = 0.0f;
+        unsigned cat = 0;
+        int bldId = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bBeg + i * sizeof(uintptr_t)), &bld) ||
+            !IsPointerLikeX64(bld) ||
+            !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_PROGRESS_OFFSET), &progress) ||
+            progress < 1.0f ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_TYPE_OFFSET), &btype) ||
+            !IsPointerLikeX64(btype) ||
+            !SafeReadPod(reinterpret_cast<const unsigned*>(btype + 0x368u), &cat) ||
+            cat != 0x14u ||
+            !SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + 0x970u), &slots) ||
+            !IsPointerLikeX64(slots) ||
+            !SafeReadPod(reinterpret_cast<const int*>(bld), &bldId) ||
+            !ProbeDepotAcceptsTypeSeh(slotFnAddr, reinterpret_cast<uintptr_t>(world), bld, vehType, true)) {
+            continue;
+        }
+        outRef->place = static_cast<int>(i);
+        outRef->id = bldId;
+        return true;
+    }
+    return false;
+}
+
+static bool IsEligibleFrontlineRoadType(uintptr_t t, char outScript[64], int* outVar,
+                                        unsigned* outCheck, float* outAvailThresh)
+{
+    unsigned cat = 0;
+    int var = -1;
+    uintptr_t tv = 0;
+    uintptr_t te = 0;
+    if (!SafeReadPod(reinterpret_cast<const unsigned*>(t + VEH_TYPE_CATEGORY_OFFSET), &cat) || cat != 1u ||
+        !SafeReadPod(reinterpret_cast<const int*>(t + 0x6674u), &var) || var < 0 || var >= 32 ||
+        !SafeReadPod(reinterpret_cast<const uintptr_t*>(t + 0x7C58u), &tv) ||
+        !SafeReadPod(reinterpret_cast<const uintptr_t*>(t + 0x7C60u), &te) || tv != te) {
+        return false;
+    }
+    outScript[0] = '\0';
+    Ref_ReadVehicleTypeScriptName(static_cast<U64>(t), outScript, 64u);
+    if (!ContainsInsensitiveAscii(outScript, "srwar_fl_")) return false;
+    if (!Purchase_CheckVehicleDlcAllowed(reinterpret_cast<const void*>(t)) ||
+        !Purchase_CheckVehicleModAllowed(reinterpret_cast<const void*>(t))) {
+        return false;
+    }
+    unsigned fnv = 2166136261u;
+    for (int i = 0; i < 64 && outScript[i] != '\0'; ++i) {
+        unsigned char rawCh = 0;
+        if (!SafeReadPod(reinterpret_cast<const unsigned char*>(t + VEH_TYPE_SCRIPT_NAME_OFFSET + i), &rawCh) ||
+            rawCh == 0u) {
+            break;
+        }
+        fnv ^= rawCh;
+        fnv *= 16777619u;
+    }
+    float availThresh = 0.0f;
+    (void)SafeReadPod(reinterpret_cast<const float*>(t + 0x8674u), &availThresh);
+    *outVar = var;
+    *outCheck = fnv | 1u;
+    *outAvailThresh = availThresh;
+    return true;
+}
+
+bool SmokeProbe_SubmitFrontlineVehiclePurchase(int stateOwner, const float* preferredDepotPos,
+                                               unsigned* outTypeIdx, char* outScript, size_t outScriptCap,
+                                               double* outPriceRub, char* outDiag, size_t outDiagCap)
+{
+    if (outTypeIdx) *outTypeIdx = 0u;
+    if (outScript && outScriptCap > 0u) outScript[0] = '\0';
+    if (outPriceRub) *outPriceRub = 0.0;
+    if (outDiag && outDiagCap > 0u) outDiag[0] = '\0';
+    if (!s_probeExeBase || !Commands_Capturing()) {
+        if (outDiag && outDiagCap > 0u) strncpy_s(outDiag, outDiagCap, "not_capturing", _TRUNCATE);
+        return false;
+    }
+
+    static const unsigned char kDepotSlotSig[8] = {
+        0x44, 0x89, 0x4C, 0x24, 0x20, 0x53, 0x56, 0x41
+    };
+    const uintptr_t slotFnAddr = reinterpret_cast<uintptr_t>(s_probeExeBase + 0x4033A0u);
+    if (!SafeOriginalBytesMatch(reinterpret_cast<const void*>(slotFnAddr), kDepotSlotSig, sizeof(kDepotSlotSig))) {
+        if (outDiag && outDiagCap > 0u) strncpy_s(outDiag, outDiagCap, "slot_sig_mismatch", _TRUNCATE);
+        return false;
+    }
+
+    const BYTE* world = s_probeExeBase + WORLD_RVA;
+    uintptr_t tRange[2] = {};
+    if (!SafeMemcpyPod(tRange, world + WORLD_VEHICLE_TYPES_OFFSET, sizeof(tRange)) ||
+        !IsPointerLikeX64(tRange[0]) || tRange[1] <= tRange[0]) {
+        if (outDiag && outDiagCap > 0u) strncpy_s(outDiag, outDiagCap, "no_veh_types", _TRUNCATE);
+        return false;
+    }
+
+    unsigned char realisticByte = 0;
+    (void)SafeReadPod(world + 0x1450Au, &realisticByte);
+    const bool realistic = (realisticByte != 0u);
+    unsigned char allowRub = 1;
+    (void)SafeReadPod(world + 0x1375Eu, &allowRub);
+    const unsigned buyKind = (allowRub != 0u) ? 1u : 2u;
+
+    int seenFlRoad = 0;
+    int depotMatches = 0;
+    for (uintptr_t t = tRange[0]; t + WORLD_VEHICLE_TYPE_STRIDE <= tRange[1]; t += WORLD_VEHICLE_TYPE_STRIDE) {
+        char script[64] = {};
+        int var = 0;
+        unsigned check = 0;
+        float availThresh = 0.0f;
+        if (!IsEligibleFrontlineRoadType(t, script, &var, &check, &availThresh)) continue;
+        ++seenFlRoad;
+
+        int depotPlace = -1;
+        int depotId = 0;
+        if (!SelectOwnedRoadDepotForFlType(world, slotFnAddr, t, stateOwner, preferredDepotPos,
+                                           &depotPlace, &depotId)) {
+            continue;
+        }
+        ++depotMatches;
+
+        PurchaseBuildingRef customsRef = { -1, 0 };
+        if (realistic && !SelectReadyCustomsRefForFlType(world, slotFnAddr, t, &customsRef)) {
+            continue;
+        }
+
+        PurchaseMsg m = {};
+        m.kind = buyKind;
+        m.typeIndex = static_cast<unsigned>((t - tRange[0]) / WORLD_VEHICLE_TYPE_STRIDE);
+        m.typeCheck = check;
+        strncpy_s(m.scriptName, script, _TRUNCATE);
+        m.depot.place = depotPlace;
+        m.depot.id = depotId;
+        m.customsRub = customsRef;
+        m.customsUsd = customsRef;
+        m.rubles = (buyKind == 1u) ? 5000.0 : 0.0;
+        m.dollars = (buyKind == 2u) ? 5000.0 : 0.0;
+        m.avail = (isfinite(availThresh) && availThresh > -1e6f) ? (availThresh - 10.0f) : -1e7f;
+        m.variant = var;
+        m.resIndex = -1;
+        Commands_Submit(LS_CMD_PURCHASE, &m, sizeof(m));
+        if (outTypeIdx) *outTypeIdx = m.typeIndex;
+        if (outScript && outScriptCap > 0u) strncpy_s(outScript, outScriptCap, m.scriptName, _TRUNCATE);
+        if (outPriceRub) *outPriceRub = (buyKind == 1u) ? m.rubles : m.dollars;
+        return true;
+    }
+
+    if (outDiag && outDiagCap > 0u) {
+        _snprintf_s(outDiag, outDiagCap, _TRUNCATE, "flRoad=%d,depotOk=%d,real=%d",
+                    seenFlRoad, depotMatches, realistic ? 1 : 0);
+    }
+    return false;
 }

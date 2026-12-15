@@ -158,13 +158,13 @@ static int ReadSlotEntriesRaw(BYTE* exeBase, BYTE* b, int slot, float* data)
     int n = (int)((ee - e) / SLOT_ENTRY_SIZE);
     if (n > SETTINGS_MAX_SLOT_ENTRIES) n = SETTINGS_MAX_SLOT_ENTRIES;
     BYTE* world = exeBase + WORLD_RVA;
-    BYTE* cbeg = *(BYTE**)(world + 0xC350);
-    BYTE* cend = *(BYTE**)(world + 0xC358);
+    BYTE* cbeg = *(BYTE**)(world + WORLD_RESOURCES_OFFSET);
+    BYTE* cend = *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8);
     for (int i = 0; i < n; i++) {
         BYTE* res = *(BYTE**)(e + i * SLOT_ENTRY_SIZE);
         float resIdx = -1.0f;
-        if (res && cbeg && cend && res >= cbeg && res < cend && ((res - cbeg) % 0x380) == 0) {
-            resIdx = (float)((res - cbeg) / 0x380);
+        if (res && cbeg && cend && res >= cbeg && res < cend && ((res - cbeg) % WORLD_RESOURCE_STRIDE) == 0) {
+            resIdx = (float)((res - cbeg) / WORLD_RESOURCE_STRIDE);
         }
         data[i * 3 + 0] = resIdx;
         data[i * 3 + 1] = *(float*)(e + i * SLOT_ENTRY_SIZE + 8);
@@ -405,14 +405,17 @@ static bool WriteSlot(BYTE* b, int slot, const float* data, int n)
             BYTE* s = slots + slot * STORAGE_SLOT_SIZE;
             BYTE* e = *(BYTE**)(s + SLOT_SETTINGS_OFFSET);
             BYTE* ee = *(BYTE**)(s + SLOT_SETTINGS_OFFSET + 8);
-            if (e && (int)((ee - e) / SLOT_ENTRY_SIZE) == n) {
+            const int actualCount = (e && ee >= e) ? (int)((ee - e) / SLOT_ENTRY_SIZE) : -1;
+            if (e && n >= 0 &&
+                (actualCount == n || (n == SETTINGS_MAX_SLOT_ENTRIES && actualCount > n))) {
                 BYTE* world = g_exeBase + WORLD_RVA;
-                BYTE* cbeg = *(BYTE**)(world + 0xC350);
-                BYTE* cend = *(BYTE**)(world + 0xC358);
+                BYTE* cbeg = *(BYTE**)(world + WORLD_RESOURCES_OFFSET);
+                BYTE* cend = *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8);
                 for (int i = 0; i < n; i++) {
                     int resIdx = (int)data[i * 3 + 0];
-                    if (resIdx >= 0 && cbeg && cend && cbeg + (size_t)resIdx * 0x380 < cend) {
-                        *(BYTE**)(e + i * SLOT_ENTRY_SIZE) = cbeg + (size_t)resIdx * 0x380;
+                    if (resIdx >= 0 && cbeg && cend &&
+                        cbeg + (size_t)resIdx * WORLD_RESOURCE_STRIDE < cend) {
+                        *(BYTE**)(e + i * SLOT_ENTRY_SIZE) = cbeg + (size_t)resIdx * WORLD_RESOURCE_STRIDE;
                     } else if (resIdx == -1) {
                         *(BYTE**)(e + i * SLOT_ENTRY_SIZE) = nullptr;
                     }

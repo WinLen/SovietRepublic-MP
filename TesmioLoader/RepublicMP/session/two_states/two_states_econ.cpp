@@ -2383,6 +2383,7 @@ static __int64 __fastcall H_VehicleSale(BYTE* world, BYTE* vehicle, unsigned cha
     if (!isfinite(a7) || fabsf(a7) > 1.0e9f) a7 = 0.0f;
     int vehId = vehicle ? *(const int*)(vehicle + VEH_ID_OFFSET) : -1;
     VehicleEconOverrideScope econ(world, vehicle);
+    AchievementsVehicleSaleScope achTrabiScope(world, vehicle, TwoStates_GetEconOwner());
     __int64 r = o_vehicleSale ? o_vehicleSale(world, vehicle, a3, a4, a5, a6, a7) : 0;
     // Crash B: native 0x3E0670 can leave rax == 0 (it has no explicit `mov al, 1` in its epilogue)
     // while removing `vehicle` from VEC_VEHICLES, or leave a dangling pointer in VEC_FILLING_VEHICLES.
@@ -3133,7 +3134,9 @@ void TwoStates_BeginSubStepEconRead(const BYTE* world)
 }
 
 // Fallback ledger accumulator for unit tests in MockEngineHarness when o_ledgerAdd is null.
-static SovietStatResEntry g_testLedgerPool[STAT_RES_VEC_COUNT][64] = {};
+// Sized to 256 (>= 65+ resources * 2 pos/neg rows, <= 512 validation cap below).
+static constexpr size_t kFallbackLedgerPoolCap = 256u;
+static SovietStatResEntry g_testLedgerPool[STAT_RES_VEC_COUNT][kFallbackLedgerPoolCap] = {};
 
 static void LedgerAddFallback(BYTE* world, const SovietStatResEntry* row, BYTE* ledgerVec, float mult)
 {
@@ -3152,7 +3155,7 @@ static void LedgerAddFallback(BYTE* world, const SovietStatResEntry* row, BYTE* 
             ? (int)(rel / STAT_RES_VEC_STRIDE) : 0;
         hdr.begin = g_testLedgerPool[vecIdx];
         hdr.end   = hdr.begin;
-        hdr.cap   = hdr.begin + 64;
+        hdr.cap   = hdr.begin + kFallbackLedgerPoolCap;
         SafeWritePod((RawStatResVecHeader*)ledgerVec, hdr);
     }
 
@@ -4473,8 +4476,10 @@ void TwoStates_UiBegin()
         RecordUiBeginCommittedState(meta, citSwapped, hudSwapped, trackerSwapped, histBackupOk);
     }
     g_uiLoansSwapped = loansPrepared && (!twoStates || loansSwapped);
+    const bool econSwapped = g_uiEconSwapped;
 
     LeaveCriticalSection(&g_moneySwapLock);
+    Achievements_TickUiPhase(world, econSwapped);
     DiagPerf_Record(DIAG_PERF_TS_UI, DiagPerf_Now() - tsUiT0);
 }
 

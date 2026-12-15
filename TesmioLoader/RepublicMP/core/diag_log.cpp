@@ -641,13 +641,47 @@ typedef void (*DiagCrashTestSinkFn)(const char* sourceTag, unsigned long code, u
 static DiagCrashTestSinkFn g_crashTestSink = nullptr;
 static void* g_crashTestSinkCtx = nullptr;
 
+bool DiagLog_FormatThirdPartyPluginFault(const void* exceptionAddr, char* outLine, size_t outCap)
+{
+    if (outLine && outCap > 0u) outLine[0] = '\0';
+    if (!exceptionAddr || !outLine || outCap == 0u) return false;
+    char pluginFile[64] = {};
+    uint32_t pluginRva = 0u;
+    if (!PluginConflict_FindUserPluginAtAddress(exceptionAddr, pluginFile, sizeof(pluginFile), &pluginRva) ||
+        !pluginFile[0]) {
+        return false;
+    }
+    _snprintf_s(outLine, outCap, _TRUNCATE,
+                "[THIRD_PARTY_PLUGIN_FAULT] module=%s+0x%X",
+                pluginFile, static_cast<unsigned>(pluginRva));
+    return true;
+}
+
+static void EmitThirdPartyPluginFaultTag(const EXCEPTION_RECORD* rec, bool useFileSink)
+{
+    if (!rec) return;
+    char tagLine[160] = {};
+    if (!DiagLog_FormatThirdPartyPluginFault(rec->ExceptionAddress, tagLine, sizeof(tagLine))) {
+        return;
+    }
+    if (useFileSink) {
+        DiagLog_CrashPrintf("%s", tagLine);
+    } else {
+        NotifyPrintfTestSink("CRASH", tagLine);
+    }
+}
+
 // Isolated noinline helper keeps stack-walk locals (mbi + sym[256]) out of the prologue on EXCEPTION_STACK_OVERFLOW.
-static __declspec(noinline) void LogCrashStackWalkGuarded(uintptr_t rsp)
+static __declspec(noinline) void LogCrashStackWalkGuarded(uintptr_t rsp, const void* directExceptionAddr)
 {
     __try {
         static constexpr DWORD kReadableProtMask =
             PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
             PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        char dummyFile[64] = {};
+        uint32_t dummyRva = 0u;
+        bool attributedUserPlugin = PluginConflict_FindUserPluginAtAddress(
+            directExceptionAddr, dummyFile, sizeof(dummyFile), &dummyRva);
         const uintptr_t* sp = (const uintptr_t*)rsp;
         int printed = 0;
         for (int i = 0; i < 64 && printed < 16; ++i) {
@@ -670,6 +704,17 @@ static __declspec(noinline) void LogCrashStackWalkGuarded(uintptr_t rsp)
                 FormatAddressModule(val, sym, sizeof(sym));
                 DiagLog_CrashPrintf("  Stack[%02d] RSP+0x%03X -> %s", printed, i * 8, sym);
                 printed++;
+            }
+            if (!attributedUserPlugin) {
+                char callerPlugin[64] = {};
+                uint32_t callerRva = 0u;
+                if (PluginConflict_FindUserPluginAtAddress(reinterpret_cast<const void*>(val),
+                                                           callerPlugin, sizeof(callerPlugin), &callerRva) &&
+                    callerPlugin[0]) {
+                    DiagLog_CrashPrintf("[THIRD_PARTY_PLUGIN_FAULT] module=%s+0x%X (stack_caller=1)",
+                                        callerPlugin, static_cast<unsigned>(callerRva));
+                    attributedUserPlugin = true;
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -722,8 +767,9 @@ static __declspec(noinline) void LogExceptionBodyGuarded(PEXCEPTION_POINTERS ep,
         DiagLog_CrashPrintf("R12=%016llX R13=%016llX R14=%016llX R15=%016llX",
                             c->R12, c->R13, c->R14, c->R15);
         if (code != EXCEPTION_STACK_OVERFLOW) {
-            LogCrashStackWalkGuarded((uintptr_t)c->Rsp);
+            LogCrashStackWalkGuarded((uintptr_t)c->Rsp, ep->ExceptionRecord->ExceptionAddress);
         }
+        EmitThirdPartyPluginFaultTag(ep->ExceptionRecord, true);
         EmitConflictFaultTag(ep->ExceptionRecord, true);
         DiagLog_CrashPrintf("=================================================================");
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -734,6 +780,7 @@ static void LogExceptionRecordAndStack(PEXCEPTION_POINTERS ep, const char* sourc
 {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (g_crashTestSink) {
+        EmitThirdPartyPluginFaultTag(ep->ExceptionRecord, false);
         EmitConflictFaultTag(ep->ExceptionRecord, false);
         g_crashTestSink(sourceTag ? sourceTag : "VEH", (unsigned long)code,
                         (uintptr_t)ep->ExceptionRecord->ExceptionAddress, g_crashTestSinkCtx);
@@ -919,6 +966,13 @@ static void RunTerminateDumpBody() noexcept
             char sym[256] = {};
             FormatAddressModule((uintptr_t)frames[i], sym, sizeof(sym));
             DiagLog_CrashPrintf("  Backtrace[%02u] -> %s", (unsigned)i, sym);
+        }
+        for (USHORT i = 0; i < nFrames; ++i) {
+            char pluginTag[160] = {};
+            if (DiagLog_FormatThirdPartyPluginFault(frames[i], pluginTag, sizeof(pluginTag))) {
+                DiagLog_CrashPrintf("%s", pluginTag);
+                break;
+            }
         }
         DiagLog_CrashPrintf("=================================================================");
         FlushAndCopyLastCrashLog(0xE06D7363UL, true);

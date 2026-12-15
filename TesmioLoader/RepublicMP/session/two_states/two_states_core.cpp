@@ -12,6 +12,7 @@ void TwoStates_Bind(const TsmHost* host)
     TwoStates_BindOverlay(host);
     TwoStates_BindPersistence(host);
     TwoStates_BindSpace(host);
+    Achievements_Bind(host);
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,6 +1091,7 @@ void TwoStates_OnSessionEnded()
     TwoStates_CancelPendingSessionHooksInstall();
     NativeMenu_ClearHostOnNextLoad();
     TwoStates_ResetResearch();
+    Achievements_ResetSessionMeta();
     ModSync_EndSession();
 }
 

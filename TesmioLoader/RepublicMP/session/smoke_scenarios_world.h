@@ -54,6 +54,22 @@ struct SmokeTerrainSeqState {
     int prevValidCount;
 };
 
+struct SmokeTreeSeqState {
+    int stage; // 0=pending, 1=wait_preclear, 2=wait_plant, 3=hold_for_parity, 4=wait_clear, 5=done
+    float pos[3];
+    int beforeCount;
+    int afterPlant;
+    int afterClear;
+    int totalBefore;
+    int totalAfterPlant;
+    int totalAfterClear;
+    int sapBefore;
+    int sapAfterPlant;
+    int sapAfterClear;
+    unsigned long long stageTick;
+    unsigned long long submitMs;
+};
+
 struct SmokeWorldScenarios {
     int generation;
     bool camerasDiverged;
@@ -293,6 +309,36 @@ struct SmokeWorldScenarios {
     unsigned long long softBldWaitTick;
 
     bool postLoadDone;
+
+    // v1.8.28 tree planting/clearing & achievement eligibility scenarios
+    float treeHostPos[3];
+    float treeClientPos[3];
+    bool treeParityPlantedLogged;
+    bool treeParityClearedLogged;
+    SmokeTreeSeqState hostTreeSeq;
+    SmokeTreeSeqState clientTreeSeq;
+    bool achProbeDone;
+
+    int flDefPhase;
+    int flDefTryIdx;
+    int flDefBldBefore;
+    float flDefCand[4][3];
+    int flDefCandCount;
+    bool hasFlDef;
+    float flDefPos[3];
+    int flDefCat;
+    char flDefType[64];
+
+    int flFacPhase;
+    int flFacTryIdx;
+    int flFacBldBefore;
+    float flFacCand[4][3];
+    int flFacCandCount;
+    bool hasFlFac;
+    float flFacPos[3];
+    int flFacCat;
+    char flFacType[64];
+    unsigned long long flFacSubmitMs;
 };
 
 void SmokeWorld_SetExeBase(const unsigned char* exeBase);
@@ -355,6 +401,17 @@ void SmokeWorld_TickSoftSyncBldProdConverge(SmokeWorldScenarios* s, bool isHost,
                                             unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickPostLoadTransitionParity(SmokeWorldScenarios* s, bool isHost,
                                              unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickTreePlantAndClear(SmokeWorldScenarios* s, bool isHost,
+                                      unsigned long long plantStartTick,
+                                      unsigned long long clearStartTick,
+                                      unsigned long long tick);
+void SmokeWorld_EmitTreeParityCheck(SmokeWorldScenarios* s, bool isHost, const char* tag,
+                                    unsigned long long tick);
+void SmokeWorld_TickAchievementsEligibilityProbe(SmokeWorldScenarios* s, bool isHost,
+                                                 unsigned long long startTick,
+                                                 unsigned long long tick);
+void SmokeWorld_TickFrontlinePlacements(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                        unsigned long long tick);
 
 void SmokeWorld_TickCoSourceReorderScrub(int gen, bool isHost,
                                         unsigned long long startTick, unsigned long long tick);

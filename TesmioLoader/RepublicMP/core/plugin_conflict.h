@@ -49,6 +49,12 @@ bool PluginConflict_IsBlockedPluginId(const char* pluginId);
 // Lock-free, allocation-free, CRT-free check safe inside VectoredExceptionHandler.
 bool PluginConflict_IsAddressInForeignMpModule(const void* addr);
 
+// Refreshes the lock-free user plugin [moduleBase, moduleBase + moduleSize) table from TSM_SERVICE_PLUGINS_V2.
+void PluginConflict_RefreshUserPluginRanges(const TsmHost* host = nullptr);
+
+// Lock-free, allocation-free, CRT-free lookup of loaded non-RepublicMP user plugin by code/data address (VEH-safe).
+bool PluginConflict_FindUserPluginAtAddress(const void* addr, char* outFile, size_t outFileCap, uint32_t* outRva);
+
 // UI & metadata formatting helpers.
 const char* PluginConflict_KindTag(PluginConflictKind kind);
 void        PluginConflict_CopyUtf8Truncated(char* dst, size_t dstCap, const char* src);
@@ -62,6 +68,7 @@ std::wstring PluginConflict_Utf8ToWide(const char* s);
 // Unit test seams.
 void PluginConflict_ResetForTest(void);
 void PluginConflict_RegisterForeignRangeForTest(uintptr_t base, size_t size);
+void PluginConflict_RegisterUserPluginRangeForTest(uintptr_t base, size_t size, const char* fileName);
 void PluginConflict_ScanDirectoriesForTest(const char* pluginDirUtf8,
                                            const char* gameDirUtf8,
                                            const char* workshopRootUtf8,

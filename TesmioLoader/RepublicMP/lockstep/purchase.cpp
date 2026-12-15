@@ -176,19 +176,23 @@ static bool CheckSingleVehicleTypeWorkshopIdAllowed(const void* vehTypePtr, cons
     char scriptBuf[64] = {};
     if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET, scriptBuf, sizeof(scriptBuf)) &&
         scriptBuf[0]) {
-        const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(scriptBuf);
-        if (wsId != 0 && !ModSync_IsModIdAllowedInSession(wsId)) {
-            NotifySubVehicleModBlocked(kindLabel, scriptBuf, wsId);
-            return false;
+        if (!ModSync_IsGeneratedWipFolderAllowed(scriptBuf)) {
+            const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(scriptBuf);
+            if (wsId != 0 && !ModSync_IsModIdAllowedInSession(wsId)) {
+                NotifySubVehicleModBlocked(kindLabel, scriptBuf, wsId);
+                return false;
+            }
         }
     }
     char pathBuf[64] = {};
     if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_PATH_OFFSET, pathBuf, sizeof(pathBuf)) &&
         pathBuf[0]) {
-        const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(pathBuf);
-        if (wsId != 0 && !ModSync_IsModIdAllowedInSession(wsId)) {
-            NotifySubVehicleModBlocked(kindLabel, pathBuf, wsId);
-            return false;
+        if (!ModSync_IsGeneratedWipFolderAllowed(pathBuf)) {
+            const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(pathBuf);
+            if (wsId != 0 && !ModSync_IsModIdAllowedInSession(wsId)) {
+                NotifySubVehicleModBlocked(kindLabel, pathBuf, wsId);
+                return false;
+            }
         }
     }
     return true;

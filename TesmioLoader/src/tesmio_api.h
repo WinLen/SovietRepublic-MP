@@ -49,7 +49,7 @@
 // Bumped whenever anything below changes at all - a new field, a new service, a
 // new constant. It is what a plugin reports back through TsmPluginApiVersion,
 // and it is how the host knows what that plugin was built to expect.
-#define TSM_API_VERSION 4u
+#define TSM_API_VERSION 5u
 
 // The oldest plugin this host still initialises, and the whole of the
 // compatibility promise: the host accepts anything in
@@ -163,10 +163,11 @@ typedef struct TsmHost
                     void* detour, void** original, const char* label);
 
     // Relocates `stolen` bytes of prologue into a trampoline and writes a
-    // 14-byte absolute jump over them. `expect` must match the site exactly or
-    // nothing is written and this returns 0 - a game update has to make a hook
-    // refuse, not corrupt the process. `stolen` must be at least 14 and must
-    // end on an instruction boundary.
+    // 14-byte absolute jump over them. `expect` must match the site's original
+    // bytes exactly or nothing is written and this returns 0 - a game update
+    // has to make a hook refuse, not corrupt the process. `stolen` must be at
+    // least 14 and must end on an instruction boundary. Multiple plugins may
+    // hook the same `target`; the loader chains them deterministically.
     int (*installInlineHook)(void* target, void* detour, void** trampoline,
                              const unsigned char* expect, size_t stolen,
                              const char* label);
@@ -210,30 +211,13 @@ typedef struct TsmHost
 
     // ---- v4 (appended; check structSize before reading on a plugin built
     //          against v3 or older) ----
-    //
-    // The folder file reads are redirected against - NOT necessarily
-    // `baseDir\vfs`. ResolveVfsRoot in tesmioloader.cpp prefers a `vfs` folder
-    // one level up from baseDir (the source tree's tesmioloader\vfs, when
-    // build\ sits inside it) and only falls back to baseDir\vfs when no such
-    // sibling exists. A plugin that writes a new file *into* the VFS - not
-    // just reads through it - must use this rather than reconstruct
-    // `baseDir + "\vfs"` by hand: the two disagree whenever the sibling
-    // exists, which is every normal checkout, and CreateDirectoryA is not
-    // recursive, so writing to the wrong guess fails outright rather than
-    // landing somewhere merely unread. plugins/deposits' blank extra-map
-    // texture is what exposed this.
     const char* vfsRoot;
 
 } TsmHost;
 
 // ---- well-known services -------------------------------------------------
-//
-// Declared here rather than in each provider's own header so a consumer needs
-// one include. Nothing in the host implements these; the named plugin does, and
-// consume() returns null when that plugin is not installed.
 
-// Provided by `deposits`. deposits.ini, parsed and validated: a section that
-// would have produced a broken patch has already been dropped.
+// Provided by `deposits`. deposits.ini, parsed and validated.
 #define TSM_SERVICE_DEPOSITS  "deposits"
 #define TSM_DEPOSITS_VERSION  2u
 
@@ -241,22 +225,11 @@ typedef struct TsmDepositApi
 {
     int  (*count)(void);
     int  (*get)(int index, TsmDeposit* out);         // non-zero on success
-
-    // Any key of that section the deposits plugin itself does not understand,
-    // so another plugin can carry its own per-deposit settings in the same
-    // file. Null when the key is absent.
     const char* (*setting)(int index, const char* key);
-
-    // The live C3DAPI_TEXTURE this deposit's channel lives in, whichever map
-    // that is - the game object's own two included, so a caller never has to
-    // know which kind it got. NULL before a world is loaded, and a fresh
-    // pointer after every load: the maps are rebuilt with the world, so this
-    // must be asked for each time rather than cached.
     void* (*texture)(int index);
 } TsmDepositApi;
 
-// Provided by `resources`. The mod resources published into the engine's own
-// resource vector, by the index the engine ended up giving each.
+// Provided by `resources`.
 #define TSM_SERVICE_RESOURCES "resources"
 #define TSM_RESOURCES_VERSION 1u
 
@@ -276,13 +249,7 @@ typedef struct TsmPluginInfo
     const char* version;
 } TsmPluginInfo;
 
-// ApiVersion and Init are required. ApiVersion is called first and must do
-// nothing else: it is what decides whether Init may be called at all.
-//
-// Start is optional and runs after every plugin's Init, which is the only point
-// at which consume() can see everything. Returning non-zero from either means
-// "nothing hooked, unload me" - and it must be true, because a plugin that
-// installed an inline hook can never be unloaded.
+// ApiVersion and Init are required. Start and Reload are optional.
 typedef unsigned (*TsmPluginApiVersionFn)(void);
 typedef int      (*TsmPluginInitFn)(const TsmHost* host, TsmPluginInfo* info);
 typedef int      (*TsmPluginStartFn)(void);
@@ -293,6 +260,7 @@ typedef int      (*TsmPluginStartFn)(void);
 #define TSM_EXPORT_RELOAD     "TsmPluginReload"
 typedef void (*TsmPluginReloadFn)(int enabled);
 
+// ---- plugin_manager v1 (preserved 100% intact for backwards compatibility) -
 #define TSM_SERVICE_PLUGINS "plugin_manager"
 #define TSM_PLUGINS_VERSION 1u
 
@@ -306,6 +274,7 @@ typedef struct TsmPluginManagerApi
     void (*clearSessionOverride)(void);
 } TsmPluginManagerApi;
 
+// ---- loader_conflicts v1 -------------------------------------------------
 #define TSM_SERVICE_CONFLICTS "loader_conflicts"
 #define TSM_CONFLICTS_VERSION 1u
 
@@ -320,6 +289,89 @@ typedef struct TsmConflictApi
     int (*getInfo)(int index, int* kindOut, int* wasEnabledOut,
                    char* fileOut, int fileMax, char* fullPathOut, int pathMax);
 } TsmConflictApi;
+
+// ---- v5: immutable original .text code snapshot service ------------------
+#define TSM_SERVICE_ORIGINAL_CODE "tesmio.original_code.v1"
+#define TSM_ORIGINAL_CODE_VERSION 1u
+
+typedef struct TsmOriginalCodeApi
+{
+    int (*readOriginalBytes)(const void* liveAddr, void* outBuf, size_t len);
+    int (*matchOriginalBytes)(const void* liveAddr, const void* expected, size_t len);
+} TsmOriginalCodeApi;
+
+// ---- v5: plugin_manager_v2 (SHA-256, risk flags, raw patch count, session reload & quarantine) ----
+#define TSM_SERVICE_PLUGINS_V2 "plugin_manager_v2"
+#define TSM_PLUGINS_V2_VERSION 2u
+
+#define TSM_PLUGIN_RISK_NONE           0u
+#define TSM_PLUGIN_RISK_BG_THREAD      (1u << 0)
+#define TSM_PLUGIN_RISK_D3D_RENDER     (1u << 1)
+#define TSM_PLUGIN_RISK_WNDPROC_INPUT  (1u << 2)
+#define TSM_PLUGIN_RISK_RAW_TEXT_PATCH (1u << 3)
+
+typedef struct TsmPluginExtInfo
+{
+    unsigned      structSize;
+    char          id[64];
+    char          file[64];
+    char          iniPath[260];
+    unsigned char dllSha256[32];
+    unsigned      apiVersion;
+    int           localEnabled;
+    int           effectiveEnabled;
+    unsigned      riskFlags;
+    int           hasValidSig;
+    int           inlineHookCount;
+    int           rawPatchCount;
+    const void*   moduleBase;
+    size_t        moduleSize;
+} TsmPluginExtInfo;
+
+typedef struct TsmPluginManagerApiV2
+{
+    int  (*count)(void);
+    int  (*getExtInfo)(int index, TsmPluginExtInfo* out);
+    int  (*setSessionOverrideV2)(const char* sessionIniDir, const char* enabledCsv);
+    void (*clearSessionOverrideV2)(void);
+    int  (*reloadActiveSessionPlugins)(void);
+    int  (*quarantineNonCoopPlugins)(const char* coopRegisteredCsv);
+} TsmPluginManagerApiV2;
+
+// ---- v5: per-plugin IAT determinism sandbox service ----------------------
+#define TSM_SERVICE_DET_SANDBOX "tesmio.det_sandbox.v1"
+#define TSM_DET_SANDBOX_VERSION 1u
+
+typedef struct TsmDetSandboxCallbacks
+{
+    unsigned structSize;
+    int                (*isSimWindowActive)(void);
+    unsigned           (*pluginRandU32)(unsigned long long pluginIdHash, unsigned callSiteRva);
+    unsigned long long (*virtualTickMs)(void);
+    long long          (*virtualQpcCounter)(long long realFreq);
+    long long          (*virtualUnixTimeSec)(void);
+} TsmDetSandboxCallbacks;
+
+typedef struct TsmDetSandboxApi
+{
+    int (*setCallbacks)(const TsmDetSandboxCallbacks* cb);
+} TsmDetSandboxApi;
+
+// ---- v5: standalone test harness entrypoints exported by tesmioloader.dll ----
+typedef int            (*TsmLoaderTestInitStandaloneFn)(const char* tempBaseDir, void* mockCodeRegion, size_t mockCodeSize);
+typedef void           (*TsmLoaderTestShutdownStandaloneFn)(void);
+typedef const TsmHost* (*TsmLoaderTestGetHostFn)(void);
+typedef const void*    (*TsmLoaderTestGetSnapshotAddressFn)(const void* liveAddr);
+typedef int            (*TsmLoaderTestRegisterSyntheticPluginFn)(const char* file, const unsigned char dllSha256[32], int localEnabled);
+typedef int            (*TsmLoaderTestInstallInlineHookAsFn)(const char* ownerFile, void* target, void* detour,
+                                                             void** trampolineOut, const unsigned char* expect,
+                                                             size_t stolen, const char* label);
+typedef void           (*TsmLoaderTestSetPluginHooksActiveFn)(const char* file, int wantActive);
+typedef void           (*TsmLoaderTestSetTrustedPubKeyFn)(const unsigned char pubKeyXY64[64]);
+typedef int            (*TsmLoaderTestLoadPluginsFn)(void);
+typedef int            (*TsmLoaderTestSetExternalGameDirFn)(const char* fakeGameDir);
+typedef int            (*TsmLoaderTestAddExternalPluginDirFn)(const char* externalPluginDir);
+typedef void*          (*TsmLoaderTestPluginUcrtMallocFn)(size_t bytes);
 
 #ifdef __cplusplus
 }
