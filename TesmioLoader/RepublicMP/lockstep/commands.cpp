@@ -1078,26 +1078,48 @@ bool Commands_ApplyGameRulesForTest(const void* data, size_t size)
     return ApplyGameRules(data, size);
 }
 
-bool Commands_SubmitSmokeDemolitionModeRule(int newRuleVal, int* outOldRuleVal)
+static bool SubmitSmokeGameRulesOverrides(bool setDemol, int newDemolRule,
+                                          bool setReal, unsigned char newRealisticByte,
+                                          int* outOldDemolRule, unsigned char* outOldRealisticByte)
 {
-    if (outOldRuleVal) *outOldRuleVal = 0;
+    if (outOldDemolRule) *outOldDemolRule = 0;
+    if (outOldRealisticByte) *outOldRealisticByte = 0u;
     if (!g_exeBase || !Commands_Capturing()) return false;
     const BYTE* world = g_exeBase + WORLD_RVA;
-    int oldRule = 0;
-    if (!SafeReadPod(reinterpret_cast<const int*>(world + 0x5E0u), &oldRule)) return false;
-    if (outOldRuleVal) *outOldRuleVal = oldRule;
+    int oldDemol = 0;
+    unsigned char oldReal = 0u;
+    if (!SafeReadPod(reinterpret_cast<const int*>(world + 0x5E0u), &oldDemol) ||
+        !SafeReadPod(world + 0x1450Au, &oldReal)) {
+        return false;
+    }
+    if (outOldDemolRule) *outOldDemolRule = oldDemol;
+    if (outOldRealisticByte) *outOldRealisticByte = oldReal;
 
     LsGameRules m = {};
     for (size_t i = 0; i < sizeof(kGameRules) / sizeof(kGameRules[0]); ++i) {
         if (!SafeMemcpyPod(m.copy[i], world + kGameRules[i].rule, kGameRules[i].bytes)) {
             return false;
         }
-        if (kGameRules[i].rule == 0x5E0u) {
-            memcpy(m.copy[i], &newRuleVal, sizeof(newRuleVal));
+        if (setDemol && kGameRules[i].rule == 0x5E0u) {
+            memcpy(m.copy[i], &newDemolRule, sizeof(newDemolRule));
+        } else if (setReal && kGameRules[i].rule == 0x1450Au) {
+            m.copy[i][0] = newRealisticByte;
         }
     }
     Commands_Submit(LS_CMD_GAME_RULES, &m, sizeof(m));
     return true;
+}
+
+bool Commands_SubmitSmokeDemolitionModeRule(int newRuleVal, int* outOldRuleVal)
+{
+    return SubmitSmokeGameRulesOverrides(true, newRuleVal, false, 0u, outOldRuleVal, nullptr);
+}
+
+bool Commands_SubmitSmokeActionModeRules(int newDemolRule, unsigned char newRealisticByte,
+                                         int* outOldDemolRule, unsigned char* outOldRealisticByte)
+{
+    return SubmitSmokeGameRulesOverrides(true, newDemolRule, true, newRealisticByte,
+                                         outOldDemolRule, outOldRealisticByte);
 }
 
 void Commands_Collect()

@@ -10328,3 +10328,480 @@ bool Test_AudioUafAndPrevCrashCleanShutdown()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Regression Suite: v1.8.29 Mode=0 Citizen Shift Speed & BuildMode / PackMode
+// ---------------------------------------------------------------------------
+
+extern void CargoSettings_ResetReadyForTest(void);
+extern unsigned long long CargoSettings_GetLastSubmittedTail190ForTest(int* outKind);
+
+namespace {
+
+static bool SubTest_V1829_PostLoadClientWorldSettingsMode0VsMode1()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // Seed Host world as loaded from a Mode=0 save (rub=0, usd=1, b00=70, b04=2, autoPopulate=1, autoSearch=1).
+    auto seedLoadedHostWorld = [&]() {
+        *reinterpret_cast<int*>(world + BUILD_MODE_RUB_OFFSET) = 0;
+        *reinterpret_cast<int*>(world + BUILD_MODE_USD_OFFSET) = 1;
+        *reinterpret_cast<int*>(world + BUILD_MODE_B00_OFFSET) = 70;
+        *reinterpret_cast<int*>(world + BUILD_MODE_B04_OFFSET) = 2;
+        world[WORLD_CITIZEN_OPT_BYTE_OFF] = 1u;
+        world[WORLD_AUTO_SEARCH_OFFICES_OFFSET] = 1u;
+        world[WORLD_CHEAT_MODE_OFFSET] = 1u;
+        world[WORLD_DEV_MODE_OFFSET] = 1u;
+        world[WORLD_FAST_RESEARCH_CHEAT_OFFSET] = 1u;
+        world[WORLD_FAST_CONSTRUCT_CHEAT_OFFSET] = 1u;
+        world[WORLD_MAP_EDITOR_MODE_OFFSET] = 1u;
+    };
+
+    const int staleClientMode[4] = { 1, 0, -270, 5 };
+
+    // 1. Mode=0 initial join & resync/reconnect MUST preserve Host's loaded BuildMode, autoPopulate & autoSearchOffices.
+    seedLoadedHostWorld();
+    SaveSync_ApplyPostLoadClientWorldSettingsForTest(
+        g_mockExeBuffer, COOP_MODE_ONE_STATE, false, staleClientMode, 0u, 0u, false);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_RUB_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_USD_OFFSET) == 1);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B00_OFFSET) == 70);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B04_OFFSET) == 2);
+    TEST_CHECK(world[WORLD_CITIZEN_OPT_BYTE_OFF] == 1u);
+    TEST_CHECK(world[WORLD_AUTO_SEARCH_OFFICES_OFFSET] == 1u);
+
+    SaveSync_ApplyPostLoadClientWorldSettingsForTest(
+        g_mockExeBuffer, COOP_MODE_ONE_STATE, true, staleClientMode, 0u, 0u, true);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_RUB_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_USD_OFFSET) == 1);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B00_OFFSET) == 70);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B04_OFFSET) == 2);
+    TEST_CHECK(world[WORLD_CITIZEN_OPT_BYTE_OFF] == 1u);
+    TEST_CHECK(world[WORLD_AUTO_SEARCH_OFFICES_OFFSET] == 1u);
+
+    // Cheat flags remain scrubbed by Commands_SanitizeCheatState without touching BuildMode/autoSearchOffices.
+    TEST_CHECK(Commands_SanitizeCheatState(world));
+    TEST_CHECK(world[WORLD_CHEAT_MODE_OFFSET] == 0u);
+    TEST_CHECK(world[WORLD_DEV_MODE_OFFSET] == 0u);
+    TEST_CHECK(world[WORLD_FAST_RESEARCH_CHEAT_OFFSET] == 0u);
+    TEST_CHECK(world[WORLD_FAST_CONSTRUCT_CHEAT_OFFSET] == 0u);
+    TEST_CHECK(world[WORLD_MAP_EDITOR_MODE_OFFSET] == 0u);
+    TEST_CHECK(world[WORLD_AUTO_SEARCH_OFFICES_OFFSET] == 1u);
+
+    // 2. Mode=1 initial join resets BuildMode to realistic default {0,0,0,0}; resync restores client prefs.
+    seedLoadedHostWorld();
+    SaveSync_ApplyPostLoadClientWorldSettingsForTest(
+        g_mockExeBuffer, COOP_MODE_TWO_STATES, false, staleClientMode, 0u, 0u, false);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_RUB_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_USD_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B00_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B04_OFFSET) == 0);
+
+    seedLoadedHostWorld();
+    SaveSync_ApplyPostLoadClientWorldSettingsForTest(
+        g_mockExeBuffer, COOP_MODE_TWO_STATES, true, staleClientMode, 0u, 0u, true);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_RUB_OFFSET) == 1);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_USD_OFFSET) == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B00_OFFSET) == -270);
+    TEST_CHECK(*reinterpret_cast<const int*>(world + BUILD_MODE_B04_OFFSET) == 5);
+    TEST_CHECK(world[WORLD_CITIZEN_OPT_BYTE_OFF] == 0u);
+    TEST_CHECK(world[WORLD_AUTO_SEARCH_OFFICES_OFFSET] == 0u);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1829_CitizenShiftMulDeterminismAndVisualIsolation()
+{
+    ResetMockWorldMemory();
+
+    // 1. Boundary check on null/unmapped pointers.
+    TEST_CHECK(!SimPatches_ApplyDeterministicCitizenShiftSpeedMul(nullptr, 0x12345678ULL));
+    TEST_CHECK(!SimPatches_ApplyDeterministicCitizenShiftSpeedMul(
+        reinterpret_cast<unsigned char*>(static_cast<uintptr_t>(0x1000u)), 0x12345678ULL));
+
+    // 2. Non-degenerate distribution across 64 citizens + idempotency + seed sensitivity.
+    const uint64_t seedA = 0x5EED10C557E90001ULL;
+    const uint64_t seedB = 0x5EED10C557E90002ULL;
+    double sum = 0.0;
+    float minVal = 99.0f;
+    float maxVal = -99.0f;
+    int lowHalf = 0;
+    int highHalf = 0;
+    int seedChangedCount = 0;
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t personalBits = static_cast<uint32_t>(0x3F000000u + (i * 0x00123457u));
+        const float mA = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+            30000 + i, 31000 + (i * 3), 32000 + (i * 7), personalBits, (i & 1) ? 1 : 0, seedA);
+        const float mAgain = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+            30000 + i, 31000 + (i * 3), 32000 + (i * 7), personalBits, (i & 1) ? 1 : 0, seedA);
+        const float mB = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+            30000 + i, 31000 + (i * 3), 32000 + (i * 7), personalBits, (i & 1) ? 1 : 0, seedB);
+        TEST_CHECK(mA == mAgain);
+        TEST_CHECK(mA >= 0.8f && mA <= 1.2f);
+        TEST_CHECK(mB >= 0.8f && mB <= 1.2f);
+        if (mA != mB) ++seedChangedCount;
+        sum += mA;
+        if (mA < minVal) minVal = mA;
+        if (mA > maxVal) maxVal = mA;
+        if (mA < 1.0f) ++lowHalf;
+        else ++highHalf;
+    }
+    const double mean = sum / 64.0;
+    TEST_CHECK(mean > 0.90 && mean < 1.10);
+    TEST_CHECK((maxVal - minVal) > 0.20f);
+    TEST_CHECK(lowHalf > 10 && highHalf > 10);
+    TEST_CHECK(seedChangedCount >= 60);
+
+    // 3. Asymmetric visual placement calls on Host vs 0 calls on Client MUST keep
+    //    both the shared simulation SiteRand stream AND [cit + 0x670] bit-identical.
+    auto makeForeignWorker = [](int idx) {
+        std::vector<BYTE> c(0x750u, 0u);
+        const int32_t fn = 30012 + idx;
+        const int32_t sn = 31045 + idx;
+        const int32_t var = 32003 + idx;
+        const uint32_t pbits = 0x3F2B1C3Du ^ static_cast<uint32_t>(idx * 97);
+        const int32_t nation = 2;
+        memcpy(c.data() + CIT_FIRST_NAME_ID_OFFSET, &fn, sizeof(fn));
+        memcpy(c.data() + CIT_SURNAME_ID_OFFSET, &sn, sizeof(sn));
+        memcpy(c.data() + CIT_VARIANT_ID_OFFSET, &var, sizeof(var));
+        memcpy(c.data() + CIT_PERSONAL_RAND_OFFSET, &pbits, sizeof(pbits));
+        memcpy(c.data() + CIT_FOREIGN_NATION_OFFSET, &nation, sizeof(nation));
+        return c;
+    };
+
+    const DWORD selfTid = GetCurrentThreadId();
+    auto mockVisualBody = +[](unsigned char* citPtr, void*) {
+        // Simulates 0x86FCB0 + 0x864570 visual mesh placement drawing C3DRandom_*.
+        (void)Determinism_RuntimeSiteRandForTest(0x870510u);
+        (void)Determinism_RuntimeSiteRandForTest(0x8707E2u);
+        (void)Determinism_RuntimeSiteRandForTest(0x8645D4u);
+        (void)Determinism_RuntimeSiteRandForTest(0x8646A2u);
+        const float asymmetricRandomMul = (Determinism_RuntimeSiteRandForTest(0x8646C0u) & 1) ? 1.19f : 0.81f;
+        memcpy(citPtr + CIT_WORK_SPEED_MUL_OFFSET, &asymmetricRandomMul, sizeof(asymmetricRandomMul));
+    };
+
+    auto mockOrigWorkSpeed = +[](void*, unsigned char* citPtr) -> float {
+        float mul = 0.0f;
+        memcpy(&mul, citPtr + CIT_WORK_SPEED_MUL_OFFSET, sizeof(mul));
+        return (1.0f / 1.35f) * mul;
+    };
+
+    // Host run: 17 visual scaffold refreshes on camera.
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSeedForTest(seedA);
+    Determinism_Restart();
+    Determinism_SetSimRngWindowForTest(selfTid, true, false, false, 0UL);
+    std::vector<BYTE> hostCit = makeForeignWorker(7);
+    TEST_CHECK(SimPatches_ApplyDeterministicCitizenShiftSpeedMul(hostCit.data(), seedA));
+    for (int vis = 0; vis < 17; ++vis) {
+        SimPatches_RunCitizenVisualPlacementForTest(hostCit.data(), mockVisualBody, nullptr);
+    }
+    const int hostSimDrawAfter = Determinism_RuntimeSiteRandForTest(0x8654CCu);
+    const float hostShiftSpeed = SimPatches_RunCitizenWorkShiftSpeedForTest(nullptr, hostCit.data(), mockOrigWorkSpeed);
+
+    // Client run: 0 visual scaffold refreshes + poisoned CITIZEN::Load value (live-resync case).
+    Determinism_SetSeedForTest(seedA);
+    Determinism_Restart();
+    Determinism_SetSimRngWindowForTest(selfTid, true, false, false, 0UL);
+    std::vector<BYTE> clientCit = makeForeignWorker(7);
+    const float poisonedResyncMul = 1.1875f;
+    memcpy(clientCit.data() + CIT_WORK_SPEED_MUL_OFFSET, &poisonedResyncMul, sizeof(poisonedResyncMul));
+    const int clientSimDrawAfter = Determinism_RuntimeSiteRandForTest(0x8654CCu);
+    const float clientShiftSpeed = SimPatches_RunCitizenWorkShiftSpeedForTest(nullptr, clientCit.data(), mockOrigWorkSpeed);
+
+    TEST_CHECK(hostSimDrawAfter == clientSimDrawAfter);
+    TEST_CHECK(hostShiftSpeed == clientShiftSpeed);
+    TEST_CHECK(memcmp(hostCit.data() + CIT_WORK_SPEED_MUL_OFFSET,
+                      clientCit.data() + CIT_WORK_SPEED_MUL_OFFSET, sizeof(float)) == 0);
+
+    Determinism_SetSimRngWindowForTest(0UL, false, false, false, 0UL);
+    Determinism_SetActiveForTest(false);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1829_TransientEnvPackModeOverride()
+{
+    const ModPackMode savedMode = ModSync_GetPackMode();
+    std::filesystem::path iniPath = std::filesystem::path(g_mockBaseDir) / "v1829_pack_mode_test.ini";
+    std::error_code ec;
+    std::filesystem::remove(iniPath, ec);
+
+    {
+        FILE* f = nullptr;
+        TEST_CHECK(fopen_s(&f, iniPath.string().c_str(), "wb") == 0 && f);
+        fprintf(f, "[mods]\r\nauto_sync_mode=0\r\n");
+        fclose(f);
+    }
+
+    SetEnvironmentVariableA("REPUBLICMP_AUTO_PACK_MODE", "2");
+    ModSync_LoadSettingsFromIni(iniPath.string().c_str());
+    const ModPackMode overrideMode = ModSync_GetPackMode();
+
+    char diskBuf[128] = {};
+    {
+        FILE* f = nullptr;
+        TEST_CHECK(fopen_s(&f, iniPath.string().c_str(), "rb") == 0 && f);
+        size_t n = fread(diskBuf, 1, sizeof(diskBuf) - 1u, f);
+        diskBuf[n] = '\0';
+        fclose(f);
+    }
+
+    SetEnvironmentVariableA("REPUBLICMP_AUTO_PACK_MODE", nullptr);
+    ModSync_SetPackMode(savedMode);
+    std::filesystem::remove(iniPath, ec);
+
+    TEST_CHECK(overrideMode == MOD_PACK_VANILLA_ONLY);
+    TEST_CHECK(strstr(diskBuf, "auto_sync_mode=0") != nullptr);
+    return true;
+}
+
+struct V1829ForestReallocTestCtx {
+    BYTE* type0 = nullptr;
+    std::vector<BYTE>* activeSrc = nullptr;
+    std::vector<BYTE>* nextDst = nullptr;
+};
+static V1829ForestReallocTestCtx g_v1829ForestCtx;
+
+static void MockNoopFoliageRefreshV1829(void*, const float*, float) {}
+
+static bool MockForestAddWithReallocV1829(void*, const float* pos, char*)
+{
+    if (!g_v1829ForestCtx.type0 || !g_v1829ForestCtx.activeSrc || !g_v1829ForestCtx.nextDst) return false;
+    std::vector<BYTE>& src = *g_v1829ForestCtx.activeSrc;
+    std::vector<BYTE>& dst = *g_v1829ForestCtx.nextDst;
+    const size_t oldCount = src.size() / C3D_FOREST_INST_STRIDE;
+    dst.assign((oldCount + 1u) * C3D_FOREST_INST_STRIDE, 0u);
+    if (!src.empty()) {
+        memcpy(dst.data(), src.data(), src.size());
+        memset(src.data(), 0xDD, src.size());
+    }
+    if (pos) {
+        memcpy(dst.data() + oldCount * C3D_FOREST_INST_STRIDE, pos, 3u * sizeof(float));
+    }
+    *reinterpret_cast<BYTE**>(g_v1829ForestCtx.type0 + C3D_FOREST_INST_BEGIN_OFF) = dst.data();
+    *reinterpret_cast<BYTE**>(g_v1829ForestCtx.type0 + C3D_FOREST_INST_END_OFF) = dst.data() + dst.size();
+    return true;
+}
+
+static bool SubTest_V1829_ForestPtrCacheRebaseOnSimThreadRealloc()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    SimPatches_Bind(&g_mockHost);
+
+    std::vector<BYTE> fakeEngine(0x1200u, 0u);
+    std::vector<BYTE> fakeForest(0x400u, 0u);
+    std::vector<BYTE> typesBuf(2u * C3D_FOREST_TYPE_STRIDE, 0u);
+    std::vector<BYTE> oldType0Buf(2u * C3D_FOREST_INST_STRIDE, 0u);
+    std::vector<BYTE> newType0Buf;
+    std::vector<BYTE> newType0Buf2;
+    std::vector<BYTE> type1Buf(1u * C3D_FOREST_INST_STRIDE, 0u);
+
+    oldType0Buf[0u * C3D_FOREST_INST_STRIDE + 0x19u] = 0x42u;
+    oldType0Buf[1u * C3D_FOREST_INST_STRIDE + 0x19u] = 0x73u;
+    type1Buf[0x19u] = 0x55u;
+
+    BYTE* type0 = typesBuf.data();
+    BYTE* type1 = typesBuf.data() + C3D_FOREST_TYPE_STRIDE;
+    *reinterpret_cast<BYTE**>(type0 + C3D_FOREST_INST_BEGIN_OFF) = oldType0Buf.data();
+    *reinterpret_cast<BYTE**>(type0 + C3D_FOREST_INST_END_OFF) = oldType0Buf.data() + oldType0Buf.size();
+    *reinterpret_cast<BYTE**>(type1 + C3D_FOREST_INST_BEGIN_OFF) = type1Buf.data();
+    *reinterpret_cast<BYTE**>(type1 + C3D_FOREST_INST_END_OFF) = type1Buf.data() + type1Buf.size();
+
+    std::vector<BYTE*> type0VisHigh = {
+        oldType0Buf.data() + 0u * C3D_FOREST_INST_STRIDE,
+        oldType0Buf.data() + 1u * C3D_FOREST_INST_STRIDE
+    };
+    std::vector<BYTE*> type0VisShadow = {
+        oldType0Buf.data() + 1u * C3D_FOREST_INST_STRIDE,
+        oldType0Buf.data() + 0u * C3D_FOREST_INST_STRIDE
+    };
+    *reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_HIGH_BEGIN_OFF) = type0VisHigh.data();
+    *reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_HIGH_END_OFF) = type0VisHigh.data() + type0VisHigh.size();
+    *reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_SHADOW_BEGIN_OFF) = type0VisShadow.data();
+    *reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_SHADOW_END_OFF) = type0VisShadow.data() + type0VisShadow.size();
+
+    // Preserve float billboard value vectors at +0xD60 and +0xE50 untouched.
+    const uint32_t kBillboardD60Sentinel = 0x3F800000u;
+    const uint32_t kBillboardE50Sentinel = 0x40000000u;
+    memcpy(type0 + 0xD60u, &kBillboardD60Sentinel, sizeof(kBillboardD60Sentinel));
+    memcpy(type0 + 0xE50u, &kBillboardE50Sentinel, sizeof(kBillboardE50Sentinel));
+
+    std::vector<BYTE*> selectedVec = {
+        oldType0Buf.data() + 1u * C3D_FOREST_INST_STRIDE,
+        type1Buf.data()
+    };
+    *reinterpret_cast<BYTE***>(fakeForest.data() + C3D_FOREST_SELECTED_BEGIN_OFF) = selectedVec.data();
+    *reinterpret_cast<BYTE***>(fakeForest.data() + C3D_FOREST_SELECTED_END_OFF) = selectedVec.data() + selectedVec.size();
+
+    *reinterpret_cast<BYTE**>(fakeForest.data() + C3D_FOREST_TYPES_BEGIN_OFF) = typesBuf.data();
+    *reinterpret_cast<BYTE**>(fakeForest.data() + C3D_FOREST_TYPES_END_OFF) = typesBuf.data() + typesBuf.size();
+    *reinterpret_cast<BYTE**>(fakeEngine.data() + C3D_ENGINE_FOREST_OFFSET) = fakeForest.data();
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + ENGINE_RVA) = fakeEngine.data();
+
+    std::vector<BYTE> saplingBuf(SAPLING_ENTRY_STRIDE, 0u);
+    auto seedSapling = [&](float x, float z) {
+        memset(saplingBuf.data(), 0, saplingBuf.size());
+        strncpy_s(reinterpret_cast<char*>(saplingBuf.data()), SAPLING_NAME_BYTES, "tree_pine", _TRUNCATE);
+        float zeroTimer = 0.0f;
+        float pos[3] = { x, 0.0f, z };
+        memcpy(saplingBuf.data() + SAPLING_TIMER_OFFSET, &zeroTimer, sizeof(zeroTimer));
+        memcpy(saplingBuf.data() + SAPLING_POS_OFFSET, pos, sizeof(pos));
+        *reinterpret_cast<BYTE**>(world + WORLD_SAPLING_LIST_BEGIN_OFFSET) = saplingBuf.data();
+        *reinterpret_cast<BYTE**>(world + WORLD_SAPLING_LIST_END_OFFSET) = saplingBuf.data() + saplingBuf.size();
+    };
+
+    g_v1829ForestCtx = { type0, &oldType0Buf, &newType0Buf };
+    SimPatches_SetFoliageAndForestOverridesForTest(&MockNoopFoliageRefreshV1829, &MockForestAddWithReallocV1829);
+
+    seedSapling(10.0f, 20.0f);
+    TEST_CHECK(SimPatches_StartQueuedSaplings(reinterpret_cast<__int64>(world)));
+
+    TEST_CHECK(*reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_HIGH_BEGIN_OFF) == type0VisHigh.data());
+    TEST_CHECK(*reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_HIGH_END_OFF) ==
+               type0VisHigh.data() + type0VisHigh.size());
+    TEST_CHECK(type0VisHigh[0] == newType0Buf.data() + 0u * C3D_FOREST_INST_STRIDE);
+    TEST_CHECK(type0VisHigh[1] == newType0Buf.data() + 1u * C3D_FOREST_INST_STRIDE);
+    TEST_CHECK(type0VisHigh[0][0x19u] == 0x42u);
+    TEST_CHECK(type0VisHigh[1][0x19u] == 0x73u);
+
+    TEST_CHECK(*reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_SHADOW_END_OFF) ==
+               type0VisShadow.data() + type0VisShadow.size());
+    TEST_CHECK(type0VisShadow[0] == newType0Buf.data() + 1u * C3D_FOREST_INST_STRIDE);
+    TEST_CHECK(type0VisShadow[1] == newType0Buf.data() + 0u * C3D_FOREST_INST_STRIDE);
+    TEST_CHECK(type0VisShadow[0][0x19u] == 0x73u);
+    TEST_CHECK(type0VisShadow[1][0x19u] == 0x42u);
+
+    TEST_CHECK(selectedVec[0] == newType0Buf.data() + 1u * C3D_FOREST_INST_STRIDE);
+    TEST_CHECK(selectedVec[1] == type1Buf.data());
+    TEST_CHECK(memcmp(type0 + 0xD60u, &kBillboardD60Sentinel, sizeof(kBillboardD60Sentinel)) == 0);
+    TEST_CHECK(memcmp(type0 + 0xE50u, &kBillboardE50Sentinel, sizeof(kBillboardE50Sentinel)) == 0);
+
+    // Out-of-range pointer in visShadow collapses _Mylast = _Myfirst cleanly on reallocation.
+    type0VisShadow[0] = reinterpret_cast<BYTE*>(static_cast<uintptr_t>(0x1234u));
+    g_v1829ForestCtx = { type0, &newType0Buf, &newType0Buf2 };
+    seedSapling(30.0f, 40.0f);
+    TEST_CHECK(SimPatches_StartQueuedSaplings(reinterpret_cast<__int64>(world)));
+    TEST_CHECK(*reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_SHADOW_BEGIN_OFF) == type0VisShadow.data());
+    TEST_CHECK(*reinterpret_cast<BYTE***>(type0 + C3D_FOREST_VIS_SHADOW_END_OFF) == type0VisShadow.data());
+
+    SimPatches_SetFoliageAndForestOverridesForTest(nullptr, nullptr);
+    g_v1829ForestCtx = {};
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1829_CargoStopPreservesRecordNodePtr()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    CargoSettings_ResetReadyForTest();
+    Commands_SetSession(COMMANDS_HOST);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    const unsigned char sigDestroy[27] = {
+        0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x33, 0xff,
+        0x48, 0x8b, 0x89, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x2c
+    };
+    const unsigned char sigCopy[16]    = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xfe };
+    const unsigned char sigRefresh[16] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48 };
+    memcpy(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, sigDestroy, sizeof(sigDestroy));
+    memcpy(g_mockExeBuffer + 0x21FBF0, sigCopy, 16);
+    memcpy(g_mockExeBuffer + 0x4BFC10, sigRefresh, 16);
+
+    std::vector<BYTE> stopVeh(VEHICLE_STRUCT_BYTES, 0);
+    std::vector<BYTE> stopRec(0x198, 0);
+    const U64 kGoThereMarker = reinterpret_cast<U64>(g_mockExeBuffer + 0xA9F770u);
+    *reinterpret_cast<unsigned*>(stopVeh.data() + VEH_ID_OFFSET) = 8829u;
+    *reinterpret_cast<U64*>(stopRec.data() + 0x190) = kGoThereMarker;
+    *reinterpret_cast<BYTE**>(stopVeh.data() + 0x638) = stopRec.data();
+    *reinterpret_cast<BYTE**>(stopVeh.data() + 0x640) = stopRec.data() + stopRec.size();
+    std::vector<BYTE*> vehList = { stopVeh.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+
+    RouteRef stopRef = kNoRef, noTarget = kNoRef;
+    TEST_CHECK(Ref_Vehicle(reinterpret_cast<U64>(stopVeh.data()), stopRef));
+
+    std::vector<BYTE> vehWin(0x600, 0);
+    *reinterpret_cast<unsigned*>(vehWin.data() + 0x248) = 1u; // VEHICLE_WINDOW
+    *reinterpret_cast<BYTE**>(vehWin.data() + 0x240) = stopVeh.data();
+    std::vector<BYTE*> winList = { vehWin.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, winList);
+
+    // Prime Ready() before redirecting DESTROY/COPY to mocks.
+    g_mockExeBuffer[SWITCH_PRESS_RVA] = 1;
+    CargoSettings_Before(false);
+    CargoSettings_After(false);
+    WriteAbsJmp12(g_mockExeBuffer + CARGO_HALF_DTOR_RVA, (void*)&Phase2_MockCargoDestroy);
+    WriteAbsJmp12(g_mockExeBuffer + 0x21FBF0, (void*)&Phase2_MockCargoCopy);
+
+    // 1. Valid KIND_STOP command carrying non-zero wire recTail190 MUST NOT overwrite stop+0x190 GoThere ptr.
+    std::vector<BYTE> pkt;
+    auto pushRaw = [&](const void* p, size_t n) { pkt.insert(pkt.end(), (const BYTE*)p, (const BYTE*)p + n); };
+    const unsigned magic = 0x32534743u, recTotal = 1u, zeroVec = 0u;
+    const BYTE kind = 0, half = 0, linkActive = 1;
+    BYTE scalars[22] = {};
+    scalars[0] = 1;
+    const unsigned short recIdx = 0;
+    const U64 foreignTail190 = 0xDEADBEEFCAFEBABEULL;
+    pushRaw(&magic, 4);
+    pushRaw(&kind, 1);
+    pushRaw(&half, 1);
+    pushRaw(&recIdx, 2);
+    pushRaw(&recTotal, 4);
+    pushRaw(&stopRef, sizeof(stopRef));
+    pushRaw(&noTarget, sizeof(noTarget));
+    pushRaw(&linkActive, 1);
+    pushRaw(&foreignTail190, 8);
+    pushRaw(scalars, sizeof(scalars));
+    for (int v = 0; v < 7; ++v) pushRaw(&zeroVec, 4);
+
+    TEST_CHECK(CargoSettings_ApplyCommand(pkt.data(), pkt.size()));
+    TEST_CHECK(*reinterpret_cast<U64*>(stopRec.data() + 0x190) == kGoThereMarker);
+
+    // 2. UI capture on VEHICLE_WINDOW (KIND_STOP) keeps +0x190 intact and submits wire recTail190 == 0ULL.
+    CargoSettings_Before(false);
+    stopRec[0x00] ^= 1u;
+    CargoSettings_After(false);
+    int submittedKind = -1;
+    const unsigned long long submittedTail = CargoSettings_GetLastSubmittedTail190ForTest(&submittedKind);
+    TEST_CHECK(Commands_Due(0));
+    TEST_CHECK(submittedKind == 0 && submittedTail == 0ULL);
+    TEST_CHECK(*reinterpret_cast<U64*>(stopRec.data() + 0x190) == kGoThereMarker);
+
+    g_mockExeBuffer[SWITCH_PRESS_RVA] = 0;
+    Commands_SetSession(COMMANDS_OFF);
+    CargoSettings_ResetReadyForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_V1829_Mode0CitizenShiftAndBuildModeSync()
+{
+    printf("    [V1829-1: Mode=0 vs Mode=1 Post-Load BuildMode / AutoPopulate / AutoSearch Parity] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1829_PostLoadClientWorldSettingsMode0VsMode1()) return false;
+
+    printf("    [V1829-2: Citizen +0x670 Deterministic Shift Speed, VisualMesh PrivateRng & Resync Heal] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1829_CitizenShiftMulDeterminismAndVisualIsolation()) return false;
+
+    printf("    [V1829-3: Transient REPUBLICMP_AUTO_PACK_MODE In-Memory Override] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1829_TransientEnvPackModeOverride()) return false;
+
+    printf("    [V1829-4: C3D_FOREST Sim-Thread Reallocation Rebase for +0xD30/+0xD48/+0x1F8] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1829_ForestPtrCacheRebaseOnSimThreadRealloc()) return false;
+
+    printf("    [V1829-5: CargoSettings KIND_STOP Preserves +0x190 GoThere/Node Pointer] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1829_CargoStopPreservesRecordNodePtr()) return false;
+
+    return true;
+}

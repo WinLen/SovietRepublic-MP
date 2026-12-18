@@ -56,6 +56,13 @@ bool SmokeProbe_IsObjectPtrLiveWithId(const unsigned char* exeBase, unsigned beg
 bool SmokeProbe_ReadVehiclePtrByIndex(int idx, unsigned long long* outPtr, int* outId);
 bool SmokeProbe_ReadVehicleStopCount(unsigned long long vehPtr, unsigned* outCount);
 
+// Classifies vehicle building parking for manual stop/cargo tests:
+//   2 = parked inside a completed Road Depot (dkind == 0x0E, safe for manual stops)
+//   0 = assigned/parked in an office or customs building (CO 0x1B, TS 0x2C, Customs 0x14/0x2B/0x2D,
+//       or Distribution Office [bld+0xD08] != 0) whose Building::Update (0x1607DD) clears veh+0x638
+//   1 = free or parked in another regular building
+int SmokeProbe_ClassifyVehicleParkingForStops(unsigned long long vehPtr);
+
 bool SmokeProbe_ReadBuildingFieldAtPos(const float pos[3], int category, unsigned offset,
                                        unsigned size, unsigned long long* outVal);
 

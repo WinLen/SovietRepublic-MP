@@ -974,6 +974,63 @@ bool SmokeProbe_ReadVehicleStopCount(unsigned long long vehPtr, unsigned* outCou
     return true;
 }
 
+static bool ReadBldKindAndDoPtr(uintptr_t bld, unsigned* outKind, uintptr_t* outDoPtr)
+{
+    if (outKind) *outKind = 0xFFFFFFFFu;
+    if (outDoPtr) *outDoPtr = 0u;
+    if (!IsPointerLikeX64(bld)) return false;
+    uintptr_t btype = 0u;
+    unsigned kind = 0xFFFFFFFFu;
+    uintptr_t doPtr = 0u;
+    if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_TYPE_OFFSET), &btype) ||
+        !IsPointerLikeX64(btype) ||
+        !SafeReadPod(reinterpret_cast<const unsigned*>(btype + 0x368u), &kind)) {
+        return false;
+    }
+    (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + 0xD08u), &doPtr);
+    if (outKind) *outKind = kind;
+    if (outDoPtr) *outDoPtr = doPtr;
+    return true;
+}
+
+static bool IsAutoScheduleClearingBld(uintptr_t bld)
+{
+    unsigned kind = 0xFFFFFFFFu;
+    uintptr_t doPtr = 0u;
+    if (!ReadBldKindAndDoPtr(bld, &kind, &doPtr)) return false;
+    return kind == 0x1Bu || kind == 0x2Cu || kind == 0x14u ||
+           kind == 0x2Bu || kind == 0x2Du || IsPointerLikeX64(doPtr);
+}
+
+int SmokeProbe_ClassifyVehicleParkingForStops(unsigned long long vehPtr)
+{
+    const uintptr_t veh = static_cast<uintptr_t>(vehPtr);
+    if (!IsPointerLikeX64(veh)) return 1;
+    uintptr_t curBld = 0u;
+    uintptr_t homeBld = 0u;
+    (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_CUR_BLD_OFFSET), &curBld);
+    (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_HOME_OFFSET), &homeBld);
+    if (IsAutoScheduleClearingBld(curBld) || IsAutoScheduleClearingBld(homeBld)) {
+        return 0;
+    }
+    unsigned homeKind = 0xFFFFFFFFu;
+    uintptr_t homeDo = 0u;
+    if (IsPointerLikeX64(homeBld)) {
+        if (ReadBldKindAndDoPtr(homeBld, &homeKind, &homeDo) && homeKind == 0x0Eu) {
+            return 2;
+        }
+        if (curBld == homeBld && homeKind != 0x0Eu) {
+            return 0;
+        }
+    }
+    unsigned curKind = 0xFFFFFFFFu;
+    uintptr_t curDo = 0u;
+    if (ReadBldKindAndDoPtr(curBld, &curKind, &curDo) && curKind == 0x0Eu) {
+        return 2;
+    }
+    return 1;
+}
+
 static float ComputeMinBuildingDistXZ(uintptr_t bldBeg, size_t bldCount, float vx, float vz)
 {
     if (bldCount == 0u) return 10000.0f;

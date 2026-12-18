@@ -85,10 +85,10 @@ static BuildMode BuildMode_Read()
     return m;
 }
 
-static void BuildMode_Write(const BuildMode& m)
+static inline void BuildMode_WriteToBase(BYTE* exeBase, const BuildMode& m)
 {
-    if (!g_exeBase) return;
-    BYTE* w = g_exeBase + BUILD_MODE_THIS_RVA;
+    if (!exeBase) return;
+    BYTE* w = exeBase + BUILD_MODE_THIS_RVA;
     (void)SafeWritePod((int*)(w + BUILD_MODE_RUB_OFFSET), m.rub);
     (void)SafeWritePod((int*)(w + BUILD_MODE_USD_OFFSET), m.usd);
     (void)SafeWritePod((int*)(w + BUILD_MODE_B00_OFFSET), m.b00);
@@ -98,6 +98,11 @@ static void BuildMode_Write(const BuildMode& m)
     }
     // Intentionally do NOT write WORLD_PICK_MODE_A_OFFSET / WORLD_PICK_MODE_B_OFFSET here:
     // F1/F4 snap states are local UI toggles isolated explicitly by replay scope guards.
+}
+
+static void BuildMode_Write(const BuildMode& m)
+{
+    BuildMode_WriteToBase(g_exeBase, m);
 }
 
 static bool BuildMode_Equal(const BuildMode& a, const BuildMode& b)

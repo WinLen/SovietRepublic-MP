@@ -3861,6 +3861,24 @@ static_assert(C3D_RVA_SECURITY_COOKIE == 0x1CEB98u &&
 #ifndef C3D_FOREST_INST_DELETED_OFF
 #define C3D_FOREST_INST_DELETED_OFF         0x21u     // uint8_t deleted flag on TreeInstance
 #endif
+#ifndef C3D_FOREST_SELECTED_BEGIN_OFF
+#define C3D_FOREST_SELECTED_BEGIN_OFF       0x1F8u    // TreeInstance** _Myfirst on C3D_FOREST (C3DDLL64.dll+0x5891A, +0x64460)
+#endif
+#ifndef C3D_FOREST_SELECTED_END_OFF
+#define C3D_FOREST_SELECTED_END_OFF         0x200u    // TreeInstance** _Mylast on C3D_FOREST (C3DDLL64.dll+0x64460)
+#endif
+#ifndef C3D_FOREST_VIS_HIGH_BEGIN_OFF
+#define C3D_FOREST_VIS_HIGH_BEGIN_OFF       0xD30u    // TreeInstance** _Myfirst on ForestType (C3DDLL64.dll+0x5D710, +0x5A8F0)
+#endif
+#ifndef C3D_FOREST_VIS_HIGH_END_OFF
+#define C3D_FOREST_VIS_HIGH_END_OFF         0xD38u    // TreeInstance** _Mylast on ForestType (C3DDLL64.dll+0x5D718)
+#endif
+#ifndef C3D_FOREST_VIS_SHADOW_BEGIN_OFF
+#define C3D_FOREST_VIS_SHADOW_BEGIN_OFF     0xD48u    // TreeInstance** _Myfirst on ForestType (C3DDLL64.dll+0x5D727, +0x612A7)
+#endif
+#ifndef C3D_FOREST_VIS_SHADOW_END_OFF
+#define C3D_FOREST_VIS_SHADOW_END_OFF       0xD50u    // TreeInstance** _Mylast on ForestType (C3DDLL64.dll+0x5D72F, +0x60A39)
+#endif
 
 static_assert(REFRESH_FOLIAGE_GRID_TREES_RVA == 0x60F980u &&
               WORLD_SAPLING_LIST_BEGIN_OFFSET == 0x117E0u &&
@@ -3886,7 +3904,13 @@ static_assert(REFRESH_FOLIAGE_GRID_TREES_RVA == 0x60F980u &&
               C3D_FOREST_INST_END_OFF == C3D_FOREST_INST_BEGIN_OFF + 8u &&
               C3D_FOREST_INST_STRIDE == 0x24u &&
               C3D_FOREST_INST_SCALE_OFF == 0x20u &&
-              C3D_FOREST_INST_DELETED_OFF == 0x21u,
+              C3D_FOREST_INST_DELETED_OFF == 0x21u &&
+              C3D_FOREST_SELECTED_BEGIN_OFF == 0x1F8u &&
+              C3D_FOREST_SELECTED_END_OFF == C3D_FOREST_SELECTED_BEGIN_OFF + 8u &&
+              C3D_FOREST_VIS_HIGH_BEGIN_OFF == 0xD30u &&
+              C3D_FOREST_VIS_HIGH_END_OFF == C3D_FOREST_VIS_HIGH_BEGIN_OFF + 8u &&
+              C3D_FOREST_VIS_SHADOW_BEGIN_OFF == 0xD48u &&
+              C3D_FOREST_VIS_SHADOW_END_OFF == C3D_FOREST_VIS_SHADOW_BEGIN_OFF + 8u,
               "Tree planting, sapling queue, foliage grid & C3D_FOREST offsets must match SOVIET64.exe v1.2.0.9 & C3DDLL64.dll");
 
 // ---------------------------------------------------------------------------
@@ -3999,6 +4023,57 @@ static_assert(RVA_ACH_CTRL_TICK_TIMERS == 0x053760u &&
               LINE_STOPS_BLD_VEC_BEGIN_OFF == 0x210u &&
               LINE_VEHICLES_VEC_BEGIN_OFF == 0x240u,
               "Steam achievement RVAs & offsets must match SOVIET64.exe v1.2.0.9");
+
+// ---------------------------------------------------------------------------
+// Citizen Visual Mesh Placement & Work-Shift Speed Determinism Constants
+// ---------------------------------------------------------------------------
+
+#ifndef RVA_CITIZEN_SET_3D_MODEL_ANIM
+#define RVA_CITIZEN_SET_3D_MODEL_ANIM   0x864570u // void __fastcall (world, cit, int animGroup): picks 3D mesh/anim AND +0x670
+#endif
+#ifndef RVA_CITIZEN_PLACE_BLD_MESH
+#define RVA_CITIZEN_PLACE_BLD_MESH      0x86F850u // void __fastcall (world, cit, bld, int slotIdx, BYTE forceReposition)
+#endif
+#ifndef RVA_CITIZEN_PLACE_SITE_MESH
+#define RVA_CITIZEN_PLACE_SITE_MESH     0x86FCB0u // void __fastcall (world, cit): places hardhat worker on scaffold mesh
+#endif
+#ifndef RVA_CITIZEN_WORK_SHIFT_SPEED
+#define RVA_CITIZEN_WORK_SHIFT_SPEED    0x878090u // float __fastcall (world, cit): returns dt/(baseDur) * [cit+0x670]
+#endif
+#ifndef CIT_FIRST_NAME_ID_OFFSET
+#define CIT_FIRST_NAME_ID_OFFSET        0x04u     // int32_t saved first-name ID (CITIZEN::Load 0x87FA90)
+#endif
+#ifndef CIT_SURNAME_ID_OFFSET
+#define CIT_SURNAME_ID_OFFSET           0x08u     // int32_t saved surname ID (CITIZEN::Load 0x87FA97)
+#endif
+#ifndef CIT_VARIANT_ID_OFFSET
+#define CIT_VARIANT_ID_OFFSET           0x0Cu     // int32_t saved variant ID (CITIZEN::Load 0x87FA9E)
+#endif
+#ifndef CIT_PERSONAL_RAND_OFFSET
+#define CIT_PERSONAL_RAND_OFFSET        0x10u     // uint32_t saved personal float/seed bits (CITIZEN::Load 0x87FAA1)
+#endif
+#ifndef CIT_SHIFT_PROGRESS_OFFSET
+#define CIT_SHIFT_PROGRESS_OFFSET       0x90u     // float shift timer [0..60] checked by 0x878166 / 0x172C26
+#endif
+#ifndef CIT_WORK_SPEED_MUL_OFFSET
+#define CIT_WORK_SPEED_MUL_OFFSET       0x670u    // float [0.8f, 1.2f] shift speed mul read by 0x878173 / written by 0x8646CA
+#endif
+#ifndef CIT_FOREIGN_NATION_OFFSET
+#define CIT_FOREIGN_NATION_OFFSET       0x748u    // int32_t foreign border nation id (0=living, >0=foreign) (0x878155)
+#endif
+
+static_assert(RVA_CITIZEN_SET_3D_MODEL_ANIM == 0x864570u &&
+              RVA_CITIZEN_PLACE_BLD_MESH == 0x86F850u &&
+              RVA_CITIZEN_PLACE_SITE_MESH == 0x86FCB0u &&
+              RVA_CITIZEN_WORK_SHIFT_SPEED == 0x878090u &&
+              CIT_FIRST_NAME_ID_OFFSET == 0x04u &&
+              CIT_SURNAME_ID_OFFSET == 0x08u &&
+              CIT_VARIANT_ID_OFFSET == 0x0Cu &&
+              CIT_PERSONAL_RAND_OFFSET == 0x10u &&
+              CIT_SHIFT_PROGRESS_OFFSET == 0x90u &&
+              CIT_WORK_SPEED_MUL_OFFSET == 0x670u &&
+              CIT_FOREIGN_NATION_OFFSET == 0x748u,
+              "Citizen visual/work-shift RVAs & offsets must match SOVIET64.exe v1.2.0.9");
 
 
 

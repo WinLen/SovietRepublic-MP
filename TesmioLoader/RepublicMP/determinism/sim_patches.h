@@ -49,6 +49,7 @@
 #pragma once
 
 #include "tesmio_plugin.h"
+#include <stdint.h>
 
 void SimPatches_Bind(const TsmHost* host);
 
@@ -163,3 +164,16 @@ int SimPatches_CountForestTreesInRadius(float x, float z, float radius,
 void SimPatches_SetFoliageAndForestOverridesForTest(
     void (*refreshFoliageFn)(void* grid, const float* pos, float radius),
     bool (*forestAddFn)(void* forest, const float* pos, char* name));
+
+// Citizen visual mesh placement & work-shift speed determinism ([cit + 0x670]):
+// Computes [0.8f, 1.2f] shift speed multiplier solely from saved citizen identity (+0x04..+0x10, +0x748)
+// and sessionSeed, isolating visual 3D mesh/anim calls (0x864570/0x86F850/0x86FCB0) into PrivateRng
+// and normalizing [cit + 0x670] at both visual placement and GetCitizenWorkShiftSpeed (0x878090).
+float SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+    int32_t firstNameId, int32_t surnameId, int32_t variantId,
+    uint32_t personalRandBits, int32_t foreignNationId, uint64_t sessionSeed);
+bool SimPatches_ApplyDeterministicCitizenShiftSpeedMul(unsigned char* cit, uint64_t sessionSeed);
+void SimPatches_RunCitizenVisualPlacementForTest(
+    unsigned char* cit, void (*mockVisualBody)(unsigned char* cit, void* ctx), void* ctx);
+float SimPatches_RunCitizenWorkShiftSpeedForTest(
+    void* world, unsigned char* cit, float (*mockOrigSpeedFn)(void* world, unsigned char* cit));

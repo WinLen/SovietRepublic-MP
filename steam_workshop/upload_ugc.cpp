@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Backwards & forwards compatibility with upstream TesmioLoader v0.3.3-v0.4.6+ and bundled v5 loader, safe v3 TsmHost wrapping, sidebar icon self-sync without dinput8.dll, and Co-op Hub diagnostic logs.",
+                "v%s (Protocol %d) - Fixed ~3-minute One-State (Mode=0) citizens/bld-storage desyncs (deterministic citizen shift speed +0x670, isolated 3D mesh placement RNG, Host BuildMode/autoSearchOffices parity), fixed C3D_FOREST shadow UAF crash on multi-million-tree saves, and preserved KIND_STOP +0x190 node pointers in CargoSettings.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

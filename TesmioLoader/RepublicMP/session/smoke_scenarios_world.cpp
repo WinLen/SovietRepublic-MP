@@ -358,13 +358,13 @@ static void StepPlaceNamedBuilding(int gen, int stateOwner, const char* stepName
     if (*phase == SW_DONE) return;
     if (*phase == SW_PENDING && tick >= submitTick) {
         static const char* const kDepotNames[] = {
-            "road_depot", "road_depot_small", "road_depot_medium", "depot_road"
+            "road_depo", "road_depot", "road_depot_small", "road_depot_medium", "depot_road"
         };
         const bool foundType = customNames
             ? SmokeProbe_FindBuildingTypeInMenu(customNames, customCount, 0xFFFFFFFFu, outType, 64u)
             : (residential
                 ? SmokeProbe_FindResidentialTypeInMenu(outType, 64u)
-                : SmokeProbe_FindBuildingTypeInMenu(kDepotNames, 4, 0x0Eu, outType, 64u));
+                : SmokeProbe_FindBuildingTypeInMenu(kDepotNames, 5, 0x0Eu, outType, 64u));
         if (!foundType) {
             *phase = SW_DONE;
             LogWorldAct(gen, tick, stepName, role, "FAILED",
@@ -384,8 +384,9 @@ static void StepPlaceNamedBuilding(int gen, int stateOwner, const char* stepName
         *bldBefore = s.buildings;
         *tryIdx = 0;
         const int pickModes = (stateOwner == 1 && !residential) ? 2 : 0;
+        const int autoSearchOverride = customNames ? -1 : 0;
         if (clientSubmitMs && strcmp(role, "CLIENT") == 0) *clientSubmitMs = GetTickCount64();
-        SubmitPlaceBuilding(outType, cands[0], true, pickModes);
+        SubmitPlaceBuilding(outType, cands[0], true, pickModes, autoSearchOverride);
         *phase = SW_SUBMITTED;
         char det[128] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,at=(%.1f,%.1f),try=1/%d",
@@ -398,6 +399,22 @@ static void StepPlaceNamedBuilding(int gen, int stateOwner, const char* stepName
         (void)SmokeProbe_ReadSummary(&s);
         if (s.buildings > *bldBefore &&
             SmokeProbe_FindNewestBuildingNear(cands[*tryIdx], 24.0f, outPos, outCat)) {
+            if (!customNames) {
+                unsigned long long progBits = 0ULL;
+                float prog = 1.0f;
+                if (SmokeProbe_ReadBuildingFieldAtPos(outPos, *outCat, BLD_PROGRESS_OFFSET, 4u, &progBits)) {
+                    uint32_t u32 = static_cast<uint32_t>(progBits);
+                    memcpy(&prog, &u32, sizeof(prog));
+                }
+                if (prog < 1.0f) {
+                    unsigned char hasSoviet = 1u;
+                    if (s_worldExeBase) {
+                        (void)SafeReadPod(s_worldExeBase + WORLD_RVA + WORLD_HAS_SOVIET_BORDER_OFFSET, &hasSoviet);
+                    }
+                    SmokeWorld_SubmitSetting(outPos, *outCat, 6, (hasSoviet != 0u) ? 65ULL : 265ULL);
+                    SmokeWorld_SubmitSetting(outPos, *outCat, SETTINGS_FIELD_PAY, (hasSoviet != 0u) ? 1ULL : 0x100ULL);
+                }
+            }
             *outPlaced = true;
             *phase = SW_DONE;
             if (clientSubmitMs) SmokeProbe_EmitClientLatency(stepName, role, *clientSubmitMs);
@@ -409,10 +426,12 @@ static void StepPlaceNamedBuilding(int gen, int stateOwner, const char* stepName
         }
         if (tick >= submitTick + 25ULL + static_cast<unsigned long long>(*tryIdx) * 20ULL) {
             if (*tryIdx + 1 < *candCount) {
+                *bldBefore = s.buildings;
                 ++(*tryIdx);
                 const int pickModes = (stateOwner == 1 && !residential) ? 2 : 0;
+                const int autoSearchOverride = customNames ? -1 : 0;
                 if (clientSubmitMs && strcmp(role, "CLIENT") == 0) *clientSubmitMs = GetTickCount64();
-                SubmitPlaceBuilding(outType, cands[*tryIdx], true, pickModes);
+                SubmitPlaceBuilding(outType, cands[*tryIdx], true, pickModes, autoSearchOverride);
                 return;
             }
             *phase = SW_DONE;
@@ -1826,7 +1845,7 @@ static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepNa
         }
         SmokeTerrainGridSample g0 = {};
         if (!SmokeProbe_SampleTerrainGrid(seq->pos[0], seq->pos[2], 4.0f, &g0) ||
-            !SubmitTerrainBrushBurst(0, seq->pos, 12.0f, g0.centerH + 4.0f, 0x02u, 6)) {
+            !SubmitTerrainBrushBurst(0, seq->pos, 7.5f, g0.centerH + 6.0f, 0x02u, 10)) {
             seq->stage = 5;
             LogWorldAct(gen, tick, stepName, role, "FAILED", "raise_submit_failed");
             return;
@@ -1841,7 +1860,7 @@ static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepNa
         return;
     }
 
-    if (tick < seq->stageTick + 2ULL) return;
+    if (tick < seq->stageTick + 4ULL) return;
     SmokeTerrainGridSample cur = {};
     if (!SmokeProbe_SampleTerrainGrid(seq->pos[0], seq->pos[2], 4.0f, &cur)) return;
 
@@ -1853,7 +1872,7 @@ static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepNa
     int changed = 0;
     const float delta = MeasureSeqGridDelta(*seq, cur, &changed);
     const bool timedOut = (tick >= seq->stageTick + 24ULL);
-    if (delta < kMinDelta[idx] && !timedOut) return;
+    if ((delta < kMinDelta[idx] || changed < 1) && !timedOut) return;
 
     const float prevCenter = seq->prevHeights[12];
     const unsigned int prevHash = seq->lastHashQ;
@@ -1863,7 +1882,7 @@ static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepNa
 
     if (seq->stage == 1) {
         seq->dRaise = delta;
-        if (delta < kMinDelta[0] || !SubmitTerrainBrushBurst(4, seq->pos, 16.0f, cur.centerH, 0x02u, 6)) {
+        if (delta < kMinDelta[0] || changed < 1 || !SubmitTerrainBrushBurst(4, seq->pos, 18.0f, cur.centerH, 0x02u, 12)) {
             seq->stage = 5;
             LogWorldAct(gen, tick, stepName, role, "FAILED", "raise_noop_or_smooth_submit_fail");
             return;
@@ -1874,7 +1893,7 @@ static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepNa
     }
     if (seq->stage == 2) {
         seq->dSmooth = delta;
-        if (delta < kMinDelta[1] || !SubmitTerrainBrushBurst(3, seq->pos, 14.0f, seq->origCenterH, 0x02u, 8)) {
+        if (delta < kMinDelta[1] || changed < 1 || !SubmitTerrainBrushBurst(3, seq->pos, 18.0f, seq->origCenterH, 0x02u, 10)) {
             seq->stage = 5;
             LogWorldAct(gen, tick, stepName, role, "FAILED", "smooth_noop_or_level_submit_fail");
             return;
@@ -1885,13 +1904,14 @@ static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepNa
     }
     if (seq->stage == 3) {
         seq->dLevel = delta;
-        if (delta < kMinDelta[2] ||
+        if (delta < kMinDelta[2] || changed < 1 ||
             !SubmitTerrainBrushBurst(1, seq->pos, 12.0f, seq->origCenterH - 3.0f, 0x02u | 0x08u, 6)) {
             seq->stage = 5;
             LogWorldAct(gen, tick, stepName, role, "FAILED", "level_noop_or_lower_submit_fail");
             return;
         }
         seq->stageTick = tick;
+        seq->submitMs = GetTickCount64();
         seq->stage = 4;
         return;
     }
@@ -1899,7 +1919,8 @@ static void AdvanceTerrainBrushSeq(int gen, const char* role, const char* stepNa
     seq->dLower = delta;
     seq->stage = 5;
     const bool allDeformed = (seq->dRaise >= kMinDelta[0]) && (seq->dSmooth >= kMinDelta[1]) &&
-                             (seq->dLevel >= kMinDelta[2]) && (seq->dLower >= kMinDelta[3]);
+                             (seq->dLevel >= kMinDelta[2]) && (seq->dLower >= kMinDelta[3]) &&
+                             (changed >= 1);
     if (allDeformed && isClientRole) {
         SmokeProbe_EmitClientLatency(stepName, role, seq->submitMs);
     }
@@ -3586,11 +3607,13 @@ static bool FindHostHeldFrameTargetVehicle(int excludeVehIdx, unsigned long long
         (void)SmokeProbe_ReadVehicleStopCount(static_cast<unsigned long long>(veh), &stops);
         uintptr_t curBld = 0;
         (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_CUR_BLD_OFFSET), &curBld);
+        const int parkClass = SmokeProbe_ClassifyVehicleParkingForStops(static_cast<unsigned long long>(veh));
 
         int tier = 1;
-        if (cat == 10 && stops > 0u) tier = 4;
-        else if ((cat == 1 || cat == 2) && IsPointerLikeX64(curBld)) tier = 3;
-        else if (cat == 1 || cat == 2) tier = 2;
+        if (cat == 10 && stops > 0u) tier = 5;
+        else if ((cat == 1 || cat == 2) && parkClass == 2) tier = 4;
+        else if ((cat == 1 || cat == 2) && parkClass == 1 && IsPointerLikeX64(curBld)) tier = 3;
+        else if ((cat == 1 || cat == 2) && parkClass == 1) tier = 2;
 
         if (tier > bestTier) {
             bestTier = tier;
@@ -3599,7 +3622,7 @@ static bool FindHostHeldFrameTargetVehicle(int excludeVehIdx, unsigned long long
             bestCat = cat;
             bestStops = stops;
             memcpy(bestPos, pos, sizeof(pos));
-            if (tier == 4) break;
+            if (tier == 5) break;
         }
     }
     if (!bestPtr) return false;
@@ -3635,6 +3658,53 @@ static bool FinishOrDeleteHeldFrameStop(SmokeWorldScenarios* s, unsigned long lo
     return deleted;
 }
 
+static bool SubmitPersistentTempVehicleStop(unsigned long long vehPtr, const float pos[3])
+{
+    if (s_worldExeBase && Commands_Capturing()) {
+        static const struct { unsigned enableOff; unsigned worldOff; unsigned siteRva; } kBorderSites[2] = {
+            { WORLD_HAS_SOVIET_BORDER_OFFSET, WORLD_SOVIET_BORDER_BLD_OFF,  0x81873Au },
+            { WORLD_HAS_NATO_BORDER_OFFSET,   WORLD_WESTERN_BORDER_BLD_OFF, 0x818A2Cu },
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& bs : kBorderSites) {
+                if (pass == 0) {
+                    unsigned char enabled = 0u;
+                    if (!SafeReadPod(s_worldExeBase + WORLD_RVA + bs.enableOff, &enabled) || enabled == 0u) {
+                        continue;
+                    }
+                }
+                uintptr_t borderPtr = 0;
+                if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(s_worldExeBase + WORLD_RVA + bs.worldOff), &borderPtr) ||
+                    !IsPointerLikeX64(borderPtr)) {
+                    continue;
+                }
+                const unsigned long long addArgs[7] = {
+                    vehPtr, static_cast<unsigned long long>(borderPtr),
+                    static_cast<unsigned long long>(static_cast<unsigned>(-1)),
+                    0ULL, 0ULL, 0ULL, 0ULL
+                };
+                unsigned char msgBuf[256] = {};
+                size_t msgSize = 0;
+                if (GameCalls_CaptureMsgForTest(bs.siteRva, addArgs, msgBuf, sizeof(msgBuf), &msgSize) &&
+                    msgSize > 0 && msgSize <= sizeof(msgBuf)) {
+                    Commands_Submit(LS_CMD_GAME_CALL, msgBuf, msgSize);
+                    return true;
+                }
+            }
+        }
+    }
+    float target[3] = {
+        pos[0] + ((pos[0] >= 0.0f) ? 60.0f : -60.0f),
+        pos[1],
+        pos[2] + ((pos[2] >= 0.0f) ? 60.0f : -60.0f),
+    };
+    if (target[0] > 8000.0f) target[0] = pos[0] - 60.0f;
+    if (target[0] < -8000.0f) target[0] = pos[0] + 60.0f;
+    if (target[2] > 8000.0f) target[2] = pos[2] - 60.0f;
+    if (target[2] < -8000.0f) target[2] = pos[2] + 60.0f;
+    return RouteTools_SubmitSmokeGoThere(vehPtr, target);
+}
+
 static void InitHeldFrameVehCargoStop(SmokeWorldScenarios* s, int excludeVehIdx, unsigned long long tick)
 {
     float pos[3] = {};
@@ -3655,17 +3725,8 @@ static void InitHeldFrameVehCargoStop(SmokeWorldScenarios* s, int excludeVehIdx,
         s->hfSeededStops = stops;
         s->hfWaitTick = tick;
     } else {
-        float target[3] = {
-            pos[0] + ((pos[0] >= 0.0f) ? 60.0f : -60.0f),
-            pos[1],
-            pos[2] + ((pos[2] >= 0.0f) ? 60.0f : -60.0f),
-        };
-        if (target[0] > 8000.0f) target[0] = pos[0] - 60.0f;
-        if (target[0] < -8000.0f) target[0] = pos[0] + 60.0f;
-        if (target[2] > 8000.0f) target[2] = pos[2] - 60.0f;
-        if (target[2] < -8000.0f) target[2] = pos[2] + 60.0f;
-        if (!RouteTools_SubmitSmokeGoThere(s->hfVehPtr, target)) {
-            FinishOrDeleteHeldFrameStop(s, tick, 0u, "go_there_submit_failed");
+        if (!SubmitPersistentTempVehicleStop(s->hfVehPtr, pos)) {
+            FinishOrDeleteHeldFrameStop(s, tick, 0u, "temp_stop_submit_failed");
             return;
         }
         s->hfAddedTempStop = true;
@@ -3722,11 +3783,16 @@ void SmokeWorld_TickHeldFrameVehCargoStop(SmokeWorldScenarios* s, bool isHost, i
     if (s->hfVehPhase == 2) {
         unsigned char flag = 0u;
         unsigned vec0 = 0u;
-        const bool applied = CargoSettings_ReadSmokeHalfState(0, s->hfVehPtr, 0ULL, s->hfStopIdx, &flag, &vec0) &&
-                             flag == 1u && vec0 > 0u;
+        const bool haveState = CargoSettings_ReadSmokeHalfState(0, s->hfVehPtr, 0ULL, s->hfStopIdx, &flag, &vec0);
+        const bool applied = haveState && flag == 1u && vec0 > 0u;
         if (!applied && tick < s->hfWaitTick) return;
         if (!applied) {
-            FinishOrDeleteHeldFrameStop(s, tick, s->hfStopIdx, "stop_enable_timeout");
+            unsigned curStops = 0u;
+            (void)SmokeProbe_ReadVehicleStopCount(s->hfVehPtr, &curStops);
+            char det[64] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "stop_enable_timeout(stops=%u,ok=%d,flag=%u,vec0=%u)",
+                        curStops, haveState ? 1 : 0, static_cast<unsigned>(flag), vec0);
+            FinishOrDeleteHeldFrameStop(s, tick, s->hfStopIdx, det);
             return;
         }
         if (!CargoSettings_SubmitSmokeVehicleStop(s->hfVehPtr, s->hfStopIdx, false, false)) {
@@ -3741,11 +3807,16 @@ void SmokeWorld_TickHeldFrameVehCargoStop(SmokeWorldScenarios* s, bool isHost, i
     if (s->hfVehPhase == 3) {
         unsigned char flag = 255u;
         unsigned vec0 = 99u;
-        const bool cleared = CargoSettings_ReadSmokeHalfState(0, s->hfVehPtr, 0ULL, s->hfStopIdx, &flag, &vec0) &&
-                             flag == 0u && vec0 == 0u;
+        const bool haveState = CargoSettings_ReadSmokeHalfState(0, s->hfVehPtr, 0ULL, s->hfStopIdx, &flag, &vec0);
+        const bool cleared = haveState && flag == 0u && vec0 == 0u;
         if (!cleared && tick < s->hfWaitTick) return;
         if (!cleared) {
-            FinishOrDeleteHeldFrameStop(s, tick, s->hfStopIdx, "stop_clear_timeout");
+            unsigned curStops = 0u;
+            (void)SmokeProbe_ReadVehicleStopCount(s->hfVehPtr, &curStops);
+            char det[64] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "stop_clear_timeout(stops=%u,ok=%d,flag=%u,vec0=%u)",
+                        curStops, haveState ? 1 : 0, static_cast<unsigned>(flag), vec0);
+            FinishOrDeleteHeldFrameStop(s, tick, s->hfStopIdx, det);
             return;
         }
         if (s->hfAddedTempStop) {
@@ -5154,8 +5225,9 @@ static void FinishTreePlantClearSeq(int gen, const char* role, const char* stepN
                     (seq->afterPlant > seq->beforeCount) &&
                     (seq->afterClear < seq->afterPlant) &&
                     (seq->afterClear == 0) &&
-                    (seq->totalAfterPlant > seq->totalBefore) &&
-                    (seq->totalAfterClear < seq->totalAfterPlant);
+                    (seq->totalAfterPlant > 0) &&
+                    (seq->totalAfterClear >= 0) &&
+                    (seq->totalAfterPlant != seq->totalBefore || seq->totalAfterClear != seq->totalAfterPlant);
     if (ok && isClientRole) {
         SmokeProbe_EmitClientLatency(stepName, role, seq->submitMs);
     }

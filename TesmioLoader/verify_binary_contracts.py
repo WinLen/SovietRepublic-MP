@@ -2208,6 +2208,13 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("VEH_TYPE_SOLD_AT_BORDER_OFFSET",    0x400231, "ff80",       4),
         ("LINE_STOPS_BLD_VEC_BEGIN_OFF",      0x053FD3, "482b9f",     4),
         ("LINE_VEHICLES_VEC_BEGIN_OFF",       0x054151, "492b90",     4),
+        ("CIT_FIRST_NAME_ID_OFFSET",          0x87FA90, "8947",       1),
+        ("CIT_SURNAME_ID_OFFSET",             0x87FA97, "8947",       1),
+        ("CIT_VARIANT_ID_OFFSET",             0x87FA9E, "8947",       1),
+        ("CIT_PERSONAL_RAND_OFFSET",          0x87FAA1, "f30f1147",   1),
+        ("CIT_SHIFT_PROGRESS_OFFSET",         0x878166, "0f2f92",     4),
+        ("CIT_WORK_SPEED_MUL_OFFSET",         0x878173, "f30f1092",   4),
+        ("CIT_FOREIGN_NATION_OFFSET",         0x878155, "83ba",       4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

@@ -6682,7 +6682,14 @@ static bool SubTest_V1827_SecondRoadPlacementAfterDemolishParity()
     std::vector<BYTE> roadMgr(0xC00u, 0u);
     std::vector<BYTE> secondRoadMgr(0xC00u, 0u);
     std::vector<BYTE> secondRailMgr(0xC00u, 0u);
-    std::vector<BYTE> shortPipeMgr(0x800u, 0u); // shorter than +0xB08 -> CanAccessManagerShortlist must skip safely!
+    void* shortPipePages = VirtualAlloc(nullptr, 0x2000u, MEM_RESERVE, PAGE_NOACCESS);
+    TEST_CHECK(shortPipePages != nullptr);
+    void* shortPipePage0 = shortPipePages ? VirtualAlloc(shortPipePages, 0x1000u, MEM_COMMIT, PAGE_READWRITE) : nullptr;
+    TEST_CHECK(shortPipePage0 != nullptr);
+    BYTE* shortPipePtr = shortPipePage0 ? (static_cast<BYTE*>(shortPipePage0) + 0x800u) : nullptr;
+    if (shortPipePtr) {
+        memset(shortPipePtr, 0, 0x800u); // shorter than +0xB08 before PAGE_NOACCESS guard -> CanAccessManagerShortlist must skip safely!
+    }
 
     __int64 staleSegs[3] = { 0x11110000LL, 0x22220000LL, 0x33330000LL };
     auto populateShortlist = [&](std::vector<BYTE>& mgr) {
@@ -6699,7 +6706,7 @@ static bool SubTest_V1827_SecondRoadPlacementAfterDemolishParity()
     TEST_CHECK(roadInfo && pipeInfo && secRoadInfo);
 
     *reinterpret_cast<BYTE**>(world + roadInfo->managerOffset) = roadMgr.data();
-    *reinterpret_cast<BYTE**>(world + pipeInfo->managerOffset) = shortPipeMgr.data();
+    *reinterpret_cast<BYTE**>(world + pipeInfo->managerOffset) = shortPipePtr;
     *reinterpret_cast<BYTE**>(world + secRoadInfo->managerOffset) = secondRoadMgr.data();
     *reinterpret_cast<BYTE**>(world + SECOND_RAIL_NETWORK_OFFSET) = secondRailMgr.data();
 
@@ -6708,6 +6715,9 @@ static bool SubTest_V1827_SecondRoadPlacementAfterDemolishParity()
     TEST_CHECK(*reinterpret_cast<__int64* const*>(roadMgr.data() + NET_SHORTLIST_END_OFFSET) == &staleSegs[0]);
     TEST_CHECK(*reinterpret_cast<__int64* const*>(secondRoadMgr.data() + NET_SHORTLIST_END_OFFSET) == &staleSegs[0]);
     TEST_CHECK(*reinterpret_cast<__int64* const*>(secondRailMgr.data() + NET_SHORTLIST_END_OFFSET) == &staleSegs[0]);
+    if (shortPipePages) {
+        VirtualFree(shortPipePages, 0, MEM_RELEASE);
+    }
 
     // 2) PlacementCollision_ShouldSuppressShortlistForTest: nested 0x5230E0 (0x52A70D) / 0x578570 (0x5783B8)
     //    callers are NOT in the 19 direct kToolReturnRvas, so buildApplying / roadApplying MUST suppress shortlists!

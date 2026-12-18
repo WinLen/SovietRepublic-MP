@@ -358,35 +358,216 @@ int SimPatches_CountForestTreesInRadius(float x, float z, float radius,
     return inRadius;
 }
 
-static void AddToForest(const QueuedSapling* q, size_t n)
+static constexpr size_t kMaxForestTypes = 512u;
+static constexpr size_t kMaxForestPtrVecEntries = 2000000u;
+
+struct ForestTypeInstSpan {
+    uintptr_t beg;
+    uintptr_t end;
+};
+
+static uintptr_t ResolveSaplingForestPtr()
 {
-    if (!q || n == 0) return;
-    if (g_testForestAddFn != nullptr) {
-        void* mockForest = nullptr;
-        if (g_exeBase) {
-            uintptr_t engine = 0;
-            if (SafeReadPod(g_exeBase + SAPLING_ENGINE_RVA, &engine) && IsPointerLikeX64(engine)) {
-                (void)SafeReadPod((const void*)(engine + SAPLING_ENGINE_FOREST), &mockForest);
-            }
+    if (!g_exeBase) return 0u;
+    uintptr_t engine = 0u;
+    uintptr_t forest = 0u;
+    if (!SafeReadPod(g_exeBase + SAPLING_ENGINE_RVA, &engine) || !IsPointerLikeX64(engine)) return 0u;
+    if (!SafeReadPod((const void*)(engine + SAPLING_ENGINE_FOREST), &forest) || !IsPointerLikeX64(forest)) return 0u;
+    return forest;
+}
+
+static size_t SnapshotForestTypeSpans(uintptr_t forest, uintptr_t* outTypesBeg,
+                                      ForestTypeInstSpan outSpans[kMaxForestTypes])
+{
+    if (outTypesBeg) *outTypesBeg = 0u;
+    if (!forest || !outSpans) return 0u;
+    uintptr_t typesBeg = 0u;
+    uintptr_t typesEnd = 0u;
+    if (!SafeReadPod((const void*)(forest + C3D_FOREST_TYPES_BEGIN_OFF), &typesBeg) ||
+        !SafeReadPod((const void*)(forest + C3D_FOREST_TYPES_END_OFF), &typesEnd) ||
+        !typesBeg || typesEnd <= typesBeg || !IsPointerLikeX64(typesBeg)) {
+        return 0u;
+    }
+    const uintptr_t typesBytes = typesEnd - typesBeg;
+    if ((typesBytes % C3D_FOREST_TYPE_STRIDE) != 0u) return 0u;
+    const size_t count = static_cast<size_t>(typesBytes / C3D_FOREST_TYPE_STRIDE);
+    if (count == 0u || count > kMaxForestTypes) return 0u;
+
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t t = typesBeg + i * C3D_FOREST_TYPE_STRIDE;
+        uintptr_t instBeg = 0u;
+        uintptr_t instEnd = 0u;
+        if (!SafeReadPod((const void*)(t + C3D_FOREST_INST_BEGIN_OFF), &instBeg) ||
+            !SafeReadPod((const void*)(t + C3D_FOREST_INST_END_OFF), &instEnd) ||
+            !IsPointerLikeX64(instBeg) || instEnd <= instBeg) {
+            outSpans[i].beg = 0u;
+            outSpans[i].end = 0u;
+            continue;
         }
-        for (size_t i = 0; i < n; ++i) {
-            QueuedSapling copy = q[i];
-            (void)g_testForestAddFn(mockForest, copy.position, copy.name);
-        }
+        outSpans[i].beg = instBeg;
+        outSpans[i].end = instEnd;
+    }
+    if (outTypesBeg) *outTypesBeg = typesBeg;
+    return count;
+}
+
+static bool TryReadNonEmptyForestPtrVec(uintptr_t vecHeaderAddr, uintptr_t* outBeg, uintptr_t* outEnd)
+{
+    uintptr_t pBeg = 0u;
+    uintptr_t pEnd = 0u;
+    if (!SafeReadPod((const void*)vecHeaderAddr, &pBeg) ||
+        !SafeReadPod((const void*)(vecHeaderAddr + sizeof(uintptr_t)), &pEnd) ||
+        !pBeg || pEnd <= pBeg) {
+        return false;
+    }
+    const uintptr_t bytes = pEnd - pBeg;
+    if (!IsPointerLikeX64(pBeg) || (bytes % sizeof(uintptr_t)) != 0u ||
+        (bytes / sizeof(uintptr_t)) > kMaxForestPtrVecEntries) {
+        (void)SafeWritePod((void*)(vecHeaderAddr + sizeof(uintptr_t)), pBeg);
+        return false;
+    }
+    *outBeg = pBeg;
+    *outEnd = pEnd;
+    return true;
+}
+
+static bool IsValidMovedForestInstSpan(uintptr_t oldBeg, uintptr_t oldEnd, uintptr_t newBeg, uintptr_t newEnd)
+{
+    return newBeg != 0u && newEnd >= newBeg && IsPointerLikeX64(newBeg) &&
+           (newEnd - newBeg) >= (oldEnd - oldBeg);
+}
+
+static void RebaseOneForestTypePtrVec(uintptr_t vecHeaderAddr, uintptr_t oldBeg, uintptr_t oldEnd,
+                                      uintptr_t newBeg, uintptr_t newEnd)
+{
+    uintptr_t pBeg = 0u;
+    uintptr_t pEnd = 0u;
+    if (!TryReadNonEmptyForestPtrVec(vecHeaderAddr, &pBeg, &pEnd)) return;
+    if (!IsValidMovedForestInstSpan(oldBeg, oldEnd, newBeg, newEnd)) {
+        (void)SafeWritePod((void*)(vecHeaderAddr + sizeof(uintptr_t)), pBeg);
         return;
     }
-    if (!g_exeBase) return;
+    for (uintptr_t slot = pBeg; slot < pEnd; slot += sizeof(uintptr_t)) {
+        uintptr_t ptr = 0u;
+        if (!SafeReadPod((const void*)slot, &ptr) || ptr < oldBeg || ptr >= oldEnd ||
+            ((ptr - oldBeg) % C3D_FOREST_INST_STRIDE) != 0u ||
+            !SafeWritePod((void*)slot, static_cast<uintptr_t>(newBeg + (ptr - oldBeg)))) {
+            (void)SafeWritePod((void*)(vecHeaderAddr + sizeof(uintptr_t)), pBeg);
+            return;
+        }
+    }
+}
+
+static void RebaseForestSelectedPtrVec(uintptr_t forest, uintptr_t typesBeg, size_t count,
+                                        const ForestTypeInstSpan oldSpans[kMaxForestTypes])
+{
+    const uintptr_t selHeader = forest + C3D_FOREST_SELECTED_BEGIN_OFF;
+    uintptr_t selBeg = 0u;
+    uintptr_t selEnd = 0u;
+    if (!TryReadNonEmptyForestPtrVec(selHeader, &selBeg, &selEnd)) return;
+
+    for (uintptr_t slot = selBeg; slot < selEnd; slot += sizeof(uintptr_t)) {
+        uintptr_t ptr = 0u;
+        if (!SafeReadPod((const void*)slot, &ptr)) {
+            (void)SafeWritePod((void*)(selHeader + sizeof(uintptr_t)), selBeg);
+            return;
+        }
+        size_t matchIdx = count;
+        for (size_t i = 0; i < count; ++i) {
+            if (oldSpans[i].beg != 0u && ptr >= oldSpans[i].beg && ptr < oldSpans[i].end) {
+                matchIdx = i;
+                break;
+            }
+        }
+        if (matchIdx >= count || ((ptr - oldSpans[matchIdx].beg) % C3D_FOREST_INST_STRIDE) != 0u) {
+            (void)SafeWritePod((void*)(selHeader + sizeof(uintptr_t)), selBeg);
+            return;
+        }
+        const uintptr_t t = typesBeg + matchIdx * C3D_FOREST_TYPE_STRIDE;
+        uintptr_t newBeg = 0u;
+        uintptr_t newEnd = 0u;
+        if (!SafeReadPod((const void*)(t + C3D_FOREST_INST_BEGIN_OFF), &newBeg) ||
+            !SafeReadPod((const void*)(t + C3D_FOREST_INST_END_OFF), &newEnd) ||
+            !IsValidMovedForestInstSpan(oldSpans[matchIdx].beg, oldSpans[matchIdx].end, newBeg, newEnd)) {
+            (void)SafeWritePod((void*)(selHeader + sizeof(uintptr_t)), selBeg);
+            return;
+        }
+        if (newBeg != oldSpans[matchIdx].beg) {
+            const uintptr_t rebased = newBeg + (ptr - oldSpans[matchIdx].beg);
+            if (!SafeWritePod((void*)slot, rebased)) {
+                (void)SafeWritePod((void*)(selHeader + sizeof(uintptr_t)), selBeg);
+                return;
+            }
+        }
+    }
+}
+
+static void RebaseForestPtrCachesAfterAdd(uintptr_t forest, uintptr_t snapTypesBeg, size_t snapCount,
+                                          const ForestTypeInstSpan oldSpans[kMaxForestTypes])
+{
+    if (!forest || !snapTypesBeg || snapCount == 0u) return;
+    uintptr_t curBeg = 0u;
+    uintptr_t curEnd = 0u;
+    if (!SafeReadPod((const void*)(forest + C3D_FOREST_TYPES_BEGIN_OFF), &curBeg) ||
+        !SafeReadPod((const void*)(forest + C3D_FOREST_TYPES_END_OFF), &curEnd) ||
+        curBeg != snapTypesBeg || curEnd <= curBeg ||
+        ((curEnd - curBeg) % C3D_FOREST_TYPE_STRIDE) != 0u ||
+        static_cast<size_t>((curEnd - curBeg) / C3D_FOREST_TYPE_STRIDE) < snapCount) {
+        return;
+    }
+
+    bool anyMoved = false;
+    for (size_t i = 0; i < snapCount; ++i) {
+        if (oldSpans[i].beg == 0u || oldSpans[i].end <= oldSpans[i].beg) continue;
+        const uintptr_t t = curBeg + i * C3D_FOREST_TYPE_STRIDE;
+        uintptr_t newBeg = 0u;
+        uintptr_t newEnd = 0u;
+        (void)SafeReadPod((const void*)(t + C3D_FOREST_INST_BEGIN_OFF), &newBeg);
+        (void)SafeReadPod((const void*)(t + C3D_FOREST_INST_END_OFF), &newEnd);
+        if (newBeg == oldSpans[i].beg) continue;
+
+        anyMoved = true;
+        RebaseOneForestTypePtrVec(t + C3D_FOREST_VIS_HIGH_BEGIN_OFF, oldSpans[i].beg, oldSpans[i].end, newBeg, newEnd);
+        RebaseOneForestTypePtrVec(t + C3D_FOREST_VIS_SHADOW_BEGIN_OFF, oldSpans[i].beg, oldSpans[i].end, newBeg, newEnd);
+    }
+    if (anyMoved) {
+        RebaseForestSelectedPtrVec(forest, curBeg, snapCount, oldSpans);
+    }
+}
+
+static void InvokeNativeForestAddBatch(void* forest, ForestAddFn add, const QueuedSapling* q, size_t n)
+{
+    if (!forest || !add || !q || n == 0u) return;
     __try {
-        __int64 engine = *(__int64*)(g_exeBase + SAPLING_ENGINE_RVA);
-        void* forest = engine ? *(void**)(engine + SAPLING_ENGINE_FOREST) : nullptr;
-        ForestAddFn add = *(ForestAddFn*)(g_exeBase + SAPLING_ADD_IMPORT);
-        if (!forest || !add) return;
         for (size_t i = 0; i < n; i++) {
             QueuedSapling copy = q[i]; // the engine takes a writable name
             add(forest, copy.position, copy.name);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+}
+
+static void AddToForest(const QueuedSapling* q, size_t n)
+{
+    if (!q || n == 0) return;
+    const uintptr_t forest = ResolveSaplingForestPtr();
+    ForestTypeInstSpan oldSpans[kMaxForestTypes] = {};
+    uintptr_t snapTypesBeg = 0u;
+    const size_t snapCount = forest ? SnapshotForestTypeSpans(forest, &snapTypesBeg, oldSpans) : 0u;
+
+    if (g_testForestAddFn != nullptr) {
+        for (size_t i = 0; i < n; ++i) {
+            QueuedSapling copy = q[i];
+            (void)g_testForestAddFn(reinterpret_cast<void*>(forest), copy.position, copy.name);
+        }
+        RebaseForestPtrCachesAfterAdd(forest, snapTypesBeg, snapCount, oldSpans);
+        return;
+    }
+    if (!g_exeBase || !forest) return;
+    ForestAddFn add = nullptr;
+    if (!SafeReadPod(g_exeBase + SAPLING_ADD_IMPORT, &add) || !add) return;
+    InvokeNativeForestAddBatch(reinterpret_cast<void*>(forest), add, q, n);
+    RebaseForestPtrCachesAfterAdd(forest, snapTypesBeg, snapCount, oldSpans);
 }
 
 // 2f8e70..2f8ed5 without the forest add: entries whose timer is 0.0 start.
@@ -3046,6 +3227,168 @@ void SimPatches_SetDemolishDrainOverridesForTest(void (*pushFn)(void*, const voi
     g_testDemolishRefreshOverride = refreshFn;
 }
 
+// ---------------------------------------------------------------------------
+// Citizen Visual Mesh Placement & Work-Shift Speed Determinism ([cit + 0x670])
+// ---------------------------------------------------------------------------
+
+static const unsigned char kCitSet3dModelAnimExpect[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57
+};
+static const unsigned char kCitPlaceBldMeshExpect[17] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x55,
+    0x56, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA9
+};
+static const unsigned char kCitPlaceSiteMeshExpect[15] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48,
+    0x89, 0x70, 0x18, 0x55, 0x57, 0x41, 0x54
+};
+static const unsigned char kCitWorkShiftSpeedExpect[14] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0xF3, 0x0F,
+    0x10, 0x4A, 0x70, 0x48, 0x8B, 0xDA
+};
+
+typedef void (__fastcall* CitSet3dModelAnimFn)(void* world, BYTE* cit, int animGroup);
+typedef void (__fastcall* CitPlaceBldMeshFn)(void* world, BYTE* cit, void* bld, int slotIdx, unsigned char forceReposition);
+typedef void (__fastcall* CitPlaceSiteMeshFn)(void* world, BYTE* cit);
+typedef float (__fastcall* CitWorkShiftSpeedFn)(void* world, BYTE* cit);
+
+static CitSet3dModelAnimFn o_citizenSet3dModelAnim = nullptr;
+static CitPlaceBldMeshFn  o_citizenPlaceBldMesh  = nullptr;
+static CitPlaceSiteMeshFn o_citizenPlaceSiteMesh = nullptr;
+static CitWorkShiftSpeedFn o_citizenWorkShiftSpeed = nullptr;
+
+static inline uint64_t CitizenShiftSplitMix64(uint64_t x)
+{
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+float SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+    int32_t firstNameId, int32_t surnameId, int32_t variantId,
+    uint32_t personalRandBits, int32_t foreignNationId, uint64_t sessionSeed)
+{
+    const uint64_t packedIds = static_cast<uint64_t>(static_cast<uint32_t>(firstNameId)) |
+                               (static_cast<uint64_t>(static_cast<uint32_t>(surnameId)) << 32);
+    const uint64_t packedVar = static_cast<uint64_t>(static_cast<uint32_t>(variantId)) |
+                               (static_cast<uint64_t>(personalRandBits) << 32);
+    uint64_t h = CitizenShiftSplitMix64(sessionSeed ^ 0x517CC1B727220A95ULL);
+    h = CitizenShiftSplitMix64(h ^ packedIds);
+    h = CitizenShiftSplitMix64(h ^ packedVar);
+    h = CitizenShiftSplitMix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(foreignNationId)));
+    const uint32_t frac24 = static_cast<uint32_t>(h >> 40);
+    float mul = 0.8f + (static_cast<float>(frac24) * (0.4f / 16777216.0f));
+    if (!(mul >= 0.8f)) mul = 0.8f;
+    if (mul > 1.2f) mul = 1.2f;
+    return mul;
+}
+
+bool SimPatches_ApplyDeterministicCitizenShiftSpeedMul(unsigned char* cit, uint64_t sessionSeed)
+{
+    if (!cit || !IsPointerLikeX64(reinterpret_cast<uintptr_t>(cit))) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        int32_t firstId = 0;
+        int32_t surnameId = 0;
+        int32_t variantId = 0;
+        uint32_t personalRandBits = 0u;
+        int32_t foreignId = 0;
+        memcpy(&firstId, cit + CIT_FIRST_NAME_ID_OFFSET, sizeof(firstId));
+        memcpy(&surnameId, cit + CIT_SURNAME_ID_OFFSET, sizeof(surnameId));
+        memcpy(&variantId, cit + CIT_VARIANT_ID_OFFSET, sizeof(variantId));
+        memcpy(&personalRandBits, cit + CIT_PERSONAL_RAND_OFFSET, sizeof(personalRandBits));
+        memcpy(&foreignId, cit + CIT_FOREIGN_NATION_OFFSET, sizeof(foreignId));
+        const float mul = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+            firstId, surnameId, variantId, personalRandBits, foreignId, sessionSeed);
+        memcpy(cit + CIT_WORK_SPEED_MUL_OFFSET, &mul, sizeof(mul));
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+template <typename Fn>
+static inline void RunCitizenVisualPlacementIsolated(BYTE* cit, Fn&& fn)
+{
+    {
+        Determinism_PrivateScope privRng(true);
+        fn();
+    }
+    (void)SimPatches_ApplyDeterministicCitizenShiftSpeedMul(cit, Determinism_GetSeed());
+}
+
+static void __fastcall HookedCitizenSet3dModelAnim(void* world, BYTE* cit, int animGroup)
+{
+    if (!o_citizenSet3dModelAnim) return;
+    if (!Determinism_IsActive()) {
+        o_citizenSet3dModelAnim(world, cit, animGroup);
+        return;
+    }
+    RunCitizenVisualPlacementIsolated(cit, [&]() {
+        o_citizenSet3dModelAnim(world, cit, animGroup);
+    });
+}
+
+static void __fastcall HookedCitizenPlaceBldMesh(void* world, BYTE* cit, void* bld,
+                                                 int slotIdx, unsigned char forceReposition)
+{
+    if (!o_citizenPlaceBldMesh) return;
+    if (!Determinism_IsActive()) {
+        o_citizenPlaceBldMesh(world, cit, bld, slotIdx, forceReposition);
+        return;
+    }
+    RunCitizenVisualPlacementIsolated(cit, [&]() {
+        o_citizenPlaceBldMesh(world, cit, bld, slotIdx, forceReposition);
+    });
+}
+
+static void __fastcall HookedCitizenPlaceSiteMesh(void* world, BYTE* cit)
+{
+    if (!o_citizenPlaceSiteMesh) return;
+    if (!Determinism_IsActive()) {
+        o_citizenPlaceSiteMesh(world, cit);
+        return;
+    }
+    RunCitizenVisualPlacementIsolated(cit, [&]() {
+        o_citizenPlaceSiteMesh(world, cit);
+    });
+}
+
+static float __fastcall HookedCitizenWorkShiftSpeed(void* world, BYTE* cit)
+{
+    if (Determinism_IsActive()) {
+        (void)SimPatches_ApplyDeterministicCitizenShiftSpeedMul(cit, Determinism_GetSeed());
+    }
+    return o_citizenWorkShiftSpeed ? o_citizenWorkShiftSpeed(world, cit) : 0.0f;
+}
+
+void SimPatches_RunCitizenVisualPlacementForTest(
+    unsigned char* cit, void (*mockVisualBody)(unsigned char* cit, void* ctx), void* ctx)
+{
+    if (!Determinism_IsActive()) {
+        if (mockVisualBody) mockVisualBody(cit, ctx);
+        return;
+    }
+    RunCitizenVisualPlacementIsolated(cit, [&]() {
+        if (mockVisualBody) mockVisualBody(cit, ctx);
+    });
+}
+
+float SimPatches_RunCitizenWorkShiftSpeedForTest(
+    void* world, unsigned char* cit, float (*mockOrigSpeedFn)(void* world, unsigned char* cit))
+{
+    CitWorkShiftSpeedFn prev = o_citizenWorkShiftSpeed;
+    o_citizenWorkShiftSpeed = mockOrigSpeedFn;
+    const float result = HookedCitizenWorkShiftSpeed(world, cit);
+    o_citizenWorkShiftSpeed = prev;
+    return result;
+}
+
 void SimPatches_TestBuildVehicleWaypoints(void* vehicle, unsigned char a2)
 {
     // Native SOVIET64.exe 0x683240 early-exits at 0x6832EB when veh[0x67D] != 0 && veh[0xD39] != 0.
@@ -3076,6 +3419,20 @@ bool SimPatches_Install()
     InstallInlineHook(g_exeBase + FN_DRAIN_CITY_DELETE_QUEUE_RVA, (void*)&HookedDrainCityDeleteQueue,
                       (void**)&o_drainCityDeleteQueue, kDrainCityDeleteExpect,
                       sizeof(kDrainCityDeleteExpect), "republicmp drain_city_delete_queue");
+    bool okCitAnim = InstallInlineHook(g_exeBase + RVA_CITIZEN_SET_3D_MODEL_ANIM, (void*)&HookedCitizenSet3dModelAnim,
+                                       (void**)&o_citizenSet3dModelAnim, kCitSet3dModelAnimExpect,
+                                       sizeof(kCitSet3dModelAnimExpect), "republicmp citizen_3d_model_anim");
+    bool okCitBld = InstallInlineHook(g_exeBase + RVA_CITIZEN_PLACE_BLD_MESH, (void*)&HookedCitizenPlaceBldMesh,
+                                      (void**)&o_citizenPlaceBldMesh, kCitPlaceBldMeshExpect,
+                                      sizeof(kCitPlaceBldMeshExpect), "republicmp citizen_place_bld_mesh");
+    bool okCitSite = InstallInlineHook(g_exeBase + RVA_CITIZEN_PLACE_SITE_MESH, (void*)&HookedCitizenPlaceSiteMesh,
+                                       (void**)&o_citizenPlaceSiteMesh, kCitPlaceSiteMeshExpect,
+                                       sizeof(kCitPlaceSiteMeshExpect), "republicmp citizen_place_site_mesh");
+    bool okCitShift = InstallInlineHook(g_exeBase + RVA_CITIZEN_WORK_SHIFT_SPEED, (void*)&HookedCitizenWorkShiftSpeed,
+                                        (void**)&o_citizenWorkShiftSpeed, kCitWorkShiftSpeedExpect,
+                                        sizeof(kCitWorkShiftSpeedExpect), "republicmp citizen_work_shift_speed");
+    Logf("republicmp  SIM_PATCHES: citizen shift-speed & visual mesh hooks (anim=%d bld=%d site=%d shift=%d)",
+         okCitAnim ? 1 : 0, okCitBld ? 1 : 0, okCitSite ? 1 : 0, okCitShift ? 1 : 0);
 
     bool sitesOk = memcmp(g_exeBase + GETNODE_SITE, kGetNodeOriginal, 6) == 0 &&
                    memcmp(g_exeBase + SAPLING_RENDER_CALL, kSaplingRenderOriginal, 5) == 0 &&

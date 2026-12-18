@@ -3025,6 +3025,7 @@ void Determinism_Restart()
     CoopPluginSync_NotifySessionReset(static_cast<uint64_t>(g_seed), isCoop, TwoStates_GetMode());
 }
 unsigned long long Determinism_StepCount() { return g_stepCount; }
+unsigned long long Determinism_GetSeed() { return g_seed; }
 
 void Determinism_SetSeedForTest(unsigned long long seed)
 {

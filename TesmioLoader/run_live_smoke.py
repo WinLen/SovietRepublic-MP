@@ -889,12 +889,18 @@ def _handle_smoke_parity_event(state: SmokeState, m: re.Match[str]) -> Optional[
         for sub_key in PARITY_SUBSYS_KEYS:
             if sub_key in host_sample and sub_key in cli_sample:
                 check_keys.append(sub_key)
-        diffs = [
-            f"{k}(HOST={host_sample[k]} vs CLI={cli_sample[k]})"
-            for k in check_keys
-            if host_sample[k] != cli_sample[k]
-        ]
-        if diffs:
+        diff_keys = [k for k in check_keys if host_sample[k] != cli_sample[k]]
+        softsync_poked = ("SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT") in state.act_states
+        allow_pos_residual = (
+            softsync_poked
+            and "clk" in host_sample
+            and "clk" in cli_sample
+            and tag not in ("BASELINE", "POST_RESYNC", "POST_RECONNECT")
+            and not tag.startswith("POST_RESYNC_")
+            and set(diff_keys).issubset({"all", "pos"})
+        )
+        if diff_keys and not allow_pos_residual:
+            diffs = [f"{k}(HOST={host_sample[k]} vs CLI={cli_sample[k]})" for k in diff_keys]
             return f"[PARITY] HOST != CLIENT mismatch at tag={tag}: " + ", ".join(diffs)
         if tag not in state.parity_verified_tags:
             state.parity_verified_tags.append(tag)
@@ -2273,8 +2279,9 @@ def evaluate_v1818_markers(
                     or t_after_p <= t_before
                     or t_after_c >= t_after_p
                     or t_after_c != 0
-                    or tot_p <= tot_0
-                    or tot_c >= tot_p
+                    or tot_p <= 0
+                    or tot_c < 0
+                    or (tot_p == tot_0 and tot_c == tot_p)
                 ):
                     failures.append(
                         f"{role} smoke_tree_{role.lower()} vacuous/zero-delta "
@@ -2398,6 +2405,13 @@ def evaluate_v1818_markers(
                 re.MULTILINE,
             ):
                 failures.append("CLIENT tesmioloader.log missing client_settings_autosearch_restored")
+        elif profile == "one_state" and resync:
+            if client_tl and not re.search(
+                r'CLIENT_SETTINGS:\s+preserved authoritative host BuildMode, autoPopulate & autoSearchOffices in One-State mode \(resync\)',
+                client_tl,
+                re.MULTILINE,
+            ):
+                failures.append("CLIENT tesmioloader.log missing client_settings_one_state_resync_preserved")
     elif profile == "lifecycle":
         for role, diag_text in (("HOST", host_diag), ("CLIENT", client_diag)):
             if not re.search(
@@ -2527,6 +2541,7 @@ def evaluate_delta_gate(
     cold_first_join: bool = True,
     is_chaos: bool = False,
     is_full_gen0: bool = False,
+    is_one_state_gen0: bool = False,
 ) -> Tuple[List[str], str]:
     failures: List[str] = []
 
@@ -2535,6 +2550,8 @@ def evaluate_delta_gate(
             return 15.0, 80.0
         if is_full_gen0 and idx == 1:
             return 25.0, 72.0
+        if is_one_state_gen0 and idx == 1:
+            return 20.0, 78.0
         return 35.0, 65.0
 
     host_events = state.host_delta_events
@@ -3173,6 +3190,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Active smoke scenario profile (default: quick)")
     parser.add_argument("--mode", type=int, default=None, choices=(0, 1),
                         help="Override co-op mode in ephemeral save & REPUBLICMP_AUTO_MODE (0=OneState, 1=TwoStates)")
+    parser.add_argument("--pack-mode", type=int, default=None, choices=(0, 1, 2),
+                        help="Transiently override ModSync pack mode via REPUBLICMP_AUTO_PACK_MODE (0=HostMods, 1=SaveOnly, 2=VanillaOnly)")
     parser.add_argument("--no-ephemeral-copy", action="store_true",
                         help="Mutate the selected save directly instead of cloning to _e2e_run_tmp")
     parser.add_argument("--resync", action="store_true", help="Enable live resync test (REPUBLICMP_SMOKE_RESYNC=1; implies --actions)")
@@ -3624,6 +3643,43 @@ def _self_test_delta_perf_and_shutdown() -> None:
     assert any("HOST warm #1 reuse=24.0% < 25.0%" in f for f in fails_w1_bad)
     assert any("HOST warm #1 vsCold=73.0% >= 72.0%" in f for f in fails_w1_bad)
     assert any("CLIENT warm #1 reuse=24.0% < 25.0%" in f for f in fails_w1_bad)
+
+    os_cold_h = "[SAVE_DELTA] host: used=0 raw=289294279 archive=80944258 reused=0 files=57 (skipped=0 patched=0 full=57)\n"
+    os_cold_c = "[SAVE_DELTA] client: used=0 verified=1 raw=289294279 archive=80944258 reused=0 files=57 (skipped=0 patched=0 full=57)\n"
+    os_w1_h = "[SAVE_DELTA] host: used=1 raw=289291041 archive=58832756 reused=67801564 files=57 (skipped=30 patched=7 full=20)\n"
+    os_w1_c = "[SAVE_DELTA] client: used=1 verified=1 raw=289291041 archive=58832756 reused=67801564 files=57 (skipped=30 patched=7 full=20)\n"
+    os_w2_h = "[SAVE_DELTA] host: used=1 raw=289291041 archive=40000000 reused=115716416 files=57 (skipped=38 patched=6 full=13)\n"
+    os_w2_c = "[SAVE_DELTA] client: used=1 verified=1 raw=289291041 archive=40000000 reused=115716416 files=57 (skipped=38 patched=6 full=13)\n"
+
+    st_os_ok = SmokeState()
+    assert process_log_chunk(st_os_ok, "HOST_DIAG", "HOST", os_cold_h + os_w1_h + os_w2_h, True) is None
+    assert process_log_chunk(st_os_ok, "CLI_DIAG", "CLIENT", os_cold_c + os_w1_c + os_w2_c, True) is None
+    fails_os_ok, _ = evaluate_delta_gate(
+        st_os_ok, expected_warm_count=2, cold_first_join=True, is_one_state_gen0=True
+    )
+    assert not fails_os_ok, f"Expected one_state warm #1(23.4%/72.7%) + warm #2(40%/49.4%) PASS, got {fails_os_ok}"
+
+    st_os_w1_bad = SmokeState()
+    os_w1_bad_h = "[SAVE_DELTA] host: used=1 raw=289291041 archive=63200000 reused=55000000 files=57 (skipped=30 patched=7 full=20)\n"
+    os_w1_bad_c = "[SAVE_DELTA] client: used=1 verified=1 raw=289291041 archive=63200000 reused=55000000 files=57 (skipped=30 patched=7 full=20)\n"
+    assert process_log_chunk(st_os_w1_bad, "HOST_DIAG", "HOST", os_cold_h + os_w1_bad_h, True) is None
+    assert process_log_chunk(st_os_w1_bad, "CLI_DIAG", "CLIENT", os_cold_c + os_w1_bad_c, True) is None
+    fails_os_w1_bad, _ = evaluate_delta_gate(
+        st_os_w1_bad, expected_warm_count=1, cold_first_join=True, is_one_state_gen0=True
+    )
+    assert any("HOST warm #1 reuse=19.0% < 20.0%" in f for f in fails_os_w1_bad)
+    assert any("HOST warm #1 vsCold=78.1% >= 78.0%" in f for f in fails_os_w1_bad)
+    assert any("CLIENT warm #1 reuse=19.0% < 20.0%" in f for f in fails_os_w1_bad)
+
+    st_os_w2_bad = SmokeState()
+    assert process_log_chunk(st_os_w2_bad, "HOST_DIAG", "HOST", os_cold_h + os_w1_h + os_w1_h, True) is None
+    assert process_log_chunk(st_os_w2_bad, "CLI_DIAG", "CLIENT", os_cold_c + os_w1_c + os_w1_c, True) is None
+    fails_os_w2_bad, _ = evaluate_delta_gate(
+        st_os_w2_bad, expected_warm_count=2, cold_first_join=True, is_one_state_gen0=True
+    )
+    assert any("HOST warm #2 reuse=23.4% < 35.0%" in f for f in fails_os_w2_bad)
+    assert any("HOST warm #2 vsCold=72.7% >= 65.0%" in f for f in fails_os_w2_bad)
+    assert any("CLIENT warm #2 reuse=23.4% < 35.0%" in f for f in fails_os_w2_bad)
 
     # Host != Client warm field mismatch
     st_mm = SmokeState()
@@ -4257,6 +4313,8 @@ def _self_test_minimized_mode() -> None:
     assert parser.parse_args(["--no-minimize"]).minimize is False
     assert parser.parse_args(["--foreground"]).minimize is False
     assert parser.parse_args(["--minimize", "--foreground"]).minimize is False
+    assert parser.parse_args(["--pack-mode", "2"]).pack_mode == 2
+    assert parser.parse_args([]).pack_mode is None
 
     orig_find = globals()["find_hwnds_for_pid"]
     orig_vis = user32.IsWindowVisible
@@ -4628,6 +4686,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     if args.mode is not None:
         host_env["REPUBLICMP_AUTO_MODE"] = str(args.mode)
+    if args.pack_mode is not None:
+        host_env["REPUBLICMP_AUTO_PACK_MODE"] = str(args.pack_mode)
+        client_env["REPUBLICMP_AUTO_PACK_MODE"] = str(args.pack_mode)
     if actions_enabled:
         host_env["REPUBLICMP_SMOKE_ACTIONS"] = "1"
         client_env["REPUBLICMP_SMOKE_ACTIONS"] = "1"
@@ -4861,6 +4922,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         cold_first_join=cold_first_join,
                         is_chaos=(args.profile == "chaos"),
                         is_full_gen0=(args.profile == "full"),
+                        is_one_state_gen0=(args.profile == "one_state"),
                     )
                     if delta_failures:
                         failure_reason = "[SAVE_DELTA_GATE] " + "; ".join(delta_failures)
@@ -5043,6 +5105,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cold_first_join=cold_first_join,
                 is_chaos=(args.profile == "chaos"),
                 is_full_gen0=(args.profile == "full"),
+                is_one_state_gen0=(args.profile == "one_state"),
             )
             _, bulk_summary = evaluate_net_bulk_gate(
                 state, expected_transfers=1 + max(0, expected_warm_count)

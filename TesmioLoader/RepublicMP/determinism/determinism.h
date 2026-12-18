@@ -63,6 +63,7 @@ void Determinism_SetActiveForTest(bool active);
 void Determinism_SetSessionRunningForTest(bool running);
 void Determinism_SetStepCountForTest(unsigned long long stepCount);
 bool Determinism_IsActive();
+unsigned long long Determinism_GetSeed();
 void Determinism_Restart();
 
 // Simulation steps since the layer was last activated (main thread).

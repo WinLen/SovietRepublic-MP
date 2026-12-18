@@ -524,13 +524,6 @@ static bool IsOwnedLiveVehicle(uintptr_t veh, int stateOwner, bool twoStates, in
     return true;
 }
 
-static bool IsVehicleParkedInBuilding(uintptr_t veh)
-{
-    uintptr_t curBld = 0;
-    return SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_CUR_BLD_OFFSET), &curBld) &&
-           IsPointerLikeX64(curBld);
-}
-
 static unsigned long long ResolveCargoStopTargetVehicle(const unsigned char* exeBase, int stateOwner,
                                                         bool twoStates, int preferVehIdx, int* outVehId)
 {
@@ -551,6 +544,7 @@ static unsigned long long ResolveCargoStopTargetVehicle(const unsigned char* exe
     }
     unsigned long long fallbackVeh = 0ULL;
     int fallbackId = 0;
+    int fallbackParkClass = -1;
     for (size_t i = count; i > 0; --i) {
         uintptr_t veh = 0;
         int vehId = 0;
@@ -558,11 +552,13 @@ static unsigned long long ResolveCargoStopTargetVehicle(const unsigned char* exe
             !IsOwnedLiveVehicle(veh, stateOwner, twoStates, &vehId)) {
             continue;
         }
-        if (IsVehicleParkedInBuilding(veh)) {
+        const int parkClass = SmokeProbe_ClassifyVehicleParkingForStops(static_cast<unsigned long long>(veh));
+        if (parkClass == 2) {
             if (outVehId) *outVehId = vehId;
             return static_cast<unsigned long long>(veh);
         }
-        if (!fallbackVeh) {
+        if (parkClass > fallbackParkClass) {
+            fallbackParkClass = parkClass;
             fallbackVeh = static_cast<unsigned long long>(veh);
             fallbackId = vehId;
         }

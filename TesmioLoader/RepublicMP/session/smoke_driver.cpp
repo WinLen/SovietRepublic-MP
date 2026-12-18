@@ -247,6 +247,11 @@ struct SmokeDriverState {
     size_t clientToolcoBytesLen;
     size_t clientToolcoOfficesBefore;
     unsigned char clientToolcoBytes[512];
+    bool actionRulesChecked;
+    bool actionRulesModified;
+    bool actionRulesRestored;
+    int origDemolRule;
+    unsigned char origRealisticByte;
 };
 
 static INIT_ONCE s_envOnce = INIT_ONCE_STATIC_INIT;
@@ -413,13 +418,13 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBlock4 = 555ULL;
         sc.speedPause = 560ULL;
         sc.demolishClean = 590ULL;
-        sc.preResync = 630ULL;
-        sc.liveResync = 655ULL;
+        sc.preResync = 655ULL;
+        sc.liveResync = 685ULL;
         sc.utilHashCheck = 62ULL;
-        sc.pedDragCliPath = 102ULL;
-        sc.pedDragHostSetup = 118ULL;
-        sc.pedDragCliPlace = 122ULL;
-        sc.pedDragHostVerify = 149ULL;
+        sc.pedDragCliPath = 602ULL;
+        sc.pedDragHostSetup = 610ULL;
+        sc.pedDragCliPlace = 614ULL;
+        sc.pedDragHostVerify = 640ULL;
         sc.softSyncCatchup = 59ULL;
         sc.softSyncCatchupRetry = 479ULL;
         sc.softSyncVerifyOffset = 60ULL;
@@ -428,7 +433,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.coResComplete = 315ULL;
         sc.coResB00 = 475ULL;
         sc.demolRulePrep = 535ULL;
-        sc.heldFrameVeh = 375ULL;
+        sc.heldFrameVeh = 432ULL;
         sc.cat6Lshift = 425ULL;
         sc.dlcPowerHigh = 452ULL;
         sc.activeBldScrub = 504ULL;
@@ -866,16 +871,20 @@ static void StepLineCreateDelete(unsigned long long submitTick, unsigned long lo
 }
 
 static void StepSellVehicleHost(unsigned long long submitTick, unsigned long long tick,
-                                int preferVehIdx, SmokeBasicStep* st)
+                                int* ioPreferVehIdx, SmokeBasicStep* st)
 {
     if (submitTick == 0 || st->phase == SMOKE_DONE) return;
     if (st->phase == SMOKE_PENDING && tick >= submitTick) {
         StateSummary sum = {};
         (void)SmokeProbe_ReadSummary(&sum);
         st->beforeA = sum.vehicles;
+        const int preferIdx = ioPreferVehIdx ? *ioPreferVehIdx : -1;
         int chosen = -1;
-        if (GameCalls_SubmitSmokeVehicleAction(1, preferVehIdx, SMOKE_VEH_SELL, &chosen)) {
+        if (GameCalls_SubmitSmokeVehicleAction(1, preferIdx, SMOKE_VEH_SELL, &chosen)) {
             st->phase = SMOKE_SUBMITTED;
+            if (ioPreferVehIdx && *ioPreferVehIdx >= 0 && chosen >= 0 && chosen <= *ioPreferVehIdx) {
+                *ioPreferVehIdx = -1;
+            }
             LogSmokeAct(tick, "VEH_SELL_HOST", "HOST", "SUBMITTED", "sell_road_vehicle");
         } else {
             st->phase = SMOKE_DONE;
@@ -887,6 +896,9 @@ static void StepSellVehicleHost(unsigned long long submitTick, unsigned long lon
         StateSummary sum = {};
         (void)SmokeProbe_ReadSummary(&sum);
         st->phase = SMOKE_DONE;
+        if (sum.vehicles < st->beforeA && ioPreferVehIdx) {
+            *ioPreferVehIdx = -1;
+        }
         char det[48] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "veh=%d->%d", st->beforeA, sum.vehicles);
         LogSmokeAct(tick, "VEH_SELL_HOST", "HOST", (sum.vehicles < st->beforeA) ? "VERIFIED" : "FAILED", det);
@@ -1778,8 +1790,32 @@ static void StepClientToolcoAndAutoSearch(const SmokeSchedule& sc, bool isHost, 
     }
 }
 
+static void StepHostNormalizeSaveRulesForActions(const SmokeSchedule& sc, unsigned long long tick)
+{
+    if ((!sc.isFull && !sc.isOneState) || !s_exeBase) return;
+    if (!s_state.actionRulesChecked && tick >= 58ULL) {
+        s_state.actionRulesChecked = true;
+        int curDemol = 0;
+        unsigned char curReal = 0u;
+        const BYTE* world = s_exeBase + WORLD_RVA;
+        if (SafeReadPod(reinterpret_cast<const int*>(world + 0x5E0u), &curDemol) &&
+            SafeReadPod(world + 0x1450Au, &curReal) &&
+            (curDemol != 0 || curReal != 0u) &&
+            Commands_SubmitSmokeActionModeRules(0, 0u, &s_state.origDemolRule, &s_state.origRealisticByte)) {
+            s_state.actionRulesModified = true;
+        }
+    }
+    if (s_state.actionRulesModified && !s_state.actionRulesRestored &&
+        sc.wantResync && sc.liveResync > 20ULL && tick >= sc.liveResync - 20ULL) {
+        s_state.actionRulesRestored = true;
+        (void)Commands_SubmitSmokeActionModeRules(s_state.origDemolRule, s_state.origRealisticByte,
+                                                  nullptr, nullptr);
+    }
+}
+
 static void TickHostGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates, unsigned long long tick)
 {
+    StepHostNormalizeSaveRulesForActions(sc, tick);
     const float* hostDep = s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr;
     StepBuyVehicle("HOST", "BUY_VEHICLE_HOST", 1, hostDep, sc.buyHost, tick,
                    &s_state.hostVeh, &s_state.lastBoughtHostVeh);
@@ -1787,7 +1823,7 @@ static void TickHostGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates,
     StepAutoReplaceHost(sc.autoReplace, tick, &s_state.autoReplace);
     StepBorderStopHost(sc.borderStop, tick, s_state.lastBoughtHostVeh, &s_state.borderStop);
     StepLineCreateDelete(sc.lineOp, tick, &s_state.lineOp);
-    StepSellVehicleHost(sc.vehSell, tick, s_state.lastBoughtHostVeh, &s_state.vehSell);
+    StepSellVehicleHost(sc.vehSell, tick, &s_state.lastBoughtHostVeh, &s_state.vehSell);
     StepBuildingWorkerSetting(sc.bldSetting, tick, &s_state.bldSetting);
     StepInviteCitizens("HOST", "INVITE_CITIZENS_HOST", 1, sc.inviteHost, tick, &s_state.hostCit);
     if (twoStates) {
@@ -1823,16 +1859,36 @@ static void TickHostGen0ScenariosLocked(const SmokeSchedule& sc, bool twoStates,
     }
 }
 
-static void StepSoftSyncActivePathCatchup(unsigned long long submitTick, unsigned long long retryTick,
+static bool DoesWindowOverlapParityCheckpoint(const SmokeSchedule& sc,
+                                              unsigned long long startTick,
+                                              unsigned long long endTick)
+{
+    const unsigned long long checkpoints[] = {
+        sc.baseline, sc.afterBlock1, sc.afterBlock2, sc.afterBlock3,
+        sc.afterBlock4, sc.afterBurst, sc.wantResync ? sc.preResync : 0ULL
+    };
+    for (size_t i = 0; i < sizeof(checkpoints) / sizeof(checkpoints[0]); ++i) {
+        const unsigned long long cp = checkpoints[i];
+        if (cp > 0ULL && cp >= startTick && cp <= endTick) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void StepSoftSyncActivePathCatchup(const SmokeSchedule& sc,
+                                          unsigned long long submitTick, unsigned long long retryTick,
                                           unsigned long long verifyOffset, unsigned long long tick,
                                           SmokeSoftSyncStep* st)
 {
     if (submitTick == 0ULL || verifyOffset == 0ULL || !st || st->phase == SMOKE_DONE) return;
     if (st->phase == SMOKE_PENDING) {
         if (tick < submitTick) return;
+        const bool overlapsParity = (retryTick > 0ULL) &&
+            DoesWindowOverlapParityCheckpoint(sc, tick, tick + verifyOffset + 4ULL);
         const bool inWindow = (retryTick == 0ULL)
             ? (tick == submitTick)
-            : (((tick + 1ULL) % 60ULL == 0ULL) && tick >= submitTick && tick <= retryTick);
+            : (!overlapsParity && ((tick + 1ULL) % 60ULL == 0ULL) && tick >= submitTick && tick <= retryTick);
         const bool lastChance = (retryTick == 0ULL) || (tick >= retryTick);
         if (!inWindow) {
             if (lastChance) {
@@ -1906,7 +1962,7 @@ static void TickClientGen0ScenariosLocked(const SmokeSchedule& sc, bool twoState
         StepConcurrentResearch("CLIENT", "CONCURRENT_RESEARCH_CLIENT", 2,
                                sc.researchBoth, tick, &s_state.clientResearch);
     }
-    StepSoftSyncActivePathCatchup(sc.softSyncCatchup, sc.softSyncCatchupRetry,
+    StepSoftSyncActivePathCatchup(sc, sc.softSyncCatchup, sc.softSyncCatchupRetry,
                                   sc.softSyncVerifyOffset, tick, &s_state.softSyncStep);
     if (sc.wantResync && sc.preResync > 0 && tick >= sc.preResync) {
         DivergeMidDayTimerBeforeResync(false);
@@ -1916,7 +1972,7 @@ static void TickClientGen0ScenariosLocked(const SmokeSchedule& sc, bool twoState
 static void TickWorldWaveScenariosLocked(const SmokeSchedule& sc, bool isHost, unsigned long long tick)
 {
     if (sc.heldFrameVeh > 0ULL) {
-        SmokeWorld_TickHeldFrameVehCargoStop(&s_state.world, isHost, -1, sc.heldFrameVeh, tick);
+        SmokeWorld_TickHeldFrameVehCargoStop(&s_state.world, isHost, s_state.lastBoughtHostVeh, sc.heldFrameVeh, tick);
     }
     if (sc.cat6Lshift > 0ULL) {
         SmokeWorld_TickCat6LshiftProbe(&s_state.world, isHost, sc.cat6Lshift, tick);

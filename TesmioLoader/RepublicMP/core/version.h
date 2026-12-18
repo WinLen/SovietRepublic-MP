@@ -10,7 +10,7 @@
 #pragma once
 
 #ifndef REPUBLICMP_VERSION
-#define REPUBLICMP_VERSION "1.8.29"
+#define REPUBLICMP_VERSION "1.8.30"
 #endif
 
 #define REPUBLICMP_WIDE2(x) L##x

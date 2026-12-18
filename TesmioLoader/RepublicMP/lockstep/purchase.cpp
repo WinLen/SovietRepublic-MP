@@ -1621,6 +1621,7 @@ static bool TrySubmitSmokePurchaseAtPass(BYTE* world, int stateOwner, bool twoSt
                                          BYTE** bBeg, size_t bCount, BYTE* tBeg, BYTE* const* eligibleTypes,
                                          int typeCount, SlotFn slotOf, double priceRub,
                                          const float* preferredPos, bool allowCustomsFallback,
+                                         bool requireRoadDepot0E,
                                          unsigned* outTypeIdx, char* outScript, size_t outScriptCap,
                                          double* outPriceRub, int* readyBlds, int* roadDepots0E,
                                          int* slotOk, int* customsFail)
@@ -1632,10 +1633,16 @@ static bool TrySubmitSmokePurchaseAtPass(BYTE* world, int stateOwner, bool twoSt
         if (!IsSmokeBuildingReady(depot, allowCustomsFallback, stateOwner, twoStatesActive, preferredPos, &depotId)) {
             continue;
         }
-        ++(*readyBlds);
         BYTE* dt = nullptr;
-        unsigned dc = 0;
-        if (SafeReadPod(depot + BLD_TYPE_OFFSET, &dt) && dt && SafeReadPod(dt + 0x368, &dc) && dc == 0x0Eu) {
+        unsigned dc = 0xFFFFFFFFu;
+        if (!SafeReadPod(depot + BLD_TYPE_OFFSET, &dt) || !dt || !SafeReadPod(dt + 0x368, &dc)) {
+            dc = 0xFFFFFFFFu;
+        }
+        if (requireRoadDepot0E && dc != 0x0Eu) {
+            continue;
+        }
+        ++(*readyBlds);
+        if (dc == 0x0Eu) {
             ++(*roadDepots0E);
         }
 
@@ -1755,20 +1762,26 @@ bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, c
 
     if (preferredPos && TrySubmitSmokePurchaseAtPass(world, stateOwner, twoStatesActive, realistic, bBeg, bCount,
                                                      tBeg, eligibleTypes, typeCount, slotOf, priceRub, preferredPos,
-                                                     false, outTypeIdx, outScript, outScriptCap, outPriceRub,
+                                                     false, false, outTypeIdx, outScript, outScriptCap, outPriceRub,
                                                      &readyBlds, &roadDepots0E, &slotOk, &customsFail)) {
         return true;
     }
     if (TrySubmitSmokePurchaseAtPass(world, stateOwner, twoStatesActive, realistic, bBeg, bCount,
                                      tBeg, eligibleTypes, typeCount, slotOf, priceRub, nullptr,
-                                     false, outTypeIdx, outScript, outScriptCap, outPriceRub,
+                                     false, true, outTypeIdx, outScript, outScriptCap, outPriceRub,
+                                     &readyBlds, &roadDepots0E, &slotOk, &customsFail)) {
+        return true;
+    }
+    if (TrySubmitSmokePurchaseAtPass(world, stateOwner, twoStatesActive, realistic, bBeg, bCount,
+                                     tBeg, eligibleTypes, typeCount, slotOf, priceRub, nullptr,
+                                     false, false, outTypeIdx, outScript, outScriptCap, outPriceRub,
                                      &readyBlds, &roadDepots0E, &slotOk, &customsFail)) {
         return true;
     }
     if (!realistic && !twoStatesActive &&
         TrySubmitSmokePurchaseAtPass(world, stateOwner, false, false, bBeg, bCount,
                                      tBeg, eligibleTypes, typeCount, slotOf, priceRub, nullptr,
-                                     true, outTypeIdx, outScript, outScriptCap, outPriceRub,
+                                     true, false, outTypeIdx, outScript, outScriptCap, outPriceRub,
                                      &readyBlds, &roadDepots0E, &slotOk, &customsFail)) {
         return true;
     }

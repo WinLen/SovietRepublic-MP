@@ -283,6 +283,8 @@ void  Commands_PutAwayUncarriedToolForTest();
 void  Commands_SetRebuildBldStoragesOverrideForTest(void (*fn)(BYTE* world, BYTE* bld));
 bool  Commands_ApplyGameRulesForTest(const void* data, size_t size);
 bool  Commands_SubmitSmokeDemolitionModeRule(int newRuleVal, int* outOldRuleVal);
+bool  Commands_SubmitSmokeActionModeRules(int newDemolRule, unsigned char newRealisticByte,
+                                          int* outOldDemolRule, unsigned char* outOldRealisticByte);
 void  Commands_ArmRemoteWindowSafetyProbe(uintptr_t targetBld, uintptr_t vehPtr);
 bool  Commands_ReadRemoteWindowSafetyResult(int* outTriggered, int* outBldClosed,
                                             int* outVehCleared, int* outLineErased, int* outRestored);

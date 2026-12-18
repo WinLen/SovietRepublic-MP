@@ -2153,9 +2153,17 @@ void ModSync_LoadSettingsFromIni(const char* iniPath)
     if (!iniPath || !iniPath[0]) return;
     LockMods();
     int mode = GetPrivateProfileIntA("mods", "auto_sync_mode", (int)MOD_PACK_HOST_ONLY, iniPath);
+    char envPack[16] = {};
+    DWORD envLen = GetEnvironmentVariableA("REPUBLICMP_AUTO_PACK_MODE", envPack, sizeof(envPack));
+    bool envOverride = false;
+    if (envLen == 1u && envPack[0] >= '0' && envPack[0] <= '2') {
+        mode = envPack[0] - '0';
+        envOverride = true;
+    }
     if (!IsValidPackModeValue(mode)) mode = (int)MOD_PACK_HOST_ONLY;
     g_packMode = (ModPackMode)mode;
-    DiagLog_Printf("MOD_SYNC", "Loaded settings from [%s]: auto_sync_mode=%d", iniPath, (int)g_packMode);
+    DiagLog_Printf("MOD_SYNC", "Loaded settings from [%s]: auto_sync_mode=%d%s",
+                   iniPath, (int)g_packMode, envOverride ? " (env REPUBLICMP_AUTO_PACK_MODE)" : "");
     UnlockMods();
 }
 

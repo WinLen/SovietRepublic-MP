@@ -5039,8 +5039,11 @@ static bool SubTest_V1817_CargoEdgeCasesAndLogs()
     TEST_CHECK(!CargoSettings_ApplyCommand(pktFork.data(), pktFork.size()));
     g_mockExeBuffer[RVA_OPERATOR_NEW] = savedOpNewByte;
 
-    // 6. Smoke submit + read-back roundtrip (BuildingLink & VehicleStop, deep-copied vec[0] safe under ASan)
+    // 6. Smoke submit + read-back roundtrip (BuildingLink & VehicleStop, deep-copied vec[0] safe under ASan),
+    // verifying KIND_LINK writes RECORD_TAIL_190 float thresholds while KIND_STOP preserves stop+0x190 (GoThere marker).
     Commands_SetSession(COMMANDS_HOST);
+    const U64 kGoThereSentinel = reinterpret_cast<U64>(g_mockExeBuffer + 0xA9F770u);
+    *reinterpret_cast<U64*>(stopRecs.data() + 0x190) = kGoThereSentinel;
     TEST_CHECK(CargoSettings_SubmitSmokeBuildingLink((U64)srcFork.data(), (U64)dstWh.data(), true, true, true));
     TEST_CHECK(CargoSettings_SubmitSmokeVehicleStop((U64)veh.data(), 0u, true, true));
     TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
@@ -5049,8 +5052,18 @@ static bool SubTest_V1817_CargoEdgeCasesAndLogs()
     unsigned v0cnt = 0;
     TEST_CHECK(CargoSettings_ReadSmokeHalfState(1, (U64)srcFork.data(), (U64)dstWh.data(), 0u, &flag, &v0cnt));
     TEST_CHECK(flag == 1u && v0cnt == 1u);
+    TEST_CHECK(g_v1817Cargo.lastAllocRec != nullptr &&
+               *reinterpret_cast<U64*>(g_v1817Cargo.lastAllocRec + 0x190) == 0x3F0000003E800000ULL);
     TEST_CHECK(CargoSettings_ReadSmokeHalfState(0, (U64)veh.data(), 0ULL, 0u, &flag, &v0cnt));
     TEST_CHECK(flag == 1u && v0cnt == 1u);
+    TEST_CHECK(*reinterpret_cast<U64*>(stopRecs.data() + 0x190) == kGoThereSentinel);
+
+    TEST_CHECK(CargoSettings_SubmitSmokeVehicleStop((U64)veh.data(), 0u, false, false));
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()));
+    Commands_Boundary(Commands_ApplyEpoch());
+    TEST_CHECK(CargoSettings_ReadSmokeHalfState(0, (U64)veh.data(), 0ULL, 0u, &flag, &v0cnt));
+    TEST_CHECK(flag == 0u && v0cnt == 0u);
+    TEST_CHECK(*reinterpret_cast<U64*>(stopRecs.data() + 0x190) == kGoThereSentinel);
 
     // 7. RunAddStationTool capture + RevertLocalAddedLink (normal & TwoStates block & SEH fault op=revert_link)
     std::vector<BYTE> addedRec(0x198u, 0), addedLink(0x18u, 0);

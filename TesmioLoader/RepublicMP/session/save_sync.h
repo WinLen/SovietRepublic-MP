@@ -261,6 +261,11 @@ void SaveSync_SetTestDlcLists(const char* hostList, const char* clientList);
 void SaveSync_IsolateClientSettingsForTest(const char* destDir, bool rejoin);
 void SaveSync_IsolateClientSettingsForTestEx(const char* destDir, bool rejoin, bool fromHostLostReconnect,
                                              const BYTE* exeBase = nullptr);
+void SaveSync_ApplyPostLoadClientWorldSettingsForTest(unsigned char* exeBase, int twoStatesMode,
+                                                      bool preserveClientUi, const int buildModeWords[4],
+                                                      unsigned char preResyncAutoPopulate,
+                                                      unsigned char preResyncAutoSearchOffices,
+                                                      bool rejoin);
 bool SaveSync_SerializeLiveToolco(const BYTE* exeBase, std::vector<uint8_t>* outBytes, size_t* outTotalOffices = nullptr);
 uint64_t SaveSync_ComputeSaveWorldFingerprint(const char* saveDir);
 bool SaveSync_PersistClientToolcoSnapshot(const BYTE* exeBase, const char* worldDirForFingerprint);

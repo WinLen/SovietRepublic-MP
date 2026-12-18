@@ -84,6 +84,8 @@ static const TsmRoutineSig kRoutines[] = {
 static int g_ready = -1;
 static volatile LONG g_cargoBackRefSehLogs = 0;
 static volatile LONG g_cargoGuardedAtSehLogs = 0;
+static U64 g_lastSubmittedTail190ForTest = 0ULL;
+static int g_lastSubmittedKindForTest = -1;
 
 void CargoSettings_Bind(const TsmHost* host)
 {
@@ -102,6 +104,14 @@ void CargoSettings_ResetReadyForTest(void)
     g_ready = -1;
     InterlockedExchange(&g_cargoBackRefSehLogs, 0);
     InterlockedExchange(&g_cargoGuardedAtSehLogs, 0);
+    g_lastSubmittedTail190ForTest = 0ULL;
+    g_lastSubmittedKindForTest = -1;
+}
+
+unsigned long long CargoSettings_GetLastSubmittedTail190ForTest(int* outKind)
+{
+    if (outKind) *outKind = g_lastSubmittedKindForTest;
+    return g_lastSubmittedTail190ForTest;
 }
 
 bool CargoSettings_CheckReadyForTest(void)
@@ -189,21 +199,26 @@ static bool ReadRecordMeta(int kind, U64 object, unsigned record, BYTE& outActiv
     outTail190 = 0;
     U64 link = 0;
     U64 base = RecordBaseAt(kind, object, record, &link);
-    if (!base || !SafeMemcpyPod(&outTail190, (const void*)(base + RECORD_TAIL_190), 8)) return false;
+    if (!base) return false;
+    U64 rawTail = 0;
+    if (!SafeMemcpyPod(&rawTail, (const void*)(base + RECORD_TAIL_190), 8)) return false;
+    // KIND_STOP uses +0x190 for RECORD_NODE (signal node ptr or g_exeBase+0xA9F770 GoThere marker), never float thresholds.
     if (kind == KIND_LINK) {
         if (!link || !SafeMemcpyPod(&outActive, (const void*)link, 1) || !ReadQ(link + LINK_TARGET_BLD, outTarget))
             return false;
+        outTail190 = rawTail;
     }
     return true;
 }
 
 static void WriteRecordMeta(int kind, U64 object, unsigned record, BYTE active, U64 tail190)
 {
+    if (kind != KIND_LINK) return;
     U64 link = 0;
     U64 base = RecordBaseAt(kind, object, record, &link);
     if (!base) return;
     SafeWritePod<U64>((void*)(base + RECORD_TAIL_190), tail190);
-    if (kind == KIND_LINK && link) {
+    if (link) {
         SafeWritePod<BYTE>((void*)link, active);
         SafeWritePod<BYTE>((void*)(object + 0xD50), 1);
     }
@@ -458,6 +473,8 @@ static void Take(const Watched& s, unsigned record, unsigned half, U64 at, const
              kObjectText[kindIdx], why ? why : "it could not be put back", back ? "nothing is done" : "it stays on this PC");
         return;
     }
+    g_lastSubmittedKindForTest = s.kind;
+    g_lastSubmittedTail190ForTest = nowTail190;
     Commands_Submit(LS_CMD_CARGO_SETTINGS, w.b.data(), w.b.size());
 }
 
@@ -816,6 +833,8 @@ bool CargoSettings_SubmitSmokeBuildingLink(unsigned long long srcBld, unsigned l
                curCount + 1u, curCount, 0u, h, w) != nullptr) {
         return false;
     }
+    g_lastSubmittedKindForTest = KIND_LINK;
+    g_lastSubmittedTail190ForTest = tail190;
     Commands_Submit(LS_CMD_CARGO_SETTINGS, w.b.data(), w.b.size());
     return true;
 }
@@ -834,6 +853,8 @@ bool CargoSettings_SubmitSmokeVehicleStop(unsigned long long veh, unsigned recor
     if (Encode(KIND_STOP, ref, kNoRef, 1u, 0ULL, recCount, recordIdx, 0u, h, w) != nullptr) {
         return false;
     }
+    g_lastSubmittedKindForTest = KIND_STOP;
+    g_lastSubmittedTail190ForTest = 0ULL;
     Commands_Submit(LS_CMD_CARGO_SETTINGS, w.b.data(), w.b.size());
     return true;
 }

@@ -85,6 +85,7 @@ bool Test_V1823_LoadingScreenPostLoadRaceGuard();
 bool Test_V1823_ModSyncWipTextDupAndLoadClear();
 bool Test_V1824_FiveCrashFixes();
 bool Test_V1825_Wave2Part1Fixes();
+bool Test_V1829_Mode0CitizenShiftAndBuildModeSync();
 
 int main()
 {
@@ -294,6 +295,7 @@ int main()
         { "V1828_Step7StartupAndHandoff (24s Join/GNS Budget, Load Heartbeats Sliding Deadline, Single-Port Upgrade/Fallback, Live Step7 UI)", &Test_V1828_Step7StartupAndHandoff },
         { "V1828_TreePlantingAndFoliageSync (TreeBrush Species/Radius/66ms Timer/StepTap, C3D_FOREST SimThread Sync, FoliageGrid 0x60F980, Clearing)", &Test_V1828_TreePlantingAndFoliageSync },
         { "V1828_ClientSteamAchievements ($ProgressIdent Client Wipe Restore, SP/Cheat Isolation, Mode=0 Parity & Mode=1 West/East Entity/Trabi/Space Eval)", &Test_V1828_ClientSteamAchievements },
+        { "V1829_Mode0CitizenShiftAndBuildModeSync (Mode0 BuildMode/AutoSearch Parity, Citizen +0x670 ShiftMul, VisualMesh PrivateRng, PackMode Env)", &Test_V1829_Mode0CitizenShiftAndBuildModeSync },
         { "DllSync_OriginalCodeAndHookChainPermutations (Snapshot RO, RIP Relocator, 6-Arg Chain, 3! SHA-256 Perms, 200x Toggle Fuzz)", &Test_DllSync_OriginalCodeAndHookChainPermutations },
         { "DllSync_RawTextPatchTrackingAndRollback (blackbox_probe VirtualProtect Patch, Disable/Quarantine Rollback, Hook Overlap)", &Test_DllSync_RawTextPatchTrackingAndRollback },
         { "DllSync_CryptoSha256AndEcdsaSignatureSecurity (NIST FIPS 180-4 SHA-256, >128KB Stream, CNG ECDSA P-256 Tamper Matrix)", &Test_DllSync_CryptoSha256AndEcdsaSignatureSecurity },

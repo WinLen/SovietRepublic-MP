@@ -3305,6 +3305,54 @@ static void FinalizeClientStagingAfterLoad(const char* destDir, bool keepSidecar
     }
 }
 
+static void ApplyPostLoadClientWorldSettings(BYTE* exeBase, int twoStatesMode, bool preserveClientUi,
+                                             const BuildMode* preResyncBuildMode,
+                                             BYTE preResyncAutoPopulate,
+                                             BYTE preResyncAutoSearchOffices,
+                                             bool rejoin)
+{
+    if (twoStatesMode != COOP_MODE_TWO_STATES) {
+        // In One-State mode (Mode=0), BuildingSwitches syncs 0xB20..0xB31 and 0xC838 as shared
+        // authoritative settings initialized from the loaded world; never overwrite them on Client.
+        Logf("republicmp  CLIENT_SETTINGS: preserved authoritative host BuildMode, autoPopulate & autoSearchOffices in One-State mode (%s)",
+             preserveClientUi ? (rejoin ? "resync" : "reconnect") : "initial_join");
+        return;
+    }
+    if (preserveClientUi) {
+        if (preResyncBuildMode) {
+            BuildMode_WriteToBase(exeBase, *preResyncBuildMode);
+        }
+        if (exeBase) {
+            (void)SafeWritePod(exeBase + WORLD_RVA + 0xB30u, preResyncAutoPopulate);
+            (void)SafeWritePod(exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, preResyncAutoSearchOffices);
+        }
+        Logf("republicmp  CLIENT_SETTINGS: restored client BuildMode, autoPopulate=%u & autoSearchOffices=%u after %s",
+             static_cast<unsigned>(preResyncAutoPopulate),
+             static_cast<unsigned>(preResyncAutoSearchOffices),
+             rejoin ? "resync" : "reconnect");
+        return;
+    }
+    BuildMode defMode = { 0, 0, 0, 0 };
+    BuildMode_WriteToBase(exeBase, defMode);
+}
+
+void SaveSync_ApplyPostLoadClientWorldSettingsForTest(unsigned char* exeBase, int twoStatesMode,
+                                                      bool preserveClientUi, const int buildModeWords[4],
+                                                      unsigned char preResyncAutoPopulate,
+                                                      unsigned char preResyncAutoSearchOffices,
+                                                      bool rejoin)
+{
+    BuildMode preMode = {};
+    if (buildModeWords) {
+        preMode.rub = buildModeWords[0];
+        preMode.usd = buildModeWords[1];
+        preMode.b00 = buildModeWords[2];
+        preMode.b04 = buildModeWords[3];
+    }
+    ApplyPostLoadClientWorldSettings(exeBase, twoStatesMode, preserveClientUi, &preMode,
+                                     preResyncAutoPopulate, preResyncAutoSearchOffices, rejoin);
+}
+
 static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, const char* destDir,
                                       bool rejoin, bool fromHostLostReconnect = false)
 {
@@ -3317,10 +3365,12 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
     BYTE preResyncAutoSearchOffices = 0;
     if (preserveClientUi) {
         TwoStates_CapturePreResyncCamera();
-        preResyncBuildMode = BuildMode_Read();
-        if (g_exeBase) {
-            (void)SafeReadPod(g_exeBase + WORLD_RVA + 0xB30u, &preResyncAutoPopulate);
-            (void)SafeReadPod(g_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, &preResyncAutoSearchOffices);
+        if (theirs.twoStatesMode == COOP_MODE_TWO_STATES) {
+            preResyncBuildMode = BuildMode_Read();
+            if (g_exeBase) {
+                (void)SafeReadPod(g_exeBase + WORLD_RVA + 0xB30u, &preResyncAutoPopulate);
+                (void)SafeReadPod(g_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, &preResyncAutoSearchOffices);
+            }
         }
     }
 
@@ -3361,20 +3411,9 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
 
     const bool sessionReady = (!g_lockstep || Determinism_SessionRunning());
     if (loadFinished && sessionReady) {
-        if (preserveClientUi) {
-            BuildMode_Write(preResyncBuildMode);
-            if (g_exeBase) {
-                (void)SafeWritePod(g_exeBase + WORLD_RVA + 0xB30u, preResyncAutoPopulate);
-                (void)SafeWritePod(g_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, preResyncAutoSearchOffices);
-            }
-            Logf("republicmp  CLIENT_SETTINGS: restored client BuildMode, autoPopulate=%u & autoSearchOffices=%u after %s",
-                 static_cast<unsigned>(preResyncAutoPopulate),
-                 static_cast<unsigned>(preResyncAutoSearchOffices),
-                 rejoin ? "resync" : "reconnect");
-        } else {
-            BuildMode defMode = { 0, 0, 0, 0 };
-            BuildMode_Write(defMode);
-        }
+        ApplyPostLoadClientWorldSettings(g_exeBase, theirs.twoStatesMode, preserveClientUi,
+                                         &preResyncBuildMode, preResyncAutoPopulate,
+                                         preResyncAutoSearchOffices, rejoin);
     }
 
     FinalizeClientStagingAfterLoad(destDir, loadFinished && sessionReady);
