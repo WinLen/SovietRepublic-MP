@@ -351,7 +351,7 @@ static bool ReadMenuRange(uintptr_t* outBeg, size_t* outCount)
     const uintptr_t end = range[1];
     if (!IsPointerLikeX64(beg) || end <= beg || ((end - beg) % kMenuStride) != 0u) return false;
     const size_t count = static_cast<size_t>((end - beg) / kMenuStride);
-    if (count == 0 || count > 4096u) return false;
+    if (count == 0 || count > MAX_BUILD_MENU_ENTRIES) return false;
     *outBeg = beg;
     *outCount = count;
     return true;
@@ -1423,7 +1423,7 @@ static void InspectFrontlineResourcesTable(const BYTE* world, SmokeFrontlineCata
         return;
     }
     const size_t nRes = static_cast<size_t>((range[1] - range[0]) / WORLD_RESOURCE_STRIDE);
-    if (nRes > 4096u) return;
+    if (nRes > MAX_WORLD_RESOURCE_ENTRIES) return;
     out->totalResources = static_cast<int>(nRes);
     int minIdx = -1;
     bool seen[4] = {};

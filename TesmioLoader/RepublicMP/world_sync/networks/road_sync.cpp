@@ -2,6 +2,7 @@
 // See road_sync.h for the overall design.
 #include "road_sync.h"
 #include "../../lockstep/commands.h"
+#include "../../lockstep/world_refs.h"
 #include "../../transport/network.h"
 #include "../../ui/debug_log.h"
 #include "../local_builds.h" // LocalBuilds_IsToolDragActive, g_origRoadCommit
@@ -4101,7 +4102,7 @@ bool RoadSync_ApplyCommandDemolish(const RoadSyncDemolishMsg& msg)
 #define NODE_BUILDINGS_END_OFFSET 0x78
 #define REFRESH_BUILDING_RVA 0x1AA600    // FUN_140191950(thisPtr, building)
 #define DIR_SCAN_INTERVAL_MS 250
-#define DIR_SCAN_MAX 4096
+#define DIR_SCAN_MAX 65536
 
 typedef void (*RefreshBuildingFn)(__int64 thisPtr, __int64 building);
 
@@ -4564,7 +4565,7 @@ static bool RailBlockValidateSubblocks(__int64 blk, uintptr_t* outSubBeg, size_t
         return false;
     }
     size_t subCount = 0;
-    if (!IsValidPtrVectorBounds(subBeg, subEnd, RAIL_SUBBLOCK_STRIDE, 4096u, &subCount)) return false;
+    if (!IsValidPtrVectorBounds(subBeg, subEnd, RAIL_SUBBLOCK_STRIDE, MAX_RAIL_BLOCK_SUBBLOCKS, &subCount)) return false;
     for (size_t i = 0; i < subCount; ++i) {
         const uintptr_t sub = subBeg + i * RAIL_SUBBLOCK_STRIDE;
         uintptr_t vehBeg = 0, vehEnd = 0;

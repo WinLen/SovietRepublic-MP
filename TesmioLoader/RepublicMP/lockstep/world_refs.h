@@ -11,6 +11,23 @@
 #include <stddef.h>
 #include "tesmio_plugin.h"
 
+// Shared upper-bound constants for mod-heavy Workshop catalogs and rail block subblocks.
+#ifndef MAX_BUILD_MENU_ENTRIES
+#define MAX_BUILD_MENU_ENTRIES      65536u
+#endif
+#ifndef MAX_VEHICLE_TYPE_ENTRIES
+#define MAX_VEHICLE_TYPE_ENTRIES    65536u
+#endif
+#ifndef MAX_WORLD_TAG_ENTRIES
+#define MAX_WORLD_TAG_ENTRIES       65536u
+#endif
+#ifndef MAX_WORLD_RESOURCE_ENTRIES
+#define MAX_WORLD_RESOURCE_ENTRIES  65536u
+#endif
+#ifndef MAX_RAIL_BLOCK_SUBBLOCKS
+#define MAX_RAIL_BLOCK_SUBBLOCKS    65536u
+#endif
+
 void WorldRefs_Bind(const TsmHost* host);
 
 typedef unsigned __int64 U64;

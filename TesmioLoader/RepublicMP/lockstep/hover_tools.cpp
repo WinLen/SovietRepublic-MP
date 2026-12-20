@@ -359,6 +359,11 @@ static const char* Resolve(U64 world, const HoverMsg& m, RawPick& out)
 }
 
 // The tool with the carried hover state, the click and closed menus (no C++ objects: SEH).
+static int PickSlotLogIndex(const PickState& pick, int slot)
+{
+    return pick.refs[slot].tag ? (int)pick.refs[slot].index : -1;
+}
+
 static bool RunReplay(U64 world, const HoverMsg& m, const RawPick& pick, U64 record)
 {
     __try {
@@ -434,9 +439,10 @@ bool HoverTools_ApplyCommand(const void* data, size_t size)
         Counts(network, &nodesAfter, &edgesAfter);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    const int baseSlot = IsRail(m.kind) ? 6 : 0;
     Logf("republicmp  HOVER: %s (%s): %s - edge %d node %d, nodes %u -> %u, edges %u -> %u", kKindText[m.kind], m.name,
-         ok ? "made" : "the tool faulted", m.pick.refs[0].tag ? (int)m.pick.refs[0].index : -1,
-         m.pick.refs[1].tag ? (int)m.pick.refs[1].index : -1, nodes, nodesAfter, edges, edgesAfter);
+         ok ? "made" : "the tool faulted", PickSlotLogIndex(m.pick, baseSlot),
+         PickSlotLogIndex(m.pick, baseSlot + 1), nodes, nodesAfter, edges, edgesAfter);
     return ok;
 }
 

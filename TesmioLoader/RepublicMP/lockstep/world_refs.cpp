@@ -120,7 +120,7 @@ bool Ref_DefPtr(U64 p, unsigned char& tag, unsigned& index)
     if (SafeMemcpyPod(wasteVec, World() + WORLD_WASTE_RESOURCES_OFFSET, sizeof(wasteVec)) &&
         wasteVec[0] && wasteVec[1] >= wasteVec[0] && ((wasteVec[1] - wasteVec[0]) & 7u) == 0) {
         U64 wasteCount = (wasteVec[1] - wasteVec[0]) / 8u;
-        if (wasteCount > 4096u) wasteCount = 4096u;
+        if (wasteCount > MAX_WORLD_RESOURCE_ENTRIES) wasteCount = MAX_WORLD_RESOURCE_ENTRIES;
         for (U64 i = 0; i < wasteCount; ++i) {
             U64 item = 0;
             if (SafeReadPod((const U64*)(wasteVec[0] + i * 8u), &item) && item == p) {
@@ -219,7 +219,7 @@ unsigned char* Ref_FindVehicleTypeByScriptName(unsigned char* world, const char*
         return nullptr;
     }
     size_t count = (size_t)((end - begin) / WORLD_VEHICLE_TYPE_STRIDE);
-    if (count > 4096u) count = 4096u;
+    if (count > MAX_VEHICLE_TYPE_ENTRIES) count = MAX_VEHICLE_TYPE_ENTRIES;
     for (size_t i = 0; i < count; ++i) {
         BYTE* t = begin + i * WORLD_VEHICLE_TYPE_STRIDE;
         char normCand[128] = {};
@@ -411,7 +411,7 @@ U64 Ref_FindBuildMenuRecord(U64 world, int place, const char* name, size_t nameB
     if (!world || !name || !name[0] || nameBytes < 2u) return 0;
     constexpr U64 kMenuOffset = 0xD320u;
     constexpr U64 kMenuStride = 0x2D0u;
-    constexpr U64 kMaxMenuEntries = 4096u;
+    constexpr U64 kMaxMenuEntries = MAX_BUILD_MENU_ENTRIES;
     U64 range[2] = {};
     if (!SafeMemcpyPod(range, (const void*)(world + kMenuOffset), sizeof(range))) return 0;
     const U64 begin = range[0], end = range[1];

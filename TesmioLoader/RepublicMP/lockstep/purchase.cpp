@@ -293,7 +293,7 @@ void Purchase_Bind(const TsmHost* host)
 #define VEHICLES_OFFSET 0x128C8        // world vehicle vector
 #define TYPES_OFFSET 0x128F8           // vehicle types, 0x9f08 each
 #define TYPE_STRIDE 0xA0C8
-#define TYPE_MAX 4096
+#define TYPE_MAX 65536
 #define REALISTIC_OFFSET 0x1450A
 #define FREE_OFFSET 0x5A0
 #define RUBLES_OFFSET 0x5B0
@@ -1092,8 +1092,9 @@ static int FindTagIdFallback(const BYTE* world, const char* tagName)
     if (!beg || end <= beg || !IsPointerLikeX64((uint64_t)(uintptr_t)beg)) return -1;
     const ptrdiff_t bytes = end - beg;
     if ((bytes % WORLD_TAG_ENTRY_STRIDE) != 0) return -1;
-    const int count = (bytes / (ptrdiff_t)WORLD_TAG_ENTRY_STRIDE > 4096)
-        ? 4096
+    const int maxTags = static_cast<int>(MAX_WORLD_TAG_ENTRIES);
+    const int count = (bytes / (ptrdiff_t)WORLD_TAG_ENTRY_STRIDE > maxTags)
+        ? maxTags
         : (int)(bytes / (ptrdiff_t)WORLD_TAG_ENTRY_STRIDE);
     for (int i = 0; i < count; ++i) {
         const char* entry = (const char*)(beg + (size_t)i * WORLD_TAG_ENTRY_STRIDE);

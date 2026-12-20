@@ -141,7 +141,7 @@ static void InitTransientUtilCache(const BYTE* w, TransientUtilCache* outCache)
         return;
     }
     const size_t nRes = (size_t)(diff / WORLD_RESOURCE_STRIDE);
-    if (nRes == 0 || nRes > 4096u) {
+    if (nRes == 0 || nRes > MAX_WORLD_RESOURCE_ENTRIES) {
         memset(outCache, 0, sizeof(*outCache));
         return;
     }
@@ -610,7 +610,7 @@ static void HashVehicleTypeMilestones(BYTE* w, unsigned long long& h)
         uintptr_t diff = (uintptr_t)vtEnd - (uintptr_t)vtBeg;
         if ((diff % WORLD_VEHICLE_TYPE_STRIDE) == 0) {
             size_t nTypes = (size_t)(diff / WORLD_VEHICLE_TYPE_STRIDE);
-            if (nTypes > 4096u) nTypes = 4096u;
+            if (nTypes > MAX_VEHICLE_TYPE_ENTRIES) nTypes = MAX_VEHICLE_TYPE_ENTRIES;
             for (size_t i = 0; i < nTypes; ++i) {
                 const BYTE* t = vtBeg + i * WORLD_VEHICLE_TYPE_STRIDE;
                 int built = *(const int*)(t + VEH_TYPE_BUILT_IN_PROD_OFFSET);
@@ -1728,7 +1728,9 @@ static void LogDesyncMoneyPrices(BYTE* w, unsigned long long tick)
         if (rb && re > rb && IsPointerLikeX64((uint64_t)(uintptr_t)rb) &&
             ((uintptr_t)(re - rb) % WORLD_RESOURCE_STRIDE) == 0) {
             totalRes = (long long)((re - rb) / WORLD_RESOURCE_STRIDE);
-            if (totalRes > 4096) totalRes = 4096;
+            if (totalRes > static_cast<long long>(MAX_WORLD_RESOURCE_ENTRIES)) {
+                totalRes = static_cast<long long>(MAX_WORLD_RESOURCE_ENTRIES);
+            }
             for (long long i = 0; i < totalRes; ++i) {
                 const BYTE* resRec = rb + (size_t)i * WORLD_RESOURCE_STRIDE;
                 constexpr unsigned kWorldResourceUsdPriceOff = 0x58u; // USD price right before +0x5C RUB price

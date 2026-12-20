@@ -3,6 +3,7 @@
 // Crash/RCO Track Builder Fixes, System UI Interception & Buffer Safety (Suites #7, #38-#44).
 
 #include "test_harness.h"
+#include "../lockstep/hover_tools.h"
 #include <limits>
 #include <mutex>
 
@@ -7304,6 +7305,151 @@ static bool SubTest_V1828_ModdedSpeciesMode0Mode1TerritoryAndTreeClearing()
     return true;
 }
 
+static bool SubTest_ModHeavyBuildMenuAndVehicleTypeLookupCaps()
+{
+    ResetMockWorldMemory();
+    WorldRefs_Bind(&g_mockHost);
+    BYTE* world = g_mockExeBuffer + WORLD_THIS_RVA;
+
+    // 1. Build-menu lookup (world + 0xD320, stride 0x2D0) with 5,500 entries (> 4,096):
+    //    - direct place hit for "rail_semaphore" at index 4,250
+    //    - shifted-index fallback scan for "road_sign_snow" at index 4,850
+    //    - safe 0 return when vector count exceeds 65,536
+    constexpr size_t kMenuStride = 0x2D0u;
+    constexpr size_t kMenuCount = 5500u;
+    std::vector<BYTE> menuBuf(kMenuCount * kMenuStride, 0u);
+    for (size_t i = 0; i < kMenuCount; ++i) {
+        _snprintf_s(reinterpret_cast<char*>(menuBuf.data() + i * kMenuStride), 32u, _TRUNCATE,
+                    "mod_bld_item_%zu", i);
+    }
+    BYTE* recRailSem = menuBuf.data() + 4250u * kMenuStride;
+    BYTE* recSnowSign = menuBuf.data() + 4850u * kMenuStride;
+    strncpy_s(reinterpret_cast<char*>(recRailSem), 32u, "rail_semaphore", _TRUNCATE);
+    strncpy_s(reinterpret_cast<char*>(recSnowSign), 32u, "road_sign_snow", _TRUNCATE);
+
+    *reinterpret_cast<BYTE**>(world + 0xD320u) = menuBuf.data();
+    *reinterpret_cast<BYTE**>(world + 0xD328u) = menuBuf.data() + menuBuf.size();
+
+    TEST_CHECK(Ref_FindBuildMenuRecord(reinterpret_cast<U64>(world), 4250, "rail_semaphore", 32u) ==
+               reinterpret_cast<U64>(recRailSem));
+    TEST_CHECK(Ref_FindBuildMenuRecord(reinterpret_cast<U64>(world), 120, "road_sign_snow", 32u) ==
+               reinterpret_cast<U64>(recSnowSign));
+
+    // Vector exceeding 65,536 entries must return 0 safely without scanning out-of-bounds memory
+    *reinterpret_cast<U64*>(world + 0xD328u) =
+        reinterpret_cast<U64>(menuBuf.data()) + 65537ULL * static_cast<U64>(kMenuStride);
+    TEST_CHECK(Ref_FindBuildMenuRecord(reinterpret_cast<U64>(world), 4250, "rail_semaphore", 32u) == 0ULL);
+    *reinterpret_cast<U64*>(world + 0xD320u) = 0ULL;
+    *reinterpret_cast<U64*>(world + 0xD328u) = 0ULL;
+
+    // 2. Ref_FindVehicleTypeByScriptName finding a modded vehicle type at index 4,600 (> 4,096)
+    constexpr size_t kVehTypeCount = 4700u;
+    std::vector<BYTE> vehTypesBuf(kVehTypeCount * WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    BYTE* vtMod4600 = vehTypesBuf.data() + 4600u * WORLD_VEHICLE_TYPE_STRIDE;
+    strncpy_s(reinterpret_cast<char*>(vtMod4600 + VEH_TYPE_SCRIPT_NAME_OFFSET), 64u,
+              "media_soviet\\workshop_wip\\3344556677\\ModLoco_TE3", _TRUNCATE);
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET) = vehTypesBuf.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET + 8u) = vehTypesBuf.data() + vehTypesBuf.size();
+
+    TEST_CHECK(Ref_FindVehicleTypeByScriptName(world, "workshop_wip/3344556677/modloco_te3") == vtMod4600);
+    *reinterpret_cast<U64*>(world + WORLD_VEHICLE_TYPES_OFFSET) = 0ULL;
+    *reinterpret_cast<U64*>(world + WORLD_VEHICLE_TYPES_OFFSET + 8u) = 0ULL;
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+#pragma pack(push, 1)
+struct TestHoverPickRef {
+    unsigned tag, index, check;
+};
+struct TestHoverPickState {
+    unsigned char b658, b668, b6e8, b698;
+    unsigned f678, f6e0, f6e4, f90, f6a8, f688;
+    unsigned nodePoint[3], edgePoint[3], cursor[3], cursor2[3];
+    TestHoverPickRef refs[8];
+};
+struct TestHoverWireMsg {
+    int kind, mode;
+    unsigned char hover;
+    unsigned char pad[3];
+    int record;
+    char name[32];
+    TestHoverPickState pick;
+};
+#pragma pack(pop)
+
+static bool SubTest_HoverToolsRailSignalPickSlotDiagnostics()
+{
+    ResetMockWorldMemory();
+    WorldRefs_Bind(&g_mockHost);
+    HoverTools_Bind(&g_mockHost);
+    HoverTools_ResetReadyForTest();
+
+    BYTE* world = g_mockExeBuffer + WORLD_THIS_RVA;
+
+    // Prime HoverTools_Ready(3) (RAIL_PLACE @ 0x43C5D0), then stub 0x43C5D0 with `ret` (0xC3) for replay
+    static const unsigned char kRailPlaceEntry[16] = {
+        0x48, 0x8b, 0xc4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d
+    };
+    memcpy(g_mockExeBuffer + 0x43C5D0u, kRailPlaceEntry, sizeof(kRailPlaceEntry));
+    TEST_CHECK(HoverTools_Ready(3));
+    g_mockExeBuffer[0x43C5D0u] = 0xC3u;
+
+    // Build menu containing "rail_semaphore" beyond 4,096 (index 4,300)
+    constexpr size_t kMenuStride = 0x2D0u;
+    std::vector<BYTE> menuBuf(4500u * kMenuStride, 0u);
+    strncpy_s(reinterpret_cast<char*>(menuBuf.data() + 4300u * kMenuStride), 32u, "rail_semaphore", _TRUNCATE);
+    *reinterpret_cast<BYTE**>(world + 0xD320u) = menuBuf.data();
+    *reinterpret_cast<BYTE**>(world + 0xD328u) = menuBuf.data() + menuBuf.size();
+
+    // Mock rail network at world + 0xF9A8 with 2 nodes and 3 edges so rail pick slots refs[6]=edge#2, refs[7]=node#1
+    std::vector<BYTE> railNet(0x400u, 0u);
+    std::vector<BYTE> node0(0x40u, 0u), node1(0x40u, 0u);
+    std::vector<BYTE> edge0(0x40u, 0u), edge1(0x40u, 0u), edge2(0x40u, 0u);
+    std::vector<BYTE> ptsBuf(48u, 0u);
+    *reinterpret_cast<float*>(node0.data() + 4u) = 100.0f;
+    *reinterpret_cast<float*>(node0.data() + 12u) = 200.0f;
+    *reinterpret_cast<float*>(node1.data() + 4u) = 140.0f;
+    *reinterpret_cast<float*>(node1.data() + 12u) = 260.0f;
+    *reinterpret_cast<BYTE**>(edge2.data() + 0x08u) = ptsBuf.data();
+    *reinterpret_cast<BYTE**>(edge2.data() + 0x10u) = ptsBuf.data() + ptsBuf.size();
+    *reinterpret_cast<BYTE**>(edge2.data() + 0x20u) = node0.data();
+    *reinterpret_cast<BYTE**>(edge2.data() + 0x28u) = node1.data();
+
+    std::vector<BYTE*> railNodes = { node0.data(), node1.data() };
+    std::vector<BYTE*> railEdges = { edge0.data(), edge1.data(), edge2.data() };
+    WriteMockVectorHeader(railNet.data() + 0x298u, railNodes);
+    WriteMockVectorHeader(railNet.data() + 0x2B0u, railEdges);
+    *reinterpret_cast<BYTE**>(world + 0xF9A8u) = railNet.data();
+
+    const unsigned edgeWords[4] = { 0x45444745u, 0u, 1u, static_cast<unsigned>(ptsBuf.size()) };
+    const unsigned edge2Check = Ref_FnvWords(edgeWords, 4);
+    const unsigned node1Check = Ref_NodeCheck(reinterpret_cast<U64>(node1.data()));
+
+    TestHoverWireMsg msg = {};
+    msg.kind = 3; // RAIL_PLACE
+    msg.mode = 0;
+    msg.hover = 1;
+    msg.record = 4300;
+    strncpy_s(msg.name, "rail_semaphore", _TRUNCATE);
+    const float cur[3] = { 120.0f, 15.0f, 230.0f };
+    memcpy(msg.pick.cursor, cur, 12u);
+    memcpy(msg.pick.cursor2, cur, 12u);
+    // Leave road slots refs[0..1] empty (REF_NONE=0), populate rail slots refs[6]=REF_EDGE(2) #2, refs[7]=REF_NODE(1) #1
+    msg.pick.refs[6] = { 2u, 2u, edge2Check };
+    msg.pick.refs[7] = { 1u, 1u, node1Check };
+
+    ScopedV186LogCapture logCap;
+    TEST_CHECK(HoverTools_ApplyCommand(&msg, sizeof(msg)));
+    TEST_CHECK(g_v186CapturedLog.find("HOVER: rail signal (rail_semaphore): made - edge 2 node 1,") !=
+               std::string::npos);
+
+    HoverTools_ResetReadyForTest();
+    ResetMockWorldMemory();
+    return true;
+}
+
 } // namespace
 
 bool Test_V1828_TreePlantingAndFoliageSync()
@@ -7315,6 +7461,14 @@ bool Test_V1828_TreePlantingAndFoliageSync()
     printf("    [V1828-T2: Workshop Species Vector, Mode=0/Mode=1 Territory, Biome Fallback & Tree/Sapling Clearing] ...\n");
     fflush(stdout);
     if (!SubTest_V1828_ModdedSpeciesMode0Mode1TerritoryAndTreeClearing()) return false;
+
+    printf("    [ModHeavyCaps-T1: 65536 Build Menu (>4096 Direct/Fallback/65537 Reject) & VehicleType ScriptName Lookup] ...\n");
+    fflush(stdout);
+    if (!SubTest_ModHeavyBuildMenuAndVehicleTypeLookupCaps()) return false;
+
+    printf("    [ModHeavyCaps-T2: HoverTools Rail Signal Pick Slot Diagnostics (refs[6]/refs[7])] ...\n");
+    fflush(stdout);
+    if (!SubTest_HoverToolsRailSignalPickSlotDiagnostics()) return false;
 
     return true;
 }
