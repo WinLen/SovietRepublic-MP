@@ -3582,47 +3582,50 @@ static bool FindHostHeldFrameTargetVehicle(int excludeVehIdx, unsigned long long
     unsigned bestStops = 0u;
     float bestPos[3] = {};
 
-    for (size_t i = total; i > 0u; --i) {
-        if (static_cast<int>(i - 1u) == excludeVehIdx) continue;
-        uintptr_t veh = 0;
-        int vehId = 0;
-        uintptr_t vtype = 0;
-        int cat = -1;
-        float pos[3] = {};
-        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(vecRange[0] + (i - 1u) * sizeof(uintptr_t)), &veh) ||
-            !IsPointerLikeX64(veh) ||
-            !SafeReadPod(reinterpret_cast<const int*>(veh + VEH_ID_OFFSET), &vehId) ||
-            !SafeMemcpyPod(pos, reinterpret_cast<const void*>(veh + VEH_POS_OFFSET), sizeof(pos)) ||
-            !isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) {
-            continue;
-        }
-        if (twoStates && TwoStates_GetVehicleOwner(vehId, reinterpret_cast<const BYTE*>(veh)) != 1) {
-            continue;
-        }
-        if (SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_TYPE_PTR_OFFSET), &vtype) &&
-            IsPointerLikeX64(vtype)) {
-            (void)SafeReadPod(reinterpret_cast<const int*>(vtype + VEH_TYPE_CATEGORY_OFFSET), &cat);
-        }
-        unsigned stops = 0u;
-        (void)SmokeProbe_ReadVehicleStopCount(static_cast<unsigned long long>(veh), &stops);
-        uintptr_t curBld = 0;
-        (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_CUR_BLD_OFFSET), &curBld);
-        const int parkClass = SmokeProbe_ClassifyVehicleParkingForStops(static_cast<unsigned long long>(veh));
+    const int maxPasses = (excludeVehIdx >= 0) ? 2 : 1;
+    for (int pass = 0; pass < maxPasses && !bestPtr; ++pass) {
+        for (size_t i = total; i > 0u; --i) {
+            if (pass == 0 && static_cast<int>(i - 1u) == excludeVehIdx) continue;
+            uintptr_t veh = 0;
+            int vehId = 0;
+            uintptr_t vtype = 0;
+            int cat = -1;
+            float pos[3] = {};
+            if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(vecRange[0] + (i - 1u) * sizeof(uintptr_t)), &veh) ||
+                !IsPointerLikeX64(veh) ||
+                !SafeReadPod(reinterpret_cast<const int*>(veh + VEH_ID_OFFSET), &vehId) ||
+                !SafeMemcpyPod(pos, reinterpret_cast<const void*>(veh + VEH_POS_OFFSET), sizeof(pos)) ||
+                !isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2])) {
+                continue;
+            }
+            if (twoStates && TwoStates_GetVehicleOwner(vehId, reinterpret_cast<const BYTE*>(veh)) != 1) {
+                continue;
+            }
+            if (SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_TYPE_PTR_OFFSET), &vtype) &&
+                IsPointerLikeX64(vtype)) {
+                (void)SafeReadPod(reinterpret_cast<const int*>(vtype + VEH_TYPE_CATEGORY_OFFSET), &cat);
+            }
+            unsigned stops = 0u;
+            (void)SmokeProbe_ReadVehicleStopCount(static_cast<unsigned long long>(veh), &stops);
+            uintptr_t curBld = 0;
+            (void)SafeReadPod(reinterpret_cast<const uintptr_t*>(veh + VEH_CUR_BLD_OFFSET), &curBld);
+            const int parkClass = SmokeProbe_ClassifyVehicleParkingForStops(static_cast<unsigned long long>(veh));
 
-        int tier = 1;
-        if (cat == 10 && stops > 0u) tier = 5;
-        else if ((cat == 1 || cat == 2) && parkClass == 2) tier = 4;
-        else if ((cat == 1 || cat == 2) && parkClass == 1 && IsPointerLikeX64(curBld)) tier = 3;
-        else if ((cat == 1 || cat == 2) && parkClass == 1) tier = 2;
+            int tier = 1;
+            if (cat == 10 && stops > 0u) tier = 5;
+            else if ((cat == 1 || cat == 2) && parkClass == 2) tier = 4;
+            else if ((cat == 1 || cat == 2) && parkClass == 1 && IsPointerLikeX64(curBld)) tier = 3;
+            else if ((cat == 1 || cat == 2) && parkClass == 1) tier = 2;
 
-        if (tier > bestTier) {
-            bestTier = tier;
-            bestPtr = static_cast<unsigned long long>(veh);
-            bestId = vehId;
-            bestCat = cat;
-            bestStops = stops;
-            memcpy(bestPos, pos, sizeof(pos));
-            if (tier == 5) break;
+            if (tier > bestTier) {
+                bestTier = tier;
+                bestPtr = static_cast<unsigned long long>(veh);
+                bestId = vehId;
+                bestCat = cat;
+                bestStops = stops;
+                memcpy(bestPos, pos, sizeof(pos));
+                if (tier == 5) break;
+            }
         }
     }
     if (!bestPtr) return false;

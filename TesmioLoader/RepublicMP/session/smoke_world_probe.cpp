@@ -412,7 +412,7 @@ static bool FindResidentialTypeInMenuEx(bool pickSmallest, char* outName, size_t
             continue;
         }
         if (!isfinite(maxFlatsF) || maxFlatsF < minFlats || maxFlatsF > 250.0f) continue;
-        if (!pickSmallest && maxFlatsF >= 14.0f && maxFlatsF < bestFlatsPreferred) {
+        if (!pickSmallest && maxFlatsF >= 36.0f && maxFlatsF < bestFlatsPreferred) {
             bestFlatsPreferred = maxFlatsF;
             strncpy_s(bestNamePreferred, cand, _TRUNCATE);
         }

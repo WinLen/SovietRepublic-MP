@@ -1171,60 +1171,47 @@ static void StepCollisionBurst(bool isHost, bool twoStates, unsigned long long s
                                unsigned long long tick, SmokeBasicStep* hostSt, SmokeBasicStep* clientSt)
 {
     if (submitTick == 0) return;
-    if (isHost && hostSt->phase != SMOKE_DONE) {
-        if (hostSt->phase == SMOKE_PENDING && tick >= submitTick) {
-            StateSummary sum = {};
-            (void)SmokeProbe_ReadSummary(&sum);
-            hostSt->beforeA = sum.citizens;
-            int freeFlats = 0;
-            if (GameCalls_SubmitSmokeInviteCitizens(1, 2u, &freeFlats)) {
-                hostSt->phase = SMOKE_SUBMITTED;
-                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "HOST", "SUBMITTED", "tick_collision_host");
-            } else {
-                hostSt->phase = SMOKE_DONE;
-                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "HOST", "FAILED", "host_burst_submit_failed");
-            }
-        } else if (hostSt->phase == SMOKE_SUBMITTED && tick >= submitTick + 30ULL) {
-            StateSummary sum = {};
-            (void)SmokeProbe_ReadSummary(&sum);
-            hostSt->phase = SMOKE_DONE;
-            char det[64] = {};
-            _snprintf_s(det, sizeof(det), _TRUNCATE, "cit=%d->%d", hostSt->beforeA, sum.citizens);
-            LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "HOST",
-                        (sum.citizens > hostSt->beforeA) ? "VERIFIED" : "FAILED", det);
+    SmokeBasicStep* st = isHost ? hostSt : clientSt;
+    if (!st || st->phase == SMOKE_DONE) return;
+    const char* role = isHost ? "HOST" : "CLIENT";
+    const int owner = (!isHost && twoStates) ? 2 : 1;
+    const float* depotPos = isHost
+        ? (s_state.world.hasHostDepot ? s_state.world.hostDepotPos : nullptr)
+        : (s_state.world.hasClientDepot ? s_state.world.clientDepotPos : nullptr);
+    if (st->phase == SMOKE_PENDING && tick >= submitTick) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        st->beforeA = sum.vehicles;
+        st->beforeB = sum.citizens;
+        int freeFlats = 0;
+        const bool ok1 = Purchase_SubmitSmokeVehicleForOwner(owner, nullptr, nullptr, 0, nullptr, nullptr, 0, depotPos);
+        const bool ok2 = GameCalls_SubmitSmokeInviteCitizens(owner, 2u, &freeFlats);
+        const int mask = (ok1 ? 1 : 0) | (ok2 ? 2 : 0);
+        st->expectedId = mask;
+        if (mask != 0) {
+            st->phase = SMOKE_SUBMITTED;
+            char det[48] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "mask=%d", mask);
+            LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", role, "SUBMITTED", det);
+        } else {
+            st->phase = SMOKE_DONE;
+            LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", role, "FAILED",
+                        isHost ? "host_burst_submit_failed" : "client_burst_submit_failed");
         }
-    } else if (!isHost && clientSt->phase != SMOKE_DONE) {
-        if (clientSt->phase == SMOKE_PENDING && tick >= submitTick) {
-            StateSummary sum = {};
-            (void)SmokeProbe_ReadSummary(&sum);
-            clientSt->beforeA = sum.vehicles;
-            clientSt->beforeB = sum.citizens;
-            int freeFlats = 0;
-            const bool ok1 = Purchase_SubmitSmokeVehicleForOwner(twoStates ? 2 : 1, nullptr, nullptr, 0, nullptr);
-            const bool ok2 = GameCalls_SubmitSmokeInviteCitizens(twoStates ? 2 : 1, 2u, &freeFlats);
-            const int mask = (ok1 ? 1 : 0) | (ok2 ? 2 : 0);
-            clientSt->expectedId = mask;
-            if (mask != 0) {
-                clientSt->phase = SMOKE_SUBMITTED;
-                char det[48] = {};
-                _snprintf_s(det, sizeof(det), _TRUNCATE, "mask=%d", mask);
-                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "CLIENT", "SUBMITTED", det);
-            } else {
-                clientSt->phase = SMOKE_DONE;
-                LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "CLIENT", "FAILED", "client_burst_submit_failed");
-            }
-        } else if (clientSt->phase == SMOKE_SUBMITTED && tick >= submitTick + 30ULL) {
-            StateSummary sum = {};
-            (void)SmokeProbe_ReadSummary(&sum);
-            clientSt->phase = SMOKE_DONE;
-            const bool vehOk = ((clientSt->expectedId & 1) == 0) || (sum.vehicles > clientSt->beforeA);
-            const bool citOk = ((clientSt->expectedId & 2) == 0) || (sum.citizens > clientSt->beforeB);
-            const bool ok = (clientSt->expectedId != 0) && vehOk && citOk;
-            char det[96] = {};
-            _snprintf_s(det, sizeof(det), _TRUNCATE, "veh=%d->%d,cit=%d->%d,mask=%d",
-                        clientSt->beforeA, sum.vehicles, clientSt->beforeB, sum.citizens, clientSt->expectedId);
-            LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+    } else if (st->phase == SMOKE_SUBMITTED && tick >= submitTick + 30ULL) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        st->phase = SMOKE_DONE;
+        const bool vehOk = ((st->expectedId & 1) == 0) || (sum.vehicles > st->beforeA);
+        const bool citOk = ((st->expectedId & 2) == 0) || (sum.citizens > st->beforeB);
+        const bool ok = (st->expectedId != 0) && vehOk && citOk;
+        if (ok && isHost && (st->expectedId & 1) != 0) {
+            (void)GameCalls_SubmitSmokeVehicleAction(1, -1, SMOKE_VEH_SELL, nullptr);
         }
+        char det[96] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "veh=%d->%d,cit=%d->%d,mask=%d",
+                    st->beforeA, sum.vehicles, st->beforeB, sum.citizens, st->expectedId);
+        LogSmokeAct(tick, "SAME_TICK_COLLISION_BURST", role, ok ? "VERIFIED" : "FAILED", det);
     }
 }
 

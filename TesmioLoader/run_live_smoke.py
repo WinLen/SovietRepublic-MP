@@ -2136,8 +2136,8 @@ def evaluate_v1818_markers(
     common_diag_checks = [
         ("sim_patches_install_hooks",
          r'SIM_PATCHES:\s+late hook 1, relays 1 \(stepCalls=40 incl\. 0x32C1DE, render world 0x4A8D15,.*tool stubs 1 \(187 calls incl\. 0x33337A\)'),
-        ("sim_patches_30_applied",
-         r'SIM_PATCHES:\s+30 applied \(.*farm speed gate 0x69BF35, cat6 LShift 0x1EC822\)'),
+        ("sim_patches_31_applied",
+         r'SIM_PATCHES:\s+31 applied \(.*farm speed gate 0x69BF35, cat6 LShift 0x1EC822\)'),
         ("sim_patches_vis_norm",
          r'SIM_PATCHES:\s+normalized building visibility \(count=[1-9]\d*, reset=\d+\)'),
     ]
@@ -3886,7 +3886,7 @@ def _self_test_v1818_gates() -> None:
     # 6. test_v1818_markers_full_pass
     full_host_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "ROAD_SYNC: saved drag guard (dragActive=1, activeMgrs=1, rejectedMgrs=0, primary=PEDESTRIAN)",
@@ -3922,7 +3922,7 @@ def _self_test_v1818_gates() -> None:
     ])
     full_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "SOFT_SYNC: active-path catch-up id=7 dist=72.0m -> step=30.0m (blended=1)",
@@ -3963,13 +3963,13 @@ def _self_test_v1818_gates() -> None:
     ])
     assert evaluate_v1818_markers("full", False, full_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl) == []
 
-    # 6b. UI_MIRROR_LINE_RE filtering blocks spoofed [UI     ] markers (SIM_PATCHES: 30 applied, step7, phase=completed)
+    # 6b. UI_MIRROR_LINE_RE filtering blocks spoofed [UI     ] markers (SIM_PATCHES: 31 applied, step7, phase=completed)
     spoof_host_diag = full_host_diag.replace(
-        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
-        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "[2026-12-07 12:00:00.000] [TID:1] [UI     ] SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
     )
     fails_spoof = evaluate_v1818_markers("full", False, spoof_host_diag, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
-    assert fails_spoof and any("sim_patches_30_applied" in f for f in fails_spoof)
+    assert fails_spoof and any("sim_patches_31_applied" in f for f in fails_spoof)
 
     spoof_step7_host_tl = full_host_tl.replace(
         "republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=1 transport=TCP",
@@ -4183,7 +4183,7 @@ def _self_test_v1818_gates() -> None:
 
     life_cli_diag = "\n".join([
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
-        "SIM_PATCHES: 30 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
+        "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
         "[STATE_HASH] Transient utility filter active (utilSkipped=18, realStorage=124.50, blds=84)",
         "[SMOKE_TOOLCO] role=CLIENT phase=reconnect gen=0 groups=10 offices=0 bytes=41 ok=1",
