@@ -21,6 +21,7 @@ void VehicleSoftSync_Reset();
 // Host: schedules an immediate soft-sync batch on the next tick boundary
 // (called when StateHash comparison notices vehicle logical or position drift).
 void VehicleSoftSync_RequestImmediate();
+bool VehicleSoftSync_ConsumeImmediateRequestedForTest();
 
 // Host, main thread after a simulation tick completes.
 void VehicleSoftSync_HostTick(unsigned long long tick);

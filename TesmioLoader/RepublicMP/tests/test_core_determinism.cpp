@@ -10779,6 +10779,80 @@ static bool SubTest_V1829_CargoStopPreservesRecordNodePtr()
     return true;
 }
 
+static bool SubTest_SegmentSiteVisPatchAndConstructionVisNormalization()
+{
+    ResetMockWorldMemory();
+
+    // 1. Verify SEG_SITE_VIS_PATCH_RVA (0x1562A3, 14B) byte patch registration & exact original/patched bytes.
+    unsigned char segPatchSz = 0u;
+    unsigned char segOrig[32] = {};
+    unsigned char segPatch[32] = {};
+    static const unsigned char kExpectedOrig[14] = {
+        0x0f, 0xb6, 0x88, 0x78, 0x01, 0x00, 0x00, 0x41, 0x88, 0x8a, 0x5a, 0x11, 0x00, 0x00
+    };
+    static const unsigned char kExpectedPatch[14] = {
+        0x41, 0xc6, 0x82, 0x5a, 0x11, 0x00, 0x00, 0x00, 0x8a, 0x88, 0x78, 0x01, 0x00, 0x00
+    };
+    TEST_CHECK(SimPatches_HasBytePatchForTest(SEG_SITE_VIS_PATCH_RVA, &segPatchSz));
+    TEST_CHECK(segPatchSz == 14u);
+    TEST_CHECK(SimPatches_GetBytePatchBytesForTest(SEG_SITE_VIS_PATCH_RVA, segOrig, segPatch, &segPatchSz));
+    TEST_CHECK(memcmp(segOrig, kExpectedOrig, sizeof(kExpectedOrig)) == 0);
+    TEST_CHECK(memcmp(segPatch, kExpectedPatch, sizeof(kExpectedPatch)) == 0);
+
+    // 2. SimPatches_NormalizeWorldAfterLoad normalizes BOTH BUILDINGS_BEGIN_RVA and WORLD_CONSTRUCTIONS_OFFSET.
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> con0(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> con1(BUILDING_STRUCT_BYTES, 0u);
+
+    auto poisonVis = [](BYTE* obj, BYTE vis, float dist) {
+        obj[0x115Au] = vis;
+        *reinterpret_cast<float*>(obj + 0x115Cu) = dist;
+    };
+    auto checkOffCam = [](const BYTE* obj) -> bool {
+        return obj[0x115Au] == 0u &&
+               fabsf(*reinterpret_cast<const float*>(obj + 0x115Cu) - 100000.0f) < 1e-2f;
+    };
+
+    poisonVis(bld.data(), 1u, 14.0f);
+    poisonVis(con0.data(), 1u, 22.5f);
+    poisonVis(con1.data(), 0u, 100000.0f);
+
+    std::vector<BYTE*> bldVec = { bld.data() };
+    std::vector<BYTE*> conVec = { con0.data(), con1.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVec);
+
+    SimPatches_NormalizeWorldAfterLoad(g_mockExeBuffer);
+    TEST_CHECK(checkOffCam(bld.data()));
+    TEST_CHECK(checkOffCam(con0.data()));
+    TEST_CHECK(checkOffCam(con1.data()));
+
+    // 3. SimPatches_TestNormalizeAllBuildingVisibility also normalizes WORLD_CONSTRUCTIONS_OFFSET even when
+    //    WORLD_BUILDINGS_OFFSET is empty, and logs combined count/reset across both containers when non-empty.
+    *reinterpret_cast<BYTE***>(world + WORLD_BUILDINGS_OFFSET) = nullptr;
+    *reinterpret_cast<BYTE***>(world + WORLD_BUILDINGS_OFFSET + 8u) = nullptr;
+    poisonVis(con0.data(), 1u, 18.0f);
+    poisonVis(con1.data(), 1u, 45.0f);
+    SimPatches_TestNormalizeAllBuildingVisibility();
+    TEST_CHECK(checkOffCam(con0.data()));
+    TEST_CHECK(checkOffCam(con1.data()));
+
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+    poisonVis(bld.data(), 1u, 9.0f);
+    poisonVis(con0.data(), 1u, 19.0f);
+    {
+        V1818LogCaptureGuard cap;
+        SimPatches_TestNormalizeAllBuildingVisibility();
+        TEST_CHECK(checkOffCam(bld.data()));
+        TEST_CHECK(checkOffCam(con0.data()));
+        TEST_CHECK(!cap.FindFirst("SIM_PATCHES: normalized building visibility (count=3, reset=2)").empty());
+    }
+
+    ResetMockWorldMemory();
+    return true;
+}
+
 } // namespace
 
 bool Test_V1829_Mode0CitizenShiftAndBuildModeSync()
@@ -10802,6 +10876,10 @@ bool Test_V1829_Mode0CitizenShiftAndBuildModeSync()
     printf("    [V1829-5: CargoSettings KIND_STOP Preserves +0x190 GoThere/Node Pointer] ...\n");
     fflush(stdout);
     if (!SubTest_V1829_CargoStopPreservesRecordNodePtr()) return false;
+
+    printf("    [TrainSync-1: SEG_SITE_VIS_PATCH_RVA (0x1562A3) & WORLD_CONSTRUCTIONS_OFFSET Vis Reset] ...\n");
+    fflush(stdout);
+    if (!SubTest_SegmentSiteVisPatchAndConstructionVisNormalization()) return false;
 
     return true;
 }

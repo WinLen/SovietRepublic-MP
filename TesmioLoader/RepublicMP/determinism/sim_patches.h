@@ -102,6 +102,8 @@ void SimPatches_RunBuildingRenderPassWithSimLockForTest(
     VisibleKept* kept, size_t keptCount, bool enforceOffCameraRestore,
     void (*passBody)(void*), void* ctx);
 bool SimPatches_HasBytePatchForTest(unsigned int rva, unsigned char* outSize = nullptr);
+bool SimPatches_GetBytePatchBytesForTest(unsigned int rva, unsigned char* outOrig,
+                                         unsigned char* outPatch, unsigned char* outSize = nullptr);
 
 void SimPatches_TestC3dSaveOriginalValues(void* material);
 void SimPatches_TestC3dChangeValuesTo(void* material, const float color[4]);

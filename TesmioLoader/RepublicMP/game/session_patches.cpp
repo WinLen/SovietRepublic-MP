@@ -27,9 +27,6 @@ static SessionPatch kPatches[] = {
     { 0x156501, 2, { 0x75, 0x3a }, { 0x66, 0x90 }, "building pass: frame-rate test, building third" },
     // jne +15 -> nop: always restore the timer at the end
     { 0x156EF4, 2, { 0x75, 0x15 }, { 0x66, 0x90 }, "building pass: frame-rate test, timer restore" },
-    // movzx ecx,byte [rax+178] -> xor ecx,ecx; nop5
-    { 0x1562A3, 7, { 0x0f, 0xb6, 0x88, 0x78, 0x01, 0x00, 0x00 }, { 0x31, 0xc9, 0x0f, 0x1f, 0x44, 0x00, 0x00 },
-      "construction site: camera visibility" },
     // Citizen init called from interface code -> nop5
     { 0x4ccf16, 5, { 0xe8, 0xe5, 0x8c, 0x39, 0x00 }, { 0x0f, 0x1f, 0x44, 0x00, 0x00 }, "citizen init: building overlay" },
     { 0x7a1aee, 5, { 0xe8, 0x0d, 0x41, 0x0c, 0x00 }, { 0x0f, 0x1f, 0x44, 0x00, 0x00 }, "citizen init: window 7a169e" },
@@ -235,7 +232,7 @@ static void Apply()
     }
     for (size_t i = 0; i < PATCH_COUNT; i++) Write(kPatches[i], kPatches[i].patch);
     g_applied = true;
-    Logf("republicmp  SESSION_PATCHES: %d applied (frame-rate tests, construction-site camera, citizen init)", (int)PATCH_COUNT);
+    Logf("republicmp  SESSION_PATCHES: %d applied (frame-rate tests, citizen init; segment site +0x115A moved to sim_patches)", (int)PATCH_COUNT);
 }
 
 void SessionPatches_Restore()

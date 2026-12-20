@@ -349,12 +349,12 @@ Write-Host "================================================================" -F
 
 $contractArgs = @("$tesmioDir\verify_binary_contracts.py", "--self-test")
 $repoRoot = Split-Path -Parent $tesmioDir
-$exeCandidates = @(
+$exeCandidates = @(@(
     $env:SOVIET64_EXE,
     "C:\Program Files (x86)\Steam\steamapps\common\SovietRepublic\SOVIET64.exe",
     (Join-Path $repoRoot "local\test-host\SOVIET64.exe"),
     (Join-Path $repoRoot "local\test-client\SOVIET64.exe")
-) | Where-Object { $_ -and (Test-Path $_) }
+) | Where-Object { $_ -and (Test-Path $_) })
 if ($exeCandidates.Count -gt 0) {
     $contractArgs += @("--exe", $exeCandidates[0], "--require-exe")
     Write-Host "[INFO] Found SOVIET64.exe ($($exeCandidates[0])) -> enabling --require-exe." -ForegroundColor Gray

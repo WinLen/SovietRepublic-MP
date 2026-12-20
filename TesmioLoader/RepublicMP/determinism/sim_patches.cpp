@@ -89,6 +89,10 @@ static const DetPatch kPatches[] = {
     { 0x69BF35, 2, { 0x74, 0x27 }, { 0xEB, 0x27 }, "farm vehicle camera-distance speed gate" },
     { 0x1EC822, 2, { 0x74, 0x13 }, { 0xEB, 0x13 }, "building cat 6 (1ec7b0): LShift debug skip" },
     { BLD_INIT_VIS_PATCH_RVA, 21, { 0xc6, 0x80, 0x5a, 0x11, 0x00, 0x00, 0x01, 0x48, 0x8b, 0x45, 0x80, 0xc7, 0x80, 0x5c, 0x11, 0x00, 0x00, 0x00, 0x00, 0x20, 0x41 }, { 0xc6, 0x80, 0x5a, 0x11, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x45, 0x80, 0xc7, 0x80, 0x5c, 0x11, 0x00, 0x00, 0x00, 0x50, 0xc3, 0x47 }, "building create/load (0x2D77C0): off-camera +0x115A/+0x115C init" },
+    { SEG_SITE_VIS_PATCH_RVA, 14,
+      { 0x0f, 0xb6, 0x88, 0x78, 0x01, 0x00, 0x00, 0x41, 0x88, 0x8a, 0x5a, 0x11, 0x00, 0x00 },
+      { 0x41, 0xc6, 0x82, 0x5a, 0x11, 0x00, 0x00, 0x00, 0x8a, 0x88, 0x78, 0x01, 0x00, 0x00 },
+      "building pass: segment construction wrapper off-camera +0x115A" },
 };
 #define PATCH_COUNT (sizeof(kPatches) / sizeof(kPatches[0]))
 
@@ -125,8 +129,9 @@ static void Write(BYTE* at, const unsigned char* bytes, size_t n)
 // the off-camera values on every PC (the patch at 13cea7, by SoylentGreed)
 // but still fills the visible list: the forklift paths' port search reads it
 // and finds no port with it empty. The call `call [GetNode]` (6 bytes) is
-// still relayed (nop + call) and answers the native node. Construction sites
-// take the same branch through game/session_patches (13d963). This PC's view
+// still relayed (nop + call) and answers the native node. Segment construction
+// wrappers take the same off-camera +0x115A=0 invariant via SEG_SITE_VIS_PATCH_RVA
+// (0x1562A3) while preserving cl for world+0x11E78. This PC's view
 // for its tools is the preview scope below; the doors the pass no longer
 // moves are moved and drawn for this PC by held_frame.cpp.
 
@@ -893,14 +898,9 @@ static bool ReadValidatedWorldPtrArray(BYTE* base, unsigned int vecBeginRva, BYT
     return true;
 }
 
-static void NormalizeAllBuildingVisibilityOnBase(BYTE* base, bool logResult)
+static void NormalizeBuildingPtrRangeVisibility(BYTE** begin, BYTE** end, int& scanned, int& resetCount)
 {
-    BYTE** begin = nullptr;
-    BYTE** end = nullptr;
-    if (!ReadValidatedWorldPtrArray(base, BUILDINGS_BEGIN_RVA, &begin, &end)) return;
-
-    int scanned = 0;
-    int resetCount = 0;
+    if (!begin || !end || end <= begin) return;
     DiagLog_BeginSafeSeh();
     __try {
         for (BYTE** it = begin; it < end; ++it) {
@@ -916,6 +916,21 @@ static void NormalizeAllBuildingVisibilityOnBase(BYTE* base, bool logResult)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
+}
+
+static void NormalizeAllBuildingVisibilityOnBase(BYTE* base, bool logResult)
+{
+    if (!base) return;
+    int scanned = 0;
+    int resetCount = 0;
+    BYTE** begin = nullptr;
+    BYTE** end = nullptr;
+    if (ReadValidatedWorldPtrArray(base, BUILDINGS_BEGIN_RVA, &begin, &end)) {
+        NormalizeBuildingPtrRangeVisibility(begin, end, scanned, resetCount);
+    }
+    if (ReadValidatedWorldPtrArray(base, static_cast<unsigned int>(WORLD_RVA + WORLD_CONSTRUCTIONS_OFFSET), &begin, &end)) {
+        NormalizeBuildingPtrRangeVisibility(begin, end, scanned, resetCount);
+    }
     if (logResult && scanned > 0 && H && H->log) {
         Logf("republicmp  SIM_PATCHES: normalized building visibility (count=%d, reset=%d)",
              scanned, resetCount);
@@ -3588,6 +3603,21 @@ bool SimPatches_HasBytePatchForTest(unsigned int rva, unsigned char* outSize)
     for (size_t i = 0; i < PATCH_COUNT; ++i) {
         if (kPatches[i].rva == rva) {
             if (outSize) *outSize = kPatches[i].size;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SimPatches_GetBytePatchBytesForTest(unsigned int rva, unsigned char* outOrig,
+                                         unsigned char* outPatch, unsigned char* outSize)
+{
+    for (size_t i = 0; i < PATCH_COUNT; ++i) {
+        if (kPatches[i].rva == rva) {
+            const unsigned char sz = kPatches[i].size;
+            if (outOrig) memcpy(outOrig, kPatches[i].original, sz);
+            if (outPatch) memcpy(outPatch, kPatches[i].patch, sz);
+            if (outSize) *outSize = sz;
             return true;
         }
     }

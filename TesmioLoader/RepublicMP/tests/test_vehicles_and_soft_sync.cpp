@@ -3701,6 +3701,163 @@ static bool SubTest_RailSplinePositionManagedSoftSync()
     return true;
 }
 
+struct RailSplineBlendCase {
+    uint8_t revDir;
+    float segLen;
+    float curSpline;
+    float cliLocoX;
+    float cliWagonX;
+    float hostLocoX;
+    float hostLocoZ;
+    bool expectBlend;
+    float expectNextSpline;
+    float expectAppliedX;
+};
+
+static bool RunOneRailSplineBlendCase(const RailSplineBlendCase& tc)
+{
+    ResetMockWorldMemory();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> node0(32u, 0u);
+    std::vector<BYTE> node1(32u, 0u);
+    const float p0[3] = { 100.0f, 10.0f, 200.0f };
+    const float p1[3] = { 200.0f, 10.0f, 200.0f };
+    memcpy(node0.data() + 4u, p0, sizeof(p0));
+    memcpy(node1.data() + 4u, p1, sizeof(p1));
+
+    std::vector<BYTE> railSeg(0x140u, 0u);
+    *reinterpret_cast<BYTE**>(railSeg.data() + RAIL_SEG_NODE0_OFFSET) = node0.data();
+    *reinterpret_cast<BYTE**>(railSeg.data() + RAIL_SEG_NODE1_OFFSET) = node1.data();
+    *reinterpret_cast<float*>(railSeg.data() + RAIL_SEG_LENGTH_OFFSET) = tc.segLen;
+
+    std::vector<BYTE> locoType(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    *reinterpret_cast<int32_t*>(locoType.data() + VEH_TYPE_CATEGORY_OFFSET) = 3; // rail locomotive
+
+    std::vector<BYTE> loco(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> wagon(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<unsigned*>(loco.data() + VEH_ID_OFFSET) = 1950u;
+    *reinterpret_cast<unsigned*>(wagon.data() + VEH_ID_OFFSET) = 1951u;
+    *reinterpret_cast<BYTE**>(loco.data() + VEH_TYPE_PTR_OFFSET) = locoType.data();
+    *reinterpret_cast<BYTE**>(wagon.data() + VEH_TYPE_PTR_OFFSET) = locoType.data();
+    loco[VEH_IS_RAIL_FLAG_OFFSET] = 0u;
+    wagon[VEH_IS_RAIL_FLAG_OFFSET] = 0u;
+    *reinterpret_cast<BYTE**>(loco.data() + VEH_RAIL_CUR_SEG_OFFSET) = railSeg.data();
+    *reinterpret_cast<BYTE**>(wagon.data() + VEH_RAIL_CUR_SEG_OFFSET) = railSeg.data();
+    loco[VEH_RAIL_SEG_DIR_OFFSET] = tc.revDir;
+    *reinterpret_cast<float*>(loco.data() + VEH_RAIL_SPLINE_POS_OFFSET) = tc.curSpline;
+    *reinterpret_cast<float*>(wagon.data() + VEH_RAIL_SPLINE_POS_OFFSET) = 25.0f;
+    *reinterpret_cast<float*>(loco.data() + VEH_SPEED_OFFSET) = 18.0f;
+    *reinterpret_cast<float*>(wagon.data() + VEH_SPEED_OFFSET) = 18.0f;
+
+    *reinterpret_cast<BYTE**>(wagon.data() + VEH_PARENT_PTR_OFFSET) = loco.data();
+    std::vector<BYTE*> children = { wagon.data() };
+    WriteMockVectorHeader(loco.data() + VEH_CHILDREN_BEGIN_OFFSET, children);
+
+    // Build Host packet with authoritative locomotive target coordinates
+    InitVssMockVehicleNodes(loco.data(), tc.hostLocoX, 10.0f, tc.hostLocoZ);
+    InitVssMockVehicleNodes(wagon.data(), tc.cliWagonX, 10.0f, 200.0f);
+    std::vector<BYTE*> vehList = { loco.data(), wagon.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+
+    std::vector<BYTE> pkt(8192u, 0u);
+    size_t pktSz = 0u;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+
+    // Restore Client coordinates & spline before applying soft-sync packet
+    InitVssMockVehicleNodes(loco.data(), tc.cliLocoX, 10.0f, 200.0f);
+    InitVssMockVehicleNodes(wagon.data(), tc.cliWagonX, 10.0f, 200.0f);
+    *reinterpret_cast<float*>(loco.data() + VEH_RAIL_SPLINE_POS_OFFSET) = tc.curSpline;
+    *reinterpret_cast<float*>(wagon.data() + VEH_RAIL_SPLINE_POS_OFFSET) = 25.0f;
+
+    TEST_CHECK(VehicleSoftSync_IsRailSplinePositionManaged(loco.data()));
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+
+    VehicleSoftSyncDiagStats st = {};
+    VehicleSoftSync_GetDiagStats(&st);
+    TEST_CHECK(st.posSnapped == 0ULL);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(wagon.data() + VEH_RAIL_SPLINE_POS_OFFSET), 25.0f, 1e-5f);
+
+    if (tc.expectBlend) {
+        TEST_CHECK(st.posBlended == 1ULL);
+        TEST_CHECK(st.vehUpdated >= 1ULL);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(loco.data() + VEH_RAIL_SPLINE_POS_OFFSET),
+                        tc.expectNextSpline, 1e-4f);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(loco.data() + VEH_POS_OFFSET),
+                        tc.cliLocoX + tc.expectAppliedX, 1e-4f);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(wagon.data() + VEH_POS_OFFSET),
+                        tc.cliWagonX + tc.expectAppliedX, 1e-4f);
+    } else {
+        TEST_CHECK(st.posBlended == 0ULL);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(loco.data() + VEH_RAIL_SPLINE_POS_OFFSET),
+                        tc.curSpline, 1e-5f);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(loco.data() + VEH_POS_OFFSET),
+                        tc.cliLocoX, 1e-5f);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(wagon.data() + VEH_POS_OFFSET),
+                        tc.cliWagonX, 1e-5f);
+    }
+    return true;
+}
+
+static bool SubTest_RailSplineInteriorBlendAndVehPosImmediateThrottle()
+{
+    static const RailSplineBlendCase kBlendCases[] = {
+        // 1. Interior revDir == 0 (node0->node1, +X): +10m drift -> damped +5m step on spline, loco, and child wagon
+        { 0u, 100.0f, 40.0f, 140.0f, 124.0f, 150.0f, 200.0f, true,  45.0f, +5.0f },
+        // 2. Interior revDir == 1 (node1->node0, -X): -8m world dx (+8m along travel) -> +4m spline, -4m world X
+        { 1u, 100.0f, 30.0f, 170.0f, 186.0f, 162.0f, 200.0f, true,  34.0f, -4.0f },
+        // 3. Step clamp at 8.0m: +24m drift (< 30m) -> damped 12m clamped to +8m step
+        { 0u, 100.0f, 40.0f, 140.0f, 124.0f, 164.0f, 200.0f, true,  48.0f, +8.0f },
+        // 4. Boundary rejection: curSpline = 1.0f (< 2.0f interior margin) leaves +0x7A4 untouched
+        { 0u, 100.0f,  1.0f, 101.0f,  85.0f, 109.0f, 200.0f, false,  1.0f,  0.0f },
+        // 5. Boundary rejection: curSpline = segLen - 1.0f (99.0f > 98.0f) leaves +0x7A4 untouched
+        { 0u, 100.0f, 99.0f, 199.0f, 183.0f, 191.0f, 200.0f, false, 99.0f,  0.0f },
+        // 6. Off-corridor rejection: >15m lateral offset from (p0, p1) line (Z=218 -> 18m > 15m) rejected
+        { 0u, 100.0f, 40.0f, 140.0f, 124.0f, 152.0f, 218.0f, false, 40.0f,  0.0f },
+    };
+    for (const RailSplineBlendCase& tc : kBlendCases) {
+        if (!RunOneRailSplineBlendCase(tc)) return false;
+    }
+
+    // 7. LockstepNet CompareSummaryPair vehPosDiff-only 180-tick immediate soft-sync throttle
+    VehicleSoftSync_Reset();
+    LockstepNet_ResetCompareForTest();
+    StateSummary hostSum = {}, cliSum = {};
+    hostSum.buildings = cliSum.buildings = 5;
+    hostSum.vehicles = cliSum.vehicles = 4;
+    hostSum.hashVehiclesPos = 0x1111ULL;
+    cliSum.hashVehiclesPos = 0x2222ULL;
+
+    // First vehPosDiff-only tick (60) requests immediate sweep; ticks 120 and 239 are throttled; tick 240 fires.
+    LockstepNet_CompareSummariesForTest(60ULL, hostSum, cliSum);
+    TEST_CHECK(VehicleSoftSync_ConsumeImmediateRequestedForTest());
+    LockstepNet_CompareSummariesForTest(120ULL, hostSum, cliSum);
+    TEST_CHECK(!VehicleSoftSync_ConsumeImmediateRequestedForTest());
+    LockstepNet_CompareSummariesForTest(239ULL, hostSum, cliSum);
+    TEST_CHECK(!VehicleSoftSync_ConsumeImmediateRequestedForTest());
+    LockstepNet_CompareSummariesForTest(240ULL, hostSum, cliSum);
+    TEST_CHECK(VehicleSoftSync_ConsumeImmediateRequestedForTest());
+
+    // Non-position soft drift (bldSoftDiff / vehLogicalDiff) bypasses the 180-tick throttle unconditionally.
+    cliSum.hashBuildings = 0x9999ULL;
+    LockstepNet_CompareSummariesForTest(260ULL, hostSum, cliSum);
+    TEST_CHECK(VehicleSoftSync_ConsumeImmediateRequestedForTest());
+
+    // LockstepNet_ResetCompareForTest resets g_lastVehPosOnlyImmediateTick to 0.
+    cliSum.hashBuildings = hostSum.hashBuildings;
+    LockstepNet_ResetCompareForTest();
+    LockstepNet_CompareSummariesForTest(70ULL, hostSum, cliSum);
+    TEST_CHECK(VehicleSoftSync_ConsumeImmediateRequestedForTest());
+
+    LockstepNet_ResetCompareForTest();
+    VehicleSoftSync_Reset();
+    HeldFrame_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
 bool Test_RcoRefuelHeldFrameAndSoftSyncFixes()
 {
     printf("    [T63-1: H_VehicleRefuel float ABI preservation & TwoStates econ] ...\n"); fflush(stdout);
@@ -3726,6 +3883,9 @@ bool Test_RcoRefuelHeldFrameAndSoftSyncFixes()
 
     printf("    [T63-8: Rail-spline SoftSync position-translation guard] ...\n"); fflush(stdout);
     if (!SubTest_RailSplinePositionManagedSoftSync()) return false;
+
+    printf("    [T63-9: Rail-spline interior lead-vehicle blending & vehPos-only immediate throttle] ...\n"); fflush(stdout);
+    if (!SubTest_RailSplineInteriorBlendAndVehPosImmediateThrottle()) return false;
 
     ResetMockWorldMemory();
     return true;

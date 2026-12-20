@@ -12,11 +12,10 @@
 //     with the plain step, so construction ran differently on the PC that
 //     was alt-tabbed. The three `test r12b,r12b / jne` branch points always
 //     take the "frame rate normal" path.
-//   - Construction sites and the camera: a building with no type
-//     (a construction site) copies its render node's visibility into +115a,
-//     and its workers are then updated every frame instead of every third
-//     - on the PC whose camera sees the site only. The byte read becomes 0,
-//     the path vanilla takes for a site off the camera.
+//   - Construction sites and the camera: segment construction wrapper +0x115A
+//     off-camera normalization (SEG_SITE_VIS_PATCH_RVA = 0x1562A3, 14B) now
+//     lives in determinism/sim_patches.cpp so +0x115A stays 0 while cl still
+//     reads render[0x178] for the world+0x11E78 visible list.
 //   - Citizen init: a citizen's +18 is set by the simulation only,
 //     never first by an interface overlay, window or getter on one PC.
 //

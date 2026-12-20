@@ -243,6 +243,11 @@ void VehicleSoftSync_RequestImmediate()
     InterlockedExchange(&g_immediateRequested, 1);
 }
 
+bool VehicleSoftSync_ConsumeImmediateRequestedForTest()
+{
+    return InterlockedCompareExchange(&g_immediateRequested, 0, 1) == 1;
+}
+
 static BYTE* ResolveVehicleDirectBld(const BYTE* v)
 {
     if (!v) return nullptr;
@@ -1766,6 +1771,122 @@ void VehicleSoftSync_TranslateWithChildrenForTest(BYTE* v, float dx, float dy, f
     ApplyVehicleTranslationWithChildren(v, dx, dy, dz, smoothBlend);
 }
 
+struct RailSplineLeadGeom {
+    uint8_t revDir;
+    float curSpline;
+    float segLen;
+    float p0[3];
+    float p1[3];
+};
+
+static bool ReadRailSplineLeadGeom(const BYTE* v, RailSplineLeadGeom& out)
+{
+    const BYTE* curSeg = nullptr;
+    if (!SafeReadPod(v + VEH_RAIL_CUR_SEG_OFFSET, &curSeg) ||
+        !curSeg || !IsPointerLikeX64((uint64_t)(uintptr_t)curSeg)) {
+        return false;
+    }
+    if (!SafeReadPod(v + VEH_RAIL_SEG_DIR_OFFSET, &out.revDir) ||
+        !SafeReadPod(v + VEH_RAIL_SPLINE_POS_OFFSET, &out.curSpline) ||
+        !SafeReadPod(curSeg + RAIL_SEG_LENGTH_OFFSET, &out.segLen)) {
+        return false;
+    }
+    const BYTE* node0 = nullptr;
+    const BYTE* node1 = nullptr;
+    if (!SafeReadPod(curSeg + RAIL_SEG_NODE0_OFFSET, &node0) ||
+        !SafeReadPod(curSeg + RAIL_SEG_NODE1_OFFSET, &node1) ||
+        !node0 || !node1 ||
+        !IsPointerLikeX64((uint64_t)(uintptr_t)node0) ||
+        !IsPointerLikeX64((uint64_t)(uintptr_t)node1)) {
+        return false;
+    }
+    return SafeMemcpyPod(out.p0, node0 + 4, sizeof(out.p0)) &&
+           SafeMemcpyPod(out.p1, node1 + 4, sizeof(out.p1));
+}
+
+static bool ComputeRailSplineBlendStep(const RailSplineLeadGeom& g, const float targetPos[3],
+                                       float dx, float dy, float dz, float distSq,
+                                       float& outNextSpline, float outDelta[3])
+{
+    if (!isfinite(g.segLen) || g.segLen <= 6.0f || !isfinite(g.curSpline) ||
+        g.curSpline < 2.0f || g.curSpline > g.segLen - 2.0f) {
+        return false;
+    }
+    if (!isfinite(g.p0[0]) || !isfinite(g.p0[1]) || !isfinite(g.p0[2]) ||
+        !isfinite(g.p1[0]) || !isfinite(g.p1[1]) || !isfinite(g.p1[2]) ||
+        !isfinite(targetPos[0]) || !isfinite(targetPos[1]) || !isfinite(targetPos[2])) {
+        return false;
+    }
+    const float cx = (g.revDir == 0u) ? (g.p1[0] - g.p0[0]) : (g.p0[0] - g.p1[0]);
+    const float cy = (g.revDir == 0u) ? (g.p1[1] - g.p0[1]) : (g.p0[1] - g.p1[1]);
+    const float cz = (g.revDir == 0u) ? (g.p1[2] - g.p0[2]) : (g.p0[2] - g.p1[2]);
+    const float chordLen = sqrtf(cx * cx + cy * cy + cz * cz);
+    if (!isfinite(chordLen) || chordLen < 1.0f) return false;
+
+    const float invLen = 1.0f / chordLen;
+    const float tx = cx * invLen;
+    const float ty = cy * invLen;
+    const float tz = cz * invLen;
+
+    const float rx = targetPos[0] - g.p0[0];
+    const float ry = targetPos[1] - g.p0[1];
+    const float rz = targetPos[2] - g.p0[2];
+    const float rDotT = rx * tx + ry * ty + rz * tz;
+    const float latX = rx - rDotT * tx;
+    const float latY = ry - rDotT * ty;
+    const float latZ = rz - rDotT * tz;
+    const float latDistSq = latX * latX + latY * latY + latZ * latZ;
+    const float crossX = ry * tz - rz * ty;
+    const float crossY = rz * tx - rx * tz;
+    const float crossZ = rx * ty - ry * tx;
+    const float crossSq = crossX * crossX + crossY * crossY + crossZ * crossZ;
+    if (!isfinite(latDistSq) || latDistSq > 225.0f || !isfinite(crossSq) || crossSq > 225.0f) {
+        return false;
+    }
+
+    const float along = dx * tx + dy * ty + dz * tz;
+    const float absAlong = fabsf(along);
+    if (!isfinite(along) || absAlong < 0.04f || absAlong < 0.55f * sqrtf(distSq)) {
+        return false;
+    }
+
+    float step = 0.5f * along;
+    if (step < -8.0f) step = -8.0f;
+    if (step > 8.0f) step = 8.0f;
+
+    float nextSpline = g.curSpline + step;
+    const float maxSpline = g.segLen - 1.5f;
+    if (nextSpline < 1.5f) nextSpline = 1.5f;
+    if (nextSpline > maxSpline) nextSpline = maxSpline;
+
+    const float applied = nextSpline - g.curSpline;
+    if (fabsf(applied) < 0.02f) return false;
+
+    outNextSpline = nextSpline;
+    outDelta[0] = tx * applied;
+    outDelta[1] = ty * applied;
+    outDelta[2] = tz * applied;
+    return true;
+}
+
+static bool TryBlendRailSplineLeadVehicle(BYTE* v, const VehicleSoftSyncEntry& e,
+                                          float dx, float dy, float dz, float distSq)
+{
+    if (!v || !(distSq > 2.5e-3f && distSq < 900.0f)) return false;
+    RailSplineLeadGeom geom = {};
+    if (!ReadRailSplineLeadGeom(v, geom)) return false;
+
+    float nextSpline = 0.0f;
+    float delta[3] = {};
+    if (!ComputeRailSplineBlendStep(geom, e.pos, dx, dy, dz, distSq, nextSpline, delta)) {
+        return false;
+    }
+    *(float*)(v + VEH_RAIL_SPLINE_POS_OFFSET) = nextSpline;
+    ApplyVehicleTranslationWithChildren(v, delta[0], delta[1], delta[2], true);
+    g_vssDiag.posBlended++;
+    return true;
+}
+
 static void ApplyBoundedActivePathCatchup(BYTE* v, unsigned vehicleId, float dx, float dy, float dz, float distSq)
 {
     if (!v || distSq < 2500.0f || distSq >= 250000.0f) return;
@@ -1900,9 +2021,12 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
         if (vehChanged) g_vssDiag.vehUpdated++;
         return;
     }
-    if (e.currentBldId < 0 && localBldId < 0 && !isChild && !isDocked &&
-        !VehicleSoftSync_IsRailSplinePositionManaged(v)) {
-        if (distSq > 1e-4f && distSq < 2500.0f) {
+    if (e.currentBldId < 0 && localBldId < 0 && !isChild && !isDocked) {
+        if (VehicleSoftSync_IsRailSplinePositionManaged(v)) {
+            if (TryBlendRailSplineLeadVehicle(v, e, dx, dy, dz, distSq)) {
+                vehChanged = true;
+            }
+        } else if (distSq > 1e-4f && distSq < 2500.0f) {
             ApplyVehicleTranslationWithChildren(v, dx, dy, dz, true);
             g_vssDiag.posBlended++;
             vehChanged = true;

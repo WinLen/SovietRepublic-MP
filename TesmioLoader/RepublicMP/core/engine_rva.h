@@ -4075,6 +4075,39 @@ static_assert(RVA_CITIZEN_SET_3D_MODEL_ANIM == 0x864570u &&
               CIT_FOREIGN_NATION_OFFSET == 0x748u,
               "Citizen visual/work-shift RVAs & offsets must match SOVIET64.exe v1.2.0.9");
 
+// ---------------------------------------------------------------------------
+// Segment Construction Wrapper Visibility Patch & Rail Spline Soft-Sync Offsets
+// ---------------------------------------------------------------------------
+
+#ifndef SEG_SITE_VIS_PATCH_RVA
+#define SEG_SITE_VIS_PATCH_RVA          0x1562A3u // Early building pass road/rail segment construction wrapper visibility site
+#endif
+#ifndef VEH_RAIL_SEG_DIR_OFFSET
+#define VEH_RAIL_SEG_DIR_OFFSET         0x07A0u   // uint8_t rail segment direction flag: 0 = node0->node1, !=0 = node1->node0
+#endif
+#ifndef VEH_RAIL_SPLINE_POS_OFFSET
+#define VEH_RAIL_SPLINE_POS_OFFSET      0x07A4u   // float rail spline progress in [0, segLen]
+#endif
+#ifndef RAIL_SEG_NODE0_OFFSET
+#define RAIL_SEG_NODE0_OFFSET           0x0020u   // RAIL_NODE* node0 on RAIL_SEGMENT
+#endif
+#ifndef RAIL_SEG_NODE1_OFFSET
+#define RAIL_SEG_NODE1_OFFSET           0x0028u   // RAIL_NODE* node1 on RAIL_SEGMENT
+#endif
+#ifndef RAIL_SEG_LENGTH_OFFSET
+#define RAIL_SEG_LENGTH_OFFSET          0x011Cu   // float segment spline length on RAIL_SEGMENT
+#endif
+
+static_assert(SEG_SITE_VIS_PATCH_RVA == 0x1562A3u &&
+              SEG_SITE_VIS_PATCH_RVA > RVA_BLD_SIM_LOOP_HEAD &&
+              SEG_SITE_VIS_PATCH_RVA < RVA_BLD_SIM_LOOP_TAIL &&
+              VEH_RAIL_SEG_DIR_OFFSET == VEH_RAIL_CUR_SEG_OFFSET + 8u &&
+              VEH_RAIL_SPLINE_POS_OFFSET == VEH_RAIL_SEG_DIR_OFFSET + 4u &&
+              RAIL_SEG_NODE0_OFFSET == 0x0020u &&
+              RAIL_SEG_NODE1_OFFSET == RAIL_SEG_NODE0_OFFSET + 8u &&
+              RAIL_SEG_LENGTH_OFFSET == 0x011Cu,
+              "Segment wrapper visibility patch RVA & rail spline soft-sync offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

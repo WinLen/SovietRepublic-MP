@@ -164,6 +164,7 @@ static volatile unsigned long long g_lastMatched = 0; // the last tick both summ
 static int g_hardMismatchCount = 0;
 static unsigned long long g_lastSoftDriftLogTick = 0;
 static unsigned g_lastSoftDriftLogMask = 0;
+static unsigned long long g_lastVehPosOnlyImmediateTick = 0;
 
 // Player side.
 static std::deque<LsGrant> g_grants;
@@ -472,6 +473,7 @@ static void ResetState()
     g_hardMismatchCount = 0;
     g_lastSoftDriftLogTick = 0;
     g_lastSoftDriftLogMask = 0;
+    g_lastVehPosOnlyImmediateTick = 0;
     g_hostStateKnown = false;
     g_hostState.paused = 1;
     g_hostState.speed = 1;
@@ -770,8 +772,14 @@ static void CompareSummaryPair(unsigned long long tick, const StateSummary& a, c
     bool bldSoftDiff = false, conSoftDiff = false, vehLogicalDiff = false, vehPosDiff = false, citSoftDiff = false, moneyDiff = false;
     EvaluateStateSummaryDiff(a, b, bldSoftDiff, conSoftDiff, vehLogicalDiff, vehPosDiff, citSoftDiff, moneyDiff, what, sizeof(what));
 
-    if (bldSoftDiff || conSoftDiff || vehLogicalDiff || vehPosDiff || citSoftDiff || moneyDiff) {
-        VehicleSoftSync_RequestImmediate();
+    const bool nonPosSoftDiff = bldSoftDiff || conSoftDiff || vehLogicalDiff || citSoftDiff || moneyDiff;
+    if (nonPosSoftDiff || vehPosDiff) {
+        if (nonPosSoftDiff) {
+            VehicleSoftSync_RequestImmediate();
+        } else if (g_lastVehPosOnlyImmediateTick == 0 || tick >= g_lastVehPosOnlyImmediateTick + 180) {
+            g_lastVehPosOnlyImmediateTick = tick;
+            VehicleSoftSync_RequestImmediate();
+        }
         const unsigned curMask =
             (bldSoftDiff ? 1u : 0u) |
             (conSoftDiff ? 2u : 0u) |
@@ -865,6 +873,7 @@ void LockstepNet_ResetCompareForTest()
     g_lastMatched = 0;
     g_lastSoftDriftLogTick = 0;
     g_lastSoftDriftLogMask = 0;
+    g_lastVehPosOnlyImmediateTick = 0;
 }
 
 void LockstepNet_CompareSummariesForTest(unsigned long long tick, const StateSummary& hostSum, const StateSummary& playerSum)
