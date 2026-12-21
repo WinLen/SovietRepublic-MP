@@ -304,6 +304,8 @@ int main()
         { "DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution (LS_CMD_PLUGIN_OPAQUE, TwoStates Policies, RPMPPLG1 SaveDelta, DESYNC_DUMP & VEH)", &Test_DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution },
         { "DllSync_FrontlineMultiRootWipAndCustomResources (FrontlineLoader/rml Multi-Root & .ini VFS, .frontline-owned 9100000001/2 WIP, 65+ Custom Resources)", &Test_DllSync_FrontlineMultiRootWipAndCustomResources },
         { "TesmioLoaderBackcompat_V3V4V5 (Exports v3/0.4.6, Page-Guarded v3 Host, v4 Host Fallback, Bundled v5 Interop, Sidebar Icon Self-Sync)", &Test_TesmioLoaderBackcompat_V3V4V5 },
+        { "V1833_BrushViewScopeAndStepTapTarget (Brush Replay ViewListScope, Shortlist Clear, 2ndRail, Step-Tap Target)", &Test_V1833_BrushViewScopeAndStepTapTarget },
+        { "V1833_ShutdownPresentAndVehBypass (WM_DESTROY PresentHook Bypass, External LdrShutdown VEH Guard)", &Test_V1833_ShutdownPresentAndVehBypass },
     };
 
     for (const auto& tc : kTests) {

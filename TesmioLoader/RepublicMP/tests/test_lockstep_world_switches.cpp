@@ -4,6 +4,7 @@
 
 #include "test_harness.h"
 #include "../lockstep/hover_tools.h"
+#include "../world_sync/view_list_scope.h"
 #include <limits>
 #include <mutex>
 
@@ -7450,7 +7451,229 @@ static bool SubTest_HoverToolsRailSignalPickSlotDiagnostics()
     return true;
 }
 
+static struct {
+    bool called;
+    size_t roadViewCountDuringReplay;
+    size_t roadSecondViewCountDuringReplay;
+    size_t railViewCountDuringReplay;
+    __int64 roadViewEdge0DuringReplay;
+    __int64 railViewEdge0DuringReplay;
+    bool roadShortlistEmptyDuringReplay;
+    bool railShortlistEmptyDuringReplay;
+    __int64 roadMgr;
+    __int64 secondRailMgr;
+} g_v1833ScopeSpy = {};
+
+static void* MockGameAllocV1833(size_t count, size_t stride)
+{
+    return calloc(count ? count : 1u, stride ? stride : 1u);
+}
+
+static void MockGameReleaseV1833(void* p, size_t, size_t)
+{
+    free(p);
+}
+
+static unsigned __int64 MockTerrainBrushScopeInspectorV1833(unsigned __int64, unsigned __int64)
+{
+    g_v1833ScopeSpy.called = true;
+    auto readSpanCount = [](__int64 mgr, unsigned offset, __int64* outFirst) -> size_t {
+        if (!mgr) return 0u;
+        __int64 b = 0, e = 0;
+        SafeReadPod(reinterpret_cast<const void*>(mgr + offset), &b);
+        SafeReadPod(reinterpret_cast<const void*>(mgr + offset + 8u), &e);
+        if (outFirst && b && e > b) SafeReadPod(reinterpret_cast<const void*>(b), outFirst);
+        return (b && e >= b) ? static_cast<size_t>((e - b) / 8) : 0u;
+    };
+    g_v1833ScopeSpy.roadViewCountDuringReplay =
+        readSpanCount(g_v1833ScopeSpy.roadMgr, 0xAA0u, &g_v1833ScopeSpy.roadViewEdge0DuringReplay);
+    g_v1833ScopeSpy.roadSecondViewCountDuringReplay =
+        readSpanCount(g_v1833ScopeSpy.roadMgr, 0xAB8u, nullptr);
+    g_v1833ScopeSpy.railViewCountDuringReplay =
+        readSpanCount(g_v1833ScopeSpy.secondRailMgr, 0xAA0u, &g_v1833ScopeSpy.railViewEdge0DuringReplay);
+    g_v1833ScopeSpy.roadShortlistEmptyDuringReplay =
+        (readSpanCount(g_v1833ScopeSpy.roadMgr, NET_SHORTLIST_BEGIN_OFFSET, nullptr) == 0u);
+    g_v1833ScopeSpy.railShortlistEmptyDuringReplay =
+        (readSpanCount(g_v1833ScopeSpy.secondRailMgr, NET_SHORTLIST_BEGIN_OFFSET, nullptr) == 0u);
+    return 1ULL;
+}
+
+static bool SubTest_V1833_BrushViewScopeShortlistAndStepTapTarget()
+{
+    ResetMockWorldMemory();
+    EnsureMockBrushTerrainInstalledV1827();
+    BrushTools_ResetStepPressForTest();
+    BrushTools_SetTestTimeMs(2000ULL);
+    Commands_Bind(&g_mockHost);
+    ViewListScope_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    // 1) Verify ViewScopeMargin helper across terrain vs tree kinds
+    TEST_CHECK(BrushTools_ComputeViewScopeMarginForTest(0, 10.0f) >= 144.0f);
+    TEST_CHECK(BrushTools_ComputeViewScopeMarginForTest(0, 1.0f) >= 64.0f);
+    TEST_CHECK(BrushTools_ComputeViewScopeMarginForTest(3, 9.0f) > 100.0f);
+
+    BYTE* world = g_mockExeBuffer + WORLD_THIS_RVA;
+    std::vector<BYTE> menuBuf(5u * 0x2D0u, 0u);
+    strncpy_s(reinterpret_cast<char*>(menuBuf.data() + 0u * 0x2D0u), 32u, "terrain_raise", _TRUNCATE);
+    strncpy_s(reinterpret_cast<char*>(menuBuf.data() + 3u * 0x2D0u), 32u, "terrain_level2", _TRUNCATE);
+    *reinterpret_cast<BYTE**>(world + 0xD320u) = menuBuf.data();
+    *reinterpret_cast<BYTE**>(world + 0xD328u) = menuBuf.data() + menuBuf.size();
+
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+
+    // 2) Step-frame quick tap on terrain_level2 (mode==3): mouse released and cursor moved BEFORE next held frame!
+    //    Latched click target height (55.5f) MUST survive cursor movement onto 12.0f slope!
+    Determinism_BeforePrepare();
+    TEST_CHECK(Determinism_InStepFrame());
+    *reinterpret_cast<int*>(world + 0xB20u) = 1;
+    *reinterpret_cast<BYTE**>(world + 0xD4C8u) = menuBuf.data() + 3u * 0x2D0u; // terrain_level2
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 100.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 55.5f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 200.0f;
+    *reinterpret_cast<float*>(world + 0xFC8u) = 10.0f;
+    g_mockExeBuffer[0xA9EF50u] = 1u;
+    g_mockExeBuffer[0xA9EF51u] = 1u;
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 3ULL);
+    TEST_CHECK(!Commands_Due(0));
+
+    // Next held frame: player ALREADY released LMB (*down=0, *press=0) and moved cursor onto 12.0f
+    Determinism_AfterLate();
+    g_v1827Terr = {};
+    g_mockExeBuffer[0xA9EF50u] = 0u;
+    g_mockExeBuffer[0xA9EF51u] = 0u;
+    *reinterpret_cast<float*>(world + 0xF9Cu) = 150.0f;
+    *reinterpret_cast<float*>(world + 0xFA0u) = 12.0f;
+    *reinterpret_cast<float*>(world + 0xFA4u) = 250.0f;
+    BrushTools_SetTestTimeMs(2100ULL);
+    BrushTools_Terrain(reinterpret_cast<unsigned __int64>(world), 3ULL);
+    TEST_CHECK_NEAR(BrushTools_GetLockedTargetForTest(), 55.5f, 1e-4f);
+    TEST_CHECK(Commands_Due(0));
+    Commands_Boundary(0);
+    TEST_CHECK_NEAR(g_v1827Terr.lastTargetSeen, 55.5f, 1e-4f);
+    TEST_CHECK_NEAR(g_v1827Terr.heights[2], 55.5f, 1e-4f);
+
+    // 3) Brush Replay ViewListScope + Shortlist Isolation:
+    //    Simulate off-camera Client (local view lists +0xAA0/+0xAB8 have only distant edge, NOT edgeInside;
+    //    shortlist +0xB00..+0xB08 has stale entries; SECOND_RAIL_NETWORK_OFFSET has railEdgeInside;
+    //    and PIPE has an undersized 0x400B buffer before PAGE_NOACCESS guard that must be safely skipped!).
+    g_v1833ScopeSpy = {};
+    BrushTools_ResetStepPressForTest();
+    BrushTools_SetTestTimeMs(2200ULL);
+    std::vector<BYTE> fakeRenderer(0x100u, 0u);
+    auto* cs = reinterpret_cast<CRITICAL_SECTION*>(fakeRenderer.data() + 0x80u);
+    InitializeCriticalSection(cs);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + 0x9E03A0u) = fakeRenderer.data();
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A20u, reinterpret_cast<void*>(&MockGameAllocV1833));
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A90u, reinterpret_cast<void*>(&MockGameReleaseV1833));
+    WriteAbsJmp12(g_mockExeBuffer + 0x3C7AD0u, reinterpret_cast<void*>(&MockTerrainBrushScopeInspectorV1833));
+
+    std::vector<BYTE> roadMgr(0xB80u, 0u);
+    std::vector<BYTE> secondRailMgr(0xB80u, 0u);
+    void* shortPipePages = VirtualAlloc(nullptr, 0x2000u, MEM_RESERVE, PAGE_NOACCESS);
+    TEST_CHECK(shortPipePages != nullptr);
+    void* shortPipePage0 = shortPipePages ? VirtualAlloc(shortPipePages, 0x1000u, MEM_COMMIT, PAGE_READWRITE) : nullptr;
+    TEST_CHECK(shortPipePage0 != nullptr);
+    BYTE* shortPipePtr = shortPipePage0 ? (static_cast<BYTE*>(shortPipePage0) + 0xC00u) : nullptr; // only 0x400 bytes committed!
+    if (shortPipePtr) memset(shortPipePtr, 0, 0x400u);
+
+    auto makeNode = [](std::vector<BYTE>& buf, float x, float z) {
+        buf.assign(0x40u, 0u);
+        *reinterpret_cast<float*>(buf.data() + 4u) = x;
+        *reinterpret_cast<float*>(buf.data() + 12u) = z;
+    };
+    auto makeEdge = [](std::vector<BYTE>& buf, BYTE* n0, BYTE* n1) {
+        buf.assign(0x40u, 0u);
+        *reinterpret_cast<BYTE**>(buf.data() + 0x20u) = n0;
+        *reinterpret_cast<BYTE**>(buf.data() + 0x28u) = n1;
+    };
+    std::vector<BYTE> rn0, rn1, rnFar0, rnFar1, reInside, reFar;
+    makeNode(rn0, 500.0f, 500.0f);
+    makeNode(rn1, 520.0f, 500.0f);
+    makeEdge(reInside, rn0.data(), rn1.data());
+    makeNode(rnFar0, -9000.0f, -9000.0f);
+    makeNode(rnFar1, -8980.0f, -9000.0f);
+    makeEdge(reFar, rnFar0.data(), rnFar1.data());
+
+    std::vector<BYTE> railN0, railN1, railEdgeInside;
+    makeNode(railN0, 510.0f, 490.0f);
+    makeNode(railN1, 510.0f, 515.0f);
+    makeEdge(railEdgeInside, railN0.data(), railN1.data());
+
+    std::vector<BYTE*> roadWhole = { reInside.data(), reFar.data() };
+    std::vector<BYTE*> railWhole = { railEdgeInside.data() };
+    WriteMockVectorHeader(roadMgr.data() + 0x2B0u, roadWhole);
+    WriteMockVectorHeader(secondRailMgr.data() + 0x2B0u, railWhole);
+
+    // Off-camera view lists on roadMgr initially contain ONLY reFar (not reInside!)
+    BYTE** roadViewBufA = static_cast<BYTE**>(MockGameAllocV1833(4u, 8u));
+    BYTE** roadViewBufB = static_cast<BYTE**>(MockGameAllocV1833(4u, 8u));
+    roadViewBufA[0] = reFar.data();
+    roadViewBufB[0] = reFar.data();
+    *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAA0u) = roadViewBufA;
+    *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAA8u) = roadViewBufA + 1;
+    *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAB0u) = roadViewBufA + 4;
+    *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAB8u) = roadViewBufB;
+    *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAC0u) = roadViewBufB + 1;
+    *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAC8u) = roadViewBufB + 4;
+
+    __int64 staleShortlist[2] = { 0x11112222LL, 0x33334444LL };
+    *reinterpret_cast<__int64**>(roadMgr.data() + NET_SHORTLIST_BEGIN_OFFSET) = &staleShortlist[0];
+    *reinterpret_cast<__int64**>(roadMgr.data() + NET_SHORTLIST_END_OFFSET) = &staleShortlist[2];
+    *reinterpret_cast<__int64**>(secondRailMgr.data() + NET_SHORTLIST_BEGIN_OFFSET) = &staleShortlist[0];
+    *reinterpret_cast<__int64**>(secondRailMgr.data() + NET_SHORTLIST_END_OFFSET) = &staleShortlist[2];
+
+    const RoadSyncCategoryInfo* roadInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_ROAD);
+    const RoadSyncCategoryInfo* pipeInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_PIPE);
+    TEST_CHECK(roadInfo && pipeInfo);
+    *reinterpret_cast<BYTE**>(world + roadInfo->managerOffset) = roadMgr.data();
+    *reinterpret_cast<BYTE**>(world + pipeInfo->managerOffset) = shortPipePtr;
+    *reinterpret_cast<BYTE**>(world + SECOND_RAIL_NETWORK_OFFSET) = secondRailMgr.data();
+
+    g_v1833ScopeSpy.roadMgr = reinterpret_cast<__int64>(roadMgr.data());
+    g_v1833ScopeSpy.secondRailMgr = reinterpret_cast<__int64>(secondRailMgr.data());
+
+    const float brushPos[3] = { 505.0f, 10.0f, 505.0f };
+    TEST_CHECK(BrushTools_SubmitSmokeTerrainStroke(0, brushPos, 10.0f, 12.0f, 0x02u /* BRUSH_PAD_AUTOPAY_RUB */));
+    TEST_CHECK(Commands_Due(1));
+    Commands_Boundary(1);
+
+    TEST_CHECK(g_v1833ScopeSpy.called);
+    TEST_CHECK(g_v1833ScopeSpy.roadViewCountDuringReplay == 1u);
+    TEST_CHECK(g_v1833ScopeSpy.roadSecondViewCountDuringReplay == 1u);
+    TEST_CHECK(g_v1833ScopeSpy.roadViewEdge0DuringReplay == reinterpret_cast<__int64>(reInside.data()));
+    TEST_CHECK(g_v1833ScopeSpy.railViewCountDuringReplay == 1u);
+    TEST_CHECK(g_v1833ScopeSpy.railViewEdge0DuringReplay == reinterpret_cast<__int64>(railEdgeInside.data()));
+    TEST_CHECK(g_v1833ScopeSpy.roadShortlistEmptyDuringReplay);
+    TEST_CHECK(g_v1833ScopeSpy.railShortlistEmptyDuringReplay);
+
+    // Original off-camera view list (reFar) MUST be restored after Replay exits
+    BYTE** restoredBeginA = *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAA0u);
+    BYTE** restoredEndA = *reinterpret_cast<BYTE***>(roadMgr.data() + 0xAA8u);
+    TEST_CHECK(restoredBeginA == roadViewBufA);
+    TEST_CHECK(restoredEndA == roadViewBufA + 1);
+    TEST_CHECK(restoredBeginA[0] == reFar.data());
+
+    free(*reinterpret_cast<void**>(roadMgr.data() + 0xAA0u));
+    free(*reinterpret_cast<void**>(roadMgr.data() + 0xAB8u));
+    DeleteCriticalSection(cs);
+    if (shortPipePages) VirtualFree(shortPipePages, 0, MEM_RELEASE);
+    Determinism_SetActiveForTest(false);
+    ResetMockWorldMemory();
+    return true;
+}
+
 } // namespace
+
+bool Test_V1833_BrushViewScopeAndStepTapTarget()
+{
+    printf("    [V1833-1: Brush Replay ViewListScope, Shortlist Isolation, 2ndRail & Step-Tap Target] ...\n");
+    fflush(stdout);
+    return SubTest_V1833_BrushViewScopeShortlistAndStepTapTarget();
+}
 
 bool Test_V1828_TreePlantingAndFoliageSync()
 {

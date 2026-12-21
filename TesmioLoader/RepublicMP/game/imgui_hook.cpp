@@ -346,6 +346,7 @@ bool ImGuiHook_ShouldFastExitOnDestroyDuringLoad(bool worldLoadPrepared, bool de
 static LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_DESTROY && hwnd == g_hwnd) {
+        PresentHook_BeginProcessShutdown();
         const bool loadPrepared = TwoStates_IsWorldLoadPrepared();
         const bool detLoading = Determinism_WorldLoading();
         const bool closingMidWorldLoad = ImGuiHook_ShouldFastExitOnDestroyDuringLoad(loadPrepared, detLoading);
@@ -353,6 +354,7 @@ static LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         SaveSync_Shutdown(2000);
         LanDiscovery_Shutdown();
         SteamP2P_UnregisterCallbacks();
+        DiagLog_BeginProcessShutdown();
         if (g_initialized) {
             ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
         }

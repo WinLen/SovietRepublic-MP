@@ -466,6 +466,8 @@ void RoadSync_ClearCategoryPreview(int category);
 // Ends a drag the local player has under way (every tool manager's preview
 // cleared, the drag flag down) before a command uses the tools.
 void RoadSync_CancelLocalDrag();
+// Empties per-camera network spatial shortlists (+0xB00..+0xB08) across all network managers.
+int RoadSync_EmptyAllShortlists(__int64 worldPtr);
 // Start planned construction (the interface's buttons) and the group tools'
 // commit frame become commands while commands are captured; made through the
 // replays above.

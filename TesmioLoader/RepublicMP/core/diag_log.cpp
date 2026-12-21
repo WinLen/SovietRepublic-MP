@@ -491,19 +491,27 @@ static void HookedHostLogf(const char* fmt, ...)
     }
 }
 
-static unsigned ReadPeTimeDateStamp(HMODULE hMod)
+static bool ReadPeNtHeaders(HMODULE hMod, IMAGE_NT_HEADERS* outNt)
 {
-    if (!hMod) return 0u;
+    if (!hMod || !outNt) return false;
     IMAGE_DOS_HEADER dos = {};
-    if (!SafeMemcpyPod(&dos, hMod, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
-        return 0u;
+    if (!SafeMemcpyPod(&dos, hMod, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew <= 0 || dos.e_lfanew >= 0x1000) {
+        return false;
     }
     IMAGE_NT_HEADERS nt = {};
     if (!SafeMemcpyPod(&nt, reinterpret_cast<const BYTE*>(hMod) + dos.e_lfanew, sizeof(nt)) ||
         nt.Signature != IMAGE_NT_SIGNATURE) {
-        return 0u;
+        return false;
     }
-    return nt.FileHeader.TimeDateStamp;
+    *outNt = nt;
+    return true;
+}
+
+static unsigned ReadPeTimeDateStamp(HMODULE hMod)
+{
+    IMAGE_NT_HEADERS nt = {};
+    return ReadPeNtHeaders(hMod, &nt) ? nt.FileHeader.TimeDateStamp : 0u;
 }
 
 static void ResolveFaultModuleAndRva(uintptr_t addr, char* outMod, size_t outModCap, uintptr_t* outRva)
@@ -820,6 +828,52 @@ static volatile LONG g_vehLogCount = 0;
 static volatile LONG g_fatalCrashLogged = 0;
 static volatile LONG g_foreignVehLogged = 0;
 static volatile LONG g_cleanShutdownMarkerWritten = 0;
+static volatile LONG g_processShuttingDown = 0;
+
+static INIT_ONCE s_diagSelfModOnce = INIT_ONCE_STATIC_INIT;
+static uintptr_t s_diagSelfBase = 0;
+static uintptr_t s_diagSelfEnd = 0;
+
+static BOOL CALLBACK InitDiagSelfModuleBounds(PINIT_ONCE, PVOID, PVOID*)
+{
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&InitDiagSelfModuleBounds), &hm) && hm) {
+        IMAGE_NT_HEADERS nt = {};
+        if (ReadPeNtHeaders(hm, &nt) && nt.OptionalHeader.SizeOfImage > 0u) {
+            s_diagSelfBase = reinterpret_cast<uintptr_t>(hm);
+            s_diagSelfEnd = s_diagSelfBase + static_cast<uintptr_t>(nt.OptionalHeader.SizeOfImage);
+        }
+    }
+    return TRUE;
+}
+
+bool DiagLog_IsAddressInSelfModule(const void* addr)
+{
+    if (!addr) return false;
+    InitOnceExecuteOnce(&s_diagSelfModOnce, InitDiagSelfModuleBounds, nullptr, nullptr);
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    return s_diagSelfBase != 0 && s_diagSelfEnd > s_diagSelfBase &&
+           p >= s_diagSelfBase && p < s_diagSelfEnd;
+}
+
+bool DiagLog_ShouldIgnoreShutdownException(bool shuttingDown, bool inSelfModule)
+{
+    return shuttingDown && !inSelfModule;
+}
+
+bool DiagLog_IsProcessShuttingDown(void)
+{
+    return InterlockedCompareExchange(&g_processShuttingDown, 0, 0) != 0;
+}
+
+void DiagLog_BeginProcessShutdown(void)
+{
+    (void)DiagLog_IsAddressInSelfModule(reinterpret_cast<const void*>(&DiagLog_BeginProcessShutdown));
+    InterlockedExchange(&g_processShuttingDown, 1);
+    DiagLog_WriteCleanShutdownMarker();
+}
 
 void DiagLog_WriteCleanShutdownMarker(void)
 {
@@ -900,6 +954,11 @@ static LONG WINAPI DiagVectoredExceptionHandler(PEXCEPTION_POINTERS ep)
 
     if (t_safeSehDepth > 0)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (DiagLog_ShouldIgnoreShutdownException(
+            DiagLog_IsProcessShuttingDown(),
+            DiagLog_IsAddressInSelfModule(ep->ExceptionRecord->ExceptionAddress))) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (PluginConflict_IsAddressInForeignMpModule(ep->ExceptionRecord->ExceptionAddress)) {
         if (InterlockedCompareExchange(&g_foreignVehLogged, 1, 0) == 0) {
             HandleForeignVehOnce(code, reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress));
@@ -928,18 +987,24 @@ static LONG WINAPI DiagVectoredExceptionHandler(PEXCEPTION_POINTERS ep)
 
 static LONG WINAPI DiagUnhandledExceptionFilter(PEXCEPTION_POINTERS ep)
 {
-    if (ep && ep->ExceptionRecord && ep->ContextRecord && !t_inCrashDump &&
-        InterlockedCompareExchange(&g_fatalCrashLogged, 1, 0) == 0) {
-        const bool alreadyLoggedByVeh = WasExactExceptionLoggedByVeh(ep->ExceptionRecord);
-        ClearVehLoggedMarker();
-        CrashDumpGuard dumpGuard(t_inCrashDump);
-        try {
-            if (!alreadyLoggedByVeh) {
-                LogExceptionRecordAndStack(ep, "UEF", true);
-            } else if (!g_crashTestSink) {
-                FlushAndCopyLastCrashLog(ep->ExceptionRecord->ExceptionCode, true);
+    if (ep && ep->ExceptionRecord && ep->ContextRecord && !t_inCrashDump) {
+        if (DiagLog_ShouldIgnoreShutdownException(
+                DiagLog_IsProcessShuttingDown(),
+                DiagLog_IsAddressInSelfModule(ep->ExceptionRecord->ExceptionAddress))) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (InterlockedCompareExchange(&g_fatalCrashLogged, 1, 0) == 0) {
+            const bool alreadyLoggedByVeh = WasExactExceptionLoggedByVeh(ep->ExceptionRecord);
+            ClearVehLoggedMarker();
+            CrashDumpGuard dumpGuard(t_inCrashDump);
+            try {
+                if (!alreadyLoggedByVeh) {
+                    LogExceptionRecordAndStack(ep, "UEF", true);
+                } else if (!g_crashTestSink) {
+                    FlushAndCopyLastCrashLog(ep->ExceptionRecord->ExceptionCode, true);
+                }
+            } catch (...) {
             }
-        } catch (...) {
         }
     }
     return (g_prevUef && ep) ? g_prevUef(ep) : EXCEPTION_CONTINUE_SEARCH;
@@ -1001,6 +1066,7 @@ void DiagLog_ResetCrashHandlersForTest(void)
     InterlockedExchange(&g_fatalCrashLogged, 0);
     InterlockedExchange(&g_foreignVehLogged, 0);
     InterlockedExchange(&g_cleanShutdownMarkerWritten, 0);
+    InterlockedExchange(&g_processShuttingDown, 0);
     InterlockedExchange(&g_crashNetSent, 0);
     InterlockedExchange(&g_frameThreadId, 0);
 }

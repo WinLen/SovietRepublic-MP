@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Added configurable Two-States Border Orientation: Center vertical (X=0) or Bottom-Left -> Top-Right diagonal (X=Z, NW/SE republics) across all Co-op Settings screens, Waiting Lobby, and in-game sidebar, with diagonal minimap overlay, 3D [F7] border lines, initial camera framing, and legacy co-op save compatibility.",
+                "v%s (Protocol %d) - Camera-independent road/rail ViewListScope during terrain & tree brush replays, deferred step-frame quick-tap target preservation, and post-WM_DESTROY render bypass / shutdown fault guard on exit.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

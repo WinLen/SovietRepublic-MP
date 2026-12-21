@@ -12,6 +12,7 @@
 #include "../ui/native_menu.h"
 #include "../ui/lang.h"
 #include "../world_sync/terrain/terrain_hook.h"
+#include "../world_sync/view_list_scope.h"
 #include <limits.h>
 #include <math.h>
 #include <string.h>
@@ -461,8 +462,10 @@ struct Stroke {
 };
 struct DeferredStepClick {
     bool hasSnapshot;
+    bool hasTarget;
     float cursor[3];
     float brush;
+    float target;
     U64 selectedRecord;
 };
 // Per clicking PC: the stroke the replays are on and the state they left.
@@ -542,6 +545,20 @@ static float ComputeTreeBrushWorldRadius(float brushUi)
     const float t = (brushUi - 1.0f) * 0.125f;
     const float r = t * t * 50.0f + 1.0f;
     return (isfinite(r) && r >= 1.0f) ? r : 1.0f;
+}
+
+static float ComputeBrushViewScopeMargin(int kind, float brushUi)
+{
+    if (kind == TREE_KIND) {
+        return ComputeTreeBrushWorldRadius(brushUi) + 64.0f;
+    }
+    const float b = (isfinite(brushUi) && brushUi > 0.0f && brushUi <= 512.0f) ? brushUi : 10.0f;
+    return fmaxf(64.0f, b * 8.0f + 64.0f);
+}
+
+float BrushTools_ComputeViewScopeMarginForTest(int kind, float brushUi)
+{
+    return ComputeBrushViewScopeMargin(kind, brushUi);
 }
 
 static float ComputeRealtimeBrushSampleFps(ULONGLONG prevMs, ULONGLONG nowMs)
@@ -691,11 +708,18 @@ static bool TryHandleLobbyOrStepBrushGate(int kind, ToolFn tool, U64 world, U64 
     if (!Commands_IsApplying() && !Commands_TakeLocal()) {
         // Simulation step frame: never let local input mutate world state (saplings/terrain) outside lockstep.
         if ((acting || g_deferredStepPress[kind]) && !menus && BrushTools_Ready(kind)) {
-            if (*press) {
+            const bool latchedNewPress = (*press != 0);
+            if (latchedNewPress) {
                 g_deferredStepPress[kind] = true;
                 CaptureDeferredStepClick(kind, w);
             }
             *outRet = MaskAndInvokeBrushTool(tool, world, a2, down, press, sameActiveStroke && !*press);
+            if (latchedNewPress && g_deferredStepClick[kind].hasSnapshot) {
+                float stepTarget = 0.0f;
+                g_deferredStepClick[kind].hasTarget =
+                    SafeReadPod(w + TARGET_OFFSET, &stepTarget) && isfinite(stepTarget);
+                g_deferredStepClick[kind].target = stepTarget;
+            }
         } else {
             *outRet = tool(world, a2);
         }
@@ -755,7 +779,11 @@ static U64 Run(int kind, U64 world, U64 a2)
     }
     const bool first = !g_stroke.active;
     if (first || effectivePress) {
-        g_stroke.target = *(float*)(w + TARGET_OFFSET);
+        if (*down == 0 && deferredPress && latchedTap.hasSnapshot && latchedTap.hasTarget) {
+            g_stroke.target = latchedTap.target;
+        } else {
+            g_stroke.target = *(float*)(w + TARGET_OFFSET);
+        }
     }
     *(float*)(w + TARGET_OFFSET) = g_stroke.target;
     m.sample.target = g_stroke.target;
@@ -818,6 +846,10 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
     int ownRub = *(int*)(w + 0xB20), ownUsd = *(int*)(w + 0xB24);
     BYTE ownFreeLandscape = w[WORLD_FREE_LANDSCAPE_OFFSET];
     BYTE ownDown = g_exeBase[DOWN_RVA], ownPress = g_exeBase[PRESS_RVA];
+    const float margin = ComputeBrushViewScopeMargin(m.kind, m.sample.brush);
+    const bool viewScoped = isfinite(m.sample.cursor[0]) && isfinite(m.sample.cursor[2]) &&
+                            ViewListScope_Begin(m.sample.cursor[0] - margin, m.sample.cursor[2] - margin,
+                                                m.sample.cursor[0] + margin, m.sample.cursor[2] + margin);
     bool ok = true;
     __try {
         for (int i = 0; i < 3; i++) w[kMenus[i]] = 0;
@@ -855,6 +887,9 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
     for (int i = 0; i < 3; i++) w[kMenus[i]] = ownMenus[i];
     WriteSampleWithoutTimer(w, own, own.state);
     memcpy(g_exeBase + TIMER_RVA, ownTimer, sizeof(ownTimer));
+    if (viewScoped) {
+        ViewListScope_End();
+    }
     return ok;
 }
 

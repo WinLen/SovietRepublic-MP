@@ -23,6 +23,7 @@
 #include "../session/money.h"
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
+#include <atomic>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -50,6 +51,22 @@ volatile long long g_presentCallCount = 0;
 // within a frame and the game crashes.
 static thread_local int t_presentDepth = 0;
 static volatile bool g_reentryLogged = false;
+static std::atomic<bool> g_processShuttingDown{ false };
+
+void PresentHook_BeginProcessShutdown(void)
+{
+    g_processShuttingDown.store(true, std::memory_order_release);
+}
+
+bool PresentHook_IsProcessShuttingDown(void)
+{
+    return g_processShuttingDown.load(std::memory_order_acquire);
+}
+
+void PresentHook_ResetShutdownForTest(void)
+{
+    g_processShuttingDown.store(false, std::memory_order_release);
+}
 
 // Presents the frame without g_origPresent (which leads back into the
 // overlay): through IDXGISwapChain1::Present1, which this module never hooks.
@@ -111,6 +128,9 @@ static HRESULT PresentFrame(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
 static HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags)
 {
+    if (g_processShuttingDown.load(std::memory_order_acquire)) {
+        return g_origPresent ? g_origPresent(pSwapChain, SyncInterval, Flags) : S_OK;
+    }
     if (t_presentDepth > 0) {
         if (!g_reentryLogged) {
             g_reentryLogged = true;

@@ -1,7 +1,7 @@
-[h1]☭ RepublicMP v1.8.32 — Кооперативный мультиплеер (RU / EN)[/h1]
+[h1]☭ RepublicMP v1.8.33 — Кооперативный мультиплеер (RU / EN)[/h1]
 
-[b]Новое в v1.8.32 (Protocol 73):[/b] Настройка направления границы «2 гос-в» — по центру (`X=0`) или по диагонали `ЮЗ -> СВ` (`X=Z`) во всех меню, лобби, панели `☭`, на миникарте, в 3D (`[F7]`) и кооп-сейвах.
-[b]В v1.8.28–1.8.31:[/b] Фикс семафоров/знаков/поездов (`65536`), десинков «1 гос-во», `C3D_FOREST`; Tesmio v0.3.3–0.4.6+; авто-синк DLL-модов (`RPMPMOD4`, Frontline).
+[b]Новое в v1.8.33 (Protocol 73):[/b] Камеро-независимый обзор дорожной/ЖД сети при терраформинге и посадке деревьев (фикс десинка на разном обзоре камеры), точная высота быстрого клика при шаге кадра и защита от краша при закрытии окна игры.
+[b]В v1.8.28–1.8.32:[/b] Граница «2 гос-в» (`X=0`/`X=Z`), семафоры/знаки/поезда (`65536`), фиксы «1 гос-во» и `C3D_FOREST`, Tesmio v0.3.3–0.4.6+, синк DLL-модов.
 
 Кооператив [b]Lockstep[/b]: [b]Steam P2P в 1 клик[/b] и [b]автопоиск LAN / Radmin VPN / Hamachi / ZeroTier (без Steam)[/b], [b]нативное меню[/b] ([b]v1.2.0.9[/b]), режим [b]«Два государства»[/b], [b]синхронизация модов Workshop[/b] и [b]60–144+ FPS интерполяция[/b]!
 
@@ -22,7 +22,7 @@
 [/list]
 
 [h2]🚀 Установка и запуск (RU):[/h2]
-1. Подпишитесь на мод в Steam Workshop (оба игрока, [b]v1.8.32[/b]).
+1. Подпишитесь на мод в Steam Workshop (оба игрока, [b]v1.8.33[/b]).
 2. Откройте папку мода (`Steam\steamapps\workshop\content\784150\3823543010\`) и [b]один раз[/b] запустите [b]START-COOP.bat[/b] (скопирует `dinput8.dll` и иконки в папку игры `SovietRepublic\`).
 3. Далее запускайте игру кнопкой [b]«Играть»[/b] в Steam — обновления подхватываются автоматически!
 4. [b]Хост:[/b] `КООПЕРАТИВ` -> `Создать сервер` -> `Продолжить кооп` / `Кооп-сохранения` / `Импорт одиночного` / `Новая своя игра` (локальный/VPN IP с кнопкой копирования виден в лобби и панели).
@@ -30,7 +30,7 @@
 
 [hr][/hr]
 
-[h1]🇬🇧 RepublicMP v1.8.32 — Co-op Multiplayer for Workers & Resources[/h1]
+[h1]🇬🇧 RepublicMP v1.8.33 — Co-op Multiplayer for Workers & Resources[/h1]
 
 Deterministic ([b]Lockstep[/b]) co-op mod with [b]1-click Steam P2P & Steam-free LAN auto-discovery[/b] (LAN / Radmin VPN / Hamachi / ZeroTier), native UI (game [b]v1.2.0.9[/b]), [b]"Two States on One Map"[/b], [b]Workshop mod sync[/b], and [b]60–144+ FPS interpolation[/b]!
 
@@ -51,7 +51,7 @@ Deterministic ([b]Lockstep[/b]) co-op mod with [b]1-click Steam P2P & Steam-free
 [/list]
 
 [h2]🚀 Installation & Launch (EN):[/h2]
-1. Subscribe to this Workshop mod (both players, [b]v1.8.32[/b]).
+1. Subscribe to this Workshop mod (both players, [b]v1.8.33[/b]).
 2. Open (`Steam\steamapps\workshop\content\784150\3823543010\`) and run [b]START-COOP.bat[/b] [b]once[/b] (installs `dinput8.dll` and icons into `SovietRepublic\`).
 3. Launch via [b]"Play"[/b] in Steam — Workshop updates load automatically!
 4. [b]Host:[/b] `CO-OP` -> `Host Server` -> `Continue Co-op` / `Co-op Saves` / `Import Singleplayer` / `New Custom Game` (local/VPN IP + Copy IP shown in lobby & sidebar).

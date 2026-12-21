@@ -378,3 +378,5 @@ bool Test_DllSync_IatDeterminismSandboxAndEngineIsolation();
 bool Test_DllSync_CoopSdkTwoStatesSaveDeltaAndDesyncAttribution();
 bool Test_DllSync_FrontlineMultiRootWipAndCustomResources();
 bool Test_TesmioLoaderBackcompat_V3V4V5();
+bool Test_V1833_BrushViewScopeAndStepTapTarget();
+bool Test_V1833_ShutdownPresentAndVehBypass();

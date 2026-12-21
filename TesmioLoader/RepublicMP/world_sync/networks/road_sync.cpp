@@ -964,9 +964,14 @@ static int EmptyAllManagersShortlists(__int64 thisPtr)
     return cleared;
 }
 
-int RoadSync_EmptyAllShortlistsForTest(__int64 worldPtr)
+int RoadSync_EmptyAllShortlists(__int64 worldPtr)
 {
     return EmptyAllManagersShortlists(worldPtr);
+}
+
+int RoadSync_EmptyAllShortlistsForTest(__int64 worldPtr)
+{
+    return RoadSync_EmptyAllShortlists(worldPtr);
 }
 
 static void ClearManagerUpgradeDemolishState(__int64 manager)

@@ -10883,3 +10883,74 @@ bool Test_V1829_Mode0CitizenShiftAndBuildModeSync()
 
     return true;
 }
+
+bool Test_V1833_ShutdownPresentAndVehBypass()
+{
+    printf("    [V1833-Shutdown: WM_DESTROY PresentHook Bypass & External LdrShutdown VEH Guard] ...\n");
+    fflush(stdout);
+
+    // 1) PresentHook shutdown latch state transitions
+    PresentHook_ResetShutdownForTest();
+    TEST_CHECK(!PresentHook_IsProcessShuttingDown());
+    PresentHook_BeginProcessShutdown();
+    TEST_CHECK(PresentHook_IsProcessShuttingDown());
+    PresentHook_ResetShutdownForTest();
+    TEST_CHECK(!PresentHook_IsProcessShuttingDown());
+
+    // 2) Pure predicate & self-module address classification
+    TEST_CHECK(!DiagLog_ShouldIgnoreShutdownException(false, false));
+    TEST_CHECK(!DiagLog_ShouldIgnoreShutdownException(false, true));
+    TEST_CHECK(DiagLog_ShouldIgnoreShutdownException(true, false));
+    TEST_CHECK(!DiagLog_ShouldIgnoreShutdownException(true, true));
+    TEST_CHECK(DiagLog_IsAddressInSelfModule(reinterpret_cast<const void*>(&DiagLog_BeginProcessShutdown)));
+
+    HMODULE hKernel = GetModuleHandleA("kernel32.dll");
+    void* extAddr = hKernel ? reinterpret_cast<void*>(GetProcAddress(hKernel, "GetTickCount64")) : nullptr;
+    TEST_CHECK(extAddr != nullptr);
+    TEST_CHECK(!DiagLog_IsAddressInSelfModule(extAddr));
+
+    // 3) After DiagLog_BeginProcessShutdown(), external module faults are ignored cleanly
+    //    while self-module faults STILL log via VEH!
+    std::filesystem::path root = std::filesystem::path(g_mockBaseDir) / "v1833_shutdown_guard";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    std::filesystem::path diagPath = root / "RepublicMP_Diagnostics.log";
+
+    DiagLog_ResetCrashHandlersForTest();
+    TEST_CHECK(!DiagLog_IsProcessShuttingDown());
+    TEST_CHECK(DiagLog_OpenTestFileForTest(diagPath.string().c_str()));
+
+    DiagCrashTestState st = {};
+    DiagLog_SetCrashTestSinkForTest(&DiagTest_CrashSink, &st);
+
+    DiagLog_BeginProcessShutdown();
+    TEST_CHECK(DiagLog_IsProcessShuttingDown());
+
+    EXCEPTION_RECORD recExt = {};
+    CONTEXT ctxExt = {};
+    EXCEPTION_POINTERS epExt = MakeSyntheticEp(recExt, ctxExt, EXCEPTION_ACCESS_VIOLATION,
+                                               reinterpret_cast<uintptr_t>(extAddr));
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epExt) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_GetVehLogCountForTest() == 0);
+    TEST_CHECK(st.vehLogs == 0);
+    TEST_CHECK(DiagLog_GetFatalCrashLoggedForTest() == 0);
+
+    EXCEPTION_RECORD recSelf = {};
+    CONTEXT ctxSelf = {};
+    EXCEPTION_POINTERS epSelf = MakeSyntheticEp(recSelf, ctxSelf, EXCEPTION_ACCESS_VIOLATION,
+                                                reinterpret_cast<uintptr_t>(&DiagLog_BeginProcessShutdown));
+    TEST_CHECK(DiagLog_InvokeVehForTest(&epSelf) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(DiagLog_GetVehLogCountForTest() == 1);
+    TEST_CHECK(st.vehLogs == 1);
+
+    DiagLog_CloseTestFileForTest();
+    std::vector<unsigned char> tailBytes;
+    DiagLog_ReadFileTail(diagPath.string().c_str(), 16384u, tailBytes);
+    std::string diagText(reinterpret_cast<const char*>(tailBytes.data()), tailBytes.size());
+    TEST_CHECK(diagText.find("=== RepublicMP Diagnostics Shutting Down ===") != std::string::npos);
+
+    DiagLog_ResetCrashHandlersForTest();
+    std::filesystem::remove_all(root, ec);
+    return true;
+}

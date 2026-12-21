@@ -26,6 +26,10 @@ void DiagLog_Flush(void);
 bool DiagLog_FlushCrashSafe(void);
 // Writes an idempotent "=== RepublicMP Diagnostics Shutting Down ===" marker (unless a fatal crash was logged) and flushes crash-safely.
 void DiagLog_WriteCleanShutdownMarker(void);
+void DiagLog_BeginProcessShutdown(void);
+bool DiagLog_IsProcessShuttingDown(void);
+bool DiagLog_IsAddressInSelfModule(const void* addr);
+bool DiagLog_ShouldIgnoreShutdownException(bool shuttingDown, bool inSelfModule);
 
 // Optional test sink observing DiagLog_Printf and DiagLog_CrashPrintf output (category, body).
 typedef void (*DiagLogPrintfTestSinkFn)(const char* category, const char* body, void* ctx);

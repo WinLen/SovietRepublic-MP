@@ -61,5 +61,6 @@ bool BrushTools_SubmitSmokeTreeDemolish(const float pos[3], float radius = 15.0f
 void BrushTools_FillFixedTimer(unsigned char timerBytes[16], float fixedFps);
 void BrushTools_ResetStepPressForTest();
 float BrushTools_GetLockedTargetForTest();
+float BrushTools_ComputeViewScopeMarginForTest(int kind, float brushUi);
 
 

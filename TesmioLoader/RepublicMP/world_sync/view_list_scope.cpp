@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See view_list_scope.h.
 #include "view_list_scope.h"
-#include "networks/road_sync.h" // RoadSync_GetCategoryInfo (the network managers)
+#include "networks/road_sync.h" // RoadSync_GetCategoryInfo, RoadSync_EmptyAllShortlists
+#include "../core/engine_rva.h"
+#include "../core/safe_mem.h"
 #include <vector>
 #include <algorithm>
 
-#define WORLD_THIS_RVA 0xA1EF20
 #define RENDERER_RVA 0x9E03A0
 #define RENDERER_LOCK_OFFSET 0x80
 #define GAME_ALLOCATE_RVA 0x1a20 // FUN_1400019e0(count, stride)
@@ -39,11 +40,37 @@ struct NetScope {
     std::vector<__int64> before; // the committed edges at Begin, sorted
 };
 
-static NetScope g_nets[ROAD_SYNC_CATEGORY_COUNT];
+#define ROAD_SYNC_MAX_NETS (ROAD_SYNC_CATEGORY_COUNT + 1)
+
+static NetScope g_nets[ROAD_SYNC_MAX_NETS];
 static int g_netCount = 0;
 static int g_depth = 0;
 static CRITICAL_SECTION* g_rendererLock = nullptr;
 static std::vector<__int64> g_whole; // scratch: a committed vector, sorted
+
+#if defined(__SANITIZE_ADDRESS__)
+extern "C" void* __asan_region_is_poisoned(void* beg, size_t size);
+#endif
+
+static bool CanAccessNetworkViewLists(__int64 network)
+{
+    if (!IsPointerLikeX64(static_cast<uint64_t>(network))) return false;
+#if defined(__SANITIZE_ADDRESS__)
+    if (__asan_region_is_poisoned(reinterpret_cast<void*>(network), NET_SECOND_OFFSET + 24u) != nullptr) {
+        return false;
+    }
+#endif
+    unsigned char probe = 0;
+    return SafeMemcpyPod(&probe, reinterpret_cast<const void*>(network + NET_SECOND_OFFSET + 23), 1);
+}
+
+static bool AlreadySwappedNetwork(__int64 network)
+{
+    for (int i = 0; i < g_netCount; ++i) {
+        if (g_nets[i].network == network) return true;
+    }
+    return false;
+}
 
 void ViewListScope_Bind(const TsmHost* host)
 {
@@ -238,6 +265,40 @@ static void RestoreAll()
     g_whole.clear();
 }
 
+static bool SwapSingleNetworkManager(__int64 network, const float box[4],
+                                     AllocateFn allocate, ReleaseFn release)
+{
+    if (!network || AlreadySwappedNetwork(network) || !CanAccessNetworkViewLists(network) ||
+        g_netCount >= ROAD_SYNC_MAX_NETS) {
+        return true;
+    }
+    const long long whole = WholeCount(network);
+    if (whole < 0) return false;
+    NetScope& n = g_nets[g_netCount++];
+    n.network = network;
+    n.swapped = 0;
+    if (!KeepBefore(n, network, whole)) return false;
+    static const __int64 kLists[2] = { NET_VIEW_OFFSET, NET_SECOND_OFFSET };
+    long long sel = 0;
+    for (int k = 0; k < 2; k++) {
+        ListSwap& s = n.lists[k];
+        s.header = network + kLists[k];
+        if (!ReadHeader(s.header, &s.begin, &s.end, &s.cap)) return false;
+        s.bufCount = (size_t)whole + LIST_SLACK;
+        s.buf = (__int64)allocate(s.bufCount, 8);
+        if (!s.buf) return false;
+        if (k == 0) sel = SelectEdges(network, box, (__int64*)s.buf, whole);
+        else memcpy((void*)s.buf, (const void*)n.lists[0].buf, (size_t)sel * 8); // same edges in both lists
+        if (sel < 0) {
+            release((void*)s.buf, s.bufCount, 8);
+            return false;
+        }
+        WriteHeader(s.header, s.buf, s.buf + sel * 8, s.buf + (__int64)s.bufCount * 8);
+        n.swapped++;
+    }
+    return true;
+}
+
 bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ)
 {
     if (g_depth > 0) {
@@ -254,37 +315,19 @@ bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ)
     for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT && ok; c++) {
         const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(c);
         __int64 network = 0;
-        __try {
-            network = info ? *(__int64*)(world + info->managerOffset) : 0;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (info && !SafeReadPod((const void*)(world + info->managerOffset), &network)) {
             network = 0;
         }
-        if (!network) continue;
-        long long whole = WholeCount(network);
-        if (whole < 0) { ok = false; break; }
-        NetScope& n = g_nets[g_netCount++];
-        n.network = network;
-        n.swapped = 0;
-        if (!KeepBefore(n, network, whole)) { ok = false; break; }
-        static const __int64 kLists[2] = { NET_VIEW_OFFSET, NET_SECOND_OFFSET };
-        long long sel = 0;
-        for (int k = 0; k < 2; k++) {
-            ListSwap& s = n.lists[k];
-            s.header = network + kLists[k];
-            if (!ReadHeader(s.header, &s.begin, &s.end, &s.cap)) { ok = false; break; }
-            s.bufCount = (size_t)whole + LIST_SLACK;
-            s.buf = (__int64)allocate(s.bufCount, 8);
-            if (!s.buf) { ok = false; break; }
-            if (k == 0) sel = SelectEdges(network, box, (__int64*)s.buf, whole);
-            else memcpy((void*)s.buf, (const void*)n.lists[0].buf, (size_t)sel * 8); // same edges in both lists
-            if (sel < 0) {
-                release((void*)s.buf, s.bufCount, 8);
-                ok = false;
-                break;
-            }
-            WriteHeader(s.header, s.buf, s.buf + sel * 8, s.buf + (__int64)s.bufCount * 8);
-            n.swapped++;
+        ok = SwapSingleNetworkManager(network, box, allocate, release);
+    }
+    if (ok) {
+        __int64 secondRailNet = 0;
+        if (SafeReadPod((const void*)(world + SECOND_RAIL_NETWORK_OFFSET), &secondRailNet) && secondRailNet) {
+            ok = SwapSingleNetworkManager(secondRailNet, box, allocate, release);
         }
+    }
+    if (ok) {
+        (void)RoadSync_EmptyAllShortlists(world);
     }
     if (!ok) {
         RestoreAll();
