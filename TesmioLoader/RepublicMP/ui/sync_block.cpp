@@ -404,12 +404,14 @@ static void DrawLobbyPlayersBox(SessionState st, bool isReconnect, float winW)
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     {
         const bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
+        const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
         const bool localIsHost = SaveSync_IsHostRole() || st == SESSION_HOST_LISTENING || st == SESSION_HOST_JOINING;
         const bool russian = (Lang_Get() == MP_LANG_RU);
 
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.92f, 0.48f, 1.0f));
         ImGui::TextUnformatted(twoStates
-            ? Tr("● Игрок 1 (Хост — Западная ССР):", "● Player 1 (Host — West SSR):")
+            ? (isDiag ? Tr("● Игрок 1 (Хост — СЗ ССР):", "● Player 1 (Host — NW SSR):")
+                      : Tr("● Игрок 1 (Хост — Западная ССР):", "● Player 1 (Host — West SSR):"))
             : Tr("● Игрок 1 (Хост сервера):", "● Player 1 (Server Host):"));
         ImGui::PopStyleColor();
         ImGui::SameLine(275.0f);
@@ -455,7 +457,8 @@ static void DrawLobbyPlayersBox(SessionState st, bool isReconnect, float winW)
         float pulse = 0.65f + 0.35f * sinf((float)GetTickCount64() * 0.005f);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.78f, 0.28f, pulse));
         ImGui::TextUnformatted(twoStates
-            ? Tr("◌ Игрок 2 (Партнёр — Восточная ССР):", "◌ Player 2 (Partner — East SSR):")
+            ? (isDiag ? Tr("◌ Игрок 2 (Партнёр — ЮВ ССР):", "◌ Player 2 (Partner — SE SSR):")
+                      : Tr("◌ Игрок 2 (Партнёр — Восточная ССР):", "◌ Player 2 (Partner — East SSR):"))
             : Tr("◌ Игрок 2 (Партнёр по коопу):", "◌ Player 2 (Co-op Partner):"));
         ImGui::PopStyleColor();
         ImGui::SameLine(275.0f);
@@ -582,16 +585,72 @@ static void DrawLobbySyncProgressBox(int step, int totalSteps, int percent,
     ImGui::PopStyleColor();
 }
 
+static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool fullCap, float borderW)
+{
+    char modeBtn[128];
+    _snprintf_s(modeBtn, sizeof(modeBtn), _TRUNCATE,
+                Tr("Режим: %s", "Mode: %s"),
+                twoStates ? (isDiag ? Tr("Два государства (СЗ и ЮВ)", "Two States (NW & SE)")
+                                    : Tr("Два государства (Запад и Восток)", "Two States (West & East)"))
+                          : Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"));
+    if (ImGui::Button(modeBtn, ImVec2(315.0f, 26.0f))) {
+        const int nextMode = twoStates ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES;
+        TwoStates_SetMode(nextMode);
+        TwoStates_ReapplyWaitingLobbySettings();
+        TwoStates_SaveSettings();
+        if (SaveSync_GetState() == SESSION_HOST_LISTENING && !SaveSync_IsWaitingForReconnect()) {
+            LanDiscovery_UpdateHostingMode(static_cast<uint8_t>(nextMode));
+        }
+    }
+
+    if (!twoStates) return;
+
+    ImGui::SameLine();
+    char capBtn[128];
+    _snprintf_s(capBtn, sizeof(capBtn), _TRUNCATE,
+                Tr("Капитал: %s", "Capital: %s"),
+                fullCap ? Tr("100% каждому", "100% Each") : Tr("50% / 50% пополам", "50% / 50% Split"));
+    if (ImGui::Button(capBtn, ImVec2(315.0f, 26.0f))) {
+        TwoStates_SetFullStartingCapital(!fullCap);
+        TwoStates_ReapplyWaitingLobbySettings();
+        TwoStates_SaveSettings();
+    }
+
+    const char* orientBtn = isDiag
+        ? Tr("Граница: Диагональ (ЮЗ -> СВ)", "Border: Diagonal (SW -> NE)")
+        : Tr("Граница: По центру (Запад / Восток)", "Border: Center (West / East)");
+    if (ImGui::Button(orientBtn, ImVec2(380.0f, 26.0f))) {
+        const int nextOrient = isDiag ? COOP_BORDER_VERTICAL : COOP_BORDER_DIAGONAL;
+        TwoStates_SetBorderOrientation(nextOrient);
+        TwoStates_ReapplyWaitingLobbySettings();
+        TwoStates_SaveSettings();
+    }
+
+    ImGui::SameLine();
+    char brdBtn[96];
+    _snprintf_s(brdBtn, sizeof(brdBtn), _TRUNCATE,
+                Tr("Погранзона: ±%.0f м", "Border Zone: ±%.0f m"), borderW);
+    if (ImGui::Button(brdBtn, ImVec2(250.0f, 26.0f))) {
+        float nextW = (borderW < 200.0f) ? 250.0f
+                    : (borderW < 400.0f) ? 500.0f
+                    : (borderW < 800.0f) ? 1000.0f : 100.0f;
+        TwoStates_SetBorderHalfWidth(nextW);
+        TwoStates_SaveSettings();
+    }
+}
+
 static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
 {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.08f, 0.95f));
-    ImGui::BeginChild("##lobby_host_settings", ImVec2(winW - 40.0f, 152.0f), true);
-    {
-        bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
-        bool fullCap = TwoStates_GetFullStartingCapital();
-        float borderW = TwoStates_GetBorderHalfWidth();
-        bool lockTreasuryRules = isReconnect || TwoStates_IsLoadedFromCoopSave();
+    const bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
+    const bool fullCap = TwoStates_GetFullStartingCapital();
+    const float borderW = TwoStates_GetBorderHalfWidth();
+    const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+    const bool lockTreasuryRules = isReconnect || TwoStates_IsLoadedFromCoopSave();
+    const float childHeight = (!lockTreasuryRules && twoStates) ? 186.0f : 152.0f;
 
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.08f, 0.95f));
+    ImGui::BeginChild("##lobby_host_settings", ImVec2(winW - 40.0f, childHeight), true);
+    {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.34f, 1.0f));
         ImGui::TextUnformatted(lockTreasuryRules
             ? Tr("ПАРАМЕТРЫ ЗАГРУЖЕННОЙ КООП-СЕССИИ:", "LOADED CO-OP SESSION PARAMETERS:")
@@ -601,51 +660,20 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
 
         PushSovietButtonStyle(false);
         if (!lockTreasuryRules) {
-            char modeBtn[128];
-            _snprintf_s(modeBtn, sizeof(modeBtn), _TRUNCATE,
-                        Tr("Режим: %s", "Mode: %s"),
-                        twoStates ? Tr("Два государства (Запад и Восток)", "Two States (West & East)")
-                                  : Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"));
-            if (ImGui::Button(modeBtn, ImVec2(315.0f, 26.0f))) {
-                const int nextMode = twoStates ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES;
-                TwoStates_SetMode(nextMode);
-                TwoStates_ReapplyWaitingLobbySettings();
-                TwoStates_SaveSettings();
-                if (SaveSync_GetState() == SESSION_HOST_LISTENING && !SaveSync_IsWaitingForReconnect()) {
-                    LanDiscovery_UpdateHostingMode(static_cast<uint8_t>(nextMode));
-                }
-            }
-
-            if (twoStates) {
-                ImGui::SameLine();
-                char capBtn[128];
-                _snprintf_s(capBtn, sizeof(capBtn), _TRUNCATE,
-                            Tr("Капитал: %s", "Capital: %s"),
-                            fullCap ? Tr("100% каждому", "100% Each") : Tr("50% / 50% пополам", "50% / 50% Split"));
-                if (ImGui::Button(capBtn, ImVec2(190.0f, 26.0f))) {
-                    TwoStates_SetFullStartingCapital(!fullCap);
-                    TwoStates_ReapplyWaitingLobbySettings();
-                    TwoStates_SaveSettings();
-                }
-
-                ImGui::SameLine();
-                char brdBtn[96];
-                _snprintf_s(brdBtn, sizeof(brdBtn), _TRUNCATE,
-                            Tr("Зона: ±%.0fм", "Zone: ±%.0fm"), borderW);
-                if (ImGui::Button(brdBtn, ImVec2(110.0f, 26.0f))) {
-                    float nextW = (borderW < 200.0f) ? 250.0f
-                                : (borderW < 400.0f) ? 500.0f
-                                : (borderW < 800.0f) ? 1000.0f : 100.0f;
-                    TwoStates_SetBorderHalfWidth(nextW);
-                    TwoStates_SaveSettings();
-                }
-            }
+            DrawLobbyEditableHostControls(twoStates, isDiag, fullCap, borderW);
+        } else if (twoStates) {
+            const char* modeDesc = isDiag
+                ? Tr("Два государства (СЗ и ЮВ)", "Two States (NW & SE)")
+                : Tr("Два государства (Запад и Восток)", "Two States (West & East)");
+            const char* orientDesc = isDiag
+                ? Tr("Диагональ ЮЗ->СВ", "Diagonal SW->NE")
+                : "X=0";
+            ImGui::Text(Tr("Режим: %s | Погранзона (%s): ±%.0f м",
+                           "Mode: %s | Border Zone (%s): ±%.0f m"),
+                        modeDesc, orientDesc, borderW);
         } else {
-            ImGui::Text(Tr("Режим: %s | Пограничная зона X=0: ±%.0f м",
-                           "Mode: %s | Border Zone X=0: ±%.0f m"),
-                        twoStates ? Tr("Два государства (Запад и Восток)", "Two States (West & East)")
-                                  : Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"),
-                        borderW);
+            ImGui::Text(Tr("Режим: %s", "Mode: %s"),
+                        Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"));
         }
         PopSovietButtonStyle();
 
@@ -653,9 +681,12 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
         if (twoStates) {
             double r1 = TwoStates_GetRubles(1), u1 = TwoStates_GetDollars(1);
             double r2 = TwoStates_GetRubles(2), u2 = TwoStates_GetDollars(2);
-            ImGui::Text(Tr("Казна Запада (Вы): %.0f РУБ / %.0f $   |   Казна Востока (Партнёр): %.0f РУБ / %.0f $",
-                           "West Treasury (You): %.0f RUB / %.0f $   |   East Treasury (Partner): %.0f RUB / %.0f $"),
-                        r1, u1, r2, u2);
+            ImGui::Text(isDiag
+                ? Tr("Казна СЗ (Вы): %.0f РУБ / %.0f $   |   Казна ЮВ (Партнёр): %.0f РУБ / %.0f $",
+                     "NW Treasury (You): %.0f RUB / %.0f $   |   SE Treasury (Partner): %.0f RUB / %.0f $")
+                : Tr("Казна Запада (Вы): %.0f РУБ / %.0f $   |   Казна Востока (Партнёр): %.0f РУБ / %.0f $",
+                     "West Treasury (You): %.0f RUB / %.0f $   |   East Treasury (Partner): %.0f RUB / %.0f $"),
+                r1, u1, r2, u2);
         } else {
             double r1 = TwoStates_GetRubles(1), u1 = TwoStates_GetDollars(1);
             ImGui::Text(Tr("Общая казна республики: %.0f РУБ / %.0f $",

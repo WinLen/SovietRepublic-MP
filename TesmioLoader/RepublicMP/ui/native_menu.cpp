@@ -501,6 +501,7 @@ static void BuildHostSubMenu(BYTE* menuObj, bool hasContinue, int clicked, int c
 enum SettingsMenuAction {
     SACT_MODE = 0,
     SACT_CAPITAL,
+    SACT_BORDER_ORIENT,
     SACT_BORDER_WIDTH,
     SACT_MAP_BORDERS,
     SACT_MODS,
@@ -538,6 +539,11 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             addEntry(SACT_CAPITAL, fullCap
                 ? TrW(L"Казна: 100% каждому", L"Budget: 100% Each")
                 : TrW(L"Казна: Делить 50/50", L"Budget: Split 50/50"));
+
+            bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+            addEntry(SACT_BORDER_ORIENT, isDiag
+                ? TrW(L"Граница: Диагональ", L"Border: Diagonal")
+                : TrW(L"Граница: По центру", L"Border: Center"));
 
             wchar_t bwLine[64] = {};
             int bw = (int)std::lround(TwoStates_GetBorderHalfWidth());
@@ -593,6 +599,17 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
         } else if (act == SACT_CAPITAL) {
             TwoStates_SetFullStartingCapital(!TwoStates_GetFullStartingCapital());
             TwoStates_SaveSettings();
+        } else if (act == SACT_BORDER_ORIENT) {
+            int next = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL)
+                ? COOP_BORDER_VERTICAL
+                : COOP_BORDER_DIAGONAL;
+            TwoStates_SetBorderOrientation(next);
+            TwoStates_SaveSettings();
+            TwoStates_AddToast((next == COOP_BORDER_DIAGONAL)
+                ? Tr("Граница 2 гос.: по диагонали с нижнего левого угла на верхний правый",
+                     "2-State border: diagonal from bottom-left corner to top-right corner")
+                : Tr("Граница 2 гос.: по центру карты с севера на юг (Запад / Восток)",
+                     "2-State border: center of map North-South (West / East)"), 0);
         } else if (act == SACT_BORDER_WIDTH) {
             float cur = TwoStates_GetBorderHalfWidth();
             float next = 250.0f;
@@ -1444,6 +1461,16 @@ static void DrawSidebarSingleplayerSection(BYTE* menuObj, float leftX, float& cu
         }
         currentY += btnStep;
 
+        bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+        if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
+                              isDiag ? TrW(L"Граница: Диагональ", L"Border: Diagonal")
+                                     : TrW(L"Граница: По центру", L"Border: Center"),
+                              "editor/mp_icon_border.png")) {
+            TwoStates_SetBorderOrientation(isDiag ? COOP_BORDER_VERTICAL : COOP_BORDER_DIAGONAL);
+            TwoStates_SaveSettings();
+        }
+        currentY += btnStep;
+
         bool show3D = TwoStates_GetShow3DBorder();
         if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
                               show3D ? TrW(L"3D-граница: ВКЛ [F7]", L"3D Border: ON [F7]")
@@ -1501,9 +1528,13 @@ static void DrawSidebarActiveCoopStatus(SessionState st, float leftX, float& cur
 {
     if (TwoStates_IsActive()) {
         int me = TwoStates_LocalState();
+        bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
         DrawSidebarText(leftX, currentY, 0xFF881111, false,
-                        me == 1 ? TrW(L"Роль: Западная ССР (Хост)", L"Role: West SSR (Host)")
-                                : TrW(L"Роль: Восточная ССР (Игрок 2)", L"Role: East SSR (Player 2)"));
+                        me == 1
+                            ? (isDiag ? TrW(L"Роль: СЗ ССР (Хост)", L"Role: NW SSR (Host)")
+                                      : TrW(L"Роль: Западная ССР (Хост)", L"Role: West SSR (Host)"))
+                            : (isDiag ? TrW(L"Роль: ЮВ ССР (Игрок 2)", L"Role: SE SSR (Player 2)")
+                                      : TrW(L"Роль: Восточная ССР (Игрок 2)", L"Role: East SSR (Player 2)")));
     } else {
         DrawSidebarText(leftX, currentY, 0xFF881111, false,
                         TrW(L"Режим: Общая республика", L"Mode: Shared Republic"));

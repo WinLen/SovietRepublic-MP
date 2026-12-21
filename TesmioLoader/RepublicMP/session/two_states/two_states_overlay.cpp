@@ -377,6 +377,22 @@ bool TwoStates_ApplyCameraView(const float pos[3], const float lookAt[3])
     return true;
 }
 
+static void GetBorderBasis(int orient, float* outTx, float* outTz, float* outNx, float* outNz)
+{
+    if (orient == COOP_BORDER_DIAGONAL) {
+        constexpr float kInvSqrt2 = 0.70710678f;
+        *outTx = kInvSqrt2;
+        *outTz = kInvSqrt2;
+        *outNx = kInvSqrt2;
+        *outNz = -kInvSqrt2;
+    } else {
+        *outTx = 0.0f;
+        *outTz = 1.0f;
+        *outNx = 1.0f;
+        *outNz = 0.0f;
+    }
+}
+
 static bool ApplyInitialCoopCamera(float posX, float posZ, float lookX, float lookZ,
                                    float outPos[3], float outLook[3])
 {
@@ -398,9 +414,11 @@ void TwoStates_ComputeInitialFramingFallback(bool isHost, bool isTwoStates,
     float pos[3] = {};
     float look[3] = {};
     if (isTwoStates) {
+        float tx = 0.0f, tz = 1.0f, nx = 1.0f, nz = 0.0f;
+        GetBorderBasis(TwoStates_GetBorderOrientation(), &tx, &tz, &nx, &nz);
         const float sign = isHost ? -1.0f : 1.0f;
-        pos[0] = sign * 80.0f;  pos[1] = 180.0f; pos[2] = 0.0f;
-        look[0] = sign * 450.0f; look[1] = 30.0f; look[2] = 0.0f;
+        pos[0] = sign * 80.0f * nx;   pos[1] = 180.0f; pos[2] = sign * 80.0f * nz;
+        look[0] = sign * 450.0f * nx; look[1] = 30.0f; look[2] = sign * 450.0f * nz;
     } else {
         pos[0] = 0.0f;  pos[1] = 180.0f; pos[2] = 370.0f;
         look[0] = 0.0f; look[1] = 30.0f;  look[2] = 0.0f;
@@ -413,8 +431,12 @@ void TwoStates_ApplyInitialFraming(bool isHost, bool isTwoStates,
                                    float outPos[3], float outLook[3])
 {
     if (isTwoStates) {
-        float sign = isHost ? -1.0f : 1.0f;
-        ApplyInitialCoopCamera(sign * 80.0f, 0.0f, sign * 450.0f, 0.0f, outPos, outLook);
+        float tx = 0.0f, tz = 1.0f, nx = 1.0f, nz = 0.0f;
+        GetBorderBasis(TwoStates_GetBorderOrientation(), &tx, &tz, &nx, &nz);
+        const float sign = isHost ? -1.0f : 1.0f;
+        ApplyInitialCoopCamera(sign * 80.0f * nx, sign * 80.0f * nz,
+                               sign * 450.0f * nx, sign * 450.0f * nz,
+                               outPos, outLook);
     } else {
         ApplyInitialCoopCamera(0.0f, 370.0f, 0.0f, 0.0f, outPos, outLook);
     }
@@ -496,8 +518,12 @@ static void LogAppliedCoopCamera(int kind, const float pos[3], const float look[
         Logf("republicmp  CAMERA: restored saved Client view (pos=[%.1f, %.1f, %.1f], look=[%.1f, %.1f, %.1f])",
              pos[0], pos[1], pos[2], look[0], look[1], look[2]);
     } else if (kind == PENDING_CAM_INITIAL_FRAMING) {
+        const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+        const char* roleName = isDiag
+            ? (isHost ? "Host (NW)" : "Client (SE)")
+            : (isHost ? "Host (West)" : "Client (East)");
         Logf("republicmp  CAMERA: applied initial %s framing (mode=%s)",
-             isHost ? "Host (West)" : "Client (East)", twoStates ? "TwoStates" : "OneState");
+             roleName, twoStates ? (isDiag ? "TwoStatesDiag" : "TwoStates") : "OneState");
     }
 }
 
@@ -950,71 +976,195 @@ static void DrawHudMinimapTextPill(float cx, float cy, float maxPillW, float uiS
     BindHudTexture(HUD_SOLID_TEX_PTR_RVA);
 }
 
-static void DrawNativeMinimapTwoStatesBorders(float cx, float cy, float mapSize, float uiScale)
+struct MinimapBorderPalette {
+    int myState;
+    float half;
+    float borderZoneHalfPx;
+    float ownTint[4];
+    float partnerTint[4];
+    const float* state1Tint;
+    const float* state2Tint;
+    float zoneCol[4];
+    float state1EdgeCol[4];
+    float state2EdgeCol[4];
+    float brdRedCol[4];
+    float brdGoldCol[4];
+    float ownFrameCol[4];
+    float ownBg[4];
+    float ownBrd[4];
+    float partnerBg[4];
+    float partnerBrd[4];
+};
+
+static MinimapBorderPalette BuildMinimapBorderPalette(float mapSize)
 {
-    int myState = TwoStates_LocalState(); // 1 = West (X < 0), 2 = East (X > 0)
-    float half = mapSize * 0.5f;
+    const int myState = TwoStates_LocalState();
+    const float half = mapSize * 0.5f;
     float borderZoneHalfPx = (g_borderHalfWidth / 20000.0f) * mapSize;
     if (borderZoneHalfPx < 1.5f) borderZoneHalfPx = 1.5f;
     if (borderZoneHalfPx > half * 0.45f) borderZoneHalfPx = half * 0.45f;
 
-    const float ownTint[4]     = { 0.18f, 0.82f, 0.37f, 0.10f };
-    const float partnerTint[4] = { 0.92f, 0.25f, 0.22f, 0.10f };
-    const float* westTint      = (myState == 1) ? ownTint : partnerTint;
-    const float* eastTint      = (myState == 2) ? ownTint : partnerTint;
+    MinimapBorderPalette p = {
+        myState,
+        half,
+        borderZoneHalfPx,
+        { 0.18f, 0.82f, 0.37f, 0.10f },
+        { 0.92f, 0.25f, 0.22f, 0.10f },
+        nullptr,
+        nullptr,
+        { 1.00f, 0.84f, 0.24f, 0.15f },
+        { 0.35f, 0.78f, 1.00f, 0.72f },
+        { 1.00f, 0.69f, 0.27f, 0.72f },
+        { 1.00f, 0.25f, 0.20f, 0.92f },
+        { 1.00f, 0.90f, 0.37f, 0.85f },
+        { 0.30f, 0.94f, 0.47f, 0.80f },
+        { 0.06f, 0.20f, 0.09f, 0.90f },
+        { 0.31f, 0.94f, 0.49f, 0.96f },
+        { 0.22f, 0.08f, 0.08f, 0.90f },
+        { 1.00f, 0.43f, 0.37f, 0.94f },
+    };
+    p.state1Tint = (myState == 1) ? p.ownTint : p.partnerTint;
+    p.state2Tint = (myState == 2) ? p.ownTint : p.partnerTint;
+    return p;
+}
 
-    const float zoneCol[4]     = { 1.00f, 0.84f, 0.24f, 0.15f };
-    const float westEdgeCol[4] = { 0.35f, 0.78f, 1.00f, 0.72f };
-    const float eastEdgeCol[4] = { 1.00f, 0.69f, 0.27f, 0.72f };
-    const float brdRedCol[4]   = { 1.00f, 0.25f, 0.20f, 0.92f };
-    const float brdGoldCol[4]  = { 1.00f, 0.90f, 0.37f, 0.85f };
-    const float ownFrameCol[4] = { 0.30f, 0.94f, 0.47f, 0.80f };
+static void DrawMinimapStatePills(const MinimapBorderPalette& p, float uiScale,
+                                  float pill1X, float pill1Y, const wchar_t* state1Lbl,
+                                  float pill2X, float pill2Y, const wchar_t* state2Lbl)
+{
+    const float maxPillW = p.half - 10.0f * uiScale;
+    if (maxPillW <= 40.0f) return;
+    DrawHudMinimapTextPill(pill1X, pill1Y, maxPillW, uiScale, state1Lbl,
+                           (p.myState == 1) ? p.ownBg : p.partnerBg,
+                           (p.myState == 1) ? p.ownBrd : p.partnerBrd,
+                           (p.myState == 1) ? 0xFFB9FFC8u : 0xFFFFCDC3u);
+    DrawHudMinimapTextPill(pill2X, pill2Y, maxPillW, uiScale, state2Lbl,
+                           (p.myState == 2) ? p.ownBg : p.partnerBg,
+                           (p.myState == 2) ? p.ownBrd : p.partnerBrd,
+                           (p.myState == 2) ? 0xFFB9FFC8u : 0xFFFFCDC3u);
+}
 
-    // Subtle territory tint on West (X < 0) and East (X > 0) halves (matching v1.4.1)
-    float sideW = half - borderZoneHalfPx;
+static void DrawMinimapVerticalBorders(float cx, float cy, float mapSize, float uiScale,
+                                       const MinimapBorderPalette& p)
+{
+    const float sideW = p.half - p.borderZoneHalfPx;
     if (sideW > 2.0f) {
-        DrawHudSolidQuad(cx - borderZoneHalfPx - sideW * 0.5f, cy, sideW, mapSize, westTint);
-        DrawHudSolidQuad(cx + borderZoneHalfPx + sideW * 0.5f, cy, sideW, mapSize, eastTint);
+        DrawHudSolidQuad(cx - p.borderZoneHalfPx - sideW * 0.5f, cy, sideW, mapSize, p.state1Tint);
+        DrawHudSolidQuad(cx + p.borderZoneHalfPx + sideW * 0.5f, cy, sideW, mapSize, p.state2Tint);
     }
 
-    DrawHudSolidQuad(cx, cy, borderZoneHalfPx * 2.0f, mapSize, zoneCol);
-    DrawHudSolidQuad(cx - borderZoneHalfPx, cy, fmaxf(1.0f, 1.2f * uiScale), mapSize, westEdgeCol);
-    DrawHudSolidQuad(cx + borderZoneHalfPx, cy, fmaxf(1.0f, 1.2f * uiScale), mapSize, eastEdgeCol);
-    DrawHudSolidQuad(cx, cy, fmaxf(2.0f, 2.4f * uiScale), mapSize, brdRedCol);
-    DrawHudSolidQuad(cx, cy, fmaxf(1.0f, 1.1f * uiScale), mapSize, brdGoldCol);
+    DrawHudSolidQuad(cx, cy, p.borderZoneHalfPx * 2.0f, mapSize, p.zoneCol);
+    DrawHudSolidQuad(cx - p.borderZoneHalfPx, cy, fmaxf(1.0f, 1.2f * uiScale), mapSize, p.state1EdgeCol);
+    DrawHudSolidQuad(cx + p.borderZoneHalfPx, cy, fmaxf(1.0f, 1.2f * uiScale), mapSize, p.state2EdgeCol);
+    DrawHudSolidQuad(cx, cy, fmaxf(2.0f, 2.4f * uiScale), mapSize, p.brdRedCol);
+    DrawHudSolidQuad(cx, cy, fmaxf(1.0f, 1.1f * uiScale), mapSize, p.brdGoldCol);
 
     // Outer 3-edge highlight on player's own half (no duplicate vertical line on the X=0 center border)
-    float frameT  = fmaxf(1.5f, 2.0f * uiScale);
-    float halfT   = frameT * 0.5f;
-    float ownCx   = (myState == 1) ? (cx - half * 0.5f) : (cx + half * 0.5f);
-    float outerX  = (myState == 1) ? (cx - half + halfT) : (cx + half - halfT);
-    DrawHudSolidQuad(ownCx, cy - half + halfT, half, frameT, ownFrameCol);
-    DrawHudSolidQuad(ownCx, cy + half - halfT, half, frameT, ownFrameCol);
-    DrawHudSolidQuad(outerX, cy, frameT, mapSize - frameT * 2.0f, ownFrameCol);
+    const float frameT = fmaxf(1.5f, 2.0f * uiScale);
+    const float halfT  = frameT * 0.5f;
+    const float ownCx  = (p.myState == 1) ? (cx - p.half * 0.5f) : (cx + p.half * 0.5f);
+    const float outerX = (p.myState == 1) ? (cx - p.half + halfT) : (cx + p.half - halfT);
+    DrawHudSolidQuad(ownCx, cy - p.half + halfT, p.half, frameT, p.ownFrameCol);
+    DrawHudSolidQuad(ownCx, cy + p.half - halfT, p.half, frameT, p.ownFrameCol);
+    DrawHudSolidQuad(outerX, cy, frameT, mapSize - frameT * 2.0f, p.ownFrameCol);
 
-    const float ownBg[4]      = { 0.06f, 0.20f, 0.09f, 0.90f };
-    const float ownBrd[4]     = { 0.31f, 0.94f, 0.49f, 0.96f };
-    const float partnerBg[4]  = { 0.22f, 0.08f, 0.08f, 0.90f };
-    const float partnerBrd[4] = { 1.00f, 0.43f, 0.37f, 0.94f };
-
-    const wchar_t* westLbl = (myState == 1)
+    const wchar_t* westLbl = (p.myState == 1)
         ? TrW(L"ЗАПАД (ВЫ)", L"WEST (YOU)")
         : TrW(L"ЗАПАД", L"WEST");
-    const wchar_t* eastLbl = (myState == 2)
+    const wchar_t* eastLbl = (p.myState == 2)
         ? TrW(L"ВОСТОК (ВЫ)", L"EAST (YOU)")
         : TrW(L"ВОСТОК", L"EAST");
+    const float pillY = (cy - p.half) + 14.0f * uiScale;
+    DrawMinimapStatePills(p, uiScale,
+                          cx - p.half * 0.5f, pillY, westLbl,
+                          cx + p.half * 0.5f, pillY, eastLbl);
+}
 
-    float pillY    = (cy - half) + 14.0f * uiScale;
-    float maxPillW = half - 10.0f * uiScale;
-    if (maxPillW > 40.0f) {
-        DrawHudMinimapTextPill(cx - half * 0.5f, pillY, maxPillW, uiScale, westLbl,
-                               (myState == 1) ? ownBg : partnerBg,
-                               (myState == 1) ? ownBrd : partnerBrd,
-                               (myState == 1) ? 0xFFB9FFC8u : 0xFFFFCDC3u);
-        DrawHudMinimapTextPill(cx + half * 0.5f, pillY, maxPillW, uiScale, eastLbl,
-                               (myState == 2) ? ownBg : partnerBg,
-                               (myState == 2) ? ownBrd : partnerBrd,
-                               (myState == 2) ? 0xFFB9FFC8u : 0xFFFFCDC3u);
+static void DrawMinimapDiagonalClippedLine(float cx, float cy, float half, float cOffset,
+                                           float lineThick, const float rgba[4])
+{
+    constexpr float kSqrt2 = 1.41421356f;
+    constexpr float kNegQuarterPi = -0.78539816f;
+    const float span = 2.0f * half - fabsf(cOffset);
+    if (span <= 0.0f) return;
+    const float segLen = span * kSqrt2 - lineThick;
+    if (segLen <= 1.0f) return;
+    DrawHudRotatedQuad(cx + 0.5f * cOffset, cy + 0.5f * cOffset, segLen, lineThick, kNegQuarterPi, rgba);
+}
+
+static void DrawMinimapDiagonalScanTints(float cx, float cy, float mapSize,
+                                         float horizHalfPx, const MinimapBorderPalette& p)
+{
+    constexpr int kScanStrips = 64;
+    const float xLeft = cx - p.half;
+    const float xRight = cx + p.half;
+    const float yTop = cy - p.half;
+    const float stripH = mapSize / static_cast<float>(kScanStrips);
+
+    for (int i = 0; i < kScanStrips; ++i) {
+        const float yMid = yTop + (static_cast<float>(i) + 0.5f) * stripH;
+        const float xMid = cx - (yMid - cy);
+
+        const float s1End = fminf(xRight, fmaxf(xLeft, xMid - horizHalfPx));
+        const float zStart = s1End;
+        const float zEnd = fminf(xRight, fmaxf(xLeft, xMid + horizHalfPx));
+        const float s2Start = zEnd;
+
+        if (s1End - xLeft > 0.5f) {
+            DrawHudSolidQuad(0.5f * (xLeft + s1End), yMid, s1End - xLeft, stripH, p.state1Tint);
+        }
+        if (zEnd - zStart > 0.5f) {
+            DrawHudSolidQuad(0.5f * (zStart + zEnd), yMid, zEnd - zStart, stripH, p.zoneCol);
+        }
+        if (xRight - s2Start > 0.5f) {
+            DrawHudSolidQuad(0.5f * (s2Start + xRight), yMid, xRight - s2Start, stripH, p.state2Tint);
+        }
+    }
+}
+
+static void DrawMinimapDiagonalBorders(float cx, float cy, float mapSize, float uiScale,
+                                       const MinimapBorderPalette& p)
+{
+    constexpr float kSqrt2 = 1.41421356f;
+    const float horizHalfPx = p.borderZoneHalfPx * kSqrt2;
+
+    DrawMinimapDiagonalScanTints(cx, cy, mapSize, horizHalfPx, p);
+
+    const float edgeThick = fmaxf(1.0f, 1.2f * uiScale);
+    DrawMinimapDiagonalClippedLine(cx, cy, p.half, -horizHalfPx, edgeThick, p.state1EdgeCol);
+    DrawMinimapDiagonalClippedLine(cx, cy, p.half, horizHalfPx, edgeThick, p.state2EdgeCol);
+    DrawMinimapDiagonalClippedLine(cx, cy, p.half, 0.0f, fmaxf(2.0f, 2.4f * uiScale), p.brdRedCol);
+    DrawMinimapDiagonalClippedLine(cx, cy, p.half, 0.0f, fmaxf(1.0f, 1.1f * uiScale), p.brdGoldCol);
+
+    // 2-edge outer player L-frame: Top + Left for State 1 (NW), Bottom + Right for State 2 (SE)
+    const float frameT = fmaxf(1.5f, 2.0f * uiScale);
+    const float halfT  = frameT * 0.5f;
+    if (p.myState == 1) {
+        DrawHudSolidQuad(cx, cy - p.half + halfT, mapSize, frameT, p.ownFrameCol);
+        DrawHudSolidQuad(cx - p.half + halfT, cy + halfT, frameT, mapSize - frameT, p.ownFrameCol);
+    } else {
+        DrawHudSolidQuad(cx, cy + p.half - halfT, mapSize, frameT, p.ownFrameCol);
+        DrawHudSolidQuad(cx + p.half - halfT, cy - halfT, frameT, mapSize - frameT, p.ownFrameCol);
+    }
+
+    const wchar_t* nwLbl = (p.myState == 1)
+        ? TrW(L"СЗ (ВЫ)", L"NW (YOU)")
+        : TrW(L"СЗ", L"NW");
+    const wchar_t* seLbl = (p.myState == 2)
+        ? TrW(L"ЮВ (ВЫ)", L"SE (YOU)")
+        : TrW(L"ЮВ", L"SE");
+    DrawMinimapStatePills(p, uiScale,
+                          cx - p.half * 0.5f, (cy - p.half) + 14.0f * uiScale, nwLbl,
+                          cx + p.half * 0.5f, (cy + p.half) - 14.0f * uiScale, seLbl);
+}
+
+static void DrawNativeMinimapTwoStatesBorders(float cx, float cy, float mapSize, float uiScale)
+{
+    const MinimapBorderPalette p = BuildMinimapBorderPalette(mapSize);
+    if (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL) {
+        DrawMinimapDiagonalBorders(cx, cy, mapSize, uiScale, p);
+    } else {
+        DrawMinimapVerticalBorders(cx, cy, mapSize, uiScale, p);
     }
 }
 
@@ -1157,15 +1307,37 @@ static void DrawNativeMinimapSplitIcon(float btnX, float btnY, float iconSz, flo
     const float ownCol[4]     = { 0.22f, 0.86f, 0.42f, 0.85f * alpha };
     const float partnerCol[4] = { 0.92f, 0.28f, 0.24f, 0.85f * alpha };
     const float brdCol[4]     = { 1.00f, 0.88f, 0.32f, 0.98f * alpha };
-    const float* westCol      = (myState == 1) ? ownCol : partnerCol;
-    const float* eastCol      = (myState == 2) ? ownCol : partnerCol;
+    const float* state1Col    = (myState == 1) ? ownCol : partnerCol;
+    const float* state2Col    = (myState == 2) ? ownCol : partnerCol;
 
-    float innerSz = iconSz * 0.78f;
-    float halfW   = innerSz * 0.44f;
+    const float innerSz  = iconSz * 0.78f;
+    const float brdThick = fmaxf(2.0f, iconSz * 0.08f);
     DrawHudSolidQuad(btnX, btnY, innerSz, innerSz, bgCol);
-    DrawHudSolidQuad(btnX - innerSz * 0.24f, btnY, halfW, innerSz * 0.86f, westCol);
-    DrawHudSolidQuad(btnX + innerSz * 0.24f, btnY, halfW, innerSz * 0.86f, eastCol);
-    DrawHudSolidQuad(btnX, btnY, fmaxf(2.0f, iconSz * 0.08f), innerSz * 0.92f, brdCol);
+
+    if (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL) {
+        constexpr int kIconStrips = 8;
+        const float boxSz   = innerSz * 0.86f;
+        const float boxHalf = boxSz * 0.5f;
+        const float stripH  = boxSz / static_cast<float>(kIconStrips);
+        const float xLeft   = btnX - boxHalf;
+        const float xRight  = btnX + boxHalf;
+        for (int i = 0; i < kIconStrips; ++i) {
+            const float yMid   = (btnY - boxHalf) + (static_cast<float>(i) + 0.5f) * stripH;
+            const float xSplit = fminf(xRight, fmaxf(xLeft, btnX - (yMid - btnY)));
+            if (xSplit - xLeft > 0.2f) {
+                DrawHudSolidQuad(0.5f * (xLeft + xSplit), yMid, xSplit - xLeft, stripH, state1Col);
+            }
+            if (xRight - xSplit > 0.2f) {
+                DrawHudSolidQuad(0.5f * (xSplit + xRight), yMid, xRight - xSplit, stripH, state2Col);
+            }
+        }
+        DrawMinimapDiagonalClippedLine(btnX, btnY, innerSz * 0.46f, 0.0f, brdThick, brdCol);
+    } else {
+        const float halfW = innerSz * 0.44f;
+        DrawHudSolidQuad(btnX - innerSz * 0.24f, btnY, halfW, innerSz * 0.86f, state1Col);
+        DrawHudSolidQuad(btnX + innerSz * 0.24f, btnY, halfW, innerSz * 0.86f, state2Col);
+        DrawHudSolidQuad(btnX, btnY, brdThick, innerSz * 0.92f, brdCol);
+    }
 }
 
 static void DrawNativeMinimapBordersButton(BYTE* mm, float btnX, float btnY, float btnStep, float hitScale)
@@ -1299,7 +1471,8 @@ static constexpr ULONGLONG BORDER_CACHE_TTL_MS = 1000;
 struct BorderHeightCache {
     bool valid = false;
     const BYTE* terrain = nullptr;
-    float zStart = 0.0f;
+    int borderOrientation = COOP_BORDER_VERTICAL;
+    float sStart = 0.0f;
     float borderHalfWidth = 0.0f;
     ULONGLONG sampledMs = 0;
     float yCenter[BORDER_GRID_POINTS] = {};
@@ -1327,7 +1500,15 @@ static BYTE* ReadTerrainObjForBorderCache(const BYTE* exeBase)
     return terrain;
 }
 
-static void SampleBorderTerrainGridBatch(BYTE* terrain, float zStart, float borderHalfWidth,
+static float SampleTerrainPointHeightClamped(BYTE* terrain, float wx, float wz)
+{
+    if (fabsf(wx) > 15500.0f || fabsf(wz) > 15500.0f) return 20.0f;
+    float p[3] = { wx, 0.0f, wz };
+    const float h = g_collisionTerrainHeight(terrain, p);
+    return isfinite(h) ? h : 20.0f;
+}
+
+static void SampleBorderTerrainGridBatch(BYTE* terrain, int orient, float sStart, float borderHalfWidth,
                                          float* outCenter, float* outWest, float* outEast)
 {
     for (int i = 0; i < BORDER_GRID_POINTS; ++i) {
@@ -1337,54 +1518,59 @@ static void SampleBorderTerrainGridBatch(BYTE* terrain, float zStart, float bord
     }
     if (!terrain || !g_collisionTerrainHeight) return;
 
+    float tx = 0.0f, tz = 1.0f, nx = 1.0f, nz = 0.0f;
+    GetBorderBasis(orient, &tx, &tz, &nx, &nz);
+
     DiagLog_BeginSafeSeh();
     __try {
         for (int i = 0; i < BORDER_GRID_POINTS; ++i) {
-            const float z = zStart + static_cast<float>(i) * BORDER_GRID_STEP;
-            float p0[3] = { 0.0f, 0.0f, z };
-            float h0 = g_collisionTerrainHeight(terrain, p0);
-            if (isfinite(h0)) outCenter[i] = h0;
-
-            float p1[3] = { -borderHalfWidth, 0.0f, z };
-            float h1 = g_collisionTerrainHeight(terrain, p1);
-            if (isfinite(h1)) outWest[i] = h1;
-
-            float p2[3] = { borderHalfWidth, 0.0f, z };
-            float h2 = g_collisionTerrainHeight(terrain, p2);
-            if (isfinite(h2)) outEast[i] = h2;
+            const float s = sStart + static_cast<float>(i) * BORDER_GRID_STEP;
+            const float cx = s * tx;
+            const float cz = s * tz;
+            outCenter[i] = SampleTerrainPointHeightClamped(terrain, cx, cz);
+            outWest[i]   = SampleTerrainPointHeightClamped(terrain, cx - borderHalfWidth * nx, cz - borderHalfWidth * nz);
+            outEast[i]   = SampleTerrainPointHeightClamped(terrain, cx + borderHalfWidth * nx, cz + borderHalfWidth * nz);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
 }
 
-static const BorderHeightCache* EnsureBorderHeightCache(float lz, float borderHalfWidth, ULONGLONG nowMs)
+static const BorderHeightCache* EnsureBorderHeightCache(float sCam, float borderHalfWidth, ULONGLONG nowMs)
 {
-    if (!isfinite(lz)) lz = 0.0f;
+    if (!isfinite(sCam)) sCam = 0.0f;
     if (!isfinite(borderHalfWidth) || borderHalfWidth < 0.0f) borderHalfWidth = 0.0f;
-    float rawZMin = lz - 2400.0f;
-    if (rawZMin < -14460.0f) rawZMin = -14460.0f;
-    float zStart = floorf(rawZMin / BORDER_GRID_STEP) * BORDER_GRID_STEP;
-    if (zStart < -14460.0f) zStart = -14460.0f;
-    if (zStart > 9660.0f)   zStart = 9660.0f;
+    const int orient = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL)
+        ? COOP_BORDER_DIAGONAL
+        : COOP_BORDER_VERTICAL;
+    const float minSStart = (orient == COOP_BORDER_DIAGONAL) ? -20460.0f : -14460.0f;
+    const float maxSStart = (orient == COOP_BORDER_DIAGONAL) ? 15660.0f : 9660.0f;
+
+    float rawSMin = sCam - 2400.0f;
+    if (rawSMin < minSStart) rawSMin = minSStart;
+    float sStart = floorf(rawSMin / BORDER_GRID_STEP) * BORDER_GRID_STEP;
+    if (sStart < minSStart) sStart = minSStart;
+    if (sStart > maxSStart) sStart = maxSStart;
 
     BYTE* terrain = SaveSync_IsWorldLoaded() ? ReadTerrainObjForBorderCache(g_exeBase) : nullptr;
     if (g_borderHeightCache.valid &&
         g_borderHeightCache.terrain == terrain &&
-        g_borderHeightCache.zStart == zStart &&
+        g_borderHeightCache.borderOrientation == orient &&
+        g_borderHeightCache.sStart == sStart &&
         g_borderHeightCache.borderHalfWidth == borderHalfWidth &&
         nowMs >= g_borderHeightCache.sampledMs &&
         (nowMs - g_borderHeightCache.sampledMs) < BORDER_CACHE_TTL_MS) {
         return &g_borderHeightCache;
     }
 
-    SampleBorderTerrainGridBatch(terrain, zStart, borderHalfWidth,
+    SampleBorderTerrainGridBatch(terrain, orient, sStart, borderHalfWidth,
                                  g_borderHeightCache.yCenter,
                                  g_borderHeightCache.yWest,
                                  g_borderHeightCache.yEast);
     g_borderHeightCache.valid = true;
     g_borderHeightCache.terrain = terrain;
-    g_borderHeightCache.zStart = zStart;
+    g_borderHeightCache.borderOrientation = orient;
+    g_borderHeightCache.sStart = sStart;
     g_borderHeightCache.borderHalfWidth = borderHalfWidth;
     g_borderHeightCache.sampledMs = nowMs;
     ++g_borderSampleBatchCountForTest;
@@ -1413,12 +1599,12 @@ bool TwoStates_GetBorderHeightsCachedForTest(float lz, float borderHalfWidth, un
     return true;
 }
 
-static float InterpolateBorderCenterHeight(const BorderHeightCache* cache, float lz)
+static float InterpolateBorderCenterHeight(const BorderHeightCache* cache, float sCoord)
 {
-    if (!cache || !cache->valid || !isfinite(lz) || !isfinite(cache->zStart)) {
+    if (!cache || !cache->valid || !isfinite(sCoord) || !isfinite(cache->sStart)) {
         return cache ? cache->yCenter[0] : 20.0f;
     }
-    const float rel = (lz - cache->zStart) / BORDER_GRID_STEP;
+    const float rel = (sCoord - cache->sStart) / BORDER_GRID_STEP;
     if (!isfinite(rel) || rel <= 0.0f) return cache->yCenter[0];
     if (rel >= static_cast<float>(BORDER_GRID_POINTS - 1)) return cache->yCenter[BORDER_GRID_POINTS - 1];
     const int idx = static_cast<int>(rel);
@@ -1432,35 +1618,33 @@ float TwoStates_InterpolateBorderCenterHeightForTest(float lz, float borderHalfW
     return InterpolateBorderCenterHeight(cache, lz);
 }
 
-static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize, ULONGLONG nowMs)
+static inline bool Is3DBorderPointInBounds(int orient, float wx, float wz)
 {
-    float lookAt[3] = {};
-    float viewProj[16] = {};
-    if (!ReadCameraLookAndViewProj(lookAt, viewProj)) return;
-    const float lx = lookAt[0];
-    const float lz = lookAt[2];
-    if (!isfinite(lx) || !isfinite(lz)) return;
-    if (fabsf(lx) > (g_borderHalfWidth + 3800.0f)) return; // camera is far away from the X=0 border
+    if (orient != COOP_BORDER_DIAGONAL) return true;
+    return fabsf(wx) <= 14500.0f && fabsf(wz) <= 14500.0f;
+}
 
-    const BorderHeightCache* cache = EnsureBorderHeightCache(lz, g_borderHalfWidth, nowMs);
-
-    // 1. Center state border line X = 0.0f (all projections use the snapshotted viewProj, 0 per-point SEH)
+static void Draw3DBorderCenterLine(ImDrawList* dl, const ImVec2& displaySize, const float viewProj[16],
+                                   const BorderHeightCache* cache, int orient, float tx, float tz)
+{
     ImVec2 prevPt;
     bool havePrev = false;
     for (int i = 0; i < BORDER_GRID_POINTS; ++i) {
-        const float z = cache->zStart + static_cast<float>(i) * BORDER_GRID_STEP;
+        const float s = cache->sStart + static_cast<float>(i) * BORDER_GRID_STEP;
+        const float wx = s * tx;
+        const float wz = s * tz;
         const float y = cache->yCenter[i] + 2.5f;
         ImVec2 pt;
-        if (ProjectWorldPointWithMatrix(viewProj, 0.0f, y, z, displaySize, &pt)) {
+        if (Is3DBorderPointInBounds(orient, wx, wz) &&
+            ProjectWorldPointWithMatrix(viewProj, wx, y, wz, displaySize, &pt)) {
             if (havePrev) {
                 dl->AddLine(prevPt, pt, IM_COL32(255, 70, 50, 225), 3.5f);
                 dl->AddLine(prevPt, pt, IM_COL32(255, 220, 90, 180), 1.5f);
             }
-            // Draw vertical border post every 240m
-            int zIdx = (int)roundf(z / BORDER_GRID_STEP);
-            if ((zIdx % 4) == 0) {
+            const int sIdx = static_cast<int>(roundf(s / BORDER_GRID_STEP));
+            if ((sIdx % 4) == 0) {
                 ImVec2 topPt;
-                if (ProjectWorldPointWithMatrix(viewProj, 0.0f, y + 18.0f, z, displaySize, &topPt)) {
+                if (ProjectWorldPointWithMatrix(viewProj, wx, y + 18.0f, wz, displaySize, &topPt)) {
                     dl->AddLine(pt, topPt, IM_COL32(255, 215, 70, 210), 2.2f);
                     dl->AddCircleFilled(topPt, 4.0f, IM_COL32(255, 65, 50, 240));
                 }
@@ -1471,20 +1655,28 @@ static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize, ULONGLO
             havePrev = false;
         }
     }
+}
 
-    // 2. Shared border zone lines X = -g_borderHalfWidth and X = +g_borderHalfWidth
+static void Draw3DBorderZoneEdges(ImDrawList* dl, const ImVec2& displaySize, const float viewProj[16],
+                                  const BorderHeightCache* cache, int orient,
+                                  float tx, float tz, float nx, float nz)
+{
     const float edges[2] = { -g_borderHalfWidth, g_borderHalfWidth };
     const ImU32 edgeCols[2] = { IM_COL32(80, 190, 255, 175), IM_COL32(255, 170, 70, 175) };
     const float* sideHeights[2] = { cache->yWest, cache->yEast };
     for (int side = 0; side < 2; ++side) {
-        const float bx = edges[side];
+        const float dOff = edges[side];
         const float* heights = sideHeights[side];
-        havePrev = false;
+        ImVec2 prevPt;
+        bool havePrev = false;
         for (int seg = 0; seg < BORDER_GRID_POINTS; ++seg) {
-            const float z = cache->zStart + static_cast<float>(seg) * BORDER_GRID_STEP;
+            const float s = cache->sStart + static_cast<float>(seg) * BORDER_GRID_STEP;
+            const float wx = s * tx + dOff * nx;
+            const float wz = s * tz + dOff * nz;
             const float y = heights[seg] + 2.0f;
             ImVec2 pt;
-            if (ProjectWorldPointWithMatrix(viewProj, bx, y, z, displaySize, &pt)) {
+            if (Is3DBorderPointInBounds(orient, wx, wz) &&
+                ProjectWorldPointWithMatrix(viewProj, wx, y, wz, displaySize, &pt)) {
                 if (havePrev && (seg & 1) == 0) {
                     dl->AddLine(prevPt, pt, edgeCols[side], 2.0f);
                 }
@@ -1495,14 +1687,44 @@ static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize, ULONGLO
             }
         }
     }
+}
 
-    // 3. Single clean 3D badge on the main border (no side badges that collide when zoomed out)
-    const float labelY = InterpolateBorderCenterHeight(cache, lz) + 24.0f;
+static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize, ULONGLONG nowMs)
+{
+    float lookAt[3] = {};
+    float viewProj[16] = {};
+    if (!ReadCameraLookAndViewProj(lookAt, viewProj)) return;
+    const float lx = lookAt[0];
+    const float lz = lookAt[2];
+    if (!isfinite(lx) || !isfinite(lz)) return;
+
+    const int orient = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL)
+        ? COOP_BORDER_DIAGONAL
+        : COOP_BORDER_VERTICAL;
+    float tx = 0.0f, tz = 1.0f, nx = 1.0f, nz = 0.0f;
+    GetBorderBasis(orient, &tx, &tz, &nx, &nz);
+
+    const float sCam = lx * tx + lz * tz;
+    const float dCam = lx * nx + lz * nz;
+    if (fabsf(dCam) > (g_borderHalfWidth + 3800.0f)) return;
+
+    const BorderHeightCache* cache = EnsureBorderHeightCache(sCam, g_borderHalfWidth, nowMs);
+
+    Draw3DBorderCenterLine(dl, displaySize, viewProj, cache, orient, tx, tz);
+    Draw3DBorderZoneEdges(dl, displaySize, viewProj, cache, orient, tx, tz, nx, nz);
+
+    const float badgeWx = sCam * tx;
+    const float badgeWz = sCam * tz;
+    const float labelY = InterpolateBorderCenterHeight(cache, sCam) + 24.0f;
     ImVec2 centerScreen;
-    if (ProjectWorldPointWithMatrix(viewProj, 0.0f, labelY, lz, displaySize, &centerScreen)) {
-        Draw3DTextBadge(dl, centerScreen,
-                        Tr("<< ЗАПАДНАЯ ССР  |  ГРАНИЦА  |  ВОСТОЧНАЯ ССР >>",
-                           "<< WEST SSR  |  BORDER  |  EAST SSR >>"),
+    if (Is3DBorderPointInBounds(orient, badgeWx, badgeWz) &&
+        ProjectWorldPointWithMatrix(viewProj, badgeWx, labelY, badgeWz, displaySize, &centerScreen)) {
+        const char* badgeText = (orient == COOP_BORDER_DIAGONAL)
+            ? Tr("<< СЗ ССР  |  ГРАНИЦА  |  ЮВ ССР >>",
+                 "<< NW SSR  |  BORDER  |  SE SSR >>")
+            : Tr("<< ЗАПАДНАЯ ССР  |  ГРАНИЦА  |  ВОСТОЧНАЯ ССР >>",
+                 "<< WEST SSR  |  BORDER  |  EAST SSR >>");
+        Draw3DTextBadge(dl, centerScreen, badgeText,
                         IM_COL32(20, 22, 28, 220), IM_COL32(255, 200, 60, 230), IM_COL32(255, 235, 140, 255));
     }
 }
@@ -1553,9 +1775,13 @@ static void DrawPartnerCursorAndPing(ImDrawList* dl, const ImVec2& displaySize)
         TwoStates_AddToast(toast, 2);
     }
 
+    const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
     const char* partnerLabel = TwoStates_IsActive()
-        ? (partnerState == 1 ? Tr("Курсор: Западная ССР (Хост)", "Cursor: West SSR (Host)")
-                             : Tr("Курсор: Восточная ССР (Игрок 2)", "Cursor: East SSR (Player 2)"))
+        ? (partnerState == 1
+            ? (isDiag ? Tr("Курсор: СЗ ССР (Хост)", "Cursor: NW SSR (Host)")
+                      : Tr("Курсор: Западная ССР (Хост)", "Cursor: West SSR (Host)"))
+            : (isDiag ? Tr("Курсор: ЮВ ССР (Игрок 2)", "Cursor: SE SSR (Player 2)")
+                      : Tr("Курсор: Восточная ССР (Игрок 2)", "Cursor: East SSR (Player 2)")))
         : (LockstepNet_IsHost() ? Tr("Курсор: Игрок 2", "Cursor: Player 2") : Tr("Курсор: Хост", "Cursor: Host"));
 
     // Draw partner 3D cursor
