@@ -17,6 +17,7 @@
 #pragma once
 
 #include "tesmio_plugin.h"
+#include "../core/version.h"
 #include "../transport/network.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -79,6 +80,16 @@ static_assert(sizeof(WireModSyncResponse) == 80, "WireModSyncResponse size contr
 struct ModSyncPluginManifestItem {
     WirePluginEntryV4    entry;
     std::vector<uint8_t> iniBytes;
+};
+
+struct SessionModManifestSnapshot {
+    bool     valid = false;
+    uint32_t commonDlcMask = 0xFFFFFFFFu;
+    bool     dlcFiltered = false;
+    WireModManifestHeader header = {};
+    std::vector<WireModEntry> mods;
+    std::vector<ModSyncPluginManifestItem> plugins;
+    std::vector<uint64_t> activeModIds;
 };
 
 // Engine SOVIET_WORKSHOP_ITEM::itemType (+0x0004), verified in v1.2.0.9 (0x88114B..0x881224).
@@ -163,6 +174,14 @@ void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir);
 ModSyncHostResult   ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* errOut, size_t errSize);
 ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t errSize);
 
+// Immutable Host RPMPMOD4 + plugin-owned WIP snapshot built on the main thread so background
+// lobby / HotJoinPreflightWorker threads serve manifests without touching live WORLD vectors.
+bool              ModSync_RefreshHostManifestSnapshot(const char* saveDir = nullptr);
+bool              ModSync_HasHostManifestSnapshot();
+ModSyncHostResult ModSync_WriteHostManifestToSocket(SOCKET sock, char* errOut, size_t errSize,
+                                                    uint32_t commonDlcMaskOverride = 0xFFFFFFFFu,
+                                                    bool useDlcMaskOverride = false);
+
 // Download consent, progress, retry, and restart controls
 bool ModSync_GetDownloadProgress(ModDownloadProgress* outProgress);
 bool ModSync_IsAwaitingDownloadConsent();
@@ -234,8 +253,25 @@ int  ModSync_BuildHostActiveModIdsForTest(const uint64_t* saveIds, int saveCount
 // bitmask before LoadWorld builds building/vehicle catalogs, and restores original bytes when
 // leaving co-op or when both sides own identical DLCs.
 bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clientMask, bool sessionActive);
+bool ModSync_ApplyLockedCommonDlcMask(BYTE* exeBase, uint32_t localOwnedMask, uint32_t lockedCommonMask,
+                                      bool sessionActive = true);
 void ModSync_RestoreSessionDlcMask(BYTE* exeBase);
 void ModSync_ResetDlcMaskCacheForTest();
+
+// Multi-peer DLC intersection (pre-game lobby) & post-load immutable session DLC lock.
+uint32_t ModSync_ComputeLobbyCommonDlcMask(uint32_t hostMask, const uint32_t* readyPeerMasks,
+                                           int readyPeerCount, uint32_t requiredSaveDlcMask = 0u);
+void     ModSync_SetHostDlcMask(uint32_t hostMask);
+uint32_t ModSync_GetHostDlcMask();
+void     ModSync_SetPeerDlcMask(int playerSlot, uint32_t peerMask, bool present = true);
+uint32_t ModSync_GetPeerDlcMask(int playerSlot, bool* outPresent = nullptr);
+void     ModSync_SetRequiredSaveDlcMask(uint32_t requiredSaveMask);
+uint32_t ModSync_GetRequiredSaveDlcMask();
+uint32_t ModSync_GetActiveCommonDlcMask();
+void     ModSync_LockSessionDlcMask(uint32_t commonMask);
+bool     ModSync_IsSessionDlcMaskLocked();
+uint32_t ModSync_GetLockedCommonDlcMask();
+uint32_t ModSync_InspectLiveWorldRequiredDlcMask(unsigned char* exeBase);
 
 // Clears stale New-Game Early Start year mode (WORLD + 0xD98, modes 3..6 = 1930/1940/1950/1920
 // or custom > 1000) to the engine's fresh-launch default (1) before loading a save

@@ -16,6 +16,11 @@ static char g_crashUploadUrl[256] = "";
 static volatile bool g_importingSpSave = false;
 static char g_savedJoinAddress[64] = "";
 
+static INIT_ONCE g_savedCamSlotsLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_savedCamSlotsLock;
+static SavedPlayerCam g_savedPlayerCams[TWO_STATES_MAX_PLAYER_SLOTS] = {};
+static std::atomic<int> g_localPlayerSlotHint{ 0 };
+
 static volatile LONG g_saveInProgress = 0;
 static volatile LONGLONG g_completedSaveCount = 0;
 
@@ -247,6 +252,12 @@ void TwoStates_LoadSettings()
     g_chosenMode = (mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE;
     if (!g_inSession) g_sessionMode = g_chosenMode;
 
+    int maxP = GetPrivateProfileIntA("coop", "max_players", TwoStates_GetMaxPlayers(), ini.c_str());
+    TwoStates_SetMaxPlayers(maxP);
+
+    int allowHj = GetPrivateProfileIntA("coop", "allow_hot_join", TwoStates_GetAllowHotJoin() ? 1 : 0, ini.c_str());
+    TwoStates_SetAllowHotJoin(allowHj != 0);
+
     int fullCap = GetPrivateProfileIntA("coop", "full_starting_capital", g_fullStartingCapital ? 1 : 0, ini.c_str());
     g_fullStartingCapital = (fullCap != 0);
 
@@ -299,6 +310,11 @@ void TwoStates_SaveSettings()
 
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", (int)g_chosenMode);
     WritePrivateProfileStringA("coop", "mode", buf, ini.c_str());
+
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", TwoStates_GetMaxPlayers());
+    WritePrivateProfileStringA("coop", "max_players", buf, ini.c_str());
+
+    WritePrivateProfileStringA("coop", "allow_hot_join", TwoStates_GetAllowHotJoin() ? "1" : "0", ini.c_str());
 
     WritePrivateProfileStringA("coop", "full_starting_capital", g_fullStartingCapital ? "1" : "0", ini.c_str());
 
@@ -1164,6 +1180,172 @@ void TwoStates_SetStateTrackerSliceForTest(int state, bool isOld, const StateTra
     g_stateTrackerInitialized = true;
 }
 
+static int ResolveLocalSlotForCameraSave()
+{
+    int localSlot = LockstepNet_LocalPlayerId();
+    if (localSlot >= 1 && localSlot <= TWO_STATES_MAX_PLAYER_SLOTS) {
+        return localSlot;
+    }
+    const int hint = TwoStates_GetLocalPlayerSlotHint();
+    if (!g_isHost && hint >= 2 && hint <= TWO_STATES_MAX_PLAYER_SLOTS) {
+        return hint;
+    }
+    return (TwoStates_LocalState() == 2) ? 2 : 1;
+}
+
+static void WriteCoopMetaPlayerCameras(std::ostringstream& out)
+{
+    float localPos[3] = {}, localLook[3] = {};
+    const bool haveLocal = TwoStates_GetCameraView(localPos, localLook) && IsValidCameraPair(localPos, localLook);
+    const int localSlot = ResolveLocalSlotForCameraSave();
+
+    PartnerCursorInfo peerCursors[LOCKSTEP_MAX_PLAYERS] = {};
+    int peerCursorCount = 0;
+    LockstepNet_GetPeerCursors(peerCursors, LOCKSTEP_MAX_PLAYERS, &peerCursorCount);
+    PartnerCursorInfo fallbackPc = {};
+    bool haveFallbackPc = false;
+    if (peerCursorCount == 0) {
+        fallbackPc = LockstepNet_GetPartnerCursor();
+        haveFallbackPc = fallbackPc.valid && IsValidCameraPair(fallbackPc.camPos, fallbackPc.camLookAt);
+    }
+
+    for (int slot = 1; slot <= TWO_STATES_MAX_PLAYER_SLOTS; ++slot) {
+        float cPos[3] = {}, cLook[3] = {};
+        char cId[64] = {};
+        bool haveSlotCam = TwoStates_GetSavedSlotCamera(slot, cPos, cLook, cId, sizeof(cId));
+        if (slot == localSlot && haveLocal) {
+            memcpy(cPos, localPos, sizeof(cPos));
+            memcpy(cLook, localLook, sizeof(cLook));
+            haveSlotCam = true;
+        } else {
+            bool matchedLive = false;
+            for (int cIdx = 0; cIdx < peerCursorCount; ++cIdx) {
+                const PartnerCursorInfo& ci = peerCursors[cIdx];
+                const int ciSlot = (ci.playerSlot >= 1 && ci.playerSlot <= TWO_STATES_MAX_PLAYER_SLOTS)
+                    ? static_cast<int>(ci.playerSlot)
+                    : ((localSlot == 2) ? 1 : 2);
+                if (ciSlot == slot && ci.valid && IsValidCameraPair(ci.camPos, ci.camLookAt)) {
+                    memcpy(cPos, ci.camPos, sizeof(cPos));
+                    memcpy(cLook, ci.camLookAt, sizeof(cLook));
+                    haveSlotCam = true;
+                    matchedLive = true;
+                    break;
+                }
+            }
+            if (!matchedLive && haveFallbackPc && slot == ((localSlot == 2) ? 1 : 2)) {
+                memcpy(cPos, fallbackPc.camPos, sizeof(cPos));
+                memcpy(cLook, fallbackPc.camLookAt, sizeof(cLook));
+                haveSlotCam = true;
+            }
+        }
+        if (haveSlotCam) {
+            char posKey[24] = {}, lookKey[24] = {};
+            _snprintf_s(posKey, sizeof(posKey), _TRUNCATE, "cam%d_pos_cm", slot);
+            _snprintf_s(lookKey, sizeof(lookKey), _TRUNCATE, "cam%d_look_cm", slot);
+            WriteCoopMetaVec3Cm(out, posKey, cPos);
+            WriteCoopMetaVec3Cm(out, lookKey, cLook);
+            if (cId[0] != '\0') {
+                out << "cam" << slot << "_id=" << cId << "\r\n";
+            }
+        }
+    }
+}
+
+static void WriteCoopMetaTwoStatesOwners(std::ostringstream& out)
+{
+    TwoStates_PruneDeadEntities(true);
+
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    out << "building_owners=";
+    bool first = true;
+    for (const auto& kv : g_buildingOwners) {
+        if (!first) out << ",";
+        out << kv.first << ":" << kv.second;
+        first = false;
+    }
+    out << "\r\n";
+
+    out << "vehicle_owners=";
+    first = true;
+    for (const auto& kv : g_vehicleOwners) {
+        if (!first) out << ",";
+        out << kv.first << ":" << kv.second;
+        first = false;
+    }
+    out << "\r\n";
+    LeaveCriticalSection(&g_ownerLock);
+}
+
+static void WriteCoopMetaTwoStatesResearchAndSpace(std::ostringstream& out, const BYTE* world)
+{
+    out << "state1_research_unlocked=" << g_stateResearch[0].unlockedMask << "\r\n";
+    out << "state2_research_unlocked=" << g_stateResearch[1].unlockedMask << "\r\n";
+    out << "state1_research_active=" << g_stateResearch[0].activeTechId << "\r\n";
+    out << "state2_research_active=" << g_stateResearch[1].activeTechId << "\r\n";
+    out << "state1_research_progress=" << (long long)llround((double)g_stateResearch[0].activeTechProgress * 10000.0) << "\r\n";
+    out << "state2_research_progress=" << (long long)llround((double)g_stateResearch[1].activeTechProgress * 10000.0) << "\r\n";
+
+    if (world) {
+        EnsureSpaceMilestonesInitialized(const_cast<BYTE*>(world));
+        EnsureEngineResearchInitialized(const_cast<BYTE*>(world));
+        EnsureEngineVehLicensesInitialized(const_cast<BYTE*>(world));
+        TwoStates_ReconcileOrbitOwnersFromWorld(world);
+    }
+    if (g_engineResearch[0].initialized) {
+        out << "engine_research_unlocks1=" << SerializeEngineResearchUnlocks(g_engineResearch[0]) << "\r\n";
+        out << "engine_research_items1=" << SerializeEngineResearchItems(g_engineResearch[0]) << "\r\n";
+        out << "space_cargo_unlocks1=" << (int)g_engineResearch[0].spaceCargoUnlocks[0] << ","
+            << (int)g_engineResearch[0].spaceCargoUnlocks[1] << "\r\n";
+    }
+    if (g_engineResearch[1].initialized) {
+        out << "engine_research_unlocks2=" << SerializeEngineResearchUnlocks(g_engineResearch[1]) << "\r\n";
+        out << "engine_research_items2=" << SerializeEngineResearchItems(g_engineResearch[1]) << "\r\n";
+        out << "space_cargo_unlocks2=" << (int)g_engineResearch[1].spaceCargoUnlocks[0] << ","
+            << (int)g_engineResearch[1].spaceCargoUnlocks[1] << "\r\n";
+    }
+    if (g_engineVehLicenses[0].initialized) {
+        out << "veh_licenses1=" << SerializeEngineVehLicenses(g_engineVehLicenses[0]) << "\r\n";
+    }
+    if (g_engineVehLicenses[1].initialized) {
+        out << "veh_licenses2=" << SerializeEngineVehLicenses(g_engineVehLicenses[1]) << "\r\n";
+    }
+    if (g_spaceMilestones[0].initialized) {
+        out << "space_milestones1=" << SerializeSpaceMilestones(g_spaceMilestones[0]) << "\r\n";
+    }
+    if (g_spaceMilestones[1].initialized) {
+        out << "space_milestones2=" << SerializeSpaceMilestones(g_spaceMilestones[1]) << "\r\n";
+    }
+    std::string orbitOwnersStr;
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    if (!g_orbitOwners.empty()) {
+        orbitOwnersStr = SerializeOrbitOwners();
+    }
+    LeaveCriticalSection(&g_ownerLock);
+    if (!orbitOwnersStr.empty()) {
+        out << "orbit_owners=" << orbitOwnersStr << "\r\n";
+    }
+}
+
+static void WriteCoopMetaBinaryResearchFiles(const char* fullSaveDir)
+{
+    char r1Path[MAX_PATH] = {};
+    char r2Path[MAX_PATH] = {};
+    _snprintf_s(r1Path, sizeof(r1Path), _TRUNCATE, "%s\\research_state1.bin", fullSaveDir);
+    _snprintf_s(r2Path, sizeof(r2Path), _TRUNCATE, "%s\\research_state2.bin", fullSaveDir);
+    FILE* fr1 = nullptr;
+    if (fopen_s(&fr1, r1Path, "wb") == 0 && fr1) {
+        fwrite(&g_stateResearch[0], 1, sizeof(StateResearchTree), fr1);
+        fclose(fr1);
+    }
+    FILE* fr2 = nullptr;
+    if (fopen_s(&fr2, r2Path, "wb") == 0 && fr2) {
+        fwrite(&g_stateResearch[1], 1, sizeof(StateResearchTree), fr2);
+        fclose(fr2);
+    }
+}
+
 static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
 {
     if (!fullSaveDir || !fullSaveDir[0]) return;
@@ -1198,6 +1380,7 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
     out << "[republicmp_coop]\r\n";
     out << "version=1\r\n";
     out << "coop_mode=" << mode << "\r\n";
+    out << "max_players=" << TwoStates_GetMaxPlayers() << "\r\n";
     out << "border_half_width_m=" << (int)lroundf(g_borderHalfWidth) << "\r\n";
     out << "border_orientation=" << g_borderOrientation << "\r\n";
     out << "expand_borders=" << (g_expandBorders ? 1 : 0) << "\r\n";
@@ -1210,74 +1393,11 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
     out << "net_trade1_usd_cents=" << (long long)llround(g_netTradeUsd[0] * 100.0) << "\r\n";
     out << "net_trade2_usd_cents=" << (long long)llround(g_netTradeUsd[1] * 100.0) << "\r\n";
 
-    float localPos[3] = {}, localLook[3] = {};
-    bool haveLocal = TwoStates_GetCameraView(localPos, localLook) && IsValidCameraPair(localPos, localLook);
-    PartnerCursorInfo pc = LockstepNet_GetPartnerCursor();
-    const bool havePartnerLive = pc.valid && IsValidCameraPair(pc.camPos, pc.camLookAt);
-    const bool localIsState2 = (TwoStates_LocalState() == 2);
+    WriteCoopMetaPlayerCameras(out);
 
-    float c1_pos[3] = {}, c1_look[3] = {};
-    bool haveC1 = false;
-    if (!localIsState2 && haveLocal) {
-        memcpy(c1_pos, localPos, sizeof(c1_pos));
-        memcpy(c1_look, localLook, sizeof(c1_look));
-        haveC1 = true;
-    } else if (localIsState2 && havePartnerLive) {
-        memcpy(c1_pos, pc.camPos, sizeof(c1_pos));
-        memcpy(c1_look, pc.camLookAt, sizeof(c1_look));
-        haveC1 = true;
-    } else if (g_hasSavedCam1) {
-        memcpy(c1_pos, g_savedCam1Pos, sizeof(c1_pos));
-        memcpy(c1_look, g_savedCam1Look, sizeof(c1_look));
-        haveC1 = true;
+    if (mode == COOP_MODE_TWO_STATES) {
+        WriteCoopMetaTwoStatesOwners(out);
     }
-    if (haveC1) {
-        WriteCoopMetaVec3Cm(out, "cam1_pos_cm", c1_pos);
-        WriteCoopMetaVec3Cm(out, "cam1_look_cm", c1_look);
-    }
-
-    float c2_pos[3] = {}, c2_look[3] = {};
-    bool haveC2 = false;
-    if (localIsState2 && haveLocal) {
-        memcpy(c2_pos, localPos, sizeof(c2_pos));
-        memcpy(c2_look, localLook, sizeof(c2_look));
-        haveC2 = true;
-    } else if (!localIsState2 && havePartnerLive) {
-        memcpy(c2_pos, pc.camPos, sizeof(c2_pos));
-        memcpy(c2_look, pc.camLookAt, sizeof(c2_look));
-        haveC2 = true;
-    } else if (g_hasSavedCam2) {
-        memcpy(c2_pos, g_savedCam2Pos, sizeof(c2_pos));
-        memcpy(c2_look, g_savedCam2Look, sizeof(c2_look));
-        haveC2 = true;
-    }
-    if (haveC2) {
-        WriteCoopMetaVec3Cm(out, "cam2_pos_cm", c2_pos);
-        WriteCoopMetaVec3Cm(out, "cam2_look_cm", c2_look);
-    }
-
-    TwoStates_PruneDeadEntities(true);
-
-    EnsureOwnerLock();
-    EnterCriticalSection(&g_ownerLock);
-    out << "building_owners=";
-    bool first = true;
-    for (const auto& kv : g_buildingOwners) {
-        if (!first) out << ",";
-        out << kv.first << ":" << kv.second;
-        first = false;
-    }
-    out << "\r\n";
-
-    out << "vehicle_owners=";
-    first = true;
-    for (const auto& kv : g_vehicleOwners) {
-        if (!first) out << ",";
-        out << kv.first << ":" << kv.second;
-        first = false;
-    }
-    out << "\r\n";
-    LeaveCriticalSection(&g_ownerLock);
 
     const BYTE* world = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
     if (g_stateEconInitialized && world) {
@@ -1292,53 +1412,7 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
     }
 
     if (mode == COOP_MODE_TWO_STATES) {
-        out << "state1_research_unlocked=" << g_stateResearch[0].unlockedMask << "\r\n";
-        out << "state2_research_unlocked=" << g_stateResearch[1].unlockedMask << "\r\n";
-        out << "state1_research_active=" << g_stateResearch[0].activeTechId << "\r\n";
-        out << "state2_research_active=" << g_stateResearch[1].activeTechId << "\r\n";
-        out << "state1_research_progress=" << (long long)llround((double)g_stateResearch[0].activeTechProgress * 10000.0) << "\r\n";
-        out << "state2_research_progress=" << (long long)llround((double)g_stateResearch[1].activeTechProgress * 10000.0) << "\r\n";
-
-        if (world) {
-            EnsureSpaceMilestonesInitialized(const_cast<BYTE*>(world));
-            EnsureEngineResearchInitialized(const_cast<BYTE*>(world));
-            EnsureEngineVehLicensesInitialized(const_cast<BYTE*>(world));
-            TwoStates_ReconcileOrbitOwnersFromWorld(world);
-        }
-        if (g_engineResearch[0].initialized) {
-            out << "engine_research_unlocks1=" << SerializeEngineResearchUnlocks(g_engineResearch[0]) << "\r\n";
-            out << "engine_research_items1=" << SerializeEngineResearchItems(g_engineResearch[0]) << "\r\n";
-            out << "space_cargo_unlocks1=" << (int)g_engineResearch[0].spaceCargoUnlocks[0] << ","
-                << (int)g_engineResearch[0].spaceCargoUnlocks[1] << "\r\n";
-        }
-        if (g_engineResearch[1].initialized) {
-            out << "engine_research_unlocks2=" << SerializeEngineResearchUnlocks(g_engineResearch[1]) << "\r\n";
-            out << "engine_research_items2=" << SerializeEngineResearchItems(g_engineResearch[1]) << "\r\n";
-            out << "space_cargo_unlocks2=" << (int)g_engineResearch[1].spaceCargoUnlocks[0] << ","
-                << (int)g_engineResearch[1].spaceCargoUnlocks[1] << "\r\n";
-        }
-        if (g_engineVehLicenses[0].initialized) {
-            out << "veh_licenses1=" << SerializeEngineVehLicenses(g_engineVehLicenses[0]) << "\r\n";
-        }
-        if (g_engineVehLicenses[1].initialized) {
-            out << "veh_licenses2=" << SerializeEngineVehLicenses(g_engineVehLicenses[1]) << "\r\n";
-        }
-        if (g_spaceMilestones[0].initialized) {
-            out << "space_milestones1=" << SerializeSpaceMilestones(g_spaceMilestones[0]) << "\r\n";
-        }
-        if (g_spaceMilestones[1].initialized) {
-            out << "space_milestones2=" << SerializeSpaceMilestones(g_spaceMilestones[1]) << "\r\n";
-        }
-        std::string orbitOwnersStr;
-        EnsureOwnerLock();
-        EnterCriticalSection(&g_ownerLock);
-        if (!g_orbitOwners.empty()) {
-            orbitOwnersStr = SerializeOrbitOwners();
-        }
-        LeaveCriticalSection(&g_ownerLock);
-        if (!orbitOwnersStr.empty()) {
-            out << "orbit_owners=" << orbitOwnersStr << "\r\n";
-        }
+        WriteCoopMetaTwoStatesResearchAndSpace(out, world);
     }
 
     bool achEligible = false;
@@ -1375,20 +1449,7 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
     }
 
     if (mode == COOP_MODE_TWO_STATES) {
-        char r1Path[MAX_PATH] = {};
-        char r2Path[MAX_PATH] = {};
-        _snprintf_s(r1Path, sizeof(r1Path), _TRUNCATE, "%s\\research_state1.bin", fullSaveDir);
-        _snprintf_s(r2Path, sizeof(r2Path), _TRUNCATE, "%s\\research_state2.bin", fullSaveDir);
-        FILE* fr1 = nullptr;
-        if (fopen_s(&fr1, r1Path, "wb") == 0 && fr1) {
-            fwrite(&g_stateResearch[0], 1, sizeof(StateResearchTree), fr1);
-            fclose(fr1);
-        }
-        FILE* fr2 = nullptr;
-        if (fopen_s(&fr2, r2Path, "wb") == 0 && fr2) {
-            fwrite(&g_stateResearch[1], 1, sizeof(StateResearchTree), fr2);
-            fclose(fr2);
-        }
+        WriteCoopMetaBinaryResearchFiles(fullSaveDir);
     }
 }
 
@@ -1561,33 +1622,51 @@ static bool ParseCmVector3(const std::string& val, float out[3])
     return true;
 }
 
-struct CoopCamParseState {
-    float pos1[3]  = { 0.0f, 0.0f, 0.0f };
-    float look1[3] = { 0.0f, 0.0f, 0.0f };
-    float pos2[3]  = { 0.0f, 0.0f, 0.0f };
-    float look2[3] = { 0.0f, 0.0f, 0.0f };
-    bool havePos1  = false;
-    bool haveLook1 = false;
-    bool havePos2  = false;
-    bool haveLook2 = false;
+struct CoopSlotCamParseEntry {
+    float pos[3] = { 0.0f, 0.0f, 0.0f };
+    float look[3] = { 0.0f, 0.0f, 0.0f };
+    char playerId[64] = "";
+    bool havePos = false;
+    bool haveLook = false;
 };
+
+struct CoopCamParseState {
+    CoopSlotCamParseEntry slots[TWO_STATES_MAX_PLAYER_SLOTS];
+};
+
+static bool TryParseCamSlotKey(const std::string& key, int* outSlotIdx, const char** outSuffix)
+{
+    if (key.size() < 6 || _strnicmp(key.c_str(), "cam", 3) != 0) return false;
+    const char* p = key.c_str() + 3;
+    if (*p < '1' || *p > '9') return false;
+    int slot = 0;
+    while (*p >= '0' && *p <= '9') {
+        slot = slot * 10 + (*p - '0');
+        ++p;
+        if (slot > TWO_STATES_MAX_PLAYER_SLOTS) return false;
+    }
+    if (slot < 1 || slot > TWO_STATES_MAX_PLAYER_SLOTS || *p != '_') return false;
+    *outSlotIdx = slot - 1;
+    *outSuffix = p + 1;
+    return true;
+}
 
 static bool ParseCoopMetaCameraKey(const std::string& key, const std::string& val, CoopCamParseState& st)
 {
-    if (key == "cam1_pos_cm") {
-        st.havePos1 = ParseCmVector3(val, st.pos1);
+    int idx = -1;
+    const char* suffix = nullptr;
+    if (!TryParseCamSlotKey(key, &idx, &suffix)) return false;
+    CoopSlotCamParseEntry& entry = st.slots[idx];
+    if (_stricmp(suffix, "pos_cm") == 0) {
+        entry.havePos = ParseCmVector3(val, entry.pos);
         return true;
     }
-    if (key == "cam1_look_cm") {
-        st.haveLook1 = ParseCmVector3(val, st.look1);
+    if (_stricmp(suffix, "look_cm") == 0) {
+        entry.haveLook = ParseCmVector3(val, entry.look);
         return true;
     }
-    if (key == "cam2_pos_cm") {
-        st.havePos2 = ParseCmVector3(val, st.pos2);
-        return true;
-    }
-    if (key == "cam2_look_cm") {
-        st.haveLook2 = ParseCmVector3(val, st.look2);
+    if (_stricmp(suffix, "id") == 0) {
+        strncpy_s(entry.playerId, sizeof(entry.playerId), val.c_str(), _TRUNCATE);
         return true;
     }
     return false;
@@ -1726,6 +1805,7 @@ static bool ParseCoopMetaAchievementsKey(const std::string& key, const std::stri
 
 struct CoopCoreMetaParseState {
     int       mode = COOP_MODE_ONE_STATE;
+    int       maxPlayers = REPUBLICMP_MAX_ONE_STATE_PLAYERS;
     int       bw = 250;
     int       borderOrient = COOP_BORDER_VERTICAL;
     int       expB = 0;
@@ -1733,6 +1813,7 @@ struct CoopCoreMetaParseState {
     long long usdCents[2] = { 0, 0 };
     long long tradeRubCents[2] = { 0, 0 };
     long long tradeUsdCents[2] = { 0, 0 };
+    bool      haveMaxPlayers = false;
     bool      haveRub = false;
     bool      haveUsd = false;
     bool      hadPoisonedZero = false;
@@ -1741,6 +1822,7 @@ struct CoopCoreMetaParseState {
 static bool ParseCoopMetaCoreKey(const std::string& key, const std::string& val, CoopCoreMetaParseState& st)
 {
     if (key == "coop_mode")              { st.mode = atoi(val.c_str()); return true; }
+    if (key == "max_players")            { st.maxPlayers = atoi(val.c_str()); st.haveMaxPlayers = true; return true; }
     if (key == "border_half_width_m")    { st.bw = atoi(val.c_str()); return true; }
     if (key == "border_orientation")     { st.borderOrient = atoi(val.c_str()); return true; }
     if (key == "expand_borders")         { st.expB = atoi(val.c_str()); return true; }
@@ -1757,22 +1839,21 @@ static bool ParseCoopMetaCoreKey(const std::string& key, const std::string& val,
     return false;
 }
 
-static void FinalizeSavedCameraMeta(const CoopCamParseState& st)
+static void SyncLegacyCamMirrorsLocked()
 {
-    if (st.havePos1 && st.haveLook1 && IsValidCameraPair(st.pos1, st.look1)) {
+    if (g_savedPlayerCams[0].valid) {
         g_hasSavedCam1 = true;
-        memcpy(g_savedCam1Pos, st.pos1, sizeof(g_savedCam1Pos));
-        memcpy(g_savedCam1Look, st.look1, sizeof(g_savedCam1Look));
+        memcpy(g_savedCam1Pos, g_savedPlayerCams[0].pos, sizeof(g_savedCam1Pos));
+        memcpy(g_savedCam1Look, g_savedPlayerCams[0].look, sizeof(g_savedCam1Look));
     } else {
         g_hasSavedCam1 = false;
         memset(g_savedCam1Pos, 0, sizeof(g_savedCam1Pos));
         memset(g_savedCam1Look, 0, sizeof(g_savedCam1Look));
     }
-
-    if (st.havePos2 && st.haveLook2 && IsValidCameraPair(st.pos2, st.look2)) {
+    if (g_savedPlayerCams[1].valid) {
         g_hasSavedCam2 = true;
-        memcpy(g_savedCam2Pos, st.pos2, sizeof(g_savedCam2Pos));
-        memcpy(g_savedCam2Look, st.look2, sizeof(g_savedCam2Look));
+        memcpy(g_savedCam2Pos, g_savedPlayerCams[1].pos, sizeof(g_savedCam2Pos));
+        memcpy(g_savedCam2Look, g_savedPlayerCams[1].look, sizeof(g_savedCam2Look));
     } else {
         g_hasSavedCam2 = false;
         memset(g_savedCam2Pos, 0, sizeof(g_savedCam2Pos));
@@ -1780,33 +1861,103 @@ static void FinalizeSavedCameraMeta(const CoopCamParseState& st)
     }
 }
 
+void ResetAllSavedPlayerCameras()
+{
+    {
+        TsmScopedCsLock lock(&g_savedCamSlotsLockOnce, &g_savedCamSlotsLock);
+        for (int i = 0; i < TWO_STATES_MAX_PLAYER_SLOTS; ++i) {
+            g_savedPlayerCams[i] = SavedPlayerCam{};
+        }
+    }
+    ResetSavedCameraState();
+}
+
+void TwoStates_SetSavedSlotCamera(int slot, const float pos[3], const float look[3], const char* playerId)
+{
+    if (slot < 1 || slot > TWO_STATES_MAX_PLAYER_SLOTS || !IsValidCameraPair(pos, look)) return;
+    TsmScopedCsLock lock(&g_savedCamSlotsLockOnce, &g_savedCamSlotsLock);
+    SavedPlayerCam& dst = g_savedPlayerCams[slot - 1];
+    dst.valid = true;
+    memcpy(dst.pos, pos, sizeof(dst.pos));
+    memcpy(dst.look, look, sizeof(dst.look));
+    if (playerId) {
+        strncpy_s(dst.playerId, sizeof(dst.playerId), playerId, _TRUNCATE);
+    }
+    if (slot == 1 || slot == 2) {
+        SyncLegacyCamMirrorsLocked();
+    }
+}
+
+bool TwoStates_GetSavedSlotCamera(int slot, float outPos[3], float outLook[3],
+                                  char* outPlayerId, size_t playerIdCap)
+{
+    if (outPlayerId && playerIdCap > 0) outPlayerId[0] = '\0';
+    if (slot < 1 || slot > TWO_STATES_MAX_PLAYER_SLOTS) return false;
+    TsmScopedCsLock lock(&g_savedCamSlotsLockOnce, &g_savedCamSlotsLock);
+    if (slot == 1) {
+        if (!g_hasSavedCam1 && g_savedPlayerCams[0].valid) {
+            g_savedPlayerCams[0] = SavedPlayerCam{};
+        } else if (g_hasSavedCam1 && !g_savedPlayerCams[0].valid && IsValidCameraPair(g_savedCam1Pos, g_savedCam1Look)) {
+            g_savedPlayerCams[0].valid = true;
+            memcpy(g_savedPlayerCams[0].pos, g_savedCam1Pos, sizeof(g_savedCam1Pos));
+            memcpy(g_savedPlayerCams[0].look, g_savedCam1Look, sizeof(g_savedCam1Look));
+        }
+    } else if (slot == 2) {
+        if (!g_hasSavedCam2 && g_savedPlayerCams[1].valid) {
+            g_savedPlayerCams[1] = SavedPlayerCam{};
+        } else if (g_hasSavedCam2 && !g_savedPlayerCams[1].valid && IsValidCameraPair(g_savedCam2Pos, g_savedCam2Look)) {
+            g_savedPlayerCams[1].valid = true;
+            memcpy(g_savedPlayerCams[1].pos, g_savedCam2Pos, sizeof(g_savedCam2Pos));
+            memcpy(g_savedPlayerCams[1].look, g_savedCam2Look, sizeof(g_savedCam2Look));
+        }
+    }
+    const SavedPlayerCam& src = g_savedPlayerCams[slot - 1];
+    if (!src.valid) return false;
+    if (outPos) memcpy(outPos, src.pos, sizeof(src.pos));
+    if (outLook) memcpy(outLook, src.look, sizeof(src.look));
+    if (outPlayerId && playerIdCap > 0) {
+        strncpy_s(outPlayerId, playerIdCap, src.playerId, _TRUNCATE);
+    }
+    return true;
+}
+
+void TwoStates_SetLocalPlayerSlotHint(int slot)
+{
+    if (slot < 1 || slot > TWO_STATES_MAX_PLAYER_SLOTS) slot = 0;
+    g_localPlayerSlotHint.store(slot, std::memory_order_release);
+}
+
+int TwoStates_GetLocalPlayerSlotHint()
+{
+    return g_localPlayerSlotHint.load(std::memory_order_acquire);
+}
+
+static void FinalizeSavedCameraMeta(const CoopCamParseState& st)
+{
+    TsmScopedCsLock lock(&g_savedCamSlotsLockOnce, &g_savedCamSlotsLock);
+    for (int i = 0; i < TWO_STATES_MAX_PLAYER_SLOTS; ++i) {
+        const CoopSlotCamParseEntry& src = st.slots[i];
+        SavedPlayerCam& dst = g_savedPlayerCams[i];
+        if (src.havePos && src.haveLook && IsValidCameraPair(src.pos, src.look)) {
+            dst.valid = true;
+            memcpy(dst.pos, src.pos, sizeof(dst.pos));
+            memcpy(dst.look, src.look, sizeof(dst.look));
+            strncpy_s(dst.playerId, sizeof(dst.playerId), src.playerId, _TRUNCATE);
+        } else {
+            dst = SavedPlayerCam{};
+        }
+    }
+    SyncLegacyCamMirrorsLocked();
+}
+
 bool TwoStates_GetSavedCameraForTest(int state, float outPos[3], float outLook[3])
 {
-    if (state == 1 && g_hasSavedCam1) {
-        if (outPos) memcpy(outPos, g_savedCam1Pos, sizeof(g_savedCam1Pos));
-        if (outLook) memcpy(outLook, g_savedCam1Look, sizeof(g_savedCam1Look));
-        return true;
-    }
-    if (state == 2 && g_hasSavedCam2) {
-        if (outPos) memcpy(outPos, g_savedCam2Pos, sizeof(g_savedCam2Pos));
-        if (outLook) memcpy(outLook, g_savedCam2Look, sizeof(g_savedCam2Look));
-        return true;
-    }
-    return false;
+    return TwoStates_GetSavedSlotCamera(state, outPos, outLook, nullptr, 0);
 }
 
 void TwoStates_SetSavedCameraForTest(int state, const float pos[3], const float look[3])
 {
-    if (!IsValidCameraPair(pos, look)) return;
-    if (state == 1) {
-        g_hasSavedCam1 = true;
-        memcpy(g_savedCam1Pos, pos, sizeof(g_savedCam1Pos));
-        memcpy(g_savedCam1Look, look, sizeof(g_savedCam1Look));
-    } else if (state == 2) {
-        g_hasSavedCam2 = true;
-        memcpy(g_savedCam2Pos, pos, sizeof(g_savedCam2Pos));
-        memcpy(g_savedCam2Look, look, sizeof(g_savedCam2Look));
-    }
+    TwoStates_SetSavedSlotCamera(state, pos, look, nullptr);
 }
 
 static void LoadOptionalBinaryResearchTrees(const char* fullSaveDir, bool* outLoadedR1, bool* outLoadedR2)
@@ -1828,27 +1979,28 @@ static void LoadOptionalBinaryResearchTrees(const char* fullSaveDir, bool* outLo
     }
 }
 
-static void ApplyLoadedCoopBudgetsAndMode(int mode, int bw, int borderOrient, int expB,
-                                          bool haveRub, bool haveUsd,
-                                          const long long rubCents[2], const long long usdCents[2])
+static void ApplyLoadedCoopBudgetsAndMode(const CoopCoreMetaParseState& coreState)
 {
-    g_chosenMode = (mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE;
+    g_chosenMode = (coreState.mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE;
     g_sessionMode = g_chosenMode;
-    if (bw >= 50 && bw <= 2000) TwoStates_SetBorderHalfWidth((float)bw);
-    TwoStates_SetBorderOrientation(borderOrient);
-    g_expandBorders = (expB != 0);
-    if (haveRub) {
-        g_stateRub[0] = (double)rubCents[0] / 100.0;
-        g_stateRub[1] = (double)rubCents[1] / 100.0;
+    if (coreState.haveMaxPlayers) {
+        TwoStates_SetMaxPlayers(coreState.maxPlayers);
     }
-    if (haveUsd) {
-        g_stateUsd[0] = (double)usdCents[0] / 100.0;
-        g_stateUsd[1] = (double)usdCents[1] / 100.0;
+    if (coreState.bw >= 50 && coreState.bw <= 2000) TwoStates_SetBorderHalfWidth((float)coreState.bw);
+    TwoStates_SetBorderOrientation(coreState.borderOrient);
+    g_expandBorders = (coreState.expB != 0);
+    if (coreState.haveRub) {
+        g_stateRub[0] = (double)coreState.rubCents[0] / 100.0;
+        g_stateRub[1] = (double)coreState.rubCents[1] / 100.0;
     }
-    g_treasuryInitialized = (g_chosenMode == COOP_MODE_TWO_STATES && (haveRub || haveUsd));
+    if (coreState.haveUsd) {
+        g_stateUsd[0] = (double)coreState.usdCents[0] / 100.0;
+        g_stateUsd[1] = (double)coreState.usdCents[1] / 100.0;
+    }
+    g_treasuryInitialized = (g_chosenMode == COOP_MODE_TWO_STATES && (coreState.haveRub || coreState.haveUsd));
     g_loadedFromCoopSave = true;
 
-    if (g_chosenMode == COOP_MODE_TWO_STATES && (haveRub || haveUsd)) {
+    if (g_chosenMode == COOP_MODE_TWO_STATES && (coreState.haveRub || coreState.haveUsd)) {
         if (IsUnlimitedMoney()) {
             g_stateRub[0] = g_stateRub[1] = 100000000.0;
             g_stateUsd[0] = g_stateUsd[1] = 100000000.0;
@@ -1861,7 +2013,7 @@ static void ApplyLoadedCoopBudgetsAndMode(int mode, int bw, int borderOrient, in
 
 static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgetsAndMode)
 {
-    ResetSavedCameraState();
+    ResetAllSavedPlayerCameras();
     TwoStates_ResetResearch();
     Achievements_ResetSessionMeta();
     if (!fullSaveDir || !fullSaveDir[0]) return false;
@@ -1989,9 +2141,7 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     }
 
     if (updateBudgetsAndMode) {
-        ApplyLoadedCoopBudgetsAndMode(coreState.mode, coreState.bw, coreState.borderOrient, coreState.expB,
-                                      coreState.haveRub, coreState.haveUsd,
-                                      coreState.rubCents, coreState.usdCents);
+        ApplyLoadedCoopBudgetsAndMode(coreState);
     }
 
     if (effectiveMode == COOP_MODE_TWO_STATES) {
@@ -2164,6 +2314,16 @@ static const char* PendingCameraLabel(int kind)
     return "saved Client";
 }
 
+static int ResolveLocalRestoreCameraSlot(bool isHost)
+{
+    if (isHost) return 1;
+    const int liveId = LockstepNet_LocalPlayerId();
+    if (liveId >= 2 && liveId <= TWO_STATES_MAX_PLAYER_SLOTS) return liveId;
+    const int hint = TwoStates_GetLocalPlayerSlotHint();
+    if (hint >= 2 && hint <= TWO_STATES_MAX_PLAYER_SLOTS) return hint;
+    return 2;
+}
+
 static void RestoreOrFrameCoopCamera(bool isHost, bool applyImmediately)
 {
     const bool twoStates = (g_inSession ? g_sessionMode : g_chosenMode) == COOP_MODE_TWO_STATES;
@@ -2171,17 +2331,12 @@ static void RestoreOrFrameCoopCamera(bool isHost, bool applyImmediately)
     float targetLook[3] = {};
     int kind = PENDING_CAM_NONE;
     bool needsInitialFraming = false;
+    const int restoreSlot = ResolveLocalRestoreCameraSlot(isHost);
 
     if (TwoStates_ConsumePreResyncCamera(targetPos, targetLook)) {
         kind = PENDING_CAM_RESYNC;
-    } else if (isHost && g_hasSavedCam1) {
-        memcpy(targetPos, g_savedCam1Pos, sizeof(targetPos));
-        memcpy(targetLook, g_savedCam1Look, sizeof(targetLook));
-        kind = PENDING_CAM_SAVED_HOST;
-    } else if (!isHost && g_hasSavedCam2) {
-        memcpy(targetPos, g_savedCam2Pos, sizeof(targetPos));
-        memcpy(targetLook, g_savedCam2Look, sizeof(targetLook));
-        kind = PENDING_CAM_SAVED_CLIENT;
+    } else if (TwoStates_GetSavedSlotCamera(restoreSlot, targetPos, targetLook, nullptr, 0)) {
+        kind = isHost ? PENDING_CAM_SAVED_HOST : PENDING_CAM_SAVED_CLIENT;
     } else {
         TwoStates_ComputeInitialFramingFallback(isHost, twoStates, targetPos, targetLook);
         kind = PENDING_CAM_INITIAL_FRAMING;
@@ -2248,7 +2403,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
         if (hasSaveDir) {
             ReadCoopSaveMetaInternal(fullSaveDir, false);
         } else {
-            ResetSavedCameraState();
+            ResetAllSavedPlayerCameras();
             Achievements_ResetSessionMeta();
         }
         TwoStates_OnWorldLoaded();
@@ -2315,7 +2470,7 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
         g_stateHistEcon[1].clear();
         TwoStates_BumpHistSwapGen();
         TwoStates_InvalidateUiHistBackupCache();
-        ResetSavedCameraState();
+        ResetAllSavedPlayerCameras();
         Achievements_OnWorldLoaded(g_exeBase + WORLD_RVA, hasSaveDir ? fullSaveDir : nullptr, isCoopContext);
         if (inCoop) {
             RestoreOrFrameCoopCamera(g_isHost, false);

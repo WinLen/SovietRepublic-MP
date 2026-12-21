@@ -21,6 +21,8 @@ void TwoStates_Bind(const TsmHost* host)
 
 volatile int g_chosenMode = COOP_MODE_ONE_STATE;
 volatile int g_sessionMode = COOP_MODE_ONE_STATE;
+volatile int g_maxPlayers = REPUBLICMP_MAX_ONE_STATE_PLAYERS;
+volatile bool g_allowHotJoin = true;
 volatile bool g_inSession = false;
 volatile bool g_isHost = true;
 float g_borderHalfWidth = 250.0f; // [-250m .. +250m] = 500m shared border zone
@@ -790,6 +792,39 @@ bool TwoStates_IsActive()
     return g_inSession && g_sessionMode == COOP_MODE_TWO_STATES;
 }
 
+void TwoStates_SetMaxPlayers(int maxPlayers)
+{
+    if (maxPlayers < REPUBLICMP_TWO_STATES_PLAYERS) maxPlayers = REPUBLICMP_TWO_STATES_PLAYERS;
+    if (maxPlayers > REPUBLICMP_MAX_ONE_STATE_PLAYERS) maxPlayers = REPUBLICMP_MAX_ONE_STATE_PLAYERS;
+    g_maxPlayers = maxPlayers;
+}
+
+int TwoStates_GetMaxPlayers()
+{
+    int mp = g_maxPlayers;
+    if (mp < REPUBLICMP_TWO_STATES_PLAYERS) return REPUBLICMP_TWO_STATES_PLAYERS;
+    if (mp > REPUBLICMP_MAX_ONE_STATE_PLAYERS) return REPUBLICMP_MAX_ONE_STATE_PLAYERS;
+    return mp;
+}
+
+int TwoStates_GetEffectiveMaxPlayers()
+{
+    if (TwoStates_GetMode() == COOP_MODE_TWO_STATES) {
+        return REPUBLICMP_TWO_STATES_PLAYERS;
+    }
+    return TwoStates_GetMaxPlayers();
+}
+
+void TwoStates_SetAllowHotJoin(bool allow)
+{
+    g_allowHotJoin = allow;
+}
+
+bool TwoStates_GetAllowHotJoin()
+{
+    return g_allowHotJoin;
+}
+
 void TwoStates_SetBorderHalfWidth(float meters)
 {
     if (meters < 50.0f) meters = 50.0f;
@@ -1112,7 +1147,7 @@ void TwoStates_OnSessionEnded()
         g_stateRub[0] = g_stateRub[1] = 0.0;
         g_stateUsd[0] = g_stateUsd[1] = 0.0;
         g_loadedFromCoopSave = false;
-        ResetSavedCameraState();
+        ResetAllSavedPlayerCameras();
         TwoStates_ClearEntityOwners();
     } else if (!g_loadedFromCoopSave && g_haveLobbyBaseMoney && !SaveSync_HadPartnerInSession()) {
         // Server was stopped in the Waiting Lobby before any partner ever joined:
@@ -1125,12 +1160,13 @@ void TwoStates_OnSessionEnded()
         g_stateRub[0] = g_stateRub[1] = 0.0;
         g_stateUsd[0] = g_stateUsd[1] = 0.0;
         g_loadedFromCoopSave = false;
-        ResetSavedCameraState();
+        ResetAllSavedPlayerCameras();
         TwoStates_ClearEntityOwners();
     } else if (g_treasuryInitialized && TwoStates_GetMode() == COOP_MODE_TWO_STATES && !IsUnlimitedMoney()) {
         SafeWriteWorldMoney(g_stateRub[0] + g_stateRub[1], g_stateUsd[0] + g_stateUsd[1]);
     }
 
+    TwoStates_SetLocalPlayerSlotHint(0);
     g_localPingActive = false;
     TwoStates_ClearPreResyncCamera();
 
@@ -1206,14 +1242,21 @@ void TwoStates_SyncBalancesFromHost(double r1, double r2, double u1, double u2)
 void TwoStates_BeginCommand(int ownerState)
 {
     TwoStates_RestoreUiMoneySwap();
+    const bool twoStatesActive = TwoStates_IsActive();
     g_cmdOwner = (ownerState == 2) ? 2 : 1;
     g_cmdThread = GetCurrentThreadId();
     g_inCommand = true;
+    g_cmdResSnapshot.active = false;
+    if (!twoStatesActive) {
+        g_cmdBuildingsBefore     = 0;
+        g_cmdConstructionsBefore = 0;
+        g_cmdVehiclesBefore      = 0;
+        return;
+    }
     g_cmdBuildingsBefore     = GetWorldBuildingCount();
     g_cmdConstructionsBefore = GetWorldConstructionCount();
     g_cmdVehiclesBefore      = GetWorldVehicleCount();
-    g_cmdResSnapshot.active  = false;
-    if (TwoStates_IsActive() && g_exeBase) {
+    if (g_exeBase) {
         BYTE* world = g_exeBase + WORLD_RVA;
         TwoStates_InvalidateMountCaches();
         EnsureSpaceMilestonesInitialized(world);
@@ -1222,9 +1265,6 @@ void TwoStates_BeginCommand(int ownerState)
         WriteSliceToWorldResearch(world, &g_engineResearch[g_cmdOwner - 1]);
         EnsureEngineVehLicensesInitialized(world);
         WriteSliceToWorldVehLicenses(world, &g_engineVehLicenses[g_cmdOwner - 1]);
-    }
-    if (!TwoStates_IsActive()) {
-        return;
     }
     bool unlim = IsUnlimitedMoney();
     DiagLog_BeginSafeSeh();
@@ -1270,7 +1310,17 @@ static void RegisterNewStructuresInVec(size_t beginRva, int countBefore, int cou
 
 void TwoStates_EndCommand(int ownerState)
 {
-    int owner = (ownerState == 2) ? 2 : 1;
+    const bool twoStatesActive = TwoStates_IsActive();
+    int owner = (twoStatesActive && ownerState == 2) ? 2 : 1;
+    if (!twoStatesActive) {
+        if (g_cmdResSnapshot.active && g_exeBase) {
+            EndConstructResSnapshot(g_exeBase + WORLD_RVA, owner, g_cmdResSnapshot);
+            g_cmdResSnapshot.active = false;
+        }
+        g_inCommand = false;
+        g_cmdThread = 0;
+        return;
+    }
     // Register any new buildings and road/network construction sites placed during this command to `owner`
     // using their deterministic position key (since *(int*)b == 0 at creation time and is overwritten at 0x13CD0E).
     int bldAfter = GetWorldBuildingCount();

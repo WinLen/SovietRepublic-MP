@@ -15,6 +15,16 @@
 
 #include "tesmio_plugin.h"
 #include "../core/engine_rva.h"
+#include "../core/version.h"
+
+static constexpr int TWO_STATES_MAX_PLAYER_SLOTS = REPUBLICMP_MAX_ONE_STATE_PLAYERS;
+
+struct SavedPlayerCam {
+    bool  valid = false;
+    float pos[3] = { 0.0f, 0.0f, 0.0f };
+    float look[3] = { 0.0f, 0.0f, 0.0f };
+    char  playerId[64] = "";
+};
 
 enum CoopStateMode {
     COOP_MODE_ONE_STATE = 0,
@@ -77,10 +87,25 @@ bool TwoStates_IsWorldLoadPrepared();
 bool TwoStates_ShouldBlockUnloadedWorldAccessForTest(bool persistenceHooksInstalled, bool econHooksInstalled, bool worldLoaded);
 void TwoStates_ResetLazyHooksStateForTest();
 
-// Host choice before starting a session (propagated to the client in SessionHello).
+// Host choice before starting a session (propagated to the client in SessionWelcomeV74).
 void TwoStates_SetMode(int mode);
 int TwoStates_GetMode();
 bool TwoStates_IsActive(); // true while a session (or local test) has COOP_MODE_TWO_STATES active
+
+// Mode=0 max players (2..10, default 10) & mid-game hot-join policy (default true).
+// TwoStates_GetEffectiveMaxPlayers() strictly returns 2 when TwoStates_GetMode() == COOP_MODE_TWO_STATES.
+void TwoStates_SetMaxPlayers(int maxPlayers);
+int  TwoStates_GetMaxPlayers();
+int  TwoStates_GetEffectiveMaxPlayers();
+void TwoStates_SetAllowHotJoin(bool allow);
+bool TwoStates_GetAllowHotJoin();
+
+// 10-slot player camera persistence (slot 1..10; slots 1 & 2 stay mirrored with cam1/cam2).
+void TwoStates_SetSavedSlotCamera(int slot, const float pos[3], const float look[3], const char* playerId = nullptr);
+bool TwoStates_GetSavedSlotCamera(int slot, float outPos[3], float outLook[3],
+                                  char* outPlayerId = nullptr, size_t playerIdCap = 0);
+void TwoStates_SetLocalPlayerSlotHint(int slot);
+int  TwoStates_GetLocalPlayerSlotHint();
 
 // Half-width of the shared border strip around X = 0 (default 250.0f meters -> 500m strip [-250..+250]).
 void TwoStates_SetBorderHalfWidth(float meters);

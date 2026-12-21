@@ -191,6 +191,8 @@ typedef float (__fastcall* CollisionTerrainHeightFn)(BYTE* terrain, const float 
 // Owned by two_states_core.cpp
 extern volatile int g_chosenMode;
 extern volatile int g_sessionMode;
+extern volatile int g_maxPlayers;
+extern volatile bool g_allowHotJoin;
 extern volatile bool g_inSession;
 extern volatile bool g_isHost;
 extern float g_borderHalfWidth;
@@ -462,3 +464,4 @@ void TwoStates_ClearPreResyncCamera();
 
 // Owned by two_states_persistence.cpp
 void SafeWriteWorldMoney(double rub, double usd);
+void ResetAllSavedPlayerCameras();

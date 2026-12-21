@@ -191,6 +191,19 @@ static BYTE     g_origDlcOwned[kEngineDlcCount] = {};
 static bool     g_sessionDlcMaskApplied    = false;
 static uint32_t g_lastAppliedDlcCommonMask = 0xFFFFFFFFu;
 
+// Multi-peer DLC tracking & post-load locked session DLC mask
+static uint32_t g_hostDlcMask = 0u;
+static uint32_t g_peerDlcMask[REPUBLICMP_MAX_ONE_STATE_PEERS] = {};
+static bool     g_peerDlcPresent[REPUBLICMP_MAX_ONE_STATE_PEERS] = {};
+static uint32_t g_requiredSaveDlcMask = 0u;
+static uint32_t g_activeCommonDlcMask = 0xFFFFFFFFu;
+static std::atomic<bool>     g_sessionDlcMaskLocked{ false };
+static std::atomic<uint32_t> g_lockedCommonDlcMaskAtomic{ 0xFFFFFFFFu };
+
+// Immutable main-thread Host RPMPMOD4 manifest snapshot for zero-pause worker preflights
+static SessionModManifestSnapshot g_hostManifestSnapshot;
+static std::vector<uint64_t>      g_snapshotBaseSaveAndLiveIds;
+
 static void LockMods()
 {
     TsmEnsureCriticalSection(&g_modLockOnce, &g_modLock);
@@ -523,6 +536,143 @@ void ModSync_RestoreSessionDlcMask(BYTE* exeBase)
     (void)ModSync_ApplySessionDlcMask(exeBase, 0, 0, false);
 }
 
+bool ModSync_ApplyLockedCommonDlcMask(BYTE* exeBase, uint32_t localOwnedMask, uint32_t lockedCommonMask,
+                                      bool sessionActive)
+{
+    if (!sessionActive) {
+        ModSync_RestoreSessionDlcMask(exeBase);
+        return false;
+    }
+    return ModSync_ApplySessionDlcMask(exeBase, lockedCommonMask, localOwnedMask | lockedCommonMask, true);
+}
+
+uint32_t ModSync_ComputeLobbyCommonDlcMask(uint32_t hostMask, const uint32_t* readyPeerMasks,
+                                           int readyPeerCount, uint32_t requiredSaveDlcMask)
+{
+    uint32_t common = hostMask;
+    if (readyPeerMasks && readyPeerCount > 0) {
+        for (int i = 0; i < readyPeerCount; ++i) {
+            common &= readyPeerMasks[i];
+        }
+    }
+    common |= (hostMask & requiredSaveDlcMask);
+    return common;
+}
+
+static void RecomputeLobbyCommonDlcMaskLocked()
+{
+    if (g_sessionDlcMaskLocked.load(std::memory_order_acquire)) return;
+    uint32_t peerMasks[REPUBLICMP_MAX_ONE_STATE_PEERS] = {};
+    int peerCount = 0;
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        if (g_peerDlcPresent[i]) {
+            peerMasks[peerCount++] = g_peerDlcMask[i];
+        }
+    }
+    g_activeCommonDlcMask = ModSync_ComputeLobbyCommonDlcMask(
+        g_hostDlcMask, peerMasks, peerCount, g_requiredSaveDlcMask);
+}
+
+static void ResetSessionDlcAndSnapshotLocked()
+{
+    g_hostDlcMask = 0u;
+    memset(g_peerDlcMask, 0, sizeof(g_peerDlcMask));
+    memset(g_peerDlcPresent, 0, sizeof(g_peerDlcPresent));
+    g_requiredSaveDlcMask = 0u;
+    g_activeCommonDlcMask = 0xFFFFFFFFu;
+    g_sessionDlcMaskLocked.store(false, std::memory_order_release);
+    g_lockedCommonDlcMaskAtomic.store(0xFFFFFFFFu, std::memory_order_release);
+    g_hostManifestSnapshot = SessionModManifestSnapshot{};
+    g_snapshotBaseSaveAndLiveIds.clear();
+}
+
+void ModSync_SetHostDlcMask(uint32_t hostMask)
+{
+    LockMods();
+    g_hostDlcMask = hostMask;
+    RecomputeLobbyCommonDlcMaskLocked();
+    UnlockMods();
+}
+
+uint32_t ModSync_GetHostDlcMask()
+{
+    LockMods();
+    const uint32_t m = g_hostDlcMask;
+    UnlockMods();
+    return m;
+}
+
+void ModSync_SetPeerDlcMask(int playerSlot, uint32_t peerMask, bool present)
+{
+    if (playerSlot < 2 || playerSlot > REPUBLICMP_MAX_ONE_STATE_PLAYERS) return;
+    LockMods();
+    const int idx = playerSlot - 2;
+    g_peerDlcPresent[idx] = present;
+    g_peerDlcMask[idx] = present ? peerMask : 0u;
+    RecomputeLobbyCommonDlcMaskLocked();
+    UnlockMods();
+}
+
+uint32_t ModSync_GetPeerDlcMask(int playerSlot, bool* outPresent)
+{
+    if (outPresent) *outPresent = false;
+    if (playerSlot < 2 || playerSlot > REPUBLICMP_MAX_ONE_STATE_PLAYERS) return 0u;
+    LockMods();
+    const int idx = playerSlot - 2;
+    const bool present = g_peerDlcPresent[idx];
+    const uint32_t m = present ? g_peerDlcMask[idx] : 0u;
+    UnlockMods();
+    if (outPresent) *outPresent = present;
+    return m;
+}
+
+void ModSync_SetRequiredSaveDlcMask(uint32_t requiredSaveMask)
+{
+    LockMods();
+    g_requiredSaveDlcMask = requiredSaveMask;
+    RecomputeLobbyCommonDlcMaskLocked();
+    UnlockMods();
+}
+
+uint32_t ModSync_GetRequiredSaveDlcMask()
+{
+    LockMods();
+    const uint32_t m = g_requiredSaveDlcMask;
+    UnlockMods();
+    return m;
+}
+
+uint32_t ModSync_GetActiveCommonDlcMask()
+{
+    if (g_sessionDlcMaskLocked.load(std::memory_order_acquire)) {
+        return g_lockedCommonDlcMaskAtomic.load(std::memory_order_acquire);
+    }
+    LockMods();
+    const uint32_t m = g_activeCommonDlcMask;
+    UnlockMods();
+    return m;
+}
+
+void ModSync_LockSessionDlcMask(uint32_t commonMask)
+{
+    LockMods();
+    g_activeCommonDlcMask = commonMask;
+    g_lockedCommonDlcMaskAtomic.store(commonMask, std::memory_order_release);
+    g_sessionDlcMaskLocked.store(true, std::memory_order_release);
+    UnlockMods();
+    DiagLog_Printf("DLC", "Locked session common DLC mask = 0x%04X", commonMask);
+}
+
+bool ModSync_IsSessionDlcMaskLocked()
+{
+    return g_sessionDlcMaskLocked.load(std::memory_order_acquire);
+}
+
+uint32_t ModSync_GetLockedCommonDlcMask()
+{
+    return g_lockedCommonDlcMaskAtomic.load(std::memory_order_acquire);
+}
+
 void ModSync_ResetDlcMaskCacheForTest()
 {
     LockMods();
@@ -530,6 +680,7 @@ void ModSync_ResetDlcMaskCacheForTest()
     memset(g_origDlcOwned, 0, sizeof(g_origDlcOwned));
     g_sessionDlcMaskApplied = false;
     g_lastAppliedDlcCommonMask = 0xFFFFFFFFu;
+    ResetSessionDlcAndSnapshotLocked();
     UnlockMods();
 }
 
@@ -541,6 +692,11 @@ static void SyncEngineDlcMaskFromSession()
                                 st == SESSION_HOST_IN_GAME || st == SESSION_CLIENT_IN_GAME);
     uint32_t hostMask = 0, clientMask = 0, commonMask = 0;
     SaveSync_GetDlcMasks(&hostMask, &clientMask, &commonMask);
+    if (ModSync_IsSessionDlcMaskLocked()) {
+        const uint32_t lockedMask = ModSync_GetLockedCommonDlcMask();
+        (void)ModSync_ApplyLockedCommonDlcMask(g_exeBase, hostMask | clientMask, lockedMask, inPeerSession);
+        return;
+    }
     (void)ModSync_ApplySessionDlcMask(g_exeBase, hostMask, clientMask, inPeerSession);
 }
 
@@ -1381,6 +1537,57 @@ static int SafeCollectLiveWorldWorkshopIds(BYTE* exeBase, uint64_t* outIds, int 
 int ModSync_CollectLiveWorldWorkshopIdsForTest(unsigned char* exeBase, uint64_t* outIds, int maxOut)
 {
     return SafeCollectLiveWorldWorkshopIds(exeBase, outIds, maxOut);
+}
+
+static void AccumulateNameDlcMaskPod(const char* rawName, uint32_t* ioMask)
+{
+    char tok[16] = {};
+    if (SaveSync_ExtractDlcToken(rawName, tok, sizeof(tok))) {
+        *ioMask |= SaveSync_GetDlcMask(tok);
+    }
+}
+
+uint32_t ModSync_InspectLiveWorldRequiredDlcMask(unsigned char* exeBase)
+{
+    if (!exeBase) return 0u;
+    uint32_t mask = 0u;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** bBegin = *(BYTE***)(exeBase + VEC_BUILDINGS_BEGIN_RVA);
+        BYTE** bEnd   = *(BYTE***)(exeBase + VEC_BUILDINGS_END_RVA);
+        if (IsPointerLikeX64((uint64_t)(uintptr_t)bBegin) && bEnd > bBegin) {
+            ptrdiff_t n = bEnd - bBegin;
+            if (n > 200000) n = 200000;
+            for (ptrdiff_t i = 0; i < n; ++i) {
+                BYTE* bld = bBegin[i];
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)bld)) continue;
+                const char* btype = *(const char* const*)(bld + BLD_TYPE_OFFSET);
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)btype)) continue;
+                char nameBuf[104] = {};
+                for (size_t k = 0; k + 1 < sizeof(nameBuf) && btype[k]; ++k) nameBuf[k] = btype[k];
+                AccumulateNameDlcMaskPod(nameBuf, &mask);
+            }
+        }
+        BYTE** vBegin = *(BYTE***)(exeBase + VEC_VEHICLES_BEGIN_RVA);
+        BYTE** vEnd   = *(BYTE***)(exeBase + VEC_VEHICLES_END_RVA);
+        if (IsPointerLikeX64((uint64_t)(uintptr_t)vBegin) && vEnd > vBegin) {
+            ptrdiff_t n = vEnd - vBegin;
+            if (n > 200000) n = 200000;
+            for (ptrdiff_t i = 0; i < n; ++i) {
+                BYTE* veh = vBegin[i];
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)veh)) continue;
+                const BYTE* vtype = *(const BYTE* const*)(veh + VEH_TYPE_PTR_OFFSET);
+                if (!IsPointerLikeX64((uint64_t)(uintptr_t)vtype)) continue;
+                const char* sname = (const char*)(vtype + VEH_TYPE_SCRIPT_NAME_OFFSET);
+                char nameBuf[104] = {};
+                for (size_t k = 0; k + 1 < sizeof(nameBuf) && sname[k]; ++k) nameBuf[k] = sname[k];
+                AccumulateNameDlcMaskPod(nameBuf, &mask);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+    return mask;
 }
 
 static void InspectLiveWorldModsInternal(std::vector<uint64_t>& outIds)
@@ -4939,67 +5146,49 @@ static void LogLoadedWorkshopPlugins(const char* roleTag)
     }
 }
 
-ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* errOut, size_t errSize)
+static void ResolveSaveDirForInspection(const char* saveDir, char* outResolved, size_t outCap)
 {
-    SetModErrOut(errOut, errSize, "");
-    LockMods();
-    SetOfflineWarningLocked(nullptr);
-    UnlockMods();
-
-    ModSync_RefreshCatalogInternal(false);
-
-    std::vector<uint64_t> saveIds;
-    if (saveDir && saveDir[0]) {
-        char resolvedDir[MAX_PATH] = {};
-        if (strchr(saveDir, '\\') || strchr(saveDir, '/')) {
-            strncpy_s(resolvedDir, sizeof(resolvedDir), saveDir, _TRUNCATE);
-        } else {
-            char rootDir[MAX_PATH] = {};
-            if (GetExeRootDir(rootDir, sizeof(rootDir))) {
-                const bool bankMounted = TwoStates_IsCoopBankMounted();
-                if (bankMounted) {
-                    _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save\\%s", rootDir, saveDir);
-                    if (GetFileAttributesA(resolvedDir) == INVALID_FILE_ATTRIBUTES) {
-                        _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, saveDir);
-                    }
-                } else {
-                    _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save_coop\\%s", rootDir, saveDir);
-                    if (GetFileAttributesA(resolvedDir) == INVALID_FILE_ATTRIBUTES) {
-                        _snprintf_s(resolvedDir, sizeof(resolvedDir), _TRUNCATE, "%s\\media_soviet\\save\\%s", rootDir, saveDir);
-                    }
-                }
-            }
-        }
-        if (resolvedDir[0]) {
-            InspectSaveModsInternal(resolvedDir, saveIds);
-        }
+    if (!outResolved || outCap == 0) return;
+    outResolved[0] = '\0';
+    if (!saveDir || !saveDir[0]) return;
+    if (strchr(saveDir, '\\') || strchr(saveDir, '/')) {
+        strncpy_s(outResolved, outCap, saveDir, _TRUNCATE);
+        return;
     }
-    // Also inspect live loaded WORLD buildings/vehicles/scripts (catches newly placed mods
-    // on New Game or after load without ever falling back to an unrelated previous save!).
-    InspectLiveWorldModsInternal(saveIds);
+    char rootDir[MAX_PATH] = {};
+    if (!GetExeRootDir(rootDir, sizeof(rootDir))) return;
+    const bool bankMounted = TwoStates_IsCoopBankMounted();
+    const char* primaryBank = bankMounted ? "save" : "save_coop";
+    const char* fallbackBank = bankMounted ? "save_coop" : "save";
+    _snprintf_s(outResolved, outCap, _TRUNCATE, "%s\\media_soviet\\%s\\%s", rootDir, primaryBank, saveDir);
+    if (GetFileAttributesA(outResolved) == INVALID_FILE_ATTRIBUTES) {
+        _snprintf_s(outResolved, outCap, _TRUNCATE, "%s\\media_soviet\\%s\\%s", rootDir, fallbackBank, saveDir);
+    }
+}
 
-    uint32_t hostDlcMask = 0, clientDlcMask = 0, commonDlcMask = 0;
-    SaveSync_GetDlcMasks(&hostDlcMask, &clientDlcMask, &commonDlcMask);
-    const bool peerDlcMismatch = (hostDlcMask != clientDlcMask);
+static bool BuildHostManifestSnapshotLocked(const std::vector<uint64_t>& saveIds,
+                                            uint32_t commonDlcMask, bool dlcFiltered,
+                                            SessionModManifestSnapshot* outSnap,
+                                            std::vector<std::string>* outFilteredPluginIds,
+                                            char* errOut, size_t errSize)
+{
+    if (!outSnap) return false;
+    *outSnap = SessionModManifestSnapshot{};
 
-    LockMods();
-    std::vector<uint64_t> hostActiveIds;
-    BuildHostActiveModListLocked(saveIds, hostActiveIds, commonDlcMask, peerDlcMismatch);
-
-    std::vector<WireModEntry> hostWireMods;
-    hostWireMods.reserve(hostActiveIds.size());
-    for (uint64_t id : hostActiveIds) {
+    BuildHostActiveModListLocked(saveIds, outSnap->activeModIds, commonDlcMask, dlcFiltered);
+    outSnap->mods.reserve(outSnap->activeModIds.size());
+    for (uint64_t id : outSnap->activeModIds) {
         WireModEntry wm = {};
         wm.id = id;
-        wm.itemType = (uint8_t)WORKSHOP_ITEMTYPE_UNKNOWN;
-        _snprintf_s(wm.title, sizeof(wm.title), _TRUNCATE, "Mod #%llu", (unsigned long long)id);
+        wm.itemType = static_cast<uint8_t>(WORKSHOP_ITEMTYPE_UNKNOWN);
+        _snprintf_s(wm.title, sizeof(wm.title), _TRUNCATE, "Mod #%llu", static_cast<unsigned long long>(id));
         bool authoritativeNonWip = false;
         bool matchedCatalog = false;
         for (const auto& m : g_mods) {
             if (m.id == id) {
                 matchedCatalog = true;
                 wm.isWip = m.isWip ? 1 : 0;
-                wm.itemType = (uint8_t)m.itemType;
+                wm.itemType = static_cast<uint8_t>(m.itemType);
                 strncpy_s(wm.title, sizeof(wm.title), m.title, _TRUNCATE);
                 if (m.fromEngineMgr && !m.isWip) {
                     authoritativeNonWip = true;
@@ -5020,40 +5209,49 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
                 }
             }
         }
-        hostWireMods.push_back(wm);
+        outSnap->mods.push_back(wm);
     }
 
     std::string enabledCsv;
-    std::vector<ModSyncPluginManifestItem> pluginItems;
-    std::vector<std::string> filteredPayloadIds;
-    if (!CollectHostPluginsV4Locked(enabledCsv, pluginItems, filteredPayloadIds, errOut, errSize)) {
-        UnlockMods();
-        return MOD_SYNC_HOST_ERROR;
+    std::vector<std::string> localFiltered;
+    std::vector<std::string>& filteredRef = outFilteredPluginIds ? *outFilteredPluginIds : localFiltered;
+    if (!CollectHostPluginsV4Locked(enabledCsv, outSnap->plugins, filteredRef, errOut, errSize)) {
+        return false;
     }
-    ModPackMode packMode = g_packMode;
-    UnlockMods();
-    LogBlockedModSyncPluginList("payload", filteredPayloadIds);
+
+    outSnap->header = WireModManifestHeader{};
+    memcpy(outSnap->header.magic, "RPMPMOD4", 8u);
+    outSnap->header.packMode = static_cast<uint32_t>(g_packMode);
+    outSnap->header.modCount = static_cast<uint32_t>(outSnap->mods.size());
+    outSnap->header.pluginCount = static_cast<uint32_t>(outSnap->plugins.size());
+    strncpy_s(outSnap->header.enabledPluginsCsv, sizeof(outSnap->header.enabledPluginsCsv),
+              enabledCsv.c_str(), _TRUNCATE);
+    outSnap->commonDlcMask = commonDlcMask;
+    outSnap->dlcFiltered = dlcFiltered;
+    outSnap->valid = true;
+    return true;
+}
+
+static ModSyncHostResult TransmitHostManifestAndAwaitResponse(SOCKET sock,
+                                                              const SessionModManifestSnapshot& snap,
+                                                              size_t saveIdCount,
+                                                              bool applyHostFilterOnOk,
+                                                              char* errOut, size_t errSize)
+{
     LogLoadedWorkshopPlugins("HOST");
+    DiagLog_Printf("MOD_SYNC", "[HOST] Sending RPMPMOD4 manifest: %zu host mod(s) (saveMods=%zu, packMode=%u), %zu plugin(s) [%s]",
+                   snap.mods.size(), saveIdCount, snap.header.packMode,
+                   snap.plugins.size(), snap.header.enabledPluginsCsv);
 
-    DiagLog_Printf("MOD_SYNC", "[HOST] Sending RPMPMOD4 manifest: %zu host mod(s) (saveMods=%zu, packMode=%d), %zu plugin(s) [%s]",
-                   hostWireMods.size(), saveIds.size(), (int)packMode, pluginItems.size(), enabledCsv.c_str());
-
-    WireModManifestHeader hdr = {};
-    memcpy(hdr.magic, "RPMPMOD4", 8u);
-    hdr.packMode = (uint32_t)packMode;
-    hdr.modCount = (uint32_t)hostWireMods.size();
-    hdr.pluginCount = (uint32_t)pluginItems.size();
-    strncpy_s(hdr.enabledPluginsCsv, sizeof(hdr.enabledPluginsCsv), enabledCsv.c_str(), _TRUNCATE);
-
-    if (!NetworkSendExact(sock, &hdr, sizeof(hdr))) {
+    if (!NetworkSendExact(sock, &snap.header, sizeof(snap.header))) {
         SetModErrOut(errOut, errSize, "lost connection while sending mod manifest");
         return MOD_SYNC_HOST_ERROR;
     }
-    if (!hostWireMods.empty() && !NetworkSendExact(sock, hostWireMods.data(), hostWireMods.size() * sizeof(WireModEntry))) {
+    if (!snap.mods.empty() && !NetworkSendExact(sock, snap.mods.data(), snap.mods.size() * sizeof(WireModEntry))) {
         SetModErrOut(errOut, errSize, "lost connection while sending mod entries");
         return MOD_SYNC_HOST_ERROR;
     }
-    if (!SendPluginEntriesV4(sock, pluginItems, errOut, errSize)) {
+    if (!SendPluginEntriesV4(sock, snap.plugins, errOut, errSize)) {
         return MOD_SYNC_HOST_ERROR;
     }
 
@@ -5071,21 +5269,166 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
         DiagLog_Printf("MOD_SYNC", "[HOST] Client is missing %u mod(s) from Steam Workshop", resp.missingCount);
         return MOD_SYNC_HOST_CLIENT_MISSING;
     }
-
     if (resp.status != MOD_SYNC_STATUS_OK) {
         SetModErrOut(errOut, errSize, resp.details[0] ? resp.details : "client reported mod sync error");
         return MOD_SYNC_HOST_ERROR;
     }
 
+    if (applyHostFilterOnOk) {
+        LockMods();
+        ScheduleSessionWorkshopFilterLocked(snap.activeModIds);
+        g_activeSessionPluginsCsv = snap.header.enabledPluginsCsv;
+        const size_t allowedCount = g_sessionAllowedIds.size();
+        UnlockMods();
+        DiagLog_Printf("MOD_SYNC", "[HOST] Pre-save mod handshake complete: %zu active session mods enabled",
+                       allowedCount);
+    }
+    return MOD_SYNC_HOST_OK;
+}
+
+bool ModSync_RefreshHostManifestSnapshot(const char* saveDir)
+{
+    ModSync_RefreshCatalog();
+
+    std::vector<uint64_t> baseIds;
+    char resolvedDir[MAX_PATH] = {};
+    ResolveSaveDirForInspection(saveDir, resolvedDir, sizeof(resolvedDir));
+    if (resolvedDir[0]) {
+        InspectSaveModsInternal(resolvedDir, baseIds);
+    }
+    InspectLiveWorldModsInternal(baseIds);
+
+    uint32_t liveWorldDlcMask = 0u;
+    if (g_exeBase && SaveSync_IsWorldLoaded()) {
+        liveWorldDlcMask = ModSync_InspectLiveWorldRequiredDlcMask(g_exeBase);
+    }
+
+    char errBuf[256] = {};
+    std::vector<std::string> filteredPluginIds;
     LockMods();
-    ScheduleSessionWorkshopFilterLocked(hostActiveIds);
-    g_activeSessionPluginsCsv = enabledCsv;
-    size_t allowedCount = g_sessionAllowedIds.size();
+    if (!g_sessionDlcMaskLocked.load(std::memory_order_acquire)) {
+        g_requiredSaveDlcMask = liveWorldDlcMask;
+        RecomputeLobbyCommonDlcMaskLocked();
+    }
+    g_snapshotBaseSaveAndLiveIds = baseIds;
+    const bool locked = g_sessionDlcMaskLocked.load(std::memory_order_acquire);
+    const uint32_t commonMask = locked ? g_activeCommonDlcMask : g_hostDlcMask;
+    const bool dlcFilter = locked && (commonMask != g_hostDlcMask);
+    const bool ok = BuildHostManifestSnapshotLocked(
+        g_snapshotBaseSaveAndLiveIds, commonMask, dlcFilter,
+        &g_hostManifestSnapshot, &filteredPluginIds, errBuf, sizeof(errBuf));
     UnlockMods();
 
-    DiagLog_Printf("MOD_SYNC", "[HOST] Pre-save mod handshake complete: %zu active session mods enabled",
-                   allowedCount);
-    return MOD_SYNC_HOST_OK;
+    LogBlockedModSyncPluginList("payload", filteredPluginIds);
+    if (!ok) {
+        DiagLog_Printf("MOD_SYNC", "[HOST] RefreshHostManifestSnapshot failed: %s", errBuf);
+    }
+    return ok;
+}
+
+bool ModSync_HasHostManifestSnapshot()
+{
+    LockMods();
+    const bool valid = g_hostManifestSnapshot.valid;
+    UnlockMods();
+    return valid;
+}
+
+ModSyncHostResult ModSync_WriteHostManifestToSocket(SOCKET sock, char* errOut, size_t errSize,
+                                                    uint32_t commonDlcMaskOverride,
+                                                    bool useDlcMaskOverride)
+{
+    SetModErrOut(errOut, errSize, "");
+    LockMods();
+    SetOfflineWarningLocked(nullptr);
+    UnlockMods();
+
+    if (!ModSync_HasHostManifestSnapshot()) {
+        ModSync_RefreshCatalogInternal(false);
+    }
+
+    SessionModManifestSnapshot localSnap;
+    std::vector<std::string> filteredPluginIds;
+    size_t saveIdCount = 0;
+    bool applyFilterOnOk = true;
+
+    LockMods();
+    const bool locked = g_sessionDlcMaskLocked.load(std::memory_order_acquire);
+    applyFilterOnOk = !locked;
+    uint32_t effCommon = 0xFFFFFFFFu;
+    bool effDlcFilter = false;
+    if (locked) {
+        effCommon = g_activeCommonDlcMask;
+        effDlcFilter = (effCommon != g_hostDlcMask);
+    } else if (useDlcMaskOverride) {
+        effCommon = commonDlcMaskOverride;
+        effDlcFilter = (effCommon != g_hostDlcMask);
+    } else {
+        uint32_t hMask = 0, cMask = 0;
+        SaveSync_GetDlcMasks(&hMask, &cMask, &effCommon);
+        effDlcFilter = (hMask != cMask);
+    }
+
+    saveIdCount = g_snapshotBaseSaveAndLiveIds.size();
+    if (g_hostManifestSnapshot.valid &&
+        g_hostManifestSnapshot.dlcFiltered == effDlcFilter &&
+        (!effDlcFilter || g_hostManifestSnapshot.commonDlcMask == effCommon)) {
+        localSnap = g_hostManifestSnapshot;
+    } else {
+        if (!BuildHostManifestSnapshotLocked(g_snapshotBaseSaveAndLiveIds, effCommon, effDlcFilter,
+                                             &localSnap, &filteredPluginIds, errOut, errSize)) {
+            UnlockMods();
+            return MOD_SYNC_HOST_ERROR;
+        }
+        if (locked) {
+            g_hostManifestSnapshot = localSnap;
+        }
+    }
+    UnlockMods();
+
+    LogBlockedModSyncPluginList("payload", filteredPluginIds);
+    return TransmitHostManifestAndAwaitResponse(sock, localSnap, saveIdCount, applyFilterOnOk, errOut, errSize);
+}
+
+ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* errOut, size_t errSize)
+{
+    SetModErrOut(errOut, errSize, "");
+    LockMods();
+    SetOfflineWarningLocked(nullptr);
+    UnlockMods();
+
+    ModSync_RefreshCatalogInternal(false);
+
+    std::vector<uint64_t> saveIds;
+    char resolvedDir[MAX_PATH] = {};
+    ResolveSaveDirForInspection(saveDir, resolvedDir, sizeof(resolvedDir));
+    if (resolvedDir[0]) {
+        InspectSaveModsInternal(resolvedDir, saveIds);
+    }
+    if (SaveSync_GetState() != SESSION_HOST_IN_GAME) {
+        InspectLiveWorldModsInternal(saveIds);
+    }
+
+    uint32_t hostDlcMask = 0, clientDlcMask = 0, commonDlcMask = 0;
+    SaveSync_GetDlcMasks(&hostDlcMask, &clientDlcMask, &commonDlcMask);
+    const bool peerDlcMismatch = (hostDlcMask != clientDlcMask);
+
+    SessionModManifestSnapshot localSnap;
+    std::vector<std::string> filteredPayloadIds;
+    LockMods();
+    if (g_sessionDlcMaskLocked.load(std::memory_order_acquire)) {
+        commonDlcMask = g_activeCommonDlcMask;
+    }
+    const bool builtOk = BuildHostManifestSnapshotLocked(
+        saveIds, commonDlcMask, peerDlcMismatch || g_sessionDlcMaskLocked.load(std::memory_order_acquire),
+        &localSnap, &filteredPayloadIds, errOut, errSize);
+    UnlockMods();
+
+    if (!builtOk) {
+        return MOD_SYNC_HOST_ERROR;
+    }
+    LogBlockedModSyncPluginList("payload", filteredPayloadIds);
+    return TransmitHostManifestAndAwaitResponse(sock, localSnap, saveIds.size(), true, errOut, errSize);
 }
 
 static void SendClientModResponse(SOCKET sock, ModSyncStatus status, uint32_t missingCount, const char* details)
@@ -5337,13 +5680,18 @@ void ModSync_EndSession()
     LockMods();
     SetOfflineWarningLocked(nullptr);
     g_pendingWorkshopPluginChecks.clear();
+    const bool hadLockedDlcOrSnap = g_sessionDlcMaskLocked.load(std::memory_order_acquire) ||
+                                    g_hostManifestSnapshot.valid ||
+                                    g_hostDlcMask != 0u;
+    ResetSessionDlcAndSnapshotLocked();
     const bool hasPluginSessionState = g_pendingPluginOverride || g_sessionPluginsOverridden ||
                                        !g_activeSessionIniDir.empty() || !g_activeSessionPluginsCsv.empty() ||
                                        (g_autoPluginGeneratedWipSnap.count > 0);
     const bool alreadyRestoring = (!g_sessionFilterActive &&
                                    g_pendingMgrAction == MGR_ACTION_RESTORE &&
                                    !g_sessionDlcMaskApplied &&
-                                   !hasPluginSessionState);
+                                   !hasPluginSessionState &&
+                                   !hadLockedDlcOrSnap);
     if (!alreadyRestoring &&
         (g_sessionFilterActive || g_hiddenTailCount > 0 ||
          g_pendingMgrAction == MGR_ACTION_APPLY || g_sessionDlcMaskApplied ||

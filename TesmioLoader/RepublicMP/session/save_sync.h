@@ -31,6 +31,10 @@
 
 #include "tesmio_plugin.h"
 #include "../core/host_config.h"
+#include "../core/version.h"
+#include <cstdint>
+#include <vector>
+#include <string>
 
 #define SAVE_SYNC_PORT 5556
 #define SAVE_SYNC_TEST_HOST_IP REPUBLICMP_HOST_IP
@@ -38,11 +42,34 @@
 
 enum SessionState {
     SESSION_IDLE = 0,
-    SESSION_HOST_LISTENING,  // hosting, no player yet
-    SESSION_HOST_JOINING,    // a player is joining (both games locked)
-    SESSION_HOST_IN_GAME,    // the player is in the game, live sync running
-    SESSION_CLIENT_JOINING,  // connecting / receiving / loading (locked)
+    SESSION_HOST_LISTENING,  // hosting in waiting lobby (0..N ready peers waiting for Start)
+    SESSION_HOST_JOINING,    // launching lobby batch or executing fast T_join hot-join barrier
+    SESSION_HOST_IN_GAME,    // live lockstep simulation running (accepts Mode=0 hot-join preflights)
+    SESSION_CLIENT_JOINING,  // connecting / prechecking / receiving / loading (locked)
     SESSION_CLIENT_IN_GAME,  // in the host's game, live sync running
+};
+
+enum SessionJoinPhase : uint8_t {
+    SESSION_JOIN_LOBBY           = 0,
+    SESSION_JOIN_HOTJOIN         = 1,
+    SESSION_JOIN_HOTJOIN_BARRIER = 2,
+};
+
+enum SessionHelloFlags : uint8_t {
+    SESSION_HELLO_FLAG_NONE            = 0,
+    SESSION_HELLO_FLAG_HOTJOIN_BARRIER = (1u << 0),
+    SESSION_HELLO_FLAG_RECONNECT       = (1u << 1),
+};
+
+enum PeerJoinPhase : int {
+    PEER_JOIN_EMPTY       = 0,
+    PEER_JOIN_PRECHECKING = 1,
+    PEER_JOIN_LOBBY_READY = 2,
+    PEER_JOIN_PACKING     = 3,
+    PEER_JOIN_STREAMING   = 4,
+    PEER_JOIN_LOADING     = 5,
+    PEER_JOIN_UPGRADED    = 6,
+    PEER_JOIN_DROPPED     = 7,
 };
 
 void SaveSync_Bind(const TsmHost* host);
@@ -50,9 +77,91 @@ void SaveSync_Bind(const TsmHost* host);
 // Writes to tesmioloader.log and the in-game UI log.
 void SaveStatus(const char* fmt, ...);
 
-#include <cstdint>
-#include <vector>
-#include <string>
+#pragma pack(push, 1)
+struct SessionHelloV74 {
+    char     magic[8];          // "RPMPSES" (0..7)
+    int32_t  protocol;          // REPUBLICMP_PROTOCOL = 74 (8..11)
+    char     version[16];       // REPUBLICMP_VERSION (12..27)
+    uint32_t dllCrc;            // local RepublicMP.dll CRC32 (28..31)
+    uint64_t steamId;           // 64-bit SteamID or 0 (32..39)
+    uint64_t reconnectToken;    // per-instance 64-bit reconnect token (40..47)
+    char     playerName[48];    // UTF-8 player name (48..95)
+    uint8_t  preferredColorIdx; // 0..9 (96)
+    uint8_t  requestedSlot;     // 0 = auto, or 2..10 (97)
+    uint8_t  flags;             // SessionHelloFlags (98)
+    uint8_t  reserved[29];      // zero padding (99..127)
+};
+
+struct SessionWelcomeV74 {
+    char     magic[8];               // "RPMPSES" (0..7)
+    int32_t  protocol;               // REPUBLICMP_PROTOCOL = 74 (8..11)
+    char     version[16];            // REPUBLICMP_VERSION (12..27)
+    uint32_t dllCrc;                 // Host RepublicMP.dll CRC32 (28..31)
+    uint8_t  accepted;               // 1 = accepted, 0 = rejected (32)
+    uint8_t  assignedPlayerSlot;     // 1..10 (33)
+    uint8_t  assignedStateOwner;     // 1..2 (34)
+    uint8_t  assignedColorIdx;       // 0..9 (35)
+    uint8_t  curPlayers;             // 1..10 (36)
+    uint8_t  maxPlayers;             // 2..10 (37)
+    uint8_t  joinPhase;              // 0=Lobby, 1=HotJoin, 2=HotJoinBarrier (38)
+    uint8_t  dlcMaskLocked;          // 1 when common DLC mask is locked post-load (39)
+    uint32_t effectiveCommonDlcMask; // active/locked common DLC bitmask (40..43)
+    int32_t  lockstep;               // 1 (44..47)
+    int32_t  twoStatesMode;          // 0=OneState, 1=TwoStates (48..51)
+    int32_t  expandBorders;          // 0/1 (52..55)
+    float    borderHalfWidth;        // meters (56..59)
+    int32_t  borderOrientation;      // 0=Vertical, 1=Diagonal (60..63)
+    double   stateRub[2];            // 16B (64..79)
+    double   stateUsd[2];            // 16B (80..95)
+    uint64_t hostSteamId;            // 8B (96..103)
+    char     hostPlayerName[48];     // 48B (104..151)
+    char     rejectReason[96];       // 96B (152..247)
+    uint64_t hotJoinTick;            // 8B (248..255) - T_join when hot-joining, else 0
+};
+#pragma pack(pop)
+
+static_assert(sizeof(SessionHelloV74) == 128, "SessionHelloV74 wire size must be 128 bytes");
+static_assert(sizeof(SessionWelcomeV74) == 256, "SessionWelcomeV74 wire size must be 256 bytes");
+
+struct SaveSyncLobbyPeerRow {
+    int      playerSlot;      // 1 = Host, 2..10 = Client
+    uint8_t  colorIdx;        // 0..9
+    int      phase;           // PeerJoinPhase
+    bool     ready;           // true for Host, LOBBY_READY, or UPGRADED
+    bool     isHost;          // true for slot 1
+    bool     isReconnect;     // true if matched a DisconnectedSlotInfo
+    int      transferPercent; // 0..100 during PACKING/STREAMING/LOADING, else -1
+    float    speedMbSec;      // per-peer transfer speed in MB/s
+    uint32_t dlcMask;         // peer's installed DLC bitmask
+    uint64_t steamId;         // 64-bit SteamID or 0
+    char     playerName[48];
+    char     peerAddr[64];
+    char     statusText[96];
+};
+
+struct SaveSyncHotJoinStatus {
+    bool     active;
+    bool     inBarrier;
+    int      joiningCount;
+    uint64_t barrierTick;
+    char     latestPeerName[48];
+    char     bannerText[128];
+};
+
+int      SaveSync_GetLobbyRoster(SaveSyncLobbyPeerRow* outRows, int maxRows);
+bool     SaveSync_CanHostStartLobbyGame();
+bool     SaveSync_RequestStartLobbyGame();
+bool     SaveSync_HostKickPeer(int playerSlot);
+bool     SaveSync_GetHotJoinStatus(SaveSyncHotJoinStatus* outStatus);
+void     SaveSync_GetPlayerCounts(int* outCur, int* outMax);
+int      SaveSync_GetLocalPlayerSlot();
+void     SaveSync_SetExpectedAutoClientsForTest(int count);
+int      SaveSync_GetExpectedAutoClients();
+uint64_t SaveSync_GetLocalReconnectToken();
+void     SaveSync_SetLocalReconnectTokenForTest(uint64_t token);
+void     SaveSync_SetLocalPreferredColorIdx(uint8_t colorIdx);
+uint8_t  SaveSync_GetLocalPreferredColorIdx();
+bool     SaveSync_IsHostJoinSaveNameForTest(const char* name);
 
 // True while a world is loaded (not the main menu, not mid-load).
 bool SaveSync_IsWorldLoaded();
@@ -297,6 +406,10 @@ bool SaveSync_ExchangeHelloOverSocketForTest(uintptr_t sock, bool isHost, char* 
 bool SaveSync_ExchangeCustomHelloOverSocketForTest(uintptr_t sock, bool isHost,
                                                    const char* customMagic, int customProtocol,
                                                    const char* customVersion, unsigned int customDllCrc,
+                                                   char* whyOut, size_t whyCap);
+bool SaveSync_ExchangeHelloWithBorderOrientForTest(uintptr_t sock, bool isHost,
+                                                   int* outPeerBorderOrient, int* outPeerMode,
+                                                   float* outPeerBorderHalfWidth,
                                                    char* whyOut, size_t whyCap);
 struct SaveDeltaManifest;
 struct SaveDeltaStats;
