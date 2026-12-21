@@ -2391,6 +2391,9 @@ static __int64 __fastcall H_VehicleSale(BYTE* world, BYTE* vehicle, unsigned cha
                       (vehicle != nullptr && g_exeBase != nullptr &&
                        !TwoStates_PtrInStdVector(g_exeBase + VEC_VEHICLES_BEGIN_RVA, vehicle));
     if (sold) {
+        if (vehicle != nullptr) {
+            Commands_NotifyVehicleDestroyed(reinterpret_cast<uintptr_t>(vehicle));
+        }
         if (vehicle && g_exeBase) {
             const size_t purged = TwoStates_ErasePtrFromStdVector(
                 g_exeBase + VEC_FILLING_VEHICLES_BEGIN_RVA, vehicle);

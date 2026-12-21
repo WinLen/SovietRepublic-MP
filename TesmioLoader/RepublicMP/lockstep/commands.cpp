@@ -1560,6 +1560,8 @@ static void SaveRemoteReplaySnapshot()
     g_remoteReplaySnap.valid = true;
 }
 
+static void SanitizeRestoredOpenWindowsAfterRemoteReplay(void* winBegin, void* winEnd);
+
 static void RestoreRemoteReplaySnapshot()
 {
     if (!g_remoteReplaySnap.valid || !g_exeBase) return;
@@ -1574,6 +1576,8 @@ static void RestoreRemoteReplaySnapshot()
         if (SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_BEGIN_RVA, &curBegin) &&
             curBegin == g_remoteReplaySnap.savedOpenWinBegin) {
             SafeWritePod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, g_remoteReplaySnap.savedOpenWinEnd);
+            SanitizeRestoredOpenWindowsAfterRemoteReplay(
+                g_remoteReplaySnap.savedOpenWinBegin, g_remoteReplaySnap.savedOpenWinEnd);
         }
     }
 
@@ -1671,26 +1675,198 @@ static bool ResolveOpenWindowVectorRange(uintptr_t* outBegin, uintptr_t* outEnd)
            SafeReadPod(g_exeBase + WORLD_OPEN_WINDOWS_END_RVA, outEnd);
 }
 
-void Commands_MarkOpenWindowsShouldClose(uintptr_t target)
+static bool ValidateOpenWindowPtrRange(uintptr_t begin, uintptr_t end, size_t* outCount)
 {
-    if (!target) return;
-    uintptr_t begin = 0, end = 0;
-    if (!ResolveOpenWindowVectorRange(&begin, &end)) return;
-    if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0) return;
+    *outCount = 0;
+    if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0) return false;
     const size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
-    if (count == 0 || count > 4096u || !IsPointerLikeX64(static_cast<uint64_t>(begin))) return;
+    if (count == 0 || count > 4096u || !IsPointerLikeX64(static_cast<uint64_t>(begin))) return false;
+    *outCount = count;
+    return true;
+}
 
-    const uint8_t shouldClose = 1;
+template <typename Fn>
+static void ForEachOpenWindowInRange(uintptr_t begin, uintptr_t end, Fn&& fn)
+{
+    size_t count = 0;
+    if (!ValidateOpenWindowPtrRange(begin, end, &count)) return;
     for (size_t i = 0; i < count; ++i) {
         uintptr_t wnd = 0;
         if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &wnd)) break;
         if (!wnd || !IsPointerLikeX64(static_cast<uint64_t>(wnd))) continue;
+        fn(wnd);
+    }
+}
+
+template <typename Fn>
+static void ForEachResolvedOpenWindow(Fn&& fn)
+{
+    uintptr_t begin = 0, end = 0;
+    if (!ResolveOpenWindowVectorRange(&begin, &end)) return;
+    ForEachOpenWindowInRange(begin, end, fn);
+}
+
+void Commands_MarkOpenWindowsShouldClose(uintptr_t target)
+{
+    if (!target) return;
+    const uint8_t shouldClose = 1;
+    ForEachResolvedOpenWindow([&](uintptr_t wnd) {
         uintptr_t wndTarget = 0;
         if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_BUILDING_PTR_OFFSET), &wndTarget) &&
             wndTarget == target) {
             (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_SHOULD_CLOSE_OFFSET), shouldClose);
         }
+    });
+}
+
+static void ClearWindowPtrSlotIfMatches(uintptr_t wnd, unsigned offset, uintptr_t matchPtr, bool forceClear)
+{
+    void* slot = reinterpret_cast<void*>(wnd + offset);
+    uintptr_t cur = 0;
+    if (forceClear || (SafeReadPod(slot, &cur) && cur == matchPtr)) {
+        const uintptr_t zero = 0;
+        (void)SafeWritePod(slot, zero);
     }
+}
+
+static void SanitizeWindowOnVehicleDestroyed(uintptr_t wnd, uintptr_t veh)
+{
+    uintptr_t target = 0;
+    const bool hasTarget = SafeReadPod(reinterpret_cast<const void*>(wnd + WND_BUILDING_PTR_OFFSET), &target);
+    if (hasTarget && target == veh) {
+        const uint8_t shouldClose = 1;
+        (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_SHOULD_CLOSE_OFFSET), shouldClose);
+    }
+
+    int32_t kind = 0;
+    const bool hasKind = SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &kind);
+    const bool clearAllVehCaches = hasTarget && hasKind && (kind == 1) && (target == veh);
+    if (hasKind && kind != 8) {
+        ClearWindowPtrSlotIfMatches(wnd, WND_FOLLOW_CAM_TARGET_OFFSET, veh, clearAllVehCaches);
+    }
+
+    ClearWindowPtrSlotIfMatches(wnd, WND_CACHE_PTR0_OFFSET, veh, clearAllVehCaches);
+    ClearWindowPtrSlotIfMatches(wnd, WND_CACHE_PTR1_OFFSET, veh, clearAllVehCaches);
+    ClearWindowPtrSlotIfMatches(wnd, WND_CACHE_PTR2_OFFSET, veh, clearAllVehCaches);
+}
+
+void Commands_NotifyVehicleDestroyed(uintptr_t veh)
+{
+    if (!veh) return;
+    ForEachResolvedOpenWindow([veh](uintptr_t wnd) {
+        SanitizeWindowOnVehicleDestroyed(wnd, veh);
+    });
+}
+
+void Commands_NotifyLineDestroyed(uintptr_t line)
+{
+    Commands_MarkOpenWindowsShouldClose(line);
+}
+
+static bool IsNonLineEntityInspectorKind(int32_t kind)
+{
+    constexpr uint32_t kMask =
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 10);
+    const uint32_t u = static_cast<uint32_t>(kind);
+    return (u <= 10u) && (((1u << u) & kMask) != 0u);
+}
+
+static bool IsAllocatedPtrStdVector(const void* vecHeader)
+{
+    uintptr_t bounds[2] = { 0, 0 };
+    if (!vecHeader || !SafeMemcpyPod(bounds, vecHeader, sizeof(bounds))) return false;
+    return bounds[0] != 0 && bounds[1] >= bounds[0] &&
+           ((bounds[1] - bounds[0]) % sizeof(uintptr_t)) == 0 &&
+           IsPointerLikeX64(static_cast<uint64_t>(bounds[0]));
+}
+
+struct RestoredWindowWorldLists {
+    uintptr_t   unfilteredVehBounds[2];
+    const void* vehVecHdr;
+    const void* expLineHdr;
+    const void* impLineHdr;
+    bool        canCheckVehicles;
+    bool        canCheckLines;
+};
+
+static void BuildRestoredWindowWorldLists(RestoredWindowWorldLists* out)
+{
+    *out = {};
+    if (!g_exeBase) return;
+
+    if (TwoStates_GetUnfilteredWorldVecRange(
+            WORLD_VEHICLES_OFFSET, &out->unfilteredVehBounds[0], &out->unfilteredVehBounds[1])) {
+        out->vehVecHdr = out->unfilteredVehBounds;
+    } else {
+        out->vehVecHdr = g_exeBase + VEC_VEHICLES_BEGIN_RVA;
+    }
+    out->canCheckVehicles = IsAllocatedPtrStdVector(out->vehVecHdr);
+
+    uintptr_t linesMgr = 0;
+    if (!SafeReadPod(g_exeBase + WORLD_RVA + WORLD_LINES_OFFSET, &linesMgr) ||
+        !linesMgr || !IsPointerLikeX64(static_cast<uint64_t>(linesMgr))) {
+        return;
+    }
+    const void* candExp = reinterpret_cast<const void*>(linesMgr + LINES_MGR_EXPLICIT_BEGIN_OFF);
+    const void* candImp = reinterpret_cast<const void*>(linesMgr + LINES_MGR_IMPLICIT_BEGIN_OFF);
+    if (IsAllocatedPtrStdVector(candExp)) out->expLineHdr = candExp;
+    if (IsAllocatedPtrStdVector(candImp)) out->impLineHdr = candImp;
+    out->canCheckLines = (out->expLineHdr != nullptr) || (out->impLineHdr != nullptr);
+}
+
+static void SanitizeOneRestoredOpenWindow(uintptr_t wnd, const RestoredWindowWorldLists& lists)
+{
+    uint8_t shouldClose = 0;
+    int32_t dlgId = 0;
+    uintptr_t target = 0;
+    int32_t kind = -1;
+    if (!SafeReadPod(reinterpret_cast<const void*>(wnd + WND_SHOULD_CLOSE_OFFSET), &shouldClose) ||
+        shouldClose != 0 ||
+        !SafeReadPod(reinterpret_cast<const void*>(wnd + WND_DIALOG_ID_OFFSET), &dlgId) ||
+        !SafeReadPod(reinterpret_cast<const void*>(wnd + WND_BUILDING_PTR_OFFSET), &target) ||
+        !SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &kind)) {
+        return;
+    }
+
+    if (dlgId == 0 && !IsPointerLikeX64(static_cast<uint64_t>(target)) && IsNonLineEntityInspectorKind(kind)) {
+        const uint8_t closeFlag = 1;
+        (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_SHOULD_CLOSE_OFFSET), closeFlag);
+        if (kind == 1) {
+            ClearWindowPtrSlotIfMatches(wnd, WND_FOLLOW_CAM_TARGET_OFFSET, 0, true);
+            ClearWindowPtrSlotIfMatches(wnd, WND_CACHE_PTR0_OFFSET, 0, true);
+            ClearWindowPtrSlotIfMatches(wnd, WND_CACHE_PTR1_OFFSET, 0, true);
+            ClearWindowPtrSlotIfMatches(wnd, WND_CACHE_PTR2_OFFSET, 0, true);
+        }
+    }
+
+    if (target == 0) return;
+    const void* targetPtr = reinterpret_cast<const void*>(target);
+    if (kind == 1 && lists.canCheckVehicles && !TwoStates_PtrInStdVector(lists.vehVecHdr, targetPtr)) {
+        Commands_NotifyVehicleDestroyed(target);
+        return;
+    }
+    if (kind == 8 && lists.canCheckLines) {
+        const bool inExp = (lists.expLineHdr != nullptr) && TwoStates_PtrInStdVector(lists.expLineHdr, targetPtr);
+        const bool inImp = (lists.impLineHdr != nullptr) && TwoStates_PtrInStdVector(lists.impLineHdr, targetPtr);
+        if (!inExp && !inImp) {
+            Commands_NotifyLineDestroyed(target);
+        }
+    }
+}
+
+static void SanitizeRestoredOpenWindowsAfterRemoteReplay(void* winBegin, void* winEnd)
+{
+    if (winBegin == winEnd) return;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(winBegin);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(winEnd);
+    size_t count = 0;
+    if (!ValidateOpenWindowPtrRange(begin, end, &count)) return;
+
+    RestoredWindowWorldLists lists = {};
+    BuildRestoredWindowWorldLists(&lists);
+    ForEachOpenWindowInRange(begin, end, [&](uintptr_t wnd) {
+        SanitizeOneRestoredOpenWindow(wnd, lists);
+    });
 }
 
 void Commands_NotifyBuildingDestroyed(uintptr_t bld)
@@ -1701,16 +1877,8 @@ void Commands_NotifyBuildingDestroyed(uintptr_t bld)
     }
     const uintptr_t begin = reinterpret_cast<uintptr_t>(g_remoteReplaySnap.savedOpenWinBegin);
     const uintptr_t end   = reinterpret_cast<uintptr_t>(g_remoteReplaySnap.savedOpenWinEnd);
-    if (!begin || end <= begin || ((end - begin) % sizeof(uintptr_t)) != 0) return;
-    const size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
-    if (count == 0 || count > 4096u || !IsPointerLikeX64(static_cast<uint64_t>(begin))) return;
-
     const uint8_t shouldClose = 1;
-    for (size_t i = 0; i < count; ++i) {
-        uintptr_t wnd = 0;
-        if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &wnd)) break;
-        if (!wnd || !IsPointerLikeX64(static_cast<uint64_t>(wnd))) continue;
-
+    ForEachOpenWindowInRange(begin, end, [&](uintptr_t wnd) {
         uintptr_t wndBld = 0;
         if (SafeReadPod(reinterpret_cast<const void*>(wnd + WND_BUILDING_PTR_OFFSET), &wndBld) &&
             wndBld == bld) {
@@ -1718,7 +1886,7 @@ void Commands_NotifyBuildingDestroyed(uintptr_t bld)
         }
 
         int32_t wndKind = 0;
-        if (!SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &wndKind)) continue;
+        if (!SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &wndKind)) return;
         if (wndKind == 1) {
             SafeClearVehicleWindowCaches(wnd);
         } else if (wndKind == 8) {
@@ -1728,7 +1896,7 @@ void Commands_NotifyBuildingDestroyed(uintptr_t bld)
                 (void)SafeErasePtrFromVector(reinterpret_cast<void*>(sub + WND_SUB_BLDS_BEGIN_OFF), bld, 4096u);
             }
         }
-    }
+    });
 }
 
 bool Commands_OnPlaySound2D(void* mgr, const char* name, unsigned char loop, float vol, const char* tag)

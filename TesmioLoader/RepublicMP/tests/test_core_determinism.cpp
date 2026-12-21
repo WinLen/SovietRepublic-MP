@@ -10853,6 +10853,459 @@ static bool SubTest_SegmentSiteVisPatchAndConstructionVisNormalization()
     return true;
 }
 
+#pragma pack(push, 1)
+struct TestVehInlineActionWire {
+    RouteRef vehicle;
+    uint8_t  actionKind;
+    uint8_t  variant;
+    uint16_t reserved;
+};
+#pragma pack(pop)
+
+static bool VerifyPatchedVehicleInlineStub19(const BYTE* site, uint32_t expectedSiteKind, const BYTE* expectedRelay)
+{
+    if (site[0] != 0x49u || site[1] != 0x8Bu || site[2] != 0xCFu || site[3] != 0xBAu) return false;
+    uint32_t kindImm = 0u;
+    memcpy(&kindImm, site + 4, sizeof(kindImm));
+    if (kindImm != expectedSiteKind) return false;
+    if (site[8] != 0xE8u || site[13] != 0xE9u || site[18] != 0x90u) return false;
+    int32_t callRel = 0;
+    int32_t jmpRel = 0;
+    memcpy(&callRel, site + 9, sizeof(callRel));
+    memcpy(&jmpRel, site + 14, sizeof(jmpRel));
+    const BYTE* callTgt = (site + 13) + callRel;
+    const BYTE* jmpTgt = (site + 18) + jmpRel;
+    return callTgt == expectedRelay && jmpTgt == (g_mockExeBuffer + SITE_SPACE_VEH_WIN_EXIT_RVA);
+}
+
+static bool SubTest_VehicleInlinePatchSitesAndJumpTargets()
+{
+    ResetMockWorldMemory();
+    static const BYTE kRevOrig[23] = {
+        0x49, 0x39, 0xB7, 0x48, 0x17, 0x00, 0x00, 0x74, 0x49,
+        0x49, 0x8B, 0x87, 0x48, 0x17, 0x00, 0x00,
+        0x83, 0xB8, 0xB8, 0x02, 0x00, 0x00, 0x06
+    };
+    static const BYTE kStopOrig[19] = {
+        0x41, 0x38, 0xB7, 0xDF, 0x05, 0x00, 0x00, 0x0F, 0x94, 0xC0,
+        0x41, 0x88, 0x87, 0xDF, 0x05, 0x00, 0x00, 0xEB, 0x67
+    };
+    static const BYTE kRedOrig[19] = {
+        0x41, 0x38, 0xB7, 0xE0, 0x05, 0x00, 0x00, 0x0F, 0x94, 0xC0,
+        0x41, 0x88, 0x87, 0xE0, 0x05, 0x00, 0x00, 0xEB, 0x37
+    };
+
+    BYTE* pRev = g_mockExeBuffer + SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA;
+    BYTE* pStop = g_mockExeBuffer + SITE_VEH_WIN_TRAIN_STOP_PATCH_RVA;
+    BYTE* pRed = g_mockExeBuffer + SITE_VEH_WIN_IGNORE_RED_PATCH_RVA;
+    BYTE* pRelaySlot = g_mockExeBuffer + 0x7E0040u;
+
+    // 1. Atomic negative test: corrupting 1 byte at 0x8197CB refuses patching and leaves all 3 sites untouched.
+    memcpy(pRev, kRevOrig, sizeof(kRevOrig));
+    memcpy(pStop, kStopOrig, sizeof(kStopOrig));
+    memcpy(pRed, kRedOrig, sizeof(kRedOrig));
+    pRed[5] ^= 0xFFu;
+    TEST_CHECK(!GameCalls_InstallVehicleInlinePatchesForTest(pRelaySlot));
+    TEST_CHECK(memcmp(pRev, kRevOrig, sizeof(kRevOrig)) == 0);
+    TEST_CHECK(memcmp(pStop, kStopOrig, sizeof(kStopOrig)) == 0);
+    TEST_CHECK(pRed[0] == kRedOrig[0] && pRed[5] == static_cast<BYTE>(kRedOrig[5] ^ 0xFFu));
+
+    // 2. Positive install test: all 3 sites patched atomically with exact x64 encoding and branch targets.
+    memcpy(pRed, kRedOrig, sizeof(kRedOrig));
+    TEST_CHECK(GameCalls_InstallVehicleInlinePatchesForTest(pRelaySlot));
+    TEST_CHECK(pRelaySlot[0] == 0xFFu && pRelaySlot[1] == 0x25u);
+    U64 relayTargetFn = 0ULL;
+    memcpy(&relayTargetFn, pRelaySlot + 6, sizeof(relayTargetFn));
+    TEST_CHECK(relayTargetFn != 0ULL);
+
+    TEST_CHECK(pRev[0] == 0x49u && pRev[1] == 0x8Bu && pRev[2] == 0xCFu && pRev[3] == 0xBAu);
+    uint32_t revKind = 0u;
+    memcpy(&revKind, pRev + 4, sizeof(revKind));
+    TEST_CHECK(revKind == static_cast<uint32_t>(SPACE_SITE_VEH_REVERSE_OR_TURN));
+    TEST_CHECK(pRev[8] == 0xE8u);
+    int32_t revCallRel = 0;
+    memcpy(&revCallRel, pRev + 9, sizeof(revCallRel));
+    TEST_CHECK((pRev + 13) + revCallRel == pRelaySlot);
+    TEST_CHECK(pRev[13] == 0x84u && pRev[14] == 0xC0u && pRev[15] == 0x75u && pRev[16] == 0x2Au);
+    const BYTE* jnzTgt = (pRev + 17) + static_cast<int8_t>(pRev[16]);
+    TEST_CHECK(jnzTgt == g_mockExeBuffer + SITE_VEH_WIN_STATION_ERR_POPUP_RVA);
+    TEST_CHECK(pRev[17] == 0xE9u && pRev[22] == 0x90u);
+    int32_t revJmpRel = 0;
+    memcpy(&revJmpRel, pRev + 18, sizeof(revJmpRel));
+    TEST_CHECK((pRev + 22) + revJmpRel == g_mockExeBuffer + SITE_SPACE_VEH_WIN_EXIT_RVA);
+
+    TEST_CHECK(VerifyPatchedVehicleInlineStub19(pStop, SPACE_SITE_TRAIN_MANUAL_STOP, pRelaySlot));
+    TEST_CHECK(VerifyPatchedVehicleInlineStub19(pRed, SPACE_SITE_TRAIN_IGNORE_RED, pRelaySlot));
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_TrainManualStopAndIgnoreRedCaptureReplay()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> vtTrain(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    std::vector<BYTE> vtTram(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    std::vector<BYTE> vtTruck(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    *reinterpret_cast<int32_t*>(vtTrain.data() + VEH_TYPE_CATEGORY_OFFSET) = 4;
+    *reinterpret_cast<int32_t*>(vtTram.data() + VEH_TYPE_CATEGORY_OFFSET) = 5;
+    *reinterpret_cast<int32_t*>(vtTruck.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+
+    std::vector<BYTE> train(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> tram(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> truck(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<uint32_t*>(train.data() + VEH_ID_OFFSET) = 7101u;
+    *reinterpret_cast<BYTE**>(train.data() + VEH_TYPE_PTR_OFFSET) = vtTrain.data();
+    *reinterpret_cast<uint32_t*>(tram.data() + VEH_ID_OFFSET) = 7102u;
+    *reinterpret_cast<BYTE**>(tram.data() + VEH_TYPE_PTR_OFFSET) = vtTram.data();
+    *reinterpret_cast<uint32_t*>(truck.data() + VEH_ID_OFFSET) = 7103u;
+    *reinterpret_cast<BYTE**>(truck.data() + VEH_TYPE_PTR_OFFSET) = vtTruck.data();
+
+    std::vector<BYTE*> vehList = { train.data(), tram.data(), truck.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+    Commands_SetSession(COMMANDS_HOST);
+
+    unsigned long long tick = 20ULL;
+    auto captureAndStepToggle = [&](BYTE* veh, int siteKind, unsigned flagOff) -> bool {
+        const uint8_t before = veh[flagOff];
+        const uint8_t expected = (before == 0u) ? 1u : 0u;
+        if (!GameCalls_CaptureSpaceActionForTest(reinterpret_cast<U64>(veh), siteKind, 0u)) return false;
+        if (veh[flagOff] != before || !Commands_Due(tick)) return false;
+        Commands_Boundary(tick++);
+        return veh[flagOff] == expected;
+    };
+
+    // 1. Train (cat == 4): ignore-red (+0x5E0) and manual-stop (+0x5DF) toggle 0->1, replay idempotently, and toggle 1->0.
+    TEST_CHECK(captureAndStepToggle(train.data(), SPACE_SITE_TRAIN_IGNORE_RED, VEH_RAIL_IGNORE_RED_SIGNAL_OFF));
+    TEST_CHECK(train[VEH_RAIL_IGNORE_RED_SIGNAL_OFF] == 1u && train[VEH_RAIL_MANUAL_STOP_OFF] == 0u);
+
+    TestVehInlineActionWire wireCmd = {};
+    TEST_CHECK(Ref_Vehicle(reinterpret_cast<U64>(train.data()), wireCmd.vehicle));
+    wireCmd.actionKind = SPACE_ACT_TRAIN_IGNORE_RED;
+    wireCmd.variant = 1u;
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&wireCmd, sizeof(wireCmd)));
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&wireCmd, sizeof(wireCmd)));
+    TEST_CHECK(train[VEH_RAIL_IGNORE_RED_SIGNAL_OFF] == 1u);
+    TEST_CHECK(captureAndStepToggle(train.data(), SPACE_SITE_TRAIN_IGNORE_RED, VEH_RAIL_IGNORE_RED_SIGNAL_OFF));
+    TEST_CHECK(train[VEH_RAIL_IGNORE_RED_SIGNAL_OFF] == 0u);
+
+    TEST_CHECK(captureAndStepToggle(train.data(), SPACE_SITE_TRAIN_MANUAL_STOP, VEH_RAIL_MANUAL_STOP_OFF));
+    wireCmd.actionKind = SPACE_ACT_TRAIN_MANUAL_STOP;
+    wireCmd.variant = 1u;
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&wireCmd, sizeof(wireCmd)));
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&wireCmd, sizeof(wireCmd)));
+    TEST_CHECK(train[VEH_RAIL_MANUAL_STOP_OFF] == 1u && train[VEH_RAIL_IGNORE_RED_SIGNAL_OFF] == 0u);
+    TEST_CHECK(captureAndStepToggle(train.data(), SPACE_SITE_TRAIN_MANUAL_STOP, VEH_RAIL_MANUAL_STOP_OFF));
+    TEST_CHECK(train[VEH_RAIL_MANUAL_STOP_OFF] == 0u);
+
+    // 2. Tram/metro (cat == 5): both flags toggle 0->1 and 1->0 cleanly.
+    TEST_CHECK(captureAndStepToggle(tram.data(), SPACE_SITE_TRAIN_IGNORE_RED, VEH_RAIL_IGNORE_RED_SIGNAL_OFF));
+    TEST_CHECK(captureAndStepToggle(tram.data(), SPACE_SITE_TRAIN_IGNORE_RED, VEH_RAIL_IGNORE_RED_SIGNAL_OFF));
+    TEST_CHECK(captureAndStepToggle(tram.data(), SPACE_SITE_TRAIN_MANUAL_STOP, VEH_RAIL_MANUAL_STOP_OFF));
+    TEST_CHECK(captureAndStepToggle(tram.data(), SPACE_SITE_TRAIN_MANUAL_STOP, VEH_RAIL_MANUAL_STOP_OFF));
+
+    // 3. Road truck (cat == 1): rejected upfront on capture (0 queued commands) and unmutated on wire replay.
+    const U64 truckAddr = reinterpret_cast<U64>(truck.data());
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(truckAddr, SPACE_SITE_TRAIN_IGNORE_RED, 0u));
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(truckAddr, SPACE_SITE_TRAIN_MANUAL_STOP, 0u));
+    TEST_CHECK(!Commands_Due(tick));
+
+    TestVehInlineActionWire truckCmd = {};
+    TEST_CHECK(Ref_Vehicle(truckAddr, truckCmd.vehicle));
+    truckCmd.actionKind = SPACE_ACT_TRAIN_IGNORE_RED;
+    truckCmd.variant = 1u;
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&truckCmd, sizeof(truckCmd)));
+    truckCmd.actionKind = SPACE_ACT_TRAIN_MANUAL_STOP;
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&truckCmd, sizeof(truckCmd)));
+    TEST_CHECK(truck[VEH_RAIL_IGNORE_RED_SIGNAL_OFF] == 0u && truck[VEH_RAIL_MANUAL_STOP_OFF] == 0u);
+
+    truckCmd.actionKind = 8u;
+    TEST_CHECK(!GameCalls_ApplySpaceActionCommand(&truckCmd, sizeof(truckCmd)));
+
+    Commands_SetSession(COMMANDS_OFF);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_VehicleReverseTurnAndTwoStatesOwnership()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> vtTrain(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    std::vector<BYTE> vtCable(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    *reinterpret_cast<int32_t*>(vtTrain.data() + VEH_TYPE_CATEGORY_OFFSET) = 4;
+    *reinterpret_cast<int32_t*>(vtCable.data() + VEH_TYPE_CATEGORY_OFFSET) = 6;
+
+    std::vector<BYTE> btStation(0x400u, 0u);
+    std::vector<BYTE> btRoadCo(0x400u, 0u);
+    std::vector<BYTE> btRailCo(0x400u, 0u);
+    *reinterpret_cast<int32_t*>(btStation.data() + BLD_TYPE_CAT_OFF) = 2;
+    *reinterpret_cast<int32_t*>(btRoadCo.data() + BLD_TYPE_CAT_OFF) = static_cast<int32_t>(BLD_CAT_ROAD_CO);
+    *reinterpret_cast<int32_t*>(btRailCo.data() + BLD_TYPE_CAT_OFF) = static_cast<int32_t>(BLD_CAT_RAIL_CO);
+
+    std::vector<BYTE> stationBld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> roadCoBld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> railCoBld(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<BYTE**>(stationBld.data() + BLD_TYPE_OFFSET) = btStation.data();
+    *reinterpret_cast<BYTE**>(roadCoBld.data() + BLD_TYPE_OFFSET) = btRoadCo.data();
+    *reinterpret_cast<BYTE**>(railCoBld.data() + BLD_TYPE_OFFSET) = btRailCo.data();
+
+    std::vector<BYTE> westVeh(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> cableVeh(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> eastVeh(VEHICLE_STRUCT_BYTES, 0u);
+    *reinterpret_cast<uint32_t*>(westVeh.data() + VEH_ID_OFFSET) = 7111u;
+    *reinterpret_cast<float*>(westVeh.data() + VEH_POS_OFFSET) = -1200.0f;
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_TYPE_PTR_OFFSET) = vtTrain.data();
+    *reinterpret_cast<uint32_t*>(cableVeh.data() + VEH_ID_OFFSET) = 7112u;
+    *reinterpret_cast<float*>(cableVeh.data() + VEH_POS_OFFSET) = -1100.0f;
+    *reinterpret_cast<BYTE**>(cableVeh.data() + VEH_TYPE_PTR_OFFSET) = vtCable.data();
+    *reinterpret_cast<uint32_t*>(eastVeh.data() + VEH_ID_OFFSET) = 7113u;
+    *reinterpret_cast<float*>(eastVeh.data() + VEH_POS_OFFSET) = 1200.0f;
+    *reinterpret_cast<BYTE**>(eastVeh.data() + VEH_TYPE_PTR_OFFSET) = vtTrain.data();
+
+    std::vector<BYTE*> vehList = { westVeh.data(), cableVeh.data(), eastVeh.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehList);
+    Commands_SetSession(COMMANDS_HOST);
+
+    const U64 westAddr = reinterpret_cast<U64>(westVeh.data());
+    const U64 cableAddr = reinterpret_cast<U64>(cableVeh.data());
+    const U64 eastAddr = reinterpret_cast<U64>(eastVeh.data());
+
+    // 1. Free turn-around sets +0xD7F = 1 at boundary; duplicate click while +0xD7F == 1 returns false without stationError.
+    TEST_CHECK(GameCalls_CaptureSpaceActionForTest(westAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(!GameCalls_GetLastSpaceActionStationErrorForTest());
+    TEST_CHECK(westVeh[VEH_TURN_AROUND_REQ_OFFSET] == 0u);
+    Commands_Boundary(40ULL);
+    TEST_CHECK(westVeh[VEH_TURN_AROUND_REQ_OFFSET] == 1u);
+
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(westAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(!GameCalls_GetLastSpaceActionStationErrorForTest());
+    TEST_CHECK(!Commands_Due(41ULL));
+    westVeh[VEH_TURN_AROUND_REQ_OFFSET] = 0u;
+
+    // 2. Station (+0x4F0 / +0x528) and Road/Rail CO workplace (+0x530) return false with stationError == true.
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_CUR_BLD_OFFSET) = stationBld.data();
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(westAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(GameCalls_GetLastSpaceActionStationErrorForTest());
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_CUR_BLD_OFFSET) = nullptr;
+
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_BAY_TARGET_BLD_OFFSET) = stationBld.data();
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(westAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(GameCalls_GetLastSpaceActionStationErrorForTest());
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_BAY_TARGET_BLD_OFFSET) = nullptr;
+
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_STOPPED_BLD_OFFSET) = roadCoBld.data();
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(westAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(GameCalls_GetLastSpaceActionStationErrorForTest());
+
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_STOPPED_BLD_OFFSET) = railCoBld.data();
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(westAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(GameCalls_GetLastSpaceActionStationErrorForTest());
+    *reinterpret_cast<BYTE**>(westVeh.data() + VEH_STOPPED_BLD_OFFSET) = nullptr;
+
+    // 3. Cableway (cat == 6): writes 20.0f (0x41A00000u) to +0x1A38 when free; sets stationError == true at station.
+    TEST_CHECK(GameCalls_CaptureSpaceActionForTest(cableAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(!GameCalls_GetLastSpaceActionStationErrorForTest());
+    TEST_CHECK(*reinterpret_cast<uint32_t*>(cableVeh.data() + VEH_CABLEWAY_REVERSE_TIMER_OFF) == 0u);
+    Commands_Boundary(42ULL);
+    TEST_CHECK(*reinterpret_cast<uint32_t*>(cableVeh.data() + VEH_CABLEWAY_REVERSE_TIMER_OFF) == 0x41A00000u);
+
+    *reinterpret_cast<BYTE**>(cableVeh.data() + VEH_CUR_BLD_OFFSET) = stationBld.data();
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(cableAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(GameCalls_GetLastSpaceActionStationErrorForTest());
+    *reinterpret_cast<BYTE**>(cableVeh.data() + VEH_CUR_BLD_OFFSET) = nullptr;
+
+    // 4. TwoStates (Mode = 1): foreign vehicle rejected before station popup check (stationError == false) and on replay.
+    double initRub[2] = { 500000.0, 500000.0 };
+    double initUsd[2] = { 250000.0, 250000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    TwoStates_OnWorldLoaded();
+    TwoStates_RegisterVehicleOwner(7111, 1);
+    TwoStates_RegisterVehicleOwner(7113, 2);
+
+    *reinterpret_cast<BYTE**>(eastVeh.data() + VEH_CUR_BLD_OFFSET) = stationBld.data();
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(eastAddr, SPACE_SITE_VEH_REVERSE_OR_TURN, 0u));
+    TEST_CHECK(!GameCalls_GetLastSpaceActionStationErrorForTest());
+    *reinterpret_cast<BYTE**>(eastVeh.data() + VEH_CUR_BLD_OFFSET) = nullptr;
+    TEST_CHECK(!GameCalls_CaptureSpaceActionForTest(eastAddr, SPACE_SITE_TRAIN_IGNORE_RED, 0u));
+    TEST_CHECK(!Commands_Due(43ULL));
+
+    TestVehInlineActionWire foreignCmd = {};
+    TEST_CHECK(Ref_Vehicle(eastAddr, foreignCmd.vehicle));
+    foreignCmd.actionKind = SPACE_ACT_TRAIN_IGNORE_RED;
+    foreignCmd.variant = 1u;
+    TwoStates_BeginCommand(1);
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&foreignCmd, sizeof(foreignCmd)));
+    foreignCmd.actionKind = SPACE_ACT_VEH_TURN_AROUND;
+    TEST_CHECK(GameCalls_ApplySpaceActionCommand(&foreignCmd, sizeof(foreignCmd)));
+    TwoStates_EndCommand(1);
+    TEST_CHECK(eastVeh[VEH_RAIL_IGNORE_RED_SIGNAL_OFF] == 0u && eastVeh[VEH_TURN_AROUND_REQ_OFFSET] == 0u);
+
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static void InitMockInspectorWindow(std::vector<BYTE>& wnd, int32_t dlgId, int32_t kind, uintptr_t target,
+                                    uintptr_t slot270 = 0u, uintptr_t cacheVal = 0u)
+{
+    wnd.assign(0x300u, 0u);
+    *reinterpret_cast<int32_t*>(wnd.data() + WND_DIALOG_ID_OFFSET) = dlgId;
+    *reinterpret_cast<int32_t*>(wnd.data() + WND_KIND_OFFSET) = kind;
+    *reinterpret_cast<uintptr_t*>(wnd.data() + WND_BUILDING_PTR_OFFSET) = target;
+    *reinterpret_cast<uintptr_t*>(wnd.data() + WND_FOLLOW_CAM_TARGET_OFFSET) = slot270;
+    if (cacheVal != 0u) {
+        *reinterpret_cast<uintptr_t*>(wnd.data() + WND_CACHE_PTR0_OFFSET) = cacheVal;
+        *reinterpret_cast<uintptr_t*>(wnd.data() + WND_CACHE_PTR1_OFFSET) = cacheVal + 1u;
+        *reinterpret_cast<uintptr_t*>(wnd.data() + WND_CACHE_PTR2_OFFSET) = cacheVal + 2u;
+    }
+}
+
+static bool AreVehicleWindowCachesZero(const std::vector<BYTE>& wnd)
+{
+    return *reinterpret_cast<const uintptr_t*>(wnd.data() + WND_FOLLOW_CAM_TARGET_OFFSET) == 0u &&
+           *reinterpret_cast<const uintptr_t*>(wnd.data() + WND_CACHE_PTR0_OFFSET) == 0u &&
+           *reinterpret_cast<const uintptr_t*>(wnd.data() + WND_CACHE_PTR1_OFFSET) == 0u &&
+           *reinterpret_cast<const uintptr_t*>(wnd.data() + WND_CACHE_PTR2_OFFSET) == 0u;
+}
+
+static bool SubTest_OpenWindowVehicleLineDestructionAndReplaySweep()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> vehSold(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> vehDest(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> lineDel(0x290u, 0u);
+    std::vector<BYTE> lineKeep(0x290u, 0u);
+    std::vector<BYTE> lineSub(0x240u, 0u);
+    *reinterpret_cast<int32_t*>(vehSold.data() + VEH_ID_OFFSET) = 7201;
+    *reinterpret_cast<int32_t*>(vehDest.data() + VEH_ID_OFFSET) = 7202;
+
+    const uintptr_t soldAddr = reinterpret_cast<uintptr_t>(vehSold.data());
+    const uintptr_t destAddr = reinterpret_cast<uintptr_t>(vehDest.data());
+    const uintptr_t lineDelAddr = reinterpret_cast<uintptr_t>(lineDel.data());
+    const uintptr_t lineKeepAddr = reinterpret_cast<uintptr_t>(lineKeep.data());
+    const uintptr_t subAddr = reinterpret_cast<uintptr_t>(lineSub.data());
+
+    std::vector<BYTE> wndSold, wndDest, wndLineDel, wndLineSubCollide;
+    InitMockInspectorWindow(wndSold, 0, 1, soldAddr, soldAddr, 0xAAAA0000ULL);
+    InitMockInspectorWindow(wndDest, 0, 1, destAddr, destAddr, 0xBBBB0000ULL);
+    InitMockInspectorWindow(wndLineDel, 0, 8, lineDelAddr, subAddr, 0u);
+    InitMockInspectorWindow(wndLineSubCollide, 0, 8, lineKeepAddr, destAddr, 0u);
+
+    std::vector<BYTE*> wins = { wndSold.data(), wndDest.data(), wndLineDel.data(), wndLineSubCollide.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, wins);
+
+    // 1. Remote replay scope: open-window vector hidden (end == begin), yet explicit sale/vehicle/line destroy notifications
+    //    close matching windows, zero vehicle caches, and preserve kind == 8 WND_SUB_PTR_OFFSET (+0x270).
+    Commands_BeginRemoteReplayScope();
+    TEST_CHECK(Commands_IsApplyingRemote());
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORLD_OPEN_WINDOWS_END_RVA) ==
+               *reinterpret_cast<uintptr_t*>(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA));
+
+    TwoStates_VehicleSaleForTest(world, vehSold.data(), 2500.0f, 2500.0f);
+    TEST_CHECK(wndSold[WND_SHOULD_CLOSE_OFFSET] == 1u && AreVehicleWindowCachesZero(wndSold));
+
+    Commands_NotifyVehicleDestroyed(destAddr);
+    TEST_CHECK(wndDest[WND_SHOULD_CLOSE_OFFSET] == 1u && AreVehicleWindowCachesZero(wndDest));
+    TEST_CHECK(wndLineSubCollide[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndLineSubCollide.data() + WND_SUB_PTR_OFFSET) == destAddr);
+
+    Commands_NotifyLineDestroyed(lineDelAddr);
+    TEST_CHECK(wndLineDel[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndLineDel.data() + WND_SUB_PTR_OFFSET) == subAddr);
+    Commands_EndRemoteReplayScope();
+
+    // 2. RestoreRemoteReplaySnapshot() automatic live-vector sweep WITHOUT explicit Commands_Notify* calls.
+    std::vector<BYTE> otherVeh(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> destroyedVeh(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> otherLine(0x290u, 0u);
+    std::vector<BYTE> deletedLine(0x290u, 0u);
+    std::vector<BYTE*> liveVehVec = { otherVeh.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, liveVehVec);
+
+    std::vector<BYTE*> liveExpLines = { otherLine.data() };
+    std::vector<BYTE> linesMgr(0x40u, 0u);
+    WriteMockVectorHeader(linesMgr.data() + LINES_MGR_EXPLICIT_BEGIN_OFF, liveExpLines);
+    *reinterpret_cast<BYTE**>(world + WORLD_LINES_OFFSET) = linesMgr.data();
+
+    std::vector<BYTE> wndDeadVeh, wndLiveVeh, wndDeadLine, wndLiveLine;
+    InitMockInspectorWindow(wndDeadVeh, 0, 1, reinterpret_cast<uintptr_t>(destroyedVeh.data()),
+                            reinterpret_cast<uintptr_t>(destroyedVeh.data()), 0x55550000ULL);
+    InitMockInspectorWindow(wndLiveVeh, 0, 1, reinterpret_cast<uintptr_t>(otherVeh.data()), 0u, 0x66660000ULL);
+    InitMockInspectorWindow(wndDeadLine, 0, 8, reinterpret_cast<uintptr_t>(deletedLine.data()), subAddr, 0u);
+    InitMockInspectorWindow(wndLiveLine, 0, 8, reinterpret_cast<uintptr_t>(otherLine.data()), subAddr, 0u);
+
+    std::vector<BYTE*> sweepWins = { wndDeadVeh.data(), wndLiveVeh.data(), wndDeadLine.data(), wndLiveLine.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, sweepWins);
+
+    Commands_BeginRemoteReplayScope();
+    Commands_EndRemoteReplayScope();
+
+    TEST_CHECK(wndDeadVeh[WND_SHOULD_CLOSE_OFFSET] == 1u && AreVehicleWindowCachesZero(wndDeadVeh));
+    TEST_CHECK(wndDeadLine[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndDeadLine.data() + WND_SUB_PTR_OFFSET) == subAddr);
+    TEST_CHECK(wndLiveVeh[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndLiveVeh.data() + WND_CACHE_PTR0_OFFSET) == 0x66660000ULL);
+    TEST_CHECK(wndLiveLine[WND_SHOULD_CLOSE_OFFSET] == 0u);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_ZombieOpenWindowSanitizer0x3383C7()
+{
+    ResetMockWorldMemory();
+    std::vector<BYTE> liveVeh(VEHICLE_STRUCT_BYTES, 0u);
+    const uintptr_t liveVehAddr = reinterpret_cast<uintptr_t>(liveVeh.data());
+
+    std::vector<BYTE> wndZombieVeh, wndZombieLine, wndZombieBld, wndGlobalList, wndModalDlg, wndLiveVeh;
+    std::vector<BYTE*> wins;
+    auto populateSixWindows = [&]() {
+        InitMockInspectorWindow(wndZombieVeh, 0, 1, 0u, 0x12340000ULL, 0x77770000ULL);
+        InitMockInspectorWindow(wndZombieLine, 0, 8, 0u);
+        InitMockInspectorWindow(wndZombieBld, 0, 0, 0u);
+        InitMockInspectorWindow(wndGlobalList, 0, 6, 0u);
+        InitMockInspectorWindow(wndModalDlg, 12, 0, 0u);
+        InitMockInspectorWindow(wndLiveVeh, 0, 1, liveVehAddr, 0u, 0x88880000ULL);
+        wins = {
+            wndZombieVeh.data(), wndZombieLine.data(), wndZombieBld.data(),
+            wndGlobalList.data(), wndModalDlg.data(), wndLiveVeh.data()
+        };
+        WriteMockVectorHeader(g_mockExeBuffer + WORLD_OPEN_WINDOWS_BEGIN_RVA, wins);
+    };
+
+    populateSixWindows();
+
+    // 1. Direct SimPatches_SanitizeZombieOpenWindows closes (a),(b),(c) + zeroes (a) caches, preserving (d),(e),(f).
+    TEST_CHECK(SimPatches_SanitizeZombieOpenWindows(g_mockExeBuffer) == 3u);
+    TEST_CHECK(wndZombieVeh[WND_SHOULD_CLOSE_OFFSET] == 1u && AreVehicleWindowCachesZero(wndZombieVeh));
+    TEST_CHECK(wndZombieLine[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(wndZombieBld[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(wndGlobalList[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(wndModalDlg[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(wndLiveVeh[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(*reinterpret_cast<uintptr_t*>(wndLiveVeh.data() + WND_CACHE_PTR0_OFFSET) == 0x88880000ULL);
+
+    // 2. SimPatches_NormalizeWorldAfterLoad invokes the same zombie open-window sanitizer before first UI frame.
+    populateSixWindows();
+    SimPatches_NormalizeWorldAfterLoad(g_mockExeBuffer);
+    TEST_CHECK(wndZombieVeh[WND_SHOULD_CLOSE_OFFSET] == 1u && AreVehicleWindowCachesZero(wndZombieVeh));
+    TEST_CHECK(wndZombieLine[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(wndZombieBld[WND_SHOULD_CLOSE_OFFSET] == 1u);
+    TEST_CHECK(wndGlobalList[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(wndModalDlg[WND_SHOULD_CLOSE_OFFSET] == 0u);
+    TEST_CHECK(wndLiveVeh[WND_SHOULD_CLOSE_OFFSET] == 0u);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
 } // namespace
 
 bool Test_V1829_Mode0CitizenShiftAndBuildModeSync()
@@ -10880,6 +11333,26 @@ bool Test_V1829_Mode0CitizenShiftAndBuildModeSync()
     printf("    [TrainSync-1: SEG_SITE_VIS_PATCH_RVA (0x1562A3) & WORLD_CONSTRUCTIONS_OFFSET Vis Reset] ...\n");
     fflush(stdout);
     if (!SubTest_SegmentSiteVisPatchAndConstructionVisNormalization()) return false;
+
+    printf("    [TrainSync-2: Vehicle Window 3 Inline Patch Sites (0x8192CA/0x81979B/0x8197CB) & Atomic Guard] ...\n");
+    fflush(stdout);
+    if (!SubTest_VehicleInlinePatchSitesAndJumpTargets()) return false;
+
+    printf("    [TrainSync-3: Train/Tram Manual Stop (+0x5DF) & Ignore Red (+0x5E0) Capture + Idempotent Replay] ...\n");
+    fflush(stdout);
+    if (!SubTest_TrainManualStopAndIgnoreRedCaptureReplay()) return false;
+
+    printf("    [TrainSync-4: Reverse/Turn (+0xD7F/+0x1A38), Station/CO Error Popup & TwoStates Ownership] ...\n");
+    fflush(stdout);
+    if (!SubTest_VehicleReverseTurnAndTwoStatesOwnership()) return false;
+
+    printf("    [TrainSync-5: Open-Window Vehicle/Line Destruction & RestoreRemoteReplaySnapshot Sweep] ...\n");
+    fflush(stdout);
+    if (!SubTest_OpenWindowVehicleLineDestructionAndReplaySweep()) return false;
+
+    printf("    [TrainSync-6: Zombie Open-Window Sanitizer (LoadWindow 0x859D9B -> 0x3383C7 Crash Guard)] ...\n");
+    fflush(stdout);
+    if (!SubTest_ZombieOpenWindowSanitizer0x3383C7()) return false;
 
     return true;
 }

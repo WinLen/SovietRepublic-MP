@@ -980,6 +980,98 @@ static void SafeRecountPopulationOnBase(BYTE* base)
     DiagLog_EndSafeSeh();
 }
 
+static bool IsEntityInspectorWindowKind(int32_t kind)
+{
+    constexpr uint32_t kEntityInspectorKindMask =
+        (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 8) | (1u << 10);
+    const uint32_t u = static_cast<uint32_t>(kind);
+    return (u <= 10u) && (((1u << u) & kEntityInspectorKindMask) != 0u);
+}
+
+struct OpenWindowInspectorInfo {
+    uint8_t   shouldClose;
+    int32_t   dlgId;
+    int32_t   kind;
+    uintptr_t target;
+};
+
+static bool ReadOpenWindowInspectorInfo(uintptr_t wnd, OpenWindowInspectorInfo* out)
+{
+    return SafeReadPod(reinterpret_cast<const void*>(wnd + WND_SHOULD_CLOSE_OFFSET), &out->shouldClose) &&
+           SafeReadPod(reinterpret_cast<const void*>(wnd + WND_DIALOG_ID_OFFSET), &out->dlgId) &&
+           SafeReadPod(reinterpret_cast<const void*>(wnd + WND_KIND_OFFSET), &out->kind) &&
+           SafeReadPod(reinterpret_cast<const void*>(wnd + WND_BUILDING_PTR_OFFSET), &out->target);
+}
+
+static bool IsZombieEntityInspectorWindow(const OpenWindowInspectorInfo& info)
+{
+    return info.shouldClose == 0 && info.dlgId == 0 &&
+           IsEntityInspectorWindowKind(info.kind) &&
+           !IsPointerLikeX64(static_cast<uint64_t>(info.target));
+}
+
+static void ClearVehicleZombieWindowPtrs(uintptr_t wnd)
+{
+    const uintptr_t zero = 0;
+    (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_FOLLOW_CAM_TARGET_OFFSET), zero);
+    (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_CACHE_PTR0_OFFSET), zero);
+    (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_CACHE_PTR1_OFFSET), zero);
+    (void)SafeWritePod(reinterpret_cast<void*>(wnd + WND_CACHE_PTR2_OFFSET), zero);
+}
+
+static void LogZombieWindowClosedBounded(uintptr_t wnd, int32_t kind, uintptr_t target)
+{
+    static std::atomic<unsigned int> s_zombieLogCount{ 0u };
+    const unsigned int n = s_zombieLogCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if ((n <= 16u || (n % 256u) == 0u) && H && H->log) {
+        Logf("republicmp  [SIM_PATCHES] closed zombie open window wnd=%p kind=%d target=%p",
+             reinterpret_cast<void*>(wnd), static_cast<int>(kind), reinterpret_cast<void*>(target));
+    }
+}
+
+static bool TryCloseZombieOpenWindow(uintptr_t wnd)
+{
+    OpenWindowInspectorInfo info = {};
+    if (!ReadOpenWindowInspectorInfo(wnd, &info) || !IsZombieEntityInspectorWindow(info)) {
+        return false;
+    }
+    const uint8_t closeFlag = 1;
+    if (!SafeWritePod(reinterpret_cast<void*>(wnd + WND_SHOULD_CLOSE_OFFSET), closeFlag)) {
+        return false;
+    }
+    if (info.kind == 1) {
+        ClearVehicleZombieWindowPtrs(wnd);
+    }
+    LogZombieWindowClosedBounded(wnd, info.kind, info.target);
+    return true;
+}
+
+size_t SimPatches_SanitizeZombieOpenWindows(unsigned char* exeBase)
+{
+    BYTE* base = exeBase ? exeBase : g_exeBase;
+    if (!base) return 0u;
+    uintptr_t bounds[2] = { 0, 0 };
+    if (!SafeMemcpyPod(bounds, base + WORLD_OPEN_WINDOWS_BEGIN_RVA, sizeof(bounds))) return 0u;
+    const uintptr_t begin = bounds[0];
+    const uintptr_t end = bounds[1];
+    if (!begin || end <= begin || ((begin & 7u) != 0u) || (((end - begin) % sizeof(uintptr_t)) != 0u)) {
+        return 0u;
+    }
+    const size_t count = static_cast<size_t>((end - begin) / sizeof(uintptr_t));
+    if (count == 0u || count > 4096u || !IsPointerLikeX64(static_cast<uint64_t>(begin))) {
+        return 0u;
+    }
+    size_t closed = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        uintptr_t wnd = 0;
+        if (!SafeReadPod(reinterpret_cast<const void*>(begin + i * sizeof(uintptr_t)), &wnd)) break;
+        if (wnd && IsPointerLikeX64(static_cast<uint64_t>(wnd)) && TryCloseZombieOpenWindow(wnd)) {
+            ++closed;
+        }
+    }
+    return closed;
+}
+
 void SimPatches_NormalizeWorldAfterLoad(unsigned char* exeBase)
 {
     BYTE* base = exeBase ? exeBase : g_exeBase;
@@ -987,6 +1079,7 @@ void SimPatches_NormalizeWorldAfterLoad(unsigned char* exeBase)
     NormalizeAllBuildingVisibilityOnBase(base, base == g_exeBase);
     NormalizeAllVehicleVisibilityOnBase(base);
     SafeRecountPopulationOnBase(base);
+    (void)SimPatches_SanitizeZombieOpenWindows(base);
 }
 
 void SimPatches_TestNormalizeAllBuildingVisibility()
@@ -1801,6 +1894,9 @@ static __int64 DetUiRoutine(void* world)
 {
     typedef __int64 (*UiFn)(void*);
     UiFn original = (UiFn)(g_exeBase + UI_ROUTINE_RVA);
+    if (g_exeBase && (BYTE*)world == g_exeBase + WORLD_RVA && !Determinism_WorldLoading()) {
+        SimPatches_SanitizeZombieOpenWindows(g_exeBase);
+    }
     if (!g_on || !Determinism_IsActive() || Determinism_WorldLoading() || (BYTE*)world != g_exeBase + WORLD_RVA) {
         Determinism_PrivateScope privateRng;
         if ((BYTE*)world == g_exeBase + WORLD_RVA &&

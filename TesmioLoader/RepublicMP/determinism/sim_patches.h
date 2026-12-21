@@ -78,6 +78,7 @@ void SimPatches_ReleaseBuildingVisSimLock(void);
 // flags/distances to off-camera invariants (0 / 100000.0f) and recounts
 // world+0xC7C0 (Population) immediately after LoadWorld completes.
 void SimPatches_NormalizeWorldAfterLoad(unsigned char* exeBase = nullptr);
+size_t SimPatches_SanitizeZombieOpenWindows(unsigned char* exeBase = nullptr);
 
 // For the probe log: the last population count written (-1 = never).
 int SimPatches_LastPopulation();

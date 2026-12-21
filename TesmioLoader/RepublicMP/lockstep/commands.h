@@ -223,6 +223,8 @@ bool Commands_IsApplyingRemote();
 void Commands_BeginRemoteReplayScope();
 void Commands_EndRemoteReplayScope();
 void Commands_NotifyBuildingDestroyed(uintptr_t bld);
+void Commands_NotifyVehicleDestroyed(uintptr_t veh);
+void Commands_NotifyLineDestroyed(uintptr_t line);
 void Commands_MarkOpenWindowsShouldClose(uintptr_t target);
 void Commands_SetWndClearCachesForTest(void (*fn)(void* world, void* wnd));
 

@@ -883,6 +883,7 @@ typedef void (__fastcall* SpaceVehMutatorFn)(U64 veh);
 static SpaceHasReentryFn g_testSpaceHasReentryFn = nullptr;
 static SpaceVehMutatorFn g_testSpaceSetupReentryFn = nullptr;
 static SpaceVehMutatorFn g_testSpaceSetupDeorbitFn = nullptr;
+static bool g_lastSpaceActionStationError = false;
 
 void GameCalls_ResetSessionState()
 {
@@ -893,6 +894,7 @@ void GameCalls_ResetSessionState()
     g_testSpaceHasReentryFn = nullptr;
     g_testSpaceSetupReentryFn = nullptr;
     g_testSpaceSetupDeorbitFn = nullptr;
+    g_lastSpaceActionStationError = false;
 }
 
 bool GameCalls_IsDenominationCommand(const void* data, size_t size)
@@ -1711,6 +1713,7 @@ static void ExecuteSpecialSiteNow(const GameCallSite& s, const U64* a, U64& r, U
     if (s.special == CALL_DELETE_LINE) {
         typedef void (*CleanupFn)(U64, U64);
         ((CleanupFn)(g_exeBase + DELETE_CLEANUP))(Q((U64)World() + LINES_OFFSET), 1);
+        Commands_NotifyLineDestroyed((uintptr_t)a[1]);
     }
     if (s.orDepot && !(r & 0xff) && a[1]) {
         typedef void (*DepotFn)(U64, U64, U64, U64, U64, U64);
@@ -2571,6 +2574,22 @@ static const BYTE kSpaceDeorbitAbortExpect[22] = {
     0x41, 0xC7, 0x87, 0x68, 0x1A, 0x00, 0x00, 0x77, 0xBE, 0x7F, 0x3F, 0x41
 };
 
+static const BYTE kVehReverseTurnExpect[23] = {
+    0x49, 0x39, 0xB7, 0x48, 0x17, 0x00, 0x00, 0x74, 0x49,
+    0x49, 0x8B, 0x87, 0x48, 0x17, 0x00, 0x00,
+    0x83, 0xB8, 0xB8, 0x02, 0x00, 0x00, 0x06
+};
+
+static const BYTE kTrainManualStopExpect[19] = {
+    0x41, 0x38, 0xB7, 0xDF, 0x05, 0x00, 0x00, 0x0F, 0x94, 0xC0,
+    0x41, 0x88, 0x87, 0xDF, 0x05, 0x00, 0x00, 0xEB, 0x67
+};
+
+static const BYTE kTrainIgnoreRedExpect[19] = {
+    0x41, 0x38, 0xB7, 0xE0, 0x05, 0x00, 0x00, 0x0F, 0x94, 0xC0,
+    0x41, 0x88, 0x87, 0xE0, 0x05, 0x00, 0x00, 0xEB, 0x37
+};
+
 static bool IsVehicleTrajectoryEmpty(U64 veh)
 {
     U64 v[2] = {};
@@ -2649,9 +2668,20 @@ static bool ExecuteSpaceDeorbitNow(U64 veh, uint8_t actionKind, int32_t flightSt
     return true;
 }
 
-static bool ExecuteSpaceActionNow(U64 veh, uint8_t actionKind, uint8_t variant)
+static bool IsVehicleAtCoWorkplace(U64 veh)
 {
-    if (!IsPointerLikeX64(veh)) return false;
+    U64 wp = 0;
+    if (!SafeReadPod((const U64*)(veh + VEH_STOPPED_BLD_OFFSET), &wp) || wp == 0) return false;
+    if (!IsPointerLikeX64(wp)) return false;
+    U64 bt = 0;
+    if (!SafeReadPod((const U64*)(wp + BLD_TYPE_OFFSET), &bt) || !IsPointerLikeX64(bt)) return false;
+    int32_t bldCat = 0;
+    if (!SafeReadPod((const int32_t*)(bt + BLD_TYPE_CAT_OFF), &bldCat)) return false;
+    return bldCat == (int32_t)BLD_CAT_ROAD_CO || bldCat == (int32_t)BLD_CAT_RAIL_CO;
+}
+
+static bool ExecuteSpaceFlightActionNow(U64 veh, uint8_t actionKind, uint8_t variant)
+{
     U64 vt = 0;
     if (!SafeReadPod((const U64*)(veh + VEH_TYPE_PTR_OFFSET), &vt) || !Ref_IsSpaceVehicleType(vt)) return false;
     U64 curBld = 0;
@@ -2694,6 +2724,66 @@ static bool ExecuteSpaceActionNow(U64 veh, uint8_t actionKind, uint8_t variant)
     return false;
 }
 
+static bool ExecuteVehicleReverseOrTurnNow(U64 veh, uint8_t actionKind)
+{
+    U64 vt = 0;
+    if (!SafeReadPod((const U64*)(veh + VEH_TYPE_PTR_OFFSET), &vt)) return false;
+    if (vt != 0 && (!IsPointerLikeX64(vt) || Ref_IsSpaceVehicleType(vt))) return false;
+    int32_t cat = 0;
+    if (vt != 0 && !SafeReadPod((const int32_t*)(vt + VEH_TYPE_CATEGORY_OFFSET), &cat)) return false;
+    U64 bayTarget = 0;
+    U64 curBld = 0;
+    if (!SafeReadPod((const U64*)(veh + VEH_BAY_TARGET_BLD_OFFSET), &bayTarget) ||
+        !SafeReadPod((const U64*)(veh + VEH_CUR_BLD_OFFSET), &curBld) ||
+        bayTarget != 0 || curBld != 0) {
+        return false;
+    }
+    if (actionKind == SPACE_ACT_VEH_CABLEWAY_REVERSE) {
+        if (vt == 0 || cat != 6) return false;
+        const uint32_t kCablewayReverseTimerBits = 0x41A00000u; // 20.0f
+        return SafeWritePod((uint32_t*)(veh + VEH_CABLEWAY_REVERSE_TIMER_OFF), kCablewayReverseTimerBits);
+    }
+    if (vt != 0 && cat == 6) return false;
+    uint8_t turnReq = 0;
+    if (!SafeReadPod((const uint8_t*)(veh + VEH_TURN_AROUND_REQ_OFFSET), &turnReq) || turnReq != 0) return false;
+    if (IsVehicleAtCoWorkplace(veh)) return false;
+    const uint8_t one = 1u;
+    return SafeWritePod((uint8_t*)(veh + VEH_TURN_AROUND_REQ_OFFSET), one);
+}
+
+static bool IsRailOrTramVehicle(U64 veh)
+{
+    U64 vt = 0;
+    int32_t cat = 0;
+    return SafeReadPod((const U64*)(veh + VEH_TYPE_PTR_OFFSET), &vt) && IsPointerLikeX64(vt) &&
+           SafeReadPod((const int32_t*)(vt + VEH_TYPE_CATEGORY_OFFSET), &cat) && (cat == 4 || cat == 5);
+}
+
+static bool ExecuteTrainFlagActionNow(U64 veh, uint8_t actionKind, uint8_t variant)
+{
+    if (!IsRailOrTramVehicle(veh)) return false;
+    const unsigned off = (actionKind == SPACE_ACT_TRAIN_MANUAL_STOP)
+        ? VEH_RAIL_MANUAL_STOP_OFF
+        : VEH_RAIL_IGNORE_RED_SIGNAL_OFF;
+    const uint8_t val = (uint8_t)(variant & 1u);
+    return SafeWritePod((uint8_t*)(veh + off), val);
+}
+
+static bool ExecuteSpaceActionNow(U64 veh, uint8_t actionKind, uint8_t variant)
+{
+    if (!IsPointerLikeX64(veh)) return false;
+    if (actionKind >= SPACE_ACT_REENTRY_TARGETED && actionKind <= SPACE_ACT_ABORT) {
+        return ExecuteSpaceFlightActionNow(veh, actionKind, variant);
+    }
+    if (actionKind == SPACE_ACT_VEH_CABLEWAY_REVERSE || actionKind == SPACE_ACT_VEH_TURN_AROUND) {
+        return ExecuteVehicleReverseOrTurnNow(veh, actionKind);
+    }
+    if (actionKind == SPACE_ACT_TRAIN_MANUAL_STOP || actionKind == SPACE_ACT_TRAIN_IGNORE_RED) {
+        return ExecuteTrainFlagActionNow(veh, actionKind, variant);
+    }
+    return false;
+}
+
 static bool SafeExecuteSpaceActionNow(U64 veh, uint8_t actionKind, uint8_t variant)
 {
     bool ok = false;
@@ -2707,8 +2797,112 @@ static bool SafeExecuteSpaceActionNow(U64 veh, uint8_t actionKind, uint8_t varia
     return ok;
 }
 
-static bool HandleSpaceAction(U64 veh, int siteKind, bool hasExplicitVariant, uint8_t explicitVariant)
+static bool SafeRefVehicle(U64 veh, RouteRef& outRef)
 {
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        ok = Ref_Vehicle(veh, outRef);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static U64 SafeRefVehicleAt(const RouteRef& ref)
+{
+    U64 veh = 0;
+    DiagLog_BeginSafeSeh();
+    __try {
+        veh = Ref_VehicleAt(ref);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        veh = 0;
+    }
+    DiagLog_EndSafeSeh();
+    return veh;
+}
+
+static bool ResolveReverseOrTurnSiteAction(U64 veh, uint8_t& outActionKind, bool& outStationErr)
+{
+    outStationErr = false;
+    U64 vt = 0;
+    if (!SafeReadPod((const U64*)(veh + VEH_TYPE_PTR_OFFSET), &vt)) return false;
+    if (vt != 0 && (!IsPointerLikeX64(vt) || Ref_IsSpaceVehicleType(vt))) return false;
+    int32_t cat = 0;
+    if (vt != 0 && !SafeReadPod((const int32_t*)(vt + VEH_TYPE_CATEGORY_OFFSET), &cat)) return false;
+    U64 bayTarget = 0;
+    U64 curBld = 0;
+    if (!SafeReadPod((const U64*)(veh + VEH_BAY_TARGET_BLD_OFFSET), &bayTarget) ||
+        !SafeReadPod((const U64*)(veh + VEH_CUR_BLD_OFFSET), &curBld)) {
+        return false;
+    }
+    if (vt != 0 && cat == 6) {
+        if (bayTarget != 0 || curBld != 0) {
+            outStationErr = true;
+            return false;
+        }
+        outActionKind = SPACE_ACT_VEH_CABLEWAY_REVERSE;
+        return true;
+    }
+    uint8_t turnReq = 0;
+    if (!SafeReadPod((const uint8_t*)(veh + VEH_TURN_AROUND_REQ_OFFSET), &turnReq) || turnReq != 0) {
+        return false;
+    }
+    if (bayTarget != 0 || curBld != 0 || IsVehicleAtCoWorkplace(veh)) {
+        outStationErr = true;
+        return false;
+    }
+    outActionKind = SPACE_ACT_VEH_TURN_AROUND;
+    return true;
+}
+
+static bool ResolveSpaceSiteAction(U64 veh, int siteKind, bool hasExplicitVariant, uint8_t explicitVariant,
+                                   uint8_t& outActionKind, uint8_t& outVariant, bool& outStationErr)
+{
+    outActionKind = 0;
+    outVariant = 0;
+    outStationErr = false;
+    if (siteKind == SPACE_SITE_REENTRY_TARGETED) {
+        outActionKind = SPACE_ACT_REENTRY_TARGETED;
+        return true;
+    }
+    if (siteKind == SPACE_SITE_DEORBIT_OR_ABORT) {
+        int32_t flightState = 0;
+        if (!SafeReadPod((const int32_t*)(veh + VEH_ROCKET_FLIGHT_STATE_OFFSET), &flightState)) return false;
+        outActionKind = (flightState == 1) ? (uint8_t)SPACE_ACT_DEORBIT : (uint8_t)SPACE_ACT_ABORT;
+        if (outActionKind == SPACE_ACT_ABORT) {
+            uint32_t vehId = 0;
+            SafeReadPod((const uint32_t*)(veh + VEH_ID_OFFSET), &vehId);
+            outVariant = hasExplicitVariant ? (uint8_t)(explicitVariant & 1u)
+                                            : (uint8_t)(((unsigned)GetTickCount() ^ vehId) & 1u);
+        }
+        return true;
+    }
+    if (siteKind == SPACE_SITE_VEH_REVERSE_OR_TURN) {
+        return ResolveReverseOrTurnSiteAction(veh, outActionKind, outStationErr);
+    }
+    if (siteKind == SPACE_SITE_TRAIN_MANUAL_STOP || siteKind == SPACE_SITE_TRAIN_IGNORE_RED) {
+        if (!IsRailOrTramVehicle(veh)) return false;
+        const unsigned off = (siteKind == SPACE_SITE_TRAIN_MANUAL_STOP)
+            ? VEH_RAIL_MANUAL_STOP_OFF
+            : VEH_RAIL_IGNORE_RED_SIGNAL_OFF;
+        uint8_t curVal = 0;
+        if (!SafeReadPod((const uint8_t*)(veh + off), &curVal)) return false;
+        outActionKind = (siteKind == SPACE_SITE_TRAIN_MANUAL_STOP)
+            ? (uint8_t)SPACE_ACT_TRAIN_MANUAL_STOP
+            : (uint8_t)SPACE_ACT_TRAIN_IGNORE_RED;
+        outVariant = (curVal == 0u) ? 1u : 0u;
+        return true;
+    }
+    return false;
+}
+
+static bool HandleSpaceAction(U64 veh, int siteKind, bool hasExplicitVariant, uint8_t explicitVariant,
+                              bool* outStationErr)
+{
+    g_lastSpaceActionStationError = false;
+    if (outStationErr) *outStationErr = false;
     const bool lobbyActive = SaveSync_IsWaitingLobbyActive() ||
                              (NativeMenu_IsHostOnNextLoad() && SaveSync_GetState() != SESSION_IDLE && SaveSync_IsWorldLoaded());
     if (lobbyActive) {
@@ -2716,43 +2910,40 @@ static bool HandleSpaceAction(U64 veh, int siteKind, bool hasExplicitVariant, ui
         return false;
     }
     if (!IsPointerLikeX64(veh)) return false;
-    int32_t flightState = 0;
-    if (!SafeReadPod((const int32_t*)(veh + VEH_ROCKET_FLIGHT_STATE_OFFSET), &flightState)) return false;
-    uint8_t actionKind = 0;
-    if (siteKind == SPACE_SITE_REENTRY_TARGETED) {
-        actionKind = SPACE_ACT_REENTRY_TARGETED;
-    } else if (siteKind == SPACE_SITE_DEORBIT_OR_ABORT) {
-        actionKind = (flightState == 1) ? (uint8_t)SPACE_ACT_DEORBIT : (uint8_t)SPACE_ACT_ABORT;
-    } else {
-        return false;
+    if (siteKind < SPACE_SITE_REENTRY_TARGETED || siteKind > SPACE_SITE_TRAIN_IGNORE_RED) return false;
+    if (TwoStates_IsActive()) {
+        const bool isSpaceSite = (siteKind == SPACE_SITE_REENTRY_TARGETED || siteKind == SPACE_SITE_DEORBIT_OR_ABORT);
+        const char* reason = isSpaceSite
+            ? Tr("управление чужой ракетой / космическим аппаратом", "controlling a foreign rocket / spacecraft")
+            : Tr("управление чужим транспортом", "controlling a foreign vehicle");
+        if (!TwoStates_CheckVehicleControlAllowed((const BYTE*)veh, reason)) {
+            return false;
+        }
     }
+    uint8_t actionKind = 0;
     uint8_t variant = 0;
-    if (actionKind == SPACE_ACT_ABORT) {
-        uint32_t vehId = 0;
-        SafeReadPod((const uint32_t*)(veh + VEH_ID_OFFSET), &vehId);
-        variant = hasExplicitVariant ? (uint8_t)(explicitVariant & 1u)
-                                     : (uint8_t)(((unsigned)GetTickCount() ^ vehId) & 1u);
+    bool stationErr = false;
+    if (!ResolveSpaceSiteAction(veh, siteKind, hasExplicitVariant, explicitVariant, actionKind, variant, stationErr)) {
+        g_lastSpaceActionStationError = stationErr;
+        if (outStationErr) *outStationErr = stationErr;
+        return false;
     }
     if (!Commands_TakeUi()) {
         return SafeExecuteSpaceActionNow(veh, actionKind, variant);
     }
-    if (TwoStates_IsActive() &&
-        !TwoStates_CheckVehicleControlAllowed(
-            (const BYTE*)veh,
-            Tr("управление чужой ракетой / космическим аппаратом", "controlling a foreign rocket / spacecraft"))) {
-        return false;
-    }
     LsSpaceActionCmd cmd = {};
-    if (!Ref_Vehicle(veh, cmd.vehicle)) return false;
+    if (!SafeRefVehicle(veh, cmd.vehicle)) return false;
     cmd.actionKind = actionKind;
     cmd.variant = variant;
     Commands_Submit(LS_CMD_SPACE_ACTION, &cmd, sizeof(cmd));
     return true;
 }
 
-static void __fastcall H_SpaceAction(U64 veh, int siteKind)
+static uint8_t __fastcall H_SpaceAction(U64 veh, int siteKind)
 {
-    HandleSpaceAction(veh, siteKind, false, 0);
+    bool stationErr = false;
+    HandleSpaceAction(veh, siteKind, false, 0, &stationErr);
+    return stationErr ? 1u : 0u;
 }
 
 bool GameCalls_ApplySpaceActionCommand(const void* data, size_t size)
@@ -2760,8 +2951,8 @@ bool GameCalls_ApplySpaceActionCommand(const void* data, size_t size)
     if (!data || size != sizeof(LsSpaceActionCmd)) return false;
     LsSpaceActionCmd cmd = {};
     memcpy(&cmd, data, sizeof(cmd));
-    if (cmd.actionKind < SPACE_ACT_REENTRY_TARGETED || cmd.actionKind > SPACE_ACT_ABORT) return false;
-    const U64 veh = Ref_VehicleAt(cmd.vehicle);
+    if (cmd.actionKind < SPACE_ACT_REENTRY_TARGETED || cmd.actionKind > SPACE_ACT_TRAIN_IGNORE_RED) return false;
+    const U64 veh = SafeRefVehicleAt(cmd.vehicle);
     if (!veh) {
         Logf("republicmp  GAME CALL: space action (%u) - vehicle is gone", (unsigned)cmd.actionKind);
         return true;
@@ -2777,7 +2968,12 @@ bool GameCalls_ApplySpaceActionCommand(const void* data, size_t size)
 
 bool GameCalls_CaptureSpaceActionForTest(unsigned long long veh, int siteKind, unsigned char abortVariant)
 {
-    return HandleSpaceAction(veh, siteKind, true, abortVariant);
+    return HandleSpaceAction(veh, siteKind, true, abortVariant, nullptr);
+}
+
+bool GameCalls_GetLastSpaceActionStationErrorForTest()
+{
+    return g_lastSpaceActionStationError;
 }
 
 void GameCalls_SetSpaceActionFnsForTest(unsigned char (*hasReentry)(unsigned long long),
@@ -2789,64 +2985,136 @@ void GameCalls_SetSpaceActionFnsForTest(unsigned char (*hasReentry)(unsigned lon
     g_testSpaceSetupDeorbitFn = setupDeorbit;
 }
 
-static bool ValidateSpaceActionSite(unsigned siteRva, const BYTE expect[22],
-                                    const BYTE* spaceRelay, const char* name)
+static bool ValidateSpaceActionSite(unsigned siteRva, const BYTE* expect,
+                                    const BYTE* spaceRelay, const char* name, size_t len = 22u)
 {
-    if (!g_exeBase || !spaceRelay) return false;
+    if (!g_exeBase || !spaceRelay || (len != 19u && len != 22u && len != 23u)) return false;
     BYTE* at = g_exeBase + siteRva;
-    if (!SafeBytesMatch(at, expect, 22)) {
+    if (!SafeBytesMatch(at, expect, len)) {
         Logf("republicmp  GAME CALL: space site 0x%X (%s) differs - left alone", siteRva, name);
         return false;
     }
+    const size_t jmpEndOff = (len == 23u) ? 22u : 18u;
     const long long callRel = (long long)spaceRelay - (long long)(at + 13);
-    const long long jmpRel = (long long)(g_exeBase + SITE_SPACE_VEH_WIN_EXIT_RVA) - (long long)(at + 18);
+    const long long jmpRel = (long long)(g_exeBase + SITE_SPACE_VEH_WIN_EXIT_RVA) - (long long)(at + jmpEndOff);
     if (callRel < INT_MIN || callRel > INT_MAX || jmpRel < INT_MIN || jmpRel > INT_MAX) {
         Logf("republicmp  GAME CALL: space site 0x%X (%s) relay out of range", siteRva, name);
         return false;
     }
+    if (len == 23u) {
+        const long long popupRel = (long long)SITE_VEH_WIN_STATION_ERR_POPUP_RVA - (long long)(siteRva + 17u);
+        if (popupRel < -128 || popupRel > 127) {
+            Logf("republicmp  GAME CALL: space site 0x%X (%s) popup rel8 out of range", siteRva, name);
+            return false;
+        }
+    }
     return true;
 }
 
-static bool WriteSpaceActionSite(unsigned siteRva, uint32_t siteKind, const BYTE* spaceRelay)
+static bool WriteSpaceActionPatch(unsigned siteRva, uint32_t siteKind, const BYTE* spaceRelay, size_t len)
 {
+    if (!g_exeBase || !spaceRelay || (len != 19u && len != 22u && len != 23u)) return false;
     BYTE* at = g_exeBase + siteRva;
-    const long long callRel = (long long)spaceRelay - (long long)(at + 13);
-    const long long jmpRel = (long long)(g_exeBase + SITE_SPACE_VEH_WIN_EXIT_RVA) - (long long)(at + 18);
-    BYTE patch[22] = { 0x49, 0x8B, 0xCF, 0xBA }; // mov rcx, r15 ; mov edx, siteKind
+    BYTE patch[23];
+    memset(patch, 0x90, sizeof(patch));
+    patch[0] = 0x49;
+    patch[1] = 0x8B;
+    patch[2] = 0xCF;
+    patch[3] = 0xBA; // mov rcx, r15 ; mov edx, siteKind
     memcpy(patch + 4, &siteKind, 4);
     patch[8] = 0xE8; // call spaceRelay
-    const int callRel32 = (int)callRel;
+    const int callRel32 = (int)((long long)spaceRelay - (long long)(at + 13));
     memcpy(patch + 9, &callRel32, 4);
-    patch[13] = 0xE9; // jmp SITE_SPACE_VEH_WIN_EXIT_RVA
-    const int jmpRel32 = (int)jmpRel;
-    memcpy(patch + 14, &jmpRel32, 4);
-    memset(patch + 18, 0x90, 4);
+
+    size_t jmpOff = 13u;
+    if (len == 23u) {
+        const long long popupRel = (long long)SITE_VEH_WIN_STATION_ERR_POPUP_RVA - (long long)(siteRva + 17u);
+        patch[13] = 0x84; // test al, al
+        patch[14] = 0xC0;
+        patch[15] = 0x75; // jnz SITE_VEH_WIN_STATION_ERR_POPUP_RVA
+        patch[16] = (BYTE)(int8_t)popupRel;
+        jmpOff = 17u;
+    }
+    patch[jmpOff] = 0xE9; // jmp SITE_SPACE_VEH_WIN_EXIT_RVA
+    const int jmpRel32 = (int)((long long)(g_exeBase + SITE_SPACE_VEH_WIN_EXIT_RVA) - (long long)(at + jmpOff + 5u));
+    memcpy(patch + jmpOff + 1u, &jmpRel32, 4);
 
     DWORD prot = 0;
-    if (!VirtualProtect(at, sizeof(patch), PAGE_EXECUTE_READWRITE, &prot)) return false;
-    memcpy(at, patch, sizeof(patch));
-    VirtualProtect(at, sizeof(patch), prot, &prot);
-    FlushInstructionCache(GetCurrentProcess(), at, sizeof(patch));
+    if (!VirtualProtect(at, len, PAGE_EXECUTE_READWRITE, &prot)) return false;
+    memcpy(at, patch, len);
+    VirtualProtect(at, len, prot, &prot);
+    FlushInstructionCache(GetCurrentProcess(), at, len);
     return true;
+}
+
+struct InlineSpaceActionSpec {
+    unsigned siteRva;
+    uint32_t siteKind;
+    size_t   patchLen;
+};
+
+static const InlineSpaceActionSpec kSpaceFlightPatchSpecs[2] = {
+    { SITE_SPACE_REENTRY_PATCH_RVA,       SPACE_SITE_REENTRY_TARGETED, sizeof(kSpaceReentryExpect) },
+    { SITE_SPACE_DEORBIT_ABORT_PATCH_RVA, SPACE_SITE_DEORBIT_OR_ABORT, sizeof(kSpaceDeorbitAbortExpect) },
+};
+
+static const InlineSpaceActionSpec kVehicleInlinePatchSpecs[3] = {
+    { SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA, SPACE_SITE_VEH_REVERSE_OR_TURN, sizeof(kVehReverseTurnExpect) },
+    { SITE_VEH_WIN_TRAIN_STOP_PATCH_RVA,   SPACE_SITE_TRAIN_MANUAL_STOP,   sizeof(kTrainManualStopExpect) },
+    { SITE_VEH_WIN_IGNORE_RED_PATCH_RVA,   SPACE_SITE_TRAIN_IGNORE_RED,    sizeof(kTrainIgnoreRedExpect) },
+};
+
+static bool ValidateInlineActionGroup(const BYTE* spaceRelay, bool vehicleGroup)
+{
+    if (!vehicleGroup) {
+        return ValidateSpaceActionSite(SITE_SPACE_REENTRY_PATCH_RVA, kSpaceReentryExpect,
+                                       spaceRelay, "reentry", sizeof(kSpaceReentryExpect)) &&
+               ValidateSpaceActionSite(SITE_SPACE_DEORBIT_ABORT_PATCH_RVA, kSpaceDeorbitAbortExpect,
+                                       spaceRelay, "deorbit/abort", sizeof(kSpaceDeorbitAbortExpect));
+    }
+    return ValidateSpaceActionSite(SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA, kVehReverseTurnExpect,
+                                   spaceRelay, "veh_reverse_or_turn", sizeof(kVehReverseTurnExpect)) &&
+           ValidateSpaceActionSite(SITE_VEH_WIN_TRAIN_STOP_PATCH_RVA, kTrainManualStopExpect,
+                                   spaceRelay, "train_manual_stop", sizeof(kTrainManualStopExpect)) &&
+           ValidateSpaceActionSite(SITE_VEH_WIN_IGNORE_RED_PATCH_RVA, kTrainIgnoreRedExpect,
+                                   spaceRelay, "train_ignore_red", sizeof(kTrainIgnoreRedExpect));
+}
+
+static int InstallInlineActionGroup(const BYTE* spaceRelay, bool vehicleGroup)
+{
+    if (!ValidateInlineActionGroup(spaceRelay, vehicleGroup)) return 0;
+    const InlineSpaceActionSpec* specs = vehicleGroup ? kVehicleInlinePatchSpecs : kSpaceFlightPatchSpecs;
+    const size_t count = vehicleGroup ? 3u : 2u;
+    int patched = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (WriteSpaceActionPatch(specs[i].siteRva, specs[i].siteKind, spaceRelay, specs[i].patchLen)) {
+            ++patched;
+        }
+    }
+    return patched;
 }
 
 static int InstallSpaceActionPatches(const BYTE* spaceRelay)
 {
-    if (!ValidateSpaceActionSite(SITE_SPACE_REENTRY_PATCH_RVA, kSpaceReentryExpect, spaceRelay, "reentry") ||
-        !ValidateSpaceActionSite(SITE_SPACE_DEORBIT_ABORT_PATCH_RVA, kSpaceDeorbitAbortExpect, spaceRelay, "deorbit/abort")) {
-        return 0;
-    }
-    int patched = 0;
-    if (WriteSpaceActionSite(SITE_SPACE_REENTRY_PATCH_RVA, SPACE_SITE_REENTRY_TARGETED, spaceRelay)) ++patched;
-    if (WriteSpaceActionSite(SITE_SPACE_DEORBIT_ABORT_PATCH_RVA, SPACE_SITE_DEORBIT_OR_ABORT, spaceRelay)) ++patched;
-    return patched;
+    return InstallInlineActionGroup(spaceRelay, false) + InstallInlineActionGroup(spaceRelay, true);
+}
+
+static bool InstallInlinePatchGroupForTest(BYTE* testSpaceRelay, bool vehicleGroup)
+{
+    if (!g_exeBase || !testSpaceRelay) return false;
+    EmitAbsJump14(testSpaceRelay, (void*)&H_SpaceAction);
+    const int expected = vehicleGroup ? 3 : 2;
+    return InstallInlineActionGroup(testSpaceRelay, vehicleGroup) == expected;
 }
 
 bool GameCalls_InstallSpaceActionPatchesForTest(BYTE* testSpaceRelay)
 {
-    if (!g_exeBase || !testSpaceRelay) return false;
-    EmitAbsJump14(testSpaceRelay, (void*)&H_SpaceAction);
-    return InstallSpaceActionPatches(testSpaceRelay) == 2;
+    return InstallInlinePatchGroupForTest(testSpaceRelay, false);
+}
+
+bool GameCalls_InstallVehicleInlinePatchesForTest(BYTE* testSpaceRelay)
+{
+    return InstallInlinePatchGroupForTest(testSpaceRelay, true);
 }
 
 static void EmitSiteRelay(BYTE* r, const GameCallSite& site, void* to)
@@ -2931,8 +3199,9 @@ bool GameCalls_Install()
                                         sizeof(kOfficeReorderExpect), "republicmp office_queue_reorder")) {
         Logf("republicmp  GAME CALL: office_queue_reorder hook left uninstalled");
     }
-    Logf("republicmp  GAME CALL: %d of %d window call sites relayed (%d of 2 space action sites)", on, (int)SITE_COUNT, spacePatched);
-    return on == (int)SITE_COUNT && spacePatched == 2;
+    Logf("republicmp  GAME CALL: %d of %d window call sites relayed (%d of 5 vehicle/space inline action sites)",
+         on, (int)SITE_COUNT, spacePatched);
+    return on == (int)SITE_COUNT && spacePatched == 5;
 }
 
 bool GameCalls_HasCallSiteForTest(unsigned atSiteRva, unsigned targetRoutineRva)

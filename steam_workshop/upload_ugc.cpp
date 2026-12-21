@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Up to 10 players in One-State co-op: 10-slot Gosplan waiting lobby, mid-game hot-join & reconnect (T_join barrier), host-only pause/speed control, single-peer desync isolation, and 9-peer colored 3D cursors, pings & camera cycling.",
+                "v%s (Protocol %d) - Fixed lag, desync & 0x3383C7 crash when forcing a train past a red signal: Lockstep-synced ignore-red-signal, manual train stop/start & turn-around/cableway reverse buttons, plus remote & load-time cleanup of stale vehicle/line open windows.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

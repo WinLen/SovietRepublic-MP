@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.34 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.35 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.34 (Protocol 74):[/b] [b]Up to 10 players in One-State co-op![/b] Features a 2–10 slot [b]GOSPLAN Waiting Lobby[/b] with manual & auto-start, seamless [b]Mid-Game Hot-Join & Reconnect[/b] ([i]Hot-Join: ON/OFF[/i], zero-pause background mod/DLC handshake + fast [i]T_join[/i] barrier), [b]Host-only pause & speed control[/b] in One-State mode (opening [i]Esc[/i] on a Client never stalls other players), [b]single-peer desync & timeout isolation[/b] (Host and healthy players keep playing without interruption while only the diverging client disconnects cleanly with automatic log bundle & reconnect modal), and [b]10 distinct player colors[/b] for 3D cursors, map pings, and camera cycling ([b]F6[/b]) plus sidebar peer management (camera jump, hide pings, kick). (Also includes all v1.8.28–v1.8.33 features: diagonal border orientation, 65,536-entry semaphore/road-sign/train fixes, camera-independent brush view scoping, TesmioLoader v0.3.3–v0.4.6+ compatibility & DLL mod auto-sync.)
+[b]What's new in v1.8.35 (Protocol 75):[/b] Fixed lag/desync/crash when forcing a train to pass a red signal ([i]"Ignore red signal"[/i], manual train stop/start, and vehicle/cableway turn-around buttons are now Lockstep-synced with [i]TwoStates[/i] ownership checks), and fixed the [i]SOVIET64.exe+0x3383C7[/i] crash on sold/deleted vehicles or deleted lines while inspector windows are open/loaded. (Includes full [b]v1.8.34[/b] up to 10-player One-State co-op, Gosplan lobby, mid-game Hot-Join, Host speed/pause control, single-peer desync isolation, 10 player colors/cameras [b]F6[/b], diagonal borders, semaphores/road signs, [i]C3D_FOREST[/i], and DLL mod auto-sync.)
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), [b]"One State (2–10 Players)"[/b] & [b]"Two States on One Map"[/b], [b]automatic Steam Workshop & DLL mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op mod featuring [b]1-click Ste
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] All players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.34[/b].
+[b]Important:[/b] All players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.35[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (all players).

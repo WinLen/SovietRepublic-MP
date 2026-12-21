@@ -4108,6 +4108,64 @@ static_assert(SEG_SITE_VIS_PATCH_RVA == 0x1562A3u &&
               RAIL_SEG_LENGTH_OFFSET == 0x011Cu,
               "Segment wrapper visibility patch RVA & rail spline soft-sync offsets must match SOVIET64.exe v1.2.0.9");
 
+// ---------------------------------------------------------------------------
+// Vehicle Window Inline Actions (Reverse/Turn, Train Manual Stop, Ignore Red Signal)
+// & Entity Inspector Open-Window Sanitizer Offsets (v1.2.0.9, PE 6B05A574)
+// ---------------------------------------------------------------------------
+
+#ifndef SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA
+#define SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA 0x8192CAu // 23B entry of non-space button 0x0A block 0x8192CA..0x8192E1 in 0x813A40
+#endif
+#ifndef SITE_VEH_WIN_STATION_ERR_POPUP_RVA
+#define SITE_VEH_WIN_STATION_ERR_POPUP_RVA  0x819305u // popup 0x6DE ("This operation can't be performed while vehicle is at a station.") target
+#endif
+#ifndef SITE_VEH_WIN_TRAIN_STOP_PATCH_RVA
+#define SITE_VEH_WIN_TRAIN_STOP_PATCH_RVA   0x81979Bu // 19B inline toggle in Vehicle window button 0x12
+#endif
+#ifndef SITE_VEH_WIN_IGNORE_RED_PATCH_RVA
+#define SITE_VEH_WIN_IGNORE_RED_PATCH_RVA   0x8197CBu // 19B inline toggle in Vehicle window button 0x13
+#endif
+
+#ifndef VEH_RAIL_MANUAL_STOP_OFF
+#define VEH_RAIL_MANUAL_STOP_OFF            0x05DFu   // uint8_t train manual stop/start flag toggled at 0x81979B, read at 0x6DB6BB
+#endif
+#ifndef VEH_RAIL_IGNORE_RED_SIGNAL_OFF
+#define VEH_RAIL_IGNORE_RED_SIGNAL_OFF      0x05E0u   // uint8_t train ignore-red-signal flag toggled at 0x8197CB, read at 0x6E0636, cleared at 0x6DCCDB
+#endif
+#ifndef VEH_TURN_AROUND_REQ_OFFSET
+#define VEH_TURN_AROUND_REQ_OFFSET          0x0D7Fu   // uint8_t vehicle/train change-direction request set at 0x81936D
+#endif
+#ifndef VEH_CABLEWAY_REVERSE_TIMER_OFF
+#define VEH_CABLEWAY_REVERSE_TIMER_OFF      0x1A38u   // float set to 20.0f (0x41A00000u) for cat == 6 cableway reverse at 0x8192F5
+#endif
+#ifndef BLD_CAT_ROAD_CO
+#define BLD_CAT_ROAD_CO                     0x0Fu     // 15: Road Construction Office on BUILDING::TYPE+0x368 (companion to BLD_CAT_RAIL_CO == 0x1Cu)
+#endif
+
+#ifndef WND_DIALOG_ID_OFFSET
+#define WND_DIALOG_ID_OFFSET                0x0034u   // int32_t dialog ID on WINDOW; 0 = entity inspector window
+#endif
+#ifndef WND_FOLLOW_CAM_TARGET_OFFSET
+#define WND_FOLLOW_CAM_TARGET_OFFSET        0x0270u   // uintptr_t cached/followed target ptr cleared by DestroyVehicle 0x3FFB24
+#endif
+
+static_assert(SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA == 0x8192CAu &&
+              SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA >= SITE_SPACE_REENTRY_PATCH_RVA + 22u &&
+              SITE_VEH_WIN_STATION_ERR_POPUP_RVA == 0x819305u &&
+              SITE_VEH_WIN_STATION_ERR_POPUP_RVA - (SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA + 17u) == 0x2Au &&
+              SITE_VEH_WIN_TRAIN_STOP_PATCH_RVA == 0x81979Bu &&
+              SITE_VEH_WIN_IGNORE_RED_PATCH_RVA == 0x8197CBu &&
+              SITE_VEH_WIN_TRAIN_STOP_PATCH_RVA + 19u <= SITE_VEH_WIN_IGNORE_RED_PATCH_RVA &&
+              SITE_VEH_WIN_IGNORE_RED_PATCH_RVA + 19u <= SITE_SPACE_VEH_WIN_EXIT_RVA &&
+              VEH_RAIL_MANUAL_STOP_OFF == 0x05DFu &&
+              VEH_RAIL_IGNORE_RED_SIGNAL_OFF == VEH_RAIL_MANUAL_STOP_OFF + 1u &&
+              VEH_TURN_AROUND_REQ_OFFSET == 0x0D7Fu &&
+              VEH_CABLEWAY_REVERSE_TIMER_OFF == 0x1A38u &&
+              BLD_CAT_ROAD_CO == 0x0Fu &&
+              WND_DIALOG_ID_OFFSET == WINDOW_POPUP_TYPE_OFFSET &&
+              WND_FOLLOW_CAM_TARGET_OFFSET == WND_SUB_PTR_OFFSET,
+              "Vehicle window inline action patch RVAs, rail/turn/cableway offsets, and open-window sanitizer offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 
