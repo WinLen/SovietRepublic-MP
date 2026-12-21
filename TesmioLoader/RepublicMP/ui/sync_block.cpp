@@ -585,6 +585,30 @@ static void DrawLobbySyncProgressBox(int step, int totalSteps, int percent,
     ImGui::PopStyleColor();
 }
 
+static void DrawLobbyEditableBorderRow(bool isDiag, float borderW)
+{
+    const char* orientBtn = isDiag
+        ? Tr("Граница: Диагональ (ЮЗ -> СВ)", "Border: Diagonal (SW -> NE)")
+        : Tr("Граница: По центру (Запад / Восток)", "Border: Center (West / East)");
+    if (ImGui::Button(orientBtn, ImVec2(380.0f, 26.0f))) {
+        const int nextOrient = isDiag ? COOP_BORDER_VERTICAL : COOP_BORDER_DIAGONAL;
+        TwoStates_SetBorderOrientation(nextOrient);
+        TwoStates_SaveSettings();
+    }
+
+    ImGui::SameLine();
+    char brdBtn[96];
+    _snprintf_s(brdBtn, sizeof(brdBtn), _TRUNCATE,
+                Tr("Погранзона: ±%.0f м", "Border Zone: ±%.0f m"), borderW);
+    if (ImGui::Button(brdBtn, ImVec2(250.0f, 26.0f))) {
+        float nextW = (borderW < 200.0f) ? 250.0f
+                    : (borderW < 400.0f) ? 500.0f
+                    : (borderW < 800.0f) ? 1000.0f : 100.0f;
+        TwoStates_SetBorderHalfWidth(nextW);
+        TwoStates_SaveSettings();
+    }
+}
+
 static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool fullCap, float borderW)
 {
     char modeBtn[128];
@@ -616,27 +640,7 @@ static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool full
         TwoStates_SaveSettings();
     }
 
-    const char* orientBtn = isDiag
-        ? Tr("Граница: Диагональ (ЮЗ -> СВ)", "Border: Diagonal (SW -> NE)")
-        : Tr("Граница: По центру (Запад / Восток)", "Border: Center (West / East)");
-    if (ImGui::Button(orientBtn, ImVec2(380.0f, 26.0f))) {
-        const int nextOrient = isDiag ? COOP_BORDER_VERTICAL : COOP_BORDER_DIAGONAL;
-        TwoStates_SetBorderOrientation(nextOrient);
-        TwoStates_ReapplyWaitingLobbySettings();
-        TwoStates_SaveSettings();
-    }
-
-    ImGui::SameLine();
-    char brdBtn[96];
-    _snprintf_s(brdBtn, sizeof(brdBtn), _TRUNCATE,
-                Tr("Погранзона: ±%.0f м", "Border Zone: ±%.0f m"), borderW);
-    if (ImGui::Button(brdBtn, ImVec2(250.0f, 26.0f))) {
-        float nextW = (borderW < 200.0f) ? 250.0f
-                    : (borderW < 400.0f) ? 500.0f
-                    : (borderW < 800.0f) ? 1000.0f : 100.0f;
-        TwoStates_SetBorderHalfWidth(nextW);
-        TwoStates_SaveSettings();
-    }
+    DrawLobbyEditableBorderRow(isDiag, borderW);
 }
 
 static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
@@ -646,7 +650,7 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
     const float borderW = TwoStates_GetBorderHalfWidth();
     const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
     const bool lockTreasuryRules = isReconnect || TwoStates_IsLoadedFromCoopSave();
-    const float childHeight = (!lockTreasuryRules && twoStates) ? 186.0f : 152.0f;
+    const float childHeight = twoStates ? (lockTreasuryRules ? 182.0f : 186.0f) : 152.0f;
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.08f, 0.95f));
     ImGui::BeginChild("##lobby_host_settings", ImVec2(winW - 40.0f, childHeight), true);
@@ -665,12 +669,10 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
             const char* modeDesc = isDiag
                 ? Tr("Два государства (СЗ и ЮВ)", "Two States (NW & SE)")
                 : Tr("Два государства (Запад и Восток)", "Two States (West & East)");
-            const char* orientDesc = isDiag
-                ? Tr("Диагональ ЮЗ->СВ", "Diagonal SW->NE")
-                : "X=0";
-            ImGui::Text(Tr("Режим: %s | Погранзона (%s): ±%.0f м",
-                           "Mode: %s | Border Zone (%s): ±%.0f m"),
-                        modeDesc, orientDesc, borderW);
+            ImGui::Text(Tr("Режим: %s (казна и прогресс из сохранения)",
+                           "Mode: %s (treasury & progress from save)"),
+                        modeDesc);
+            DrawLobbyEditableBorderRow(isDiag, borderW);
         } else {
             ImGui::Text(Tr("Режим: %s", "Mode: %s"),
                         Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"));

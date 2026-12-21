@@ -1887,9 +1887,10 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     fclose(f);
 
     CoopCoreMetaParseState coreState;
-    coreState.mode = (int)g_chosenMode;
-    coreState.bw   = (int)lroundf(g_borderHalfWidth);
-    coreState.expB = g_expandBorders ? 1 : 0;
+    coreState.mode         = (int)g_chosenMode;
+    coreState.bw           = (int)lroundf(g_borderHalfWidth);
+    coreState.borderOrient = g_borderOrientation;
+    coreState.expB         = g_expandBorders ? 1 : 0;
     bool haveEconCur[2] = { false, false };
     bool haveTrackerCur[2] = { false, false };
     bool haveTrackerOld[2] = { false, false };
@@ -1973,6 +1974,19 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     g_netTradeRub[1] = (double)coreState.tradeRubCents[1] / 100.0;
     g_netTradeUsd[0] = (double)coreState.tradeUsdCents[0] / 100.0;
     g_netTradeUsd[1] = (double)coreState.tradeUsdCents[1] / 100.0;
+
+    const SessionState sessSt = SaveSync_GetState();
+    const bool isJoiningClient = (sessSt == SESSION_CLIENT_JOINING || sessSt == SESSION_CLIENT_IN_GAME);
+    if (updateBudgetsAndMode && !isJoiningClient) {
+        if (g_menuBorderOrientOverride) {
+            coreState.borderOrient = g_borderOrientation;
+            g_menuBorderOrientOverride = false;
+        }
+        if (g_menuBorderWidthOverride) {
+            coreState.bw = (int)lroundf(g_borderHalfWidth);
+            g_menuBorderWidthOverride = false;
+        }
+    }
 
     if (updateBudgetsAndMode) {
         ApplyLoadedCoopBudgetsAndMode(coreState.mode, coreState.bw, coreState.borderOrient, coreState.expB,

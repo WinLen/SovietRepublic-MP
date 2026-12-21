@@ -604,6 +604,7 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
                 ? COOP_BORDER_VERTICAL
                 : COOP_BORDER_DIAGONAL;
             TwoStates_SetBorderOrientation(next);
+            TwoStates_NotePreloadBorderSettingEdited(true, false);
             TwoStates_SaveSettings();
             TwoStates_AddToast((next == COOP_BORDER_DIAGONAL)
                 ? Tr("Граница 2 гос.: по диагонали с нижнего левого угла на верхний правый",
@@ -618,6 +619,7 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             else if (cur < 800.0f) next = 1000.0f;
             else next = 150.0f;
             TwoStates_SetBorderHalfWidth(next);
+            TwoStates_NotePreloadBorderSettingEdited(false, true);
             TwoStates_SaveSettings();
         } else if (act == SACT_MAP_BORDERS) {
             TwoStates_SetExpandBorders(!TwoStates_GetExpandBorders());
@@ -1817,6 +1819,17 @@ static void DrawSidebarActiveCoopSection(BYTE* menuObj, SessionState st, float l
     }
 
     if (TwoStates_IsActive() || TwoStates_GetMode() == COOP_MODE_TWO_STATES) {
+        if (st == SESSION_HOST_LISTENING) {
+            bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+            if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
+                                  isDiag ? TrW(L"Граница: Диагональ", L"Border: Diagonal")
+                                         : TrW(L"Граница: По центру", L"Border: Center"),
+                                  "editor/mp_icon_border.png")) {
+                TwoStates_SetBorderOrientation(isDiag ? COOP_BORDER_VERTICAL : COOP_BORDER_DIAGONAL);
+                TwoStates_SaveSettings();
+            }
+            currentY += btnStep;
+        }
         bool show3D = TwoStates_GetShow3DBorder();
         if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
                               show3D ? TrW(L"3D-граница: ВКЛ [F7]", L"3D Border: ON [F7]")
@@ -2223,8 +2236,13 @@ static void InitTestbedAutoFlagsOnce(TestbedAutoState& st)
         }
         char orientEnv[32] = {};
         if (GetEnvironmentVariableA("REPUBLICMP_AUTO_BORDER_ORIENT", orientEnv, sizeof(orientEnv)) > 0) {
-            if (orientEnv[0] == '0') TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
-            else if (orientEnv[0] == '1') TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+            if (orientEnv[0] == '0') {
+                TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+                TwoStates_NotePreloadBorderSettingEdited(true, false);
+            } else if (orientEnv[0] == '1') {
+                TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+                TwoStates_NotePreloadBorderSettingEdited(true, false);
+            }
         }
         st.hostMode = true;
         st.hostPending = true;

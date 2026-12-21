@@ -457,7 +457,7 @@ static bool RunBorderOrientationSettingsAndSaveMetaSubTest()
     TEST_CHECK(TwoStates_ReadSaveMetaFromDir(diagSaveDir.string().c_str(), true));
     TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
 
-    // Legacy save without border_orientation= must reset orientation back to COOP_BORDER_VERTICAL (0)
+    // Legacy save without border_orientation= must preserve Host's active g_borderOrientation (e.g. COOP_BORDER_DIAGONAL)
     const char* kLegacyCoopIni =
         "[republicmp_coop]\r\n"
         "version=1\r\n"
@@ -475,10 +475,30 @@ static bool RunBorderOrientationSettingsAndSaveMetaSubTest()
 
     TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
     TEST_CHECK(TwoStates_ReadSaveMetaFromDir(legacySaveDir.string().c_str(), true));
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+
+    // Explicit pre-load Main Menu edit overrides a saved border_orientation/width once, then restores save metadata on subsequent load
+    std::filesystem::path vertSaveDir = baseDir / "media_soviet" / "save" / "test_border_vert_meta";
+    std::filesystem::create_directories(vertSaveDir, ec);
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+    TEST_CHECK(TwoStates_WriteSaveMetaToDir(vertSaveDir.string().c_str()));
+    TwoStates_OnSessionEnded();
+
+    TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+    TwoStates_SetBorderHalfWidth(500.0f);
+    TwoStates_NotePreloadBorderSettingEdited(true, true);
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(vertSaveDir.string().c_str(), true));
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+    TEST_CHECK_NEAR(TwoStates_GetBorderHalfWidth(), 500.0f, 1e-3);
+
+    // Second load without pre-load menu edit reads back the save's own values
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(vertSaveDir.string().c_str(), true));
     TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_VERTICAL);
+    TEST_CHECK_NEAR(TwoStates_GetBorderHalfWidth(), 250.0f, 1e-3);
 
     std::filesystem::remove_all(diagSaveDir, ec);
     std::filesystem::remove_all(legacySaveDir, ec);
+    std::filesystem::remove_all(vertSaveDir, ec);
     return true;
 }
 

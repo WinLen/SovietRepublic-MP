@@ -90,6 +90,7 @@ float TwoStates_GetBorderHalfWidth();
 void  TwoStates_SetBorderOrientation(int orient);
 int   TwoStates_GetBorderOrientation();
 float TwoStates_BorderSignedDistance(float x, float z);
+void  TwoStates_NotePreloadBorderSettingEdited(bool editedOrient, bool editedWidth);
 
 // Whether each state receives 100% of the save's starting money (true, default) or splits 50/50 (false).
 void TwoStates_SetFullStartingCapital(bool full);
