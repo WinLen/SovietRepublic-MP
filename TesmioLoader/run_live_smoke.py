@@ -639,7 +639,25 @@ def resolve_smoke_save(host_dir: Path, explicit: Optional[str], actions_enabled:
     return dirs[0].name, dirs[0]
 
 
-def prepare_ephemeral_save_copy(host_dir: Path, src_dir: Path, mode_override: Optional[int]) -> Path:
+def _upsert_coop_ini_kv(ini_path: Path, key: str, value: int) -> None:
+    if ini_path.is_file():
+        text = ini_path.read_text(encoding="utf-8", errors="replace")
+        pattern = rf"(?m)^{re.escape(key)}="
+        if re.search(pattern, text):
+            text = re.sub(rf"(?m)^{re.escape(key)}=.*$", f"{key}={value}", text)
+        else:
+            text = text.rstrip("\r\n") + f"\n{key}={value}\n"
+        ini_path.write_text(text, encoding="utf-8")
+    else:
+        ini_path.write_text(f"[coop]\n{key}={value}\n", encoding="utf-8")
+
+
+def prepare_ephemeral_save_copy(
+    host_dir: Path,
+    src_dir: Path,
+    mode_override: Optional[int],
+    border_orient_override: Optional[int] = None,
+) -> Path:
     save_coop = host_dir / "media_soviet" / "save_coop"
     dst_dir = save_coop / "_e2e_run_tmp"
     if dst_dir.exists():
@@ -648,17 +666,11 @@ def prepare_ephemeral_save_copy(host_dir: Path, src_dir: Path, mode_override: Op
     if sz_mb >= 150.0:
         print(f"[INFO] Cloning save [{src_dir.name}] ({sz_mb:.1f} MB) -> {dst_dir.name} ...", flush=True)
     shutil.copytree(src_dir, dst_dir)
+    ini_path = dst_dir / "republicmp_coop.ini"
     if mode_override is not None:
-        ini_path = dst_dir / "republicmp_coop.ini"
-        if ini_path.is_file():
-            text = ini_path.read_text(encoding="utf-8", errors="replace")
-            if re.search(r"(?m)^coop_mode=", text):
-                text = re.sub(r"(?m)^coop_mode=.*$", f"coop_mode={mode_override}", text)
-            else:
-                text = text.rstrip("\r\n") + f"\ncoop_mode={mode_override}\n"
-            ini_path.write_text(text, encoding="utf-8")
-        else:
-            ini_path.write_text(f"[coop]\ncoop_mode={mode_override}\n", encoding="utf-8")
+        _upsert_coop_ini_kv(ini_path, "coop_mode", mode_override)
+    if border_orient_override is not None:
+        _upsert_coop_ini_kv(ini_path, "border_orientation", border_orient_override)
     return dst_dir
 
 
@@ -3190,6 +3202,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Active smoke scenario profile (default: quick)")
     parser.add_argument("--mode", type=int, default=None, choices=(0, 1),
                         help="Override co-op mode in ephemeral save & REPUBLICMP_AUTO_MODE (0=OneState, 1=TwoStates)")
+    parser.add_argument("--border-orient", type=int, default=None, choices=(0, 1),
+                        help="Override border orientation in ephemeral save & REPUBLICMP_AUTO_BORDER_ORIENT (0=Vertical X=0, 1=Diagonal X=Z)")
     parser.add_argument("--pack-mode", type=int, default=None, choices=(0, 1, 2),
                         help="Transiently override ModSync pack mode via REPUBLICMP_AUTO_PACK_MODE (0=HostMods, 1=SaveOnly, 2=VanillaOnly)")
     parser.add_argument("--no-ephemeral-copy", action="store_true",
@@ -4551,6 +4565,27 @@ def _self_test_dual_testbed_workshop_bridge() -> None:
         assert cfg.is_file()
 
 
+def _self_test_border_orient_override() -> None:
+    args = build_parser().parse_args(["--mode", "1", "--border-orient", "1"])
+    assert args.mode == 1 and args.border_orient == 1
+    with tempfile.TemporaryDirectory() as tmpd:
+        root = Path(tmpd)
+        host_dir = root / "host"
+        src_save = root / "src_save"
+        src_save.mkdir(parents=True)
+        (src_save / "republicmp_coop.ini").write_text("[republicmp_coop]\ncoop_mode=0\n", encoding="utf-8")
+        dst = prepare_ephemeral_save_copy(host_dir, src_save, 1, 1)
+        ini_text = (dst / "republicmp_coop.ini").read_text(encoding="utf-8")
+        assert "coop_mode=1" in ini_text and "border_orientation=1" in ini_text, ini_text
+
+        (src_save / "republicmp_coop.ini").write_text(
+            "[republicmp_coop]\ncoop_mode=1\nborder_orientation=1\n", encoding="utf-8"
+        )
+        dst2 = prepare_ephemeral_save_copy(host_dir, src_save, None, 0)
+        ini_text2 = (dst2 / "republicmp_coop.ini").read_text(encoding="utf-8")
+        assert "border_orientation=0" in ini_text2 and "border_orientation=1" not in ini_text2, ini_text2
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -4564,6 +4599,7 @@ def run_self_test() -> int:
         _self_test_dll_plugin_sync_probe()
         _self_test_frontline_e2e()
         _self_test_dual_testbed_workshop_bridge()
+        _self_test_border_orient_override()
     print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash, minimized, save-filter & shutdown gate checks PASSED.", flush=True)
     return 0
 
@@ -4621,13 +4657,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     src_save_name, src_save_dir = resolve_smoke_save(host_dir, args.save, actions_enabled)
     ephemeral_dir: Optional[Path] = None
     launch_save_name = src_save_name
-    if (actions_enabled or args.mode is not None or args.save) and not args.no_ephemeral_copy:
-        ephemeral_dir = prepare_ephemeral_save_copy(host_dir, src_save_dir, args.mode)
+    if (actions_enabled or args.mode is not None or args.border_orient is not None or args.save) and not args.no_ephemeral_copy:
+        ephemeral_dir = prepare_ephemeral_save_copy(host_dir, src_save_dir, args.mode, args.border_orient)
         launch_save_name = ephemeral_dir.name
     csv_path = resolve_csv_path(repo_root, args.report_csv, actions_enabled, args.ticks)
     print(
         f"[INFO] Selected save: [{src_save_name}] (launch={launch_save_name}) | Profile={args.profile} | "
-        f"Mode={args.mode if args.mode is not None else 'save'} | Seed={effective_seed} | "
+        f"Mode={args.mode if args.mode is not None else 'save'} | "
+        f"BorderOrient={args.border_orient if args.border_orient is not None else 'save'} | Seed={effective_seed} | "
         f"Poison={int(args.poison)} | RealInput={int(args.real_input)} | FgUI={int(args.foreground_ui)} | "
         f"Minimize={int(minimize_windows)} | "
         f"LAN={int(args.lan_discovery)} | ReconnectAt={args.reconnect_at} | "
@@ -4686,6 +4723,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     if args.mode is not None:
         host_env["REPUBLICMP_AUTO_MODE"] = str(args.mode)
+    if args.border_orient is not None:
+        host_env["REPUBLICMP_AUTO_BORDER_ORIENT"] = str(args.border_orient)
     if args.pack_mode is not None:
         host_env["REPUBLICMP_AUTO_PACK_MODE"] = str(args.pack_mode)
         client_env["REPUBLICMP_AUTO_PACK_MODE"] = str(args.pack_mode)

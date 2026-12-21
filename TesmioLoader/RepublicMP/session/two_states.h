@@ -176,6 +176,7 @@ bool TwoStates_GetCameraPos(float* outX, float* outY, float* outZ);
 bool TwoStates_GetCameraLookAt(float* outX, float* outY, float* outZ);
 bool TwoStates_GetCameraView(float pos[3], float lookAt[3]);
 bool TwoStates_ApplyCameraView(const float pos[3], const float lookAt[3]);
+void TwoStates_ComputeInitialFramingFallback(bool isHost, bool isTwoStates, float outPos[3], float outLook[3]);
 void TwoStates_ApplyInitialFraming(bool isHost, bool isTwoStates, float outPos[3] = nullptr, float outLook[3] = nullptr);
 void TwoStates_CapturePreResyncCamera();
 bool TwoStates_HasCapturedResyncCamera();

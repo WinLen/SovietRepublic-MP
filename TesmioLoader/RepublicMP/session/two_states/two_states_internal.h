@@ -455,8 +455,6 @@ void TwoStates_ClearPendingCameraRestore();
 void TwoStates_SchedulePendingCameraRestore(int kind, const float pos[3], const float look[3],
                                             bool needsInitialFraming, bool framingIsHost,
                                             bool framingTwoStates, bool alreadyAppliedFirstFrame);
-void TwoStates_ComputeInitialFramingFallback(bool isHost, bool isTwoStates,
-                                             float outPos[3], float outLook[3]);
 bool TwoStates_ConsumePreResyncCamera(float outPos[3], float outLook[3]);
 void TwoStates_ClearPreResyncCamera();
 

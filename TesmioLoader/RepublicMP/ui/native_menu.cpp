@@ -2221,6 +2221,11 @@ static void InitTestbedAutoFlagsOnce(TestbedAutoState& st)
             if (modeEnv[0] == '0') TwoStates_SetMode(COOP_MODE_ONE_STATE);
             else if (modeEnv[0] == '1') TwoStates_SetMode(COOP_MODE_TWO_STATES);
         }
+        char orientEnv[32] = {};
+        if (GetEnvironmentVariableA("REPUBLICMP_AUTO_BORDER_ORIENT", orientEnv, sizeof(orientEnv)) > 0) {
+            if (orientEnv[0] == '0') TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+            else if (orientEnv[0] == '1') TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+        }
         st.hostMode = true;
         st.hostPending = true;
         st.unpausePending = true;
