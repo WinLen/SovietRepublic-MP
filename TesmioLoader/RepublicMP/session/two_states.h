@@ -21,6 +21,11 @@ enum CoopStateMode {
     COOP_MODE_TWO_STATES = 1,
 };
 
+enum TwoStatesBorderOrientation {
+    COOP_BORDER_VERTICAL = 0, // Center vertical border X = 0 (West X < 0 vs East X > 0)
+    COOP_BORDER_DIAGONAL = 1, // Bottom-left (-X,-Z) to top-right (+X,+Z) diagonal X = Z
+};
+
 enum LsLoanOp {
     LOAN_OP_BORROW        = 1,
     LOAN_OP_REPAY_PARTIAL = 2,
@@ -81,6 +86,11 @@ bool TwoStates_IsActive(); // true while a session (or local test) has COOP_MODE
 void TwoStates_SetBorderHalfWidth(float meters);
 float TwoStates_GetBorderHalfWidth();
 
+// Border orientation: 0 = center vertical (X = 0), 1 = diagonal SW-NE (X = Z).
+void  TwoStates_SetBorderOrientation(int orient);
+int   TwoStates_GetBorderOrientation();
+float TwoStates_BorderSignedDistance(float x, float z);
+
 // Whether each state receives 100% of the save's starting money (true, default) or splits 50/50 (false).
 void TwoStates_SetFullStartingCapital(bool full);
 bool TwoStates_GetFullStartingCapital();
@@ -95,7 +105,8 @@ void TwoStates_PrepareHostSave(bool isResync, double* outRub, double* outUsd);
 void TwoStates_ReapplyWaitingLobbySettings();
 bool TwoStates_IsLoadedFromCoopSave();
 void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, bool expandBorders,
-                               const double stateRub[2], const double stateUsd[2]);
+                               const double stateRub[2], const double stateUsd[2],
+                               int borderOrientation = -1);
 void TwoStates_OnWorldLoaded();
 void TwoStates_OnSessionEnded();
 bool TwoStates_ShouldApplyLiveWorldOnJoin(bool hasExeBase, bool beforeLoadPrepared,

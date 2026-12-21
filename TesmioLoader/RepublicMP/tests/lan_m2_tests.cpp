@@ -43,8 +43,11 @@ struct M2LoopbackEnvGuard {
     bool hadSettingsIni = false;
     std::string prevSettingsIniBytes;
     int prevLang = MP_LANG_RU;
+    int prevBorderOrient = COOP_BORDER_VERTICAL;
 
-    M2LoopbackEnvGuard() : prevLang(Lang_Get())
+    M2LoopbackEnvGuard()
+        : prevLang(Lang_Get())
+        , prevBorderOrient(TwoStates_GetBorderOrientation())
     {
         LanDiscovery_SetLoopbackOnlyForTest(true);
         Network_SetLoopbackOnlyForTest(true);
@@ -92,6 +95,7 @@ struct M2LoopbackEnvGuard {
         ModSync_TickMainThread();
         ModSync_CancelDownloadModal();
         TwoStates_ClearToastsForTest();
+        TwoStates_SetBorderOrientation(prevBorderOrient);
         Lang_Set(prevLang);
 
         std::error_code ec;
@@ -1024,6 +1028,47 @@ static bool SubTest_M2_F8_SessionLifecycleAndIdentity(M2LoopbackEnvGuard& guard)
         NetworkCloseSocket(sH);
         NetworkCloseSocket(sC);
         TEST_CHECK(hostHelloOk && cliHelloOk);
+
+        // Verify SessionHello propagates Two-States borderOrientation (COOP_BORDER_DIAGONAL) from Host to Client
+        const int prevMode = TwoStates_GetMode();
+        const float prevHalf = TwoStates_GetBorderHalfWidth();
+        const int prevOrient = TwoStates_GetBorderOrientation();
+        TwoStates_SetMode(COOP_MODE_TWO_STATES);
+        TwoStates_SetBorderHalfWidth(400.0f);
+        TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+
+        SOCKET sH2 = INVALID_SOCKET, sC2 = INVALID_SOCKET;
+        TEST_CHECK(CreateLoopbackTcpPair(&sH2, &sC2));
+        bool hostDiagOk = false;
+        int hostSeenCliOrient = -1;
+        int cliSeenHostOrient = -1;
+        int cliSeenHostMode = -1;
+        float cliSeenHostHalf = 0.0f;
+        std::thread hThr2([&]() {
+            hostDiagOk = SaveSync_ExchangeHelloWithBorderOrientForTest(
+                (uintptr_t)sH2, true, &hostSeenCliOrient, nullptr, nullptr, hWhy, sizeof(hWhy));
+        });
+        const bool cliDiagOk = SaveSync_ExchangeHelloWithBorderOrientForTest(
+            (uintptr_t)sC2, false, &cliSeenHostOrient, &cliSeenHostMode, &cliSeenHostHalf, cWhy, sizeof(cWhy));
+        hThr2.join();
+        NetworkCloseSocket(sH2);
+        NetworkCloseSocket(sC2);
+
+        TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+        const double joinRub[2] = { 500000.0, 500000.0 };
+        const double joinUsd[2] = { 100000.0, 100000.0 };
+        TwoStates_OnSessionJoined(false, cliSeenHostMode, cliSeenHostHalf, false, joinRub, joinUsd, cliSeenHostOrient);
+        const int appliedOrient = TwoStates_GetBorderOrientation();
+        TwoStates_OnSessionEnded();
+        TwoStates_SetMode(prevMode);
+        TwoStates_SetBorderHalfWidth(prevHalf);
+        TwoStates_SetBorderOrientation(prevOrient);
+
+        TEST_CHECK(hostDiagOk && cliDiagOk);
+        TEST_CHECK(cliSeenHostOrient == COOP_BORDER_DIAGONAL);
+        TEST_CHECK(cliSeenHostMode == COOP_MODE_TWO_STATES);
+        TEST_CHECK(fabsf(cliSeenHostHalf - 400.0f) < 1e-3f);
+        TEST_CHECK(appliedOrient == COOP_BORDER_DIAGONAL);
     }
 
     // SaveSync_FormatDisplayTarget (no double-port or :5556 on steam:)

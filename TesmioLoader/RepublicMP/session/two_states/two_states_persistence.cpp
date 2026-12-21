@@ -253,6 +253,9 @@ void TwoStates_LoadSettings()
     int bw = GetPrivateProfileIntA("coop", "border_half_width_m", (int)lroundf(g_borderHalfWidth), ini.c_str());
     if (bw >= 50 && bw <= 2000) TwoStates_SetBorderHalfWidth((float)bw);
 
+    int bo = GetPrivateProfileIntA("coop", "border_orientation", g_borderOrientation, ini.c_str());
+    TwoStates_SetBorderOrientation(bo);
+
     int expB = GetPrivateProfileIntA("coop", "expand_borders", g_expandBorders ? 1 : 0, ini.c_str());
     g_expandBorders = (expB != 0);
 
@@ -283,8 +286,8 @@ void TwoStates_LoadSettings()
 
     ModSync_LoadSettingsFromIni(ini.c_str());
 
-    Logf("republicmp  SETTINGS: loaded from [%s] (mode=%d, fullCap=%d, border=%dm, expand=%d, show3d=%d, showMini=%d, dlc=%d, sendLogs=%d, uploadCrash=%d, addr='%s')",
-         ini.c_str(), (int)g_chosenMode, g_fullStartingCapital ? 1 : 0, (int)g_borderHalfWidth,
+    Logf("republicmp  SETTINGS: loaded from [%s] (mode=%d, fullCap=%d, border=%dm, borderOrient=%d, expand=%d, show3d=%d, showMini=%d, dlc=%d, sendLogs=%d, uploadCrash=%d, addr='%s')",
+         ini.c_str(), (int)g_chosenMode, g_fullStartingCapital ? 1 : 0, (int)g_borderHalfWidth, g_borderOrientation,
          g_expandBorders ? 1 : 0, g_show3DBorder ? 1 : 0, g_showMinimapBorders ? 1 : 0,
          SaveSync_GetDlcCheck() ? 1 : 0, g_sendClientLogs ? 1 : 0, g_uploadCrashReports ? 1 : 0, g_savedJoinAddress);
 }
@@ -302,6 +305,9 @@ void TwoStates_SaveSettings()
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", (int)lroundf(g_borderHalfWidth));
     WritePrivateProfileStringA("coop", "border_half_width_m", buf, ini.c_str());
 
+    WritePrivateProfileStringA("coop", "border_orientation",
+                               (g_borderOrientation == COOP_BORDER_DIAGONAL) ? "1" : "0", ini.c_str());
+
     WritePrivateProfileStringA("coop", "expand_borders", g_expandBorders ? "1" : "0", ini.c_str());
     WritePrivateProfileStringA("coop", "show_3d_border", g_show3DBorder ? "1" : "0", ini.c_str());
     WritePrivateProfileStringA("coop", "show_minimap_borders", g_showMinimapBorders ? "1" : "0", ini.c_str());
@@ -313,6 +319,10 @@ void TwoStates_SaveSettings()
         WritePrivateProfileStringA("coop", "last_join_address", g_savedJoinAddress, ini.c_str());
     }
     ModSync_SaveSettingsToIni(ini.c_str());
+    DiagLog_Printf("SETTINGS", "Saved settings to [%s] (mode=%d, fullCap=%d, border=%dm, borderOrient=%d, expand=%d, show3d=%d, showMini=%d, dlc=%d)",
+                   ini.c_str(), (int)g_chosenMode, g_fullStartingCapital ? 1 : 0, (int)lroundf(g_borderHalfWidth),
+                   g_borderOrientation, g_expandBorders ? 1 : 0, g_show3DBorder ? 1 : 0,
+                   g_showMinimapBorders ? 1 : 0, SaveSync_GetDlcCheck() ? 1 : 0);
 }
 
 const char* TwoStates_GetSavedJoinAddress()
@@ -1189,6 +1199,7 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
     out << "version=1\r\n";
     out << "coop_mode=" << mode << "\r\n";
     out << "border_half_width_m=" << (int)lroundf(g_borderHalfWidth) << "\r\n";
+    out << "border_orientation=" << g_borderOrientation << "\r\n";
     out << "expand_borders=" << (g_expandBorders ? 1 : 0) << "\r\n";
     out << "state1_rub_cents=" << (long long)llround(rub0 * 100.0) << "\r\n";
     out << "state2_rub_cents=" << (long long)llround(rub1 * 100.0) << "\r\n";
@@ -1716,6 +1727,7 @@ static bool ParseCoopMetaAchievementsKey(const std::string& key, const std::stri
 struct CoopCoreMetaParseState {
     int       mode = COOP_MODE_ONE_STATE;
     int       bw = 250;
+    int       borderOrient = COOP_BORDER_VERTICAL;
     int       expB = 0;
     long long rubCents[2] = { 0, 0 };
     long long usdCents[2] = { 0, 0 };
@@ -1730,6 +1742,7 @@ static bool ParseCoopMetaCoreKey(const std::string& key, const std::string& val,
 {
     if (key == "coop_mode")              { st.mode = atoi(val.c_str()); return true; }
     if (key == "border_half_width_m")    { st.bw = atoi(val.c_str()); return true; }
+    if (key == "border_orientation")     { st.borderOrient = atoi(val.c_str()); return true; }
     if (key == "expand_borders")         { st.expB = atoi(val.c_str()); return true; }
     if (key == "state1_rub_cents")       { st.rubCents[0] = _strtoi64(val.c_str(), nullptr, 10); st.haveRub = true; return true; }
     if (key == "state2_rub_cents")       { st.rubCents[1] = _strtoi64(val.c_str(), nullptr, 10); st.haveRub = true; return true; }
@@ -1815,12 +1828,14 @@ static void LoadOptionalBinaryResearchTrees(const char* fullSaveDir, bool* outLo
     }
 }
 
-static void ApplyLoadedCoopBudgetsAndMode(int mode, int bw, int expB, bool haveRub, bool haveUsd,
+static void ApplyLoadedCoopBudgetsAndMode(int mode, int bw, int borderOrient, int expB,
+                                          bool haveRub, bool haveUsd,
                                           const long long rubCents[2], const long long usdCents[2])
 {
     g_chosenMode = (mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE;
     g_sessionMode = g_chosenMode;
     if (bw >= 50 && bw <= 2000) TwoStates_SetBorderHalfWidth((float)bw);
+    TwoStates_SetBorderOrientation(borderOrient);
     g_expandBorders = (expB != 0);
     if (haveRub) {
         g_stateRub[0] = (double)rubCents[0] / 100.0;
@@ -1960,7 +1975,7 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     g_netTradeUsd[1] = (double)coreState.tradeUsdCents[1] / 100.0;
 
     if (updateBudgetsAndMode) {
-        ApplyLoadedCoopBudgetsAndMode(coreState.mode, coreState.bw, coreState.expB,
+        ApplyLoadedCoopBudgetsAndMode(coreState.mode, coreState.bw, coreState.borderOrient, coreState.expB,
                                       coreState.haveRub, coreState.haveUsd,
                                       coreState.rubCents, coreState.usdCents);
     }

@@ -473,6 +473,22 @@ static bool IsFlatDryTerrainAt(float x, float z, float* outY)
     return true;
 }
 
+static void GetSmokeBorderBasis(float* outTx, float* outTz, float* outNx, float* outNz)
+{
+    if (TwoStates_IsActive() && TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL) {
+        constexpr float kInvSqrt2 = 0.70710678f;
+        *outTx = kInvSqrt2;
+        *outTz = kInvSqrt2;
+        *outNx = kInvSqrt2;
+        *outNz = -kInvSqrt2;
+    } else {
+        *outTx = 0.0f;
+        *outTz = 1.0f;
+        *outNx = 1.0f;
+        *outNz = 0.0f;
+    }
+}
+
 static bool IsCandidateBuildPosValid(float x, float y, float z, int stateOwner, bool inBorderZone, float minClearance)
 {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return false;
@@ -481,8 +497,11 @@ static bool IsCandidateBuildPosValid(float x, float y, float z, int stateOwner, 
         const int zone = TwoStates_GetZoneAt(x, z);
         if (inBorderZone) {
             if (zone != 0) return false;
+            float tx = 0.0f, tz = 1.0f, nx = 1.0f, nz = 0.0f;
+            GetSmokeBorderBasis(&tx, &tz, &nx, &nz);
             if (TwoStates_GetBorderHalfWidth() > 30.0f &&
-                (TwoStates_GetZoneAt(x - 20.0f, z) != 0 || TwoStates_GetZoneAt(x + 20.0f, z) != 0)) {
+                (TwoStates_GetZoneAt(x - 20.0f * nx, z - 20.0f * nz) != 0 ||
+                 TwoStates_GetZoneAt(x + 20.0f * nx, z + 20.0f * nz) != 0)) {
                 return false;
             }
         } else {
@@ -531,6 +550,8 @@ static void TryAppendBuildCandidate(float cx, float cy, float cz, int stateOwner
 
 static bool FindAnchorInTerritory(int stateOwner, bool inBorderZone, float outAnchor[3], float outPerp[3])
 {
+    float tx = 0.0f, tz = 1.0f, nx = 1.0f, nz = 0.0f;
+    GetSmokeBorderBasis(&tx, &tz, &nx, &nz);
     RoadSyncRoadLink dummy = {};
     if (RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_ROAD, stateOwner, inBorderZone,
                                         &dummy, outAnchor, outPerp, nullptr, nullptr)) {
@@ -539,10 +560,12 @@ static bool FindAnchorInTerritory(int stateOwner, bool inBorderZone, float outAn
     if (RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_ROAD, 0, false,
                                         &dummy, outAnchor, outPerp, nullptr, nullptr)) {
         if (inBorderZone) {
-            outAnchor[0] = 0.0f;
-            outPerp[0] = 0.0f;
+            const float s = outAnchor[0] * tx + outAnchor[2] * tz;
+            outAnchor[0] = s * tx;
+            outAnchor[2] = s * tz;
+            outPerp[0] = tx;
             outPerp[1] = 0.0f;
-            outPerp[2] = 1.0f;
+            outPerp[2] = tz;
             return true;
         }
     }
@@ -558,9 +581,9 @@ static bool FindAnchorInTerritory(int stateOwner, bool inBorderZone, float outAn
             }
             if (!TwoStates_IsActive() || TwoStates_GetZoneAt(pos[0], pos[2]) == (inBorderZone ? 0 : stateOwner)) {
                 memcpy(outAnchor, pos, sizeof(pos));
-                outPerp[0] = 1.0f;
+                outPerp[0] = nx;
                 outPerp[1] = 0.0f;
-                outPerp[2] = 0.0f;
+                outPerp[2] = nz;
                 return true;
             }
         }
@@ -572,8 +595,10 @@ int SmokeProbe_FindClearBuildSites(int stateOwner, bool inBorderZone, float minC
                                    float outSites[][3], float outDir[3], int maxSites)
 {
     if (!s_probeExeBase || !outSites || maxSites <= 0) return 0;
+    float tx = 0.0f, tz = 1.0f, nx = 1.0f, nz = 0.0f;
+    GetSmokeBorderBasis(&tx, &tz, &nx, &nz);
     float anchor[3] = {};
-    float perp[3] = { 1.0f, 0.0f, 0.0f };
+    float perp[3] = { nx, 0.0f, nz };
     float probeY = 0.0f;
     const bool hasTerrainSampler = TwoStates_SampleTerrainHeight(0.0f, 0.0f, &probeY);
     const bool hasAnchor = FindAnchorInTerritory(stateOwner, inBorderZone, anchor, perp);
@@ -597,22 +622,24 @@ int SmokeProbe_FindClearBuildSites(int stateOwner, bool inBorderZone, float minC
     }
 
     if (found < maxSites && hasTerrainSampler) {
-        static const float kBorderXs[] = { 0.0f, -90.0f, 90.0f, -150.0f, 150.0f };
-        static const float kWestXs[] = { -900.0f, -1300.0f, -1800.0f, -2400.0f, -3200.0f, -600.0f };
-        static const float kEastXs[] = { 900.0f, 1300.0f, 1800.0f, 2400.0f, 3200.0f, 600.0f };
-        static const float kBorderZs[] = { 0.0f, 400.0f, -400.0f, 900.0f, -900.0f, 1500.0f, -1500.0f, 2200.0f, -2200.0f, 3000.0f, -3000.0f };
-        static const float kSideZs[] = { 0.0f, 400.0f, -400.0f, 900.0f, -900.0f, 1600.0f, -1600.0f, 2400.0f, -2400.0f };
-        const float* xs = inBorderZone ? kBorderXs : ((stateOwner == 1) ? kWestXs : kEastXs);
-        const size_t xCount = inBorderZone
-            ? (sizeof(kBorderXs) / sizeof(kBorderXs[0]))
-            : (sizeof(kWestXs) / sizeof(kWestXs[0]));
-        const float* zs = inBorderZone ? kBorderZs : kSideZs;
-        const size_t zCount = inBorderZone
-            ? (sizeof(kBorderZs) / sizeof(kBorderZs[0]))
-            : (sizeof(kSideZs) / sizeof(kSideZs[0]));
-        for (size_t zi = 0; zi < zCount && found < maxSites; ++zi) {
-            for (size_t xi = 0; xi < xCount && found < maxSites; ++xi) {
-                TryAppendBuildCandidate(xs[xi], 20.0f, zs[zi], stateOwner, inBorderZone,
+        static const float kBorderNs[] = { 0.0f, -90.0f, 90.0f, -150.0f, 150.0f };
+        static const float kState1Ns[] = { -900.0f, -1300.0f, -1800.0f, -2400.0f, -3200.0f, -600.0f };
+        static const float kState2Ns[] = { 900.0f, 1300.0f, 1800.0f, 2400.0f, 3200.0f, 600.0f };
+        static const float kBorderTs[] = { 0.0f, 400.0f, -400.0f, 900.0f, -900.0f, 1500.0f, -1500.0f, 2200.0f, -2200.0f, 3000.0f, -3000.0f };
+        static const float kSideTs[] = { 0.0f, 400.0f, -400.0f, 900.0f, -900.0f, 1600.0f, -1600.0f, 2400.0f, -2400.0f };
+        const float* ns = inBorderZone ? kBorderNs : ((stateOwner == 1) ? kState1Ns : kState2Ns);
+        const size_t nCount = inBorderZone
+            ? (sizeof(kBorderNs) / sizeof(kBorderNs[0]))
+            : (sizeof(kState1Ns) / sizeof(kState1Ns[0]));
+        const float* ts = inBorderZone ? kBorderTs : kSideTs;
+        const size_t tCount = inBorderZone
+            ? (sizeof(kBorderTs) / sizeof(kBorderTs[0]))
+            : (sizeof(kSideTs) / sizeof(kSideTs[0]));
+        for (size_t ti = 0; ti < tCount && found < maxSites; ++ti) {
+            for (size_t ni = 0; ni < nCount && found < maxSites; ++ni) {
+                const float cx = ns[ni] * nx + ts[ti] * tx;
+                const float cz = ns[ni] * nz + ts[ti] * tz;
+                TryAppendBuildCandidate(cx, 20.0f, cz, stateOwner, inBorderZone,
                                         minClearance, true, outSites, &found, maxSites);
             }
         }

@@ -5690,12 +5690,13 @@ static bool ReadSmokeSegmentRecord(__int64 seg, int minPoints, int stateOwner, b
         const float dz = mid[2] - nearPos[2];
         if ((dx * dx + dz * dz) > (maxDistXZ * maxDistXZ)) return false;
     } else if (twoStatesActive) {
+        const float signedDist = TwoStates_BorderSignedDistance(mid[0], mid[2]);
         if (inBorderZone) {
-            if (fabsf(mid[0]) >= (borderHalf > 60.0f ? borderHalf - 30.0f : 40.0f)) return false;
+            if (fabsf(signedDist) >= (borderHalf > 60.0f ? borderHalf - 30.0f : 40.0f)) return false;
         } else if (stateOwner == 1) {
-            if (mid[0] >= -(borderHalf + 80.0f)) return false;
+            if (signedDist >= -(borderHalf + 80.0f)) return false;
         } else if (stateOwner == 2) {
-            if (mid[0] <= (borderHalf + 80.0f)) return false;
+            if (signedDist <= (borderHalf + 80.0f)) return false;
         }
     }
 

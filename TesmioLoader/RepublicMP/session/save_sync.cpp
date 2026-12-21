@@ -401,6 +401,7 @@ struct SessionHello {
     int twoStatesMode; // 0 = COOP_MODE_ONE_STATE, 1 = COOP_MODE_TWO_STATES
     int expandBorders; // 1 = unlock 2km map border buffer
     float borderHalfWidth;
+    int borderOrientation; // 0 = COOP_BORDER_VERTICAL (X=0), 1 = COOP_BORDER_DIAGONAL (X=Z)
     double stateRub[2];
     double stateUsd[2];
 };
@@ -451,6 +452,7 @@ static void MakeHello(SessionHello* h)
     h->twoStatesMode = TwoStates_GetMode();
     h->expandBorders = TwoStates_GetExpandBorders() ? 1 : 0;
     h->borderHalfWidth = TwoStates_GetBorderHalfWidth();
+    h->borderOrientation = TwoStates_GetBorderOrientation();
 }
 
 // Compares the peer's hello with ours; fills why on a mismatch.
@@ -2292,7 +2294,7 @@ static bool HostLoadSharedWorld(SOCKET sock, const SessionHello& mine, const cha
         return false;
     }
     TwoStates_OnSessionJoined(true, mine.twoStatesMode, mine.borderHalfWidth, mine.expandBorders != 0,
-                              mine.stateRub, mine.stateUsd);
+                              mine.stateRub, mine.stateUsd, mine.borderOrientation);
     if (rejoin) {
         TwoStates_CapturePreResyncCamera();
     }
@@ -3389,7 +3391,7 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionHello& theirs, c
             return false;
         }
         TwoStates_OnSessionJoined(false, theirs.twoStatesMode, theirs.borderHalfWidth, theirs.expandBorders != 0,
-                                  theirs.stateRub, theirs.stateUsd);
+                                  theirs.stateRub, theirs.stateUsd, theirs.borderOrientation);
     }
     WorldLoadHeartbeatCtx clientHbCtx = {};
     clientHbCtx.sock = sock;
@@ -3776,7 +3778,7 @@ void SaveSync_StartHost()
     double initRub[2] = {}, initUsd[2] = {};
     TwoStates_PrepareHostSave(false, initRub, initUsd);
     TwoStates_OnSessionJoined(true, TwoStates_GetMode(), TwoStates_GetBorderHalfWidth(), TwoStates_GetExpandBorders(),
-                              initRub, initUsd);
+                              initRub, initUsd, TwoStates_GetBorderOrientation());
     JoinAndCloseSessionThread(0);
     HANDLE hThread = CreateThread(nullptr, 0, HostSessionThread, nullptr, 0, nullptr);
     if (hThread) {
@@ -4360,6 +4362,33 @@ bool SaveSync_ExchangeHelloOverSocketForTest(uintptr_t sockHandle, bool isHost, 
     return SaveSync_ExchangeCustomHelloOverSocketForTest(
         sockHandle, isHost, "RPMPSES", REPUBLICMP_PROTOCOL, REPUBLICMP_VERSION,
         SaveSync_GetLocalDllCrc(), whyOut, whyCap);
+}
+
+bool SaveSync_ExchangeHelloWithBorderOrientForTest(uintptr_t sockHandle, bool isHost,
+                                                   int* outPeerBorderOrient, int* outPeerMode,
+                                                   float* outPeerBorderHalfWidth,
+                                                   char* whyOut, size_t whyCap)
+{
+    if (whyOut && whyCap > 0) whyOut[0] = '\0';
+    const SOCKET sock = (SOCKET)sockHandle;
+    SessionHello mine = {};
+    MakeHello(&mine);
+    SessionHello theirs = {};
+    if (isHost) {
+        if (!NetworkRecvExact(sock, &theirs, sizeof(theirs))) return false;
+        if (!NetworkSendExact(sock, &mine, sizeof(mine))) return false;
+    } else {
+        if (!NetworkSendExact(sock, &mine, sizeof(mine))) return false;
+        if (!NetworkRecvExact(sock, &theirs, sizeof(theirs))) return false;
+    }
+    char localWhy[256] = {};
+    bool ok = HelloMatches(theirs, localWhy, sizeof(localWhy));
+    if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, localWhy, _TRUNCATE);
+    if (!ok) return false;
+    if (outPeerBorderOrient) *outPeerBorderOrient = theirs.borderOrientation;
+    if (outPeerMode) *outPeerMode = theirs.twoStatesMode;
+    if (outPeerBorderHalfWidth) *outPeerBorderHalfWidth = theirs.borderHalfWidth;
+    return true;
 }
 
 bool SaveSync_ExchangeHandshakeOverSocketForTest(uintptr_t sockHandle, bool isHost,

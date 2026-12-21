@@ -113,6 +113,10 @@ extern int VehicleSoftSync_ComputeImmediateBatchesPerTickForTest(unsigned totalB
 extern unsigned VehicleSoftSync_ComputeBldHealSampleCapForTest(unsigned totalBld);
 extern void Purchase_RegisterSpawnedVehicleOwnerForTest(const BYTE* veh);
 extern int Purchase_ResolveDepotOwnerForTest(int depotId, float x, float z);
+extern bool SaveSync_ExchangeHelloWithBorderOrientForTest(uintptr_t sockHandle, bool isHost,
+                                                          int* outPeerBorderOrient, int* outPeerMode,
+                                                          float* outPeerBorderHalfWidth,
+                                                          char* whyOut, size_t whyCap);
 
 // ---------------------------------------------------------------------------
 // Minimal Test Framework Globals & Macros

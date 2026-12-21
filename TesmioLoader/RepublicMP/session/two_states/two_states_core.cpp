@@ -24,6 +24,7 @@ volatile int g_sessionMode = COOP_MODE_ONE_STATE;
 volatile bool g_inSession = false;
 volatile bool g_isHost = true;
 float g_borderHalfWidth = 250.0f; // [-250m .. +250m] = 500m shared border zone
+int g_borderOrientation = COOP_BORDER_VERTICAL;
 bool g_fullStartingCapital = true;
 volatile bool g_expandBorders = false; // default: standard 20x20 km map with borders (16x16 km playable zone)
 
@@ -256,7 +257,7 @@ static void InsertStructureVecIntoCache(BldPtrOwnerSlot* slots, size_t mask,
         if (!bld || !IsPointerLikeX64((uintptr_t)bld)) continue;
         float x = *(const float*)(bld + OBJ_POS_OFFSET);
         float z = *(const float*)(bld + OBJ_POS_OFFSET + 8);
-        int owner = (x < 0.0f) ? 1 : 2;
+        int owner = (TwoStates_BorderSignedDistance(x, z) < 0.0f) ? 1 : 2;
         if (hasMap) {
             int posKey = TwoStates_BuildingPosKey(x, z);
             if (posKey > 0) {
@@ -521,7 +522,8 @@ static int ResolveVehPtrOwnerRawImpl(const BYTE* veh, const BldPtrOwnerSlot* slo
         }
     }
     const float vx = *(const float*)(veh + VEH_POS_OFFSET);
-    return (vx < 0.0f) ? 1 : 2;
+    const float vz = *(const float*)(veh + VEH_POS_OFFSET + 8);
+    return (TwoStates_BorderSignedDistance(vx, vz) < 0.0f) ? 1 : 2;
 }
 
 static int ResolveVehicleOwnerFallbackRaw(const BYTE* veh, const BldPtrOwnerSlot* slots, size_t mask)
@@ -566,7 +568,7 @@ static int ResolveUnhousedCitizenOwner(const BYTE* cit, const BldPtrOwnerSlot* s
     }
     float x = *(const float*)(cit + CIT_POS_OFFSET);
     float z = *(const float*)(cit + CIT_POS_OFFSET + 8);
-    return (isfinite(x) && isfinite(z) && x > 0.0f) ? 2 : 1;
+    return (isfinite(x) && isfinite(z) && TwoStates_BorderSignedDistance(x, z) > 0.0f) ? 2 : 1;
 }
 
 template <int (*ResolveBldFn)(const BYTE*)>
@@ -799,6 +801,27 @@ float TwoStates_GetBorderHalfWidth()
     return g_borderHalfWidth;
 }
 
+void TwoStates_SetBorderOrientation(int orient)
+{
+    g_borderOrientation = (orient == COOP_BORDER_DIAGONAL)
+        ? COOP_BORDER_DIAGONAL
+        : COOP_BORDER_VERTICAL;
+    TwoStates_BumpOwnerMapGen();
+}
+
+int TwoStates_GetBorderOrientation()
+{
+    return g_borderOrientation;
+}
+
+float TwoStates_BorderSignedDistance(float x, float z)
+{
+    if (g_borderOrientation == COOP_BORDER_DIAGONAL) {
+        return (x - z) * 0.70710678f;
+    }
+    return x;
+}
+
 void TwoStates_SetFullStartingCapital(bool full)
 {
     g_fullStartingCapital = full;
@@ -940,8 +963,17 @@ void TwoStates_ReapplyWaitingLobbySettings()
     }
 }
 
+static const char* CurrentBorderStatusLabel()
+{
+    if (g_borderOrientation == COOP_BORDER_DIAGONAL) {
+        return Tr("Граница ЮЗ-СВ (X=Z)", "Border SW-NE (X=Z)");
+    }
+    return Tr("Граница X=0", "Border X=0");
+}
+
 void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, bool expandBorders,
-                               const double stateRub[2], const double stateUsd[2])
+                               const double stateRub[2], const double stateUsd[2],
+                               int borderOrientation)
 {
     EnsureOwnerLock();
     TwoStates_RestoreUiMoneySwap();
@@ -949,6 +981,9 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
 
     g_isHost = isHost;
     g_sessionMode = (mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE;
+    if (borderOrientation == COOP_BORDER_VERTICAL || borderOrientation == COOP_BORDER_DIAGONAL) {
+        TwoStates_SetBorderOrientation(borderOrientation);
+    }
     if (borderHalfWidth >= 50.0f && borderHalfWidth <= 2000.0f)
         TwoStates_SetBorderHalfWidth(borderHalfWidth);
     else
@@ -991,9 +1026,9 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
             }
             DiagLog_EndSafeSeh();
         }
-        SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Режим активен! Вы: %s | Граница X=0 (общая зона ±%.0f м)",
-                      "[TWO STATES] Mode active! You: %s | Border X=0 (shared zone ±%.0f m)"),
-                   TwoStates_StateName(TwoStates_LocalState()), g_borderHalfWidth);
+        SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Режим активен! Вы: %s | %s (общая зона ±%.0f м)",
+                      "[TWO STATES] Mode active! You: %s | %s (shared zone ±%.0f m)"),
+                   TwoStates_StateName(TwoStates_LocalState()), CurrentBorderStatusLabel(), g_borderHalfWidth);
         SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Казна Запада: %.0f ₽ / %.0f $ | Казна Востока: %.0f ₽ / %.0f $",
                       "[TWO STATES] West Treasury: %.0f RUB / %.0f USD | East Treasury: %.0f RUB / %.0f USD"),
                    g_stateRub[0], g_stateUsd[0], g_stateRub[1], g_stateUsd[1]);
@@ -1614,7 +1649,7 @@ int TwoStates_GetBuildingOwner(int buildingId, float x, float z)
         LeaveCriticalSection(&g_ownerLock);
         if (found == 1 || found == 2) return found;
     }
-    return (x < 0.0f) ? 1 : 2;
+    return (TwoStates_BorderSignedDistance(x, z) < 0.0f) ? 1 : 2;
 }
 
 void TwoStates_RegisterVehicleOwner(int vehicleId, int ownerState)
@@ -1647,9 +1682,9 @@ int TwoStates_GetVehicleOwner(int vehicleId, const BYTE* vehiclePtr)
 
 int TwoStates_GetZoneAt(float x, float z)
 {
-    (void)z;
-    if (x < -g_borderHalfWidth) return 1; // West Republic
-    if (x >  g_borderHalfWidth) return 2; // East Republic
+    const float d = TwoStates_BorderSignedDistance(x, z);
+    if (d < -g_borderHalfWidth) return 1; // West / NW Republic
+    if (d >  g_borderHalfWidth) return 2; // East / SE Republic
     return 0;                             // Shared Border Zone
 }
 
@@ -1706,16 +1741,16 @@ bool TwoStates_CanControlVehicle(const BYTE* vehiclePtr, int state)
     return owner == s;
 }
 
-static void NotifyTerritoryRefused(const char* actionDesc, float x)
+static void NotifyTerritoryRefused(const char* actionDesc, float x, float z)
 {
     ULONGLONG now = GetTickCount64();
     if (now - g_lastRefuseLogMs < 1500) return;
     g_lastRefuseLogMs = now;
     int other = (TwoStates_LocalState() == 1) ? 2 : 1;
     const char* act = actionDesc ? actionDesc : Tr("действие", "action");
-    SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Запрещено (%s на X=%.0f): это территория/собственность «%s»!",
-                  "[TWO STATES] Forbidden (%s at X=%.0f): territory/property of '%s'!"),
-               act, x, TwoStates_StateName(other));
+    SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Запрещено (%s на (X=%.0f, Z=%.0f)): это территория/собственность «%s»!",
+                  "[TWO STATES] Forbidden (%s at (X=%.0f, Z=%.0f)): territory/property of '%s'!"),
+               act, x, z, TwoStates_StateName(other));
     char toast[220];
     _snprintf_s(toast, sizeof(toast), _TRUNCATE,
                 Tr("⛔ Запрещено (%s): собственность «%s»!",
@@ -1727,21 +1762,21 @@ static void NotifyTerritoryRefused(const char* actionDesc, float x)
 bool TwoStates_CheckBuildAllowed(float x, float z, const char* actionDesc)
 {
     if (TwoStates_CanBuildAt(x, z)) return true;
-    NotifyTerritoryRefused(actionDesc, x);
+    NotifyTerritoryRefused(actionDesc, x, z);
     return false;
 }
 
 bool TwoStates_CheckDemolishAllowed(float x, float z, const char* actionDesc)
 {
     if (TwoStates_CanDemolishAt(x, z)) return true;
-    NotifyTerritoryRefused(actionDesc, x);
+    NotifyTerritoryRefused(actionDesc, x, z);
     return false;
 }
 
 bool TwoStates_CheckBuildingControlAllowed(int buildingId, float x, float z, const char* actionDesc)
 {
     if (TwoStates_CanControlBuilding(buildingId, x, z)) return true;
-    NotifyTerritoryRefused(actionDesc, x);
+    NotifyTerritoryRefused(actionDesc, x, z);
     return false;
 }
 
@@ -1767,11 +1802,16 @@ bool TwoStates_CheckBuildingControlAllowed(const BYTE* buildingPtr, const char* 
 bool TwoStates_CheckVehicleControlAllowed(const BYTE* vehiclePtr, const char* actionDesc)
 {
     if (TwoStates_CanControlVehicle(vehiclePtr)) return true;
-    float vx = 0.0f;
+    float vx = 0.0f, vz = 0.0f;
     DiagLog_BeginSafeSeh();
-    __try { if (vehiclePtr) vx = *(const float*)(vehiclePtr + VEH_POS_OFFSET); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try {
+        if (vehiclePtr) {
+            vx = *(const float*)(vehiclePtr + VEH_POS_OFFSET);
+            vz = *(const float*)(vehiclePtr + VEH_POS_OFFSET + 8);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     DiagLog_EndSafeSeh();
-    NotifyTerritoryRefused(actionDesc, vx);
+    NotifyTerritoryRefused(actionDesc, vx, vz);
     return false;
 }
 

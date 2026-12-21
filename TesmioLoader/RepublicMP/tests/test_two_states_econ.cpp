@@ -2,6 +2,7 @@
 // Two-States Economy, Territory, Loans, Stats, Singleplayer Isolation, Camera, Civic Stress & Research Desync Suites.
 
 #include "test_harness.h"
+#include "../session/smoke_world_probe.h"
 #include <crtdbg.h>
 #include <cmath>
 #include <initializer_list>
@@ -22,6 +23,7 @@ static bool RunLazyHooksAndLoadAbortSubTest()
         int (*orig)(void*, void*, void**, const unsigned char*, size_t, const char*);
         int savedMode;
         float savedHalfWidth;
+        int savedBorderOrient;
         bool savedExpandBorders;
         bool savedFullCap;
         bool savedShow3D;
@@ -33,6 +35,7 @@ static bool RunLazyHooksAndLoadAbortSubTest()
             : orig(g_mockHost.installInlineHook)
             , savedMode(TwoStates_GetMode())
             , savedHalfWidth(TwoStates_GetBorderHalfWidth())
+            , savedBorderOrient(TwoStates_GetBorderOrientation())
             , savedExpandBorders(TwoStates_GetExpandBorders())
             , savedFullCap(TwoStates_GetFullStartingCapital())
             , savedShow3D(TwoStates_GetShow3DBorder())
@@ -55,6 +58,7 @@ static bool RunLazyHooksAndLoadAbortSubTest()
             TwoStates_OnAnyWorldLoaded(false);
             TwoStates_SetMode(savedMode);
             TwoStates_SetBorderHalfWidth(savedHalfWidth);
+            TwoStates_SetBorderOrientation(savedBorderOrient);
             TwoStates_SetExpandBorders(savedExpandBorders);
             TwoStates_SetFullStartingCapital(savedFullCap);
             TwoStates_SetShow3DBorder(savedShow3D);
@@ -165,6 +169,316 @@ static bool RunLazyHooksAndLoadAbortSubTest()
     const int countAfterFirst = s_installCalls;
     TEST_CHECK(TwoStates_InstallPendingSessionHooksOnMainThread() == installedNow);
     TEST_CHECK(s_installCalls == countAfterFirst);
+    return true;
+}
+
+static bool RunDiagonalBorderZoneAndOwnershipSubTest()
+{
+    struct BorderOrientScopeGuard {
+        int prevOrient;
+        float prevHalfWidth;
+        BorderOrientScopeGuard()
+            : prevOrient(TwoStates_GetBorderOrientation())
+            , prevHalfWidth(TwoStates_GetBorderHalfWidth())
+        {}
+        ~BorderOrientScopeGuard()
+        {
+            TwoStates_OnSessionEnded();
+            TwoStates_SetBorderOrientation(prevOrient);
+            TwoStates_SetBorderHalfWidth(prevHalfWidth);
+            ResetMockWorldMemory();
+        }
+    } scopeGuard;
+
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Setter normalization + OnSessionJoined propagation
+    TwoStates_SetBorderOrientation(99);
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_VERTICAL);
+    TwoStates_SetBorderOrientation(-7);
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_VERTICAL);
+    TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+
+    const double initRub[2] = { 1000000.0, 900000.0 };
+    const double initUsd[2] = { 200000.0, 150000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd, COOP_BORDER_VERTICAL);
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_VERTICAL);
+
+    TwoStates_OnSessionJoined(false, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd, COOP_BORDER_DIAGONAL);
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+    // Default borderOrientation (-1) preserves active orientation
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd);
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+
+    // 2. Diagonal TwoStates_GetZoneAt geometry (X = Z from SW (-H,-H) to NE (+H,+H))
+    TEST_CHECK(TwoStates_GetZoneAt(-5000.0f, -5000.0f) == 0);
+    TEST_CHECK(TwoStates_GetZoneAt(    0.0f,     0.0f) == 0);
+    TEST_CHECK(TwoStates_GetZoneAt( 5000.0f,  5000.0f) == 0);
+    TEST_CHECK(TwoStates_GetZoneAt(-5000.0f,  5000.0f) == 1);
+    TEST_CHECK(TwoStates_GetZoneAt(-5000.0f,     0.0f) == 1);
+    TEST_CHECK(TwoStates_GetZoneAt( 5000.0f, -5000.0f) == 2);
+    TEST_CHECK(TwoStates_GetZoneAt( 5000.0f,     0.0f) == 2);
+
+    // Perpendicular +-250m boundary checks along normal n = (+1/sqrt2, -1/sqrt2)
+    constexpr float kInvSqrt2 = 0.70710678f;
+    for (float s : { 0.0f, -3200.0f, 3200.0f }) {
+        const float bx = s * kInvSqrt2;
+        const float bz = s * kInvSqrt2;
+        TEST_CHECK(TwoStates_GetZoneAt(bx - 249.0f * kInvSqrt2, bz + 249.0f * kInvSqrt2) == 0);
+        TEST_CHECK(TwoStates_GetZoneAt(bx - 251.0f * kInvSqrt2, bz + 251.0f * kInvSqrt2) == 1);
+        TEST_CHECK(TwoStates_GetZoneAt(bx + 249.0f * kInvSqrt2, bz - 249.0f * kInvSqrt2) == 0);
+        TEST_CHECK(TwoStates_GetZoneAt(bx + 251.0f * kInvSqrt2, bz - 251.0f * kInvSqrt2) == 2);
+    }
+
+    // 3. Unregistered building ownership + BldPtrOwnerSlot cache invalidation on orientation flip
+    std::vector<BYTE> bldNwPosX(BUILDING_STRUCT_BYTES, 0);
+    std::vector<BYTE> bldSeNegX(BUILDING_STRUCT_BYTES, 0);
+    // (+200, +600): X > 0 (East in vertical), but X < Z (NW State 1 in diagonal!)
+    *(float*)(bldNwPosX.data() + OBJ_POS_OFFSET)     = 200.0f;
+    *(float*)(bldNwPosX.data() + OBJ_POS_OFFSET + 8) = 600.0f;
+    // (-200, -600): X < 0 (West in vertical), but X > Z (SE State 2 in diagonal!)
+    *(float*)(bldSeNegX.data() + OBJ_POS_OFFSET)     = -200.0f;
+    *(float*)(bldSeNegX.data() + OBJ_POS_OFFSET + 8) = -600.0f;
+    std::vector<BYTE*> bldPtrs = { bldNwPosX.data(), bldSeNegX.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+
+    TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+    TEST_CHECK(TwoStates_GetBuildingOwner(0,  200.0f,  600.0f) == 2);
+    TEST_CHECK(TwoStates_GetBuildingOwner(0, -200.0f, -600.0f) == 1);
+    TEST_CHECK(TwoStates_LookupBuildingOwnerCachedForTest(bldNwPosX.data()) == 2);
+    TEST_CHECK(TwoStates_LookupBuildingOwnerCachedForTest(bldSeNegX.data()) == 1);
+
+    const uint64_t genBefore = TwoStates_GetOwnerMapGenForTest();
+    const uint64_t rebuildBefore = TwoStates_GetBldPtrCacheRebuildCountForTest();
+    TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+    TEST_CHECK(TwoStates_GetOwnerMapGenForTest() > genBefore);
+    TEST_CHECK(TwoStates_GetBuildingOwner(0,  200.0f,  600.0f) == 1);
+    TEST_CHECK(TwoStates_GetBuildingOwner(0, -200.0f, -600.0f) == 2);
+    TEST_CHECK(TwoStates_LookupBuildingOwnerCachedForTest(bldNwPosX.data()) == 1);
+    TEST_CHECK(TwoStates_LookupBuildingOwnerCachedForTest(bldSeNegX.data()) == 2);
+    TEST_CHECK(TwoStates_GetBldPtrCacheRebuildCountForTest() > rebuildBefore);
+
+    // 4. Unregistered vehicle fallback ownership using (vx, vz)
+    std::vector<BYTE> vehNw(VEHICLE_STRUCT_BYTES, 0), vehSe(VEHICLE_STRUCT_BYTES, 0);
+    *(int*)(vehNw.data() + VEH_ID_OFFSET) = 9001;
+    *(int32_t*)(vehNw.data() + VEH_ORBIT_INDEX_OFFSET) = -1;
+    *(float*)(vehNw.data() + VEH_POS_OFFSET)     = 200.0f;
+    *(float*)(vehNw.data() + VEH_POS_OFFSET + 8) = 600.0f;
+
+    *(int*)(vehSe.data() + VEH_ID_OFFSET) = 9002;
+    *(int32_t*)(vehSe.data() + VEH_ORBIT_INDEX_OFFSET) = -1;
+    *(float*)(vehSe.data() + VEH_POS_OFFSET)     = -200.0f;
+    *(float*)(vehSe.data() + VEH_POS_OFFSET + 8) = -600.0f;
+
+    TEST_CHECK(TwoStates_GetVehicleOwner(9001, vehNw.data()) == 1);
+    TEST_CHECK(TwoStates_GetVehicleOwner(9002, vehSe.data()) == 2);
+
+    // 5. Unhoused citizen fallback ownership: (0,0)->1, (+400,-400)->2, (-400,+400)->1, (+200,+600)->1
+    auto checkUnhousedCit = [](float cx, float cz) -> int {
+        std::vector<BYTE> cit(0x800, 0);
+        *(float*)(cit.data() + CIT_POS_OFFSET)     = cx;
+        *(float*)(cit.data() + CIT_POS_OFFSET + 8) = cz;
+        return TwoStates_ResolveCitizenOwnerForTest(cit.data());
+    };
+    TEST_CHECK(checkUnhousedCit(   0.0f,    0.0f) == 1);
+    TEST_CHECK(checkUnhousedCit( 400.0f, -400.0f) == 2);
+    TEST_CHECK(checkUnhousedCit(-400.0f,  400.0f) == 1);
+    TEST_CHECK(checkUnhousedCit( 200.0f,  600.0f) == 1);
+    TEST_CHECK(checkUnhousedCit(-200.0f, -600.0f) == 2);
+    return true;
+}
+
+static bool RunDiagonalBorderSmokeProbeSubTest()
+{
+    struct SmokeScopeGuard {
+        int prevOrient;
+        float prevHalfWidth;
+        SmokeScopeGuard()
+            : prevOrient(TwoStates_GetBorderOrientation())
+            , prevHalfWidth(TwoStates_GetBorderHalfWidth())
+        {}
+        ~SmokeScopeGuard()
+        {
+            SmokeProbe_SetExeBase(nullptr);
+            TwoStates_OnSessionEnded();
+            TwoStates_SetBorderOrientation(prevOrient);
+            TwoStates_SetBorderHalfWidth(prevHalfWidth);
+            ResetMockWorldMemory();
+        }
+    } scopeGuard;
+
+    ResetMockWorldMemory();
+    const double initRub[2] = { 1000000.0, 900000.0 };
+    const double initUsd[2] = { 200000.0, 150000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, initRub, initUsd, COOP_BORDER_DIAGONAL);
+
+    auto makeSmokeNode = [](float x, float y, float z) {
+        std::vector<BYTE> n(0x40, 0);
+        *(float*)(n.data() + 4)  = x;
+        *(float*)(n.data() + 8)  = y;
+        *(float*)(n.data() + 12) = z;
+        return n;
+    };
+    auto makeSmokeSeg = [](BYTE* n0, BYTE* n1) {
+        std::vector<BYTE> s(0x200, 0);
+        *(__int64*)(s.data() + 0x20) = (__int64)n0;
+        *(__int64*)(s.data() + 0x28) = (__int64)n1;
+        return s;
+    };
+    // NW road at (+200, +900): X > 0, diagonal signedDist = -495m -> State 1
+    auto rNw0 = makeSmokeNode(180.0f, 15.0f, 880.0f), rNw1 = makeSmokeNode(220.0f, 15.0f, 920.0f);
+    // SE road at (-200, -900): X < 0, diagonal signedDist = +495m -> State 2
+    auto rSe0 = makeSmokeNode(-220.0f, 15.0f, -920.0f), rSe1 = makeSmokeNode(-180.0f, 15.0f, -880.0f);
+    // Diagonal shared border road at (1200, 1200): diagonal signedDist = 0m -> Shared Border Zone
+    auto rBd0 = makeSmokeNode(1180.0f, 15.0f, 1180.0f), rBd1 = makeSmokeNode(1220.0f, 15.0f, 1220.0f);
+    auto segNw = makeSmokeSeg(rNw0.data(), rNw1.data());
+    auto segSe = makeSmokeSeg(rSe0.data(), rSe1.data());
+    auto segBd = makeSmokeSeg(rBd0.data(), rBd1.data());
+    std::vector<BYTE> roadMgr(0x800, 0);
+    std::vector<BYTE*> roadSegs = { segNw.data(), segSe.data(), segBd.data() };
+    WriteMockVectorHeader(roadMgr.data() + 0x2B0, roadSegs);
+    *(__int64*)(g_mockExeBuffer + UNIVERSAL_THIS_RVA + 0xF840) = (__int64)roadMgr.data();
+
+    RoadSyncRoadLink link = {};
+    float mid[3] = {}, perp[3] = {};
+    TEST_CHECK(RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_ROAD, 1, false, &link, mid, perp, nullptr, nullptr));
+    TEST_CHECK_NEAR(mid[0], 200.0f, 1.0f);
+    TEST_CHECK_NEAR(mid[2], 900.0f, 1.0f);
+    TEST_CHECK(RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_ROAD, 2, false, &link, mid, perp, nullptr, nullptr));
+    TEST_CHECK_NEAR(mid[0], -200.0f, 1.0f);
+    TEST_CHECK_NEAR(mid[2], -900.0f, 1.0f);
+    TEST_CHECK(RoadSync_FindSmokeSampleSegment(ROAD_SYNC_CATEGORY_ROAD, 1, true, &link, mid, perp, nullptr, nullptr));
+    TEST_CHECK_NEAR(mid[0], 1200.0f, 1.0f);
+    TEST_CHECK_NEAR(mid[2], 1200.0f, 1.0f);
+
+    SmokeProbe_SetExeBase(g_mockExeBuffer);
+    float sites1[4][3] = {}, sites2[4][3] = {}, sitesBorder[4][3] = {};
+    TEST_CHECK(SmokeProbe_FindClearBuildSites(1, false, 40.0f, sites1, nullptr, 4) >= 2);
+    TEST_CHECK(TwoStates_GetZoneAt(sites1[0][0], sites1[0][2]) == 1);
+    TEST_CHECK(SmokeProbe_FindClearBuildSites(2, false, 40.0f, sites2, nullptr, 4) >= 2);
+    TEST_CHECK(TwoStates_GetZoneAt(sites2[0][0], sites2[0][2]) == 2);
+    TEST_CHECK(SmokeProbe_FindClearBuildSites(1, true, 40.0f, sitesBorder, nullptr, 4) >= 2);
+    TEST_CHECK(TwoStates_GetZoneAt(sitesBorder[0][0], sitesBorder[0][2]) == 0);
+    TEST_CHECK(fabsf(TwoStates_BorderSignedDistance(sitesBorder[0][0], sitesBorder[0][2])) <= 230.0f);
+    return true;
+}
+
+static bool RunBorderOrientationSettingsAndSaveMetaSubTest()
+{
+    struct SettingsIniGuard {
+        std::filesystem::path iniPath;
+        bool hadIni = false;
+        std::string savedBytes;
+        int prevOrient;
+        float prevHalfWidth;
+        int prevMode;
+        SettingsIniGuard()
+            : iniPath(Lang_GetConfigPath())
+            , prevOrient(TwoStates_GetBorderOrientation())
+            , prevHalfWidth(TwoStates_GetBorderHalfWidth())
+            , prevMode(TwoStates_GetMode())
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(iniPath, ec)) {
+                hadIni = true;
+                FILE* f = nullptr;
+                if (fopen_s(&f, iniPath.string().c_str(), "rb") == 0 && f) {
+                    fseek(f, 0, SEEK_END);
+                    long sz = ftell(f);
+                    fseek(f, 0, SEEK_SET);
+                    if (sz > 0) {
+                        savedBytes.resize((size_t)sz);
+                        fread(savedBytes.data(), 1, (size_t)sz, f);
+                    }
+                    fclose(f);
+                }
+            }
+        }
+        ~SettingsIniGuard()
+        {
+            DiagLog_SetPrintfTestSinkForTest(nullptr, nullptr);
+            TwoStates_OnSessionEnded();
+            TwoStates_SetMode(prevMode);
+            TwoStates_SetBorderHalfWidth(prevHalfWidth);
+            TwoStates_SetBorderOrientation(prevOrient);
+            WritePrivateProfileStringA(nullptr, nullptr, nullptr, iniPath.string().c_str());
+            std::error_code ec;
+            if (hadIni) {
+                FILE* f = nullptr;
+                if (fopen_s(&f, iniPath.string().c_str(), "wb") == 0 && f) {
+                    if (!savedBytes.empty()) fwrite(savedBytes.data(), 1, savedBytes.size(), f);
+                    fclose(f);
+                }
+            } else {
+                std::filesystem::remove(iniPath, ec);
+            }
+        }
+    } iniGuard;
+
+    // 1. Global republicmp_settings.ini persistence + DiagLog_Printf borderOrient=%d
+    std::string diagCaptured;
+    DiagLog_SetPrintfTestSinkForTest([](const char* /*cat*/, const char* body, void* ctx) {
+        if (ctx && body) {
+            static_cast<std::string*>(ctx)->append(body);
+            static_cast<std::string*>(ctx)->push_back('\n');
+        }
+    }, &diagCaptured);
+
+    TwoStates_SetMode(COOP_MODE_TWO_STATES);
+    TwoStates_SetBorderHalfWidth(300.0f);
+    TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+    TwoStates_SaveSettings();
+    DiagLog_SetPrintfTestSinkForTest(nullptr, nullptr);
+    TEST_CHECK(diagCaptured.find("borderOrient=1") != std::string::npos);
+
+    TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_VERTICAL);
+    TwoStates_LoadSettings();
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+
+    // 2. Per-save republicmp_coop.ini persistence + legacy save backwards-compatible default (0)
+    std::error_code ec;
+    std::filesystem::path baseDir(g_mockBaseDir);
+    std::filesystem::path diagSaveDir   = baseDir / "media_soviet" / "save" / "test_border_diag_meta";
+    std::filesystem::path legacySaveDir = baseDir / "media_soviet" / "save" / "test_border_legacy_meta";
+    std::filesystem::create_directories(diagSaveDir, ec);
+    std::filesystem::create_directories(legacySaveDir, ec);
+
+    const double rub[2] = { 500000.0, 400000.0 };
+    const double usd[2] = { 100000.0,  80000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 300.0f, false, rub, usd, COOP_BORDER_DIAGONAL);
+    TEST_CHECK(TwoStates_WriteSaveMetaToDir(diagSaveDir.string().c_str()));
+    TwoStates_OnSessionEnded();
+
+    TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(diagSaveDir.string().c_str(), true));
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+
+    // Legacy save without border_orientation= must reset orientation back to COOP_BORDER_VERTICAL (0)
+    const char* kLegacyCoopIni =
+        "[republicmp_coop]\r\n"
+        "version=1\r\n"
+        "coop_mode=1\r\n"
+        "border_half_width_m=250\r\n"
+        "expand_borders=0\r\n"
+        "state1_rub_cents=50000000\r\n"
+        "state2_rub_cents=50000000\r\n"
+        "state1_usd_cents=10000000\r\n"
+        "state2_usd_cents=10000000\r\n";
+    FILE* lf = nullptr;
+    TEST_CHECK(fopen_s(&lf, (legacySaveDir / "republicmp_coop.ini").string().c_str(), "wb") == 0 && lf != nullptr);
+    fwrite(kLegacyCoopIni, 1, strlen(kLegacyCoopIni), lf);
+    fclose(lf);
+
+    TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(legacySaveDir.string().c_str(), true));
+    TEST_CHECK(TwoStates_GetBorderOrientation() == COOP_BORDER_VERTICAL);
+
+    std::filesystem::remove_all(diagSaveDir, ec);
+    std::filesystem::remove_all(legacySaveDir, ec);
     return true;
 }
 
@@ -385,6 +699,8 @@ bool Test_TwoStates_ZonesAndEconomy()
     TwoStates_OnSessionEnded();
 
     TEST_CHECK(RunLazyHooksAndLoadAbortSubTest());
+    TEST_CHECK(RunDiagonalBorderZoneAndOwnershipSubTest());
+    TEST_CHECK(RunDiagonalBorderSmokeProbeSubTest());
     return true;
 }
 
@@ -518,6 +834,7 @@ bool Test_TwoStates_SaveMetaAndScriptIniSafety()
     std::filesystem::remove_all(bankDir, promoEc);
 
     TwoStates_OnSessionEnded();
+    TEST_CHECK(RunBorderOrientationSettingsAndSaveMetaSubTest());
     return true;
 }
 
