@@ -8,10 +8,12 @@
 #include "../session/save_sync.h"
 #include "../session/two_states.h"
 #include "../session/mod_sync.h"
+#include "../lockstep/lockstep_net.h"
 #include "../transport/lan_discovery.h"
 #include "../transport/steam_p2p.h"
 #include "imgui.h"
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <cstdio>
@@ -241,9 +243,31 @@ static void DrawCopyIpButtonWithFeedback(const char* idSuffix, const char* copyT
     PopSovietButtonStyle();
 }
 
+static bool IsTwoStatesLobbyActive()
+{
+    return TwoStates_IsActive() || (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
+}
+
+static void SyncHostLobbyPresenceAfterSettingEdit()
+{
+    if (SaveSync_GetState() != SESSION_HOST_LISTENING) return;
+    int curP = 1, maxP = 2;
+    SaveSync_GetPlayerCounts(&curP, &maxP);
+    const uint8_t mode = static_cast<uint8_t>(TwoStates_GetMode());
+    const uint8_t uCur = static_cast<uint8_t>(std::clamp(curP, 1, LOCKSTEP_MAX_PLAYERS));
+    const uint8_t uMax = static_cast<uint8_t>(std::clamp(maxP, 2, LOCKSTEP_MAX_PLAYERS));
+    const bool open = (uCur < uMax) && !SaveSync_IsResyncing();
+    SteamP2P_SetHostingPresence(open, uCur, uMax, mode);
+    if (open) {
+        LanDiscovery_SetHosting(true, SAVE_SYNC_PORT, mode, nullptr, nullptr, uCur, uMax);
+    } else {
+        LanDiscovery_SetHosting(false, SAVE_SYNC_PORT, mode, nullptr, nullptr, uCur, uMax);
+    }
+}
+
 static void DrawMapInspectBanner(const ImGuiIO& io, bool isReconnect)
 {
-    float bannerW = 790.0f;
+    float bannerW = 810.0f;
     if (bannerW > io.DisplaySize.x - 40.0f) bannerW = io.DisplaySize.x - 40.0f;
 
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 44.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
@@ -268,6 +292,9 @@ static void DrawMapInspectBanner(const ImGuiIO& io, bool isReconnect)
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.86f, 0.84f, 0.78f, 1.0f));
         const bool russian = (Lang_Get() == MP_LANG_RU);
+        const bool twoStates = IsTwoStatesLobbyActive();
+        int curP = 1, maxP = 2;
+        SaveSync_GetPlayerCounts(&curP, &maxP);
         const UiHostAddressView view = UiCommon_BuildHostAddressView(
             UiCommon_GetCachedLocalAdapters(false), SAVE_SYNC_PORT, SAVE_SYNC_PORT, russian);
         if (isReconnect) {
@@ -277,9 +304,16 @@ static void DrawMapInspectBanner(const ImGuiIO& io, bool isReconnect)
                                (lastPeer && lastPeer[0]) ? lastPeer : "peer");
         } else {
             const bool steamOnline = SteamP2P_IsAvailable() && SteamP2P_GetLocalSteamId() != 0;
-            ImGui::TextWrapped(Tr("Ожидание второго игрока — %s",
-                                  "Waiting for second player — %s"),
-                               steamOnline ? "Steam P2P" : Lang_SteamOfflineLabel());
+            const char* transportTxt = steamOnline ? "Steam P2P" : Lang_SteamOfflineLabel();
+            if (!twoStates && maxP > 2) {
+                ImGui::TextWrapped(Tr("Ожидание игроков (%d/%d в лобби) — %s",
+                                      "Waiting for players (%d/%d in lobby) — %s"),
+                                   curP, maxP, transportTxt);
+            } else {
+                ImGui::TextWrapped(Tr("Ожидание второго игрока — %s",
+                                      "Waiting for second player — %s"),
+                                   transportTxt);
+            }
         }
         ImGui::Text("LAN IP: %s [%s]", view.primaryEndpoint.c_str(), view.primaryTag.c_str());
         ImGui::PopStyleColor();
@@ -292,22 +326,36 @@ static void DrawMapInspectBanner(const ImGuiIO& io, bool isReconnect)
         ImGui::PopStyleColor();
 
         ImGui::Spacing();
+        if (!twoStates && SaveSync_CanHostStartLobbyGame()) {
+            char startLbl[96] = {};
+            _snprintf_s(startLbl, sizeof(startLbl), _TRUNCATE,
+                        Tr("★ НАЧАТЬ (%d/%d) ★###inspect_start", "★ START (%d/%d) ★###inspect_start"),
+                        curP, maxP);
+            PushSovietButtonStyle(true);
+            if (ImGui::Button(startLbl, ImVec2(175.0f, 28.0f))) {
+                SaveSync_RequestStartLobbyGame();
+            }
+            PopSovietButtonStyle();
+            ImGui::SameLine();
+        }
         PushSovietButtonStyle(false);
-        if (ImGui::Button(Tr("Развернуть лобби [Tab]", "Expand Lobby [Tab]"), ImVec2(190.0f, 28.0f))) {
+        if (ImGui::Button(Tr("Развернуть лобби [Tab]", "Expand Lobby [Tab]"), ImVec2(185.0f, 28.0f))) {
             SyncBlock_SetMapInspectMode(false);
         }
-        ImGui::SameLine();
-        bool b3d = TwoStates_GetShow3DBorder();
-        char b3dLabel[64];
-        _snprintf_s(b3dLabel, sizeof(b3dLabel), _TRUNCATE,
-                    Tr("3D-Граница [F7]: %s", "3D Border [F7]: %s"),
-                    b3d ? Tr("ВКЛ", "ON") : Tr("ВЫКЛ", "OFF"));
-        if (ImGui::Button(b3dLabel, ImVec2(175.0f, 28.0f))) {
-            TwoStates_SetShow3DBorder(!b3d);
+        if (twoStates) {
+            ImGui::SameLine();
+            bool b3d = TwoStates_GetShow3DBorder();
+            char b3dLabel[64];
+            _snprintf_s(b3dLabel, sizeof(b3dLabel), _TRUNCATE,
+                        Tr("3D-Граница [F7]: %s", "3D Border [F7]: %s"),
+                        b3d ? Tr("ВКЛ", "ON") : Tr("ВЫКЛ", "OFF"));
+            if (ImGui::Button(b3dLabel, ImVec2(170.0f, 28.0f))) {
+                TwoStates_SetShow3DBorder(!b3d);
+            }
         }
         if (isReconnect) {
             ImGui::SameLine();
-            if (ImGui::Button(Tr("Сохранить кооп-игру", "Save Co-op Game"), ImVec2(180.0f, 28.0f))) {
+            if (ImGui::Button(Tr("Сохранить кооп-игру", "Save Co-op Game"), ImVec2(170.0f, 28.0f))) {
                 if (TwoStates_TriggerQuickCoopSave()) {
                     TwoStates_AddToast(Tr("Кооп-сохранение записано в банк коопа",
                                           "Co-op save written to Co-op bank"), 1);
@@ -318,7 +366,7 @@ static void DrawMapInspectBanner(const ImGuiIO& io, bool isReconnect)
 
         ImGui::SameLine();
         PushSovietButtonStyle(true);
-        if (ImGui::Button(Tr("Остановить сервер", "Stop Server"), ImVec2(165.0f, 28.0f))) {
+        if (ImGui::Button(Tr("Остановить сервер", "Stop Server"), ImVec2(160.0f, 28.0f))) {
             SaveSync_RequestDisconnect();
         }
         PopSovietButtonStyle();
@@ -391,6 +439,228 @@ static void DrawHostSteamLine(bool russian)
         ImGui::Text("%s | TCP :%d", Lang_SteamOfflineLabel(), SAVE_SYNC_PORT);
         ImGui::PopStyleColor();
     }
+}
+
+static int LookupPeerRttMs(const LockstepRosterEntry* lsEntries, int lsCount, int playerSlot, bool isHostRow)
+{
+    if (isHostRow && SaveSync_IsHostRole()) return 0;
+    for (int i = 0; i < lsCount; ++i) {
+        if (lsEntries[i].active && static_cast<int>(lsEntries[i].playerSlot) == playerSlot) {
+            return static_cast<int>(lsEntries[i].rttMs);
+        }
+    }
+    if (!SaveSync_IsHostRole() && isHostRow) {
+        unsigned long long rtt = 0;
+        if (LockstepNet_RoundTrip(&rtt)) return static_cast<int>(rtt);
+    }
+    return -1;
+}
+
+static const char* ResolveLobbyRowStateText(const SaveSyncLobbyPeerRow& row)
+{
+    if (row.statusText[0] != '\0') return row.statusText;
+    if (row.isHost) return Tr("Хост (Пауза)", "Host (Paused)");
+    switch (row.phase) {
+    case PEER_JOIN_PRECHECKING: return Tr("Проверка модов...", "Checking mods...");
+    case PEER_JOIN_LOBBY_READY: return Tr("Готов к старту", "Ready");
+    case PEER_JOIN_PACKING:     return Tr("Подготовка сейва...", "Packing save...");
+    case PEER_JOIN_STREAMING:   return Tr("Приём мира...", "Receiving world...");
+    case PEER_JOIN_LOADING:     return Tr("Загрузка карты...", "Loading world...");
+    case PEER_JOIN_UPGRADED:    return Tr("В игре", "In game");
+    default:                    return Tr("Подключение...", "Connecting...");
+    }
+}
+
+static void DrawLobbyMode0HostEndpointBar(SessionState st, bool enteredListening, float winW)
+{
+    const bool localIsHost = SaveSync_IsHostRole() || st == SESSION_HOST_LISTENING || st == SESSION_HOST_JOINING;
+    const bool russian = (Lang_Get() == MP_LANG_RU);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.15f, 0.11f, 0.09f, 0.95f));
+    if (ImGui::BeginChild("##lobby_mode0_netbar", ImVec2(winW - 40.0f, 0.0f),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        if (localIsHost) {
+            std::vector<LanAdapterInfo> adapters = UiCommon_GetCachedLocalAdapters(enteredListening);
+            const UiHostAddressView view = UiCommon_BuildHostAddressView(
+                adapters, SAVE_SYNC_PORT, SAVE_SYNC_PORT, russian);
+
+            ImGui::Text(Tr("LAN: %s [%s]", "LAN: %s [%s]"),
+                        view.primaryEndpoint.c_str(), view.primaryTag.c_str());
+            ImGui::SameLine();
+            DrawCopyIpButtonWithFeedback("m0_primary", view.primaryCopyText.c_str(), Lang_CopyIpLabel());
+            ImGui::SameLine();
+            PushSovietButtonStyle(false);
+            char refreshBtn[64] = {};
+            _snprintf_s(refreshBtn, sizeof(refreshBtn), _TRUNCATE, "%s###m0_refresh_ips", Lang_RefreshIpLabel());
+            if (ImGui::SmallButton(refreshBtn)) {
+                adapters = UiCommon_GetCachedLocalAdapters(true);
+            }
+            PopSovietButtonStyle();
+
+            DrawHostSteamLine(russian);
+            if (st == SESSION_HOST_LISTENING && view.displayAdapters.size() > 1) {
+                const UiHostAddressView latestView = UiCommon_BuildHostAddressView(
+                    adapters, SAVE_SYNC_PORT, SAVE_SYNC_PORT, russian);
+                DrawHostAdaptersSection(latestView, winW, russian);
+            }
+        } else {
+            const char* targetIp = SaveSync_GetTargetIp();
+            const char* peer = SaveSync_GetPeerIp();
+            const char* hostAddr = (peer && peer[0]) ? peer : ((targetIp && targetIp[0]) ? targetIp : "Host");
+            const int mySlot = SaveSync_GetLocalPlayerSlot();
+            ImGui::Text(Tr("Сервер Хоста: %s (TCP :%d)   |   Ваш слот: #%d",
+                           "Host Server: %s (TCP :%d)   |   Your Slot: #%d"),
+                        hostAddr, SAVE_SYNC_PORT, mySlot > 0 ? mySlot : 2);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+}
+
+static void DrawPlayerColorSwatch(int colorIdx)
+{
+    uint8_t r = 250, g = 200, b = 60;
+    TwoStates_GetPlayerColorRgba(colorIdx, &r, &g, &b);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float sz = ImGui::GetTextLineHeight();
+    dl->AddRectFilled(ImVec2(p.x, p.y + 1.0f), ImVec2(p.x + sz - 2.0f, p.y + sz - 1.0f),
+                      IM_COL32(r, g, b, 255), 2.5f);
+    dl->AddRect(ImVec2(p.x, p.y + 1.0f), ImVec2(p.x + sz - 2.0f, p.y + sz - 1.0f),
+                IM_COL32(255, 255, 255, 160), 2.5f, 0, 1.0f);
+    ImGui::Dummy(ImVec2(sz + 2.0f, sz));
+    ImGui::SameLine(0.0f, 4.0f);
+}
+
+static void DrawLobbyMode0RosterRow(const SaveSyncLobbyPeerRow& row, int localSlot, int rttMs, bool allowHostKick)
+{
+    ImGui::TableNextRow();
+
+    ImGui::TableSetColumnIndex(0);
+    DrawPlayerColorSwatch(static_cast<int>(row.colorIdx));
+    ImGui::Text("#%d", row.playerSlot);
+
+    ImGui::TableSetColumnIndex(1);
+    const char* dispName = row.playerName[0] ? row.playerName : (row.isHost ? "Host" : "Player");
+    if (row.playerSlot == localSlot) {
+        ImGui::Text("%s %s", dispName, Tr("(Вы)", "(You)"));
+    } else if (row.isReconnect) {
+        ImGui::Text("%s [Rejoin]", dispName);
+    } else {
+        ImGui::TextUnformatted(dispName);
+    }
+
+    ImGui::TableSetColumnIndex(2);
+    const ImVec4 stateCol = row.ready
+        ? ImVec4(0.45f, 0.92f, 0.48f, 1.0f)
+        : ImVec4(0.96f, 0.80f, 0.32f, 1.0f);
+    ImGui::TextColored(stateCol, "%s", ResolveLobbyRowStateText(row));
+
+    ImGui::TableSetColumnIndex(3);
+    if (row.transferPercent >= 0) {
+        if (row.speedMbSec > 0.05f) {
+            ImGui::Text("%d%% (%.1fM)", row.transferPercent, row.speedMbSec);
+        } else {
+            ImGui::Text("%d%%", row.transferPercent);
+        }
+    } else if (row.isHost || row.phase == PEER_JOIN_UPGRADED) {
+        ImGui::TextUnformatted("100%");
+    } else {
+        ImGui::TextDisabled("—");
+    }
+
+    ImGui::TableSetColumnIndex(4);
+    if (rttMs >= 0) {
+        ImGui::Text(Tr("%d мс", "%d ms"), rttMs);
+    } else {
+        ImGui::TextDisabled("—");
+    }
+
+    ImGui::TableSetColumnIndex(5);
+    if (allowHostKick && !row.isHost && row.playerSlot >= 2) {
+        char kickLbl[32] = {};
+        _snprintf_s(kickLbl, sizeof(kickLbl), _TRUNCATE, "%s###kick_slot_%d",
+                    Tr("Кик", "Kick"), row.playerSlot);
+        PushSovietButtonStyle(true);
+        if (ImGui::SmallButton(kickLbl)) {
+            SaveSync_HostKickPeer(row.playerSlot);
+        }
+        PopSovietButtonStyle();
+    } else if (row.isHost) {
+        ImGui::TextDisabled(Tr("Хост", "Host"));
+    }
+}
+
+static void DrawLobbyMode0RosterBox(SessionState st, float winW)
+{
+    static SessionState s_prevM0State = SESSION_IDLE;
+    const bool enteredListening = (st == SESSION_HOST_LISTENING && s_prevM0State != SESSION_HOST_LISTENING);
+    s_prevM0State = st;
+
+    DrawLobbyMode0HostEndpointBar(st, enteredListening, winW);
+
+    SaveSyncLobbyPeerRow rows[LOCKSTEP_MAX_PLAYERS] = {};
+    int rowCount = SaveSync_GetLobbyRoster(rows, LOCKSTEP_MAX_PLAYERS);
+    if (rowCount <= 0) {
+        rows[0].playerSlot = 1;
+        rows[0].colorIdx = 0;
+        rows[0].isHost = true;
+        rows[0].ready = true;
+        strncpy_s(rows[0].playerName, sizeof(rows[0].playerName), Tr("Хост сервера", "Server Host"), _TRUNCATE);
+        strncpy_s(rows[0].statusText, sizeof(rows[0].statusText), Tr("Хост", "Host"), _TRUNCATE);
+        rowCount = 1;
+    }
+
+    LockstepRosterEntry lsRoster[LOCKSTEP_MAX_PLAYERS] = {};
+    const int lsCount = LockstepNet_GetRoster(lsRoster, LOCKSTEP_MAX_PLAYERS);
+    const int localSlot = SaveSync_GetLocalPlayerSlot();
+    const bool allowHostKick = SaveSync_IsHostRole() && (st == SESSION_HOST_LISTENING || st == SESSION_HOST_IN_GAME);
+    const int effMax = TwoStates_GetEffectiveMaxPlayers();
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.13f, 0.09f, 0.08f, 0.96f));
+    if (ImGui::BeginChild("##lobby_roster_scroll", ImVec2(winW - 40.0f, 210.0f), ImGuiChildFlags_Borders)) {
+        const ImGuiTableFlags tFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                       ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_SizingStretchProp;
+        if (ImGui::BeginTable("##lobby_roster_tbl", 6, tFlags)) {
+            ImGui::TableSetupColumn(Tr("#Слот", "#Slot"), ImGuiTableColumnFlags_WidthFixed, 68.0f);
+            ImGui::TableSetupColumn(Tr("Игрок", "Name"), ImGuiTableColumnFlags_WidthStretch, 1.35f);
+            ImGui::TableSetupColumn(Tr("Статус", "State"), ImGuiTableColumnFlags_WidthStretch, 1.45f);
+            ImGui::TableSetupColumn(Tr("Дельта %", "Delta %"), ImGuiTableColumnFlags_WidthFixed, 92.0f);
+            ImGui::TableSetupColumn(Tr("Пинг", "RTT (ms)"), ImGuiTableColumnFlags_WidthFixed, 76.0f);
+            ImGui::TableSetupColumn(Tr("Действ.", "Action"), ImGuiTableColumnFlags_WidthFixed, 68.0f);
+            ImGui::TableHeadersRow();
+
+            bool slotOccupied[LOCKSTEP_MAX_PLAYERS + 1] = {};
+            for (int i = 0; i < rowCount; ++i) {
+                const int sl = rows[i].playerSlot;
+                if (sl >= 1 && sl <= LOCKSTEP_MAX_PLAYERS) slotOccupied[sl] = true;
+                const int rtt = LookupPeerRttMs(lsRoster, lsCount, sl, rows[i].isHost);
+                DrawLobbyMode0RosterRow(rows[i], localSlot, rtt, allowHostKick);
+            }
+
+            if (st == SESSION_HOST_LISTENING) {
+                for (int sl = 2; sl <= effMax; ++sl) {
+                    if (slotOccupied[sl]) continue;
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextDisabled("#%d", sl);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextDisabled(Tr("Свободный слот", "Open Slot"));
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TextDisabled(Tr("Ожидание входа...", "Waiting to join..."));
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::TextDisabled("—");
+                    ImGui::TableSetColumnIndex(4);
+                    ImGui::TextDisabled("—");
+                    ImGui::TableSetColumnIndex(5);
+                    ImGui::TextDisabled("—");
+                }
+            }
+            ImGui::EndTable();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
 }
 
 static void DrawLobbyPlayersBox(SessionState st, bool isReconnect, float winW)
@@ -609,6 +879,39 @@ static void DrawLobbyEditableBorderRow(bool isDiag, float borderW)
     }
 }
 
+static void DrawLobbyMode0HostPolicyRow()
+{
+    const int curMax = TwoStates_GetMaxPlayers();
+    char maxBtn[96] = {};
+    _snprintf_s(maxBtn, sizeof(maxBtn), _TRUNCATE,
+                Tr("Макс. игроков: %d", "Max Players: %d"), curMax);
+    if (ImGui::Button(maxBtn, ImVec2(210.0f, 26.0f))) {
+        int nextMax = (curMax >= REPUBLICMP_MAX_ONE_STATE_PLAYERS) ? 2 : (curMax + 1);
+        if (nextMax < 2) nextMax = 2;
+        TwoStates_SetMaxPlayers(nextMax);
+        TwoStates_SaveSettings();
+        SyncHostLobbyPresenceAfterSettingEdit();
+    }
+
+    ImGui::SameLine();
+    const bool allowHj = TwoStates_GetAllowHotJoin();
+    if (ImGui::Button(Lang_HotJoinToggleLabel(allowHj), ImVec2(195.0f, 26.0f))) {
+        const bool nextHj = !allowHj;
+        TwoStates_SetAllowHotJoin(nextHj);
+        TwoStates_SaveSettings();
+        SyncHostLobbyPresenceAfterSettingEdit();
+        TwoStates_AddToast(Lang_HotJoinToast(nextHj), nextHj ? 1 : 0);
+    }
+
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.38f, 1.0f));
+    ImGui::TextUnformatted(Lang_HostOnlySpeedBadge());
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", Lang_HostOnlySpeedTooltip());
+    }
+}
+
 static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool fullCap, float borderW)
 {
     char modeBtn[128];
@@ -622,12 +925,13 @@ static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool full
         TwoStates_SetMode(nextMode);
         TwoStates_ReapplyWaitingLobbySettings();
         TwoStates_SaveSettings();
-        if (SaveSync_GetState() == SESSION_HOST_LISTENING && !SaveSync_IsWaitingForReconnect()) {
-            LanDiscovery_UpdateHostingMode(static_cast<uint8_t>(nextMode));
-        }
+        SyncHostLobbyPresenceAfterSettingEdit();
     }
 
-    if (!twoStates) return;
+    if (!twoStates) {
+        DrawLobbyMode0HostPolicyRow();
+        return;
+    }
 
     ImGui::SameLine();
     char capBtn[128];
@@ -645,21 +949,27 @@ static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool full
 
 static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
 {
-    const bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
+    const bool twoStates = IsTwoStatesLobbyActive();
     const bool fullCap = TwoStates_GetFullStartingCapital();
     const float borderW = TwoStates_GetBorderHalfWidth();
     const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
     const bool lockTreasuryRules = isReconnect || TwoStates_IsLoadedFromCoopSave();
-    const float childHeight = twoStates ? (lockTreasuryRules ? 182.0f : 186.0f) : 152.0f;
+    const int effMax = TwoStates_GetEffectiveMaxPlayers();
+    const float childHeight = twoStates ? (lockTreasuryRules ? 182.0f : 186.0f) : 178.0f;
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.08f, 0.95f));
     ImGui::BeginChild("##lobby_host_settings", ImVec2(winW - 40.0f, childHeight), true);
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.34f, 1.0f));
-        ImGui::TextUnformatted(lockTreasuryRules
-            ? Tr("ПАРАМЕТРЫ ЗАГРУЖЕННОЙ КООП-СЕССИИ:", "LOADED CO-OP SESSION PARAMETERS:")
-            : Tr("НАСТРОЙКИ ПАРТИИ (МОЖНО ИЗМЕНИТЬ ДО ВХОДА ИГРОКА 2):",
-                 "SESSION SETTINGS (EDITABLE BEFORE PLAYER 2 JOINS):"));
+        if (lockTreasuryRules) {
+            ImGui::TextUnformatted(Tr("ПАРАМЕТРЫ ЗАГРУЖЕННОЙ КООП-СЕССИИ:", "LOADED CO-OP SESSION PARAMETERS:"));
+        } else if (!twoStates && effMax > 2) {
+            ImGui::TextUnformatted(Tr("НАСТРОЙКИ ПАРТИИ (РЕЖИМ 1 ГОСУДАРСТВО — ДО 10 ИГРОКОВ):",
+                                      "SESSION SETTINGS (ONE-STATE MODE — UP TO 10 PLAYERS):"));
+        } else {
+            ImGui::TextUnformatted(Tr("НАСТРОЙКИ ПАРТИИ (МОЖНО ИЗМЕНИТЬ ДО СТАРТА):",
+                                      "SESSION SETTINGS (EDITABLE BEFORE START):"));
+        }
         ImGui::PopStyleColor();
 
         PushSovietButtonStyle(false);
@@ -676,6 +986,9 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
         } else {
             ImGui::Text(Tr("Режим: %s", "Mode: %s"),
                         Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"));
+            if (SaveSync_IsHostRole()) {
+                DrawLobbyMode0HostPolicyRow();
+            }
         }
         PopSovietButtonStyle();
 
@@ -698,8 +1011,13 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
 
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.88f, 0.74f, 0.48f, 1.0f));
-        ImGui::TextWrapped(Tr("Внимание: пока второй игрок не подключится и не загрузит карту, время принудительно остановлено, а строительство, прокладка дорог, снос и изменение рельефа заблокированы для сохранения 100%% синхронизации.",
-                              "Note: until the second player connects and loads the map, time is held on pause and building, road laying, demolition, and terraforming are locked to guarantee 100%% synchronization."));
+        if (!twoStates && effMax > 2) {
+            ImGui::TextWrapped(Tr("Внимание: пока Хост не нажмёт «НАЧАТЬ ИГРУ» и все подключённые игроки не загрузят карту, время остановлено, а строительство и изменение рельефа заблокированы.",
+                                  "Note: until the Host clicks 'START GAME' and all connected players finish loading the map, time is paused and building/terraforming stay locked."));
+        } else {
+            ImGui::TextWrapped(Tr("Внимание: пока второй игрок не подключится и не загрузит карту, время принудительно остановлено, а строительство, прокладка дорог, снос и изменение рельефа заблокированы для сохранения 100%% синхронизации.",
+                                  "Note: until the second player connects and loads the map, time is held on pause and building, road laying, demolition, and terraforming are locked to guarantee 100%% synchronization."));
+        }
         ImGui::PopStyleColor();
     }
     ImGui::EndChild();
@@ -710,22 +1028,45 @@ static void DrawLobbyActionButtons(SessionState st, bool syncActive, bool isReco
 {
     ImGui::Spacing();
     if (st == SESSION_HOST_LISTENING && !syncActive) {
+        const bool twoStates = IsTwoStatesLobbyActive();
+        if (!twoStates) {
+            int curP = 1, maxP = 2;
+            SaveSync_GetPlayerCounts(&curP, &maxP);
+            const bool canStart = SaveSync_CanHostStartLobbyGame();
+            char startBtn[112] = {};
+            _snprintf_s(startBtn, sizeof(startBtn), _TRUNCATE,
+                        Tr("★ НАЧАТЬ ИГРУ (%d/%d) ★###lobby_start_game",
+                           "★ START GAME (%d/%d) ★###lobby_start_game"),
+                        curP, maxP);
+            ImGui::BeginDisabled(!canStart);
+            PushSovietButtonStyle(true);
+            if (ImGui::Button(startBtn, ImVec2(265.0f, 32.0f))) {
+                SaveSync_RequestStartLobbyGame();
+            }
+            PopSovietButtonStyle();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        }
+
         PushSovietButtonStyle(false);
-        if (ImGui::Button(Tr("Осмотр карты [Tab]", "Inspect Map [Tab]"), ImVec2(isReconnect ? 155.0f : 185.0f, 32.0f))) {
+        const float inspectW = twoStates ? (isReconnect ? 155.0f : 185.0f) : 180.0f;
+        if (ImGui::Button(Tr("Осмотр карты [Tab]", "Inspect Map [Tab]"), ImVec2(inspectW, 32.0f))) {
             SyncBlock_SetMapInspectMode(true);
         }
-        ImGui::SameLine();
-        bool b3d = TwoStates_GetShow3DBorder();
-        char b3dLabel[64];
-        _snprintf_s(b3dLabel, sizeof(b3dLabel), _TRUNCATE,
-                    Tr("3D-Граница [F7]: %s", "3D Border [F7]: %s"),
-                    b3d ? Tr("ВКЛ", "ON") : Tr("ВЫКЛ", "OFF"));
-        if (ImGui::Button(b3dLabel, ImVec2(isReconnect ? 160.0f : 175.0f, 32.0f))) {
-            TwoStates_SetShow3DBorder(!b3d);
+        if (twoStates) {
+            ImGui::SameLine();
+            bool b3d = TwoStates_GetShow3DBorder();
+            char b3dLabel[64];
+            _snprintf_s(b3dLabel, sizeof(b3dLabel), _TRUNCATE,
+                        Tr("3D-Граница [F7]: %s", "3D Border [F7]: %s"),
+                        b3d ? Tr("ВКЛ", "ON") : Tr("ВЫКЛ", "OFF"));
+            if (ImGui::Button(b3dLabel, ImVec2(isReconnect ? 160.0f : 175.0f, 32.0f))) {
+                TwoStates_SetShow3DBorder(!b3d);
+            }
         }
         if (isReconnect) {
             ImGui::SameLine();
-            if (ImGui::Button(Tr("Сохранить кооп-игру", "Save Co-op Game"), ImVec2(160.0f, 32.0f))) {
+            if (ImGui::Button(Tr("Сохранить кооп-игру", "Save Co-op Game"), ImVec2(155.0f, 32.0f))) {
                 if (TwoStates_TriggerQuickCoopSave()) {
                     TwoStates_AddToast(Tr("Кооп-сохранение записано в банк коопа",
                                           "Co-op save written to Co-op bank"), 1);
@@ -736,7 +1077,8 @@ static void DrawLobbyActionButtons(SessionState st, bool syncActive, bool isReco
 
         ImGui::SameLine();
         PushSovietButtonStyle(true);
-        if (ImGui::Button(Tr("Остановить сервер", "Stop Server"), ImVec2(isReconnect ? 155.0f : 280.0f, 32.0f))) {
+        const float stopW = twoStates ? (isReconnect ? 155.0f : 280.0f) : (isReconnect ? 155.0f : 185.0f);
+        if (ImGui::Button(Tr("Остановить сервер", "Stop Server"), ImVec2(stopW, 32.0f))) {
             SaveSync_RequestDisconnect();
         }
         PopSovietButtonStyle();
@@ -1090,13 +1432,23 @@ static void DrawClientHostLostModal(const ImGuiIO& io)
 
     DrawFullscreenDimmer(io, "##republicmp_host_lost_dimmer");
 
+    const bool isDesyncEviction = Lang_IsDesyncReason(info.reason);
     char headerTitle[160] = {};
-    _snprintf_s(headerTitle, sizeof(headerTitle), _TRUNCATE,
-                Tr("★ СВЯЗЬ С ХОСТОМ ПОТЕРЯНА (RepublicMP v%s) ★",
-                   "★ CONNECTION TO HOST LOST (RepublicMP v%s) ★"),
-                REPUBLICMP_VERSION);
-    const char* subTitle = Tr("СЕРВЕР ЗАКРЫЛСЯ ИЛИ ОТКЛЮЧИЛСЯ — СИМУЛЯЦИЯ ПРИОСТАНОВЛЕНА",
-                              "HOST DISCONNECTED OR CRASHED — SIMULATION HELD ON PAUSE");
+    if (isDesyncEviction) {
+        _snprintf_s(headerTitle, sizeof(headerTitle), _TRUNCATE,
+                    Tr("★ РАССИНХРОНИЗАЦИЯ С СЕРВЕРОМ (RepublicMP v%s) ★",
+                       "★ SIMULATION DESYNC EVICTION (RepublicMP v%s) ★"),
+                    REPUBLICMP_VERSION);
+    } else {
+        _snprintf_s(headerTitle, sizeof(headerTitle), _TRUNCATE,
+                    Tr("★ СВЯЗЬ С ХОСТОМ ПОТЕРЯНА (RepublicMP v%s) ★",
+                       "★ CONNECTION TO HOST LOST (RepublicMP v%s) ★"),
+                    REPUBLICMP_VERSION);
+    }
+    const char* subTitle = isDesyncEviction
+        ? Lang_DesyncEvictedSubtitle()
+        : Tr("СЕРВЕР ЗАКРЫЛСЯ ИЛИ ОТКЛЮЧИЛСЯ — СИМУЛЯЦИЯ ПРИОСТАНОВЛЕНА",
+             "HOST DISCONNECTED OR CRASHED — SIMULATION HELD ON PAUSE");
 
     float winW = 780.0f;
     if (!BeginGosplanModalCard(io, "##republicmp_client_host_lost_card", 780.0f,
@@ -1121,24 +1473,36 @@ static void DrawClientHostLostModal(const ImGuiIO& io)
 
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.91f, 0.86f, 1.0f));
-        ImGui::TextWrapped(Tr(
-            "Хост прекратил отвечать — возможно, сервер был закрыт, потерялся интернет или игра хоста вылетела.\n"
-            "Игра автоматически поставлена на паузу, чтобы ваша республика не разошлась с сохранением хоста.",
-            "The host stopped responding — their game may have exited, crashed, or lost network connectivity.\n"
-            "Your game was automatically paused so your world state does not diverge from the host."));
+        if (isDesyncEviction) {
+            ImGui::TextWrapped("%s", Lang_DesyncEvictedBody());
+        } else {
+            ImGui::TextWrapped(Tr(
+                "Хост прекратил отвечать — возможно, сервер был закрыт, потерялся интернет или игра хоста вылетела.\n"
+                "Игра автоматически поставлена на паузу, чтобы ваша республика не разошлась с сохранением хоста.",
+                "The host stopped responding — their game may have exited, crashed, or lost network connectivity.\n"
+                "Your game was automatically paused so your world state does not diverge from the host."));
+        }
         ImGui::PopStyleColor();
 
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.78f, 0.64f, 1.0f));
-        ImGui::TextWrapped(Tr(
-            "Что делать дальше:\n"
-            "  • Переподключиться: дождитесь перезапуска сервера у друга и нажмите кнопку ниже.\n"
-            "  • Выйти в главное меню: вернуться в меню, чтобы выбрать другой сервер или сохранение.\n"
-            "  • Продолжить локально: снять сетевой блок и играть в одиночку с текущего момента.",
-            "Recommended next steps:\n"
-            "  • Reconnect: wait for your friend to reopen the server, then click Reconnect.\n"
-            "  • Exit to Main Menu: return to the menu to join another server or load a save.\n"
-            "  • Continue Offline: stay in this map as local singleplayer."));
+        ImGui::TextWrapped(isDesyncEviction
+            ? Tr("Что делать дальше:\n"
+                 "  • Переподключиться к хосту: сразу загрузить свежий мир хоста и вернуться в свой слот.\n"
+                 "  • Выйти в главное меню: вернуться в меню игры.\n"
+                 "  • Продолжить без сети: играть локально в одиночку с текущего момента.",
+                 "Recommended next steps:\n"
+                 "  • Reconnect to Host: immediately download the host's world state and reclaim your slot.\n"
+                 "  • Exit to Main Menu: return to the game's main menu.\n"
+                 "  • Continue Offline: keep playing locally in singleplayer.")
+            : Tr("Что делать дальше:\n"
+                 "  • Переподключиться: дождитесь перезапуска сервера у друга и нажмите кнопку ниже.\n"
+                 "  • Выйти в главное меню: вернуться в меню, чтобы выбрать другой сервер или сохранение.\n"
+                 "  • Продолжить локально: снять сетевой блок и играть в одиночку с текущего момента.",
+                 "Recommended next steps:\n"
+                 "  • Reconnect: wait for your friend to reopen the server, then click Reconnect.\n"
+                 "  • Exit to Main Menu: return to the menu to join another server or load a save.\n"
+                 "  • Continue Offline: stay in this map as local singleplayer."));
         ImGui::PopStyleColor();
 
         ImGui::Spacing();
@@ -1175,6 +1539,37 @@ static void DrawClientHostLostModal(const ImGuiIO& io)
     ImGui::EndChild();
     ImGui::PopStyleColor();
     EndGosplanModalCard();
+}
+
+static void DrawHotJoinNonBlockingBanner(const ImGuiIO& io, const SaveSyncHotJoinStatus& hj)
+{
+    const float maxW = (io.DisplaySize.x > 500.0f)
+        ? std::min(760.0f, io.DisplaySize.x - 40.0f)
+        : 440.0f;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 18.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(380.0f, 0.0f), ImVec2(maxW, 180.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.14f, 0.10f, 0.07f, 0.94f));
+    ImGui::PushStyleColor(ImGuiCol_Border,   ImVec4(0.95f, 0.74f, 0.22f, 0.95f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 9.0f));
+
+    const ImGuiWindowFlags bannerFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                         ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("##republicmp_hotjoin_banner", nullptr, bannerFlags)) {
+        ImGui::TextColored(ImVec4(0.98f, 0.84f, 0.34f, 1.0f), "%s", Lang_HotJoinBannerTitle());
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + maxW - 28.0f);
+        ImGui::TextColored(ImVec4(0.92f, 0.89f, 0.82f, 1.0f), "%s",
+                           hj.bannerText[0] ? hj.bannerText
+                                            : Tr("Подключение нового игрока в фоне...",
+                                                 "New player hot-joining in background..."));
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
 }
 
 struct SyncBlockTickResult {
@@ -1226,22 +1621,28 @@ void SyncBlock_Draw()
     const bool syncActive = fs.syncActive;
     const bool waitingLobby = fs.waitingLobby;
 
+    ImGuiIO& io = ImGui::GetIO();
     if (fs.downloadActive) {
-        ImGuiIO& io = ImGui::GetIO();
         DrawWorkshopDownloadModal(io);
         return;
     }
 
     if (fs.clientHostLostModal) {
-        ImGuiIO& io = ImGui::GetIO();
         DrawClientHostLostModal(io);
         return;
     }
 
-    if (!syncActive && !waitingLobby)
+    SaveSyncHotJoinStatus hj = {};
+    const bool hasHotJoin = SaveSync_GetHotJoinStatus(&hj) && hj.active;
+    if (hasHotJoin && !hj.inBarrier && !waitingLobby &&
+        st != SESSION_HOST_JOINING && st != SESSION_CLIENT_JOINING) {
+        DrawHotJoinNonBlockingBanner(io, hj);
+        return;
+    }
+
+    if (!syncActive && !waitingLobby && !(hasHotJoin && hj.inBarrier))
         return;
 
-    ImGuiIO& io = ImGui::GetIO();
     bool isReconnect = SaveSync_IsWaitingForReconnect();
 
     if (waitingLobby && !syncActive && SyncBlock_IsMapInspectMode()) {
@@ -1268,6 +1669,9 @@ void SyncBlock_Draw()
             stepElapsedSec = static_cast<unsigned long long>((now - g_stepStartTick) / 1000ULL);
         }
     }
+    if (hasHotJoin && hj.inBarrier && hj.bannerText[0] && (strcmp(text, "Syncing...") == 0 || !text[0])) {
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%s", hj.bannerText);
+    }
 
     DrawFullscreenDimmer(io, "##republicmp_lobby_dimmer");
 
@@ -1277,27 +1681,51 @@ void SyncBlock_Draw()
                    "★ GOSPLAN USSR — CO-OP COMMAND LOBBY (RepublicMP v%s) ★"),
                 REPUBLICMP_VERSION);
 
+    const bool twoStates = IsTwoStatesLobbyActive();
+    int curP = 1, maxP = 2;
+    SaveSync_GetPlayerCounts(&curP, &maxP);
+
+    char subTitleBuf[192] = {};
     const char* subTitle = "";
-    if (st == SESSION_HOST_LISTENING && isReconnect) {
+    if (hasHotJoin && hj.inBarrier) {
+        subTitle = Tr("ДОЗАХОД НОВОГО ИГРОКА — БАРЬЕРНАЯ СИНХРОНИЗАЦИЯ МИРА",
+                      "MID-GAME HOT-JOIN — BARRIER WORLD SYNCHRONIZATION");
+    } else if (st == SESSION_HOST_LISTENING && isReconnect) {
         subTitle = Tr("ПАРТНЁР ОТКЛЮЧИЛСЯ — ИГРА ПРИНУДИТЕЛЬНО НА ПАУЗЕ ДО ПЕРЕПОДКЛЮЧЕНИЯ",
                       "PARTNER DISCONNECTED — GAME HELD ON PAUSE UNTIL RECONNECT");
     } else if (st == SESSION_HOST_LISTENING) {
-        subTitle = Tr("СЕРВЕР ОТКРЫТ — ОЖИДАНИЕ ВТОРОГО ИГРОКА (ИГРА НА ПАУЗЕ)",
-                      "SERVER OPEN — WAITING FOR SECOND PLAYER (GAME PAUSED)");
+        if (!twoStates && maxP > 2) {
+            _snprintf_s(subTitleBuf, sizeof(subTitleBuf), _TRUNCATE,
+                        Tr("СЕРВЕР ОТКРЫТ (%d/%d ИГРОКОВ) — ОЖИДАНИЕ ИГРОКОВ И СТАРТА ХОСТА",
+                           "SERVER OPEN (%d/%d PLAYERS) — WAITING FOR PLAYERS & HOST START"),
+                        curP, maxP);
+            subTitle = subTitleBuf;
+        } else {
+            subTitle = Tr("СЕРВЕР ОТКРЫТ — ОЖИДАНИЕ ВТОРОГО ИГРОКА (ИГРА НА ПАУЗЕ)",
+                          "SERVER OPEN — WAITING FOR SECOND PLAYER (GAME PAUSED)");
+        }
     } else if (st == SESSION_HOST_JOINING) {
-        subTitle = Tr("ВТОРОЙ ИГРОК ПОДКЛЮЧАЕТСЯ — ПЕРЕДАЧА И СИНХРОНИЗАЦИЯ МИРА",
-                      "SECOND PLAYER JOINING — TRANSFERRING & SYNCHRONIZING WORLD");
+        subTitle = (!twoStates && maxP > 2)
+            ? Tr("ЗАПУСК ПАРТИИ — ПЕРЕДАЧА И СИНХРОНИЗАЦИЯ МИРА ИГРОКАМ",
+                 "STARTING SESSION — TRANSFERRING & SYNCHRONIZING WORLD TO PLAYERS")
+            : Tr("ВТОРОЙ ИГРОК ПОДКЛЮЧАЕТСЯ — ПЕРЕДАЧА И СИНХРОНИЗАЦИЯ МИРА",
+                 "SECOND PLAYER JOINING — TRANSFERRING & SYNCHRONIZING WORLD");
     } else {
         subTitle = Tr("ПОДКЛЮЧЕНИЕ К КОМАНДНОМУ СЕРВЕРУ — СИНХРОНИЗАЦИЯ МИРА",
                       "CONNECTING TO HOST SERVER — SYNCHRONIZING WORLD");
     }
 
-    float winW = 700.0f;
-    if (BeginGosplanModalCard(io, "##republicmp_coop_lobby_card", 700.0f,
+    const float baseCardW = twoStates ? 700.0f : 820.0f;
+    float winW = baseCardW;
+    if (BeginGosplanModalCard(io, "##republicmp_coop_lobby_card", baseCardW,
                               IM_COL32(112, 22, 20, 255), headerTitle, subTitle, &winW)) {
-        DrawLobbyPlayersBox(st, isReconnect, winW);
+        if (twoStates) {
+            DrawLobbyPlayersBox(st, isReconnect, winW);
+        } else {
+            DrawLobbyMode0RosterBox(st, winW);
+        }
 
-        if (syncActive || st == SESSION_HOST_JOINING || st == SESSION_CLIENT_JOINING) {
+        if (syncActive || (hasHotJoin && hj.inBarrier) || st == SESSION_HOST_JOINING || st == SESSION_CLIENT_JOINING) {
             DrawLobbySyncProgressBox(step, totalSteps, percent, queuedBytes, totalBytes,
                                      speedMbSec, stepElapsedSec, text, winW);
         } else {

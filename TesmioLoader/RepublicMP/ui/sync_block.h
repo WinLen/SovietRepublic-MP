@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// In-game Soviet Co-op Waiting Lobby & Save-Sync overlay.
-// Shown while the Host is waiting for the second player (initial start or
-// reconnect after partner disconnect) and while save transfer / world load
+// In-game Soviet Co-op Waiting Lobby, 10-player Mode=0 Gosplan Roster,
+// non-blocking Mid-Game Hot-Join top banner & Save-Sync overlay.
+// Shown while the Host is waiting in the lobby (2-player Two-States or 2..10-player
+// One-State mode) and while save transfer / hot-join barrier / world load
 // synchronization is in progress.
 #pragma once
 

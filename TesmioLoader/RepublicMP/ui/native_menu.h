@@ -22,6 +22,9 @@ struct NativeMenuFriendInfo {
     char name[64];
     bool inThisGame;
     bool isHosting;
+    uint8_t curPlayers = 0;
+    uint8_t maxPlayers = 0;
+    uint8_t twoStatesMode = 0;
 };
 
 enum JoinMenuActionKind {
@@ -43,6 +46,8 @@ struct JoinPlanEntry {
     LanHostEntry lanHost;
     char connectTarget[64];
     std::wstring label;
+    uint8_t friendCurPlayers = 0;
+    uint8_t friendMaxPlayers = 0;
 };
 
 void NativeMenu_Bind(const TsmHost* host);
@@ -76,6 +81,7 @@ std::wstring NativeMenu_Utf8ToWideSafe(const char* utf8);
 std::wstring NativeMenu_TruncateLabel(const std::wstring& text,
                                       size_t maxChars = NATIVE_JOIN_MAX_LABEL_CHARS);
 std::wstring NativeMenu_FormatLanHostLabel(const LanHostEntry& host);
+std::wstring NativeMenu_FormatSteamFriendLabel(const NativeMenuFriendInfo& friendInfo);
 bool NativeMenu_FormatConnectTarget(const LanHostEntry& host, char* outTarget, size_t outCap);
 std::vector<JoinPlanEntry> NativeMenu_PlanJoinEntries(
     bool localPcHostWaiting,

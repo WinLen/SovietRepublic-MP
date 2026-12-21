@@ -158,3 +158,83 @@ inline const wchar_t* Lang_CopySteamCodeLabelW()
 {
     return TrW(L"Скопировать код Steam", L"Copy Steam Code");
 }
+
+inline const char* Lang_HostOnlySpeedBadge()
+{
+    return Tr("Пауза/Скор.: Только Хост", "Pause/Speed: Host Only");
+}
+
+inline const wchar_t* Lang_HostOnlySpeedBadgeW()
+{
+    return TrW(L"Пауза/Скор.: Только Хост", L"Pause/Speed: Host Only");
+}
+
+inline const char* Lang_HostOnlySpeedTooltip()
+{
+    return Tr("В режиме «1 государство» паузой и скоростью симуляции управляет только Хост (Esc у клиентов не ставит сервер на паузу).",
+              "In One-State mode, only the Host controls pause and simulation speed (opening Esc on clients never pauses the server).");
+}
+
+inline const char* Lang_HotJoinToggleLabel(bool enabled)
+{
+    return enabled ? Tr("Дозаход: ВКЛ", "Hot-Join: ON")
+                   : Tr("Дозаход: ВЫКЛ", "Hot-Join: OFF");
+}
+
+inline const wchar_t* Lang_HotJoinToggleLabelW(bool enabled)
+{
+    return enabled ? TrW(L"Дозаход: ВКЛ", L"Hot-Join: ON")
+                   : TrW(L"Дозаход: ВЫКЛ", L"Hot-Join: OFF");
+}
+
+inline const char* Lang_HotJoinToast(bool enabled)
+{
+    return enabled
+        ? Tr("Дозаход в идущую партию включён (новые игроки могут подключаться без остановки игры)",
+             "Mid-game hot-join enabled (new players can join while the game is running)")
+        : Tr("Дозаход отключён (вход новых игроков закрыт, переподключение вылетевших доступно)",
+             "Mid-game hot-join disabled (new joins closed; disconnected players can still reconnect)");
+}
+
+inline const char* Lang_MaxPlayersLockedToast()
+{
+    return Tr("В режиме «2 государства» число игроков фиксировано: 2 (Запад и Восток). Для 2–10 игроков выберите «1 государство».",
+              "In Two-States mode, player count is locked to 2 (West & East). Switch to One-State mode for 2-10 players.");
+}
+
+inline const char* Lang_ServerFullToast()
+{
+    return Tr("Сервер заполнен (достигнут максимум игроков)",
+              "Server is full (maximum player count reached)");
+}
+
+inline const char* Lang_HotJoinBannerTitle()
+{
+    return Tr("★ ДОЗАХОД ИГРОКА В ПАРТИЮ (БЕЗ ПАУЗЫ) ★",
+              "★ PLAYER HOT-JOINING SESSION (NO PAUSE) ★");
+}
+
+inline bool Lang_IsDesyncReason(const char* reason)
+{
+    if (!reason || !reason[0]) return false;
+    return (strstr(reason, "desync") != nullptr) ||
+           (strstr(reason, "Desync") != nullptr) ||
+           (strstr(reason, "DESYNC") != nullptr) ||
+           (strstr(reason, "state mismatch") != nullptr) ||
+           (strstr(reason, "Рассинхрон") != nullptr) ||
+           (strstr(reason, "рассинхрон") != nullptr);
+}
+
+inline const char* Lang_DesyncEvictedSubtitle()
+{
+    return Tr("РАССИНХРОНИЗАЦИЯ С СЕРВЕРОМ — ВАШ СЛОТ СОХРАНЁН ДЛЯ ПЕРЕПОДКЛЮЧЕНИЯ",
+              "SIMULATION DESYNC DETECTED — YOUR PLAYER SLOT IS RESERVED FOR RECONNECT");
+}
+
+inline const char* Lang_DesyncEvictedBody()
+{
+    return Tr("Обнаружено расхождение состояния симуляции между вашим ПК и сервером. Остальные игроки продолжают игру без прерывания, а ваш слот и позиция камеры сохранены на сервере.\n"
+              "Нажмите «Переподключиться к хосту», чтобы загрузить актуальный мир хоста и вернуться в партию.",
+              "A simulation state mismatch was detected between your PC and the host. Other players continue uninterrupted, and your slot and camera position remain reserved on the server.\n"
+              "Click 'Reconnect to Host' to download the host's current world state and rejoin.");
+}

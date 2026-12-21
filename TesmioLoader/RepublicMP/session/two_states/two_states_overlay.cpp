@@ -627,6 +627,87 @@ static bool IsInOrbitView()
            activeOrbit >= 0;
 }
 
+struct PlayerRgbColor {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+};
+
+static constexpr PlayerRgbColor kPlayerPalette[TWO_STATES_MAX_PLAYER_SLOTS] = {
+    { 250, 200,  60 }, // 0: Soviet Gold (Host / Slot #1)
+    {  60, 215, 255 }, // 1: Sky Cyan (Slot #2)
+    { 255, 115,  55 }, // 2: Coral Orange (Slot #3)
+    { 195, 110, 255 }, // 3: Orchid Violet (Slot #4)
+    { 155, 235,  65 }, // 4: Spring Lime (Slot #5)
+    { 255,  95, 175 }, // 5: Hot Magenta (Slot #6)
+    {  80, 145, 255 }, // 6: Royal Azure (Slot #7)
+    {  45, 225, 185 }, // 7: Turquoise Teal (Slot #8)
+    { 255,  75,  85 }, // 8: Crimson Red (Slot #9)
+    { 255, 185, 140 }, // 9: Ivory Peach (Slot #10)
+};
+
+void TwoStates_GetPlayerColorRgba(int colorIdx, uint8_t* outR, uint8_t* outG, uint8_t* outB)
+{
+    const int n = TWO_STATES_MAX_PLAYER_SLOTS;
+    const int idx = ((colorIdx % n) + n) % n;
+    if (outR) *outR = kPlayerPalette[idx].r;
+    if (outG) *outG = kPlayerPalette[idx].g;
+    if (outB) *outB = kPlayerPalette[idx].b;
+}
+
+static int CollectActivePeerCursors(PartnerCursorInfo* outPeers, int maxPeers, bool includeMuted)
+{
+    if (!outPeers || maxPeers <= 0 || !LockstepNet_IsConnected()) return 0;
+    PartnerCursorInfo raw[LOCKSTEP_MAX_PEERS] = {};
+    int rawCount = 0;
+    LockstepNet_GetPeerCursors(raw, LOCKSTEP_MAX_PEERS, &rawCount);
+    if (rawCount <= 0) {
+        PartnerCursorInfo single = LockstepNet_GetPartnerCursor();
+        if (single.valid) {
+            raw[0] = single;
+            rawCount = 1;
+        }
+    }
+    int count = 0;
+    for (int i = 0; i < rawCount && count < maxPeers; ++i) {
+        if (!raw[i].valid) continue;
+        if (!includeMuted && raw[i].muted) continue;
+        outPeers[count++] = raw[i];
+    }
+    return count;
+}
+
+static void ResolvePeerSlotAndName(const PartnerCursorInfo& pc, unsigned* outSlot, const char** outName)
+{
+    const unsigned slot = (pc.playerSlot >= 1u && pc.playerSlot <= static_cast<unsigned>(TWO_STATES_MAX_PLAYER_SLOTS))
+        ? static_cast<unsigned>(pc.playerSlot)
+        : (LockstepNet_IsHost() ? 2u : 1u);
+    const char* fallback = (slot == 1u) ? Tr("Хост", "Host") : Tr("Партнёр", "Partner");
+    if (outSlot) *outSlot = slot;
+    if (outName) *outName = (pc.playerName[0] != '\0') ? pc.playerName : fallback;
+}
+
+static void ResolvePeerWorldTarget(const PartnerCursorInfo& pc, bool preferPing, ULONGLONG now,
+                                   float* outX, float* outZ)
+{
+    float tx = pc.x;
+    float tz = pc.z;
+    if (preferPing && pc.hasPing && now >= pc.pingReceivedMs && (now - pc.pingReceivedMs) < PING_LIFETIME_MS) {
+        tx = pc.pingX;
+        tz = pc.pingZ;
+    } else if (fabsf(tx) < 0.01f && fabsf(tz) < 0.01f) {
+        if (fabsf(pc.camLookAt[0]) > 0.01f || fabsf(pc.camLookAt[2]) > 0.01f) {
+            tx = pc.camLookAt[0];
+            tz = pc.camLookAt[2];
+        } else {
+            tx = pc.camX;
+            tz = pc.camZ;
+        }
+    }
+    *outX = tx;
+    *outZ = tz;
+}
+
 bool TwoStates_JumpCameraTo(float wx, float wz)
 {
     if (IsInOrbitView() || !SaveSync_IsWorldLoaded() || !isfinite(wx) || !isfinite(wz)) return false;
@@ -646,34 +727,122 @@ bool TwoStates_JumpCameraTo(float wx, float wz)
     return TwoStates_ApplyCameraView(newPos, newLook);
 }
 
+static int FindNewestRecentPingPeer(const PartnerCursorInfo* peers, int count, ULONGLONG now, ULONGLONG maxAgeMs)
+{
+    int bestIdx = -1;
+    ULONGLONG bestRecvMs = 0ULL;
+    for (int i = 0; i < count; ++i) {
+        const PartnerCursorInfo& pc = peers[i];
+        if (!pc.hasPing || now < pc.pingReceivedMs || (now - pc.pingReceivedMs) >= maxAgeMs) continue;
+        if (bestIdx < 0 || pc.pingReceivedMs >= bestRecvMs) {
+            bestIdx = i;
+            bestRecvMs = pc.pingReceivedMs;
+        }
+    }
+    return bestIdx;
+}
+
 bool TwoStates_JumpCameraToPartner()
 {
     if (IsInOrbitView()) return false;
-    PartnerCursorInfo pc = LockstepNet_GetPartnerCursor();
-    if (!pc.valid) {
-        TwoStates_AddToast(Tr("Партнёр ещё не подключён в режиме Lockstep",
-                              "Partner is not connected in Lockstep mode yet"), 2);
+    PartnerCursorInfo peers[LOCKSTEP_MAX_PEERS] = {};
+    const int count = CollectActivePeerCursors(peers, LOCKSTEP_MAX_PEERS, false);
+    if (count <= 0) {
+        TwoStates_AddToast(TwoStates_IsActive()
+            ? Tr("Партнёр ещё не подключён в режиме Lockstep",
+                 "Partner is not connected in Lockstep mode yet")
+            : Tr("Нет активных игроков для перехода камеры [F6]",
+                 "No active unmuted peers available for camera jump [F6]"), 2);
         return false;
     }
-    ULONGLONG now = GetTickCount64();
-    float tx = pc.x, tz = pc.z;
-    if (pc.hasPing && now - pc.pingReceivedMs < PING_LIFETIME_MS) {
-        tx = pc.pingX;
-        tz = pc.pingZ;
-    } else if (fabsf(tx) < 0.01f && fabsf(tz) < 0.01f) {
-        tx = pc.camX;
-        tz = pc.camZ;
+
+    static int s_f6CycleIdx = 0;
+    const ULONGLONG now = GetTickCount64();
+    const int newestPingIdx = FindNewestRecentPingPeer(peers, count, now, 5000ULL);
+    int chosenIdx = newestPingIdx;
+    bool jumpToPing = (newestPingIdx >= 0);
+    if (chosenIdx < 0) {
+        chosenIdx = ((s_f6CycleIdx >= 0) ? s_f6CycleIdx : 0) % count;
+        s_f6CycleIdx = (chosenIdx + 1) % count;
+        jumpToPing = (count == 1);
     }
-    if (TwoStates_JumpCameraTo(tx, tz)) {
-        char msg[160];
+
+    const PartnerCursorInfo& pc = peers[chosenIdx];
+    float tx = 0.0f, tz = 0.0f;
+    ResolvePeerWorldTarget(pc, jumpToPing, now, &tx, &tz);
+    if (!TwoStates_JumpCameraTo(tx, tz)) return false;
+
+    unsigned slotNum = 2u;
+    const char* peerName = nullptr;
+    ResolvePeerSlotAndName(pc, &slotNum, &peerName);
+
+    char msg[160] = {};
+    if (TwoStates_IsActive()) {
         _snprintf_s(msg, sizeof(msg), _TRUNCATE,
                     Tr("[КАМЕРА] Перемещена к партнёру (X=%.0f м, Z=%.0f м)",
                        "[CAMERA] Jumped to partner (X=%.0f m, Z=%.0f m)"),
                     tx, tz);
-        TwoStates_AddToast(msg, 0);
-        return true;
+    } else {
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    Tr("[КАМЕРА] #%u %s (X=%.0f м, Z=%.0f м)",
+                       "[CAMERA] #%u %s (X=%.0f m, Z=%.0f m)"),
+                    slotNum, peerName, tx, tz);
     }
-    return false;
+    TwoStates_AddToast(msg, 0);
+    return true;
+}
+
+bool TwoStates_JumpCameraToSlot(int slot)
+{
+    if (IsInOrbitView() || slot < 1 || slot > TWO_STATES_MAX_PLAYER_SLOTS) return false;
+
+    PartnerCursorInfo peers[LOCKSTEP_MAX_PEERS] = {};
+    const int count = CollectActivePeerCursors(peers, LOCKSTEP_MAX_PEERS, true);
+    const ULONGLONG now = GetTickCount64();
+
+    float tx = 0.0f, tz = 0.0f;
+    char displayName[64] = {};
+    bool foundTarget = false;
+
+    for (int i = 0; i < count; ++i) {
+        if (static_cast<int>(peers[i].playerSlot) == slot) {
+            ResolvePeerWorldTarget(peers[i], true, now, &tx, &tz);
+            const char* nm = nullptr;
+            ResolvePeerSlotAndName(peers[i], nullptr, &nm);
+            strncpy_s(displayName, sizeof(displayName), nm ? nm : "", _TRUNCATE);
+            foundTarget = true;
+            break;
+        }
+    }
+
+    if (!foundTarget) {
+        float savedPos[3] = {}, savedLook[3] = {};
+        if (TwoStates_GetSavedSlotCamera(slot, savedPos, savedLook, displayName, sizeof(displayName))) {
+            tx = savedLook[0];
+            tz = savedLook[2];
+            foundTarget = true;
+        }
+    }
+
+    if (!foundTarget) {
+        char warn[160] = {};
+        _snprintf_s(warn, sizeof(warn), _TRUNCATE,
+                    Tr("Координаты камеры игрока #%d ещё не получены",
+                       "Camera coordinates for player #%d not available yet"),
+                    slot);
+        TwoStates_AddToast(warn, 2);
+        return false;
+    }
+
+    if (!TwoStates_JumpCameraTo(tx, tz)) return false;
+
+    char msg[160] = {};
+    _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                Tr("[КАМЕРА] #%d %s (X=%.0f м, Z=%.0f м)",
+                   "[CAMERA] #%d %s (X=%.0f m, Z=%.0f m)"),
+                slot, displayName[0] ? displayName : Tr("Игрок", "Player"), tx, tz);
+    TwoStates_AddToast(msg, 0);
+    return true;
 }
 
 void TwoStates_SetShow3DBorder(bool on)       { g_show3DBorder = on; }
@@ -1181,11 +1350,10 @@ static void DrawHudPulsingMarker(float px, float py, float cx, float cy, float h
     DrawHudDisk(px, py, innerRadius, innerCol);
 }
 
-static void DrawNativeMinimapPartner(const PartnerCursorInfo& pc, float cx, float cy, float mapSize, float uiScale)
+static void DrawNativeMinimapPartner(const PartnerCursorInfo& pc, int remoteCount,
+                                     float cx, float cy, float mapSize, float uiScale, ULONGLONG now)
 {
-    if (!pc.valid) return;
-    ULONGLONG now = GetTickCount64();
-    if (now - pc.lastUpdateMs >= 10000) return;
+    if (!pc.valid || now < pc.lastUpdateMs || (now - pc.lastUpdateMs) >= 10000ULL) return;
     if (!isfinite(pc.camPos[0]) || !isfinite(pc.camPos[2])) return;
 
     float px = 0.0f, py = 0.0f;
@@ -1193,29 +1361,49 @@ static void DrawNativeMinimapPartner(const PartnerCursorInfo& pc, float cx, floa
         return;
     }
 
-    float yaw = MinimapCameraYaw(pc.camPos, pc.camLookAt);
-    float coneSz = fminf(mapSize * MINIMAP_CAMERA_ICON_MAP_FRACTION, uiScale * MINIMAP_CAMERA_ICON_MAX_PX) * 0.85f;
+    uint8_t r = 60, g = 215, b = 255;
+    TwoStates_GetPlayerColorRgba(static_cast<int>(pc.colorIdx), &r, &g, &b);
+    const float fr = static_cast<float>(r) / 255.0f;
+    const float fg = static_cast<float>(g) / 255.0f;
+    const float fb = static_cast<float>(b) / 255.0f;
+
+    const bool crowdMode = (remoteCount > 1);
+    const float yaw = MinimapCameraYaw(pc.camPos, pc.camLookAt);
+    const float baseConeSz = fminf(mapSize * MINIMAP_CAMERA_ICON_MAP_FRACTION, uiScale * MINIMAP_CAMERA_ICON_MAX_PX) * 0.85f;
+    const float coneSz = crowdMode ? (baseConeSz * 0.55f) : baseConeSz;
+    const float coneAlpha = crowdMode ? 0.55f : 0.92f;
+    const float innerDiskR = (crowdMode ? 3.2f : 3.8f) * uiScale;
+    const float outerDiskR = (crowdMode ? 4.4f : 5.5f) * uiScale;
 
     if (BindHudTexture(HUD_MAP_CAMERA_TEX_PTR_RVA)) {
-        const float cyanConeCol[4] = { 0.24f, 0.84f, 1.00f, 0.92f };
-        DrawHudRotatedQuad(px, py, coneSz, coneSz, yaw, cyanConeCol, true);
+        const float coneCol[4] = { fr, fg, fb, coneAlpha };
+        DrawHudRotatedQuad(px, py, coneSz, coneSz, yaw, coneCol, true);
         BindHudTexture(HUD_SOLID_TEX_PTR_RVA);
     }
 
-    const float whiteCol[4]    = { 1.00f, 1.00f, 1.00f, 0.95f };
-    const float cyanDiskCol[4] = { 0.24f, 0.84f, 1.00f, 1.00f };
-    DrawHudDisk(px, py, 5.5f * uiScale, whiteCol);
-    DrawHudDisk(px, py, 3.8f * uiScale, cyanDiskCol);
+    const float whiteCol[4] = { 1.00f, 1.00f, 1.00f, 0.95f };
+    const float diskCol[4]  = { fr, fg, fb, 1.00f };
+    DrawHudDisk(px, py, outerDiskR, whiteCol);
+    DrawHudDisk(px, py, innerDiskR, diskCol);
 }
 
 static void DrawNativeMinimapMarkers(float cx, float cy, float mapSize, float uiScale)
 {
-    float half = mapSize * 0.5f;
-    ULONGLONG now = GetTickCount64();
+    const float half = mapSize * 0.5f;
+    const ULONGLONG now = GetTickCount64();
 
-    if (g_localPingActive && now - g_localPingSentMs < PING_LIFETIME_MS) {
-        float ageSec = (float)(now - g_localPingSentMs) * 0.001f;
-        float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
+    PartnerCursorInfo peers[LOCKSTEP_MAX_PEERS] = {};
+    const int remoteCount = CollectActivePeerCursors(peers, LOCKSTEP_MAX_PEERS, false);
+
+    // Pass 1: Draw all remote camera cones and player disks underneath active pings.
+    for (int i = 0; i < remoteCount; ++i) {
+        DrawNativeMinimapPartner(peers[i], remoteCount, cx, cy, mapSize, uiScale, now);
+    }
+
+    // Pass 2: Draw all active (< 20s) pulsing pings LAST on top so pings stay readable.
+    if (g_localPingActive && now >= g_localPingSentMs && (now - g_localPingSentMs) < PING_LIFETIME_MS) {
+        const float ageSec = static_cast<float>(now - g_localPingSentMs) * 0.001f;
+        const float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
         float px = 0.0f, py = 0.0f;
         if (MinimapWorldToPx(g_localPingX, g_localPingZ, cx, cy, mapSize, &px, &py)) {
             const float inCol[4]  = { 0.31f, 1.00f, 0.47f, 1.00f };
@@ -1225,23 +1413,28 @@ static void DrawNativeMinimapMarkers(float cx, float cy, float mapSize, float ui
         }
     }
 
-    if (LockstepNet_IsConnected()) {
-        PartnerCursorInfo pc = LockstepNet_GetPartnerCursor();
-        if (pc.valid) {
-            DrawNativeMinimapPartner(pc, cx, cy, mapSize, uiScale);
+    for (int i = 0; i < remoteCount; ++i) {
+        const PartnerCursorInfo& pc = peers[i];
+        if (!pc.hasPing || now < pc.pingReceivedMs || (now - pc.pingReceivedMs) >= PING_LIFETIME_MS) continue;
+        float px = 0.0f, py = 0.0f;
+        if (!MinimapWorldToPx(pc.pingX, pc.pingZ, cx, cy, mapSize, &px, &py)) continue;
 
-            if (pc.hasPing && now - pc.pingReceivedMs < PING_LIFETIME_MS) {
-                float ageSec = (float)(now - pc.pingReceivedMs) * 0.001f;
-                float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
-                float px = 0.0f, py = 0.0f;
-                if (MinimapWorldToPx(pc.pingX, pc.pingZ, cx, cy, mapSize, &px, &py)) {
-                    const float inCol[4]  = { 1.00f, 0.33f, 0.16f, 1.00f };
-                    const float outCol[4] = { 1.00f, 0.84f, 0.20f, 0.96f };
-                    DrawHudPulsingMarker(px, py, cx, cy, half, 4.2f * uiScale, (6.0f + pulse * 8.0f) * uiScale,
-                                         2.0f * uiScale, inCol, outCol);
-                }
-            }
-        }
+        uint8_t r = 255, g = 180, b = 50;
+        TwoStates_GetPlayerColorRgba(static_cast<int>(pc.colorIdx), &r, &g, &b);
+        const float fr = static_cast<float>(r) / 255.0f;
+        const float fg = static_cast<float>(g) / 255.0f;
+        const float fb = static_cast<float>(b) / 255.0f;
+        const float ageSec = static_cast<float>(now - pc.pingReceivedMs) * 0.001f;
+        const float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
+        const float inCol[4]  = { fr, fg, fb, 1.00f };
+        const float outCol[4] = {
+            fminf(1.0f, fr * 0.65f + 0.35f),
+            fminf(1.0f, fg * 0.65f + 0.32f),
+            fminf(1.0f, fb * 0.65f + 0.20f),
+            0.96f
+        };
+        DrawHudPulsingMarker(px, py, cx, cy, half, 4.2f * uiScale, (6.0f + pulse * 8.0f) * uiScale,
+                             2.0f * uiScale, inCol, outCol);
     }
 }
 
@@ -1729,97 +1922,155 @@ static void Draw3DBorderLines(ImDrawList* dl, const ImVec2& displaySize, ULONGLO
     }
 }
 
+static void Draw3DBeaconBeamAndBadge(ImDrawList* dl, const float viewProj[16], const ImVec2& displaySize,
+                                     float wx, float wy, float wz, float beamHeight, float pulseRadius,
+                                     float dotRadius, ImU32 ringCol, ImU32 dotCol, ImU32 bgCol, ImU32 txtCol,
+                                     const char* badgeText)
+{
+    ImVec2 basePt, beamTopPt;
+    if (!ProjectWorldPointWithMatrix(viewProj, wx, wy + 1.0f, wz, displaySize, &basePt)) return;
+    dl->AddCircle(basePt, pulseRadius, ringCol, 32, 2.8f);
+    dl->AddCircleFilled(basePt, dotRadius, dotCol);
+    if (ProjectWorldPointWithMatrix(viewProj, wx, wy + beamHeight, wz, displaySize, &beamTopPt)) {
+        dl->AddLine(basePt, beamTopPt, ringCol, 3.2f);
+        Draw3DTextBadge(dl, ImVec2(beamTopPt.x, beamTopPt.y - 14.0f), badgeText, bgCol, ringCol, txtCol);
+    }
+}
+
+static void FormatMode1PartnerCursorLabel(int partnerState, char* outBuf, size_t outCap)
+{
+    const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+    const char* lbl = (partnerState == 1)
+        ? (isDiag ? Tr("Курсор: СЗ ССР (Хост)", "Cursor: NW SSR (Host)")
+                  : Tr("Курсор: Западная ССР (Хост)", "Cursor: West SSR (Host)"))
+        : (isDiag ? Tr("Курсор: ЮВ ССР (Игрок 2)", "Cursor: SE SSR (Player 2)")
+                  : Tr("Курсор: Восточная ССР (Игрок 2)", "Cursor: East SSR (Player 2)"));
+    strncpy_s(outBuf, outCap, lbl, _TRUNCATE);
+}
+
+static void DrawOneRemotePeerCursorAndPing(ImDrawList* dl, const float viewProj[16], const ImVec2& displaySize,
+                                           const PartnerCursorInfo& pc, ULONGLONG now,
+                                           unsigned lastPingSeq[TWO_STATES_MAX_PLAYER_SLOTS])
+{
+    unsigned slotNum = 2u;
+    const char* peerName = nullptr;
+    ResolvePeerSlotAndName(pc, &slotNum, &peerName);
+    const unsigned seqSlot = (slotNum >= 1u && slotNum <= static_cast<unsigned>(TWO_STATES_MAX_PLAYER_SLOTS))
+        ? (slotNum - 1u)
+        : 0u;
+
+    const bool twoStates = TwoStates_IsActive();
+    if (twoStates) {
+        const int partnerState = (TwoStates_LocalState() == 1) ? 2 : 1;
+        TwoStates_SetSavedCameraForTest(partnerState, pc.camPos, pc.camLookAt);
+    } else if (IsValidCameraPair(pc.camPos, pc.camLookAt)) {
+        TwoStates_SetSavedSlotCamera(static_cast<int>(slotNum), pc.camPos, pc.camLookAt, peerName);
+    }
+
+    if (pc.muted) return;
+
+    if (pc.hasPing && pc.pingSeq != lastPingSeq[seqSlot]) {
+        lastPingSeq[seqSlot] = pc.pingSeq;
+        char toast[200] = {};
+        if (twoStates) {
+            _snprintf_s(toast, sizeof(toast), _TRUNCATE,
+                        Tr("[СИГНАЛ] От партнёра на карте (X=%.0f м, Z=%.0f м) — нажмите F6 для перехода!",
+                           "[PING] Map ping from partner (X=%.0f m, Z=%.0f m) — press F6 to jump!"),
+                        pc.pingX, pc.pingZ);
+        } else {
+            _snprintf_s(toast, sizeof(toast), _TRUNCATE,
+                        Tr("[СИГНАЛ] #%u %s (X=%.0f м, Z=%.0f м) — нажмите F6 для перехода!",
+                           "[PING] #%u %s (X=%.0f m, Z=%.0f m) — press F6 to jump!"),
+                        slotNum, peerName, pc.pingX, pc.pingZ);
+        }
+        TwoStates_AddToast(toast, 2);
+    }
+
+    uint8_t r = 60, g = 215, b = 255;
+    TwoStates_GetPlayerColorRgba(static_cast<int>(pc.colorIdx), &r, &g, &b);
+    const ImU32 mainCol = IM_COL32(r, g, b, 235);
+    const ImU32 ringCol = IM_COL32(r, g, b, 190);
+    const ImU32 bgCol   = IM_COL32(r / 7 + 12, g / 7 + 14, b / 7 + 18, 225);
+    const ImU32 txtCol  = IM_COL32(std::min(255, static_cast<int>(r) / 2 + 135),
+                                   std::min(255, static_cast<int>(g) / 2 + 135),
+                                   std::min(255, static_cast<int>(b) / 2 + 135), 255);
+
+    if (now >= pc.lastUpdateMs && (now - pc.lastUpdateMs) < 10000ULL &&
+        (fabsf(pc.x) > 0.01f || fabsf(pc.z) > 0.01f)) {
+        char cursorLabel[96] = {};
+        if (twoStates) {
+            FormatMode1PartnerCursorLabel((TwoStates_LocalState() == 1) ? 2 : 1, cursorLabel, sizeof(cursorLabel));
+        } else {
+            _snprintf_s(cursorLabel, sizeof(cursorLabel), _TRUNCATE, "[#%u] %s", slotNum, peerName);
+        }
+
+        const float wy = pc.y > 1.0f ? pc.y : SampleTerrainHeight(pc.x, pc.z);
+        ImVec2 curPt, topPt;
+        if (ProjectWorldPointWithMatrix(viewProj, pc.x, wy + 1.5f, pc.z, displaySize, &curPt)) {
+            dl->AddCircleFilled(curPt, 6.0f, mainCol);
+            dl->AddCircle(curPt, 13.0f, ringCol, 24, 2.0f);
+            if (ProjectWorldPointWithMatrix(viewProj, pc.x, wy + 16.0f, pc.z, displaySize, &topPt)) {
+                dl->AddLine(curPt, topPt, ringCol, 2.0f);
+                Draw3DTextBadge(dl, ImVec2(topPt.x, topPt.y - 12.0f), cursorLabel, bgCol, mainCol, txtCol);
+            }
+        }
+    }
+
+    if (pc.hasPing && now >= pc.pingReceivedMs && (now - pc.pingReceivedMs) < PING_LIFETIME_MS) {
+        const float ageSec = static_cast<float>(now - pc.pingReceivedMs) * 0.001f;
+        const int remSec = static_cast<int>(ceilf(static_cast<float>(PING_LIFETIME_MS - (now - pc.pingReceivedMs)) * 0.001f));
+        const float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
+        const float py = pc.pingY > 1.0f ? pc.pingY : SampleTerrainHeight(pc.pingX, pc.pingZ);
+
+        char pingText[160] = {};
+        if (twoStates) {
+            _snprintf_s(pingText, sizeof(pingText), _TRUNCATE,
+                        Tr("[СИГНАЛ ПАРТНЁРА] (X=%.0f, Z=%.0f) [%dс | F6]",
+                           "[PARTNER PING] (X=%.0f, Z=%.0f) [%ds | F6]"),
+                        pc.pingX, pc.pingZ, remSec);
+        } else {
+            _snprintf_s(pingText, sizeof(pingText), _TRUNCATE,
+                        Tr("[СИГНАЛ: #%u %s] (X=%.0f, Z=%.0f) [%dс | F6]",
+                           "[PING: #%u %s] (X=%.0f, Z=%.0f) [%ds | F6]"),
+                        slotNum, peerName, pc.pingX, pc.pingZ, remSec);
+        }
+        Draw3DBeaconBeamAndBadge(dl, viewProj, displaySize, pc.pingX, py, pc.pingZ, 65.0f,
+                                 14.0f + pulse * 18.0f, 7.0f, mainCol, mainCol, bgCol, txtCol, pingText);
+    }
+}
+
 static void DrawPartnerCursorAndPing(ImDrawList* dl, const ImVec2& displaySize)
 {
-    ULONGLONG now = GetTickCount64();
+    const ULONGLONG now = GetTickCount64();
     float viewProj[16] = {};
     if (!ReadCameraLookAndViewProj(nullptr, viewProj)) return;
 
     // Draw local 3D Map Ping beacon (visible for 20 seconds)
-    if (g_localPingActive && now - g_localPingSentMs < PING_LIFETIME_MS) {
-        float ageSec = (float)(now - g_localPingSentMs) * 0.001f;
-        int remSec = (int)ceilf((float)(PING_LIFETIME_MS - (now - g_localPingSentMs)) * 0.001f);
-        float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
-        float py = g_localPingY > 1.0f ? g_localPingY : SampleTerrainHeight(g_localPingX, g_localPingZ);
-        ImVec2 basePt, beamTopPt;
-        if (ProjectWorldPointWithMatrix(viewProj, g_localPingX, py + 1.0f, g_localPingZ, displaySize, &basePt)) {
-            dl->AddCircle(basePt, 12.0f + pulse * 14.0f, IM_COL32(95, 240, 125, 225), 32, 2.5f);
-            dl->AddCircleFilled(basePt, 6.0f, IM_COL32(60, 225, 95, 245));
-            if (ProjectWorldPointWithMatrix(viewProj, g_localPingX, py + 55.0f, g_localPingZ, displaySize, &beamTopPt)) {
-                dl->AddLine(basePt, beamTopPt, IM_COL32(95, 240, 125, 210), 3.0f);
-                char pingText[128];
-                _snprintf_s(pingText, sizeof(pingText), _TRUNCATE,
-                            Tr("[ВАША МЕТКА] (X=%.0f, Z=%.0f) [%dс]", "[YOUR PING] (X=%.0f, Z=%.0f) [%ds]"),
-                            g_localPingX, g_localPingZ, remSec);
-                Draw3DTextBadge(dl, ImVec2(beamTopPt.x, beamTopPt.y - 14.0f), pingText,
-                                IM_COL32(15, 42, 22, 230), IM_COL32(95, 240, 125, 250), IM_COL32(190, 255, 205, 255));
-            }
-        }
+    if (g_localPingActive && now >= g_localPingSentMs && (now - g_localPingSentMs) < PING_LIFETIME_MS) {
+        const float ageSec = static_cast<float>(now - g_localPingSentMs) * 0.001f;
+        const int remSec = static_cast<int>(ceilf(static_cast<float>(PING_LIFETIME_MS - (now - g_localPingSentMs)) * 0.001f));
+        const float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
+        const float py = g_localPingY > 1.0f ? g_localPingY : SampleTerrainHeight(g_localPingX, g_localPingZ);
+        char pingText[128] = {};
+        _snprintf_s(pingText, sizeof(pingText), _TRUNCATE,
+                    Tr("[ВАША МЕТКА] (X=%.0f, Z=%.0f) [%dс]", "[YOUR PING] (X=%.0f, Z=%.0f) [%ds]"),
+                    g_localPingX, g_localPingZ, remSec);
+        Draw3DBeaconBeamAndBadge(dl, viewProj, displaySize, g_localPingX, py, g_localPingZ, 55.0f,
+                                 12.0f + pulse * 14.0f, 6.0f,
+                                 IM_COL32(95, 240, 125, 235), IM_COL32(60, 225, 95, 245),
+                                 IM_COL32(15, 42, 22, 230), IM_COL32(190, 255, 205, 255), pingText);
     }
 
-    if (!LockstepNet_IsConnected()) return;
-    PartnerCursorInfo pc = LockstepNet_GetPartnerCursor();
-    if (!pc.valid) return;
-
-    int partnerState = (TwoStates_LocalState() == 1) ? 2 : 1;
-    TwoStates_SetSavedCameraForTest(partnerState, pc.camPos, pc.camLookAt);
-
-    static unsigned s_lastPingSeq = 0;
-    if (pc.hasPing && pc.pingSeq != s_lastPingSeq) {
-        s_lastPingSeq = pc.pingSeq;
-        char toast[200];
-        _snprintf_s(toast, sizeof(toast), _TRUNCATE,
-                    Tr("[СИГНАЛ] От партнёра на карте (X=%.0f м, Z=%.0f м) — нажмите F6 для перехода!",
-                       "[PING] Map ping from partner (X=%.0f m, Z=%.0f m) — press F6 to jump!"),
-                    pc.pingX, pc.pingZ);
-        TwoStates_AddToast(toast, 2);
+    static unsigned s_lastPingSeq[TWO_STATES_MAX_PLAYER_SLOTS] = {};
+    if (!LockstepNet_IsConnected()) {
+        memset(s_lastPingSeq, 0, sizeof(s_lastPingSeq));
+        return;
     }
 
-    const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
-    const char* partnerLabel = TwoStates_IsActive()
-        ? (partnerState == 1
-            ? (isDiag ? Tr("Курсор: СЗ ССР (Хост)", "Cursor: NW SSR (Host)")
-                      : Tr("Курсор: Западная ССР (Хост)", "Cursor: West SSR (Host)"))
-            : (isDiag ? Tr("Курсор: ЮВ ССР (Игрок 2)", "Cursor: SE SSR (Player 2)")
-                      : Tr("Курсор: Восточная ССР (Игрок 2)", "Cursor: East SSR (Player 2)")))
-        : (LockstepNet_IsHost() ? Tr("Курсор: Игрок 2", "Cursor: Player 2") : Tr("Курсор: Хост", "Cursor: Host"));
-
-    // Draw partner 3D cursor
-    if (now - pc.lastUpdateMs < 10000 && (fabsf(pc.x) > 0.01f || fabsf(pc.z) > 0.01f)) {
-        float wy = pc.y > 1.0f ? pc.y : SampleTerrainHeight(pc.x, pc.z);
-        ImVec2 curPt, topPt;
-        if (ProjectWorldPointWithMatrix(viewProj, pc.x, wy + 1.5f, pc.z, displaySize, &curPt)) {
-            dl->AddCircleFilled(curPt, 6.0f, IM_COL32(60, 215, 255, 230));
-            dl->AddCircle(curPt, 13.0f, IM_COL32(60, 215, 255, 180), 24, 2.0f);
-            if (ProjectWorldPointWithMatrix(viewProj, pc.x, wy + 16.0f, pc.z, displaySize, &topPt)) {
-                dl->AddLine(curPt, topPt, IM_COL32(60, 215, 255, 200), 2.0f);
-                Draw3DTextBadge(dl, ImVec2(topPt.x, topPt.y - 12.0f), partnerLabel,
-                                IM_COL32(15, 28, 38, 215), IM_COL32(60, 215, 255, 230), IM_COL32(180, 240, 255, 255));
-            }
-        }
-    }
-
-    // Draw active 3D Map Ping beacon (visible for 20 seconds)
-    if (pc.hasPing && now - pc.pingReceivedMs < PING_LIFETIME_MS) {
-        float ageSec = (float)(now - pc.pingReceivedMs) * 0.001f;
-        int remSec = (int)ceilf((float)(PING_LIFETIME_MS - (now - pc.pingReceivedMs)) * 0.001f);
-        float pulse = 0.5f + 0.5f * sinf(ageSec * 8.0f);
-        float py = pc.pingY > 1.0f ? pc.pingY : SampleTerrainHeight(pc.pingX, pc.pingZ);
-        ImVec2 basePt, beamTopPt;
-        if (ProjectWorldPointWithMatrix(viewProj, pc.pingX, py + 1.0f, pc.pingZ, displaySize, &basePt)) {
-            dl->AddCircle(basePt, 14.0f + pulse * 18.0f, IM_COL32(255, 215, 50, 230), 32, 3.0f);
-            dl->AddCircleFilled(basePt, 7.0f, IM_COL32(255, 90, 40, 245));
-            if (ProjectWorldPointWithMatrix(viewProj, pc.pingX, py + 65.0f, pc.pingZ, displaySize, &beamTopPt)) {
-                dl->AddLine(basePt, beamTopPt, IM_COL32(255, 220, 60, 220), 3.5f);
-                char pingText[128];
-                _snprintf_s(pingText, sizeof(pingText), _TRUNCATE,
-                            Tr("[СИГНАЛ ПАРТНЁРА] (X=%.0f, Z=%.0f) [%dс | F6]",
-                               "[PARTNER PING] (X=%.0f, Z=%.0f) [%ds | F6]"),
-                            pc.pingX, pc.pingZ, remSec);
-                Draw3DTextBadge(dl, ImVec2(beamTopPt.x, beamTopPt.y - 14.0f), pingText,
-                                IM_COL32(45, 30, 10, 235), IM_COL32(255, 210, 50, 255), IM_COL32(255, 240, 150, 255));
-            }
-        }
+    PartnerCursorInfo peers[LOCKSTEP_MAX_PEERS] = {};
+    const int peerCount = CollectActivePeerCursors(peers, LOCKSTEP_MAX_PEERS, true);
+    for (int i = 0; i < peerCount; ++i) {
+        DrawOneRemotePeerCursorAndPing(dl, viewProj, displaySize, peers[i], now, s_lastPingSeq);
     }
 }
 

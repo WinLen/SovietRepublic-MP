@@ -22,6 +22,7 @@
 #include "imgui.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -500,6 +501,8 @@ static void BuildHostSubMenu(BYTE* menuObj, bool hasContinue, int clicked, int c
 // ---------------------------------------------------------------------------
 enum SettingsMenuAction {
     SACT_MODE = 0,
+    SACT_MAX_PLAYERS,
+    SACT_HOT_JOIN,
     SACT_CAPITAL,
     SACT_BORDER_ORIENT,
     SACT_BORDER_WIDTH,
@@ -516,6 +519,23 @@ struct SettingsMenuEntry {
     SettingsMenuAction action;
     wchar_t label[256];
 };
+
+static void CycleMode0MaxPlayersAndSave()
+{
+    const int cur = TwoStates_GetMaxPlayers();
+    int next = (cur >= REPUBLICMP_MAX_ONE_STATE_PLAYERS) ? 2 : (cur + 1);
+    if (next < 2) next = 2;
+    TwoStates_SetMaxPlayers(next);
+    TwoStates_SaveSettings();
+}
+
+static void ToggleMode0AllowHotJoinAndSave()
+{
+    const bool next = !TwoStates_GetAllowHotJoin();
+    TwoStates_SetAllowHotJoin(next);
+    TwoStates_SaveSettings();
+    TwoStates_AddToast(Lang_HotJoinToast(next), next ? 1 : 0);
+}
 
 static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, int clickedIdx)
 {
@@ -535,6 +555,8 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             : TrW(L"Режим: 1 государство", L"Mode: One State"));
 
         if (twoStates) {
+            addEntry(SACT_MAX_PLAYERS, TrW(L"Игроков: 2 (2 гос.)", L"Players: 2 (locked)"));
+
             bool fullCap = TwoStates_GetFullStartingCapital();
             addEntry(SACT_CAPITAL, fullCap
                 ? TrW(L"Казна: 100% каждому", L"Budget: 100% Each")
@@ -550,6 +572,13 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             _snwprintf_s(bwLine, _TRUNCATE,
                          TrW(L"Погранзона: %d м", L"Border Zone: %d m"), bw);
             addEntry(SACT_BORDER_WIDTH, bwLine);
+        } else {
+            wchar_t mpLine[64] = {};
+            _snwprintf_s(mpLine, _TRUNCATE,
+                         TrW(L"Игроков: до %d", L"Max Players: %d"),
+                         TwoStates_GetMaxPlayers());
+            addEntry(SACT_MAX_PLAYERS, mpLine);
+            addEntry(SACT_HOT_JOIN, Lang_HotJoinToggleLabelW(TwoStates_GetAllowHotJoin()));
         }
 
         bool expandBorders = TwoStates_GetExpandBorders();
@@ -596,6 +625,14 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
             TwoStates_SetMode(twoStates ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES);
             TwoStates_SaveSettings();
+        } else if (act == SACT_MAX_PLAYERS) {
+            if (TwoStates_GetMode() == COOP_MODE_TWO_STATES) {
+                TwoStates_AddToast(Lang_MaxPlayersLockedToast(), 2);
+            } else {
+                CycleMode0MaxPlayersAndSave();
+            }
+        } else if (act == SACT_HOT_JOIN) {
+            ToggleMode0AllowHotJoinAndSave();
         } else if (act == SACT_CAPITAL) {
             TwoStates_SetFullStartingCapital(!TwoStates_GetFullStartingCapital());
             TwoStates_SaveSettings();
@@ -710,11 +747,37 @@ static std::string SanitizeMenuLabelText(const char* raw)
     return out;
 }
 
+static std::wstring FormatJoinRowWithPlayerCounts(const wchar_t* prefix, const std::string& bodyUtf8,
+                                                  uint8_t curPlayers, uint8_t maxPlayers)
+{
+    const std::wstring wPrefix = prefix ? std::wstring(prefix) : std::wstring();
+    std::wstring wSuffix;
+    if (maxPlayers > 0) {
+        const unsigned uMax = static_cast<unsigned>(maxPlayers);
+        const unsigned uCur = static_cast<unsigned>(curPlayers > 0 ? curPlayers : 1u);
+        wchar_t sfxBuf[16] = {};
+        _snwprintf_s(sfxBuf, _TRUNCATE, L" [%u/%u]", uCur, uMax);
+        wSuffix = sfxBuf;
+    }
+    const size_t reserved = wPrefix.size() + wSuffix.size();
+    const size_t bodyBudget = (reserved < NATIVE_JOIN_MAX_LABEL_CHARS)
+        ? (NATIVE_JOIN_MAX_LABEL_CHARS - reserved)
+        : 0u;
+    const std::wstring wBody = NativeMenu_TruncateLabel(NativeMenu_Utf8ToWideSafe(bodyUtf8.c_str()), bodyBudget);
+    return wPrefix + wBody + wSuffix;
+}
+
 std::wstring NativeMenu_FormatLanHostLabel(const LanHostEntry& host)
 {
+    const bool versionMismatch = !host.protocolMatch ||
+        (host.version[0] != '\0' && strcmp(host.version, REPUBLICMP_VERSION) != 0);
+    const bool isFull = (host.maxPlayers > 0 && host.curPlayers >= host.maxPlayers);
+
     const wchar_t* prefix = L"[LAN] ";
-    if (!host.protocolMatch) {
+    if (versionMismatch) {
         prefix = L"[!ver] ";
+    } else if (isFull) {
+        prefix = L"[Full] ";
     } else if (host.sameMachine || strcmp(host.connectIp, "127.0.0.1") == 0) {
         prefix = L"[PC] ";
     } else if (host.pathKind == LanAdapterKind::VirtualVpn) {
@@ -724,8 +787,15 @@ std::wstring NativeMenu_FormatLanHostLabel(const LanHostEntry& host)
     std::string body = SanitizeMenuLabelText(host.hostName);
     if (body.empty()) body = SanitizeMenuLabelText(host.connectIp);
 
-    const std::wstring full = std::wstring(prefix) + NativeMenu_Utf8ToWideSafe(body.c_str());
-    return NativeMenu_TruncateLabel(full, NATIVE_JOIN_MAX_LABEL_CHARS);
+    return FormatJoinRowWithPlayerCounts(prefix, body, host.curPlayers, host.maxPlayers);
+}
+
+std::wstring NativeMenu_FormatSteamFriendLabel(const NativeMenuFriendInfo& friendInfo)
+{
+    const bool isFull = (friendInfo.maxPlayers > 0 && friendInfo.curPlayers >= friendInfo.maxPlayers);
+    const wchar_t* prefix = isFull ? L"[Full] " : L"[Steam] ";
+    const std::string cleanName = SanitizeMenuLabelText(friendInfo.name);
+    return FormatJoinRowWithPlayerCounts(prefix, cleanName, friendInfo.curPlayers, friendInfo.maxPlayers);
 }
 
 bool NativeMenu_FormatConnectTarget(const LanHostEntry& host, char* outTarget, size_t outCap)
@@ -878,9 +948,11 @@ std::vector<JoinPlanEntry> NativeMenu_PlanJoinEntries(
             if (!f.inThisGame || !f.isHosting || f.steamId == 0) continue;
             char target[64] = {};
             _snprintf_s(target, sizeof(target), _TRUNCATE, "steam:%llu", static_cast<unsigned long long>(f.steamId));
-            const std::string cleanFriend = SanitizeMenuLabelText(f.name);
-            const std::wstring lbl = L"[Steam] " + NativeMenu_Utf8ToWideSafe(cleanFriend.c_str());
-            head.push_back(MakePlanEntry(JOIN_ACT_STEAM_FRIEND, f.steamId, target, lbl));
+            JoinPlanEntry fe = MakePlanEntry(JOIN_ACT_STEAM_FRIEND, f.steamId, target,
+                                             NativeMenu_FormatSteamFriendLabel(f));
+            fe.friendCurPlayers = f.curPlayers;
+            fe.friendMaxPlayers = f.maxPlayers;
+            head.push_back(fe);
             ++actualHostCount;
         }
     }
@@ -910,6 +982,9 @@ static std::vector<NativeMenuFriendInfo> SnapshotCachedFriends()
         strncpy_s(nf.name, f.name, _TRUNCATE);
         nf.inThisGame = f.inThisGame;
         nf.isHosting = f.isHosting;
+        nf.curPlayers = f.curPlayers;
+        nf.maxPlayers = f.maxPlayers;
+        nf.twoStatesMode = f.twoStatesMode;
         out.push_back(nf);
     }
     return out;
@@ -987,8 +1062,18 @@ static void HandleJoinMenuClick(BYTE* menuObj, bool hasContinue, const JoinPlanE
             TwoStates_AddToast(err, 3);
             return;
         }
+        if (sel.lanHost.maxPlayers > 0 && sel.lanHost.curPlayers >= sel.lanHost.maxPlayers) {
+            TwoStates_AddToast(Lang_ServerFullToast(), 2);
+            return;
+        }
         StartJoinTargetFromMenu(sel.connectTarget);
-    } else if (sel.kind == JOIN_ACT_LOCAL_PC_HOST || sel.kind == JOIN_ACT_STEAM_FRIEND) {
+    } else if (sel.kind == JOIN_ACT_STEAM_FRIEND) {
+        if (sel.friendMaxPlayers > 0 && sel.friendCurPlayers >= sel.friendMaxPlayers) {
+            TwoStates_AddToast(Lang_ServerFullToast(), 2);
+            return;
+        }
+        StartJoinTargetFromMenu(sel.connectTarget);
+    } else if (sel.kind == JOIN_ACT_LOCAL_PC_HOST) {
         StartJoinTargetFromMenu(sel.connectTarget);
     } else if (sel.kind == JOIN_ACT_CONNECT_ADDR) {
         StartJoinTargetFromMenu(g_joinAddress);
@@ -1322,6 +1407,8 @@ static void PlayMenuClickSoundSafe()
     DiagLog_EndSafeSeh();
 }
 
+static float g_lastSidebarClickRelX = 0.5f;
+
 static bool DrawSidebarButton(BYTE* menuObj, float x, float y, unsigned int colorARGB,
                               const wchar_t* label, const char* iconRelPath = nullptr)
 {
@@ -1375,6 +1462,8 @@ static bool DrawSidebarButton(BYTE* menuObj, float x, float y, unsigned int colo
     bool clicked = false;
     if (hovered && g_sidebarLClickAvailable) {
         clicked = true;
+        const float boxW = static_cast<float>(std::max(1, boxRect[2] - boxRect[0]));
+        g_lastSidebarClickRelX = (mx - static_cast<float>(boxRect[0])) / boxW;
         g_sidebarLClickAvailable = false;
         g_sidebarWaitRelease = true;
         *(BYTE*)(g_exeBase + INPUT_LCLICK_RVA) = 0;
@@ -1482,6 +1571,22 @@ static void DrawSidebarSingleplayerSection(BYTE* menuObj, float leftX, float& cu
             TwoStates_SaveSettings();
         }
         currentY += btnStep;
+    } else {
+        wchar_t maxPlayersLbl[64] = {};
+        _snwprintf_s(maxPlayersLbl, _TRUNCATE,
+                     TrW(L"Игроков: до %d", L"Max Players: %d"), TwoStates_GetMaxPlayers());
+        if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
+                              maxPlayersLbl, "editor/mp_icon_coop.png")) {
+            CycleMode0MaxPlayersAndSave();
+        }
+        currentY += btnStep;
+
+        if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
+                              Lang_HotJoinToggleLabelW(TwoStates_GetAllowHotJoin()),
+                              "editor/mp_icon_sync.png")) {
+            ToggleMode0AllowHotJoinAndSave();
+        }
+        currentY += btnStep;
     }
 
     {
@@ -1526,9 +1631,184 @@ static void DrawSidebarSingleplayerSection(BYTE* menuObj, float leftX, float& cu
     currentY += btnStep;
 }
 
+static bool IsSidebarTwoStatesSession(SessionState st)
+{
+    return TwoStates_IsActive() || (st == SESSION_HOST_LISTENING && TwoStates_GetMode() == COOP_MODE_TWO_STATES);
+}
+
+static void BroadcastSidebarHostPresenceUpdate(SessionState st)
+{
+    if (st != SESSION_HOST_LISTENING && st != SESSION_HOST_IN_GAME) return;
+    int curP = 1, maxP = 2;
+    SaveSync_GetPlayerCounts(&curP, &maxP);
+    const uint8_t mode = static_cast<uint8_t>(TwoStates_GetMode());
+    const uint8_t uCur = static_cast<uint8_t>(std::clamp(curP, 1, LOCKSTEP_MAX_PLAYERS));
+    const uint8_t uMax = static_cast<uint8_t>(std::clamp(maxP, 2, LOCKSTEP_MAX_PLAYERS));
+    const bool open = (st == SESSION_HOST_LISTENING)
+        ? (!SaveSync_IsResyncing() && uCur < uMax)
+        : (mode != COOP_MODE_TWO_STATES && uCur < uMax && TwoStates_GetAllowHotJoin());
+    SteamP2P_SetHostingPresence(open, uCur, uMax, mode);
+    LanDiscovery_SetHosting(open, SAVE_SYNC_PORT, mode, nullptr, nullptr, uCur, uMax);
+}
+
+static void DrawSidebarMode0StatusLines(SessionState st, float leftX, float& currentY, float textStep)
+{
+    int curP = 1, maxP = 2;
+    SaveSync_GetPlayerCounts(&curP, &maxP);
+    int mySlot = SaveSync_GetLocalPlayerSlot();
+    if (mySlot <= 0) mySlot = SaveSync_IsHostRole() ? 1 : 2;
+
+    wchar_t countLine[96] = {};
+    _snwprintf_s(countLine, _TRUNCATE,
+                 TrW(L"Игроки: %d/%d | Слот #%d", L"Players: %d/%d | Slot #%d"),
+                 curP, maxP, mySlot);
+    DrawSidebarText(leftX, currentY, 0xFF183D5D, false, countLine);
+    currentY += textStep;
+
+    DrawSidebarText(leftX, currentY, 0xFF663311, false, Lang_HostOnlySpeedBadgeW());
+    currentY += textStep;
+
+    if (st == SESSION_HOST_IN_GAME || st == SESSION_CLIENT_IN_GAME) {
+        const LockstepFlow flow = LockstepNet_Flow();
+        const int effWin = std::max(1, LockstepNet_EffectiveWindow());
+        const bool stallWait = (flow.msSinceStall < 1500ULL) ||
+                               (flow.behind >= static_cast<unsigned long long>(effWin));
+        if (stallWait) {
+            char slowName[48] = {};
+            const int slowSlot = LockstepNet_SlowestPeerSlot(slowName, sizeof(slowName));
+            if (slowSlot > 0) {
+                const std::wstring wSlow = NativeMenu_TruncateLabel(
+                    NativeMenu_Utf8ToWideSafe(slowName[0] ? slowName : "Player"), 11);
+                wchar_t waitLine[96] = {};
+                _snwprintf_s(waitLine, _TRUNCATE,
+                             TrW(L"Ожидание #%d %s...", L"Waiting #%d %s..."),
+                             slowSlot, wSlow.c_str());
+                DrawSidebarText(leftX, currentY, 0xFF994000, false, waitLine);
+                currentY += textStep;
+            }
+        }
+    }
+}
+
+static bool g_sidebarPeerMuted[LOCKSTEP_MAX_PLAYERS + 1] = {};
+static int  g_sidebarSelectedPeerSlot = 2;
+
+static int CollectSidebarRemoteRoster(LockstepRosterEntry* outPeers, int maxPeers)
+{
+    LockstepRosterEntry all[LOCKSTEP_MAX_PLAYERS] = {};
+    const int n = LockstepNet_GetRoster(all, LOCKSTEP_MAX_PLAYERS);
+    int mySlot = SaveSync_GetLocalPlayerSlot();
+    if (mySlot <= 0) mySlot = LockstepNet_LocalPlayerId();
+
+    int count = 0;
+    for (int i = 0; i < n && count < maxPeers; ++i) {
+        if (!all[i].active || static_cast<int>(all[i].playerSlot) == mySlot) continue;
+        outPeers[count++] = all[i];
+    }
+    return count;
+}
+
+static bool IsSidebarPeerSlotMuted(int slot)
+{
+    if (slot < 1 || slot > LOCKSTEP_MAX_PLAYERS) return false;
+    PartnerCursorInfo cursors[LOCKSTEP_MAX_PEERS] = {};
+    int cCount = 0;
+    LockstepNet_GetPeerCursors(cursors, LOCKSTEP_MAX_PEERS, &cCount);
+    for (int i = 0; i < cCount; ++i) {
+        if (static_cast<int>(cursors[i].playerSlot) == slot) {
+            g_sidebarPeerMuted[slot] = cursors[i].muted;
+            return cursors[i].muted;
+        }
+    }
+    return g_sidebarPeerMuted[slot];
+}
+
+static void DrawSidebarMode0PeerControls(BYTE* menuObj, SessionState st,
+                                         float leftX, float& currentY, float btnStep)
+{
+    if (st == SESSION_HOST_IN_GAME || st == SESSION_HOST_LISTENING) {
+        const bool allowHj = TwoStates_GetAllowHotJoin();
+        if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
+                              Lang_HotJoinToggleLabelW(allowHj),
+                              "editor/mp_icon_sync.png")) {
+            ToggleMode0AllowHotJoinAndSave();
+            BroadcastSidebarHostPresenceUpdate(st);
+        }
+        currentY += btnStep;
+    }
+
+    if (st != SESSION_HOST_IN_GAME && st != SESSION_CLIENT_IN_GAME) {
+        memset(g_sidebarPeerMuted, 0, sizeof(g_sidebarPeerMuted));
+        return;
+    }
+
+    LockstepRosterEntry peers[LOCKSTEP_MAX_PEERS] = {};
+    const int peerCount = CollectSidebarRemoteRoster(peers, LOCKSTEP_MAX_PEERS);
+    if (peerCount <= 0) return;
+
+    int selIdx = 0;
+    for (int i = 0; i < peerCount; ++i) {
+        if (static_cast<int>(peers[i].playerSlot) == g_sidebarSelectedPeerSlot) {
+            selIdx = i;
+            break;
+        }
+    }
+    const LockstepRosterEntry& sel = peers[selIdx];
+    const int selSlot = static_cast<int>(sel.playerSlot);
+    g_sidebarSelectedPeerSlot = selSlot;
+
+    const std::wstring wName = NativeMenu_TruncateLabel(
+        NativeMenu_Utf8ToWideSafe(sel.playerName[0] ? sel.playerName : "Player"), 8);
+    wchar_t cycleLbl[96] = {};
+    if (sel.rttMs > 0) {
+        _snwprintf_s(cycleLbl, _TRUNCATE,
+                     TrW(L"[<] #%d %s (%uмс) [>]", L"[<] #%d %s (%ums) [>]"),
+                     selSlot, wName.c_str(), static_cast<unsigned>(sel.rttMs));
+    } else {
+        _snwprintf_s(cycleLbl, _TRUNCATE, L"[<] #%d %s [>]", selSlot, wName.c_str());
+    }
+    if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF183D5D, cycleLbl, "editor/mp_icon_coop.png") &&
+        peerCount > 1) {
+        const int delta = (g_lastSidebarClickRelX < 0.35f) ? -1 : 1;
+        const int nextIdx = (selIdx + delta + peerCount) % peerCount;
+        g_sidebarSelectedPeerSlot = static_cast<int>(peers[nextIdx].playerSlot);
+    }
+    currentY += btnStep;
+
+    wchar_t camLbl[64] = {};
+    _snwprintf_s(camLbl, _TRUNCATE, TrW(L"Камера к #%d", L"Camera to #%d"), selSlot);
+    if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420, camLbl, "editor/mp_icon_camera.png")) {
+        TwoStates_JumpCameraToSlot(selSlot);
+    }
+    currentY += btnStep;
+
+    const bool isMuted = IsSidebarPeerSlotMuted(selSlot);
+    wchar_t muteLbl[64] = {};
+    _snwprintf_s(muteLbl, _TRUNCATE,
+                 isMuted ? TrW(L"Показать метки #%d", L"Show Pings #%d")
+                         : TrW(L"Скрыть метки #%d", L"Hide Pings #%d"),
+                 selSlot);
+    if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420, muteLbl, "editor/mp_icon_ping.png")) {
+        const bool nextMuted = !isMuted;
+        g_sidebarPeerMuted[selSlot] = nextMuted;
+        LockstepNet_SetPeerMuted(selSlot, nextMuted);
+    }
+    currentY += btnStep;
+
+    if (st == SESSION_HOST_IN_GAME && selSlot >= 2) {
+        wchar_t kickLbl[64] = {};
+        _snwprintf_s(kickLbl, _TRUNCATE, TrW(L"Кик #%d", L"Kick #%d"), selSlot);
+        if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF881818, kickLbl, "editor/mp_icon_stop.png")) {
+            SaveSync_HostKickPeer(selSlot);
+        }
+        currentY += btnStep;
+    }
+}
+
 static void DrawSidebarActiveCoopStatus(SessionState st, float leftX, float& currentY, float textStep)
 {
-    if (TwoStates_IsActive()) {
+    const bool twoStates = IsSidebarTwoStatesSession(st);
+    if (twoStates) {
         int me = TwoStates_LocalState();
         bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
         DrawSidebarText(leftX, currentY, 0xFF881111, false,
@@ -1543,9 +1823,14 @@ static void DrawSidebarActiveCoopStatus(SessionState st, float leftX, float& cur
     }
     currentY += textStep;
 
+    if (!twoStates) {
+        DrawSidebarMode0StatusLines(st, leftX, currentY, textStep);
+    }
+
     if (st == SESSION_HOST_LISTENING) {
         DrawSidebarText(leftX, currentY, 0xFF994000, false,
-                        TrW(L"Статус: Ждём 2-го игрока...", L"Status: Waiting Player 2..."));
+                        twoStates ? TrW(L"Статус: Ждём 2-го игрока...", L"Status: Waiting Player 2...")
+                                  : TrW(L"Статус: Ожидание в лобби...", L"Status: Waiting in lobby..."));
         currentY += textStep;
     } else {
         wchar_t pingLine[96] = {};
@@ -1763,9 +2048,15 @@ static void DrawSidebarActiveCoopSection(BYTE* menuObj, SessionState st, float l
         currentY += btnStep;
     }
 
+    const bool twoStates = IsSidebarTwoStatesSession(st);
+    if (!twoStates) {
+        DrawSidebarMode0PeerControls(menuObj, st, leftX, currentY, btnStep);
+    }
+
     if (st == SESSION_HOST_IN_GAME || st == SESSION_CLIENT_IN_GAME) {
         if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
-                              TrW(L"Камера к партнёру [F6]", L"Camera to Partner [F6]"),
+                              twoStates ? TrW(L"Камера к партнёру [F6]", L"Camera to Partner [F6]")
+                                        : TrW(L"Цикл камер игроков [F6]", L"Cycle Peer Cameras [F6]"),
                               "editor/mp_icon_camera.png")) {
             TwoStates_JumpCameraToPartner();
         }
@@ -2260,11 +2551,37 @@ static void InitTestbedAutoFlagsOnce(TestbedAutoState& st)
     }
 }
 
+static void TickAutoHostLobbyStart(TestbedAutoState& st)
+{
+    if (!st.hostMode || SaveSync_GetState() != SESSION_HOST_LISTENING) return;
+    int expected = SaveSync_GetExpectedAutoClients();
+    if (expected <= 0) expected = 1;
+
+    SaveSyncLobbyPeerRow rows[LOCKSTEP_MAX_PLAYERS] = {};
+    const int rowCount = SaveSync_GetLobbyRoster(rows, LOCKSTEP_MAX_PLAYERS);
+    int readyCount = 0;
+    int precheckCount = 0;
+    for (int i = 0; i < rowCount; ++i) {
+        if (rows[i].isHost) continue;
+        if (rows[i].phase == PEER_JOIN_LOBBY_READY) ++readyCount;
+        else if (rows[i].phase == PEER_JOIN_PRECHECKING) ++precheckCount;
+    }
+    if (readyCount >= expected && precheckCount == 0 && SaveSync_CanHostStartLobbyGame()) {
+        SaveSync_RequestStartLobbyGame();
+    }
+}
+
 static void TickAutoHostUnpause(TestbedAutoState& st, bool worldLoaded)
 {
     if (!st.hostMode) return;
     if (!worldLoaded || SaveSync_GetState() != SESSION_HOST_IN_GAME) {
         st.unpausePending = true;
+        st.inGameFrames = 0;
+        return;
+    }
+    int expected = SaveSync_GetExpectedAutoClients();
+    if (expected <= 0) expected = 1;
+    if (LockstepNet_ActivePeerCount() < expected) {
         st.inGameFrames = 0;
         return;
     }
@@ -2274,8 +2591,8 @@ static void TickAutoHostUnpause(TestbedAutoState& st, bool worldLoaded)
     int speed = 1;
     Determinism_SessionSpeed(&paused, &speed);
     if (paused || speed != st.targetSpeed) {
-        DiagLog_Printf("UI", "Dual-Window Testbed: both instances in game -> auto-resuming Lockstep simulation at Speed %d",
-                       st.targetSpeed);
+        DiagLog_Printf("UI", "Dual-Window Testbed: %d client(s) in game -> auto-resuming Lockstep simulation at Speed %d",
+                       LockstepNet_ActivePeerCount(), st.targetSpeed);
         Determinism_RequestSpeed(st.targetSpeed);
     }
 }
@@ -2348,6 +2665,7 @@ static bool TickMenuAutoHostOrJoin(TestbedAutoState& st)
 static bool TickTestbedAutomationNonUi(bool worldLoaded, int screenId)
 {
     InitTestbedAutoFlagsOnce(g_testbedAuto);
+    TickAutoHostLobbyStart(g_testbedAuto);
     TickAutoHostUnpause(g_testbedAuto, worldLoaded);
 
     bool showWaitingBadge = false;
@@ -2425,6 +2743,15 @@ static void DrawLaunchScreenCoopBadge(int screenId, ImVec2 displaySize)
                                        : Tr("1 государство", "One State"))) {
                     TwoStates_SetMode(mode == COOP_MODE_TWO_STATES ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES);
                     TwoStates_SaveSettings();
+                }
+                if (TwoStates_GetMode() != COOP_MODE_TWO_STATES) {
+                    ImGui::SameLine();
+                    char maxPBadge[48] = {};
+                    _snprintf_s(maxPBadge, sizeof(maxPBadge), _TRUNCATE,
+                                Tr("до %d игр.", "up to %dP"), TwoStates_GetEffectiveMaxPlayers());
+                    if (ImGui::SmallButton(maxPBadge)) {
+                        CycleMode0MaxPlayersAndSave();
+                    }
                 }
                 ImGui::SameLine();
                 if (ImGui::SmallButton(Tr("Выкл кооп", "Singleplayer"))) {

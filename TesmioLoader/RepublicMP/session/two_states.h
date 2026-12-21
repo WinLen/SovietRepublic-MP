@@ -208,6 +208,8 @@ void TwoStates_CapturePreResyncCamera();
 bool TwoStates_HasCapturedResyncCamera();
 bool TwoStates_JumpCameraTo(float wx, float wz);
 bool TwoStates_JumpCameraToPartner();
+bool TwoStates_JumpCameraToSlot(int slot);
+void TwoStates_GetPlayerColorRgba(int colorIdx, uint8_t* outR, uint8_t* outG, uint8_t* outB);
 void TwoStates_TickPendingCameraRestore();
 bool TwoStates_GetPendingCameraRestoreForTest(float outPos[3], float outLook[3], int* outRemaining, int* outFrameCount);
 bool TwoStates_TestMinimapRotResetForTest();
