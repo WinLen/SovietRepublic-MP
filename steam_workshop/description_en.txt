@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.31 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.32 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.31 (Protocol 72):[/b] Fixed rail semaphores, road signs, hover/brush tools & vehicle lookups failing on mod-heavy (`4,096+` entries) servers (caps raised to `65,536` + `[6]/[7]` rail signal pick-slot diagnostics), consolidated the 14-byte segment construction wrapper off-camera visibility patch (`0x1562A3`) & post-load `WORLD_CONSTRUCTIONS_OFFSET` reset in `sim_patches`, and added damped interior rail-spline lead-vehicle soft-sync convergence (`+0x7A0`/`+0x7A4`) with 180-tick `vehPos`-only sweep throttling (includes all v1.8.28–v1.8.30 Mode=0 shift-speed/BuildMode parity, C3D_FOREST shadow UAF fix, TesmioLoader v0.3.3–v0.4.6+ compatibility & DLL mod auto-sync).
+[b]What's new in v1.8.32 (Protocol 73):[/b] Added configurable Two-States Border Orientation — Center vertical ([i]X = 0[/i]) or Bottom-Left -> Top-Right diagonal ([i]X = Z[/i], NW/SE republics) — toggleable across all Co-op Settings screens, Waiting Lobby, and in-game [b]☭[/b] sidebar (with live diagonal minimap overlay, 3D [b][F7][/b] border lines, initial camera framing, and legacy co-op save compatibility; includes all v1.8.28–v1.8.31 65,536-entry semaphore/road-sign/train spline fixes, Mode=0 parity, TesmioLoader v0.3.3–v0.4.6+ compatibility & DLL mod auto-sync).
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -10,7 +10,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
   The [b]"CO-OP"[/b] menu is built directly into the main menu and the left-side [b]"☭ -> Co-op"[/b] system tab. While waiting for a partner to join or reconnect, the [b]"GOSPLAN USSR — CO-OP HEADQUARTERS"[/b] lobby safely holds the game on pause until both players reach 100% sync, with a [b]"Map Inspect [Tab]"[/b] mode to freely look around. Singleplayer remains 100% isolated and untouched.
 [*] [b]Two Co-op Game Modes:[/b]
   1. [b]One State (Shared Republic)[/b] — classic co-op where both players share one treasury and build a single republic together.
-  2. [b]Two States on One Map (Western SSR & Eastern SSR)[/b] — splits the map into Western SSR (Host, [i]X < 0[/i]) and Eastern SSR (Client, [i]X > 0[/i]) with a configurable [b]Shared Border Zone[/b] ([i]150 / 250 / 500 / 1000 m[/i]) and native minimap territory overlay to connect roads, railways, power lines, and pipes:
+  2. [b]Two States on One Map (Western SSR & Eastern SSR)[/b] — splits the map into Western/NW SSR (Host) and Eastern/SE SSR (Client) along a Center ([i]X = 0[/i]) or Diagonal ([i]SW -> NE, X = Z[/i]) border with a configurable [b]Shared Border Zone[/b] ([i]150 / 250 / 500 / 1000 m[/i]) and native minimap territory overlay to connect roads, railways, power lines, and pipes:
      • [b]Separate Treasuries & Banking:[/b] independent RUB/USD balances (100% starting capital each or 50/50 split), instant wire transfers ([b]50,000 RUB / $[/b]), separate bank loans, inflation, and persistent economy ledgers ([i]EconStateBlob[/i]).
      • [b]Isolated Research, Space Race (dlc5), Economy & Citizens:[/b] independent university research trees, vehicle licenses, free-building limits, per-state orbits/launches/milestones/Mission Control & payouts, hostels, health/loyalty trackers, warehouses, auto-purchase sliders, and HUD stats show exclusively your own republic's data.
 [*] [b]Full Lockstep Sync & Smooth 60–144+ FPS Interpolation:[/b]
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.31[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.32[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).
@@ -37,7 +37,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 2. Launch the game via Steam or [i]SOVIET64.exe[/i].
 
 [b]How to Start a Co-op Session:[/b]
-• [b]HOST:[/b] In the main menu, click [b]"CO-OP" -> "Host Server"[/b]. Optionally adjust [b]"Co-op Settings"[/b] ([i]1 or 2 States[/i], [i]Treasury 100% / 50-50[/i], [i]Border Zone[/i], [i]Map Borders[/i], [i]Mod Sync Mode[/i]), then select [b]"Continue Co-op"[/b], [b]"Co-op Saves"[/b], [b]"Import Singleplayer"[/b], or [b]"New Custom Game"[/b]. Your local/VPN IP addresses and a [b]Copy IP[/b] button appear in the lobby & sidebar.
+• [b]HOST:[/b] In the main menu, click [b]"CO-OP" -> "Host Server"[/b]. Optionally adjust [b]"Co-op Settings"[/b] ([i]1 or 2 States[/i], [i]Treasury 100% / 50-50[/i], [i]Border Orientation & Width[/i], [i]Map Borders[/i], [i]Mod Sync Mode[/i]), then select [b]"Continue Co-op"[/b], [b]"Co-op Saves"[/b], [b]"Import Singleplayer"[/b], or [b]"New Custom Game"[/b]. Your local/VPN IP addresses and a [b]Copy IP[/b] button appear in the lobby & sidebar.
 • [b]CLIENT (Player 2):[/b] Wait until the Host loads the map (and enters the Co-op Waiting Lobby), open [b]"CO-OP" -> "Join Server"[/b], and click the auto-discovered [b]LAN / Radmin VPN / Hamachi / ZeroTier[/b] server or [b]"Host: <Friend's Name>"[/b] in the Steam friends list (works even offline without Steam running; pasting IP / [i]steam:<SteamID64>[/i] also works).
 
 [h2]📜 License & Open Source Code (GNU GPL v3.0):[/h2]

@@ -1,7 +1,7 @@
-[h1]☭ RepublicMP v1.8.31 — Кооперативный мультиплеер (RU / EN)[/h1]
+[h1]☭ RepublicMP v1.8.32 — Кооперативный мультиплеер (RU / EN)[/h1]
 
-[b]Новое в v1.8.31 (Protocol 72):[/b] Исправлены ж/д семафоры, дорожные знаки и техника на серверах с 1000+ модами (лимиты `65536`), утечка видимости строек путей (`0x1562A3`) и рассинхрон сплайна поездов (`+0x7A0`/`+0x7A4`).
-[b]В v1.8.28–1.8.30:[/b] Фикс десинков «1 гос-во» (`+0x670`) и краша `C3D_FOREST`; совместимость с TesmioLoader v0.3.3–0.4.6+; авто-синк DLL-модов (`RPMPMOD4`, Frontline 0.6.3).
+[b]Новое в v1.8.32 (Protocol 73):[/b] Настройка направления границы «2 гос-в» — по центру (`X=0`) или по диагонали `ЮЗ -> СВ` (`X=Z`) во всех меню, лобби, панели `☭`, на миникарте, в 3D (`[F7]`) и кооп-сейвах.
+[b]В v1.8.28–1.8.31:[/b] Фикс семафоров/знаков/поездов (`65536`), десинков «1 гос-во», `C3D_FOREST`; Tesmio v0.3.3–0.4.6+; авто-синк DLL-модов (`RPMPMOD4`, Frontline).
 
 Кооператив [b]Lockstep[/b]: [b]Steam P2P в 1 клик[/b] и [b]автопоиск LAN / Radmin VPN / Hamachi / ZeroTier (без Steam)[/b], [b]нативное меню[/b] ([b]v1.2.0.9[/b]), режим [b]«Два государства»[/b], [b]синхронизация модов Workshop[/b] и [b]60–144+ FPS интерполяция[/b]!
 
@@ -10,7 +10,7 @@
 [*] [b]Нативное меню и штаб:[/b] [b]«КООПЕРАТИВ»[/b] в меню и [b]«☭ -> Кооператив»[/b]. «ГОСПЛАН» держит паузу до 100% загрузки ([b]Tab[/b] — карта). Одиночная изолирована.
 [*] [b]Два режима кооператива:[/b]
   1. [b]Одно государство[/b] — общий бюджет и совместное строительство республики.
-  2. [b]Два государства на одной карте (Западная и Восточная ССР)[/b] — деление карты ([i]X < 0[/i] и [i]X > 0[/i]) с общей погранзоной ([i]150–1000 м[/i]) и разметкой на миникарте:
+  2. [b]Два государства на одной карте (Западная и Восточная ССР)[/b] — деление карты ([i]X=0[/i] или диагональ [i]ЮЗ->СВ[/i]) с общей погранзоной ([i]150–1000 м[/i]) и разметкой на миникарте:
      • [b]Раздельная казна и банк:[/b] свои рубли/доллары (100% или 50/50), переводы ([b]50 000[/b]), раздельные кредиты, инфляция и статистика.
      • [b]Изолированные исследования, космос и население:[/b] свои исследования, лицензии, лимиты зданий, [b]Космическая гонка (dlc5)[/b] (орбиты, запуски, вехи, ЦУП, выплаты), здоровье/лояльность, склады, авто-закупки.
 [*] [b]Полная синхронизация и плавность 60–144+ FPS:[/b]
@@ -22,7 +22,7 @@
 [/list]
 
 [h2]🚀 Установка и запуск (RU):[/h2]
-1. Подпишитесь на мод в Steam Workshop (оба игрока, [b]v1.8.31[/b]).
+1. Подпишитесь на мод в Steam Workshop (оба игрока, [b]v1.8.32[/b]).
 2. Откройте папку мода (`Steam\steamapps\workshop\content\784150\3823543010\`) и [b]один раз[/b] запустите [b]START-COOP.bat[/b] (скопирует `dinput8.dll` и иконки в папку игры `SovietRepublic\`).
 3. Далее запускайте игру кнопкой [b]«Играть»[/b] в Steam — обновления подхватываются автоматически!
 4. [b]Хост:[/b] `КООПЕРАТИВ` -> `Создать сервер` -> `Продолжить кооп` / `Кооп-сохранения` / `Импорт одиночного` / `Новая своя игра` (локальный/VPN IP с кнопкой копирования виден в лобби и панели).
@@ -30,7 +30,7 @@
 
 [hr][/hr]
 
-[h1]🇬🇧 RepublicMP v1.8.31 — Co-op Multiplayer for Workers & Resources[/h1]
+[h1]🇬🇧 RepublicMP v1.8.32 — Co-op Multiplayer for Workers & Resources[/h1]
 
 Deterministic ([b]Lockstep[/b]) co-op mod with [b]1-click Steam P2P & Steam-free LAN auto-discovery[/b] (LAN / Radmin VPN / Hamachi / ZeroTier), native UI (game [b]v1.2.0.9[/b]), [b]"Two States on One Map"[/b], [b]Workshop mod sync[/b], and [b]60–144+ FPS interpolation[/b]!
 
@@ -39,7 +39,7 @@ Deterministic ([b]Lockstep[/b]) co-op mod with [b]1-click Steam P2P & Steam-free
 [*] [b]Native UI & Lobby:[/b] built into the main menu ([b]"CO-OP"[/b]) and sidebar ([b]"☭ -> Co-op"[/b]). Holds pause until 100% sync ([b]Tab[/b] to inspect map). Singleplayer is 100% isolated.
 [*] [b]Two Co-op Modes:[/b]
   1. [b]One State[/b] — shared treasury and joint construction.
-  2. [b]Two States on One Map (Western & Eastern SSR)[/b] — splits map ([i]X < 0[/i] / [i]X > 0[/i]) with a Shared Border Zone ([i]150–1000 m[/i]) and minimap territory overlay:
+  2. [b]Two States on One Map (Western & Eastern SSR)[/b] — splits map (Center [i]X=0[/i] or Diagonal [i]SW->NE[/i]) with a Shared Border Zone ([i]150–1000 m[/i]) and minimap territory overlay:
      • [b]Separate Treasuries & Banking:[/b] own RUB/USD (100% or 50/50), transfers ([b]50,000[/b]), independent loans, inflation, and economy stats.
      • [b]Isolated Research, Space & Citizens:[/b] independent research trees, licenses, building limits, [b]Space Race (dlc5)[/b] (per-state orbits, launches, milestones, Mission Control & payouts), health/loyalty, warehouses.
 [*] [b]Full Sync & Smooth 60–144+ FPS:[/b]
@@ -51,7 +51,7 @@ Deterministic ([b]Lockstep[/b]) co-op mod with [b]1-click Steam P2P & Steam-free
 [/list]
 
 [h2]🚀 Installation & Launch (EN):[/h2]
-1. Subscribe to this Workshop mod (both players, [b]v1.8.31[/b]).
+1. Subscribe to this Workshop mod (both players, [b]v1.8.32[/b]).
 2. Open (`Steam\steamapps\workshop\content\784150\3823543010\`) and run [b]START-COOP.bat[/b] [b]once[/b] (installs `dinput8.dll` and icons into `SovietRepublic\`).
 3. Launch via [b]"Play"[/b] in Steam — Workshop updates load automatically!
 4. [b]Host:[/b] `CO-OP` -> `Host Server` -> `Continue Co-op` / `Co-op Saves` / `Import Singleplayer` / `New Custom Game` (local/VPN IP + Copy IP shown in lobby & sidebar).

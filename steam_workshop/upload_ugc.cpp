@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed rail semaphores, road signs & vehicle lookups on mod-heavy (4096+ entries) servers (caps raised to 65536), consolidated 14B segment construction site off-camera visibility patch (0x1562A3) & WORLD_CONSTRUCTIONS_OFFSET post-load reset in sim_patches, and added damped interior rail-spline lead-vehicle soft-sync convergence (+0x7A0/+0x7A4) with 180-tick vehPos-only throttle.",
+                "v%s (Protocol %d) - Added configurable Two-States Border Orientation: Center vertical (X=0) or Bottom-Left -> Top-Right diagonal (X=Z, NW/SE republics) across all Co-op Settings screens, Waiting Lobby, and in-game sidebar, with diagonal minimap overlay, 3D [F7] border lines, initial camera framing, and legacy co-op save compatibility.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());
