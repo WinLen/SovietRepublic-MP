@@ -1034,7 +1034,7 @@ static void SyncHostingPresenceLocked(bool hosting)
     }
 
     const uint8_t pongPayload[3] = {
-        hosting ? 1u : 0u,
+        static_cast<uint8_t>(hosting ? 1u : 0u),
         s_hostingCurPlayers,
         s_hostingMaxPlayers
     };
@@ -1577,6 +1577,23 @@ void SteamP2P_CloseListenSocket(unsigned short port)
             ++it;
         }
     }
+    for (auto it = s_pendingGnsConns.begin(); it != s_pendingGnsConns.end(); ) {
+        if (it->port == port) {
+            if (gnsReady && it->hConn != steam_gns::kInvalidConnection) {
+                steam_gns::Sockets_CloseConnection(s_pSteamNetSockets, it->hConn, 0, "listen_closed", false);
+            }
+            it = s_pendingGnsConns.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = s_pendingSyns.begin(); it != s_pendingSyns.end(); ) {
+        if (it->port == port) {
+            it = s_pendingSyns.erase(it);
+        } else {
+            ++it;
+        }
+    }
     LeaveCriticalSection(&s_lock);
 }
 
@@ -2072,7 +2089,7 @@ static bool DispatchHeaderAndPayloadLocked(uint64_t sender, const P2PFrameHeader
             fp->lastProbedUsTick = now;
         }
         const uint8_t pongPayload[3] = {
-            s_isHostingOpen ? 1u : 0u,
+            static_cast<uint8_t>(s_isHostingOpen ? 1u : 0u),
             s_hostingCurPlayers,
             s_hostingMaxPlayers
         };

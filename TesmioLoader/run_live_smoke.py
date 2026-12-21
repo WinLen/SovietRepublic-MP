@@ -2978,13 +2978,21 @@ def evaluate_net_bulk_gate(state: SmokeState, expected_transfers: int) -> Tuple[
     transports: List[str] = []
     mbps_vals: List[float] = []
     ack_ratios: List[str] = []
+    allowed_tcp_windows = {
+        max(524288, 8388608 // k) for k in range(1, max(1, state.expected_clients) + 1)
+    }
     for idx, rec in enumerate(host_ev, 1):
         transports.append(rec["transport"])
         mbps_vals.append(rec["mbps"])
         if rec["ok"] != 1 or rec["err"] != "none":
             failures.append(f"HOST bulk #{idx} failed (ok={rec['ok']}, err={rec['err']})")
-        if rec["transport"] == "TCP" and rec["window"] != 8388608:
-            failures.append(f"HOST bulk #{idx} TCP window={rec['window']} != 8388608")
+        if rec["transport"] == "TCP" and rec["window"] not in allowed_tcp_windows:
+            if len(allowed_tcp_windows) == 1:
+                failures.append(f"HOST bulk #{idx} TCP window={rec['window']} != 8388608")
+            else:
+                failures.append(
+                    f"HOST bulk #{idx} TCP window={rec['window']} not in {sorted(allowed_tcp_windows)}"
+                )
         elif rec["transport"] == "SteamP2P" and rec["window"] not in (1048576, 8388608):
             failures.append(f"HOST bulk #{idx} SteamP2P unexpected window={rec['window']}")
 
@@ -3451,6 +3459,13 @@ def required_parity_tags_for_profile(
     return tuple(tags)
 
 
+def resolve_loader_log_path(instance_dir: Path) -> Path:
+    nested_dll = instance_dir / "TesmioLoader" / "build" / "tesmioloader.dll"
+    if nested_dll.is_file():
+        return instance_dir / "TesmioLoader" / "build" / "tesmioloader.log"
+    return instance_dir / "tesmioloader.log"
+
+
 def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, actions_enabled: bool) -> bool:
     if not state.base_stats_captured or state.start_tick is None or state.resync_in_progress or state.reconnect_in_progress:
         return False
@@ -3471,7 +3486,7 @@ def all_completion_criteria_met(state: SmokeState, args: argparse.Namespace, act
             return False
         if req_steps and not any(st == "VERIFIED" for st in state.act_states.values()):
             return False
-        if args.strict_actions:
+        if args.strict_actions or args.profile in ("full", "one_state"):
             for key in req_steps:
                 if state.act_states.get(key) != "VERIFIED":
                     return False
@@ -3775,6 +3790,16 @@ def _self_test_forbidden_and_act() -> None:
     assert process_log_chunk(st_clean, "CLI_DIAG", "CLIENT", f"[INIT   ] {CONFLICT_CLEAN_MARKER}\n", strict_actions=True) is None
     assert evaluate_conflict_clean_gate(st_clean) is None
 
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        inst_root = Path(td) / "inst"
+        inst_root.mkdir()
+        assert resolve_loader_log_path(inst_root) == inst_root / "tesmioloader.log"
+        nested_dir = inst_root / "TesmioLoader" / "build"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "tesmioloader.dll").write_bytes(b"dll")
+        assert resolve_loader_log_path(inst_root) == nested_dir / "tesmioloader.log"
+
     st = SmokeState()
     err = process_log_chunk(
         st, "HOST_DIAG", "HOST",
@@ -4075,6 +4100,21 @@ def _self_test_delta_perf_and_shutdown() -> None:
     ) is None
     fails_bw, _ = evaluate_net_bulk_gate(st_bad_win, expected_transfers=1)
     assert any("TCP window=1048576 != 8388608" in f for f in fails_bw), f"Expected bad window FAIL, got {fails_bw}"
+
+    st_multi_win = SmokeState(expected_clients=2)
+    for role in client_roles_for_count(2):
+        st_multi_win.host_bulk_events.append(
+            {"transport": "TCP", "bytes": 56427991, "ms": 6000, "mbps": 70.0, "window": 4194304, "acks": 26, "chunks": 862, "ok": 1, "err": "none"}
+        )
+        ev = {"transport": "TCP", "bytes": 56427991, "ms": 6000, "mbps": 70.0, "window": 4194304, "acks": 26, "chunks": 862, "ok": 1, "err": "none"}
+        st_multi_win.per_client_bulk_events[role] = [ev]
+        if role == "CLI1":
+            st_multi_win.client_bulk_events.append(ev)
+    fails_mw, sum_mw = evaluate_net_bulk_gate(st_multi_win, expected_transfers=1)
+    assert not fails_mw and "Status=PASS" in sum_mw, f"Expected multi-client scaled TCP window PASS, got {fails_mw}"
+    st_multi_win.host_bulk_events[0]["window"] = 1048576
+    fails_mw_bad, _ = evaluate_net_bulk_gate(st_multi_win, expected_transfers=1)
+    assert any("TCP window=1048576 not in" in f for f in fails_mw_bad), f"Expected bad multi-client window FAIL, got {fails_mw_bad}"
 
     st_ok0 = SmokeState()
     st_ok0.host_bulk_events.append({"transport": "SteamP2P", "bytes": 1000, "ms": 10, "mbps": 0.1, "window": 8388608, "acks": 0, "chunks": 1, "ok": 0, "err": "io_err"})
@@ -5145,16 +5185,22 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     logs: Dict[str, Path] = {
         "HOST_DIAG": host_dir / "RepublicMP_Diagnostics.log",
-        "HOST_LOAD": host_dir / "tesmioloader.log",
+        "HOST_LOAD": resolve_loader_log_path(host_dir),
     }
     if args.clients == 1:
         logs["CLI_DIAG"] = client_dir / "RepublicMP_Diagnostics.log"
-        logs["CLI_LOAD"] = client_dir / "tesmioloader.log"
+        logs["CLI_LOAD"] = resolve_loader_log_path(client_dir)
     else:
         for idx, cdir in enumerate(all_client_dirs, 1):
             logs[f"CLI{idx}_DIAG"] = cdir / "RepublicMP_Diagnostics.log"
-            logs[f"CLI{idx}_LOAD"] = cdir / "tesmioloader.log"
+            logs[f"CLI{idx}_LOAD"] = resolve_loader_log_path(cdir)
     for p in logs.values():
+        pre_rec = p.with_name(p.name + ".pre_reconnect")
+        if pre_rec.is_file():
+            try:
+                pre_rec.unlink()
+            except OSError:
+                pass
         if p.is_file():
             backup = p.with_name(p.name + ".pre_smoke")
             try:

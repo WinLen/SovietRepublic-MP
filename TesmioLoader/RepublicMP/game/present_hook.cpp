@@ -128,9 +128,6 @@ static HRESULT PresentFrame(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
 static HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags)
 {
-    if (g_processShuttingDown.load(std::memory_order_acquire)) {
-        return g_origPresent ? g_origPresent(pSwapChain, SyncInterval, Flags) : S_OK;
-    }
     if (t_presentDepth > 0) {
         if (!g_reentryLogged) {
             g_reentryLogged = true;
@@ -140,7 +137,12 @@ static HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* pSwapChain, UINT 
         return PresentBypassingChain(pSwapChain, SyncInterval, Flags);
     }
     t_presentDepth++;
-    HRESULT hr = PresentFrame(pSwapChain, SyncInterval, Flags);
+    HRESULT hr = S_OK;
+    if (g_processShuttingDown.load(std::memory_order_acquire)) {
+        hr = g_origPresent ? g_origPresent(pSwapChain, SyncInterval, Flags) : S_OK;
+    } else {
+        hr = PresentFrame(pSwapChain, SyncInterval, Flags);
+    }
     t_presentDepth--;
     return hr;
 }

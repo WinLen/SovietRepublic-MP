@@ -179,7 +179,8 @@ struct PeerSlot {
     std::atomic<bool> eofSeen{ false };
     std::atomic<bool> clientLogsReceived{ false };
     bool silenceWarned = false;
-    int remoteBoost = 0;
+    std::atomic<int> remoteBoost{ 0 };
+    std::atomic<ULONGLONG> lastAckProgressMs{ 0ULL };
     uint32_t lastEventGen = 0u;
 
     LsHash earlyHashes[LS_HASH_KEEP] = {};
@@ -267,8 +268,9 @@ static uint64_t g_hotJoinBarrierTick = 0ULL;
 // Flow telemetry.
 static volatile ULONGLONG g_lastStallMs = 0;
 static volatile LONG g_stalls = 0;
-static volatile unsigned long long g_lastGranted = 0;
+static std::atomic<unsigned long long> g_lastGranted{ 0ULL };
 static volatile LONG g_grantBacklog = 0;
+static std::atomic<ULONGLONG> g_lastHostPollMs{ 0ULL };
 
 static void EnsureEndpointLock(PeerSlot* ep)
 {
@@ -338,14 +340,19 @@ static bool DetachEndpointIfMatchingGen(PeerSlot* ep, uint32_t expectedGen, bool
         ep->ctrlSendQueue.clear();
         ep->ctrlSendBytes = 0;
         ep->bulkSendQueue.clear();
-    } else {
-        drainSendThread = ep->sendThread;
+    } else if (ep->sendThread != nullptr) {
+        DuplicateHandle(GetCurrentProcess(), ep->sendThread, GetCurrentProcess(),
+                        &drainSendThread, SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
     }
     WakeAllConditionVariable(&ep->sendCv);
     LeaveCriticalSection(&ep->sendLock);
 
-    if (drainSendThread && GetThreadId(drainSendThread) != GetCurrentThreadId()) {
-        WaitForSingleObject(drainSendThread, gracefulDrainWaitMs);
+    if (drainSendThread) {
+        if (GetThreadId(drainSendThread) != GetCurrentThreadId()) {
+            WaitForSingleObject(drainSendThread, gracefulDrainWaitMs);
+        }
+        CloseHandle(drainSendThread);
+        drainSendThread = nullptr;
     }
 
     EnterCriticalSection(&ep->sendLock);
@@ -393,7 +400,7 @@ static void ExecuteDetachedReapJob(DetachedReapJob& job)
         (void)NetworkSendExact(job.sock, &byeHdr, sizeof(byeHdr));
     }
     if (job.sock != INVALID_SOCKET) {
-        NetworkShutdownSocket(job.sock, SD_SEND);
+        NetworkShutdownSocket(job.sock, SD_BOTH);
     }
     if (job.recvThread) {
         if (GetThreadId(job.recvThread) != GetCurrentThreadId()) {
@@ -869,34 +876,42 @@ static void ParseAndStoreRosterPayload(const BYTE* data, size_t size)
 {
     const LockstepRosterEntry* src = nullptr;
     size_t count = 0;
+    bool validFormat = false;
     if (size % sizeof(LockstepRosterEntry) == 0u) {
         count = size / sizeof(LockstepRosterEntry);
-        src = reinterpret_cast<const LockstepRosterEntry*>(data);
+        if (count == 0u || data != nullptr) {
+            src = reinterpret_cast<const LockstepRosterEntry*>(data);
+            validFormat = true;
+        }
     } else if (size >= 1u && ((size - 1u) % sizeof(LockstepRosterEntry)) == 0u) {
         const size_t n = (size - 1u) / sizeof(LockstepRosterEntry);
         if (data && data[0] == n) {
             count = n;
             src = reinterpret_cast<const LockstepRosterEntry*>(data + 1u);
+            validFormat = true;
         }
     }
-    if (count > static_cast<size_t>(LOCKSTEP_MAX_PLAYERS)) return;
+    if (!validFormat || count > static_cast<size_t>(LOCKSTEP_MAX_PLAYERS)) return;
 
     EnterCriticalSection(&g_inLock);
-    g_rosterCount = static_cast<int>(count);
+    int validOutCount = 0;
     for (size_t i = 0; i < count; ++i) {
-        g_roster[i] = src[i];
-        g_roster[i].playerName[sizeof(g_roster[i].playerName) - 1u] = '\0';
-        const uint8_t slot = g_roster[i].playerSlot;
-        if (slot >= 1u && slot <= static_cast<uint8_t>(LOCKSTEP_MAX_PLAYERS)) {
-            g_clientPeerCursors[slot].colorIdx = g_roster[i].colorIdx;
-            strncpy_s(g_clientPeerCursors[slot].playerName,
-                      sizeof(g_clientPeerCursors[slot].playerName),
-                      g_roster[i].playerName, _TRUNCATE);
-            if (g_roster[i].active == 0u && slot != 1u) {
-                g_clientPeerCursors[slot].valid = false;
-            }
+        const uint8_t slot = src[i].playerSlot;
+        if (slot < 1u || slot > static_cast<uint8_t>(LOCKSTEP_MAX_PLAYERS)) {
+            continue;
         }
+        g_roster[validOutCount] = src[i];
+        g_roster[validOutCount].playerName[sizeof(g_roster[validOutCount].playerName) - 1u] = '\0';
+        g_clientPeerCursors[slot].colorIdx = g_roster[validOutCount].colorIdx;
+        strncpy_s(g_clientPeerCursors[slot].playerName,
+                  sizeof(g_clientPeerCursors[slot].playerName),
+                  g_roster[validOutCount].playerName, _TRUNCATE);
+        if (g_roster[validOutCount].active == 0u && slot != 1u) {
+            g_clientPeerCursors[slot].valid = false;
+        }
+        ++validOutCount;
     }
+    g_rosterCount = validOutCount;
     LeaveCriticalSection(&g_inLock);
 }
 
@@ -963,6 +978,10 @@ static DWORD WINAPI EndpointRecvThread(LPVOID lpParam)
         m.fromPlayerId = static_cast<uint8_t>(ep->playerSlot);
         if (!m.Resize(h.size)) break;
         if (h.size > 0u && !NetworkRecvExact(sock, m.Data(), h.size)) break;
+        if (ep->state.load(std::memory_order_acquire) != PEER_ACTIVE ||
+            ep->connGen.load(std::memory_order_acquire) != myGen) {
+            break;
+        }
         ep->lastReceivedMs.store(GetTickCount64(), std::memory_order_release);
 
         if (h.type == LS_PING) {
@@ -1014,10 +1033,18 @@ static DWORD WINAPI EndpointRecvThread(LPVOID lpParam)
             if (h.type == LS_DESYNC) {
                 HandleClientIncomingDesyncHeader(m);
                 // Fall through to g_inbox so Poll logs per-object breakdown and uploads Client logs.
+            } else if (h.type != LS_GRANT && h.type != LS_CMDS && h.type != LS_STATE) {
+                continue;
             }
-        } else if (ep->desynced.load(std::memory_order_acquire)) {
-            // While awaiting LS_CLIENT_LOGS from an evicted desynced peer, drop simulation frames.
-            continue;
+        } else {
+            // Host-side filtering: drop evicted peer simulation frames & reject Host->Client-only frame types.
+            if (ep->desynced.load(std::memory_order_acquire)) {
+                continue;
+            }
+            if (h.type != LS_CMD && h.type != LS_ACK && h.type != LS_HASH &&
+                h.type != LS_PAUSE && h.type != LS_SPEED) {
+                continue;
+            }
         }
 
         EnterCriticalSection(&g_inLock);
@@ -1032,7 +1059,7 @@ static DWORD WINAPI EndpointRecvThread(LPVOID lpParam)
             Logf("republicmp  LOCKSTEP: the connection is closed");
             if (isHostEp) {
                 EnterCriticalSection(&g_inLock);
-                ep->remoteBoost = 0;
+                ep->remoteBoost.store(0, std::memory_order_release);
                 if (!ep->desynced.load(std::memory_order_acquire)) {
                     PushPeerHealthEventOnceLocked(*ep, myGen, sawBye ? "bye" : "eof");
                 }
@@ -1064,15 +1091,17 @@ static DWORD WINAPI EndpointRecvThread(LPVOID lpParam)
 
 static void ResetPeerSlotComparisonAndTelemetry(PeerSlot& peer)
 {
+    const ULONGLONG now = GetTickCount64();
     peer.joinTick.store(0ULL, std::memory_order_release);
     peer.completedTick.store(0ULL, std::memory_order_release);
-    peer.lastReceivedMs.store(GetTickCount64(), std::memory_order_release);
+    peer.lastReceivedMs.store(now, std::memory_order_release);
+    peer.lastAckProgressMs.store(now, std::memory_order_release);
     peer.rttMs.store(0ULL, std::memory_order_release);
     peer.rttKnown.store(false, std::memory_order_release);
     peer.eofSeen.store(false, std::memory_order_release);
     peer.clientLogsReceived.store(false, std::memory_order_release);
     peer.silenceWarned = false;
-    peer.remoteBoost = 0;
+    peer.remoteBoost.store(0, std::memory_order_release);
     peer.earlyHashCount = 0;
     peer.hardMismatchCount = 0;
     peer.lastMatchedTick.store(0ULL, std::memory_order_release);
@@ -1131,7 +1160,8 @@ static void ResetState()
     g_lastHostDesyncBreakdownMs = 0ULL;
     g_lastStallMs = 0;
     g_stalls = 0;
-    g_lastGranted = 0;
+    g_lastGranted.store(0ULL, std::memory_order_release);
+    g_lastHostPollMs.store(0ULL, std::memory_order_release);
     for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
         ResetPeerSlotComparisonAndTelemetry(g_peers[i]);
     }
@@ -1139,27 +1169,40 @@ static void ResetState()
     LeaveCriticalSection(&g_inLock);
 }
 
-static bool SpawnEndpointThreads(int endpointIdx, PeerSlot* ep, SOCKET s, uint32_t gen)
+static bool ActivateEndpointAndStartThreads(int endpointIdx, PeerSlot* ep, SOCKET s, uint32_t gen)
 {
     EndpointThreadStart* sendArg = new EndpointThreadStart{ endpointIdx, gen, s };
-    HANDLE hSend = CreateThread(nullptr, 0, EndpointSendThread, sendArg, 0, nullptr);
+    HANDLE hSend = CreateThread(nullptr, 0, EndpointSendThread, sendArg, CREATE_SUSPENDED, nullptr);
     if (!hSend) {
         delete sendArg;
         return false;
     }
     EndpointThreadStart* recvArg = new EndpointThreadStart{ endpointIdx, gen, s };
-    HANDLE hRecv = CreateThread(nullptr, 0, EndpointRecvThread, recvArg, 0, nullptr);
+    HANDLE hRecv = CreateThread(nullptr, 0, EndpointRecvThread, recvArg, CREATE_SUSPENDED, nullptr);
     if (!hRecv) {
         delete recvArg;
-        EnterCriticalSection(&ep->sendLock);
-        ep->sendThread = hSend;
-        LeaveCriticalSection(&ep->sendLock);
+        // state is still != PEER_ACTIVE, so resumed send thread exits immediately.
+        ResumeThread(hSend);
+        WaitForSingleObject(hSend, INFINITE);
+        CloseHandle(hSend);
         return false;
     }
+
     EnterCriticalSection(&ep->sendLock);
+    ep->sock = s;
     ep->sendThread = hSend;
     ep->recvThread = hRecv;
+    ep->ctrlSendQueue.clear();
+    ep->ctrlSendBytes = 0;
+    ep->bulkSendQueue.clear();
+    ep->sendCloseRequested = false;
+    ep->sendByeOnClose = false;
+    ep->byeSent.store(false, std::memory_order_release);
+    ep->state.store(PEER_ACTIVE, std::memory_order_release);
     LeaveCriticalSection(&ep->sendLock);
+
+    ResumeThread(hSend);
+    ResumeThread(hRecv);
     return true;
 }
 
@@ -1216,6 +1259,7 @@ bool LockstepNet_HostAddPeer(int playerSlot, uintptr_t sockHandle, uint64_t join
     }
 
     const uint32_t gen = peer.connGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    const ULONGLONG nowMs = GetTickCount64();
     EnterCriticalSection(&g_inLock);
     ResetPeerSlotComparisonAndTelemetry(peer);
     peer.playerSlot = playerSlot;
@@ -1223,7 +1267,8 @@ bool LockstepNet_HostAddPeer(int playerSlot, uintptr_t sockHandle, uint64_t join
     peer.isSteamP2P.store(isSteam, std::memory_order_release);
     peer.joinTick.store(joinTick, std::memory_order_release);
     peer.completedTick.store(joinTick, std::memory_order_release);
-    peer.lastReceivedMs.store(GetTickCount64(), std::memory_order_release);
+    peer.lastReceivedMs.store(nowMs, std::memory_order_release);
+    peer.lastAckProgressMs.store(nowMs, std::memory_order_release);
     peer.colorIdx = colorIdx;
     strncpy_s(peer.peerName, sizeof(peer.peerName),
               (peerName && peerName[0]) ? peerName : "Client", _TRUNCATE);
@@ -1233,20 +1278,11 @@ bool LockstepNet_HostAddPeer(int playerSlot, uintptr_t sockHandle, uint64_t join
     strncpy_s(peer.cursor.playerName, sizeof(peer.cursor.playerName), peer.peerName, _TRUNCATE);
     LeaveCriticalSection(&g_inLock);
 
-    EnterCriticalSection(&peer.sendLock);
-    peer.sock = s;
-    peer.sendThread = nullptr;
-    peer.recvThread = nullptr;
-    peer.ctrlSendQueue.clear();
-    peer.ctrlSendBytes = 0;
-    peer.bulkSendQueue.clear();
-    peer.sendCloseRequested = false;
-    peer.sendByeOnClose = false;
-    peer.byeSent.store(false, std::memory_order_release);
-    peer.state.store(PEER_ACTIVE, std::memory_order_release);
-    LeaveCriticalSection(&peer.sendLock);
-
-    if (!SpawnEndpointThreads(peerIdx, &peer, s, gen) || (cancel != nullptr && *cancel)) {
+    if (!ActivateEndpointAndStartThreads(peerIdx, &peer, s, gen)) {
+        NetworkCloseSocket(s);
+        return false;
+    }
+    if (cancel != nullptr && *cancel) {
         DetachedReapJob failJob;
         if (DetachEndpointIfMatchingGen(&peer, gen, false, 0u, &failJob)) {
             ExecuteDetachedReapJob(failJob);
@@ -1276,7 +1312,7 @@ void LockstepNet_HostRemovePeer(int playerSlot, const char* reason, bool sendBye
 
     const uint32_t prevGen = peer.connGen.load(std::memory_order_acquire);
     EnterCriticalSection(&g_inLock);
-    peer.remoteBoost = 0;
+    peer.remoteBoost.store(0, std::memory_order_release);
     peer.desynced.store(false, std::memory_order_release);
     peer.cursor.valid = false;
     LeaveCriticalSection(&g_inLock);
@@ -1337,27 +1373,19 @@ bool LockstepNet_ClientAdoptHost(int assignedPlayerSlot, uintptr_t sockHandle,
     }
 
     const uint32_t gen = g_clientConn.connGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    const ULONGLONG nowMs = GetTickCount64();
     g_clientConn.playerSlot = 1; // Host is playerSlot 1
     g_clientConn.isSteamP2P.store(SteamP2P_IsSteamSocket(s), std::memory_order_release);
     g_clientConn.joinTick.store(joinTick, std::memory_order_release);
     g_clientConn.completedTick.store(joinTick, std::memory_order_release);
-    g_clientConn.lastReceivedMs.store(GetTickCount64(), std::memory_order_release);
+    g_clientConn.lastReceivedMs.store(nowMs, std::memory_order_release);
+    g_clientConn.lastAckProgressMs.store(nowMs, std::memory_order_release);
 
-    EnterCriticalSection(&g_clientConn.sendLock);
-    g_clientConn.sock = s;
-    g_clientConn.sendThread = nullptr;
-    g_clientConn.recvThread = nullptr;
-    g_clientConn.ctrlSendQueue.clear();
-    g_clientConn.ctrlSendBytes = 0;
-    g_clientConn.bulkSendQueue.clear();
-    g_clientConn.sendCloseRequested = false;
-    g_clientConn.sendByeOnClose = false;
-    g_clientConn.byeSent.store(false, std::memory_order_release);
-    g_clientConn.state.store(PEER_ACTIVE, std::memory_order_release);
-    LeaveCriticalSection(&g_clientConn.sendLock);
-
-    if (!SpawnEndpointThreads(kClientEndpointIdx, &g_clientConn, s, gen) ||
-        (cancel != nullptr && *cancel)) {
+    if (!ActivateEndpointAndStartThreads(kClientEndpointIdx, &g_clientConn, s, gen)) {
+        NetworkCloseSocket(s);
+        return false;
+    }
+    if (cancel != nullptr && *cancel) {
         LockstepNet_Close();
         return false;
     }
@@ -1491,10 +1519,36 @@ void LockstepNet_Close()
         ExecuteDetachedReapJob(cliJob);
     }
 
-    // Detach all Host peers, allowing up to 500ms graceful drain so queued LS_CMDS/LS_BYE flush cleanly.
+    // Signal all Host peers simultaneously and wait up to 500ms in parallel so queued LS_CMDS/LS_BYE flush cleanly.
+    HANDLE drainHandles[LOCKSTEP_MAX_PEERS] = {};
+    DWORD drainCount = 0u;
+    const DWORD curTid = GetCurrentThreadId();
+    for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
+        PeerSlot& ep = g_peers[i];
+        EnterCriticalSection(&ep.sendLock);
+        if (ep.sock != INVALID_SOCKET || ep.sendThread != nullptr) {
+            ep.sendCloseRequested = true;
+            ep.sendByeOnClose = true;
+            WakeAllConditionVariable(&ep.sendCv);
+            if (ep.sendThread != nullptr && GetThreadId(ep.sendThread) != curTid) {
+                HANDLE dup = nullptr;
+                if (DuplicateHandle(GetCurrentProcess(), ep.sendThread, GetCurrentProcess(),
+                                    &dup, SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+                    drainHandles[drainCount++] = dup;
+                }
+            }
+        }
+        LeaveCriticalSection(&ep.sendLock);
+    }
+    if (drainCount > 0u) {
+        WaitForMultipleObjects(drainCount, drainHandles, TRUE, 500u);
+        for (DWORD i = 0u; i < drainCount; ++i) {
+            CloseHandle(drainHandles[i]);
+        }
+    }
     for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
         DetachedReapJob peerJob;
-        if (DetachEndpointIfMatchingGen(&g_peers[i], 0u, true, 500u, &peerJob)) {
+        if (DetachEndpointIfMatchingGen(&g_peers[i], 0u, true, 0u, &peerJob)) {
             EnqueueDetachedReapJob(peerJob);
         }
     }
@@ -1503,17 +1557,33 @@ void LockstepNet_Close()
     g_isHost.store(false, std::memory_order_release);
     g_hostSessionInitialized.store(false, std::memory_order_release);
     g_localPlayerId.store(0, std::memory_order_release);
+    g_lastHostPollMs.store(0ULL, std::memory_order_release);
 
     EnterCriticalSection(&g_inLock);
+    g_inbox.clear();
+    g_inboxNonEmpty.store(false, std::memory_order_release);
+    g_grants.clear();
+    g_grantBacklog = 0;
+    g_rosterCount = 0;
+    memset(g_roster, 0, sizeof(g_roster));
     for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
         g_peers[i].cursor = {};
-        g_peers[i].remoteBoost = 0;
+        g_peers[i].remoteBoost.store(0, std::memory_order_release);
         g_peers[i].desynced.store(false, std::memory_order_release);
     }
     for (int i = 0; i <= LOCKSTEP_MAX_PLAYERS; ++i) {
         g_clientPeerCursors[i] = {};
+        g_peerMuted[i] = false;
     }
+    g_resyncReceived.store(false, std::memory_order_release);
     g_hotJoinBarrierPending = false;
+    g_hotJoinBarrierTick = 0ULL;
+    g_pauseToggles = 0;
+    g_hasPauseTarget = false;
+    g_pauseTarget = false;
+    g_speedRequest = 0;
+    g_fallbackRemoteBoost = 0;
+    g_hostStateKnown = false;
     g_healthEvents.clear();
     LeaveCriticalSection(&g_inLock);
     DiagLog_Flush();
@@ -1524,6 +1594,7 @@ void LockstepNet_ResetTelemetry()
     Locks();
     if (LockstepNet_IsConnected()) return;
     ResetState();
+    g_hostOnlySpeedControl.store(true, std::memory_order_release);
 }
 
 int LockstepNet_ActivePeerCount()
@@ -1682,6 +1753,33 @@ int LockstepNet_CheckPeerHealthAndDrainEvents(ULONGLONG tcpSilenceMs, ULONGLONG 
                                static_cast<unsigned long long>(silenceMs),
                                static_cast<unsigned long long>(limitMs));
                 LockstepNet_HostRemovePeer(peer.playerSlot, "silence_timeout", false);
+                continue;
+            }
+
+            if (LockstepNet_IsHostOnlySpeedControl()) {
+                const unsigned long long effCompleted = std::max(
+                    peer.completedTick.load(std::memory_order_acquire),
+                    peer.joinTick.load(std::memory_order_acquire));
+                const unsigned long long lastGranted = g_lastGranted.load(std::memory_order_acquire);
+                const ULONGLONG lastPoll = g_lastHostPollMs.load(std::memory_order_acquire);
+                const bool hostPollingNow = (lastPoll != 0ULL) && (now >= lastPoll) && ((now - lastPoll) < 1000ULL);
+                if (lastGranted <= effCompleted || !hostPollingNow) {
+                    peer.lastAckProgressMs.store(now, std::memory_order_release);
+                } else {
+                    const ULONGLONG lastAck = peer.lastAckProgressMs.load(std::memory_order_acquire);
+                    const ULONGLONG ackStallMs = (now >= lastAck) ? (now - lastAck) : 0ULL;
+                    if (ackStallMs > limitMs) {
+                        EnterCriticalSection(&g_inLock);
+                        PushPeerHealthEventOnceLocked(peer, gen, "silence_timeout");
+                        LeaveCriticalSection(&g_inLock);
+                        DiagLog_Printf("NET", "[LOCKSTEP_HEALTH] ack_stall_timeout slot=%d ackStallMs=%llu granted=%llu completed=%llu limitMs=%llu",
+                                       peer.playerSlot,
+                                       static_cast<unsigned long long>(ackStallMs),
+                                       lastGranted, effCompleted,
+                                       static_cast<unsigned long long>(limitMs));
+                        LockstepNet_HostRemovePeer(peer.playerSlot, "silence_timeout", false);
+                    }
+                }
             }
         }
     }
@@ -1767,18 +1865,24 @@ void LockstepNet_SendHotJoinBarrier(uint64_t targetTick)
     BroadcastToActivePeers(LS_HOTJOIN_BARRIER, &targetTick, sizeof(targetTick));
 }
 
-bool LockstepNet_TakeHotJoinBarrier(uint64_t* outTargetTick)
+template <typename T>
+static bool TakeLatchedInLockValue(bool& pendingFlag, const T& latchedVal, T* outVal)
 {
     Locks();
     EnterCriticalSection(&g_inLock);
-    if (!g_hotJoinBarrierPending) {
+    if (!pendingFlag) {
         LeaveCriticalSection(&g_inLock);
         return false;
     }
-    if (outTargetTick) *outTargetTick = g_hotJoinBarrierTick;
-    g_hotJoinBarrierPending = false;
+    if (outVal) *outVal = latchedVal;
+    pendingFlag = false;
     LeaveCriticalSection(&g_inLock);
     return true;
+}
+
+bool LockstepNet_TakeHotJoinBarrier(uint64_t* outTargetTick)
+{
+    return TakeLatchedInLockValue(g_hotJoinBarrierPending, g_hotJoinBarrierTick, outTargetTick);
 }
 
 void LockstepNet_SetHostOnlySpeedControl(bool hostOnly)
@@ -1792,7 +1896,7 @@ void LockstepNet_SetHostOnlySpeedControl(bool hostOnly)
         g_speedRequest = 0;
         g_fallbackRemoteBoost = 0;
         for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
-            g_peers[i].remoteBoost = 0;
+            g_peers[i].remoteBoost.store(0, std::memory_order_release);
         }
         LeaveCriticalSection(&g_inLock);
     }
@@ -1842,6 +1946,11 @@ unsigned long long LockstepNet_LastMatchedTick()
 // State comparison (Host per-peer N-way StateHash & Mode=0 Single-Peer Eviction)
 // ---------------------------------------------------------------------------
 
+static bool MoneyValDiffers(double a, double b, double eps)
+{
+    return !isfinite(a) || !isfinite(b) || fabs(a - b) > eps;
+}
+
 static void EvaluateStateSummaryDiff(const StateSummary& a, const StateSummary& b,
                                      bool& bldSoftDiff, bool& conSoftDiff,
                                      bool& vehLogicalDiff, bool& vehPosDiff,
@@ -1863,9 +1972,9 @@ static void EvaluateStateSummaryDiff(const StateSummary& a, const StateSummary& 
     bool researchDiff = (a.hashResearch != b.hashResearch);
     bool spaceDiff    = (a.hashSpace != b.hashSpace);
     bool pluginsDiff  = (a.hashPlugins != b.hashPlugins);
-    moneyDiff    = (fabs(a.rub - b.rub) > 0.05 || fabs(a.usd - b.usd) > 0.05 ||
-                    fabs(a.rubState[0] - b.rubState[0]) > 0.05 || fabs(a.rubState[1] - b.rubState[1]) > 0.05 ||
-                    fabs(a.usdState[0] - b.usdState[0]) > 0.05 || fabs(a.usdState[1] - b.usdState[1]) > 0.05);
+    moneyDiff    = (MoneyValDiffers(a.rub, b.rub, 0.05) || MoneyValDiffers(a.usd, b.usd, 0.05) ||
+                    MoneyValDiffers(a.rubState[0], b.rubState[0], 0.05) || MoneyValDiffers(a.rubState[1], b.rubState[1], 0.05) ||
+                    MoneyValDiffers(a.usdState[0], b.usdState[0], 0.05) || MoneyValDiffers(a.usdState[1], b.usdState[1], 0.05));
 
     what[0] = '\0';
     if (a.hashClock != b.hashClock) strcat_s(what, whatSize, "clock ");
@@ -1879,9 +1988,9 @@ static void EvaluateStateSummaryDiff(const StateSummary& a, const StateSummary& 
     if (researchDiff)               strcat_s(what, whatSize, "research ");
     if (spaceDiff)                  strcat_s(what, whatSize, "space ");
     if (pluginsDiff)                strcat_s(what, whatSize, "plugins ");
-    if (fabs(a.rub - b.rub) > 1.0 || fabs(a.usd - b.usd) > 1.0 ||
-        fabs(a.rubState[0] - b.rubState[0]) > 1.0 || fabs(a.rubState[1] - b.rubState[1]) > 1.0 ||
-        fabs(a.usdState[0] - b.usdState[0]) > 1.0 || fabs(a.usdState[1] - b.usdState[1]) > 1.0) {
+    if (MoneyValDiffers(a.rub, b.rub, 1.0) || MoneyValDiffers(a.usd, b.usd, 1.0) ||
+        MoneyValDiffers(a.rubState[0], b.rubState[0], 1.0) || MoneyValDiffers(a.rubState[1], b.rubState[1], 1.0) ||
+        MoneyValDiffers(a.usdState[0], b.usdState[0], 1.0) || MoneyValDiffers(a.usdState[1], b.usdState[1], 1.0)) {
         strcat_s(what, whatSize, "money ");
     }
     if (vehLogicalDiff)             strcat_s(what, whatSize, "veh-logical ");
@@ -1935,9 +2044,21 @@ static void HandleConfirmedPeerDesync(int peerIdx, PeerSlot& peer, unsigned long
 
     const bool singlePeerIsolate = isLiveSessionPeer && !TwoStates_IsActive();
     if (singlePeerIsolate) {
+        char peerNameSnap[48] = "Client";
+        const uint32_t curGen = peer.connGen.load(std::memory_order_acquire);
+        Locks();
+        EnterCriticalSection(&g_inLock);
+        peer.remoteBoost.store(0, std::memory_order_release);
+        peer.cursor.valid = false;
+        if (peer.peerName[0]) {
+            strncpy_s(peerNameSnap, sizeof(peerNameSnap), peer.peerName, _TRUNCATE);
+        }
+        PushPeerHealthEventOnceLocked(peer, curGen, "desync");
+        LeaveCriticalSection(&g_inLock);
+
         if (H && H->log) {
             Logf("republicmp  LOCKSTEP: DESYNC - %s (isolating player #%d '%s')",
-                 desyncBuf, peer.playerSlot, peer.peerName);
+                 desyncBuf, peer.playerSlot, peerNameSnap);
         }
         LogDesyncSummaryLines(a, b);
         const ULONGLONG nowMs = GetTickCount64();
@@ -1947,18 +2068,6 @@ static void HandleConfirmedPeerDesync(int peerIdx, PeerSlot& peer, unsigned long
         }
         SendDesyncPacketToPeer(peer, desyncBuf);
         peer.desynced.store(true, std::memory_order_release);
-
-        char peerNameSnap[48] = "Client";
-        const uint32_t curGen = peer.connGen.load(std::memory_order_acquire);
-        Locks();
-        EnterCriticalSection(&g_inLock);
-        peer.remoteBoost = 0;
-        peer.cursor.valid = false;
-        if (peer.peerName[0]) {
-            strncpy_s(peerNameSnap, sizeof(peerNameSnap), peer.peerName, _TRUNCATE);
-        }
-        PushPeerHealthEventOnceLocked(peer, curGen, "desync");
-        LeaveCriticalSection(&g_inLock);
 
         ScheduleDelayedDesyncReap(peerIdx, curGen, 1500ULL);
 
@@ -2168,8 +2277,19 @@ static void HandlePolledClientDesync(const BYTE* p, size_t n)
     CrashUpload_NotifyDesyncAsync(desyncBuf, tick);
 }
 
+static bool AllowPolledClientBoundMessage(const LsMessage& m, bool isHost)
+{
+    // Wire frames on g_clientConn carry fromPlayerId == 1 (even in dual-role loopback tests);
+    // test frames injected via EnqueueInboxForTest (connGen == 0) respect g_isHost.
+    return (m.connGen != 0u) ? (m.fromPlayerId == 1u) : !isHost;
+}
+
 void LockstepNet_Poll()
 {
+    const bool isHost = g_isHost.load(std::memory_order_acquire);
+    if (isHost) {
+        g_lastHostPollMs.store(GetTickCount64(), std::memory_order_release);
+    }
     if (!g_inboxNonEmpty.load(std::memory_order_acquire)) return;
     Locks();
     std::vector<LsMessage> pollScratch;
@@ -2183,9 +2303,10 @@ void LockstepNet_Poll()
     for (const LsMessage& m : pollScratch) {
         const BYTE* p = m.Data();
         const size_t n = m.Size();
+        const bool allowClientBound = AllowPolledClientBoundMessage(m, isHost);
         switch (m.type) {
         case LS_GRANT:
-            if (n == sizeof(LsGrant)) {
+            if (allowClientBound && n == sizeof(LsGrant)) {
                 LsGrant g = {};
                 memcpy(&g, p, sizeof(g));
                 batchGrants.push_back(g);
@@ -2204,7 +2325,7 @@ void LockstepNet_Poll()
             }
             break;
         case LS_CMDS:
-            if (n >= sizeof(LsCommandHead)) {
+            if (allowClientBound && n >= sizeof(LsCommandHead)) {
                 const LsCommandHead* head = reinterpret_cast<const LsCommandHead*>(p);
                 Commands_Receive(head->kind, head->afterTick,
                                  p + sizeof(LsCommandHead), n - sizeof(LsCommandHead));
@@ -2216,10 +2337,23 @@ void LockstepNet_Poll()
                 if (peer) {
                     unsigned long long acked = 0ULL;
                     memcpy(&acked, p, sizeof(acked));
+                    const unsigned long long maxValidAck = std::max<unsigned long long>(
+                        g_lastGranted.load(std::memory_order_acquire),
+                        peer->joinTick.load(std::memory_order_acquire));
+                    if (acked > maxValidAck + 64ULL) {
+                        break;
+                    }
                     unsigned long long prev = peer->completedTick.load(std::memory_order_acquire);
-                    while (acked > prev &&
-                           !peer->completedTick.compare_exchange_weak(
-                               prev, acked, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    bool updated = false;
+                    while (acked > prev) {
+                        if (peer->completedTick.compare_exchange_weak(
+                                prev, acked, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (updated) {
+                        peer->lastAckProgressMs.store(GetTickCount64(), std::memory_order_release);
                     }
                 }
             }
@@ -2238,10 +2372,14 @@ void LockstepNet_Poll()
         case LS_PAUSE:
             if (!hostOnlySpeed && ValidateActiveHostPeerMessage(m, nullptr) != nullptr) {
                 if (n == sizeof(LsPause)) {
+                    EnterCriticalSection(&g_inLock);
                     g_hasPauseTarget = true;
                     g_pauseTarget = (p[0] != 0u);
+                    LeaveCriticalSection(&g_inLock);
                 } else if (n == 0u) {
+                    EnterCriticalSection(&g_inLock);
                     g_pauseToggles++;
+                    LeaveCriticalSection(&g_inLock);
                 }
             }
             break;
@@ -2253,28 +2391,37 @@ void LockstepNet_Poll()
                     memcpy(&req, p, sizeof(req));
                     if (req >= 10) {
                         const int boostVal = (req > 10) ? 1 : 0;
-                        if (m.connGen != 0u) peer->remoteBoost = boostVal;
-                        else g_fallbackRemoteBoost = boostVal;
+                        if (m.connGen != 0u) {
+                            peer->remoteBoost.store(boostVal, std::memory_order_release);
+                        } else {
+                            EnterCriticalSection(&g_inLock);
+                            g_fallbackRemoteBoost = boostVal;
+                            LeaveCriticalSection(&g_inLock);
+                        }
                     } else if (req > 0) {
+                        EnterCriticalSection(&g_inLock);
                         g_speedRequest = req;
+                        LeaveCriticalSection(&g_inLock);
                     }
                 }
             }
             break;
         case LS_STATE:
-            if (n == sizeof(LsState)) {
+            if (allowClientBound && n == sizeof(LsState)) {
+                EnterCriticalSection(&g_inLock);
                 memcpy(&g_hostState, p, sizeof(g_hostState));
                 g_hostStateKnown = true;
+                LeaveCriticalSection(&g_inLock);
             }
             break;
         case LS_ROSTER:
-            ParseAndStoreRosterPayload(p, n);
+            if (allowClientBound) ParseAndStoreRosterPayload(p, n);
             break;
         case LS_HOTJOIN_BARRIER:
-            StoreHotJoinBarrierPayload(p, n);
+            if (allowClientBound) StoreHotJoinBarrierPayload(p, n);
             break;
         case LS_DESYNC:
-            HandlePolledClientDesync(p, n);
+            if (allowClientBound) HandlePolledClientDesync(p, n);
             break;
         default:
             break;
@@ -2380,7 +2527,7 @@ bool LockstepNet_MayRun(unsigned long long tick)
         return false;
     }
     const unsigned long long effWindow = static_cast<unsigned long long>(LockstepNet_EffectiveWindow());
-    const bool may = (minCompleted + effWindow >= tick);
+    const bool may = (tick <= effWindow) || (minCompleted >= tick - effWindow);
     if (!may) {
         const ULONGLONG now = GetTickCount64();
         if (now - g_lastStallMs > 1000ULL) {
@@ -2393,41 +2540,48 @@ bool LockstepNet_MayRun(unsigned long long tick)
 
 void LockstepNet_Grant(unsigned long long tick, int speed)
 {
-    g_lastGranted = tick;
+    g_lastGranted.store(tick, std::memory_order_release);
     LsGrant g = { tick, speed };
     BroadcastToActivePeers(LS_GRANT, &g, sizeof(g));
 }
 
 int LockstepNet_TakePauseToggles()
 {
+    Locks();
+    EnterCriticalSection(&g_inLock);
     const int n = g_pauseToggles;
     g_pauseToggles = 0;
+    LeaveCriticalSection(&g_inLock);
     return n;
 }
 
 bool LockstepNet_TakePauseRequest(bool* outWantPaused)
 {
-    if (!g_hasPauseTarget) return false;
-    if (outWantPaused) *outWantPaused = g_pauseTarget;
-    g_hasPauseTarget = false;
-    return true;
+    return TakeLatchedInLockValue(g_hasPauseTarget, g_pauseTarget, outWantPaused);
 }
 
 int LockstepNet_TakeSpeedRequest()
 {
+    Locks();
+    EnterCriticalSection(&g_inLock);
     const int s = g_speedRequest;
     g_speedRequest = 0;
+    LeaveCriticalSection(&g_inLock);
     return s;
 }
 
 int LockstepNet_MaxRemoteBoost()
 {
     if (LockstepNet_IsHostOnlySpeedControl()) return 0;
+    Locks();
+    EnterCriticalSection(&g_inLock);
     int maxBoost = g_fallbackRemoteBoost;
+    LeaveCriticalSection(&g_inLock);
     for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
         if (!IsPeerAdmitted(g_peers[i])) continue;
-        if (g_peers[i].remoteBoost > maxBoost) {
-            maxBoost = g_peers[i].remoteBoost;
+        const int b = g_peers[i].remoteBoost.load(std::memory_order_acquire);
+        if (b > maxBoost) {
+            maxBoost = b;
         }
     }
     return maxBoost;
@@ -2502,7 +2656,7 @@ LockstepFlow LockstepNet_Flow()
     const ULONGLONG now = GetTickCount64();
     f.msSinceStall = stallMs ? (now >= stallMs ? (now - stallMs) : 0ULL) : ~0ULL;
     if (g_isHost.load(std::memory_order_acquire)) {
-        const unsigned long long granted = g_lastGranted;
+        const unsigned long long granted = g_lastGranted.load(std::memory_order_acquire);
         unsigned long long minCompleted = granted;
         if (ComputeMinAdmittedPeerCompletedTick(&minCompleted)) {
             f.behind = (granted > minCompleted) ? (granted - minCompleted) : 0ULL;
@@ -2572,9 +2726,15 @@ void LockstepNet_SendSpeed(int speed)
 
 bool LockstepNet_HostState(bool* paused, int* speed)
 {
-    if (!g_hostStateKnown) return false;
-    *paused = g_hostState.paused != 0;
-    *speed = g_hostState.speed;
+    Locks();
+    EnterCriticalSection(&g_inLock);
+    if (!g_hostStateKnown) {
+        LeaveCriticalSection(&g_inLock);
+        return false;
+    }
+    if (paused) *paused = (g_hostState.paused != 0);
+    if (speed) *speed = g_hostState.speed;
+    LeaveCriticalSection(&g_inLock);
     return true;
 }
 

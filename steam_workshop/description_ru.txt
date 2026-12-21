@@ -1,61 +1,55 @@
-[h1]☭ RepublicMP v1.8.33 — Кооперативный мультиплеер (RU / EN)[/h1]
+[h1]☭ RepublicMP v1.8.34 — Кооперативный мультиплеер (RU / EN)[/h1]
 
-[b]Новое в v1.8.33 (Protocol 73):[/b] Камеро-независимый обзор дорожной/ЖД сети при терраформинге и посадке деревьев (фикс десинка на разном обзоре камеры), точная высота быстрого клика при шаге кадра и защита от краша при закрытии окна игры.
-[b]В v1.8.28–1.8.32:[/b] Граница «2 гос-в» (`X=0`/`X=Z`), семафоры/знаки/поезда (`65536`), фиксы «1 гос-во» и `C3D_FOREST`, Tesmio v0.3.3–0.4.6+, синк DLL-модов.
+[b]Новое в v1.8.34 (Protocol 74):[/b] [b]Кооператив до 10 игроков в режиме «Одно государство»![/b] Лобби ожидания «ГОСПЛАН» для 2–10 игроков с кнопкой [i]«Начать игру»[/i], дозаход и реконнект прямо посреди игры ([i]Дозаход: ВКЛ/ВЫКЛ[/i], быстрый барьер [i]T_join[/i]), управление паузой и скоростью только у Хоста (открытие [i]Esc[/i] у клиентов не тормозит игру), изоляция сбоя/рассинхрона одного клиента без вылета остальных и 10 цветных 3D-курсоров, маяков и камер ([b]F6[/b]).
+[b]В v1.8.28–1.8.33:[/b] Граница «2 гос-в» (`X=0`/`X=Z`), семафоры/знаки/поезда (`65536`), синк DLL-модов, `C3D_FOREST`, камеро-независимый терраформинг.
 
 Кооператив [b]Lockstep[/b]: [b]Steam P2P в 1 клик[/b] и [b]автопоиск LAN / Radmin VPN / Hamachi / ZeroTier (без Steam)[/b], [b]нативное меню[/b] ([b]v1.2.0.9[/b]), режим [b]«Два государства»[/b], [b]синхронизация модов Workshop[/b] и [b]60–144+ FPS интерполяция[/b]!
 
 [h2]🔥 Основные возможности (RU):[/h2]
 [list]
-[*] [b]Нативное меню и штаб:[/b] [b]«КООПЕРАТИВ»[/b] в меню и [b]«☭ -> Кооператив»[/b]. «ГОСПЛАН» держит паузу до 100% загрузки ([b]Tab[/b] — карта). Одиночная изолирована.
+[*] [b]Нативное меню и штаб:[/b] [b]«КООПЕРАТИВ»[/b] в меню и [b]«☭ -> Кооператив»[/b] (выбор игрока, камера, скрытие меток, кик). Одиночная изолирована.
 [*] [b]Два режима кооператива:[/b]
-  1. [b]Одно государство[/b] — общий бюджет и совместное строительство республики.
-  2. [b]Два государства на одной карте (Западная и Восточная ССР)[/b] — деление карты ([i]X=0[/i] или диагональ [i]ЮЗ->СВ[/i]) с общей погранзоной ([i]150–1000 м[/i]) и разметкой на миникарте:
+  1. [b]Одно государство (до 10 игроков)[/b] — общий бюджет, лобби 2–10 игроков, [b]дозаход на лету[/b] и управление скоростью у Хоста.
+  2. [b]Два государства (2 игрока: Западная и Восточная ССР)[/b] — граница ([i]X=0[/i] или [i]ЮЗ->СВ[/i]), погранзона ([i]150–1000 м[/i]) и разметка на миникарте:
      • [b]Раздельная казна и банк:[/b] свои рубли/доллары (100% или 50/50), переводы ([b]50 000[/b]), раздельные кредиты, инфляция и статистика.
-     • [b]Изолированные исследования, космос и население:[/b] свои исследования, лицензии, лимиты зданий, [b]Космическая гонка (dlc5)[/b] (орбиты, запуски, вехи, ЦУП, выплаты), здоровье/лояльность, склады, авто-закупки.
+     • [b]Изолированные исследования, космос и население:[/b] свои исследования, лицензии, лимиты зданий, [b]Космическая гонка (dlc5)[/b], здоровье/лояльность, склады.
 [*] [b]Полная синхронизация и плавность 60–144+ FPS:[/b]
   • Плавное движение авто, поездов, вагонов, прицепов, колёс и камер, анимация зданий.
-  • Ползунки колесом, автозамена, очереди заводов, маршруты, мусор, распределители, СКБ/РСУ, стыковка сегментов.
-  • 3D-камеры игроков, все скорости ([b]>[/b], [b]>>[/b], [b]>>>[/b]), изоляция звуков, отчёты о вылетах в Настройках.
+  • Ползунки колесом, автозамена, очереди заводов, маршруты, мусор, распределители, СКБ/РСУ, семафоры, стыковка сегментов.
+  • 10 цветных 3D-камер и курсоров, все скорости ([b]>[/b], [b]>>[/b], [b]>>>[/b]), изоляция звуков, отчёты о вылетах в Настройках.
 [*] [b]Авто-синхронизация модов Workshop, DLC и автосейвы:[/b]
-  • Режимы [b]«Моды: Хоста»[/b] / [b]«Из сейва»[/b] с докачкой до упаковки сейва. Детерминированные автосейвы каждые 10 мин ([i]coop_autosave[/i]), ZIP64/UTF-8 сейвы, банк [i]save_coop[/i], прыжок ([b]F6[/b]), граница ([b]F7[/b]), маяки ([b]Alt + ЛКМ[/b]).
+  • Режимы [b]«Моды: Хоста»[/b] / [b]«Из сейва»[/b] с докачкой. Автосейвы каждые 10 мин ([i]coop_autosave[/i]), дельта-ZIP64, [b]F6[/b], [b]F7[/b], [b]Alt+ЛКМ[/b].
 [/list]
 
 [h2]🚀 Установка и запуск (RU):[/h2]
-1. Подпишитесь на мод в Steam Workshop (оба игрока, [b]v1.8.33[/b]).
-2. Откройте папку мода (`Steam\steamapps\workshop\content\784150\3823543010\`) и [b]один раз[/b] запустите [b]START-COOP.bat[/b] (скопирует `dinput8.dll` и иконки в папку игры `SovietRepublic\`).
+1. Подпишитесь на мод в Steam Workshop (все игроки, [b]v1.8.34[/b]).
+2. Откройте папку мода (`Steam\steamapps\workshop\content\784150\3823543010\`) и [b]один раз[/b] запустите [b]START-COOP.bat[/b] (скопирует `dinput8.dll` и иконки в `SovietRepublic\`).
 3. Далее запускайте игру кнопкой [b]«Играть»[/b] в Steam — обновления подхватываются автоматически!
-4. [b]Хост:[/b] `КООПЕРАТИВ` -> `Создать сервер` -> `Продолжить кооп` / `Кооп-сохранения` / `Импорт одиночного` / `Новая своя игра` (локальный/VPN IP с кнопкой копирования виден в лобби и панели).
-5. [b]Клиент:[/b] Откройте `КООПЕРАТИВ` -> `Подключиться` -> выберите найденный сервер [b]LAN / Radmin / Hamachi / ZeroTier[/b] или [b]«Хост: <Имя друга>»[/b] (работает и без Steam).
+4. [b]Хост:[/b] `КООПЕРАТИВ` -> `Создать сервер` -> настройте число игроков (`2..10`) и дозаход -> выберите сохранение и жмите [i]«Начать игру»[/i] в лобби.
+5. [b]Клиент:[/b] `КООПЕРАТИВ` -> `Подключиться` -> выберите сервер [b]LAN / Radmin / Hamachi / ZeroTier[/b] или [b]«Хост: <Имя>»[/b] (видно `[X/N]`).
 
 [hr][/hr]
 
-[h1]🇬🇧 RepublicMP v1.8.33 — Co-op Multiplayer for Workers & Resources[/h1]
+[h1]🇬🇧 RepublicMP v1.8.34 — Co-op Multiplayer for Workers & Resources[/h1]
 
-Deterministic ([b]Lockstep[/b]) co-op mod with [b]1-click Steam P2P & Steam-free LAN auto-discovery[/b] (LAN / Radmin VPN / Hamachi / ZeroTier), native UI (game [b]v1.2.0.9[/b]), [b]"Two States on One Map"[/b], [b]Workshop mod sync[/b], and [b]60–144+ FPS interpolation[/b]!
+[b]New in v1.8.34 (Protocol 74):[/b] [b]Up to 10 players in One-State co-op![/b] 2–10 slot Gosplan lobby, seamless [b]mid-game Hot-Join & reconnect[/b] ([i]T_join[/i] barrier), Host-only speed/pause control (Client [i]Esc[/i] never stalls others), single-peer desync/drop isolation, and 10 player colors/cursors/cameras ([b]F6[/b]).
 
 [h2]🔥 Key Features (EN):[/h2]
 [list]
-[*] [b]Native UI & Lobby:[/b] built into the main menu ([b]"CO-OP"[/b]) and sidebar ([b]"☭ -> Co-op"[/b]). Holds pause until 100% sync ([b]Tab[/b] to inspect map). Singleplayer is 100% isolated.
+[*] [b]Native UI, Lobby & Sidebar:[/b] [b]"CO-OP"[/b] main menu & [b]"☭ -> Co-op"[/b] (peer selector, jump camera, hide pings, kick). Singleplayer 100% isolated.
 [*] [b]Two Co-op Modes:[/b]
-  1. [b]One State[/b] — shared treasury and joint construction.
-  2. [b]Two States on One Map (Western & Eastern SSR)[/b] — splits map (Center [i]X=0[/i] or Diagonal [i]SW->NE[/i]) with a Shared Border Zone ([i]150–1000 m[/i]) and minimap territory overlay:
-     • [b]Separate Treasuries & Banking:[/b] own RUB/USD (100% or 50/50), transfers ([b]50,000[/b]), independent loans, inflation, and economy stats.
-     • [b]Isolated Research, Space & Citizens:[/b] independent research trees, licenses, building limits, [b]Space Race (dlc5)[/b] (per-state orbits, launches, milestones, Mission Control & payouts), health/loyalty, warehouses.
-[*] [b]Full Sync & Smooth 60–144+ FPS:[/b]
-  • Smooth vehicles, trains, trailers, wheels, follow cameras, and full-FPS building animations.
-  • Syncs mouse-wheel sliders, vehicle auto-replace, factory queues, waypoints, waste filters, distribution/tech offices, and join-segments.
-  • Saved 3D cameras per player, all speeds ([b]>[/b], [b]>>[/b], [b]>>>[/b]), sound isolation, crash-log toggle in Settings.
-[*] [b]Workshop Mod Sync, DLC Guard & Autosaves:[/b]
-  • Pre-save mod sync with 1-click download/restart. Deterministic 10-min autosaves ([i]coop_autosave[/i]), ZIP64/UTF-8 saves, [i]save_coop[/i] bank, [b]F6[/b]/[b]F7[/b]/[b]Alt+LMB[/b].
+  1. [b]One State (up to 10 players)[/b] — shared treasury, 2–10 player lobby, [b]mid-game hot-join[/b], Host-only speed/pause control.
+  2. [b]Two States (2 players: West & East SSR)[/b] — splits map ([i]X=0[/i] or diagonal [i]SW->NE[/i]) with Shared Border ([i]150–1000 m[/i]), separate treasuries, loans, research, [b]Space Race (dlc5)[/b], and citizens.
+[*] [b]Full Lockstep & 60–144+ FPS Interpolation:[/b]
+  • Smooth vehicles, trains, trailers, wheels & cameras; sliders, factory queues, waypoints, waste filters, signals, join-segments.
+  • 10-player 3D cursors & cams, speeds ([b]>[/b]/[b]>>[/b]/[b]>>>[/b]), sound isolation, Workshop & DLC sync, delta-ZIP64, [b]F6[/b]/[b]F7[/b]/[b]Alt+LMB[/b].
 [/list]
 
 [h2]🚀 Installation & Launch (EN):[/h2]
-1. Subscribe to this Workshop mod (both players, [b]v1.8.33[/b]).
-2. Open (`Steam\steamapps\workshop\content\784150\3823543010\`) and run [b]START-COOP.bat[/b] [b]once[/b] (installs `dinput8.dll` and icons into `SovietRepublic\`).
-3. Launch via [b]"Play"[/b] in Steam — Workshop updates load automatically!
-4. [b]Host:[/b] `CO-OP` -> `Host Server` -> `Continue Co-op` / `Co-op Saves` / `Import Singleplayer` / `New Custom Game` (local/VPN IP + Copy IP shown in lobby & sidebar).
-5. [b]Client:[/b] Open `CO-OP` -> `Join Server` -> click auto-discovered [b]LAN / Radmin / Hamachi / ZeroTier[/b] server or [b]"Host: <Friend>"[/b] (works Steam-free too).
+1. Subscribe on Steam Workshop (all players, [b]v1.8.34[/b]).
+2. Run [b]START-COOP.bat[/b] [b]once[/b] from `Steam\steamapps\workshop\content\784150\3823543010\`. Launch via Steam [b]"Play"[/b]!
+3. [b]Host:[/b] `CO-OP -> Host Server` -> configure max players (`2..10`) / hot-join -> launch & start in Gosplan lobby.
+4. [b]Client:[/b] `CO-OP -> Join Server` -> click [b]LAN / Radmin / Hamachi / ZeroTier[/b] or [b]"Host: <Friend> [X/N]"[/b] (works Steam-free too).
 
 [hr][/hr]
 [h2]📜 Лицензия и исходный код / License & Source Code (GNU GPL v3.0):[/h2]

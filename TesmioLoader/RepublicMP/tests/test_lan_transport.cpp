@@ -14,6 +14,7 @@
 #include "../session/coop_plugin_sync.h"
 #include "../third_party/miniz/miniz.h"
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <regex>
 
@@ -6113,6 +6114,489 @@ bool VerifySubTestE_HotJoinBarrierCamerasAndConcurrentLogs()
     return true;
 }
 
+static int RenderS10HeadlessImGuiAndCountVerts(bool drawSyncBlock, bool drawOverlay, float w, float h)
+{
+    ImGuiContext* prevCtx = ImGui::GetCurrentContext();
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(w, h);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char* texPixels = nullptr;
+    int texW = 0, texH = 0;
+    io.Fonts->GetTexDataAsRGBA32(&texPixels, &texW, &texH);
+
+    for (int frame = 0; frame < 2; ++frame) {
+        ImGui::NewFrame();
+        if (drawSyncBlock) SyncBlock_Draw();
+        if (drawOverlay) TwoStates_DrawOverlay();
+        ImGui::Render();
+    }
+
+    int totalVtx = 0;
+    ImDrawData* dd = ImGui::GetDrawData();
+    if (dd) totalVtx = dd->TotalVtxCount;
+    ImGui::DestroyContext(ctx);
+    ImGui::SetCurrentContext(prevCtx);
+    return totalVtx;
+}
+
+bool VerifySubTestF_TenPlayerHeadlessUiAndF6Cycle()
+{
+    struct ScopedSubFRestore {
+        int prevLang;
+        int prevMode;
+        int prevMaxPlayers;
+        std::filesystem::path settingsPath;
+        bool hadSettings = false;
+        std::string prevSettingsBytes;
+        int64_t prevWorldPtr = 0;
+        char prevLoadTrig = 0;
+        int32_t prevOrbitView = 0;
+        BYTE prevCamBlock[0x200] = {};
+
+        ScopedSubFRestore()
+            : prevLang(Lang_Get()),
+              prevMode(TwoStates_GetMode()),
+              prevMaxPlayers(TwoStates_GetMaxPlayers())
+        {
+            settingsPath = std::filesystem::path(Lang_GetConfigPath());
+            std::error_code ec;
+            if (std::filesystem::exists(settingsPath, ec)) {
+                hadSettings = true;
+                FILE* f = nullptr;
+                if (fopen_s(&f, settingsPath.string().c_str(), "rb") == 0 && f) {
+                    fseek(f, 0, SEEK_END);
+                    const long sz = ftell(f);
+                    fseek(f, 0, SEEK_SET);
+                    if (sz > 0) {
+                        prevSettingsBytes.resize(static_cast<size_t>(sz));
+                        fread(prevSettingsBytes.data(), 1, static_cast<size_t>(sz), f);
+                    }
+                    fclose(f);
+                }
+            }
+            if (g_mockExeBuffer) {
+                memcpy(&prevWorldPtr, g_mockExeBuffer + 0xA2E760, sizeof(prevWorldPtr));
+                prevLoadTrig = *(volatile char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA);
+                memcpy(&prevOrbitView, g_mockExeBuffer + WORLD_RVA + WORLD_ACTIVE_ORBIT_VIEW_OFFSET, sizeof(prevOrbitView));
+                memcpy(prevCamBlock, g_mockExeBuffer + CAMERA_RVA, sizeof(prevCamBlock));
+            }
+        }
+
+        ~ScopedSubFRestore()
+        {
+            LockstepNet_Close();
+            SaveSync_ClearLobbyPeersForTest();
+            SaveSync_SetHotJoinBarrierForTest(false, 0ULL);
+            SaveSync_SetHostRoleForTest(false);
+            SaveSync_SetTestSessionState(SESSION_IDLE);
+            SyncBlock_SetActive(false, nullptr);
+            SyncBlock_SetMapInspectMode(false);
+            TwoStates_ClearToastsForTest();
+            TwoStates_SetMode(prevMode);
+            TwoStates_SetMaxPlayers(prevMaxPlayers);
+            Lang_Set(prevLang);
+            if (g_mockExeBuffer) {
+                memcpy(g_mockExeBuffer + 0xA2E760, &prevWorldPtr, sizeof(prevWorldPtr));
+                *(volatile char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = prevLoadTrig;
+                memcpy(g_mockExeBuffer + WORLD_RVA + WORLD_ACTIVE_ORBIT_VIEW_OFFSET, &prevOrbitView, sizeof(prevOrbitView));
+                memcpy(g_mockExeBuffer + CAMERA_RVA, prevCamBlock, sizeof(prevCamBlock));
+            }
+            std::error_code ec;
+            if (hadSettings) {
+                FILE* f = nullptr;
+                if (fopen_s(&f, settingsPath.string().c_str(), "wb") == 0 && f) {
+                    if (!prevSettingsBytes.empty()) {
+                        fwrite(prevSettingsBytes.data(), 1, prevSettingsBytes.size(), f);
+                    }
+                    fclose(f);
+                }
+            } else {
+                std::filesystem::remove(settingsPath, ec);
+            }
+        }
+    } restore;
+
+    // 1. [X/N] <= 21-char Join Menu labels & [Full] badge across LAN hosts and Steam friends
+    {
+        LanHostEntry lan9 = {};
+        lan9.serverGuid = 910ULL;
+        lan9.protocolMatch = true;
+        lan9.tcpPort = SAVE_SYNC_PORT;
+        lan9.curPlayers = 9u;
+        lan9.maxPlayers = 10u;
+        lan9.pathKind = LanAdapterKind::VirtualVpn;
+        strncpy_s(lan9.connectIp, "26.10.20.30", _TRUNCATE);
+        strncpy_s(lan9.hostName, "ОченьДлинноеИмяХоста", _TRUNCATE);
+        const std::wstring lbl9 = NativeMenu_FormatLanHostLabel(lan9);
+        TEST_CHECK(lbl9.size() == NATIVE_JOIN_MAX_LABEL_CHARS);
+        TEST_CHECK(lbl9.rfind(L"[VPN] ", 0) == 0);
+        TEST_CHECK(lbl9.size() >= 9u && lbl9.substr(lbl9.size() - 9u) == L".. [9/10]");
+        TEST_CHECK(HasNoUnpairedUtf16Surrogates(lbl9));
+
+        LanHostEntry lanFull = lan9;
+        lanFull.serverGuid = 911ULL;
+        lanFull.curPlayers = 10u;
+        lanFull.maxPlayers = 10u;
+        strncpy_s(lanFull.hostName, "MoscowHubServer", _TRUNCATE);
+        const std::wstring lblFull = NativeMenu_FormatLanHostLabel(lanFull);
+        TEST_CHECK(lblFull.size() == NATIVE_JOIN_MAX_LABEL_CHARS);
+        TEST_CHECK(lblFull.rfind(L"[Full] ", 0) == 0);
+        TEST_CHECK(lblFull.size() >= 10u && lblFull.substr(lblFull.size() - 10u) == L".. [10/10]");
+
+        NativeMenuFriendInfo frOpen = {};
+        frOpen.steamId = 76561198000000912ULL;
+        frOpen.inThisGame = true;
+        frOpen.isHosting = true;
+        frOpen.curPlayers = 7u;
+        frOpen.maxPlayers = 10u;
+        strncpy_s(frOpen.name, "ComradeVeryLongFriendName", _TRUNCATE);
+        const std::wstring frOpenLbl = NativeMenu_FormatSteamFriendLabel(frOpen);
+        TEST_CHECK(frOpenLbl.size() <= NATIVE_JOIN_MAX_LABEL_CHARS);
+        TEST_CHECK(frOpenLbl.rfind(L"[Steam] ", 0) == 0);
+        TEST_CHECK(frOpenLbl.size() >= 7u && frOpenLbl.substr(frOpenLbl.size() - 7u) == L" [7/10]");
+
+        NativeMenuFriendInfo frFull = frOpen;
+        frFull.steamId = 76561198000000913ULL;
+        frFull.curPlayers = 10u;
+        const std::wstring frFullLbl = NativeMenu_FormatSteamFriendLabel(frFull);
+        TEST_CHECK(frFullLbl.size() <= NATIVE_JOIN_MAX_LABEL_CHARS);
+        TEST_CHECK(frFullLbl.rfind(L"[Full] ", 0) == 0);
+        TEST_CHECK(frFullLbl.size() >= 8u && frFullLbl.substr(frFullLbl.size() - 8u) == L" [10/10]");
+
+        const auto plan = NativeMenu_PlanJoinEntries(
+            false, { lan9, lanFull }, true, { frOpen, frFull }, "127.0.0.1", true);
+        for (const auto& entry : plan) {
+            TEST_CHECK(entry.label.size() <= NATIVE_JOIN_MAX_LABEL_CHARS);
+            TEST_CHECK(HasNoUnpairedUtf16Surrogates(entry.label));
+        }
+    }
+
+    // 2. SACT_MAX_PLAYERS (2..10 cycle in Mode=0 vs locked 2 in Mode=1, <= 21 chars in RU & EN)
+    {
+        TwoStates_SetMode(COOP_MODE_ONE_STATE);
+        TwoStates_SetMaxPlayers(2);
+        const int expectedSeq[9] = { 3, 4, 5, 6, 7, 8, 9, 10, 2 };
+        for (int i = 0; i < 9; ++i) {
+            wchar_t enLbl[64] = {}, ruLbl[64] = {};
+            TEST_CHECK(NativeMenu_ClickMaxPlayersSettingForTest(true, enLbl, _countof(enLbl)));
+            TEST_CHECK(TwoStates_GetMaxPlayers() == expectedSeq[i]);
+            NativeMenu_FormatMaxPlayersSettingLabel(false, TwoStates_GetMaxPlayers(), false, ruLbl, _countof(ruLbl));
+            TEST_CHECK(wcslen(enLbl) <= NATIVE_JOIN_MAX_LABEL_CHARS);
+            TEST_CHECK(wcslen(ruLbl) <= NATIVE_JOIN_MAX_LABEL_CHARS);
+        }
+
+        TwoStates_SetMaxPlayers(8);
+        TwoStates_SetMode(COOP_MODE_TWO_STATES);
+        TwoStates_ClearToastsForTest();
+        wchar_t lockedEn[64] = {}, lockedRu[64] = {};
+        TEST_CHECK(NativeMenu_ClickMaxPlayersSettingForTest(true, lockedEn, _countof(lockedEn)));
+        TEST_CHECK(TwoStates_GetMaxPlayers() == 8);
+        TEST_CHECK(TwoStates_GetEffectiveMaxPlayers() == 2);
+        TEST_CHECK(wcscmp(lockedEn, L"Players: 2 (locked)") == 0);
+        NativeMenu_FormatMaxPlayersSettingLabel(true, 8, false, lockedRu, _countof(lockedRu));
+        TEST_CHECK(wcscmp(lockedRu, L"Игроков: 2 (2 гос.)") == 0);
+        TEST_CHECK(wcslen(lockedEn) <= NATIVE_JOIN_MAX_LABEL_CHARS);
+        TEST_CHECK(wcslen(lockedRu) <= NATIVE_JOIN_MAX_LABEL_CHARS);
+        TEST_CHECK(TwoStates_GetToastCountForTest() == 1);
+    }
+
+    // 3. Headless ImGui SyncBlock_Draw: 10-player Mode=0 lobby + Start button + Hot-Join banner/barrier
+    {
+        if (g_mockExeBuffer) {
+            *(int64_t*)(g_mockExeBuffer + 0xA2E760) = 0x1000LL;
+            *(volatile char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+        }
+        TwoStates_SetMode(COOP_MODE_ONE_STATE);
+        TwoStates_SetMaxPlayers(REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+        SaveSync_SetHostRoleForTest(true);
+        SaveSync_ClearLobbyPeersForTest();
+        SaveSync_SetHotJoinBarrierForTest(false, 0ULL);
+        SaveSync_SetTestSessionState(SESSION_HOST_LISTENING, false, "");
+        SyncBlock_SetActive(false, nullptr);
+        SyncBlock_SetMapInspectMode(false);
+
+        SaveSyncLobbyPeerRow rows[LOCKSTEP_MAX_PLAYERS] = {};
+        TEST_CHECK(SaveSync_GetLobbyRoster(rows, LOCKSTEP_MAX_PLAYERS) == 1);
+        TEST_CHECK(!SaveSync_CanHostStartLobbyGame());
+
+        for (int slot = 2; slot <= REPUBLICMP_MAX_ONE_STATE_PLAYERS; ++slot) {
+            char name[32] = {};
+            _snprintf_s(name, sizeof(name), _TRUNCATE, "Player_%d", slot);
+            const int ph = (slot == REPUBLICMP_MAX_ONE_STATE_PLAYERS) ? PEER_JOIN_PRECHECKING : PEER_JOIN_LOBBY_READY;
+            SaveSync_SetLobbyPeerForTest(slot, ph, static_cast<uint8_t>(slot - 1), name, -1, 0.0f);
+        }
+        TEST_CHECK(SaveSync_GetLobbyRoster(rows, LOCKSTEP_MAX_PLAYERS) == 10);
+        TEST_CHECK(SaveSync_CanHostStartLobbyGame());
+
+        Lang_Set(MP_LANG_RU);
+        TEST_CHECK(RenderS10HeadlessImGuiAndCountVerts(true, false, 1280.0f, 720.0f) > 0);
+        Lang_Set(MP_LANG_EN);
+        TEST_CHECK(RenderS10HeadlessImGuiAndCountVerts(true, false, 2560.0f, 1440.0f) > 0);
+        TEST_CHECK(SaveSync_RequestStartLobbyGame());
+
+        // Non-blocking mid-game Hot-Join top banner (SESSION_HOST_IN_GAME + PRECHECKING peer)
+        SaveSync_ClearLobbyPeersForTest();
+        for (int slot = 2; slot <= 9; ++slot) {
+            char name[32] = {};
+            _snprintf_s(name, sizeof(name), _TRUNCATE, "Vet_%d", slot);
+            SaveSync_SetLobbyPeerForTest(slot, PEER_JOIN_UPGRADED, static_cast<uint8_t>(slot - 1), name);
+        }
+        SaveSync_SetLobbyPeerForTest(10, PEER_JOIN_PRECHECKING, 9u, "HotJoiner_10");
+        SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+        SaveSyncHotJoinStatus hj = {};
+        TEST_CHECK(SaveSync_GetHotJoinStatus(&hj) && hj.active && !hj.inBarrier && hj.joiningCount == 1);
+        TEST_CHECK(RenderS10HeadlessImGuiAndCountVerts(true, false, 1280.0f, 720.0f) > 0);
+
+        // Hot-Join T_join barrier modal
+        SaveSync_SetHotJoinBarrierForTest(true, 14880ULL);
+        SaveSync_SetTestSessionState(SESSION_HOST_JOINING, true, "");
+        TEST_CHECK(SaveSync_GetHotJoinStatus(&hj) && hj.active && hj.inBarrier && hj.barrierTick == 14880ULL);
+        TEST_CHECK(RenderS10HeadlessImGuiAndCountVerts(true, false, 1280.0f, 720.0f) > 0);
+
+        SaveSync_SetHotJoinBarrierForTest(false, 0ULL);
+        SaveSync_ClearLobbyPeersForTest();
+        SaveSync_SetHostRoleForTest(false);
+        SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    }
+
+    // 4. 9-peer TwoStates_DrawOverlay + [F6] camera cycle (ping priority, mute skip, JumpCameraToSlot)
+    {
+        TEST_CHECK(g_mockExeBuffer != nullptr);
+        *(int64_t*)(g_mockExeBuffer + 0xA2E760) = 0x1000LL;
+        *(volatile char*)(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+        *(int32_t*)(g_mockExeBuffer + WORLD_RVA + WORLD_ACTIVE_ORBIT_VIEW_OFFSET) = -1;
+
+        const float initPos[3] = { 0.0f, 180.0f, 370.0f };
+        const float initLook[3] = { 0.0f, 20.0f, 0.0f };
+        memcpy(g_mockExeBuffer + CAMERA_RVA + CAMERA_POS_OFFSET, initPos, sizeof(initPos));
+        memcpy(g_mockExeBuffer + CAMERA_RVA + CAMERA_LOOKAT_OFFSET, initLook, sizeof(initLook));
+        float viewProj[16] = {};
+        viewProj[0] = 0.0002f;
+        viewProj[5] = 0.0002f;
+        viewProj[10] = 0.0002f;
+        viewProj[15] = 1.0f;
+        memcpy(g_mockExeBuffer + CAMERA_RVA + CAMERA_VIEWPROJ_OFFSET, viewProj, sizeof(viewProj));
+
+        TwoStates_SetMode(COOP_MODE_ONE_STATE);
+        SaveSync_SetHostRoleForTest(true);
+        SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+
+        ScopedS10StarCluster cluster;
+        LockstepNet_HostInitSession();
+        TEST_CHECK(cluster.ConnectNinePeersToHost(false));
+
+        for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+            const int slot = i + 2;
+            S10WireCursorV2 cur = {};
+            cur.x = 300.0f * static_cast<float>(slot);
+            cur.y = 20.0f;
+            cur.z = -250.0f * static_cast<float>(slot);
+            cur.camX = cur.x;
+            cur.camZ = cur.z;
+            cur.camPos[0] = cur.x;
+            cur.camPos[1] = 150.0f;
+            cur.camPos[2] = cur.z + 100.0f;
+            cur.camLookAt[0] = cur.x;
+            cur.camLookAt[1] = 20.0f;
+            cur.camLookAt[2] = cur.z;
+            cur.isPing = static_cast<uint8_t>((slot == 7) ? 1u : 0u);
+            cur.playerSlot = static_cast<uint8_t>(slot);
+            TEST_CHECK(SendS10Frame(cluster.peers[i].cliSock, kS10LsCursor, &cur, sizeof(cur)));
+        }
+
+        PartnerCursorInfo gotCursors[LOCKSTEP_MAX_PEERS] = {};
+        int cursorCount = 0;
+        const ULONGLONG waitDeadline = GetTickCount64() + 3000ULL;
+        while (GetTickCount64() < waitDeadline) {
+            LockstepNet_Poll();
+            LockstepNet_GetPeerCursors(gotCursors, LOCKSTEP_MAX_PEERS, &cursorCount);
+            if (cursorCount == REPUBLICMP_MAX_ONE_STATE_PEERS) break;
+            Sleep(2);
+        }
+        TEST_CHECK(cursorCount == REPUBLICMP_MAX_ONE_STATE_PEERS);
+
+        TEST_CHECK(RenderS10HeadlessImGuiAndCountVerts(false, true, 1280.0f, 720.0f) > 0);
+
+        // [F6] prioritizes active recent ping on slot #7 (2100, -1750)
+        TEST_CHECK(TwoStates_JumpCameraToPartner());
+        float camPos[3] = {}, camLook[3] = {};
+        TEST_CHECK(TwoStates_GetCameraView(camPos, camLook));
+        TEST_CHECK(fabsf(camLook[0] - 2100.0f) < 1.0f && fabsf(camLook[2] - (-1750.0f)) < 1.0f);
+
+        // Muting slot #7 removes it from [F6] cycle; 8 cycles visit all 8 remaining unmuted peers
+        LockstepNet_SetPeerMuted(7, true);
+        uint32_t visitedSlotMask = 0u;
+        for (int step = 0; step < 8; ++step) {
+            TEST_CHECK(TwoStates_JumpCameraToPartner());
+            TEST_CHECK(TwoStates_GetCameraView(camPos, camLook));
+            int matchedSlot = 0;
+            for (int slot = 2; slot <= 10; ++slot) {
+                if (fabsf(camLook[0] - 300.0f * static_cast<float>(slot)) < 1.0f &&
+                    fabsf(camLook[2] - (-250.0f * static_cast<float>(slot))) < 1.0f) {
+                    matchedSlot = slot;
+                    break;
+                }
+            }
+            TEST_CHECK(matchedSlot >= 2 && matchedSlot <= 10 && matchedSlot != 7);
+            visitedSlotMask |= (1u << matchedSlot);
+        }
+        TEST_CHECK(visitedSlotMask == 0x77Cu); // bits 2,3,4,5,6,8,9,10
+
+        TEST_CHECK(TwoStates_JumpCameraToSlot(10));
+        TEST_CHECK(TwoStates_GetCameraView(camPos, camLook));
+        TEST_CHECK(fabsf(camLook[0] - 3000.0f) < 1.0f && fabsf(camLook[2] - (-2500.0f)) < 1.0f);
+
+        cluster.ShutdownAll();
+    }
+
+    return true;
+}
+
+bool VerifySubTestG_ReviewHardeningRegressions()
+{
+    struct ScopedGRestore {
+        int prevMode = COOP_MODE_ONE_STATE;
+        int prevMaxP = REPUBLICMP_MAX_ONE_STATE_PLAYERS;
+        ScopedGRestore() : prevMode(TwoStates_GetMode()), prevMaxP(TwoStates_GetMaxPlayers()) {}
+        ~ScopedGRestore()
+        {
+            LockstepNet_Close();
+            LockstepNet_ResetTelemetry();
+            Commands_SetSession(COMMANDS_OFF);
+            CoopPluginSync_ResetRegistryForTest();
+            CoopPluginSync_Bind(&g_mockHost);
+            ModSync_EndSession();
+            ModSync_ResetDlcMaskCacheForTest();
+            SaveSync_SetTestSessionState(SESSION_IDLE);
+            TwoStates_OnSessionEnded();
+            TwoStates_SetMode(prevMode);
+            TwoStates_SetMaxPlayers(prevMaxP);
+        }
+    } restore;
+
+    // 1. Bounded LS_ACK & overflow-safe LockstepNet_MayRun against UINT64_MAX wrap
+    {
+        LockstepNet_HostInitSession();
+        ScopedWinSocket rawCli;
+        SOCKET hostPeerSock = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&hostPeerSock, &rawCli.s));
+        TEST_CHECK(LockstepNet_HostAddPeer(2, static_cast<uintptr_t>(hostPeerSock), 0ULL, "AckProbe", 1u));
+        LockstepNet_Grant(4ULL, 1);
+
+        const unsigned long long bogusAck = ~0ULL;
+        TEST_CHECK(SendS10Frame(rawCli.s, kS10LsAck, &bogusAck, sizeof(bogusAck)));
+        Sleep(25);
+        LockstepNet_Poll();
+        // UINT64_MAX ACK must be rejected: minCompleted stays 0, so MayRun(100) == false and MayRun(4) == true.
+        TEST_CHECK(!LockstepNet_MayRun(100ULL));
+        TEST_CHECK(LockstepNet_MayRun(4ULL));
+        NetworkCloseSocket(rawCli.s);
+        rawCli.s = INVALID_SOCKET;
+        LockstepNet_Close();
+    }
+
+    // 2. LS_ROSTER out-of-range slot filtering, Host-side frame-type gate & LockstepNet_Close full clear
+    {
+        LockstepRosterEntry dirtyRoster[3] = {};
+        dirtyRoster[0].playerSlot = 0u;
+        dirtyRoster[0].active = 1u;
+        strncpy_s(dirtyRoster[0].playerName, "BadZero", _TRUNCATE);
+        dirtyRoster[1].playerSlot = 255u;
+        dirtyRoster[1].active = 1u;
+        strncpy_s(dirtyRoster[1].playerName, "Bad255", _TRUNCATE);
+        dirtyRoster[2].playerSlot = 2u;
+        dirtyRoster[2].active = 1u;
+        strncpy_s(dirtyRoster[2].playerName, "ValidP2", _TRUNCATE);
+
+        LockstepNet_Close();
+        LockstepNet_ResetTelemetry();
+        LockstepNet_EnqueueInboxForTest(kS10LsRoster, dirtyRoster, sizeof(dirtyRoster));
+        LockstepNet_Poll();
+        LockstepRosterEntry outRoster[LOCKSTEP_MAX_PLAYERS] = {};
+        const int gotCount = LockstepNet_GetRoster(outRoster, LOCKSTEP_MAX_PLAYERS);
+        TEST_CHECK(gotCount == 1 && outRoster[0].playerSlot == 2u);
+
+        LockstepNet_Close();
+        TEST_CHECK(LockstepNet_GetRoster(outRoster, LOCKSTEP_MAX_PLAYERS) == 0);
+
+        // Host mode rejects client->host LS_ROSTER / LS_GRANT / LS_HOTJOIN_BARRIER even if injected
+        LockstepNet_HostInitSession();
+        const uint64_t bogusBarrier = 777ULL;
+        const struct { unsigned long long t; int s; } bogusGrant = { 1ULL, 1 };
+        LockstepNet_EnqueueInboxForTest(kS10LsRoster, &dirtyRoster[2], sizeof(dirtyRoster[2]));
+        LockstepNet_EnqueueInboxForTest(1u /* LS_GRANT */, &bogusGrant, sizeof(bogusGrant));
+        LockstepNet_EnqueueInboxForTest(kS10LsHotJoinBarrier, &bogusBarrier, sizeof(bogusBarrier));
+        LockstepNet_Poll();
+        TEST_CHECK(LockstepNet_GrantBacklog(1ULL) == 0);
+        uint64_t barOut = 0ULL;
+        TEST_CHECK(!LockstepNet_TakeHotJoinBarrier(&barOut));
+        LockstepNet_Close();
+    }
+
+    // 3. NaN money detection in StateSummary comparison & ModSync_UnlockSessionDlcMask
+    {
+        StateSummary a = {};
+        StateSummary b = {};
+        b.rub = std::numeric_limits<double>::quiet_NaN();
+        char what[128] = "";
+        TEST_CHECK(LockstepNet_CompareSummaryForTest(a, b, what, sizeof(what)));
+        TEST_CHECK(strstr(what, "money") != nullptr);
+
+        ModSync_EndSession();
+        ModSync_LockSessionDlcMask(0x03u);
+        TEST_CHECK(ModSync_IsSessionDlcMaskLocked());
+        ModSync_UnlockSessionDlcMask();
+        TEST_CHECK(!ModSync_IsSessionDlcMaskLocked());
+    }
+
+    // 4. Offline probe CoopPluginSync_ApplyOpaqueCommand(senderPlayerId=0, stateOwner=1) enforces HOST_ONLY
+    {
+        TwoStates_OnSessionEnded();
+        TwoStates_SetMode(COOP_MODE_ONE_STATE);
+        CoopPluginSync_ResetRegistryForTest();
+        CoopPluginSync_Bind(&g_mockHost);
+        const TsmCoopSyncApi_v1* api = CoopPluginSync_GetApi();
+        TEST_CHECK(api != nullptr && api->registerPlugin != nullptr);
+        TsmCoopPluginCallbacks_v1 cb = {};
+        cb.structSize = sizeof(cb);
+        cb.pluginId = "s10_probe_hostonly";
+        cb.pluginNetVersion = 1u;
+        cb.onCommand = &S10TestPluginOnCommand;
+        TEST_CHECK(api->registerPlugin(&cb) != 0);
+
+        char normId[COOP_PLUGIN_ID_CAP] = {};
+        uint64_t plugHash = 0ULL;
+        TEST_CHECK(CoopPluginSync_ParseAndHashPluginId("s10_probe_hostonly", normId, &plugHash));
+        const auto hostOnlyFromP2 = BuildS10PluginOpaquePacket(plugHash, TSM_COOP_CMD_HOST_ONLY, 1);
+        g_s10PlugObs = {};
+        TEST_CHECK(!CoopPluginSync_ApplyOpaqueCommand(hostOnlyFromP2.data(), hostOnlyFromP2.size(), 0, 1));
+        TEST_CHECK(g_s10PlugObs.calls == 0);
+    }
+
+    // 5. Max Players menu override survives existing Mode=0 coop_meta.ini load
+    {
+        ScopedTempDirGuard metaDir(std::filesystem::path(g_mockBaseDir) / "s10_maxp_override");
+        std::filesystem::create_directories(metaDir.dir);
+        TwoStates_OnSessionEnded();
+        TwoStates_SetMode(COOP_MODE_ONE_STATE);
+        TwoStates_SetMaxPlayers(4);
+        const std::string dirStr = metaDir.dir.string();
+        TEST_CHECK(TwoStates_WriteSaveMetaToDir(dirStr.c_str()));
+
+        TwoStates_SetMaxPlayers(9);
+        TwoStates_NotePreloadMaxPlayersEdited();
+        TEST_CHECK(TwoStates_ReadSaveMetaFromDir(dirStr.c_str(), true));
+        TEST_CHECK(TwoStates_GetMaxPlayers() == 9);
+
+        TEST_CHECK(TwoStates_ReadSaveMetaFromDir(dirStr.c_str(), true));
+        TEST_CHECK(TwoStates_GetMaxPlayers() == 4);
+    }
+
+    return true;
+}
+
 } // namespace
 
 bool Test_TenPlayerOneStateHub()
@@ -6139,6 +6623,14 @@ bool Test_TenPlayerOneStateHub()
     fflush(stdout);
     if (!VerifySubTestE_MaxPlayersHandshakeAndLockedDlc()) return false;
     if (!VerifySubTestE_HotJoinBarrierCamerasAndConcurrentLogs()) return false;
+
+    printf("    [S10-F: [X/N] <=21ch Labels, SACT_MAX_PLAYERS, Headless 10P SyncBlock & 9-Peer F6 Cycle] ...\n");
+    fflush(stdout);
+    if (!VerifySubTestF_TenPlayerHeadlessUiAndF6Cycle()) return false;
+
+    printf("    [S10-G: Review Hardening Regressions (ACK Wrap, Roster Bounds, NaN Money & MaxP Override)] ...\n");
+    fflush(stdout);
+    if (!VerifySubTestG_ReviewHardeningRegressions()) return false;
 
     return true;
 }

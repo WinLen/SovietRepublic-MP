@@ -2138,6 +2138,11 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
             coreState.bw = (int)lroundf(g_borderHalfWidth);
             g_menuBorderWidthOverride = false;
         }
+        if (g_menuMaxPlayersOverride) {
+            coreState.maxPlayers = g_maxPlayers;
+            coreState.haveMaxPlayers = true;
+            g_menuMaxPlayersOverride = false;
+        }
     }
 
     if (updateBudgetsAndMode) {

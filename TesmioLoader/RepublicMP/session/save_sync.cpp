@@ -94,6 +94,7 @@ struct HostPeerSlot {
     char statusText[96] = "";
     uint8_t colorIdx = 1;
     uint32_t dlcMask = 0;
+    uint32_t handshakeCommonDlcMask = 0xFFFFFFFFu;
     bool isReconnect = false;
     bool expectingBarrierReconnect = false;
     bool isBarrierVeteran = false;
@@ -594,7 +595,7 @@ static bool SendMsg(SOCKET sock, int code, int step, int percent, const char* te
 
 static bool RecvMsgEx(SOCKET sock, SessionMsg* m, volatile bool* cancelFlag)
 {
-    if (!NetworkRecvExact(sock, m, sizeof(*m), cancelFlag ? cancelFlag : &g_disconnectRequested)) return false;
+    if (!NetworkRecvExact(sock, m, sizeof(*m), (cancelFlag != nullptr) ? cancelFlag : &g_disconnectRequested)) return false;
     m->text[sizeof(m->text) - 1] = 0;
     return true;
 }
@@ -1950,6 +1951,7 @@ static void ResetHostPeerSlotLocked(int peerIdx, bool keepDisconnectedReservatio
     slot.statusText[0] = '\0';
     slot.colorIdx = static_cast<uint8_t>((peerIdx + 1) % 10);
     slot.dlcMask = 0;
+    slot.handshakeCommonDlcMask = 0xFFFFFFFFu;
     slot.isReconnect = false;
     slot.expectingBarrierReconnect = false;
     slot.isBarrierVeteran = false;
@@ -2446,6 +2448,7 @@ bool SaveSync_HostKickPeer(int playerSlot)
         ResetHostPeerSlotLocked(peerIdx, false);
     } else {
         slot.cancelPeer = true;
+        g_disconnectedSlots[peerIdx] = DisconnectedSlotInfo{};
         if (ph == PEER_JOIN_LOBBY_READY && slot.controlSock != INVALID_SOCKET) {
             SendMsg(slot.controlSock, MSG_ABORT, 0, -1,
                     Tr("вы были исключены хостом", "kicked from server by host"));
@@ -2456,11 +2459,13 @@ bool SaveSync_HostKickPeer(int playerSlot)
         if (slot.workerThread != nullptr) {
             threadToJoin = slot.workerThread;
             slot.workerThread = nullptr;
-        } else if (slot.controlSock != INVALID_SOCKET) {
-            sockToClose = slot.controlSock;
-            slot.controlSock = INVALID_SOCKET;
+        } else {
+            if (slot.controlSock != INVALID_SOCKET) {
+                sockToClose = slot.controlSock;
+                slot.controlSock = INVALID_SOCKET;
+            }
+            ResetHostPeerSlotLocked(peerIdx, false);
         }
-        ResetHostPeerSlotLocked(peerIdx, false);
     }
     LeaveCriticalSection(&g_peersLock);
 
@@ -2474,6 +2479,7 @@ bool SaveSync_HostKickPeer(int playerSlot)
             sockToClose = g_peers[peerIdx].controlSock;
             g_peers[peerIdx].controlSock = INVALID_SOCKET;
         }
+        ResetHostPeerSlotLocked(peerIdx, false);
         LeaveCriticalSection(&g_peersLock);
     }
     if (sockToClose != INVALID_SOCKET) {
@@ -2612,7 +2618,7 @@ static bool TryRecvJoinLogBundle(SOCKET sock, int byteSize, int playerSlot = 2, 
 {
     if (byteSize <= 0 || byteSize > (2 << 20)) return true;
     std::vector<unsigned char> logBuf(static_cast<size_t>(byteSize));
-    if (!NetworkRecvExact(sock, logBuf.data(), logBuf.size(), cancelFlag ? cancelFlag : &g_disconnectRequested)) {
+    if (!NetworkRecvExact(sock, logBuf.data(), logBuf.size(), (cancelFlag != nullptr) ? cancelFlag : &g_disconnectRequested)) {
         return false;
     }
     DiagLog_SaveRemoteClientLogBundleEx(logBuf.data(), logBuf.size(), playerSlot);
@@ -3080,6 +3086,21 @@ static void AbortPeerPrecheckAndReleaseSlot(int peerIdx, SOCKET sock, const char
     if (peerIdx >= 0 && peerIdx < LOCKSTEP_MAX_PEERS) {
         HostPeerSlot& slot = g_peers[peerIdx];
         playerSlot = slot.playerSlot;
+        const bool preserveBarrierVeteran =
+            !slot.cancelPeer && slot.isBarrierVeteran && !g_disconnectRequested;
+        if (preserveBarrierVeteran) {
+            DisconnectedSlotInfo& disc = g_disconnectedSlots[peerIdx];
+            disc.occupied = true;
+            disc.playerSlot = slot.playerSlot;
+            disc.steamId = slot.steamId;
+            disc.reconnectToken = slot.reconnectToken;
+            disc.colorIdx = slot.colorIdx;
+            strncpy_s(disc.playerName, sizeof(disc.playerName),
+                      slot.playerName[0] ? slot.playerName : "Player", _TRUNCATE);
+            strncpy_s(disc.peerAddr, sizeof(disc.peerAddr), slot.peerAddr, _TRUNCATE);
+            strncpy_s(disc.dropReason, sizeof(disc.dropReason), "barrier_precheck_drop", _TRUNCATE);
+            disc.droppedTickMs = GetTickCount64();
+        }
         if (slot.controlSock == sock) {
             slot.controlSock = INVALID_SOCKET;
         }
@@ -3292,9 +3313,14 @@ static bool HostExchangePeerDlcsModsAndManifest(int peerIdx, SOCKET sock, bool i
 
     char modWhy[256] = {};
     ModSyncHostResult modRes = MOD_SYNC_HOST_ERROR;
+    const uint32_t hsCommonMask = ModSync_GetActiveCommonDlcMask();
+    EnsurePeersLock();
+    EnterCriticalSection(&g_peersLock);
+    g_peers[peerIdx].handshakeCommonDlcMask = hsCommonMask;
+    LeaveCriticalSection(&g_peersLock);
     if (ModSync_HasHostManifestSnapshot()) {
         modRes = ModSync_WriteHostManifestToSocket(
-            sock, modWhy, sizeof(modWhy), ModSync_GetActiveCommonDlcMask(), true);
+            sock, modWhy, sizeof(modWhy), hsCommonMask, true);
     } else if (!inGamePhase) {
         char activeDir[MAX_PATH] = {};
         ResolveCurrentActiveSaveDir(activeDir, sizeof(activeDir));
@@ -3384,16 +3410,26 @@ static DWORD WINAPI IncomingConnectionWorker(LPVOID rawParam)
             return 0;
         }
         HANDLE selfHandle = nullptr;
+        bool abortedMidBarrier = false;
         EnsurePeersLock();
         EnterCriticalSection(&g_peersLock);
-        g_peers[peerIdx].deltaManifest = std::move(vetManifest);
-        g_peers[peerIdx].lastHeartbeatMs = GetTickCount64();
-        strncpy_s(g_peers[peerIdx].statusText, sizeof(g_peers[peerIdx].statusText),
-                  Tr("Готов к синхронизации", "Ready for barrier sync"), _TRUNCATE);
-        g_peers[peerIdx].phase.store(PEER_JOIN_LOBBY_READY, std::memory_order_release);
-        selfHandle = g_peers[peerIdx].workerThread;
-        g_peers[peerIdx].workerThread = nullptr;
+        if (g_peers[peerIdx].cancelPeer || g_disconnectRequested ||
+            g_peers[peerIdx].controlSock != sock) {
+            abortedMidBarrier = true;
+        } else {
+            g_peers[peerIdx].deltaManifest = std::move(vetManifest);
+            g_peers[peerIdx].lastHeartbeatMs = GetTickCount64();
+            strncpy_s(g_peers[peerIdx].statusText, sizeof(g_peers[peerIdx].statusText),
+                      Tr("Готов к синхронизации", "Ready for barrier sync"), _TRUNCATE);
+            g_peers[peerIdx].phase.store(PEER_JOIN_LOBBY_READY, std::memory_order_release);
+            selfHandle = g_peers[peerIdx].workerThread;
+            g_peers[peerIdx].workerThread = nullptr;
+        }
         LeaveCriticalSection(&g_peersLock);
+        if (abortedMidBarrier) {
+            AbortPeerPrecheckAndReleaseSlot(peerIdx, sock, nullptr);
+            return 0;
+        }
         if (selfHandle) CloseHandle(selfHandle);
         return 0;
     }
@@ -4046,6 +4082,7 @@ static void CollectReadyBatchPeersAndLockDlcMask(bool isHotJoinBarrier, std::vec
 {
     outPeerIndices->clear();
     std::vector<uint32_t> readyDlcMasks;
+    uint32_t handshakeIntersect = 0xFFFFFFFFu;
 
     EnsurePeersLock();
     EnterCriticalSection(&g_peersLock);
@@ -4054,6 +4091,7 @@ static void CollectReadyBatchPeersAndLockDlcMask(bool isHotJoinBarrier, std::vec
         if (ph == PEER_JOIN_LOBBY_READY) {
             outPeerIndices->push_back(i);
             readyDlcMasks.push_back(g_peers[i].dlcMask);
+            handshakeIntersect &= g_peers[i].handshakeCommonDlcMask;
         } else if (!isHotJoinBarrier && ph == PEER_JOIN_PRECHECKING) {
             // Cancel stragglers that did not finish precheck before lobby launch.
             g_peers[i].cancelPeer = true;
@@ -4065,11 +4103,12 @@ static void CollectReadyBatchPeersAndLockDlcMask(bool isHotJoinBarrier, std::vec
     LeaveCriticalSection(&g_peersLock);
 
     if (!ModSync_IsSessionDlcMaskLocked()) {
-        const uint32_t commonMask = ModSync_ComputeLobbyCommonDlcMask(
+        const uint32_t lobbyCommon = ModSync_ComputeLobbyCommonDlcMask(
             ModSync_GetHostDlcMask(),
             readyDlcMasks.empty() ? nullptr : readyDlcMasks.data(),
             static_cast<int>(readyDlcMasks.size()),
             ModSync_GetRequiredSaveDlcMask());
+        const uint32_t commonMask = readyDlcMasks.empty() ? lobbyCommon : (lobbyCommon & handshakeIntersect);
         ModSync_LockSessionDlcMask(commonMask);
     }
     const uint32_t lockedMask = ModSync_GetLockedCommonDlcMask();
@@ -4078,6 +4117,88 @@ static void CollectReadyBatchPeersAndLockDlcMask(bool isHotJoinBarrier, std::vec
         (void)ModSync_ApplyLockedCommonDlcMask(g_exeBase, ModSync_GetHostDlcMask(), lockedMask, true);
     }
     if (outLockedDlcMask) *outLockedDlcMask = lockedMask;
+}
+
+static void WaitForBatchWorkerHandles(const std::vector<int>& batchPeers, std::vector<HANDLE>& workerHandles)
+{
+    for (size_t i = 0; i < workerHandles.size(); ++i) {
+        while (WaitForSingleObject(workerHandles[i], 200u) == WAIT_TIMEOUT) {
+            int minPct = 100;
+            float sumSpeed = 0.0f;
+            int streamingCount = 0;
+            EnsurePeersLock();
+            EnterCriticalSection(&g_peersLock);
+            for (int peerIdx : batchPeers) {
+                const int ph = g_peers[peerIdx].phase.load(std::memory_order_acquire);
+                if (ph == PEER_JOIN_STREAMING || ph == PEER_JOIN_PACKING) {
+                    ++streamingCount;
+                    const int pct = g_peers[peerIdx].transferPercent.load(std::memory_order_acquire);
+                    if (pct >= 0 && pct < minPct) minPct = pct;
+                    sumSpeed += g_peers[peerIdx].transferMeter.speedEmaMbSec;
+                }
+            }
+            LeaveCriticalSection(&g_peersLock);
+            if (streamingCount > 0) {
+                SyncBlock_SetPercentEx(minPct, 0LL, 0LL, sumSpeed);
+            }
+        }
+        CloseHandle(workerHandles[i]);
+    }
+    workerHandles.clear();
+
+    HANDLE dupThreads[LOCKSTEP_MAX_PEERS] = {};
+    int dupCount = 0;
+    EnsurePeersLock();
+    EnterCriticalSection(&g_peersLock);
+    for (int peerIdx : batchPeers) {
+        if (g_peers[peerIdx].workerThread != nullptr) {
+            dupThreads[dupCount++] = g_peers[peerIdx].workerThread;
+            g_peers[peerIdx].workerThread = nullptr;
+        }
+    }
+    LeaveCriticalSection(&g_peersLock);
+    for (int i = 0; i < dupCount; ++i) {
+        CloseHandle(dupThreads[i]);
+    }
+}
+
+static void CleanupUnspawnedBatchPeers(const std::vector<int>& batchPeers, const std::vector<bool>& workerSpawned)
+{
+    for (size_t bi = 0; bi < batchPeers.size() && bi < workerSpawned.size(); ++bi) {
+        if (workerSpawned[bi]) continue;
+        const int peerIdx = batchPeers[bi];
+        if (peerIdx < 0 || peerIdx >= LOCKSTEP_MAX_PEERS) continue;
+
+        SOCKET sockToAbort = INVALID_SOCKET;
+        bool shouldReserve = false;
+        EnsurePeersLock();
+        EnterCriticalSection(&g_peersLock);
+        HostPeerSlot& slot = g_peers[peerIdx];
+        const int ph = slot.phase.load(std::memory_order_acquire);
+        if (IsPeerPhaseOccupied(ph) && ph != PEER_JOIN_UPGRADED && slot.workerThread == nullptr) {
+            shouldReserve = (slot.isReconnect || slot.isBarrierVeteran) && !g_disconnectRequested;
+            if (!shouldReserve) {
+                sockToAbort = slot.controlSock;
+                slot.controlSock = INVALID_SOCKET;
+                ResetHostPeerSlotLocked(peerIdx, true);
+            } else {
+                sockToAbort = slot.controlSock;
+            }
+        }
+        LeaveCriticalSection(&g_peersLock);
+
+        if (sockToAbort != INVALID_SOCKET) {
+            SendMsg(sockToAbort, MSG_ABORT, 0, -1, "host sync batch aborted");
+        }
+        if (shouldReserve) {
+            RecordDisconnectedPeerSlot(peerIdx + 2, "batch_abort");
+        } else if (sockToAbort != INVALID_SOCKET) {
+            NetworkCloseSocket(sockToAbort);
+        }
+        if (!shouldReserve && !ModSync_IsSessionDlcMaskLocked()) {
+            ModSync_SetPeerDlcMask(peerIdx + 2, 0u, false);
+        }
+    }
 }
 
 static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isResync, bool* outFatalHostError)
@@ -4091,6 +4212,9 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
     uint32_t lockedDlcMask = 0u;
     CollectReadyBatchPeersAndLockDlcMask(isHotJoinBarrier, &batchPeers, &lockedDlcMask);
     if (batchPeers.empty() && !isHotJoinBarrier) {
+        if (!isResync) {
+            ModSync_UnlockSessionDlcMask();
+        }
         return false;
     }
 
@@ -4119,6 +4243,7 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
 
     bool fatalHostError = false;
     bool batchSucceeded = false;
+    std::vector<bool> workerSpawned(batchPeers.size(), false);
 
     do {
         if (!HostSaveImmutableBatchWorld(batch, batchPeers)) break;
@@ -4136,7 +4261,8 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
 
         std::vector<HANDLE> workerHandles;
         workerHandles.reserve(batchPeers.size());
-        for (int peerIdx : batchPeers) {
+        for (size_t bi = 0; bi < batchPeers.size(); ++bi) {
+            const int peerIdx = batchPeers[bi];
             batch->refs.fetch_add(1, std::memory_order_acq_rel);
             PeerBatchSendParam* wp = new PeerBatchSendParam{ batch, peerIdx };
             HANDLE h = CreateThread(nullptr, 0, PeerBatchSendAndUpgradeWorker, wp, 0, nullptr);
@@ -4145,11 +4271,15 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
                 batch->refs.fetch_sub(1, std::memory_order_acq_rel);
                 continue;
             }
+            HANDLE dupH = nullptr;
+            (void)DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(),
+                                  &dupH, 0, FALSE, DUPLICATE_SAME_ACCESS);
             EnsurePeersLock();
             EnterCriticalSection(&g_peersLock);
-            g_peers[peerIdx].workerThread = h;
+            g_peers[peerIdx].workerThread = dupH;
             LeaveCriticalSection(&g_peersLock);
             workerHandles.push_back(h);
+            workerSpawned[bi] = true;
         }
 
         HostStep(INVALID_SOCKET, 4, Tr("Передача мира и параллельная загрузка...",
@@ -4175,36 +4305,7 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
                                            "Waiting for players to finish loading world..."), -1);
         }
 
-        for (size_t i = 0; i < workerHandles.size(); ++i) {
-            while (WaitForSingleObject(workerHandles[i], 200u) == WAIT_TIMEOUT) {
-                int minPct = 100;
-                float sumSpeed = 0.0f;
-                int streamingCount = 0;
-                EnsurePeersLock();
-                EnterCriticalSection(&g_peersLock);
-                for (int peerIdx : batchPeers) {
-                    const int ph = g_peers[peerIdx].phase.load(std::memory_order_acquire);
-                    if (ph == PEER_JOIN_STREAMING || ph == PEER_JOIN_PACKING) {
-                        ++streamingCount;
-                        const int pct = g_peers[peerIdx].transferPercent.load(std::memory_order_acquire);
-                        if (pct >= 0 && pct < minPct) minPct = pct;
-                        sumSpeed += g_peers[peerIdx].transferMeter.speedEmaMbSec;
-                    }
-                }
-                LeaveCriticalSection(&g_peersLock);
-                if (streamingCount > 0) {
-                    SyncBlock_SetPercentEx(minPct, 0LL, 0LL, sumSpeed);
-                }
-            }
-            CloseHandle(workerHandles[i]);
-        }
-
-        EnsurePeersLock();
-        EnterCriticalSection(&g_peersLock);
-        for (int peerIdx : batchPeers) {
-            g_peers[peerIdx].workerThread = nullptr;
-        }
-        LeaveCriticalSection(&g_peersLock);
+        WaitForBatchWorkerHandles(batchPeers, workerHandles);
 
         if (!hostLoadOk) {
             ResetChannels();
@@ -4248,6 +4349,11 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
         g_resyncRequested = false;
         batchSucceeded = true;
     } while (false);
+
+    CleanupUnspawnedBatchPeers(batchPeers, workerSpawned);
+    if (!batchSucceeded && !isHotJoinBarrier && !isResync && !g_disconnectRequested) {
+        ModSync_UnlockSessionDlcMask();
+    }
 
     SafeRestoreHostWorldSaveNames(batch->origSaveField, batch->origSaveDat);
     batch->keepModSidecars.store(batchSucceeded, std::memory_order_release);
@@ -4349,6 +4455,7 @@ static void WaitVeteransReconnectForBarrier(NetworkHostListener* listener, uint6
     }
 
     int timedOutSlots[LOCKSTEP_MAX_PEERS] = {};
+    HANDLE timedOutThreads[LOCKSTEP_MAX_PEERS] = {};
     int timedOutCount = 0;
     EnsurePeersLock();
     EnterCriticalSection(&g_peersLock);
@@ -4360,12 +4467,20 @@ static void WaitVeteransReconnectForBarrier(NetworkHostListener* listener, uint6
             if (g_peers[i].controlSock != INVALID_SOCKET) {
                 NetworkShutdownSocket(g_peers[i].controlSock);
             }
+            timedOutThreads[timedOutCount] = g_peers[i].workerThread;
+            g_peers[i].workerThread = nullptr;
             timedOutSlots[timedOutCount++] = i + 2;
         }
     }
     LeaveCriticalSection(&g_peersLock);
 
     for (int k = 0; k < timedOutCount; ++k) {
+        if (timedOutThreads[k] != nullptr) {
+            if (GetThreadId(timedOutThreads[k]) != GetCurrentThreadId()) {
+                WaitForSingleObject(timedOutThreads[k], 2000);
+            }
+            CloseHandle(timedOutThreads[k]);
+        }
         LockstepNet_HostRemovePeer(timedOutSlots[k], "barrier_timeout", false);
         RecordDisconnectedPeerSlot(timedOutSlots[k], "barrier_timeout");
         SaveStatus("[HOST] veteran player #%d timed out at hot-join barrier - slot reserved for reconnect",
@@ -4399,10 +4514,11 @@ static bool ExecuteHotJoinBarrier(NetworkHostListener* listener, uint16_t listen
     g_inHotJoinBarrier.store(false, std::memory_order_release);
     g_activeBarrierTick.store(0ULL, std::memory_order_release);
 
-    if (ok && !g_disconnectRequested) {
+    const bool fatal = (outFatalHostError != nullptr && *outFatalHostError);
+    if (!g_disconnectRequested && !fatal) {
         SetState(SESSION_HOST_IN_GAME);
         HostRefreshPresenceAndLanDiscovery(listenPort);
-        if (!wasPaused && LockstepNet_ActivePeerCount() > 0) {
+        if (ok && !wasPaused && LockstepNet_ActivePeerCount() > 0) {
             Determinism_RequestSpeed(prevSpeed >= 2 ? 2 : 1);
         } else {
             Determinism_RequestSpeed(0);
@@ -6083,6 +6199,8 @@ static DWORD WINAPI HostSessionThread(LPVOID)
 {
     RunHostSession();
     WaitForWorldLoadToClear();
+    ResetChannels();
+    if (g_exeBase) ModSync_RestoreSessionDlcMask(g_exeBase);
     SetState(SESSION_IDLE);
     SelfCloseCompletedSessionThreadIfCurrent();
     return 0;
@@ -6093,6 +6211,8 @@ static DWORD WINAPI ClientSessionThread(LPVOID)
     RunClientSession();
     SetClientHostPeerAddr("");
     WaitForWorldLoadToClear();
+    ResetChannels();
+    if (g_exeBase) ModSync_RestoreSessionDlcMask(g_exeBase);
     SetState(SESSION_IDLE);
     SelfCloseCompletedSessionThreadIfCurrent();
     return 0;
@@ -7044,4 +7164,49 @@ bool SaveSync_ClientUpgradeControlSocketToLockstepForTest(uintptr_t controlSockH
 {
     return ClientUpgradeSocketForLockstep(
         static_cast<SOCKET>(controlSockHandle), readyTimeoutMs, false, outHostRequestedFallback);
+}
+
+void SaveSync_SetHostRoleForTest(bool isHost)
+{
+    g_isHost = isHost;
+}
+
+void SaveSync_SetLobbyPeerForTest(int playerSlot, int phase, uint8_t colorIdx,
+                                  const char* playerName, int transferPercent, float speedMbSec)
+{
+    if (playerSlot < 2 || playerSlot > LOCKSTEP_MAX_PLAYERS) return;
+    const int idx = playerSlot - 2;
+    EnsurePeersLock();
+    EnterCriticalSection(&g_peersLock);
+    HostPeerSlot& s = g_peers[idx];
+    ResetHostPeerSlotLocked(idx, false);
+    if (IsPeerPhaseOccupied(phase)) {
+        s.phase.store(phase, std::memory_order_release);
+        s.playerSlot = playerSlot;
+        s.colorIdx = colorIdx;
+        s.transferPercent.store(transferPercent, std::memory_order_release);
+        s.transferMeter.speedEmaMbSec = speedMbSec;
+        strncpy_s(s.playerName, sizeof(s.playerName), playerName ? playerName : "Player", _TRUNCATE);
+        _snprintf_s(s.peerAddr, sizeof(s.peerAddr), _TRUNCATE, "127.0.0.1:%d", 5500 + playerSlot);
+        _snprintf_s(s.statusText, sizeof(s.statusText), _TRUNCATE,
+                    (phase == PEER_JOIN_LOBBY_READY) ? "Ready" : "Active");
+    }
+    LeaveCriticalSection(&g_peersLock);
+}
+
+void SaveSync_ClearLobbyPeersForTest()
+{
+    EnsurePeersLock();
+    EnterCriticalSection(&g_peersLock);
+    for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
+        ResetHostPeerSlotLocked(i, false);
+    }
+    LeaveCriticalSection(&g_peersLock);
+    g_lobbyStartRequested.store(false, std::memory_order_release);
+}
+
+void SaveSync_SetHotJoinBarrierForTest(bool inBarrier, uint64_t barrierTick)
+{
+    g_inHotJoinBarrier.store(inBarrier, std::memory_order_release);
+    g_activeBarrierTick.store(barrierTick, std::memory_order_release);
 }

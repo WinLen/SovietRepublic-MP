@@ -1764,7 +1764,7 @@ static void HookedLoadWorld(void)
         ResetDeterministicRngAndCounters(g_exeBase, false);
         SimPatches_NormalizeWorldAfterLoad(g_exeBase);
     }
-    if (session) {
+    if (session && g_sessionArmed) {
         // The same start on both PCs as a probe run gets: the shared
         // simulation begins at this load, paused until a player resumes.
         // Keep g_sessionLoadPending / g_inLoadWorldCall true until TwoStates_OnAnyWorldLoaded
@@ -1786,6 +1786,10 @@ static void HookedLoadWorld(void)
         Logf("republicmp  LOCKSTEP: shared simulation starts at this load (%s, tick=%llu)",
              g_sessionHost ? "host" : "player", static_cast<unsigned long long>(joinTick));
         return;
+    }
+    if (session) {
+        g_sessionLoadPending = false;
+        g_pendingHotJoinTick.store(0ULL, std::memory_order_release);
     }
     TwoStates_OnAnyWorldLoaded(false);
     CoopPluginSync_TryLoadPostWorldLoad(g_exeBase);
@@ -3067,6 +3071,7 @@ void Determinism_ResetSessionTelemetry()
 void Determinism_SetSessionLoadPendingForTest(bool pending)
 {
     g_sessionLoadPending = pending;
+    g_sessionArmed = pending;
 }
 
 bool Determinism_IsActive() { return g_active; }

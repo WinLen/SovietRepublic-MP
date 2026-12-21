@@ -99,3 +99,6 @@ bool NativeMenu_IsLanHostVersionCompatible(const LanHostEntry& host,
 std::vector<LanAdapterInfo> NativeMenu_SelectSidebarExtraAdapters(
     const std::vector<LanAdapterInfo>& displayAdapters, size_t maxExtra = 2);
 int NativeMenu_SyncSidebarIconsFromDirsForTest(const char* srcEditorDir, const char* dstEditorDir);
+void NativeMenu_FormatMaxPlayersSettingLabel(bool twoStates, int maxPlayers, bool isEnglish,
+                                             wchar_t* outBuf, size_t outCap);
+bool NativeMenu_ClickMaxPlayersSettingForTest(bool isEnglish, wchar_t* outLabel, size_t outCap);

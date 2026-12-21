@@ -251,6 +251,8 @@ static SOCKET TryAcceptTcpOnce(NetworkHostListener* l, DWORD selectWaitMs, DWORD
     const int selectResult = select(0, &readSet, nullptr, nullptr, &stepTimeout);
     if (selectResult == SOCKET_ERROR) {
         Logf("republicmp  NETWORK: select() failed, WSAGetLastError=%d", WSAGetLastError());
+        closesocket(l->tcpListenSock);
+        l->tcpListenSock = INVALID_SOCKET;
         if (outSelectFailed) *outSelectFailed = true;
         return INVALID_SOCKET;
     }

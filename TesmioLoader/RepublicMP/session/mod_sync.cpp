@@ -653,14 +653,12 @@ uint32_t ModSync_GetActiveCommonDlcMask()
     return m;
 }
 
-void ModSync_LockSessionDlcMask(uint32_t commonMask)
+void ModSync_UnlockSessionDlcMask()
 {
     LockMods();
-    g_activeCommonDlcMask = commonMask;
-    g_lockedCommonDlcMaskAtomic.store(commonMask, std::memory_order_release);
-    g_sessionDlcMaskLocked.store(true, std::memory_order_release);
+    g_sessionDlcMaskLocked.store(false, std::memory_order_release);
+    RecomputeLobbyCommonDlcMaskLocked();
     UnlockMods();
-    DiagLog_Printf("DLC", "Locked session common DLC mask = 0x%04X", commonMask);
 }
 
 bool ModSync_IsSessionDlcMaskLocked()
@@ -5230,6 +5228,38 @@ static bool BuildHostManifestSnapshotLocked(const std::vector<uint64_t>& saveIds
     outSnap->dlcFiltered = dlcFiltered;
     outSnap->valid = true;
     return true;
+}
+
+void ModSync_LockSessionDlcMask(uint32_t commonMask)
+{
+    char errBuf[256] = {};
+    LockMods();
+    g_activeCommonDlcMask = commonMask;
+    g_lockedCommonDlcMaskAtomic.store(commonMask, std::memory_order_release);
+    g_sessionDlcMaskLocked.store(true, std::memory_order_release);
+    if (g_hostManifestSnapshot.valid) {
+        const bool dlcFilter = (commonMask != g_hostDlcMask);
+        SessionModManifestSnapshot rebuilt;
+        if (BuildHostManifestSnapshotLocked(g_snapshotBaseSaveAndLiveIds, commonMask, dlcFilter,
+                                            &rebuilt, nullptr, errBuf, sizeof(errBuf))) {
+            g_hostManifestSnapshot = std::move(rebuilt);
+            g_activeSessionPluginsCsv = g_hostManifestSnapshot.header.enabledPluginsCsv;
+            ScheduleSessionWorkshopFilterLocked(g_hostManifestSnapshot.activeModIds);
+        }
+    } else if (g_sessionFilterActive && g_exeBase != nullptr) {
+        std::vector<uint64_t> pruned;
+        pruned.reserve(g_sessionAllowedIds.size());
+        for (uint64_t id : g_sessionAllowedIds) {
+            if (SafeIsWorkshopItemAllowedByCommonDlc(g_exeBase, id, commonMask, true)) {
+                pruned.push_back(id);
+            }
+        }
+        if (pruned.size() != g_sessionAllowedIds.size()) {
+            ScheduleSessionWorkshopFilterLocked(pruned);
+        }
+    }
+    UnlockMods();
+    DiagLog_Printf("DLC", "Locked session common DLC mask = 0x%04X", commonMask);
 }
 
 static ModSyncHostResult TransmitHostManifestAndAwaitResponse(SOCKET sock,

@@ -41,7 +41,8 @@ struct TsmSmallByteBuf {
     TsmSmallByteBuf(const TsmSmallByteBuf& other) { CopyFrom(other); }
     TsmSmallByteBuf& operator=(const TsmSmallByteBuf& other)
     {
-        if (this != &other) CopyFrom(other);
+        if (this == &other) return *this;
+        CopyFrom(other);
         return *this;
     }
     TsmSmallByteBuf(TsmSmallByteBuf&& other) noexcept { MoveFrom(other); }

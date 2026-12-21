@@ -35,8 +35,13 @@ static constexpr char kProbeMagic[8]           = { 'R', 'P', 'M', 'P', 'P', 'R',
 static constexpr char kAnnounceMagic[8]        = { 'R', 'P', 'M', 'P', 'A', 'N', 'N', '2' };
 static constexpr char kLegacyAnnounceMagic1[8] = { 'R', 'P', 'M', 'P', 'A', 'N', 'N', '1' };
 static constexpr size_t kLegacyAnnounceV1Size  = 144u;
+#if defined(__clang__)
+static_assert(__builtin_offsetof(LanAnnouncePacket, curPlayers) == kLegacyAnnounceV1Size,
+              "LanAnnouncePacket RPMPANN1 prefix must be 144 bytes");
+#else
 static_assert(offsetof(LanAnnouncePacket, curPlayers) == kLegacyAnnounceV1Size,
               "LanAnnouncePacket RPMPANN1 prefix must be 144 bytes");
+#endif
 static constexpr uint64_t kLanBeaconIntervalMs   = 1500ULL;
 static constexpr uint64_t kLanAdapterCacheMs     = 5000ULL;
 static constexpr uint64_t kLanPathSilentSwitchMs = 3000ULL;

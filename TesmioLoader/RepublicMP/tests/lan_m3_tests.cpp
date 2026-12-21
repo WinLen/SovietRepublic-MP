@@ -597,7 +597,7 @@ static bool SubTest_M3_F11_JoinPlannerSlotsDedupAndErrors()
         const std::wstring lbl = NativeMenu_FormatLanHostLabel(longRu);
         TEST_CHECK(lbl.size() == NATIVE_JOIN_MAX_LABEL_CHARS);
         TEST_CHECK(lbl.rfind(L"[VPN] ", 0) == 0);
-        TEST_CHECK(lbl.substr(lbl.size() - 2) == L"..");
+        TEST_CHECK(lbl.size() >= 8u && lbl.substr(lbl.size() - 8u) == L".. [1/2]");
         TEST_CHECK(HasNoUnpairedUtf16Surrogates(lbl));
 
         const char* tenFires =
@@ -623,7 +623,7 @@ static bool SubTest_M3_F11_JoinPlannerSlotsDedupAndErrors()
         for (wchar_t ch : ctrlLbl) {
             TEST_CHECK(ch >= 0x20 && ch != 0x7F);
         }
-        TEST_CHECK(ctrlLbl.find(L"Bad Host Name") != std::wstring::npos);
+        TEST_CHECK(ctrlLbl == L"[LAN] Bad Hos.. [1/2]");
     }
 
     // 5. Overflow: 30 LAN hosts + 6 Steam friends -> clamped to 28 slots with all 5 fixed actions preserved.

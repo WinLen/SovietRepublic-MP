@@ -526,6 +526,7 @@ static void CycleMode0MaxPlayersAndSave()
     int next = (cur >= REPUBLICMP_MAX_ONE_STATE_PLAYERS) ? 2 : (cur + 1);
     if (next < 2) next = 2;
     TwoStates_SetMaxPlayers(next);
+    TwoStates_NotePreloadMaxPlayersEdited();
     TwoStates_SaveSettings();
 }
 
@@ -535,6 +536,39 @@ static void ToggleMode0AllowHotJoinAndSave()
     TwoStates_SetAllowHotJoin(next);
     TwoStates_SaveSettings();
     TwoStates_AddToast(Lang_HotJoinToast(next), next ? 1 : 0);
+}
+
+static void HandleMaxPlayersSettingClick()
+{
+    if (TwoStates_GetMode() == COOP_MODE_TWO_STATES) {
+        TwoStates_AddToast(Lang_MaxPlayersLockedToast(), 2);
+    } else {
+        CycleMode0MaxPlayersAndSave();
+    }
+}
+
+void NativeMenu_FormatMaxPlayersSettingLabel(bool twoStates, int maxPlayers, bool isEnglish,
+                                             wchar_t* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return;
+    if (twoStates) {
+        wcsncpy_s(outBuf, outCap,
+                  isEnglish ? L"Players: 2 (locked)" : L"Игроков: 2 (2 гос.)",
+                  _TRUNCATE);
+    } else {
+        _snwprintf_s(outBuf, outCap, _TRUNCATE,
+                     isEnglish ? L"Max Players: %d" : L"Игроков: до %d",
+                     maxPlayers);
+    }
+}
+
+bool NativeMenu_ClickMaxPlayersSettingForTest(bool isEnglish, wchar_t* outLabel, size_t outCap)
+{
+    HandleMaxPlayersSettingClick();
+    NativeMenu_FormatMaxPlayersSettingLabel(
+        TwoStates_GetMode() == COOP_MODE_TWO_STATES,
+        TwoStates_GetMaxPlayers(), isEnglish, outLabel, outCap);
+    return true;
 }
 
 static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, int clickedIdx)
@@ -554,8 +588,12 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             ? TrW(L"Режим: 2 государства", L"Mode: Two States")
             : TrW(L"Режим: 1 государство", L"Mode: One State"));
 
+        const bool isEn = (Lang_Get() == MP_LANG_EN);
         if (twoStates) {
-            addEntry(SACT_MAX_PLAYERS, TrW(L"Игроков: 2 (2 гос.)", L"Players: 2 (locked)"));
+            wchar_t mpLocked[64] = {};
+            NativeMenu_FormatMaxPlayersSettingLabel(true, TwoStates_GetMaxPlayers(), isEn,
+                                                    mpLocked, sizeof(mpLocked) / sizeof(mpLocked[0]));
+            addEntry(SACT_MAX_PLAYERS, mpLocked);
 
             bool fullCap = TwoStates_GetFullStartingCapital();
             addEntry(SACT_CAPITAL, fullCap
@@ -574,9 +612,8 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             addEntry(SACT_BORDER_WIDTH, bwLine);
         } else {
             wchar_t mpLine[64] = {};
-            _snwprintf_s(mpLine, _TRUNCATE,
-                         TrW(L"Игроков: до %d", L"Max Players: %d"),
-                         TwoStates_GetMaxPlayers());
+            NativeMenu_FormatMaxPlayersSettingLabel(false, TwoStates_GetMaxPlayers(), isEn,
+                                                    mpLine, sizeof(mpLine) / sizeof(mpLine[0]));
             addEntry(SACT_MAX_PLAYERS, mpLine);
             addEntry(SACT_HOT_JOIN, Lang_HotJoinToggleLabelW(TwoStates_GetAllowHotJoin()));
         }
@@ -626,11 +663,7 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
             TwoStates_SetMode(twoStates ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES);
             TwoStates_SaveSettings();
         } else if (act == SACT_MAX_PLAYERS) {
-            if (TwoStates_GetMode() == COOP_MODE_TWO_STATES) {
-                TwoStates_AddToast(Lang_MaxPlayersLockedToast(), 2);
-            } else {
-                CycleMode0MaxPlayersAndSave();
-            }
+            HandleMaxPlayersSettingClick();
         } else if (act == SACT_HOT_JOIN) {
             ToggleMode0AllowHotJoinAndSave();
         } else if (act == SACT_CAPITAL) {
@@ -1790,7 +1823,9 @@ static void DrawSidebarMode0PeerControls(BYTE* menuObj, SessionState st,
                  selSlot);
     if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420, muteLbl, "editor/mp_icon_ping.png")) {
         const bool nextMuted = !isMuted;
-        g_sidebarPeerMuted[selSlot] = nextMuted;
+        if (selSlot >= 1 && selSlot <= LOCKSTEP_MAX_PLAYERS) {
+            g_sidebarPeerMuted[selSlot] = nextMuted;
+        }
         LockstepNet_SetPeerMuted(selSlot, nextMuted);
     }
     currentY += btnStep;

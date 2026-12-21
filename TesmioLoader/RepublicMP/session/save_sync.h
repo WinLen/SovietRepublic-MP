@@ -366,6 +366,12 @@ void SaveSync_NotifyWaitingLobbyActionBlocked();
 void SaveSync_SetTcpPortForTest(uint16_t port);
 void SaveSync_SetTestSessionState(SessionState state, bool hadPartnerInSession = false,
                                   const char* lastPartnerPeer = nullptr);
+void SaveSync_SetHostRoleForTest(bool isHost);
+void SaveSync_SetLobbyPeerForTest(int playerSlot, int phase, uint8_t colorIdx,
+                                  const char* playerName, int transferPercent = -1,
+                                  float speedMbSec = 0.0f);
+void SaveSync_ClearLobbyPeersForTest();
+void SaveSync_SetHotJoinBarrierForTest(bool inBarrier, uint64_t barrierTick);
 void SaveSync_SetTestDlcLists(const char* hostList, const char* clientList);
 void SaveSync_IsolateClientSettingsForTest(const char* destDir, bool rejoin);
 void SaveSync_IsolateClientSettingsForTestEx(const char* destDir, bool rejoin, bool fromHostLostReconnect,

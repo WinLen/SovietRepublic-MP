@@ -269,6 +269,7 @@ void     ModSync_SetRequiredSaveDlcMask(uint32_t requiredSaveMask);
 uint32_t ModSync_GetRequiredSaveDlcMask();
 uint32_t ModSync_GetActiveCommonDlcMask();
 void     ModSync_LockSessionDlcMask(uint32_t commonMask);
+void     ModSync_UnlockSessionDlcMask();
 bool     ModSync_IsSessionDlcMaskLocked();
 uint32_t ModSync_GetLockedCommonDlcMask();
 uint32_t ModSync_InspectLiveWorldRequiredDlcMask(unsigned char* exeBase);

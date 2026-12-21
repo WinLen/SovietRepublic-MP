@@ -199,6 +199,7 @@ extern float g_borderHalfWidth;
 extern int g_borderOrientation;
 extern bool g_menuBorderOrientOverride;
 extern bool g_menuBorderWidthOverride;
+extern bool g_menuMaxPlayersOverride;
 extern bool g_fullStartingCapital;
 extern volatile bool g_expandBorders;
 extern double g_stateRub[2];

@@ -1,46 +1,46 @@
-[h1]☭ RepublicMP v1.8.33 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.34 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.33 (Protocol 73):[/b] Camera-independent road/rail network view scoping and shortlist cleanup during remote terrain & tree brush replays (fixes client/host vertex & cost desyncs when looking at different parts of the map), deferred step-frame quick-tap height target preservation, and post-[i]WM_DESTROY[/i] render bypass / external shutdown fault guard on game exit (includes all v1.8.28–v1.8.32 diagonal border orientation, 65,536-entry semaphore/road-sign/train fixes, Mode=0 parity, TesmioLoader v0.3.3–v0.4.6+ compatibility & DLL mod auto-sync).
+[b]What's new in v1.8.34 (Protocol 74):[/b] [b]Up to 10 players in One-State co-op![/b] Features a 2–10 slot [b]GOSPLAN Waiting Lobby[/b] with manual & auto-start, seamless [b]Mid-Game Hot-Join & Reconnect[/b] ([i]Hot-Join: ON/OFF[/i], zero-pause background mod/DLC handshake + fast [i]T_join[/i] barrier), [b]Host-only pause & speed control[/b] in One-State mode (opening [i]Esc[/i] on a Client never stalls other players), [b]single-peer desync & timeout isolation[/b] (Host and healthy players keep playing without interruption while only the diverging client disconnects cleanly with automatic log bundle & reconnect modal), and [b]10 distinct player colors[/b] for 3D cursors, map pings, and camera cycling ([b]F6[/b]) plus sidebar peer management (camera jump, hide pings, kick). (Also includes all v1.8.28–v1.8.33 features: diagonal border orientation, 65,536-entry semaphore/road-sign/train fixes, camera-independent brush view scoping, TesmioLoader v0.3.3–v0.4.6+ compatibility & DLL mod auto-sync.)
 
-Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
+Full-featured deterministic ([b]Lockstep[/b]) co-op mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), [b]"One State (2–10 Players)"[/b] & [b]"Two States on One Map"[/b], [b]automatic Steam Workshop & DLL mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
 [h2]🔥 Key Features:[/h2]
 [list]
-[*] [b]Native In-Game Menus & Soviet Waiting Lobby:[/b]
-  The [b]"CO-OP"[/b] menu is built directly into the main menu and the left-side [b]"☭ -> Co-op"[/b] system tab. While waiting for a partner to join or reconnect, the [b]"GOSPLAN USSR — CO-OP HEADQUARTERS"[/b] lobby safely holds the game on pause until both players reach 100% sync, with a [b]"Map Inspect [Tab]"[/b] mode to freely look around. Singleplayer remains 100% isolated and untouched.
+[*] [b]Native In-Game Menus, Multi-Slot Lobby & Sidebar:[/b]
+  The [b]"CO-OP"[/b] menu is built directly into the main menu and the left-side [b]"☭ -> Co-op"[/b] system tab (player selector with ping/RTT, jump camera, hide pings, and kick controls). While waiting in the [b]"GOSPLAN USSR — CO-OP HEADQUARTERS"[/b] lobby, up to 10 players sync mods/DLCs and save deltas in parallel with a [b]"Map Inspect [Tab]"[/b] mode. Singleplayer remains 100% isolated and untouched.
 [*] [b]Two Co-op Game Modes:[/b]
-  1. [b]One State (Shared Republic)[/b] — classic co-op where both players share one treasury and build a single republic together.
-  2. [b]Two States on One Map (Western SSR & Eastern SSR)[/b] — splits the map into Western/NW SSR (Host) and Eastern/SE SSR (Client) along a Center ([i]X = 0[/i]) or Diagonal ([i]SW -> NE, X = Z[/i]) border with a configurable [b]Shared Border Zone[/b] ([i]150 / 250 / 500 / 1000 m[/i]) and native minimap territory overlay to connect roads, railways, power lines, and pipes:
-     • [b]Separate Treasuries & Banking:[/b] independent RUB/USD balances (100% starting capital each or 50/50 split), instant wire transfers ([b]50,000 RUB / $[/b]), separate bank loans, inflation, and persistent economy ledgers ([i]EconStateBlob[/i]).
+  1. [b]One State (2–10 Players)[/b] — shared republic & treasury for big co-op sessions with Gosplan waiting lobby, mid-game hot-join & reconnect, Host-authoritative pause/speed control, and single-peer desync/drop isolation.
+  2. [b]Two States on One Map (2 Players: Western SSR & Eastern SSR)[/b] — splits the map into Western/NW SSR (Host) and Eastern/SE SSR (Client) along a Center ([i]X = 0[/i]) or Diagonal ([i]SW -> NE, X = Z[/i]) border with a configurable [b]Shared Border Zone[/b] ([i]150 / 250 / 500 / 1000 m[/i]) and native minimap territory overlay:
+     • [b]Separate Treasuries & Banking:[/b] independent RUB/USD balances (100% starting capital each or 50/50 split), wire transfers ([b]50,000 RUB / $[/b]), separate bank loans, inflation, and persistent economy ledgers ([i]EconStateBlob[/i]).
      • [b]Isolated Research, Space Race (dlc5), Economy & Citizens:[/b] independent university research trees, vehicle licenses, free-building limits, per-state orbits/launches/milestones/Mission Control & payouts, hostels, health/loyalty trackers, warehouses, auto-purchase sliders, and HUD stats show exclusively your own republic's data.
 [*] [b]Full Lockstep Sync & Smooth 60–144+ FPS Interpolation:[/b]
   • [b]Sub-tick Visual Interpolation:[/b] jitter-free movement for road vehicles, trains, coupled wagons, trailers, wheel rotation/steering, follow/cabin cameras, 3D selection outlines, and local full-FPS building animations.
-  • [b]Complete Gameplay Sync:[/b] mouse-wheel sliders, vehicle auto-replacement, factory production queues & ReplaceMachines, road/air waypoints, waste filters, distribution & technical service offices, construction offices, join-segments tool, and loyalty/upbringing sliders.
-  • [b]Saved 3D Cameras, Sound Isolation & Crash Reports:[/b] each player's exact 3D camera is saved in co-op saves and restored on resync; partner 2D UI clicks and distant notifications are isolated. Full speed support ([b]>[/b], [b]>>[/b], [b]>>>[/b]) and configurable auto crash/desync reporting in Settings.
+  • [b]Complete Gameplay Sync:[/b] mouse-wheel sliders, vehicle auto-replacement, factory production queues & ReplaceMachines, road/air waypoints, waste filters, distribution & technical service offices, construction offices, semaphores/road signs, join-segments tool, and loyalty/upbringing sliders.
+  • [b]10-Slot Saved 3D Cameras, Sound Isolation & Crash Reports:[/b] each player's exact 3D camera ([i]cam1..cam10[/i]) is saved in co-op saves and restored on resync/reconnect; partner 2D UI clicks and distant notifications are isolated. Full speed support ([b]>[/b], [b]>>[/b], [b]>>>[/b]) and configurable auto crash/desync reporting in Settings.
 [*] [b]Host-Authoritative Steam Workshop Mod Sync & DLC Guard:[/b]
-  • Choose [b]"Mods: Host Only (Auto)"[/b] or [b]"Mods: From Save Only"[/b]. Pre-save mod handshake automatically subscribes and downloads missing Workshop mods with a 1-click restart button; extra Client mods are safely hidden and unowned DLCs guarded.
+  • Choose [b]"Mods: Host Only (Auto)"[/b], [b]"Mods: From Save Only"[/b], or [b]"Vanilla"[/b]. Pre-save mod & DLC intersection handshake automatically subscribes and downloads missing Workshop mods with a 1-click restart button; extra Client mods are safely hidden and unowned DLCs guarded.
 [*] [b]Dedicated Co-op Save Bank & Deterministic Autosaves:[/b]
-  • Co-op saves live in [i]save_coop[/i] (separate from [i]save_sp[/i]) with UTF-8/ZIP64 transfer support for full save subfolders, plus deterministic 10-minute co-op autosaves ([i]coop_autosave[/i] / [i]coop_client_backup[/i]).
-  • Team tools: real-time 3D partner cursor, minimap overlay, camera jump ([b]F6[/b]), 3D border toggle ([b]F7[/b]), and 20-second 3D map pings ([b]Alt + LMB[/b]).
+  • Co-op saves live in [i]save_coop[/i] (separate from [i]save_sp[/i]) with delta-ZIP64 transfer support, plus deterministic 10-minute co-op autosaves ([i]coop_autosave[/i] / [i]coop_client_backup[/i]).
+  • Team tools: real-time 10-color 3D partner cursors, minimap overlay, camera cycling ([b]F6[/b]), 3D border toggle ([b]F7[/b]), and 20-second 3D map pings ([b]Alt + LMB[/b]).
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.33[/b].
+[b]Important:[/b] All players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.34[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
-1. Subscribe to this mod on Steam Workshop (both players).
+1. Subscribe to this mod on Steam Workshop (all players).
 2. Open the Workshop mod folder: [i]Steam\steamapps\workshop\content\784150\3823543010\[/i] and run [b]START-COOP.bat[/b] [b]once[/b] (it automatically copies the [i]dinput8.dll[/i] proxy loader and menu icons into your [i]SovietRepublic\[/i] game directory next to [i]SOVIET64.exe[/i]).
-3. [b]Done![/b] From now on, simply launch the game normally via the [b]"Play"[/b] button in Steam (select the standard 64-bit version). All future Workshop updates will load automatically!
+3. [b]Done![/b] Simply launch the game via [b]"Play"[/b] in Steam (select the standard 64-bit version). All future Workshop updates load automatically!
 
 [b]Method 2 — Friend Pack Archive (RepublicMP_Friend_Pack.zip / Manual Install):[/b]
-1. Extract the archive into your [i]SovietRepublic\[/i] game folder (where [i]SOVIET64.exe[/i] is located) or run [b]START-COOP.bat[/b] from the extracted folder.
+1. Extract the archive into your [i]SovietRepublic\[/i] game folder (next to [i]SOVIET64.exe[/i]) or run [b]START-COOP.bat[/b] from the extracted folder.
 2. Launch the game via Steam or [i]SOVIET64.exe[/i].
 
 [b]How to Start a Co-op Session:[/b]
-• [b]HOST:[/b] In the main menu, click [b]"CO-OP" -> "Host Server"[/b]. Optionally adjust [b]"Co-op Settings"[/b] ([i]1 or 2 States[/i], [i]Treasury 100% / 50-50[/i], [i]Border Orientation & Width[/i], [i]Map Borders[/i], [i]Mod Sync Mode[/i]), then select [b]"Continue Co-op"[/b], [b]"Co-op Saves"[/b], [b]"Import Singleplayer"[/b], or [b]"New Custom Game"[/b]. Your local/VPN IP addresses and a [b]Copy IP[/b] button appear in the lobby & sidebar.
-• [b]CLIENT (Player 2):[/b] Wait until the Host loads the map (and enters the Co-op Waiting Lobby), open [b]"CO-OP" -> "Join Server"[/b], and click the auto-discovered [b]LAN / Radmin VPN / Hamachi / ZeroTier[/b] server or [b]"Host: <Friend's Name>"[/b] in the Steam friends list (works even offline without Steam running; pasting IP / [i]steam:<SteamID64>[/i] also works).
+• [b]HOST:[/b] In the main menu, click [b]"CO-OP" -> "Host Server"[/b]. Optionally adjust [b]"Co-op Settings"[/b] ([i]1 State 2–10 Players[/i] or [i]2 States[/i], [i]Hot-Join ON/OFF[/i], [i]Border Orientation & Width[/i], [i]Mod Sync Mode[/i]), then select [b]"Continue Co-op"[/b], [b]"Co-op Saves"[/b], [b]"Import Singleplayer"[/b], or [b]"New Custom Game"[/b]. Click [i]"Start Game"[/i] in the Gosplan waiting lobby once ready.
+• [b]CLIENTS:[/b] Open [b]"CO-OP" -> "Join Server"[/b] and click the auto-discovered [b]LAN / Radmin VPN / Hamachi / ZeroTier[/b] server or [b]"Host: <Friend> [X/N]"[/b] in Steam friends (works Steam-free too; pasting IP / [i]steam:<SteamID64>[/i] also works).
 
 [h2]📜 License & Open Source Code (GNU GPL v3.0):[/h2]
 • [b]License:[/b] GNU General Public License v3.0 ([b]GPL-3.0-only[/b], included in [i]LICENSE[/i]).
 • [b]Source Code (Corresponding Source):[/b] https://github.com/WinLen/SovietRepublic-MP
-• [b]Notice (GPL v3 Sec. 4–6):[/b] Modified and extended fork (Oct–Nov 2026 by WinLen: Two States mode, Gosplan native UI, Workshop mod sync, 60–144+ FPS interpolation, dinput8 proxy). Built on open-source GPL-3.0 components: TesmioLoader (MaxLegend), RepublicLAN research (SoylentGreed), and upstream RepublicMP (0.5.4).
+• [b]Notice (GPL v3 Sec. 4–6):[/b] Modified and extended fork (2026 by WinLen: 10-player One State & Hot-Join, Two States mode, Gosplan native UI, Workshop & DLL mod sync, 60–144+ FPS interpolation, dinput8 proxy). Built on open-source GPL-3.0 components: TesmioLoader (MaxLegend), RepublicLAN research (SoylentGreed), and upstream RepublicMP (0.5.4).

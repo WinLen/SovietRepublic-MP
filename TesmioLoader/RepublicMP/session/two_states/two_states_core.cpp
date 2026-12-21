@@ -29,6 +29,7 @@ float g_borderHalfWidth = 250.0f; // [-250m .. +250m] = 500m shared border zone
 int g_borderOrientation = COOP_BORDER_VERTICAL;
 bool g_menuBorderOrientOverride = false;
 bool g_menuBorderWidthOverride = false;
+bool g_menuMaxPlayersOverride = false;
 bool g_fullStartingCapital = true;
 volatile bool g_expandBorders = false; // default: standard 20x20 km map with borders (16x16 km playable zone)
 
@@ -865,6 +866,11 @@ void TwoStates_NotePreloadBorderSettingEdited(bool editedOrient, bool editedWidt
     if (editedWidth)  g_menuBorderWidthOverride = true;
 }
 
+void TwoStates_NotePreloadMaxPlayersEdited()
+{
+    g_menuMaxPlayersOverride = true;
+}
+
 void TwoStates_SetFullStartingCapital(bool full)
 {
     g_fullStartingCapital = full;
@@ -1177,6 +1183,7 @@ void TwoStates_OnSessionEnded()
     g_netTradeUsd[0] = g_netTradeUsd[1] = 0.0;
     g_menuBorderOrientOverride = false;
     g_menuBorderWidthOverride = false;
+    g_menuMaxPlayersOverride = false;
 
     TwoStates_MountSaveBank(false);
     TwoStates_CancelPendingSessionHooksInstall();

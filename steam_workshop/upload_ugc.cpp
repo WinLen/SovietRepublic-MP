@@ -547,7 +547,7 @@ int main(int argc, char** argv)
                 "RepublicMP v" REPUBLICMP_VERSION " - Co-op Multiplayer (Friends-Only).\n"
                 "- Lockstep + 1-click Steam P2P\n"
                 "- Full LAN auto-discovery (Radmin VPN / Hamachi / ZeroTier) & Steam-free offline mode\n"
-                "- One State / Two States on One Map\n"
+                "- One State (up to 10 players + Mid-Game Hot-Join) / Two States on One Map\n"
                 "- Automatic Steam Workshop & DLL Mod Sync (RPMPMOD4) & DLC Guard";
         } else {
             titleToSet = "RepublicMP v" REPUBLICMP_VERSION " - Кооператив мультиплеер 1 или 2 государства на одной карте";
@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Camera-independent road/rail ViewListScope during terrain & tree brush replays, deferred step-frame quick-tap target preservation, and post-WM_DESTROY render bypass / shutdown fault guard on exit.",
+                "v%s (Protocol %d) - Up to 10 players in One-State co-op: 10-slot Gosplan waiting lobby, mid-game hot-join & reconnect (T_join barrier), host-only pause/speed control, single-peer desync isolation, and 9-peer colored 3D cursors, pings & camera cycling.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

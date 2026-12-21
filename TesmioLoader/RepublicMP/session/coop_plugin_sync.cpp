@@ -792,13 +792,15 @@ static bool ResolvePluginSenderRoleAndState(int senderPlayerId, int stateOwner,
                                             int32_t* outRole, int32_t* outStateIdx)
 {
     const bool twoStates = TwoStates_IsActive();
-    if (senderPlayerId <= 0 && stateOwner < 1) {
+    if (senderPlayerId <= 0) {
         if (hdrRole < 0 || hdrRole >= LOCKSTEP_MAX_PLAYERS ||
             (hdrStateIdx != 0 && hdrStateIdx != 1)) {
             return false;
         }
         *outRole = hdrRole;
-        *outStateIdx = twoStates ? hdrStateIdx : 0;
+        *outStateIdx = twoStates
+            ? ((stateOwner >= 1) ? ((stateOwner == 2) ? 1 : 0) : hdrStateIdx)
+            : 0;
         return true;
     }
     if (senderPlayerId < 0 || senderPlayerId > LOCKSTEP_MAX_PLAYERS) {
