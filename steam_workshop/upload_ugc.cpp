@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed ~3-minute One-State (Mode=0) citizens/bld-storage desyncs (deterministic citizen shift speed +0x670, isolated 3D mesh placement RNG, Host BuildMode/autoSearchOffices parity), fixed C3D_FOREST shadow UAF crash on multi-million-tree saves, and preserved KIND_STOP +0x190 node pointers in CargoSettings.",
+                "v%s (Protocol %d) - Fixed rail semaphores, road signs & vehicle lookups on mod-heavy (4096+ entries) servers (caps raised to 65536), consolidated 14B segment construction site off-camera visibility patch (0x1562A3) & WORLD_CONSTRUCTIONS_OFFSET post-load reset in sim_patches, and added damped interior rail-spline lead-vehicle soft-sync convergence (+0x7A0/+0x7A4) with 180-tick vehPos-only throttle.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

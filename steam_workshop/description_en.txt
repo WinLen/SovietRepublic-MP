@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.30 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.31 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.30 (Protocol 72):[/b] Fixed ~3-minute One-State (Mode=0) `citizens bld-storage` desyncs (deterministic `[cit+0x670]` work-shift speed multiplier, isolated RNG for 3D citizen mesh placement, Host `BuildMode`/`autoSearchOffices` post-load & resync parity), fixed `C3D_FOREST` high-model/shadow UAF crash (`C3DDLL64.dll+0x612B3`) on multi-million-tree saves, and preserved `CargoSettings` `KIND_STOP` `+0x190` node pointers (includes all v1.8.28–v1.8.29 TesmioLoader v0.3.3–v0.4.6+ compatibility, Step 7 upgrade, co-op trees, Client achievements & DLL mod auto-sync).
+[b]What's new in v1.8.31 (Protocol 72):[/b] Fixed rail semaphores, road signs, hover/brush tools & vehicle lookups failing on mod-heavy (`4,096+` entries) servers (caps raised to `65,536` + `[6]/[7]` rail signal pick-slot diagnostics), consolidated the 14-byte segment construction wrapper off-camera visibility patch (`0x1562A3`) & post-load `WORLD_CONSTRUCTIONS_OFFSET` reset in `sim_patches`, and added damped interior rail-spline lead-vehicle soft-sync convergence (`+0x7A0`/`+0x7A4`) with 180-tick `vehPos`-only sweep throttling (includes all v1.8.28–v1.8.30 Mode=0 shift-speed/BuildMode parity, C3D_FOREST shadow UAF fix, TesmioLoader v0.3.3–v0.4.6+ compatibility & DLL mod auto-sync).
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), the [b]"Two States on One Map"[/b] mode, [b]automatic Steam Workshop mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op multiplayer mod featuring [b
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.30[/b].
+[b]Important:[/b] Both players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.31[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (both players).
