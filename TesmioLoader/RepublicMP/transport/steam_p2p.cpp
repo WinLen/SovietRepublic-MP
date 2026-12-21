@@ -202,12 +202,12 @@ static RawSteamCallback s_cbRichPresenceJoin = {};
 
 static INIT_ONCE s_lockOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION s_lock;
-static CONDITION_VARIABLE s_dataCv = CONDITION_VARIABLE_INIT;
 static char s_pendingJoinTarget[64] = "";
 static int s_highResTimerActive = 0;
 
 static bool ScanActiveSlotsLocked(bool* outLegacy = nullptr, bool* outNonBulkGns = nullptr);
 static void ClearAllSlotBulkModesLocked();
+static void WakeAllSlotsLocked();
 static void ShutdownGnsLocked(bool clearRemoteCallback);
 static void InitGnsLocked(HSteamUser hUser);
 static void OnGnsConnectionStatusChanged(steam_gns::SteamNetConnectionStatusChangedCallback_t* pInfo);
@@ -286,7 +286,7 @@ static void ResetSteamBindingsLocked()
     pISteamNetworking_GetP2PSessionState = nullptr;
     pISteamNetworking_AllowP2PPacketRelay = nullptr;
 
-    WakeAllConditionVariable(&s_dataCv);
+    WakeAllSlotsLocked();
 }
 
 struct SteamSocketSlot;
@@ -299,7 +299,6 @@ static void EnsureLock()
 {
     InitOnceExecuteOnce(&s_lockOnce, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
         InitializeCriticalSection(&s_lock);
-        InitializeConditionVariable(&s_dataCv);
         return TRUE;
     }, nullptr, nullptr);
 }
@@ -400,7 +399,7 @@ void SteamP2P_UnregisterCallbacks()
         ShutdownGnsLocked(s_hSteamDll != nullptr && hSteam == s_hSteamDll);
     }
     ReleaseHighResTimerLocked();
-    WakeAllConditionVariable(&s_dataCv);
+    WakeAllSlotsLocked();
     LeaveCriticalSection(&s_lock);
     if (unregistered) {
         Logf("republicmp  STEAM_P2P: unmounted callbacks 1202, 1203, 337");
@@ -416,7 +415,7 @@ static void SteamP2P_Shutdown()
     ShutdownGnsLocked(false);
     ClearAllSlotBulkModesLocked();
     ReleaseHighResTimerLocked();
-    WakeAllConditionVariable(&s_dataCv);
+    WakeAllSlotsLocked();
     LeaveCriticalSection(&s_lock);
 }
 
@@ -749,11 +748,17 @@ const char* SteamP2P_GetLocalPersonaName()
 static volatile bool s_isHostingOpen = false;
 static volatile bool s_hostProbeDirty = false;
 static volatile bool s_hostingPresenceDirty = false;
+static uint8_t s_hostingCurPlayers = 1;
+static uint8_t s_hostingMaxPlayers = 2;
+static uint8_t s_hostingTwoStatesMode = 0;
 
 struct FriendHostProbe {
     uint64_t steamId;
     bool hasPong;
     bool isOpen;
+    bool hasPongPlayers;
+    uint8_t pongCurPlayers;
+    uint8_t pongMaxPlayers;
     bool probedUs;
     ULONGLONG lastPingSentTick;
     ULONGLONG lastPongRecvTick;
@@ -829,6 +834,55 @@ bool SteamP2P_ResolveFriendHostingState(bool rpHosting, bool hasPong, bool pongI
         return true;
     }
     return false;
+}
+
+static bool ParseRichPresencePlayers(const char* s, uint8_t* outCur, uint8_t* outMax)
+{
+    if (!s || !s[0]) return false;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s < '0' || *s > '9') return false;
+    unsigned cur = 0;
+    while (*s >= '0' && *s <= '9') {
+        cur = cur * 10u + static_cast<unsigned>(*s - '0');
+        if (cur > 255u) return false;
+        ++s;
+    }
+    if (*s != '/') return false;
+    ++s;
+    if (*s < '1' || *s > '9') return false;
+    unsigned maxP = 0;
+    while (*s >= '0' && *s <= '9') {
+        maxP = maxP * 10u + static_cast<unsigned>(*s - '0');
+        if (maxP > 255u) return false;
+        ++s;
+    }
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s != '\0' || maxP == 0u) return false;
+    if (outCur) *outCur = static_cast<uint8_t>(cur);
+    if (outMax) *outMax = static_cast<uint8_t>(maxP);
+    return true;
+}
+
+static void PopulateFriendHostingMetadataLocked(uint64_t fid, const FriendHostProbe* fp,
+                                                ULONGLONG now, SteamFriendEntry* outEntry)
+{
+    if (!outEntry || !s_pSteamFriends || !pISteamFriends_GetFriendRichPresence) return;
+    const char* rpMode = pISteamFriends_GetFriendRichPresence(s_pSteamFriends, fid, "republicmp_mode");
+    if (rpMode && strcmp(rpMode, "1") == 0) {
+        outEntry->twoStatesMode = 1u;
+    }
+    const char* rpPlayers = pISteamFriends_GetFriendRichPresence(s_pSteamFriends, fid, "republicmp_players");
+    uint8_t rpCur = 0;
+    uint8_t rpMax = 0;
+    if (ParseRichPresencePlayers(rpPlayers, &rpCur, &rpMax)) {
+        outEntry->curPlayers = rpCur;
+        outEntry->maxPlayers = rpMax;
+    }
+    if (fp && fp->hasPong && fp->hasPongPlayers && fp->pongMaxPlayers > 0 &&
+        now >= fp->lastPongRecvTick && (now - fp->lastPongRecvTick) <= 8000ULL) {
+        outEntry->curPlayers = fp->pongCurPlayers;
+        outEntry->maxPlayers = fp->pongMaxPlayers;
+    }
 }
 
 static bool IsFriendInSovietRepublicLocked(uint64_t steamId)
@@ -914,6 +968,7 @@ void SteamP2P_GetOnlineFriends(std::vector<SteamFriendEntry>& outFriends)
             _snprintf_s(entry.connectString, sizeof(entry.connectString), _TRUNCATE,
                         "+connect_steam %llu", (unsigned long long)fid);
         }
+        PopulateFriendHostingMetadataLocked(fid, fp, now, &entry);
         outFriends.push_back(entry);
     }
 
@@ -960,14 +1015,29 @@ static void SyncHostingPresenceLocked(bool hosting)
         uint64_t myId = pISteamUser_GetSteamID(s_pSteamUser);
         char connectCmd[64] = {};
         _snprintf_s(connectCmd, sizeof(connectCmd), _TRUNCATE, "+connect_steam %llu", (unsigned long long)myId);
+        char playersStr[16] = {};
+        _snprintf_s(playersStr, sizeof(playersStr), _TRUNCATE, "%u/%u",
+                    static_cast<unsigned>(s_hostingCurPlayers),
+                    static_cast<unsigned>(s_hostingMaxPlayers));
+        char statusStr[64] = {};
+        _snprintf_s(statusStr, sizeof(statusStr), _TRUNCATE, "RepublicMP Co-op (%u/%u)",
+                    static_cast<unsigned>(s_hostingCurPlayers),
+                    static_cast<unsigned>(s_hostingMaxPlayers));
+        const char* modeStr = (s_hostingTwoStatesMode != 0) ? "1" : "0";
         pISteamFriends_SetRichPresence(s_pSteamFriends, "connect", connectCmd);
         pISteamFriends_SetRichPresence(s_pSteamFriends, "republicmp_hosting", "1");
-        pISteamFriends_SetRichPresence(s_pSteamFriends, "status", "RepublicMP Co-op (Open)");
+        pISteamFriends_SetRichPresence(s_pSteamFriends, "republicmp_players", playersStr);
+        pISteamFriends_SetRichPresence(s_pSteamFriends, "republicmp_mode", modeStr);
+        pISteamFriends_SetRichPresence(s_pSteamFriends, "status", statusStr);
     } else {
         pISteamFriends_ClearRichPresence(s_pSteamFriends);
     }
 
-    const uint8_t openByte = hosting ? 1u : 0u;
+    const uint8_t pongPayload[3] = {
+        hosting ? 1u : 0u,
+        s_hostingCurPlayers,
+        s_hostingMaxPlayers
+    };
     const ULONGLONG now = GetTickCount64();
     for (const auto& fp : s_hostProbes) {
         if (!fp.probedUs || fp.steamId == 0) continue;
@@ -975,20 +1045,30 @@ static void SyncHostingPresenceLocked(bool hosting)
         if (fp.lastFailTick != 0 && (now - fp.lastFailTick) < 60000ULL) continue;
         if (!IsFriendInSovietRepublicLocked(fp.steamId)) continue;
         pISteamNetworking_AcceptP2PSessionWithUser(s_pSteamNetworking, fp.steamId);
-        SendUnreliableFrameLocked(fp.steamId, 5555, 6 /* P2P_FRAME_HOST_PONG */, 0, &openByte, 1);
+        SendUnreliableFrameLocked(fp.steamId, 5555, 6 /* P2P_FRAME_HOST_PONG */, 0,
+                                  pongPayload, sizeof(pongPayload));
         if (!IsSteamP2PReadyLocked()) break;
     }
 }
 
-void SteamP2P_SetHostingPresence(bool hosting)
+void SteamP2P_SetHostingPresence(bool hosting, uint8_t curPlayers, uint8_t maxPlayers, uint8_t twoStatesMode)
 {
-    s_isHostingOpen = hosting;
-    s_hostingPresenceDirty = true;
-    if (!SteamP2P_IsAvailable()) return;
+    const uint8_t normMode = (twoStatesMode != 0) ? 1u : 0u;
+    const uint8_t normMax = (maxPlayers > 0) ? maxPlayers : (normMode ? 2u : 10u);
+    const uint8_t normCur = (curPlayers > 0) ? std::min<uint8_t>(curPlayers, normMax) : 1u;
     EnsureLock();
     EnterCriticalSection(&s_lock);
+    s_isHostingOpen = hosting;
+    s_hostingCurPlayers = normCur;
+    s_hostingMaxPlayers = normMax;
+    s_hostingTwoStatesMode = normMode;
+    s_hostingPresenceDirty = true;
+    LeaveCriticalSection(&s_lock);
+
+    if (!SteamP2P_IsAvailable()) return;
+    EnterCriticalSection(&s_lock);
     if (VerifyActiveSteamModuleLocked() && IsSteamP2PReadyLocked()) {
-        SyncHostingPresenceLocked(hosting);
+        SyncHostingPresenceLocked(s_isHostingOpen);
     }
     LeaveCriticalSection(&s_lock);
 }
@@ -1056,7 +1136,7 @@ uint64_t SteamP2P_ParseTargetSteamId(const char* target)
 
 #define STEAM_SOCKET_TAG                0x53544D0000000000ULL
 #define STEAM_SOCKET_MASK               0xFFFFFF0000000000ULL
-#define MAX_STEAM_SOCKETS               32
+#define MAX_STEAM_SOCKETS               64
 #define P2P_FRAME_MAGIC                 0x504D5052U // 'RPMP'
 #define P2P_MAX_CHUNK                   16384U      // 16 KB chunks for legacy ISteamNetworking005 (~14 MTU fragments)
 #define P2P_SEND_QUEUE_CAP              (256 * 1024)       // 256 KB cap for legacy low-latency channels
@@ -1092,7 +1172,7 @@ struct PendingSyn {
     ULONGLONG receivedTick;
 };
 
-static constexpr size_t kMaxPendingSyns = 32;
+static constexpr size_t kMaxPendingSyns = 64;
 static constexpr size_t kMaxSlotRecvBufBytes = 16u * 1024u * 1024u;
 static constexpr size_t kRingInitialCap = 4096u;
 static constexpr int kMaxPumpFramesPerCall = 64;
@@ -1239,6 +1319,7 @@ struct SteamSocketSlot {
     bool lowLatency;
     bool isGns;
     bool gnsUsingRelay;
+    bool cvInitialized;
     uint32_t gen;
     uint64_t remoteSteamId;
     unsigned short port;
@@ -1249,6 +1330,7 @@ struct SteamSocketSlot {
     char gnsEndDebug[128];
     DWORD ioTimeoutMs;
     ULONGLONG lastActivityTick;
+    CONDITION_VARIABLE slotCv;
     SteamBulkStats bulkStats;
     ByteRingBuffer recvBuf;
 };
@@ -1271,9 +1353,42 @@ static SteamSocketSlot s_slots[MAX_STEAM_SOCKETS] = {};
 static std::deque<PendingSyn> s_pendingSyns;
 static std::vector<GnsListenEntry> s_gnsListenSockets;
 static std::deque<PendingGnsConn> s_pendingGnsConns;
-static std::vector<uint8_t> s_sendScratch;
-static std::vector<uint8_t> s_recvScratch;
 static const int s_activeChannels[] = { 5555, SAVE_SYNC_PORT, LOCKSTEP_PORT };
+
+static std::vector<uint8_t>& GetTlsSendScratch()
+{
+    static thread_local std::vector<uint8_t> t_sendScratch;
+    return t_sendScratch;
+}
+
+static std::vector<uint8_t>& GetTlsRecvScratch()
+{
+    static thread_local std::vector<uint8_t> t_recvScratch;
+    return t_recvScratch;
+}
+
+static void EnsureSlotCvLocked(SteamSocketSlot& slot)
+{
+    if (!slot.cvInitialized) {
+        InitializeConditionVariable(&slot.slotCv);
+        slot.cvInitialized = true;
+    }
+}
+
+static void WakeSlotLocked(SteamSocketSlot& slot)
+{
+    EnsureSlotCvLocked(slot);
+    WakeAllConditionVariable(&slot.slotCv);
+}
+
+static void WakeAllSlotsLocked()
+{
+    for (int i = 0; i < MAX_STEAM_SOCKETS; ++i) {
+        if (s_slots[i].cvInitialized) {
+            WakeAllConditionVariable(&s_slots[i].slotCv);
+        }
+    }
+}
 
 bool SteamP2P_IsSteamSocket(SOCKET s)
 {
@@ -1413,6 +1528,7 @@ static void ShutdownGnsLocked(bool clearRemoteCallback)
             }
             s_slots[i].gnsConn = steam_gns::kInvalidConnection;
             s_slots[i].remoteFin = true;
+            WakeSlotLocked(s_slots[i]);
         }
     }
     s_gnsAvailable = false;
@@ -1437,12 +1553,31 @@ static void EnsureGnsListenSocketLocked(unsigned short port)
             return;
         }
     }
-    if (s_gnsListenSockets.size() >= 8u) return;
+    if (s_gnsListenSockets.size() >= 16u) return;
     const steam_gns::HSteamListenSocket ls =
         steam_gns::Sockets_CreateListenSocketP2P(s_pSteamNetSockets, static_cast<int>(port), 0, nullptr);
     if (ls != steam_gns::kInvalidListenSocket) {
         s_gnsListenSockets.push_back({ port, ls });
     }
+}
+
+void SteamP2P_CloseListenSocket(unsigned short port)
+{
+    if (port == 0) return;
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    const bool gnsReady = IsGnsReadyLocked();
+    for (auto it = s_gnsListenSockets.begin(); it != s_gnsListenSockets.end(); ) {
+        if (it->port == port) {
+            if (gnsReady && it->listenSock != steam_gns::kInvalidListenSocket) {
+                steam_gns::Sockets_CloseListenSocket(s_pSteamNetSockets, it->listenSock);
+            }
+            it = s_gnsListenSockets.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    LeaveCriticalSection(&s_lock);
 }
 
 static void PruneStalePendingGnsConnsLocked(ULONGLONG now, unsigned short portFilter)
@@ -1496,7 +1631,7 @@ static void MarkGnsConnectedLocked(steam_gns::HSteamNetConnection hConn, bool re
             sl.gnsUsingRelay = relayed;
             sl.lastActivityTick = now;
             if (sl.bulkMode && relayed) sl.bulkStats.usingRelay = true;
-            WakeAllConditionVariable(&s_dataCv);
+            WakeSlotLocked(sl);
             return;
         }
     }
@@ -1527,7 +1662,7 @@ static void MarkGnsClosedLocked(steam_gns::HSteamNetConnection hConn, int32_t ne
                 steam_gns::Sockets_CloseConnection(s_pSteamNetSockets, hConn, 0, nullptr, false);
             }
             sl.gnsConn = steam_gns::kInvalidConnection;
-            WakeAllConditionVariable(&s_dataCv);
+            WakeSlotLocked(sl);
             return;
         }
     }
@@ -1618,7 +1753,7 @@ static void DrainGnsSlotMessagesLocked(SteamSocketSlot& slot)
         if (batches >= kMaxBatchesPerPump) ++slot.bulkStats.pumpCapHits;
     }
     if (anyReceived || slot.remoteFin) {
-        WakeAllConditionVariable(&s_dataCv);
+        WakeSlotLocked(slot);
     }
 }
 
@@ -1770,6 +1905,7 @@ static int AllocateSteamSlotLocked(uint64_t remoteSteamId, unsigned short port,
             slot.connId = connId;
             slot.ioTimeoutMs = ioTimeoutMs;
             slot.lastActivityTick = GetTickCount64();
+            EnsureSlotCvLocked(slot);
             if (releaseRecvBuf) {
                 slot.recvBuf.Release();
             } else {
@@ -1782,24 +1918,25 @@ static int AllocateSteamSlotLocked(uint64_t remoteSteamId, unsigned short port,
     return -1;
 }
 
-static bool BuildFrameIntoSendScratchLocked(unsigned short port, uint8_t type,
-                                            uint32_t connId, const void* payload,
-                                            uint32_t payloadLen, size_t* outTotalLen)
+static bool BuildFrameIntoTlsSendScratch(unsigned short port, uint8_t type,
+                                         uint32_t connId, const void* payload,
+                                         uint32_t payloadLen, size_t* outTotalLen)
 {
     const size_t totalLen = sizeof(P2PFrameHeader) + static_cast<size_t>(payloadLen);
     if (totalLen > static_cast<size_t>(UINT32_MAX)) return false;
     if (payloadLen > 0 && !payload) return false;
-    if (s_sendScratch.size() < totalLen) {
-        s_sendScratch.resize(totalLen);
+    std::vector<uint8_t>& sendScratch = GetTlsSendScratch();
+    if (sendScratch.size() < totalLen) {
+        sendScratch.resize(totalLen);
     }
-    P2PFrameHeader* hdr = reinterpret_cast<P2PFrameHeader*>(s_sendScratch.data());
+    P2PFrameHeader* hdr = reinterpret_cast<P2PFrameHeader*>(sendScratch.data());
     hdr->magic = P2P_FRAME_MAGIC;
     hdr->type = type;
     hdr->port = port;
     hdr->connId = connId;
     hdr->payloadLen = payloadLen;
     if (payloadLen > 0) {
-        memcpy(s_sendScratch.data() + sizeof(P2PFrameHeader), payload, payloadLen);
+        memcpy(sendScratch.data() + sizeof(P2PFrameHeader), payload, payloadLen);
     }
     if (outTotalLen) *outTotalLen = totalLen;
     return true;
@@ -1813,13 +1950,13 @@ static bool SendFrameWithKindLocked(uint64_t remoteSteamId, unsigned short port,
         return false;
     }
     size_t totalLen = 0;
-    if (!BuildFrameIntoSendScratchLocked(port, type, connId, payload, payloadLen, &totalLen)) {
+    if (!BuildFrameIntoTlsSendScratch(port, type, connId, payload, payloadLen, &totalLen)) {
         return false;
     }
     return pISteamNetworking_SendP2PPacket(
         s_pSteamNetworking,
         remoteSteamId,
-        s_sendScratch.data(),
+        GetTlsSendScratch().data(),
         static_cast<uint32_t>(totalLen),
         sendType,
         static_cast<int>(port));
@@ -1909,52 +2046,58 @@ static void HandleSlotFrameLocked(uint64_t sender, const P2PFrameHeader* hdr,
             shouldWake = true;
         }
         if (shouldWake) {
-            WakeAllConditionVariable(&s_dataCv);
+            WakeSlotLocked(slot);
         }
         break;
     }
 }
 
-static uint8_t* AcquireRecvScratchLocked(uint32_t needed)
+static uint8_t* AcquireTlsRecvScratch(uint32_t needed)
 {
     if (needed == 0) return nullptr;
-    if (s_recvScratch.size() < needed) {
-        s_recvScratch.resize(needed);
+    std::vector<uint8_t>& recvScratch = GetTlsRecvScratch();
+    if (recvScratch.size() < needed) {
+        recvScratch.resize(needed);
     }
-    return s_recvScratch.data();
+    return recvScratch.data();
 }
 
-static bool DispatchDecodedFrameLocked(uint64_t sender, const uint8_t* buf, uint32_t readBytes, ULONGLONG now)
+static bool DispatchHeaderAndPayloadLocked(uint64_t sender, const P2PFrameHeader* hdr,
+                                           const uint8_t* payload, ULONGLONG now)
 {
-    if (!buf || readBytes < sizeof(P2PFrameHeader)) return true;
-    const P2PFrameHeader* hdr = reinterpret_cast<const P2PFrameHeader*>(buf);
-    if (hdr->magic != P2P_FRAME_MAGIC) return true;
-    if (static_cast<size_t>(sizeof(P2PFrameHeader)) + static_cast<size_t>(hdr->payloadLen) > static_cast<size_t>(readBytes)) {
-        return true;
-    }
-
-    const uint8_t* payload = buf + sizeof(P2PFrameHeader);
-
     if (hdr->type == P2P_FRAME_HOST_PING) {
         FriendHostProbe* fp = FindOrCreateHostProbeLocked(sender);
         if (fp) {
             fp->probedUs = true;
             fp->lastProbedUsTick = now;
         }
-        uint8_t openByte = s_isHostingOpen ? 1 : 0;
-        SendUnreliableFrameLocked(sender, hdr->port, P2P_FRAME_HOST_PONG, 0, &openByte, 1);
+        const uint8_t pongPayload[3] = {
+            s_isHostingOpen ? 1u : 0u,
+            s_hostingCurPlayers,
+            s_hostingMaxPlayers
+        };
+        SendUnreliableFrameLocked(sender, hdr->port, P2P_FRAME_HOST_PONG, 0,
+                                  pongPayload, sizeof(pongPayload));
         return s_available;
     }
 
     if (hdr->type == P2P_FRAME_HOST_PONG) {
-        bool isOpen = (hdr->payloadLen >= 1 && payload[0] != 0);
+        const bool isOpen = (hdr->payloadLen >= 1 && payload != nullptr && payload[0] != 0);
+        const bool hasPlayers = (hdr->payloadLen >= 3 && payload != nullptr);
+        const uint8_t curP = hasPlayers ? payload[1] : 0u;
+        const uint8_t maxP = hasPlayers ? payload[2] : 0u;
         FriendHostProbe* fp = FindOrCreateHostProbeLocked(sender);
         if (fp) {
-            if (!fp->hasPong || fp->isOpen != isOpen) {
+            if (!fp->hasPong || fp->isOpen != isOpen ||
+                fp->hasPongPlayers != hasPlayers ||
+                fp->pongCurPlayers != curP || fp->pongMaxPlayers != maxP) {
                 s_hostProbeDirty = true;
             }
             fp->hasPong = true;
             fp->isOpen = isOpen;
+            fp->hasPongPlayers = hasPlayers;
+            fp->pongCurPlayers = curP;
+            fp->pongMaxPlayers = maxP;
             fp->lastPongRecvTick = now;
         }
         return true;
@@ -1967,6 +2110,17 @@ static bool DispatchDecodedFrameLocked(uint64_t sender, const uint8_t* buf, uint
 
     HandleSlotFrameLocked(sender, hdr, payload, now);
     return true;
+}
+
+static bool DispatchDecodedFrameLocked(uint64_t sender, const uint8_t* buf, uint32_t readBytes, ULONGLONG now)
+{
+    if (!buf || readBytes < sizeof(P2PFrameHeader)) return true;
+    const P2PFrameHeader* hdr = reinterpret_cast<const P2PFrameHeader*>(buf);
+    if (hdr->magic != P2P_FRAME_MAGIC) return true;
+    if (static_cast<size_t>(sizeof(P2PFrameHeader)) + static_cast<size_t>(hdr->payloadLen) > static_cast<size_t>(readBytes)) {
+        return true;
+    }
+    return DispatchHeaderAndPayloadLocked(sender, hdr, buf + sizeof(P2PFrameHeader), now);
 }
 
 static bool ChannelHasBulkSlotLocked(int channel)
@@ -2033,7 +2187,7 @@ static void PumpChannelLocked(int channel)
         if (msgSize == 0 || msgSize > (1024u * 1024u)) {
             sawOversized = true;
             uint32_t discardCap = (msgSize == 0) ? 1u : std::min<uint32_t>(msgSize, kMaxDiscardScratchBytes);
-            uint8_t* discard = AcquireRecvScratchLocked(discardCap);
+            uint8_t* discard = AcquireTlsRecvScratch(discardCap);
             uint32_t readBytes = 0;
             uint64_t sender = 0;
             if (discard) {
@@ -2041,7 +2195,7 @@ static void PumpChannelLocked(int channel)
             }
             break;
         }
-        uint8_t* buf = AcquireRecvScratchLocked(msgSize);
+        uint8_t* buf = AcquireTlsRecvScratch(msgSize);
         if (!buf) break;
         uint32_t readBytes = 0;
         uint64_t sender = 0;
@@ -2183,25 +2337,33 @@ void SteamP2P_FrameTick()
     const bool hasNonBulkGns = gnsReady && hasNonBulkGnsSlot;
     static ULONGLONG s_lastGnsModeBgPumpTick = 0;
     const bool runBgPump = (s_lastGnsModeBgPumpTick == 0 || (now - s_lastGnsModeBgPumpTick) >= 100ULL);
+    if (runBgPump) {
+        s_lastGnsModeBgPumpTick = now;
+    }
     if (legacyReady) {
         if (hasLegacySock) {
             pSteamAPI_RunCallbacks();
             TickHostingPresenceSyncLocked(now, true);
             PumpAllLocked();
         } else if (runBgPump) {
-            s_lastGnsModeBgPumpTick = now;
             pSteamAPI_RunCallbacks();
             TickHostingPresenceSyncLocked(now, true);
             PumpChannelLocked(5555);
+            if (s_isHostingOpen) {
+                PumpChannelLocked(SAVE_SYNC_PORT);
+            }
         }
     }
     if (gnsReady) {
         if (hasNonBulkGns) {
             PumpNonBulkGnsLocked();
         } else if (runBgPump) {
-            s_lastGnsModeBgPumpTick = now;
             RunGnsCallbacksLocked();
         }
+    }
+    if (runBgPump) {
+        PruneStalePendingSynsLocked(now, 0);
+        PruneStalePendingGnsConnsLocked(now, 0);
     }
     LeaveCriticalSection(&s_lock);
 }
@@ -2327,9 +2489,10 @@ static void WaitSlotDataCvMs(SOCKET s, DWORD waitMs, bool stopIfConnected)
 {
     if (waitMs == 0) return;
     EnterCriticalSection(&s_lock);
-    const SteamSocketSlot* slot = ResolveSlotLocked(s);
+    SteamSocketSlot* slot = ResolveSlotLocked(s);
     if (slot && !slot->localClosed && !slot->remoteFin && (!stopIfConnected || !slot->connected)) {
-        SleepConditionVariableCS(&s_dataCv, &s_lock, waitMs);
+        EnsureSlotCvLocked(*slot);
+        SleepConditionVariableCS(&slot->slotCv, &s_lock, waitMs);
     }
     LeaveCriticalSection(&s_lock);
 }
@@ -2804,7 +2967,8 @@ static bool SendGnsExact(SOCKET s, const uint8_t* bytes, size_t size)
                 return false;
             }
             const ULONGLONG bpStart = GetTickCount64();
-            SleepConditionVariableCS(&s_dataCv, &s_lock, 2);
+            EnsureSlotCvLocked(*slot);
+            SleepConditionVariableCS(&slot->slotCv, &s_lock, 2);
             pendingBpMs += (GetTickCount64() - bpStart);
             LeaveCriticalSection(&s_lock);
         }
@@ -2908,7 +3072,8 @@ static bool SendLegacyExact(SOCKET s, const uint8_t* bytes, size_t size)
                 return false;
             }
             const ULONGLONG bpStart = GetTickCount64();
-            SleepConditionVariableCS(&s_dataCv, &s_lock, 2);
+            EnsureSlotCvLocked(*slot);
+            SleepConditionVariableCS(&slot->slotCv, &s_lock, 2);
             pendingBpMs += (GetTickCount64() - bpStart);
             LeaveCriticalSection(&s_lock);
         }
@@ -3102,7 +3267,8 @@ static int SteamP2P_RecvImpl(SOCKET s, void* data, size_t size, bool waitExact, 
         }
         const DWORD waitMs = ComputeAdaptivePollWaitMs(emptyPolls, slot->bulkMode, hasTransport, clampedMax);
         ++emptyPolls;
-        SleepConditionVariableCS(&s_dataCv, &s_lock, waitMs);
+        EnsureSlotCvLocked(*slot);
+        SleepConditionVariableCS(&slot->slotCv, &s_lock, waitMs);
         LeaveCriticalSection(&s_lock);
     }
     return static_cast<int>(received);
@@ -3175,7 +3341,8 @@ int SteamP2P_PollReadable(SOCKET s, DWORD timeoutMs, size_t minBytes)
         const bool hasTransport = slot->isGns || (s_available && s_pSteamNetworking != nullptr);
         const DWORD waitMs = ComputeAdaptivePollWaitMs(emptyPolls, slot->bulkMode, hasTransport, rem);
         ++emptyPolls;
-        SleepConditionVariableCS(&s_dataCv, &s_lock, waitMs);
+        EnsureSlotCvLocked(*slot);
+        SleepConditionVariableCS(&slot->slotCv, &s_lock, waitMs);
         LeaveCriticalSection(&s_lock);
     }
 }
@@ -3231,7 +3398,7 @@ void SteamP2P_ShutdownSocket(SOCKET s)
         slot->localClosed = true;
         TakeBulkSummaryLocked(*slot, &summary);
         SyncHighResTimerLocked();
-        WakeAllConditionVariable(&s_dataCv);
+        WakeSlotLocked(*slot);
     }
     LeaveCriticalSection(&s_lock);
     LogBulkSummary(summary);
@@ -3269,7 +3436,7 @@ void SteamP2P_CloseSocket(SOCKET s)
             pISteamNetworking_CloseP2PSessionWithUser(s_pSteamNetworking, remoteId);
         }
         SyncHighResTimerLocked();
-        WakeAllConditionVariable(&s_dataCv);
+        WakeSlotLocked(*slot);
     }
     LeaveCriticalSection(&s_lock);
     LogBulkSummary(summary);
@@ -3301,6 +3468,73 @@ void SteamP2P_GetPeerName(SOCKET s, char* out, size_t outSize)
     LeaveCriticalSection(&s_lock);
 }
 
+static bool QuerySlotPerfStatsLocked(const SteamSocketSlot& slot, bool* outConnected,
+                                     bool* outUsingRelay, int32_t* outQueuedBytes,
+                                     int32_t* outPingMs)
+{
+    if (!slot.inUse || slot.localClosed || slot.remoteFin) {
+        return false;
+    }
+    if (slot.isGns) {
+        if (slot.gnsConn == steam_gns::kInvalidConnection || !IsGnsReadyLocked()) {
+            return false;
+        }
+        bool connected = slot.connected;
+        bool relay = slot.gnsUsingRelay;
+        steam_gns::SteamNetConnectionInfo_t info = {};
+        if (steam_gns::Sockets_GetConnectionInfo(s_pSteamNetSockets, slot.gnsConn, &info)) {
+            connected = (info.m_eState == steam_gns::kConnState_Connected);
+            relay = IsGnsRelayedInfo(info);
+        }
+        int32_t queued = 0;
+        int32_t pingMs = -1;
+        steam_gns::SteamNetConnectionRealTimeStatus_t rt = {};
+        if (steam_gns::Sockets_GetConnectionRealTimeStatus(s_pSteamNetSockets, slot.gnsConn, &rt, 0, nullptr) == steam_gns::kEResultOK) {
+            queued = rt.m_cbPendingReliable;
+            pingMs = rt.m_nPing;
+            if (IsGnsConnDead(rt.m_eState)) {
+                connected = false;
+            }
+        }
+        if (outConnected) *outConnected = connected;
+        if (outUsingRelay) *outUsingRelay = relay;
+        if (outQueuedBytes) *outQueuedBytes = queued;
+        if (outPingMs) *outPingMs = pingMs;
+        return true;
+    }
+    if (slot.remoteSteamId == 0 || !VerifyActiveSteamModuleLocked() || !IsSteamP2PReadyLocked() ||
+        pISteamNetworking_GetP2PSessionState == nullptr) {
+        return false;
+    }
+    P2PSessionState_t state = {};
+    if (!pISteamNetworking_GetP2PSessionState(s_pSteamNetworking, slot.remoteSteamId, &state)) {
+        return false;
+    }
+    if (outConnected) *outConnected = (state.m_bConnectionActive != 0);
+    if (outUsingRelay) *outUsingRelay = (state.m_bUsingRelay != 0);
+    if (outQueuedBytes) *outQueuedBytes = state.m_nBytesQueuedForSend;
+    if (outPingMs) *outPingMs = -1;
+    return true;
+}
+
+bool SteamP2P_GetSocketPerfStats(SOCKET s, bool* outConnected, bool* outUsingRelay,
+                                 int32_t* outQueuedBytes, int32_t* outPingMs)
+{
+    if (outConnected) *outConnected = false;
+    if (outUsingRelay) *outUsingRelay = false;
+    if (outQueuedBytes) *outQueuedBytes = 0;
+    if (outPingMs) *outPingMs = -1;
+    if (!DecodeSteamSocket(s, nullptr, nullptr)) return false;
+
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    const SteamSocketSlot* slot = ResolveSlotLocked(s);
+    const bool ok = (slot != nullptr) &&
+        QuerySlotPerfStatsLocked(*slot, outConnected, outUsingRelay, outQueuedBytes, outPingMs);
+    LeaveCriticalSection(&s_lock);
+    return ok;
+}
+
 void SteamP2P_GetPerfStats(bool* outConnected, bool* outUsingRelay, int32_t* outQueuedBytes)
 {
     if (outConnected) *outConnected = false;
@@ -3317,24 +3551,7 @@ void SteamP2P_GetPerfStats(bool* outConnected, bool* outUsingRelay, int32_t* out
         if (slot.lowLatency || slot.port == static_cast<unsigned short>(LOCKSTEP_PORT)) break;
     }
     if (chosen != nullptr) {
-        if (chosen->isGns && chosen->gnsConn != steam_gns::kInvalidConnection && IsGnsReadyLocked()) {
-            steam_gns::SteamNetConnectionInfo_t info = {};
-            if (steam_gns::Sockets_GetConnectionInfo(s_pSteamNetSockets, chosen->gnsConn, &info)) {
-                if (outConnected) *outConnected = (info.m_eState == steam_gns::kConnState_Connected);
-                if (outUsingRelay) *outUsingRelay = IsGnsRelayedInfo(info);
-            }
-            steam_gns::SteamNetConnectionRealTimeStatus_t rt = {};
-            if (steam_gns::Sockets_GetConnectionRealTimeStatus(s_pSteamNetSockets, chosen->gnsConn, &rt, 0, nullptr) == steam_gns::kEResultOK) {
-                if (outQueuedBytes) *outQueuedBytes = rt.m_cbPendingReliable;
-            }
-        } else if (VerifyActiveSteamModuleLocked() && IsSteamP2PReadyLocked()) {
-            P2PSessionState_t state = {};
-            if (pISteamNetworking_GetP2PSessionState(s_pSteamNetworking, chosen->remoteSteamId, &state)) {
-                if (outConnected) *outConnected = (state.m_bConnectionActive != 0);
-                if (outUsingRelay) *outUsingRelay = (state.m_bUsingRelay != 0);
-                if (outQueuedBytes) *outQueuedBytes = state.m_nBytesQueuedForSend;
-            }
-        }
+        (void)QuerySlotPerfStatsLocked(*chosen, outConnected, outUsingRelay, outQueuedBytes, nullptr);
     }
     LeaveCriticalSection(&s_lock);
 }
@@ -3459,7 +3676,7 @@ void SteamP2P_InjectTestFrameForTest(uint64_t senderSteamId, uint8_t frameType,
     hdr.port = port;
     hdr.connId = connId;
     hdr.payloadLen = payloadLen;
-    HandleSlotFrameLocked(senderSteamId, &hdr, static_cast<const uint8_t*>(payload), GetTickCount64());
+    (void)DispatchHeaderAndPayloadLocked(senderSteamId, &hdr, static_cast<const uint8_t*>(payload), GetTickCount64());
     LeaveCriticalSection(&s_lock);
 }
 
@@ -3502,7 +3719,7 @@ bool SteamP2P_TestScratchAndDispatchForTest(SOCKET s, const void* payload, uint3
 
     if (oversizedMsgSize > 0) {
         const uint32_t discardCap = std::min<uint32_t>(oversizedMsgSize, kMaxDiscardScratchBytes);
-        uint8_t* discard = AcquireRecvScratchLocked(discardCap);
+        uint8_t* discard = AcquireTlsRecvScratch(discardCap);
         if (!discard) {
             LeaveCriticalSection(&s_lock);
             return false;
@@ -3511,23 +3728,25 @@ bool SteamP2P_TestScratchAndDispatchForTest(SOCKET s, const void* payload, uint3
     }
 
     size_t totalLen = 0;
-    if (!BuildFrameIntoSendScratchLocked(port, P2P_FRAME_DATA, connId, payload, payloadLen, &totalLen) ||
+    if (!BuildFrameIntoTlsSendScratch(port, P2P_FRAME_DATA, connId, payload, payloadLen, &totalLen) ||
         totalLen > static_cast<size_t>(UINT32_MAX)) {
         LeaveCriticalSection(&s_lock);
         return false;
     }
-    uint8_t* recvBufPtr = AcquireRecvScratchLocked(static_cast<uint32_t>(totalLen));
+    uint8_t* recvBufPtr = AcquireTlsRecvScratch(static_cast<uint32_t>(totalLen));
     if (!recvBufPtr) {
         LeaveCriticalSection(&s_lock);
         return false;
     }
-    memcpy(recvBufPtr, s_sendScratch.data(), totalLen);
+    std::vector<uint8_t>& sendScratch = GetTlsSendScratch();
+    std::vector<uint8_t>& recvScratch = GetTlsRecvScratch();
+    memcpy(recvBufPtr, sendScratch.data(), totalLen);
     DispatchDecodedFrameLocked(sender, recvBufPtr, static_cast<uint32_t>(totalLen), GetTickCount64());
 
-    if (outSendPtr) *outSendPtr = s_sendScratch.data();
-    if (outSendCap) *outSendCap = s_sendScratch.capacity();
-    if (outRecvPtr) *outRecvPtr = s_recvScratch.data();
-    if (outRecvCap) *outRecvCap = s_recvScratch.capacity();
+    if (outSendPtr) *outSendPtr = sendScratch.data();
+    if (outSendCap) *outSendCap = sendScratch.capacity();
+    if (outRecvPtr) *outRecvPtr = recvScratch.data();
+    if (outRecvCap) *outRecvCap = recvScratch.capacity();
     LeaveCriticalSection(&s_lock);
     return true;
 }

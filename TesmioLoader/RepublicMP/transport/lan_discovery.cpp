@@ -31,8 +31,12 @@
 
 namespace {
 
-static constexpr char kProbeMagic[8]    = { 'R', 'P', 'M', 'P', 'P', 'R', 'B', '1' };
-static constexpr char kAnnounceMagic[8] = { 'R', 'P', 'M', 'P', 'A', 'N', 'N', '1' };
+static constexpr char kProbeMagic[8]           = { 'R', 'P', 'M', 'P', 'P', 'R', 'B', '1' };
+static constexpr char kAnnounceMagic[8]        = { 'R', 'P', 'M', 'P', 'A', 'N', 'N', '2' };
+static constexpr char kLegacyAnnounceMagic1[8] = { 'R', 'P', 'M', 'P', 'A', 'N', 'N', '1' };
+static constexpr size_t kLegacyAnnounceV1Size  = 144u;
+static_assert(offsetof(LanAnnouncePacket, curPlayers) == kLegacyAnnounceV1Size,
+              "LanAnnouncePacket RPMPANN1 prefix must be 144 bytes");
 static constexpr uint64_t kLanBeaconIntervalMs   = 1500ULL;
 static constexpr uint64_t kLanAdapterCacheMs     = 5000ULL;
 static constexpr uint64_t kLanPathSilentSwitchMs = 3000ULL;
@@ -75,6 +79,8 @@ static std::atomic<bool> g_processShuttingDown{false};
 static bool       g_hostingOpen       = false;
 static uint16_t   g_hostingTcpPort    = SAVE_SYNC_PORT;
 static uint8_t    g_hostingMode       = 0;
+static uint8_t    g_hostingCurPlayers = 1;
+static uint8_t    g_hostingMaxPlayers = 2;
 static char       g_hostingName[48]   = {};
 static char       g_hostingMap[48]    = {};
 
@@ -423,6 +429,8 @@ static LanAnnouncePacket BuildLocalAnnouncePacketLocked(bool open)
     SanitizeWireString(REPUBLICMP_VERSION, sizeof(REPUBLICMP_VERSION), pkt.version, sizeof(pkt.version));
     SanitizeWireString(g_hostingName, sizeof(g_hostingName), pkt.hostName, sizeof(pkt.hostName));
     SanitizeWireString(g_hostingMap, sizeof(g_hostingMap), pkt.mapName, sizeof(pkt.mapName));
+    pkt.curPlayers = g_hostingCurPlayers;
+    pkt.maxPlayers = g_hostingMaxPlayers;
     return pkt;
 }
 
@@ -857,6 +865,8 @@ void LanDiscovery_Shutdown()
     g_recentProbePeers.clear();
     g_hostingName[0] = '\0';
     g_hostingMap[0] = '\0';
+    g_hostingCurPlayers = 1;
+    g_hostingMaxPlayers = 2;
     g_localServerGuid = 0;
 
     if (g_wsaStarted && hostStopped && scanStopped) {
@@ -866,8 +876,43 @@ void LanDiscovery_Shutdown()
     g_initialized = false;
 }
 
+static void UpdateActiveHostingAndWake(bool updateMode, uint8_t twoStatesMode,
+                                       bool updatePlayers, uint8_t curPlayers, uint8_t maxPlayers)
+{
+    if (g_processShuttingDown.load()) return;
+    TsmScopedCsLock lifecycleLock(&g_lifecycleOnce, &g_lifecycleCs);
+    bool shouldWake = false;
+    {
+        TsmScopedCsLock lock(&g_lanOnce, &g_lanCs);
+        if (g_hostingOpen) {
+            if (updateMode) {
+                g_hostingMode = twoStatesMode;
+                if (twoStatesMode != 0 && g_hostingMaxPlayers > static_cast<uint8_t>(REPUBLICMP_TWO_STATES_PLAYERS)) {
+                    g_hostingMaxPlayers = static_cast<uint8_t>(REPUBLICMP_TWO_STATES_PLAYERS);
+                    if (g_hostingCurPlayers > g_hostingMaxPlayers) {
+                        g_hostingCurPlayers = g_hostingMaxPlayers;
+                    }
+                }
+            }
+            if (updatePlayers) {
+                const uint8_t fallbackMax = (g_hostingMode != 0)
+                    ? static_cast<uint8_t>(REPUBLICMP_TWO_STATES_PLAYERS)
+                    : static_cast<uint8_t>(REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+                const uint8_t effMax = (maxPlayers > 0) ? maxPlayers : fallbackMax;
+                g_hostingMaxPlayers = effMax;
+                g_hostingCurPlayers = (curPlayers > 0) ? std::min<uint8_t>(curPlayers, effMax) : 1u;
+            }
+            shouldWake = true;
+        }
+    }
+    if (shouldWake && g_hostCtx && g_hostCtx->wakeEvent) {
+        SetEvent(g_hostCtx->wakeEvent);
+    }
+}
+
 void LanDiscovery_SetHosting(bool open, uint16_t tcpPort, uint8_t twoStatesMode,
-                             const char* hostName, const char* mapName)
+                             const char* hostName, const char* mapName,
+                             uint8_t curPlayers, uint8_t maxPlayers)
 {
     if (open) {
         if (g_processShuttingDown.load()) return;
@@ -877,6 +922,11 @@ void LanDiscovery_SetHosting(bool open, uint16_t tcpPort, uint8_t twoStatesMode,
             fallbackName = LanDiscovery_GetLocalDisplayName();
             effectiveName = fallbackName.c_str();
         }
+        const uint8_t fallbackMax = (twoStatesMode != 0)
+            ? static_cast<uint8_t>(REPUBLICMP_TWO_STATES_PLAYERS)
+            : static_cast<uint8_t>(REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+        const uint8_t effMax = (maxPlayers > 0) ? maxPlayers : fallbackMax;
+        const uint8_t effCur = (curPlayers > 0) ? std::min<uint8_t>(curPlayers, effMax) : 1u;
 
         TsmScopedCsLock lifecycleLock(&g_lifecycleOnce, &g_lifecycleCs);
         if (g_processShuttingDown.load()) return;
@@ -887,6 +937,8 @@ void LanDiscovery_SetHosting(bool open, uint16_t tcpPort, uint8_t twoStatesMode,
             g_hostingOpen = true;
             g_hostingTcpPort = (tcpPort != 0) ? tcpPort : SAVE_SYNC_PORT;
             g_hostingMode = twoStatesMode;
+            g_hostingCurPlayers = effCur;
+            g_hostingMaxPlayers = effMax;
             SanitizeWireString(effectiveName, effectiveName ? strlen(effectiveName) : 0,
                                g_hostingName, sizeof(g_hostingName));
             SanitizeWireString(mapName ? mapName : "", mapName ? strlen(mapName) : 0,
@@ -903,19 +955,12 @@ void LanDiscovery_SetHosting(bool open, uint16_t tcpPort, uint8_t twoStatesMode,
 
 void LanDiscovery_UpdateHostingMode(uint8_t twoStatesMode)
 {
-    if (g_processShuttingDown.load()) return;
-    TsmScopedCsLock lifecycleLock(&g_lifecycleOnce, &g_lifecycleCs);
-    bool shouldWake = false;
-    {
-        TsmScopedCsLock lock(&g_lanOnce, &g_lanCs);
-        if (g_hostingOpen) {
-            g_hostingMode = twoStatesMode;
-            shouldWake = true;
-        }
-    }
-    if (shouldWake && g_hostCtx && g_hostCtx->wakeEvent) {
-        SetEvent(g_hostCtx->wakeEvent);
-    }
+    UpdateActiveHostingAndWake(true, twoStatesMode, false, 0, 0);
+}
+
+void LanDiscovery_UpdateHostingPlayers(uint8_t curPlayers, uint8_t maxPlayers)
+{
+    UpdateActiveHostingAndWake(false, 0, true, curPlayers, maxPlayers);
 }
 
 void LanDiscovery_StartScan()
@@ -1156,7 +1201,7 @@ bool LanDiscovery_ParseProbe(const void* data, size_t len, LanProbePacket* outPk
 {
     if (!data || !outPkt || len != sizeof(LanProbePacket)) return false;
     LanProbePacket tmp = {};
-    memcpy(&tmp, data, sizeof(tmp));
+    if (!SafeMemcpyPod(&tmp, data, sizeof(tmp))) return false;
     if (memcmp(tmp.magic, kProbeMagic, sizeof(kProbeMagic)) != 0) return false;
     if (tmp.protocol == 0) return false;
     *outPkt = tmp;
@@ -1177,10 +1222,21 @@ size_t LanDiscovery_SerializeAnnounce(const LanAnnouncePacket& pkt, void* outBuf
 
 bool LanDiscovery_ParseAnnounce(const void* data, size_t len, LanAnnouncePacket* outPkt)
 {
-    if (!data || !outPkt || len != sizeof(LanAnnouncePacket)) return false;
+    if (!data || !outPkt) return false;
     LanAnnouncePacket raw = {};
-    memcpy(&raw, data, sizeof(raw));
-    if (memcmp(raw.magic, kAnnounceMagic, sizeof(kAnnounceMagic)) != 0) return false;
+    if (len == sizeof(LanAnnouncePacket)) {
+        if (!SafeMemcpyPod(&raw, data, sizeof(raw))) return false;
+        if (memcmp(raw.magic, kAnnounceMagic, sizeof(kAnnounceMagic)) != 0) return false;
+    } else if (len == kLegacyAnnounceV1Size) {
+        if (!SafeMemcpyPod(&raw, data, kLegacyAnnounceV1Size)) return false;
+        if (memcmp(raw.magic, kLegacyAnnounceMagic1, sizeof(kLegacyAnnounceMagic1)) != 0) return false;
+        raw.curPlayers = 1u;
+        raw.maxPlayers = (raw.twoStatesMode != 0)
+            ? static_cast<uint8_t>(REPUBLICMP_TWO_STATES_PLAYERS)
+            : static_cast<uint8_t>(REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+    } else {
+        return false;
+    }
     if (raw.protocol == 0) return false;
     if (raw.open != 0 && raw.tcpPort == 0) return false;
 
@@ -1250,6 +1306,12 @@ bool LanDiscovery_UpsertHost(std::vector<LanHostEntry>& hosts, const LanAnnounce
     bool incomingSameMachine = (strcmp(canonIp, "127.0.0.1") == 0);
     int incomingRank = RankForHostPath(canonIp, pathKind);
 
+    const uint8_t defaultMax = (pkt.twoStatesMode != 0)
+        ? static_cast<uint8_t>(REPUBLICMP_TWO_STATES_PLAYERS)
+        : static_cast<uint8_t>(REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+    const uint8_t effMax = (pkt.maxPlayers > 0) ? pkt.maxPlayers : defaultMax;
+    const uint8_t effCur = (pkt.curPlayers > 0) ? pkt.curPlayers : 1u;
+
     for (auto& existing : hosts) {
         if (existing.serverGuid != pkt.serverGuid) continue;
 
@@ -1260,6 +1322,8 @@ bool LanDiscovery_UpsertHost(std::vector<LanHostEntry>& hosts, const LanAnnounce
         existing.dllCrc = pkt.dllCrc;
         existing.twoStatesMode = pkt.twoStatesMode;
         existing.steamOnline = pkt.steamOnline;
+        existing.curPlayers = effCur;
+        existing.maxPlayers = effMax;
         existing.protocolMatch = (pkt.protocol == (uint16_t)REPUBLICMP_PROTOCOL);
         SanitizeWireString(pkt.hostName, sizeof(pkt.hostName), existing.hostName, sizeof(existing.hostName));
         SanitizeWireString(pkt.mapName, sizeof(pkt.mapName), existing.mapName, sizeof(existing.mapName));
@@ -1289,6 +1353,8 @@ bool LanDiscovery_UpsertHost(std::vector<LanHostEntry>& hosts, const LanAnnounce
     entry.dllCrc = pkt.dllCrc;
     entry.twoStatesMode = pkt.twoStatesMode;
     entry.steamOnline = pkt.steamOnline;
+    entry.curPlayers = effCur;
+    entry.maxPlayers = effMax;
     entry.sameMachine = incomingSameMachine;
     entry.protocolMatch = (pkt.protocol == (uint16_t)REPUBLICMP_PROTOCOL);
     strncpy_s(entry.connectIp, sizeof(entry.connectIp), canonIp, _TRUNCATE);

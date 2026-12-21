@@ -18,6 +18,9 @@ struct SteamFriendEntry {
     bool isHosting;
     int personaState; // 0=Offline, 1=Online, 2=Busy, 3=Away, 4=Snooze, ...
     char connectString[128];
+    uint8_t curPlayers = 0;
+    uint8_t maxPlayers = 0;
+    uint8_t twoStatesMode = 0;
 };
 
 void SteamP2P_Bind(const TsmHost* host);
@@ -60,7 +63,8 @@ bool SteamP2P_ResolveFriendHostingState(bool rpHosting, bool hasPong, bool pongI
 bool SteamP2P_InviteFriend(uint64_t friendSteamId);
 
 // Updates Steam Rich Presence so friends can click "Join Game" in the Steam overlay.
-void SteamP2P_SetHostingPresence(bool hosting);
+void SteamP2P_SetHostingPresence(bool hosting, uint8_t curPlayers = 1,
+                                 uint8_t maxPlayers = 2, uint8_t twoStatesMode = 0);
 
 // Checks if the user clicked "Join Game" in Steam Friends / accepted an invite.
 // If true, writes "steam:<SteamID64>" into outTarget and clears the pending flag.
@@ -81,6 +85,9 @@ SOCKET SteamP2P_TryAcceptOne(unsigned short port, DWORD ioTimeoutMs);
 
 // Pre-accepts P2P sessions from online friends and flushes stale packets on `port`.
 void SteamP2P_PrepareAccept(unsigned short port);
+
+// Closes and removes any GNS listen socket bound to `port` (e.g. when server hits maxPlayers).
+void SteamP2P_CloseListenSocket(unsigned short port);
 
 // Connects to `remoteSteamId` on channel `port` over Steam P2P.
 SOCKET SteamP2P_Connect(uint64_t remoteSteamId, unsigned short port,
@@ -115,10 +122,14 @@ void SteamP2P_UnregisterCallbacks();
 // Queries live P2P session state (connection active, SDR relay flag, send queue bytes).
 void SteamP2P_GetPerfStats(bool* outConnected, bool* outUsingRelay, int32_t* outQueuedBytes);
 
+// Queries real-time per-socket GNS or legacy P2P stats (connected, relay flag, queued bytes, ping ms).
+bool SteamP2P_GetSocketPerfStats(SOCKET s, bool* outConnected, bool* outUsingRelay,
+                                 int32_t* outQueuedBytes, int32_t* outPingMs);
+
 // Formats live transport diagnostics (GNS or legacy P2P) for virtual socket `s`.
 bool SteamP2P_FormatSocketDiag(SOCKET s, char* out, size_t outCap);
 
-// Test-only hooks for exercising SteamSocketSlot ring buffer, scratch reuse, and s_dataCv
+// Test-only hooks for exercising SteamSocketSlot ring buffer, TLS scratch reuse, and slotCv
 // without steam_api64.dll in republicmp_tests.exe.
 SOCKET SteamP2P_CreateTestSocketForTest(uint64_t remoteSteamId, unsigned short port,
                                         uint32_t connId, DWORD ioTimeoutMs, bool connected);

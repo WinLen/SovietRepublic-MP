@@ -166,8 +166,33 @@ void NetworkAbortCurrentListenWait()
     g_listenReadyHookAbort = true;
 }
 
-SOCKET NetworkHostAcceptOne(unsigned short port, DWORD acceptTimeoutMs, DWORD ioTimeoutMs, volatile bool* cancelFlag)
+void NetworkHostCloseListener(NetworkHostListener* l)
 {
+    if (!l) return;
+    if (l->tcpListenSock != INVALID_SOCKET) {
+        closesocket(l->tcpListenSock);
+        l->tcpListenSock = INVALID_SOCKET;
+    }
+    if (l->port != 0) {
+        SteamP2P_CloseListenSocket(l->port);
+    }
+    l->port = 0;
+    l->steamAvail = false;
+    l->preferTcpNext = false;
+}
+
+bool NetworkHostListen(NetworkHostListener* out, unsigned short port)
+{
+    if (!out) {
+        NetworkSetNextListenReadyCallback(port, nullptr, nullptr);
+        return false;
+    }
+    if (out->tcpListenSock != INVALID_SOCKET) {
+        closesocket(out->tcpListenSock);
+    }
+    *out = NetworkHostListener{};
+    out->port = port;
+
     SteamP2P_PrepareAccept(port);
 
     SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -179,18 +204,25 @@ SOCKET NetworkHostAcceptOne(unsigned short port, DWORD acceptTimeoutMs, DWORD io
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         addr.sin_addr.s_addr = htonl(g_networkLoopbackOnlyForTest.load() ? INADDR_LOOPBACK : INADDR_ANY);
+        u_long nonBlocking = 1;
         if (bind(listenSock, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR ||
-            listen(listenSock, 1) == SOCKET_ERROR) {
+            listen(listenSock, 16) == SOCKET_ERROR ||
+            ioctlsocket(listenSock, FIONBIO, &nonBlocking) == SOCKET_ERROR) {
             Logf("republicmp  NETWORK: TCP bind/listen(:%u) failed, WSAGetLastError=%d", port, WSAGetLastError());
             closesocket(listenSock);
             listenSock = INVALID_SOCKET;
         }
     }
 
-    if (listenSock == INVALID_SOCKET && !SteamP2P_IsAvailable()) {
+    const bool steamAvail = SteamP2P_IsAvailable();
+    if (listenSock == INVALID_SOCKET && !steamAvail) {
         NetworkSetNextListenReadyCallback(port, nullptr, nullptr);
-        return INVALID_SOCKET;
+        return false;
     }
+
+    out->tcpListenSock = listenSock;
+    out->steamAvail = steamAvail;
+    out->preferTcpNext = false;
 
     g_listenReadyTcpBound = (listenSock != INVALID_SOCKET);
     g_listenReadyHookAbort = false;
@@ -198,76 +230,49 @@ SOCKET NetworkHostAcceptOne(unsigned short port, DWORD acceptTimeoutMs, DWORD io
     g_listenReadyTcpBound = false;
     if (g_listenReadyHookAbort) {
         g_listenReadyHookAbort = false;
-        if (listenSock != INVALID_SOCKET) closesocket(listenSock);
+        NetworkHostCloseListener(out);
+        return false;
+    }
+    return true;
+}
+
+static SOCKET TryAcceptTcpOnce(NetworkHostListener* l, DWORD selectWaitMs, DWORD ioTimeoutMs, bool* outSelectFailed)
+{
+    if (outSelectFailed) *outSelectFailed = false;
+    if (!l || l->tcpListenSock == INVALID_SOCKET) return INVALID_SOCKET;
+
+    fd_set readSet;
+    FD_ZERO(&readSet);
+    FD_SET(l->tcpListenSock, &readSet);
+    timeval stepTimeout = {};
+    stepTimeout.tv_sec = static_cast<long>(selectWaitMs / 1000u);
+    stepTimeout.tv_usec = static_cast<long>((selectWaitMs % 1000u) * 1000u);
+
+    const int selectResult = select(0, &readSet, nullptr, nullptr, &stepTimeout);
+    if (selectResult == SOCKET_ERROR) {
+        Logf("republicmp  NETWORK: select() failed, WSAGetLastError=%d", WSAGetLastError());
+        if (outSelectFailed) *outSelectFailed = true;
         return INVALID_SOCKET;
     }
-
-    if (acceptTimeoutMs == 0)
-        Logf("republicmp  NETWORK: listening on :%u (TCP + Steam P2P), waiting for a client (no timeout)...", port);
-    else
-        Logf("republicmp  NETWORK: listening on :%u (TCP + Steam P2P), waiting for a client (timeout %u ms)...", port, acceptTimeoutMs);
-
-    // accept() ignores SO_RCVTIMEO: wait with select() in short steps so the
-    // cancel flag and Steam P2P incoming queue are checked between them.
-    const DWORD pollStepMs = 100;
-    DWORD waited = 0;
-    for (;;) {
-        if (cancelFlag && *cancelFlag) {
-            Logf("republicmp  NETWORK: accept on :%u cancelled (no client yet)", port);
-            if (listenSock != INVALID_SOCKET) closesocket(listenSock);
-            return INVALID_SOCKET;
-        }
-
-        SOCKET steamSock = SteamP2P_TryAcceptOne(port, ioTimeoutMs);
-        if (steamSock != INVALID_SOCKET) {
-            if (listenSock != INVALID_SOCKET) closesocket(listenSock);
-            return steamSock;
-        }
-
-        if (listenSock != INVALID_SOCKET) {
-            fd_set readSet;
-            FD_ZERO(&readSet);
-            FD_SET(listenSock, &readSet);
-            timeval stepTimeout;
-            stepTimeout.tv_sec = pollStepMs / 1000;
-            stepTimeout.tv_usec = (pollStepMs % 1000) * 1000;
-
-            int selectResult = select(0, &readSet, nullptr, nullptr, &stepTimeout);
-            if (selectResult == SOCKET_ERROR) {
-                Logf("republicmp  NETWORK: select() failed, WSAGetLastError=%d", WSAGetLastError());
-                closesocket(listenSock);
-                listenSock = INVALID_SOCKET;
-                if (!SteamP2P_IsAvailable()) {
-                    return INVALID_SOCKET;
-                }
-            } else if (selectResult > 0) {
-                break; // a TCP client is waiting - fall through to accept() below
-            }
-        } else {
-            if (!SteamP2P_IsAvailable()) {
-                return INVALID_SOCKET;
-            }
-            Sleep(pollStepMs);
-        }
-
-        if (acceptTimeoutMs != 0) {
-            waited += pollStepMs;
-            if (waited >= acceptTimeoutMs) {
-                Logf("republicmp  NETWORK: TIMEOUT - no client after %u ms", acceptTimeoutMs);
-                if (listenSock != INVALID_SOCKET) closesocket(listenSock);
-                return INVALID_SOCKET;
-            }
-        }
+    if (selectResult <= 0 || !FD_ISSET(l->tcpListenSock, &readSet)) {
+        return INVALID_SOCKET;
     }
 
     sockaddr_in clientAddr = {};
     int clientAddrLen = sizeof(clientAddr);
-    SOCKET clientSock = accept(listenSock, (sockaddr*)&clientAddr, &clientAddrLen);
-
-    closesocket(listenSock);
-
+    const SOCKET clientSock = accept(l->tcpListenSock, (sockaddr*)&clientAddr, &clientAddrLen);
     if (clientSock == INVALID_SOCKET) {
-        Logf("republicmp  NETWORK: accept() failed, WSAGetLastError=%d", WSAGetLastError());
+        const int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK) {
+            Logf("republicmp  NETWORK: accept() failed, WSAGetLastError=%d", err);
+        }
+        return INVALID_SOCKET;
+    }
+
+    u_long blocking = 0;
+    if (ioctlsocket(clientSock, FIONBIO, &blocking) == SOCKET_ERROR) {
+        Logf("republicmp  NETWORK: accepted socket ioctlsocket(FIONBIO=0) failed, WSAGetLastError=%d", WSAGetLastError());
+        closesocket(clientSock);
         return INVALID_SOCKET;
     }
 
@@ -278,6 +283,109 @@ SOCKET NetworkHostAcceptOne(unsigned short port, DWORD acceptTimeoutMs, DWORD io
     NetworkSetSocketTimeouts(clientSock, ioTimeoutMs);
     NetworkEnableKeepalive(clientSock);
     NetworkEnableNoDelay(clientSock);
+    return clientSock;
+}
+
+SOCKET NetworkHostAcceptNext(NetworkHostListener* l, DWORD waitTimeoutMs, DWORD ioTimeoutMs, volatile bool* cancelFlag)
+{
+    if (!l) return INVALID_SOCKET;
+    if (l->tcpListenSock == INVALID_SOCKET && !l->steamAvail && !SteamP2P_IsAvailable()) {
+        return INVALID_SOCKET;
+    }
+
+    static constexpr DWORD kPollSliceMs = 50u;
+    const ULONGLONG startTick = GetTickCount64();
+    bool tcpSelectFailed = false;
+
+    for (;;) {
+        if (cancelFlag && *cancelFlag) {
+            return INVALID_SOCKET;
+        }
+
+        DWORD stepMs = 0u;
+        if (waitTimeoutMs == INFINITE) {
+            stepMs = kPollSliceMs;
+        } else if (waitTimeoutMs > 0u) {
+            const ULONGLONG elapsed = GetTickCount64() - startTick;
+            if (elapsed >= waitTimeoutMs) {
+                stepMs = 0u;
+            } else {
+                stepMs = static_cast<DWORD>(std::min<ULONGLONG>(kPollSliceMs, waitTimeoutMs - elapsed));
+            }
+        }
+
+        const bool tcpFirst = l->preferTcpNext;
+        l->preferTcpNext = !tcpFirst;
+
+        if (tcpFirst) {
+            if (!tcpSelectFailed && l->tcpListenSock != INVALID_SOCKET) {
+                const SOCKET tcpNow = TryAcceptTcpOnce(l, 0u, ioTimeoutMs, &tcpSelectFailed);
+                if (tcpNow != INVALID_SOCKET) return tcpNow;
+            }
+            const SOCKET steamSock = SteamP2P_TryAcceptOne(l->port, ioTimeoutMs);
+            if (steamSock != INVALID_SOCKET) return steamSock;
+
+            if (stepMs > 0u) {
+                if (!tcpSelectFailed && l->tcpListenSock != INVALID_SOCKET) {
+                    const SOCKET tcpWaited = TryAcceptTcpOnce(l, stepMs, ioTimeoutMs, &tcpSelectFailed);
+                    if (tcpWaited != INVALID_SOCKET) return tcpWaited;
+                } else {
+                    l->steamAvail = SteamP2P_IsAvailable();
+                    if (!l->steamAvail) return INVALID_SOCKET;
+                    if (!NetworkSleepCancelableMs(stepMs, cancelFlag)) return INVALID_SOCKET;
+                }
+            }
+        } else {
+            const SOCKET steamSock = SteamP2P_TryAcceptOne(l->port, ioTimeoutMs);
+            if (steamSock != INVALID_SOCKET) return steamSock;
+
+            if (!tcpSelectFailed && l->tcpListenSock != INVALID_SOCKET) {
+                const SOCKET tcpSock = TryAcceptTcpOnce(l, stepMs, ioTimeoutMs, &tcpSelectFailed);
+                if (tcpSock != INVALID_SOCKET) return tcpSock;
+            } else if (stepMs > 0u) {
+                l->steamAvail = SteamP2P_IsAvailable();
+                if (!l->steamAvail) return INVALID_SOCKET;
+                if (!NetworkSleepCancelableMs(stepMs, cancelFlag)) return INVALID_SOCKET;
+            }
+        }
+
+        if (tcpSelectFailed && !SteamP2P_IsAvailable()) {
+            return INVALID_SOCKET;
+        }
+        if (waitTimeoutMs == 0u) {
+            return INVALID_SOCKET;
+        }
+        if (cancelFlag && *cancelFlag) {
+            return INVALID_SOCKET;
+        }
+        if (waitTimeoutMs != INFINITE && (GetTickCount64() - startTick) >= waitTimeoutMs) {
+            return SteamP2P_TryAcceptOne(l->port, ioTimeoutMs);
+        }
+    }
+}
+
+SOCKET NetworkHostAcceptOne(unsigned short port, DWORD acceptTimeoutMs, DWORD ioTimeoutMs, volatile bool* cancelFlag)
+{
+    NetworkHostListener listener = {};
+    if (!NetworkHostListen(&listener, port)) {
+        return INVALID_SOCKET;
+    }
+
+    if (acceptTimeoutMs == 0)
+        Logf("republicmp  NETWORK: listening on :%u (TCP + Steam P2P), waiting for a client (no timeout)...", port);
+    else
+        Logf("republicmp  NETWORK: listening on :%u (TCP + Steam P2P), waiting for a client (timeout %u ms)...", port, acceptTimeoutMs);
+
+    const DWORD waitMs = (acceptTimeoutMs == 0) ? INFINITE : acceptTimeoutMs;
+    const SOCKET clientSock = NetworkHostAcceptNext(&listener, waitMs, ioTimeoutMs, cancelFlag);
+    if (clientSock == INVALID_SOCKET) {
+        if (cancelFlag && *cancelFlag) {
+            Logf("republicmp  NETWORK: accept on :%u cancelled (no client yet)", port);
+        } else if (acceptTimeoutMs != 0) {
+            Logf("republicmp  NETWORK: TIMEOUT - no client after %u ms", acceptTimeoutMs);
+        }
+    }
+    NetworkHostCloseListener(&listener);
     return clientSock;
 }
 
@@ -919,10 +1027,18 @@ bool NetworkSendFileAckPaced(SOCKET sock, const char* filePath,
                              volatile bool* cancelFlag, size_t maxWindowBytes,
                              DWORD ackTimeoutMs)
 {
+    static constexpr size_t kMinAckWindowBytes = 65536u;
+    static constexpr size_t kLegacySteamWindowBytes = 1024u * 1024u;
+    static constexpr size_t kMaxTcpAckWindowBytes = 64u * 1024u * 1024u;
     const bool isSteam = SteamP2P_IsSteamSocket(sock);
     const bool isLegacySteam = isSteam && !SteamP2P_IsGnsSocket(sock);
-    const size_t defaultWindow = isLegacySteam ? (1024u * 1024u) : NETWORK_ACK_DEFAULT_WINDOW_BYTES;
-    const size_t windowCap = (maxWindowBytes > 0) ? maxWindowBytes : defaultWindow;
+    const size_t defaultWindow = isLegacySteam ? kLegacySteamWindowBytes : NETWORK_ACK_DEFAULT_WINDOW_BYTES;
+    const size_t maxSafeWindow = isLegacySteam
+        ? kLegacySteamWindowBytes
+        : (isSteam ? NETWORK_ACK_DEFAULT_WINDOW_BYTES : kMaxTcpAckWindowBytes);
+    const size_t windowCap = (maxWindowBytes > 0)
+        ? std::clamp<size_t>(maxWindowBytes, kMinAckWindowBytes, maxSafeWindow)
+        : defaultWindow;
     NetBulkTelemetry bulkLog = {};
     bulkLog.dir = "SEND";
     bulkLog.isSteam = isSteam;

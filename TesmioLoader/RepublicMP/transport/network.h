@@ -36,16 +36,34 @@ bool NetworkNormalizeTargetAddress(const char* rawInput, char* outHost, size_t h
                                    uint16_t* outPort = nullptr);
 
 // Registers a one-shot callback invoked on the calling thread inside
-// NetworkHostAcceptOne right after SteamP2P_PrepareAccept and TCP listen()
-// succeed (before entering the accept wait loop). Pass port=0 to match any port
-// on the current thread, or cb=nullptr to clear any pending callback.
+// NetworkHostListen / NetworkHostAcceptOne right after SteamP2P_PrepareAccept
+// and TCP listen() succeed (before entering the accept wait loop). Pass port=0
+// to match any port on the current thread, or cb=nullptr to clear any pending callback.
 void NetworkSetNextListenReadyCallback(unsigned short port, void (*cb)(void* ctx), void* ctx);
 bool NetworkIsCurrentListenTcpBound();
 void NetworkAbortCurrentListenWait();
 
+// Persistent multi-accept listener for accepting up to 9 concurrent clients
+// across TCP (backlog=16, FIONBIO=1) and Steam P2P without closing the listener.
+struct NetworkHostListener {
+    unsigned short port = 0;
+    SOCKET tcpListenSock = INVALID_SOCKET;
+    bool steamAvail = false;
+    bool preferTcpNext = false;
+};
+
+bool NetworkHostListen(NetworkHostListener* out, unsigned short port);
+// waitTimeoutMs == 0 performs a single non-blocking poll; INFINITE waits until
+// a client arrives or *cancelFlag becomes true; other values bound the wait in ms.
+SOCKET NetworkHostAcceptNext(NetworkHostListener* l,
+                             DWORD waitTimeoutMs,
+                             DWORD ioTimeoutMs,
+                             volatile bool* cancelFlag = nullptr);
+void NetworkHostCloseListener(NetworkHostListener* l);
+
 // Listens on port and accepts one client. acceptTimeoutMs bounds the wait
 // (0 = no limit); ioTimeoutMs is the send/recv timeout of the connection.
-// The wait is polled in ~200ms steps and returns INVALID_SOCKET early when
+// The wait is polled in short steps and returns INVALID_SOCKET early when
 // *cancelFlag becomes true.
 SOCKET NetworkHostAcceptOne(unsigned short port,
                             DWORD acceptTimeoutMs = 60000,

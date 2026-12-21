@@ -53,6 +53,8 @@ struct LanHostEntry {
     LanAdapterKind pathKind = LanAdapterKind::Unknown;
     uint64_t       pathLastSeenMs = 0;
     bool           hasPathLastSeen = false;
+    uint8_t        curPlayers = 1;
+    uint8_t        maxPlayers = 2;
 };
 
 // Wire structs use host little-endian byte order (uniform across Windows x64 peers).
@@ -66,7 +68,7 @@ struct LanProbePacket {
 };
 
 struct LanAnnouncePacket {
-    char     magic[8]; // "RPMPANN1"
+    char     magic[8]; // "RPMPANN2"
     uint16_t protocol;
     uint16_t tcpPort;
     uint64_t serverGuid;
@@ -79,11 +81,13 @@ struct LanAnnouncePacket {
     char     version[16];
     char     hostName[48];
     char     mapName[48];
+    uint8_t  curPlayers;
+    uint8_t  maxPlayers;
 };
 #pragma pack(pop)
 
 static_assert(sizeof(LanProbePacket) == 20, "LanProbePacket must be 20 bytes");
-static_assert(sizeof(LanAnnouncePacket) == 144, "LanAnnouncePacket must be 144 bytes");
+static_assert(sizeof(LanAnnouncePacket) == 146, "LanAnnouncePacket must be 146 bytes");
 
 void LanDiscovery_Bind(const TsmHost* host);
 
@@ -92,8 +96,10 @@ void LanDiscovery_Init();
 void LanDiscovery_BeginProcessShutdown();
 void LanDiscovery_Shutdown();
 void LanDiscovery_SetHosting(bool open, uint16_t tcpPort, uint8_t twoStatesMode,
-                             const char* hostName, const char* mapName);
+                             const char* hostName, const char* mapName,
+                             uint8_t curPlayers = 1, uint8_t maxPlayers = 2);
 void LanDiscovery_UpdateHostingMode(uint8_t twoStatesMode);
+void LanDiscovery_UpdateHostingPlayers(uint8_t curPlayers, uint8_t maxPlayers);
 void LanDiscovery_StartScan();
 void LanDiscovery_StopScan();
 void LanDiscovery_ProbeNow();
