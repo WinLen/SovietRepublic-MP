@@ -89,7 +89,8 @@ struct CommandData {
 
 struct Command {
     int kind;
-    int owner;
+    uint8_t stateOwner;     // 1..2 (TwoStates republic owner; always 1 in Mode=0)
+    uint8_t senderPlayerId; // 1..10 in session, 0 in offline probe
     unsigned long long afterTick;
     unsigned seq;
     CommandData data;
@@ -212,14 +213,30 @@ static void FlushPlayerOutbox()
     }
 }
 
+static int EffectiveLocalPlayerId()
+{
+    const int netId = LockstepNet_LocalPlayerId();
+    if (netId > 0) return netId;
+    if (g_session == COMMANDS_HOST) return 1;
+    if (g_session == COMMANDS_PLAYER) return 2;
+    return 0;
+}
+
+static bool IsCommandRemoteForLocalPlayer(const Command& c)
+{
+    if (c.senderPlayerId == 0u) return false;
+    return static_cast<int>(c.senderPlayerId) != EffectiveLocalPlayerId();
+}
+
 void Commands_Submit(int kind, const void* data, size_t size)
 {
     if (!g_capturing) return;
     Command c;
     c.kind = kind;
-    const bool clientOwner = (g_session == COMMANDS_PLAYER) ||
-                             (kind == LS_CMD_PLUGIN_OPAQUE && TwoStates_IsActive() && TwoStates_LocalState() == 2);
-    c.owner = clientOwner ? 2 : 1;
+    const int localPid = EffectiveLocalPlayerId();
+    const bool isProbe = (g_session == COMMANDS_OFF && LockstepNet_LocalPlayerId() == 0);
+    c.senderPlayerId = isProbe ? 0u : static_cast<uint8_t>((localPid > 0) ? localPid : 1);
+    c.stateOwner = (TwoStates_IsActive() && TwoStates_LocalState() == 2) ? 2u : 1u;
     c.afterTick = 0;
     c.seq = 0;
     c.data.Assign(data, size);
@@ -314,7 +331,7 @@ static const RawCmdHandlerEntry kRawCmdHandlers[] = {
     { LS_CMD_SPACE_ACTION, GameCalls_ApplySpaceActionCommand },
 };
 
-static bool DispatchCommandPayload(int kind, const void* p, size_t n, int owner = 0)
+static bool DispatchCommandPayload(int kind, const void* p, size_t n, int senderPlayerId = 0, int stateOwner = 1)
 {
     for (const RawCmdHandlerEntry& entry : kRawCmdHandlers) {
         if (entry.kind == kind) return entry.fn(p, n);
@@ -341,7 +358,7 @@ static bool DispatchCommandPayload(int kind, const void* p, size_t n, int owner 
     case LS_CMD_LOAN:
         return n == sizeof(LsLoanCommand) && TwoStates_ApplyLoanCommand(*(const LsLoanCommand*)p);
     case LS_CMD_PLUGIN_OPAQUE:
-        return CoopPluginSync_ApplyOpaqueCommand(p, n, owner);
+        return CoopPluginSync_ApplyOpaqueCommand(p, n, senderPlayerId, stateOwner);
     default:
         return false;
     }
@@ -448,7 +465,7 @@ static void Apply(const Command& c)
     }
     if (c.kind == LS_CMD_GAME_CALL && GameCalls_IsDenominationCommand(p, n)) {
         TwoStates_RestoreUiMoneySwap();
-        bool isRemote = (c.owner != 0 && (int)c.owner != TwoStates_LocalState());
+        const bool isRemote = IsCommandRemoteForLocalPlayer(c);
         g_applyThread = GetCurrentThreadId();
         InterlockedIncrement(&g_applying);
         InterlockedIncrement64(&g_applyEpoch);
@@ -466,13 +483,13 @@ static void Apply(const Command& c)
              c.seq, KindName(c.kind), c.afterTick, ok ? "made" : "not made");
         return;
     }
-    int owner = (c.owner == 2) ? 2 : 1;
+    const int stateOwner = (c.stateOwner == 2u) ? 2 : 1;
     g_applyThread = GetCurrentThreadId();
     InterlockedIncrement(&g_applying);
     InterlockedIncrement64(&g_applyEpoch);
-    TwoStates_BeginCommand(owner);
+    TwoStates_BeginCommand(stateOwner);
     double rubBefore = *Rubles(), usdBefore = *Dollars();
-    bool isRemote = (c.owner != 0 && (int)c.owner != TwoStates_LocalState());
+    const bool isRemote = IsCommandRemoteForLocalPlayer(c);
     InputBlock_BeginNeutral();
     if (CancelsLocalDrag(c.kind) && !isRemote)
         RoadSync_CancelLocalDrag();
@@ -484,7 +501,7 @@ static void Apply(const Command& c)
     BuildSync_ClearLastDemolishedBuilding();
     (void)BuildingSwitches_TakeLastCancelDemolishTarget();
     if (isRemote) Commands_BeginRemoteReplayScope();
-    bool ok = DispatchCommandPayload(c.kind, p, n, owner);
+    bool ok = DispatchCommandPayload(c.kind, p, n, static_cast<int>(c.senderPlayerId), stateOwner);
     if (world) {
         if (ok) {
             DrainCommandDemolishAndCancel(world, c.kind);
@@ -506,7 +523,7 @@ static void Apply(const Command& c)
     InterlockedDecrement(&g_applying);
     g_madeThisFrame = true;
     double paidRub = *Rubles() - rubBefore, paidUsd = *Dollars() - usdBefore;
-    TwoStates_EndCommand(owner);
+    TwoStates_EndCommand(stateOwner);
     char money[128] = "";
     if (paidRub != 0.0 || paidUsd != 0.0)
         _snprintf_s(money, sizeof(money), _TRUNCATE, " (money %+.4f rubles %+.4f dollars)", paidRub, paidUsd);
@@ -584,7 +601,11 @@ void Commands_Boundary(unsigned long long completed)
             VehicleSoftSync_RefreshCommandTreasury(c.data.MutableData(), c.data.Size());
         }
         Apply(c);
-        int wireKind = (c.kind & 0xFFFF) | (((c.owner == 2) ? 2 : 1) << 16);
+        const uint32_t packedKind =
+            (static_cast<uint32_t>(c.kind) & 0xFFFFu) |
+            (((c.stateOwner == 2u) ? 2u : 1u) << 16) |
+            ((static_cast<uint32_t>(c.senderPlayerId) & 0xFFu) << 24);
+        const int wireKind = static_cast<int>(packedKind);
         if (g_session == COMMANDS_HOST) LockstepNet_SendCommand(wireKind, c.afterTick, c.data.Data(), c.data.Size());
         else if (g_capturing) {
             Lock();
@@ -1222,35 +1243,55 @@ int Commands_GetSession()
     return g_session;
 }
 
-void Commands_SubmitRemote(int kind, const void* data, size_t size)
+void Commands_SubmitRemote(int rawKind, int fromPlayerId, const void* data, size_t size)
 {
     if (g_session != COMMANDS_HOST) return;
-    int cleanKind = kind & 0xFFFF;
+    const int cleanKind = rawKind & 0xFFFF;
+    const int clampedPlayerId = (fromPlayerId >= 2 && fromPlayerId <= LOCKSTEP_MAX_PLAYERS) ? fromPlayerId : 2;
+    const uint8_t stateOwner = (TwoStates_IsActive() && clampedPlayerId >= 2) ? 2u : 1u;
     Command c;
     c.kind = cleanKind;
-    c.owner = 2;
+    c.stateOwner = stateOwner;
+    c.senderPlayerId = static_cast<uint8_t>(clampedPlayerId);
     c.afterTick = 0;
     c.seq = 0;
     c.data.Assign(data, size);
     if (cleanKind == LS_CMD_PLUGIN_OPAQUE &&
-        !CoopPluginSync_SanitizeRemoteOpaqueCommand(c.data.MutableData(), c.data.Size(), 2)) {
+        !CoopPluginSync_SanitizeRemoteOpaqueCommand(c.data.MutableData(), c.data.Size(),
+                                                    clampedPlayerId, static_cast<int>(stateOwner))) {
         return;
     }
     Lock();
     g_outbox.push_back(std::move(c));
     Unlock();
     if (!Frequent(cleanKind)) {
-        Logf("republicmp  LOCKSTEP: %s from the player - made at the next boundary", KindName(cleanKind));
+        Logf("republicmp  LOCKSTEP: %s from player #%d - made at the next boundary",
+             KindName(cleanKind), clampedPlayerId);
     }
+}
+
+void Commands_SubmitRemote(int kind, const void* data, size_t size)
+{
+    Commands_SubmitRemote(kind, 2, data, size);
 }
 
 void Commands_Receive(int kind, unsigned long long afterTick, const void* data, size_t size)
 {
     if (g_session != COMMANDS_PLAYER) return;
-    int owner = (kind >> 16) & 0xFF;
+    const uint32_t ukind = static_cast<uint32_t>(kind);
+    const uint8_t rawStateOwner = static_cast<uint8_t>((ukind >> 16) & 0xFFu);
+    const uint8_t stateOwner = (rawStateOwner == 2u) ? 2u : 1u;
+    uint8_t senderPlayerId = static_cast<uint8_t>((ukind >> 24) & 0xFFu);
+    if (senderPlayerId == 0u && rawStateOwner != 0u) {
+        senderPlayerId = stateOwner;
+    }
+    if (senderPlayerId > static_cast<uint8_t>(LOCKSTEP_MAX_PLAYERS)) {
+        senderPlayerId = stateOwner;
+    }
     Command c;
-    c.kind = kind & 0xFFFF;
-    c.owner = (owner == 2) ? 2 : 1;
+    c.kind = static_cast<int>(ukind & 0xFFFFu);
+    c.stateOwner = stateOwner;
+    c.senderPlayerId = senderPlayerId;
     c.afterTick = afterTick;
     c.data.Assign(data, size);
     Lock();

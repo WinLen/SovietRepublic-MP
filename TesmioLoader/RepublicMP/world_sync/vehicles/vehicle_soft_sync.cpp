@@ -9,6 +9,7 @@
 #include "../../core/engine_rva.h"
 #include "../../core/diag_log.h"
 #include "../../core/safe_mem.h"
+#include <algorithm>
 #include <math.h>
 #include <memory>
 #include <string.h>
@@ -1006,6 +1007,17 @@ static unsigned ComputePeriodicIntervalTicks(unsigned totalBld)
     return scaled;
 }
 
+static int ScaleImmediatePerTickByActivePeers(int perTick)
+{
+    if (perTick <= 1) return perTick;
+    const int activePeers = LockstepNet_ActivePeerCount();
+    if (activePeers > 1) {
+        const int peerCap = std::max(2, 12 / activePeers);
+        if (perTick > peerCap) perTick = peerCap;
+    }
+    return perTick;
+}
+
 static int ComputeImmediateBatchesPerTick(bool fastSweep, int sweepBatches)
 {
     if (!fastSweep || sweepBatches <= 20) return 1;
@@ -1015,12 +1027,12 @@ static int ComputeImmediateBatchesPerTick(bool fastSweep, int sweepBatches)
         int perTick = (sweepBatches + 17) / 18;
         if (perTick < 5) perTick = 5;
         if (perTick > 10) perTick = 10;
-        return perTick;
+        return ScaleImmediatePerTickByActivePeers(perTick);
     }
     int perTick = (sweepBatches > 80) ? ((sweepBatches + 39) / 40) : ((sweepBatches + 15) / 16);
     if (perTick < 2) perTick = 2;
     if (perTick > 4) perTick = 4;
-    return perTick;
+    return ScaleImmediatePerTickByActivePeers(perTick);
 }
 
 unsigned VehicleSoftSync_ComputePeriodicIntervalTicksForTest(unsigned totalBld)

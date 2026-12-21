@@ -210,7 +210,8 @@ void Commands_ProbeEnd(size_t* recorded, size_t* replayed);
 enum { COMMANDS_OFF = 0, COMMANDS_HOST = 1, COMMANDS_PLAYER = 2 };
 void Commands_SetSession(int role);
 int  Commands_GetSession();
-// Host, game thread: a command the player sent; ordered at the next boundary.
+// Host, game thread: a command a remote player (fromPlayerId = 2..10) sent; ordered at the next boundary.
+void Commands_SubmitRemote(int rawKind, int fromPlayerId, const void* data, size_t size);
 void Commands_SubmitRemote(int kind, const void* data, size_t size);
 // Player, game thread: a command the host made after `afterTick`.
 void Commands_Receive(int kind, unsigned long long afterTick, const void* data, size_t size);

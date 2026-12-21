@@ -61,8 +61,9 @@ bool DiagLog_FormatThirdPartyPluginFault(const void* exceptionAddr, char* outLin
 bool SafeMem_IsLowPtrValidCached(uint64_t v);
 void SafeMem_InvalidatePointerCache(void);
 
-// Remote client log upload to Host (<GameDir>\RemoteLogs\<Reason>_<YYYYMMDD_HHMMSS>\)
+// Remote client log upload to Host (<GameDir>\RemoteLogs\<Reason>_P<Slot>_<YYYYMMDD_HHMMSS_mmm_seq>\)
 bool DiagLog_BuildClientLogBundle(std::vector<unsigned char>& outPayload, const char* reason);
+bool DiagLog_SaveRemoteClientLogBundleEx(const void* data, size_t size, int playerSlot);
 bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size);
 bool DiagLog_IsSafeRemoteLogFileName(const char* name);
 bool DiagLog_HasPrevCrashOrDesyncLog(void);

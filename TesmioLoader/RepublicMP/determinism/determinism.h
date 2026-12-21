@@ -143,6 +143,8 @@ void Determinism_ToolScopeEnd();
 // the next world load starts the shared simulation (both PCs load the same
 // save). EndSession turns it off again.
 bool Determinism_BeginSession(bool host);
+// Sets a one-shot starting tick consumed by the next session LoadWorld (for mid-game hot-join at T_join).
+void Determinism_SetPendingHotJoinTick(uint64_t joinTick);
 bool Determinism_SessionRunning();
 // A world load for the layer is pending (a session's or the probe's).
 bool Determinism_WorldLoading();

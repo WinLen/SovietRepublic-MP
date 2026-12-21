@@ -19,6 +19,7 @@
 #include "../session/two_states.h"
 #include "../session/weather.h"
 #include "../ui/native_menu.h"
+#include "../ui/lang.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
 #include "../world_sync/buildings/demolish_hook.h"
 #include "../core/safe_mem.h"
@@ -1010,6 +1011,7 @@ static volatile bool g_sessionRunning = false;
 static volatile bool g_sessionArmed = false; // BeginSession turned the layer on for a session
 static volatile bool g_postLoadInitPending = false;
 static bool g_sessionHost = false;
+static std::atomic<uint64_t> g_pendingHotJoinTick{ 0ULL };
 #define LOCKSTEP_SEED 0x5EED10C557E90001ull
 static bool g_probeRecord = false;
 static size_t g_commandsRecorded = 0, g_commandsReplayed = 0;
@@ -1767,11 +1769,12 @@ static void HookedLoadWorld(void)
         // simulation begins at this load, paused until a player resumes.
         // Keep g_sessionLoadPending / g_inLoadWorldCall true until TwoStates_OnAnyWorldLoaded
         // finishes reading republicmp_coop.ini so SaveSync never deletes staging dir early.
+        const uint64_t joinTick = g_pendingHotJoinTick.exchange(0ULL, std::memory_order_acq_rel);
         EmptySearchPool();
         SimPatches_ResetSearches();
         ResetFrames();
         g_paused = true;
-        g_stepCount = 0;
+        g_stepCount = joinTick;
         g_postLoadInitPending = true;
         TwoStates_OnAnyWorldLoaded(true);
         CoopPluginSync_TryLoadPostWorldLoad(g_exeBase);
@@ -1780,7 +1783,8 @@ static void HookedLoadWorld(void)
         g_sessionLoadPending = false;
         g_inLoadWorldCall = false;
         g_loadCompletedCount.fetch_add(1, std::memory_order_acq_rel);
-        Logf("republicmp  LOCKSTEP: shared simulation starts at this load (%s)", g_sessionHost ? "host" : "player");
+        Logf("republicmp  LOCKSTEP: shared simulation starts at this load (%s, tick=%llu)",
+             g_sessionHost ? "host" : "player", static_cast<unsigned long long>(joinTick));
         return;
     }
     TwoStates_OnAnyWorldLoaded(false);
@@ -1978,6 +1982,11 @@ void Determinism_ToolScopeEnd()
 
 static int g_sentPaused = -1, g_sentSpeed = -1;
 
+void Determinism_SetPendingHotJoinTick(uint64_t joinTick)
+{
+    g_pendingHotJoinTick.store(joinTick, std::memory_order_release);
+}
+
 bool Determinism_BeginSession(bool host)
 {
     if (!g_framesReady || g_probeBusy) return false;
@@ -2030,6 +2039,7 @@ void Determinism_EndSession()
     g_sessionRunning = false;
     g_sessionLoadPending = false;
     g_postLoadInitPending = false;
+    g_pendingHotJoinTick.store(0ULL, std::memory_order_release);
     g_framePhase = 0;
     g_sentPaused = g_sentSpeed = -1;
     Commands_SetSession(COMMANDS_OFF);
@@ -2090,12 +2100,28 @@ static void TakeSpeedInput()
     speed[2] = kSpeedSentinel;
     g_buttonsArmed = true;
     // In a session the host owns pause and speed: the player's keys and
-    // buttons become requests, and its own state stays the host's.
+    // buttons become requests (unless Host-only speed control is active), and its own state stays the host's.
     if (g_sessionRunning && !g_sessionHost) {
-        if (g_paused != wasPaused) LockstepNet_SendPauseToggle();
-        if (g_requestedSpeed != wasSpeed) LockstepNet_SendSpeed(g_requestedSpeed);
+        const bool triedChange = (g_paused != wasPaused) || (g_requestedSpeed != wasSpeed);
+        if (LockstepNet_IsHostOnlySpeedControl()) {
+            if (triedChange) {
+                static ULONGLONG s_lastHostOnlyToastMs = 0ULL;
+                const ULONGLONG nowMs = GetTickCount64();
+                if (s_lastHostOnlyToastMs == 0ULL || (nowMs - s_lastHostOnlyToastMs) >= 3000ULL) {
+                    s_lastHostOnlyToastMs = nowMs;
+                    TwoStates_AddToast(
+                        Tr("⏸ Паузой и скоростью управляет только Хост.",
+                           "⏸ Only the Host controls pause and speed."),
+                        1);
+                }
+            }
+        } else {
+            if (g_paused != wasPaused) LockstepNet_SendPause(g_paused);
+            if (g_requestedSpeed != wasSpeed) LockstepNet_SendSpeed(g_requestedSpeed);
+        }
         g_paused = wasPaused;
         g_requestedSpeed = wasSpeed;
+        speed[1] = g_requestedSpeed;
     }
 }
 
@@ -2495,10 +2521,10 @@ bool Determinism_StepPacingForTest(DeterminismPacingTestState* state, double ela
 
 static void SessionClientAdmission(BYTE* timer, double elapsed, LARGE_INTEGER now)
 {
-    // The Esc menu sets the timer's menu byte (timer+13), which the tick
-    // would run with; the player waits instead, and the host stops
-    // LOCKSTEP_WINDOW ticks ahead.
-    bool menu = timer[13] != 0;
+    // Under Host-only speed/pause control, opening Esc on a Client must NOT block grant
+    // consumption or stall the other 1..9 players; HookedSimStep runs the step with timer[13]=0.
+    const bool hostOnlySpeed = LockstepNet_IsHostOnlySpeedControl();
+    const bool menu = !hostOnlySpeed && (timer[13] != 0);
     bool paused;
     int speed;
     if (LockstepNet_HostState(&paused, &speed)) {
@@ -2533,7 +2559,9 @@ static void SessionClientAdmission(BYTE* timer, double elapsed, LARGE_INTEGER no
         AdvanceSubTickOnHold(g_subTickAlpha, g_emaTickIntervalSec, elapsed);
     }
     int boost = LocalBoost();
-    if (boost != g_sentBoost) {
+    if (hostOnlySpeed) {
+        g_sentBoost = 0;
+    } else if (boost != g_sentBoost) {
         LockstepNet_SendSpeed(10 + boost);
         g_sentBoost = boost;
     }
@@ -2555,10 +2583,24 @@ static void SessionAdmission(BYTE* timer)
         SessionClientAdmission(timer, elapsed, now);
         return;
     }
-    if (LockstepNet_TakePauseToggles() & 1) g_paused = !g_paused;
-    int wanted = LockstepNet_TakeSpeedRequest();
-    if (wanted >= 10) g_remoteBoost = (wanted == 10 + DETERMINISM_MAX_BOOST) ? DETERMINISM_MAX_BOOST : 0;
-    else if (wanted > 0) g_requestedSpeed = wanted > 1 ? 2 : 1;
+    if (!LockstepNet_IsHostOnlySpeedControl()) {
+        bool wantPaused = false;
+        if (LockstepNet_TakePauseRequest(&wantPaused)) {
+            g_paused = wantPaused;
+        }
+        if (LockstepNet_TakePauseToggles() & 1) {
+            g_paused = !g_paused;
+        }
+        int wanted = LockstepNet_TakeSpeedRequest();
+        if (wanted > 0 && wanted < 10) {
+            g_requestedSpeed = wanted > 1 ? 2 : 1;
+        }
+        g_remoteBoost = LockstepNet_MaxRemoteBoost();
+    } else {
+        (void)LockstepNet_TakePauseToggles();
+        (void)LockstepNet_TakeSpeedRequest();
+        g_remoteBoost = 0;
+    }
     bool waitingLobby = SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded());
     if (waitingLobby) g_paused = true;
     if ((int)g_paused != g_sentPaused || g_requestedSpeed != g_sentSpeed) {
@@ -2641,6 +2683,12 @@ static void HookedSimStep(__int64 world)
     }
     if (GetProbeState() == PROBE_RUNNING && g_runStep == 0) ProbeWatch_Step(g_probeRun, 0, false);
     g_framePhase = 2;
+    BYTE* timer = g_exeBase + GAME_TIMER_RVA;
+    const bool maskClientEscInStep = g_sessionRunning && !g_sessionHost && LockstepNet_IsHostOnlySpeedControl();
+    const BYTE savedEscMenuByte = timer[13];
+    if (maskClientEscInStep && savedEscMenuByte != 0) {
+        timer[13] = 0;
+    }
     WriteGameSpeed(GameSpeedOf(g_tickSpeed));
     // Early keeps the tool: its one read that changed the simulation (the
     // building pass, 13cc11) is patched in sim_patches. (by SoylentGreed)
@@ -2670,7 +2718,11 @@ static void HookedSimStep(__int64 world)
     DiagPerf_Record(DIAG_PERF_BEFORE_AFTER_EARLY, beforeEarlyTicks + afterEarlyTicks);
     WriteGameSpeed(0);
     *(int*)(g_exeBase + 0xA1F4F4) = kSpeedSentinel;
-    memcpy(g_tickTimer, g_exeBase + GAME_TIMER_RVA, sizeof(g_tickTimer));
+    memcpy(g_tickTimer, timer, sizeof(g_tickTimer));
+    if (maskClientEscInStep && savedEscMenuByte != 0) {
+        reinterpret_cast<BYTE*>(g_tickTimer)[13] = 0;
+        timer[13] = savedEscMenuByte;
+    }
     g_frameEarly = g_haveStep = true;
     g_framePhase = 4;
 }
@@ -3004,6 +3056,7 @@ void Determinism_SetStepCountForTest(unsigned long long stepCount)
 void Determinism_ResetSessionTelemetry()
 {
     if (!g_sessionRunning && !g_sessionLoadPending) {
+        g_pendingHotJoinTick.store(0ULL, std::memory_order_release);
         g_stepCount = 0;
         g_tickDebt = 1.0;
         g_subTickAlpha = 0.0;

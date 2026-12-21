@@ -64,8 +64,10 @@ size_t CoopPluginSync_BuildRegisteredCsv(char* outCsv, size_t maxLen);
 void CoopPluginSync_NotifySessionReset(uint64_t seed, bool isCoop, int gameMode);
 
 // Lockstep LS_CMD_PLUGIN_OPAQUE sanitization (anti-spoof on Host remote ordering) & tick-boundary apply.
-bool CoopPluginSync_SanitizeRemoteOpaqueCommand(void* data, size_t size, int remoteOwnerState);
-bool CoopPluginSync_ApplyOpaqueCommand(const void* data, size_t size, int authoritativeOwnerState = 0);
+// senderPlayerId: 1 = Host, 2..10 = Client #2..#10 (0 = fallback to packet header);
+// stateOwner: 1..2 (TwoStates republic; <1 = derive legacy 2-state owner from senderPlayerId).
+bool CoopPluginSync_SanitizeRemoteOpaqueCommand(void* data, size_t size, int senderPlayerId, int stateOwner = -1);
+bool CoopPluginSync_ApplyOpaqueCommand(const void* data, size_t size, int senderPlayerId = 0, int stateOwner = -1);
 
 // RPMPPLG1 (tesmio_plugins_state.bin) persistence in co-op save folders & SaveDelta zips.
 bool CoopPluginSync_SerializeStateBlob(std::vector<uint8_t>& outBlob, size_t* outChunkCount = nullptr);

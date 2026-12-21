@@ -583,6 +583,63 @@ static volatile LONG g_frameThreadId = 0;
 static volatile LONG g_crashNetSent = 0;
 static volatile LONG g_vehCapLogged = 0;
 
+struct DeferredRemoteLogToast {
+    int playerSlot;
+    char reason[32];
+};
+static INIT_ONCE g_remLogToastLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_remLogToastLock;
+static std::vector<DeferredRemoteLogToast> g_deferredRemoteLogToasts;
+static std::atomic<uint32_t> g_remoteLogBundleSeq{ 0u };
+
+static void EmitRemoteLogToastNow(int playerSlot, const char* reasonClean)
+{
+    char toast[256] = {};
+    if (playerSlot >= 2) {
+        _snprintf_s(toast, sizeof(toast), _TRUNCATE,
+                    Tr("Получены логи игрока #%d (%s) -> RemoteLogs",
+                       "Received player #%d logs (%s) -> RemoteLogs"),
+                    playerSlot, reasonClean ? reasonClean : "CLIENT");
+    } else {
+        _snprintf_s(toast, sizeof(toast), _TRUNCATE,
+                    Tr("Получены логи клиента (%s) -> RemoteLogs",
+                       "Received client logs (%s) -> RemoteLogs"),
+                    reasonClean ? reasonClean : "CLIENT");
+    }
+    TwoStates_AddToast(toast, 1);
+}
+
+static void DrainDeferredRemoteLogToastsOnFrameThread()
+{
+    std::vector<DeferredRemoteLogToast> pending;
+    {
+        TsmScopedCsLock lock(&g_remLogToastLockOnce, &g_remLogToastLock);
+        if (g_deferredRemoteLogToasts.empty()) return;
+        pending.swap(g_deferredRemoteLogToasts);
+    }
+    if (DiagLog_IsProcessShuttingDown()) return;
+    for (const DeferredRemoteLogToast& item : pending) {
+        EmitRemoteLogToastNow(item.playerSlot, item.reason);
+    }
+}
+
+static void QueueOrEmitRemoteLogToast(int playerSlot, const char* reasonClean)
+{
+    if (DiagLog_IsProcessShuttingDown()) return;
+    const DWORD frameTid = static_cast<DWORD>(InterlockedCompareExchange(&g_frameThreadId, 0, 0));
+    if (frameTid == 0u || GetCurrentThreadId() == frameTid) {
+        EmitRemoteLogToastNow(playerSlot, reasonClean);
+        return;
+    }
+    TsmScopedCsLock lock(&g_remLogToastLockOnce, &g_remLogToastLock);
+    if (g_deferredRemoteLogToasts.size() < 12u) {
+        DeferredRemoteLogToast item = {};
+        item.playerSlot = playerSlot;
+        strncpy_s(item.reason, sizeof(item.reason), reasonClean ? reasonClean : "CLIENT", _TRUNCATE);
+        g_deferredRemoteLogToasts.push_back(item);
+    }
+}
+
 static __declspec(noinline) void FlushAndCopyLastCrashLog(DWORD code, bool isFatalPath)
 {
     (void)DiagLog_FlushCrashSafe();
@@ -1474,6 +1531,7 @@ static void DumpLiveSnapshot(const char* tag)
 void DiagLog_FrameTick(void)
 {
     InterlockedExchange(&g_frameThreadId, (LONG)GetCurrentThreadId());
+    DrainDeferredRemoteLogToastsOnFrameThread();
     static SessionState s_lastState = SESSION_IDLE;
     static bool s_lastWorld = false;
     static std::string s_lastErr;
@@ -2053,7 +2111,7 @@ bool DiagLog_IsSafeRemoteLogFileName(const char* name)
     return true;
 }
 
-bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size)
+bool DiagLog_SaveRemoteClientLogBundleEx(const void* data, size_t size, int playerSlot)
 {
     if (!data || size < sizeof(RemoteLogBundleHeader) || !g_gameDir[0]) return false;
     const RemoteLogBundleHeader* hdr = (const RemoteLogBundleHeader*)data;
@@ -2092,14 +2150,19 @@ bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size)
     _snprintf_s(baseRemoteDir, sizeof(baseRemoteDir), _TRUNCATE, "%s\\RemoteLogs", g_gameDir);
     CreateDirectoryA(baseRemoteDir, nullptr);
 
-    SYSTEMTIME st;
+    const int cleanSlot = (playerSlot > 0) ? playerSlot : 0;
+    const unsigned int seq = static_cast<unsigned int>(
+        g_remoteLogBundleSeq.fetch_add(1u, std::memory_order_relaxed) + 1u);
+
+    SYSTEMTIME st = {};
     GetLocalTime(&st);
     char sessionDir[MAX_PATH] = {};
     _snprintf_s(sessionDir, sizeof(sessionDir), _TRUNCATE,
-                "%s\\%s_%04d%02d%02d_%02d%02d%02d",
-                baseRemoteDir, reasonClean,
+                "%s\\%s_P%d_%04d%02d%02d_%02d%02d%02d_%03d_%u",
+                baseRemoteDir, reasonClean, cleanSlot,
                 st.wYear, st.wMonth, st.wDay,
-                st.wHour, st.wMinute, st.wSecond);
+                st.wHour, st.wMinute, st.wSecond,
+                st.wMilliseconds, seq);
     CreateDirectoryA(sessionDir, nullptr);
 
     // Write summary info.txt
@@ -2107,8 +2170,8 @@ bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size)
     _snprintf_s(infoPath, sizeof(infoPath), _TRUNCATE, "%s\\info.txt", sessionDir);
     FILE* fInfo = nullptr;
     if (fopen_s(&fInfo, infoPath, "wb") == 0 && fInfo) {
-        fprintf(fInfo, "Reason: %s\r\nPeer: %s\r\nReceived: %04d-%02d-%02d %02d:%02d:%02d.%03d\r\n",
-                reasonClean, peerSafe,
+        fprintf(fInfo, "Reason: %s\r\nPlayerSlot: %d\r\nPeer: %s\r\nReceived: %04d-%02d-%02d %02d:%02d:%02d.%03d\r\n",
+                reasonClean, cleanSlot, peerSafe,
                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
         fclose(fInfo);
     }
@@ -2141,15 +2204,14 @@ bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size)
         return false;
     }
 
-    DiagLog_Printf("REMLOG", "Saved %d remote client log file(s) from '%s' (reason=%s) to %s",
-                   filesSaved, peerSafe, reasonClean, sessionDir);
-    if (filesSaved > 0) {
-        char toast[256] = {};
-        _snprintf_s(toast, sizeof(toast), _TRUNCATE,
-                    Tr("Получены логи клиента (%s) -> RemoteLogs", "Received client logs (%s) -> RemoteLogs"),
-                    reasonClean);
-        TwoStates_AddToast(toast, 1);
-    }
-    return filesSaved > 0;
+    DiagLog_Printf("REMLOG", "Saved %d remote client log file(s) from '%s' (slot=%d, reason=%s) to %s",
+                   filesSaved, peerSafe, cleanSlot, reasonClean, sessionDir);
+    QueueOrEmitRemoteLogToast(cleanSlot, reasonClean);
+    return true;
+}
+
+bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size)
+{
+    return DiagLog_SaveRemoteClientLogBundleEx(data, size, 0);
 }
 

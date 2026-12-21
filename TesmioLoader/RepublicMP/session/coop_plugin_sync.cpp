@@ -3,6 +3,7 @@
 #include "coop_plugin_sync.h"
 #include "save_sync.h"
 #include "two_states.h"
+#include "../lockstep/lockstep_net.h"
 #include "../determinism/determinism.h"
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
@@ -429,17 +430,22 @@ int Api_SendCommand(const char* pluginId, unsigned short cmdId,
 
     if (!Commands_Capturing()) return 0;
 
+    const int localPid = LockstepNet_LocalPlayerId();
     const int sessRole = Commands_GetSession();
-    const bool isClient = (sessRole == COMMANDS_PLAYER) ||
+    const bool isClient = (localPid >= 2) ||
+                          (sessRole == COMMANDS_PLAYER) ||
                           (TwoStates_IsActive() && TwoStates_LocalState() == 2) ||
                           (sessRole == COMMANDS_OFF && !SaveSync_IsHostRole() &&
                            SaveSync_GetState() == SESSION_CLIENT_IN_GAME);
+    const int32_t localRole = (localPid >= 2 && localPid <= LOCKSTEP_MAX_PLAYERS)
+        ? static_cast<int32_t>(localPid - 1)
+        : (isClient ? 1 : 0);
 
     LsPluginOpaqueHeader hdr = {};
     hdr.pluginIdHash   = entry.idHash;
     hdr.cmdId          = cmdId;
     hdr.flags          = static_cast<uint16_t>(metaCopy.flags & 0xFFFFu);
-    hdr.senderRole     = isClient ? 1 : 0;
+    hdr.senderRole     = localRole;
     hdr.senderStateIdx = (TwoStates_IsActive() && isClient) ? 1 : 0;
     hdr.worldX         = metaCopy.worldX;
     hdr.worldZ         = metaCopy.worldZ;
@@ -781,23 +787,57 @@ void CoopPluginSync_NotifySessionReset(uint64_t seed, bool isCoop, int gameMode)
     }
 }
 
-bool CoopPluginSync_SanitizeRemoteOpaqueCommand(void* data, size_t size, int remoteOwnerState)
+static bool ResolvePluginSenderRoleAndState(int senderPlayerId, int stateOwner,
+                                            int32_t hdrRole, int32_t hdrStateIdx,
+                                            int32_t* outRole, int32_t* outStateIdx)
+{
+    const bool twoStates = TwoStates_IsActive();
+    if (senderPlayerId <= 0 && stateOwner < 1) {
+        if (hdrRole < 0 || hdrRole >= LOCKSTEP_MAX_PLAYERS ||
+            (hdrStateIdx != 0 && hdrStateIdx != 1)) {
+            return false;
+        }
+        *outRole = hdrRole;
+        *outStateIdx = twoStates ? hdrStateIdx : 0;
+        return true;
+    }
+    if (senderPlayerId < 0 || senderPlayerId > LOCKSTEP_MAX_PLAYERS) {
+        return false;
+    }
+    const int effRole = (senderPlayerId <= 1) ? 0 : (senderPlayerId - 1);
+    if (effRole < 0 || effRole >= LOCKSTEP_MAX_PLAYERS) {
+        return false;
+    }
+    const int resolvedOwner = (stateOwner >= 1)
+        ? stateOwner
+        : ((twoStates && senderPlayerId >= 2) ? 2 : 1);
+    *outRole = static_cast<int32_t>(effRole);
+    *outStateIdx = (twoStates && resolvedOwner == 2) ? 1 : 0;
+    return true;
+}
+
+bool CoopPluginSync_SanitizeRemoteOpaqueCommand(void* data, size_t size, int senderPlayerId, int stateOwner)
 {
     if (!data || size < sizeof(LsPluginOpaqueHeader)) return false;
+    if (senderPlayerId < 1 || senderPlayerId > LOCKSTEP_MAX_PLAYERS) return false;
     LsPluginOpaqueHeader hdr = {};
     memcpy(&hdr, data, sizeof(hdr));
     if (hdr.payloadLen > TSM_COOP_MAX_CMD_PAYLOAD ||
         size != sizeof(LsPluginOpaqueHeader) + static_cast<size_t>(hdr.payloadLen)) {
         return false;
     }
-    const bool isClient = (remoteOwnerState == 2);
-    hdr.senderRole     = isClient ? 1 : 0;
-    hdr.senderStateIdx = (TwoStates_IsActive() && isClient) ? 1 : 0;
+    int32_t effRole = 0;
+    int32_t effStateIdx = 0;
+    if (!ResolvePluginSenderRoleAndState(senderPlayerId, stateOwner, 0, 0, &effRole, &effStateIdx)) {
+        return false;
+    }
+    hdr.senderRole     = effRole;
+    hdr.senderStateIdx = effStateIdx;
     memcpy(data, &hdr, sizeof(hdr));
     return true;
 }
 
-bool CoopPluginSync_ApplyOpaqueCommand(const void* data, size_t size, int authoritativeOwnerState)
+bool CoopPluginSync_ApplyOpaqueCommand(const void* data, size_t size, int senderPlayerId, int stateOwner)
 {
     if (!data || size < sizeof(LsPluginOpaqueHeader)) return false;
     LsPluginOpaqueHeader hdr = {};
@@ -810,21 +850,12 @@ bool CoopPluginSync_ApplyOpaqueCommand(const void* data, size_t size, int author
         return false;
     }
 
-    int32_t effRole = hdr.senderRole;
-    int32_t effStateIdx = hdr.senderStateIdx;
-    if (authoritativeOwnerState == 1) {
-        effRole = 0;
-        effStateIdx = 0;
-    } else if (authoritativeOwnerState == 2) {
-        effRole = 1;
-        effStateIdx = TwoStates_IsActive() ? 1 : 0;
-    } else {
-        if ((effRole != 0 && effRole != 1) || (effStateIdx != 0 && effStateIdx != 1)) {
-            return false;
-        }
-        if (!TwoStates_IsActive()) {
-            effStateIdx = 0;
-        }
+    int32_t effRole = 0;
+    int32_t effStateIdx = 0;
+    if (!ResolvePluginSenderRoleAndState(senderPlayerId, stateOwner,
+                                         hdr.senderRole, hdr.senderStateIdx,
+                                         &effRole, &effStateIdx)) {
+        return false;
     }
 
     RegisteredPluginEntry entry = {};
