@@ -127,10 +127,11 @@ static uint16_t ReserveFreeTestTcpPort(uint16_t startPort = 43000)
 
 static LanAnnouncePacket MakeSampleAnnounce(uint64_t guid, uint32_t pid, uint16_t proto,
                                               uint16_t tcpPort, uint8_t open,
-                                              const char* hostName, const char* mapName)
+                                              const char* hostName, const char* mapName,
+                                              uint8_t curPlayers = 1u, uint8_t maxPlayers = 2u)
 {
     LanAnnouncePacket pkt = {};
-    memcpy(pkt.magic, "RPMPANN1", 8);
+    memcpy(pkt.magic, "RPMPANN2", 8);
     pkt.protocol = proto;
     pkt.tcpPort = tcpPort;
     pkt.serverGuid = guid;
@@ -143,6 +144,8 @@ static LanAnnouncePacket MakeSampleAnnounce(uint64_t guid, uint32_t pid, uint16_
     strncpy_s(pkt.version, sizeof(pkt.version), REPUBLICMP_VERSION, _TRUNCATE);
     strncpy_s(pkt.hostName, sizeof(pkt.hostName), hostName ? hostName : "", _TRUNCATE);
     strncpy_s(pkt.mapName, sizeof(pkt.mapName), mapName ? mapName : "", _TRUNCATE);
+    pkt.curPlayers = curPlayers;
+    pkt.maxPlayers = maxPlayers;
     return pkt;
 }
 
@@ -320,16 +323,18 @@ static bool SubTest_LanM1_ProtocolCodecAndPureStore()
     probeWire[0] = 'X';
     TEST_CHECK(!LanDiscovery_ParseProbe(probeWire, probeLen, &probeOut));
 
-    // Announce roundtrip + post-NUL tail zeroing + adversarial unterminated wire strings.
+    // Announce roundtrip (RPMPANN2 146B) + legacy RPMPANN1 (144B) backcompat + post-NUL tail zeroing + adversarial unterminated wire strings.
     LanAnnouncePacket annIn = MakeSampleAnnounce(0x1122334455667788ULL, 777u, REPUBLICMP_PROTOCOL,
-                                                   5556u, 1u, "ComradeHost", "Siberia");
+                                                   5556u, 1u, "ComradeHost", "Siberia", 4u, 10u);
+    annIn.twoStatesMode = 0u;
     memset(annIn.version + strlen(annIn.version) + 1, 'Z', sizeof(annIn.version) - strlen(annIn.version) - 1);
     memset(annIn.hostName + strlen(annIn.hostName) + 1, 'Z', sizeof(annIn.hostName) - strlen(annIn.hostName) - 1);
     memset(annIn.mapName + strlen(annIn.mapName) + 1, 'Z', sizeof(annIn.mapName) - strlen(annIn.mapName) - 1);
     uint8_t annWire[256] = {};
     size_t annLen = LanDiscovery_SerializeAnnounce(annIn, annWire, sizeof(annWire));
     TEST_CHECK(annLen == sizeof(LanAnnouncePacket));
-    TEST_CHECK(memcmp(annWire, "RPMPANN1", 8) == 0);
+    TEST_CHECK(annLen == 146u);
+    TEST_CHECK(memcmp(annWire, "RPMPANN2", 8) == 0);
     {
         LanAnnouncePacket serialized = {};
         memcpy(&serialized, annWire, sizeof(serialized));
@@ -350,10 +355,38 @@ static bool SubTest_LanM1_ProtocolCodecAndPureStore()
     TEST_CHECK(annOut.tcpPort == 5556u);
     TEST_CHECK(strcmp(annOut.hostName, "ComradeHost") == 0);
     TEST_CHECK(strcmp(annOut.mapName, "Siberia") == 0);
+    TEST_CHECK(annOut.curPlayers == 4u && annOut.maxPlayers == 10u);
+
+    // Explicit legacy 144-byte RPMPANN1 backward-compatibility check (Mode=0 -> 1/10, Mode=1 -> 1/2, protocolMatch=false).
+    {
+        uint8_t legacy144[144] = {};
+        LanAnnouncePacket legSrc = MakeSampleAnnounce(0x73730001ULL, 654u,
+                                                      static_cast<uint16_t>(REPUBLICMP_PROTOCOL - 1),
+                                                      5556u, 1u, "LegacyV1Host", "OldMap", 9u, 9u);
+        legSrc.twoStatesMode = 0u;
+        memcpy(legSrc.magic, "RPMPANN1", 8);
+        memcpy(legacy144, &legSrc, sizeof(legacy144));
+
+        LanAnnouncePacket legParsed = {};
+        TEST_CHECK(LanDiscovery_ParseAnnounce(legacy144, sizeof(legacy144), &legParsed));
+        TEST_CHECK(legParsed.curPlayers == 1u && legParsed.maxPlayers == REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+        TEST_CHECK(!LanDiscovery_ParseAnnounce(legacy144, sizeof(legacy144) - 1u, &legParsed));
+        TEST_CHECK(!LanDiscovery_ParseAnnounce(&legSrc, sizeof(legSrc), &legParsed)); // 146B with RPMPANN1 magic must fail
+
+        legSrc.twoStatesMode = 1u;
+        memcpy(legacy144, &legSrc, sizeof(legacy144));
+        TEST_CHECK(LanDiscovery_ParseAnnounce(legacy144, sizeof(legacy144), &legParsed));
+        TEST_CHECK(legParsed.curPlayers == 1u && legParsed.maxPlayers == REPUBLICMP_TWO_STATES_PLAYERS);
+
+        std::vector<LanHostEntry> legHosts;
+        TEST_CHECK(LanDiscovery_UpsertHost(legHosts, legParsed, "192.168.1.73", 1000ULL));
+        TEST_CHECK(legHosts.size() == 1u && !legHosts[0].protocolMatch);
+        TEST_CHECK(legHosts[0].curPlayers == 1u && legHosts[0].maxPlayers == REPUBLICMP_TWO_STATES_PLAYERS);
+    }
 
     // Fill version/hostName/mapName completely with non-NUL bytes & control chars.
     LanAnnouncePacket adv = {};
-    memcpy(adv.magic, "RPMPANN1", 8);
+    memcpy(adv.magic, "RPMPANN2", 8);
     adv.protocol = REPUBLICMP_PROTOCOL;
     adv.tcpPort = 5556u;
     adv.serverGuid = 0xAABBCCDDEEFF0011ULL;

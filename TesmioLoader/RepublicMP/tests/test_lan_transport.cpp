@@ -11,6 +11,7 @@
 #include "../transport/network.h"
 #include "../transport/steam_gns_abi.h"
 #include "../lockstep/lockstep_net.h"
+#include "../session/coop_plugin_sync.h"
 #include "../third_party/miniz/miniz.h"
 #include <deque>
 #include <mutex>
@@ -635,7 +636,7 @@ uint16_t ReserveEphemeralTcpPort()
         }
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
         addr.sin_port = 0;
         if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
             closesocket(s);
@@ -4031,6 +4032,10 @@ static bool RunV1822_NetStabilityFixesCase()
 {
     SaveSync_ResetDisconnectForTest();
     ScopedNetLogSink logSink(&V1822NetLogSink);
+    struct ScopedLoopbackListenRestore {
+        ScopedLoopbackListenRestore() { Network_SetLoopbackOnlyForTest(true); }
+        ~ScopedLoopbackListenRestore() { Network_SetLoopbackOnlyForTest(false); }
+    } loopbackGuard;
     SaveSync_Bind(&g_mockHost);
     Network_Bind(&g_mockHost);
     SteamP2P_Bind(&g_mockHost);
@@ -4911,6 +4916,1229 @@ bool Test_V1828_Step7StartupAndHandoff()
     printf("    [V1828-S7d: SyncBlock Live Step 7/7 Sub-Phase Status & Non-Duplicated Elapsed Seconds] ...\n");
     fflush(stdout);
     if (!SubTest_V1828_SyncBlockLiveStep7StatusAndElapsedSeconds()) return false;
+
+    return true;
+}
+
+namespace {
+
+// ===========================================================================
+// Wave 3: 10-Player One-State Hub, 64-Slot SteamP2P, Star Lockstep,
+//         Host-Only Speed, Single-Peer Desync Isolation & T_join Hot-Join
+// ===========================================================================
+
+#pragma pack(push, 1)
+struct S10WireHdr {
+    uint32_t type;
+    uint32_t size;
+};
+struct S10WireGrant {
+    uint64_t tick;
+    int32_t  speed;
+};
+struct S10WireCmdHead {
+    uint64_t afterTick;
+    int32_t  kind;
+};
+struct S10WireHash {
+    uint64_t     tick;
+    StateSummary s;
+};
+struct S10WirePing {
+    uint64_t sentMs;
+    uint8_t  reply;
+};
+struct S10WireCursorV2 {
+    float   x;
+    float   y;
+    float   z;
+    float   camX;
+    float   camZ;
+    float   camPos[3];
+    float   camLookAt[3];
+    uint8_t isPing;
+    uint8_t playerSlot;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(S10WireHdr) == 8, "S10WireHdr must match LsHeader");
+static_assert(sizeof(S10WireGrant) == 12, "S10WireGrant must match LsGrant");
+static_assert(sizeof(S10WireCmdHead) == 12, "S10WireCmdHead must match LsCommandHead");
+static_assert(sizeof(S10WireHash) == 224, "S10WireHash must match LsHash");
+static_assert(sizeof(S10WireCursorV2) == 46, "S10WireCursorV2 must match LsCursorV2");
+
+constexpr uint32_t kS10LsGrant          = 1u;
+constexpr uint32_t kS10LsCmd            = 2u;
+constexpr uint32_t kS10LsCmds           = 3u;
+constexpr uint32_t kS10LsAck            = 4u;
+constexpr uint32_t kS10LsHash           = 5u;
+constexpr uint32_t kS10LsPause          = 7u;
+constexpr uint32_t kS10LsSpeed          = 8u;
+constexpr uint32_t kS10LsPing           = 11u;
+constexpr uint32_t kS10LsDesync         = 12u;
+constexpr uint32_t kS10LsCursor         = 13u;
+constexpr uint32_t kS10LsRoster         = 15u;
+constexpr uint32_t kS10LsHotJoinBarrier = 16u;
+
+StateSummary MakeS10SummaryForTick(uint64_t tick, int extraBuildings = 0)
+{
+    StateSummary s = {};
+    s.day            = 12 + static_cast<int>(tick / 60ULL);
+    s.year           = 1972;
+    s.dayProgress    = 0.35f;
+    s.rub            = 1500000.0 + static_cast<double>(tick) * 10.0;
+    s.usd            = 450000.0;
+    s.buildings      = 24 + extraBuildings;
+    s.vehicles       = 8;
+    s.citizens       = 320;
+    s.hashClock      = 0x1010101000000000ULL ^ tick;
+    s.hashBuildings  = 0x2020202000000000ULL ^ (tick * 131ULL) ^ static_cast<uint64_t>(static_cast<unsigned>(extraBuildings));
+    s.hashVehicles   = 0x3030303000000000ULL ^ (tick * 17ULL);
+    s.hashCitizens   = 0x4040404000000000ULL ^ (tick * 7ULL);
+    return s;
+}
+
+bool SendS10Frame(SOCKET sock, uint32_t type, const void* payload, uint32_t size)
+{
+    const S10WireHdr hdr = { type, size };
+    if (!NetworkSendExact(sock, &hdr, sizeof(hdr))) return false;
+    if (size > 0u && payload && !NetworkSendExact(sock, payload, size)) return false;
+    return true;
+}
+
+struct S10WirePeer {
+    int                   slot = 2;
+    SOCKET                cliSock = INVALID_SOCKET;
+    std::thread           worker;
+    std::atomic<bool>     stop{ false };
+    std::atomic<bool>     emitSampleCmdAndCursor{ false };
+    std::atomic<bool>     divergeHashes{ false };
+    std::atomic<uint64_t> freezeAfterTick{ UINT64_MAX };
+    std::atomic<bool>     sendIdlePings{ false };
+    std::atomic<uint64_t> maxGrantedTick{ 0ULL };
+    std::atomic<uint32_t> relayedCmdCount{ 0u };
+    std::atomic<uint32_t> relayedCmdSenderMask{ 0u };
+    std::atomic<uint32_t> relayedCursorSlotMask{ 0u };
+    std::atomic<uint32_t> lastRosterEntries{ 0u };
+    std::atomic<bool>     gotDesyncFrame{ false };
+
+    S10WirePeer() = default;
+    ~S10WirePeer() { Shutdown(); }
+    S10WirePeer(const S10WirePeer&) = delete;
+    S10WirePeer& operator=(const S10WirePeer&) = delete;
+
+    void Shutdown()
+    {
+        stop.store(true, std::memory_order_release);
+        if (cliSock != INVALID_SOCKET) {
+            NetworkShutdownSocket(cliSock);
+        }
+        if (worker.joinable()) {
+            worker.join();
+        }
+        if (cliSock != INVALID_SOCKET) {
+            NetworkCloseSocket(cliSock);
+            cliSock = INVALID_SOCKET;
+        }
+    }
+
+    bool SendSampleCmdAndCursor(uint64_t tick)
+    {
+        std::vector<uint8_t> cmdBuf(sizeof(S10WireCmdHead) + sizeof(LsMoneyDelta), 0u);
+        S10WireCmdHead ch = { tick - 1ULL, LS_CMD_MONEY };
+        LsMoneyDelta md = { 100.0 * static_cast<double>(slot), 10.0 * static_cast<double>(slot) };
+        memcpy(cmdBuf.data(), &ch, sizeof(ch));
+        memcpy(cmdBuf.data() + sizeof(ch), &md, sizeof(md));
+        if (!SendS10Frame(cliSock, kS10LsCmd, cmdBuf.data(), static_cast<uint32_t>(cmdBuf.size()))) return false;
+
+        S10WireCursorV2 cur = {};
+        cur.x = 100.0f * static_cast<float>(slot);
+        cur.y = 15.0f;
+        cur.z = 200.0f * static_cast<float>(slot);
+        cur.camX = cur.x;
+        cur.camZ = cur.z;
+        cur.camPos[0] = cur.x;
+        cur.camPos[1] = 120.0f;
+        cur.camPos[2] = cur.z;
+        cur.camLookAt[0] = cur.x + 10.0f;
+        cur.camLookAt[1] = 0.0f;
+        cur.camLookAt[2] = cur.z + 10.0f;
+        cur.isPing = static_cast<uint8_t>((slot == 10) ? 1u : 0u);
+        cur.playerSlot = static_cast<uint8_t>(slot);
+        return SendS10Frame(cliSock, kS10LsCursor, &cur, sizeof(cur));
+    }
+
+    bool OnGrantFrame(const uint8_t* body, uint32_t size)
+    {
+        if (size != sizeof(S10WireGrant)) return true;
+        S10WireGrant gr = {};
+        memcpy(&gr, body, sizeof(gr));
+        maxGrantedTick.store(gr.tick, std::memory_order_release);
+        if (gr.tick > freezeAfterTick.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (emitSampleCmdAndCursor.load(std::memory_order_acquire) &&
+            gr.tick == static_cast<uint64_t>(10 + slot)) {
+            if (!SendSampleCmdAndCursor(gr.tick)) return false;
+        }
+        if ((gr.tick % static_cast<uint64_t>(LOCKSTEP_HASH_TICKS)) == 0ULL) {
+            const int extra = divergeHashes.load(std::memory_order_acquire) ? 7 : 0;
+            const S10WireHash wh = { gr.tick, MakeS10SummaryForTick(gr.tick, extra) };
+            if (!SendS10Frame(cliSock, kS10LsHash, &wh, sizeof(wh))) return false;
+        }
+        return SendS10Frame(cliSock, kS10LsAck, &gr.tick, sizeof(gr.tick));
+    }
+
+    bool DispatchFrame(uint32_t type, const std::vector<uint8_t>& body)
+    {
+        const uint32_t sz = static_cast<uint32_t>(body.size());
+        if (type == kS10LsGrant) {
+            return OnGrantFrame(body.data(), sz);
+        }
+        if (type == kS10LsCmds && sz >= sizeof(S10WireCmdHead)) {
+            S10WireCmdHead ch = {};
+            memcpy(&ch, body.data(), sizeof(ch));
+            const unsigned senderId = (static_cast<unsigned>(ch.kind) >> 24) & 0xFFu;
+            const unsigned owner    = (static_cast<unsigned>(ch.kind) >> 16) & 0xFFu;
+            if (owner == 1u && senderId >= 1u && senderId <= 10u) {
+                relayedCmdCount.fetch_add(1u, std::memory_order_relaxed);
+                relayedCmdSenderMask.fetch_or(1u << senderId, std::memory_order_relaxed);
+            }
+        } else if (type == kS10LsCursor && sz >= sizeof(S10WireCursorV2)) {
+            const uint8_t fromSlot = body[sizeof(S10WireCursorV2) - 1u];
+            if (fromSlot >= 1u && fromSlot <= 10u) {
+                relayedCursorSlotMask.fetch_or(1u << fromSlot, std::memory_order_relaxed);
+            }
+        } else if (type == kS10LsRoster && (sz % sizeof(LockstepRosterEntry)) == 0u) {
+            lastRosterEntries.store(sz / static_cast<uint32_t>(sizeof(LockstepRosterEntry)), std::memory_order_release);
+        } else if (type == kS10LsPing && sz == sizeof(S10WirePing)) {
+            if (maxGrantedTick.load(std::memory_order_acquire) <= freezeAfterTick.load(std::memory_order_acquire)) {
+                S10WirePing pong = {};
+                memcpy(&pong, body.data(), sizeof(pong));
+                if (pong.reply == 0u) {
+                    pong.reply = 1u;
+                    return SendS10Frame(cliSock, kS10LsPing, &pong, sizeof(pong));
+                }
+            }
+        } else if (type == kS10LsDesync) {
+            gotDesyncFrame.store(true, std::memory_order_release);
+        }
+        return true;
+    }
+
+    void Start()
+    {
+        worker = std::thread([this]() {
+            std::vector<uint8_t> body;
+            while (!stop.load(std::memory_order_acquire)) {
+                if (!NetworkPollReadableBytes(cliSock, 15u, sizeof(S10WireHdr))) {
+                    if (sendIdlePings.load(std::memory_order_acquire) &&
+                        maxGrantedTick.load(std::memory_order_acquire) <= freezeAfterTick.load(std::memory_order_acquire)) {
+                        const S10WirePing kp = { GetTickCount64(), 0u };
+                        if (!SendS10Frame(cliSock, kS10LsPing, &kp, sizeof(kp))) break;
+                    }
+                    continue;
+                }
+                S10WireHdr hdr = {};
+                if (!NetworkRecvExact(cliSock, &hdr, sizeof(hdr))) break;
+                if (hdr.size > 256u * 1024u) break;
+                body.resize(hdr.size);
+                if (hdr.size > 0u && !NetworkRecvExact(cliSock, body.data(), hdr.size)) break;
+                if (!DispatchFrame(hdr.type, body)) break;
+            }
+        });
+    }
+};
+
+struct ScopedS10StarCluster {
+    S10WirePeer peers[REPUBLICMP_MAX_ONE_STATE_PEERS];
+
+    ~ScopedS10StarCluster()
+    {
+        ShutdownAll();
+    }
+
+    void ShutdownAll()
+    {
+        for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+            peers[i].stop.store(true, std::memory_order_release);
+            if (peers[i].cliSock != INVALID_SOCKET) {
+                NetworkShutdownSocket(peers[i].cliSock);
+            }
+        }
+        LockstepNet_Close();
+        Commands_SetSession(COMMANDS_OFF);
+        LockstepNet_SetHostOnlySpeedControl(false);
+        for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+            peers[i].Shutdown();
+        }
+    }
+
+    bool ConnectNinePeersToHost(bool emitSampleCmds)
+    {
+        for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+            const int slot = i + 2;
+            SOCKET hostSock = INVALID_SOCKET;
+            SOCKET cliSock  = INVALID_SOCKET;
+            if (!OpenLoopbackTcpPair(&hostSock, &cliSock)) return false;
+            char peerName[32] = {};
+            _snprintf_s(peerName, sizeof(peerName), _TRUNCATE, "Comrade_%d", slot);
+            if (!LockstepNet_HostAddPeer(slot, static_cast<uintptr_t>(hostSock),
+                                         0ULL, peerName, static_cast<uint8_t>(slot - 1))) {
+                NetworkCloseSocket(hostSock);
+                NetworkCloseSocket(cliSock);
+                return false;
+            }
+            peers[i].slot = slot;
+            peers[i].cliSock = cliSock;
+            peers[i].emitSampleCmdAndCursor.store(emitSampleCmds, std::memory_order_release);
+            peers[i].Start();
+        }
+        return true;
+    }
+};
+
+bool AdvanceHostTicksBounded(uint64_t fromTick, uint64_t toTick, DWORD perTickTimeoutMs = 3000u)
+{
+    for (uint64_t t = fromTick; t <= toTick; ++t) {
+        const ULONGLONG deadline = GetTickCount64() + perTickTimeoutMs;
+        while (!LockstepNet_MayRun(t)) {
+            LockstepNet_Poll();
+            if (GetTickCount64() >= deadline) return false;
+            Sleep(1);
+        }
+        LockstepNet_Poll();
+        Commands_Boundary(t - 1ULL);
+        LockstepNet_Grant(t, 2);
+        if ((t % static_cast<uint64_t>(LOCKSTEP_HASH_TICKS)) == 0ULL) {
+            LockstepNet_StateAfter(t, MakeS10SummaryForTick(t, 0));
+        }
+    }
+    return true;
+}
+
+bool WaitUntilHostMatchedTick(uint64_t targetTick, DWORD timeoutMs = 3000u)
+{
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    while (LockstepNet_LastMatchedTick() < targetTick) {
+        LockstepNet_Poll();
+        if (GetTickCount64() >= deadline) return false;
+        Sleep(2);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Subtest A: RPMPANN2 + RPMPANN1 compat, Multi-Accept NetworkHostListener,
+//            SteamP2P 64-slot allocation, slotCv isolation, CloseListenSocket,
+//            3-byte HOST_PONG, and SteamP2P_GetSocketPerfStats
+// ---------------------------------------------------------------------------
+
+bool VerifySubTestA_AnnounceV2AndMultiAcceptListener()
+{
+    // 1. RPMPANN2 (146B curPlayers/maxPlayers) + legacy RPMPANN1 (144B) compat
+    static_assert(sizeof(LanAnnouncePacket) == 146u, "RPMPANN2 wire packet must be 146 bytes");
+    LanAnnouncePacket annV2 = {};
+    annV2.protocol      = REPUBLICMP_PROTOCOL;
+    annV2.dllCrc        = 0x74100074u;
+    annV2.tcpPort       = 5556u;
+    annV2.twoStatesMode = 0u;
+    annV2.open          = 1u;
+    annV2.serverGuid    = 0x74A0000011223344ULL;
+    strncpy_s(annV2.version, REPUBLICMP_VERSION, _TRUNCATE);
+    strncpy_s(annV2.hostName, "Hub10Host", _TRUNCATE);
+    strncpy_s(annV2.mapName, "save/hub10", _TRUNCATE);
+    annV2.curPlayers    = 7u;
+    annV2.maxPlayers    = 10u;
+
+    uint8_t wire146[160] = {};
+    TEST_CHECK(LanDiscovery_SerializeAnnounce(annV2, wire146, sizeof(wire146)) == 146u);
+    TEST_CHECK(memcmp(wire146, "RPMPANN2", 8u) == 0);
+
+    LanAnnouncePacket parsedV2 = {};
+    TEST_CHECK(LanDiscovery_ParseAnnounce(wire146, 146u, &parsedV2));
+    TEST_CHECK(parsedV2.curPlayers == 7u && parsedV2.maxPlayers == 10u);
+
+    std::vector<LanHostEntry> hosts;
+    TEST_CHECK(LanDiscovery_UpsertHost(hosts, parsedV2, "192.168.10.1", 1000ULL));
+    TEST_CHECK(hosts.size() == 1u && hosts[0].protocolMatch &&
+               hosts[0].curPlayers == 7u && hosts[0].maxPlayers == 10u);
+
+    uint8_t legacy144[144] = {};
+    memcpy(legacy144, wire146, 144u);
+    memcpy(legacy144, "RPMPANN1", 8u);
+    const uint16_t proto73 = 73u;
+    memcpy(legacy144 + 8u, &proto73, sizeof(proto73));
+    const uint64_t legacyGuid = 0x73B0000055667788ULL;
+    memcpy(legacy144 + 12u, &legacyGuid, sizeof(legacyGuid));
+
+    LanAnnouncePacket parsedV1 = {};
+    TEST_CHECK(LanDiscovery_ParseAnnounce(legacy144, sizeof(legacy144), &parsedV1));
+    TEST_CHECK(parsedV1.protocol == 73 && parsedV1.curPlayers == 1u && parsedV1.maxPlayers == 10u);
+    TEST_CHECK(LanDiscovery_UpsertHost(hosts, parsedV1, "192.168.10.2", 1050ULL));
+    TEST_CHECK(hosts.size() == 2u && !hosts[1].protocolMatch &&
+               hosts[1].curPlayers == 1u && hosts[1].maxPlayers == 10u);
+
+    // 2. Persistent NetworkHostListener (backlog=16) accepting 9 simultaneous loopback TCP clients
+    struct ScopedS10LoopbackListen {
+        ScopedS10LoopbackListen() { Network_SetLoopbackOnlyForTest(true); }
+        ~ScopedS10LoopbackListen() { Network_SetLoopbackOnlyForTest(false); }
+    } s10Loopback;
+    const uint16_t listenPort = ReserveEphemeralTcpPort();
+    TEST_CHECK(listenPort != 0u);
+    NetworkHostListener listener = {};
+    struct ScopedListenerGuard {
+        NetworkHostListener* l;
+        ~ScopedListenerGuard() { if (l) NetworkHostCloseListener(l); }
+    } listenerGuard{ &listener };
+
+    TEST_CHECK(NetworkHostListen(&listener, listenPort));
+    TEST_CHECK(listener.tcpListenSock != INVALID_SOCKET && listener.port == listenPort);
+
+    ScopedWinSocket accepted[REPUBLICMP_MAX_ONE_STATE_PEERS];
+    ScopedWinSocket clients[REPUBLICMP_MAX_ONE_STATE_PEERS];
+    std::thread connectThreads[REPUBLICMP_MAX_ONE_STATE_PEERS];
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        connectThreads[i] = std::thread([&clients, i, listenPort]() {
+            clients[i].s = NetworkConnect("127.0.0.1", listenPort, 3000u, 3000u, nullptr);
+        });
+    }
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        accepted[i].s = NetworkHostAcceptNext(&listener, 3000u, 2000u, nullptr);
+    }
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        if (connectThreads[i].joinable()) connectThreads[i].join();
+        TEST_CHECK(clients[i].s != INVALID_SOCKET);
+        TEST_CHECK(accepted[i].s != INVALID_SOCKET);
+    }
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        const uint32_t token = 0x51000000u + static_cast<uint32_t>(i);
+        TEST_CHECK(NetworkSendExact(clients[i].s, &token, sizeof(token)));
+    }
+    uint32_t seenMask = 0u;
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        uint32_t got = 0u;
+        TEST_CHECK(NetworkRecvExact(accepted[i].s, &got, sizeof(got)));
+        TEST_CHECK(got >= 0x51000000u && got < 0x51000000u + REPUBLICMP_MAX_ONE_STATE_PEERS);
+        seenMask |= (1u << (got - 0x51000000u));
+    }
+    TEST_CHECK(seenMask == ((1u << REPUBLICMP_MAX_ONE_STATE_PEERS) - 1u));
+
+    NetworkHostCloseListener(&listener);
+    TEST_CHECK(listener.tcpListenSock == INVALID_SOCKET && !listener.steamAvail);
+    TEST_CHECK(NetworkHostAcceptNext(&listener, 25u, 25u, nullptr) == INVALID_SOCKET);
+    return true;
+}
+
+bool VerifySubTestA_SteamP2P64SlotsSlotCvPongAndPerfStats()
+{
+    // 1. 64-slot virtual socket allocation (exceeding old 32-slot cap) + 65th rejection + clean release
+    std::vector<ScopedSteamTestSocket> pool(64);
+    int allocated = 0;
+    for (int i = 0; i < 64; ++i) {
+        pool[static_cast<size_t>(i)].s = SteamP2P_CreateTestSocketForTest(
+            76561198100000000ULL + static_cast<uint64_t>(i), LOCKSTEP_PORT,
+            static_cast<uint32_t>(9100 + i), 0u, true);
+        if (pool[static_cast<size_t>(i)].s == INVALID_SOCKET) break;
+        ++allocated;
+    }
+    TEST_CHECK(allocated == 64);
+    TEST_CHECK(SteamP2P_CreateTestSocketForTest(76561198100000999ULL, LOCKSTEP_PORT, 9999u, 0u, true) == INVALID_SOCKET);
+    pool.clear(); // closes all 64 slots cleanly
+
+    // 2. Per-slot slotCv isolation: injecting frame into sockB wakes ONLY sockB, NOT sockA!
+    ScopedSteamTestSocket sockA, sockB;
+    sockA.s = SteamP2P_CreateTestSocketForTest(76561198200000001ULL, LOCKSTEP_PORT, 4101u, 0u, true);
+    sockB.s = SteamP2P_CreateTestSocketForTest(76561198200000002ULL, LOCKSTEP_PORT, 4102u, 0u, true);
+    TEST_CHECK(sockA.s != INVALID_SOCKET && sockB.s != INVALID_SOCKET);
+
+    std::atomic<int> resA{ -99 };
+    std::atomic<int> resB{ -99 };
+    std::atomic<ULONGLONG> elapsedA{ 0ULL };
+    std::atomic<ULONGLONG> elapsedB{ 0ULL };
+    std::thread waiterA([&]() {
+        const ULONGLONG t0 = GetTickCount64();
+        resA.store(SteamP2P_PollReadable(sockA.s, 260u, 4u), std::memory_order_release);
+        elapsedA.store(GetTickCount64() - t0, std::memory_order_release);
+    });
+    std::thread waiterB([&]() {
+        const ULONGLONG t0 = GetTickCount64();
+        resB.store(SteamP2P_PollReadable(sockB.s, 2000u, 4u), std::memory_order_release);
+        elapsedB.store(GetTickCount64() - t0, std::memory_order_release);
+    });
+    Sleep(30);
+    const uint32_t payloadB = 0xCAFEBABEu;
+    SteamP2P_InjectTestFrameForTest(
+        76561198200000002ULL, 3u /* P2P_FRAME_DATA */, LOCKSTEP_PORT, 4102u, &payloadB, sizeof(payloadB));
+    waiterB.join();
+    waiterA.join();
+    TEST_CHECK(resB.load() == 1 && elapsedB.load() < 220ULL);
+    TEST_CHECK(resA.load() == 0 && elapsedA.load() >= 200ULL);
+
+    // 3. 3-byte HOST_PONG (open, curPlayers, maxPlayers) probe cache & dirty-bit transitions
+    SteamP2P_ResetHostProbes();
+    (void)SteamP2P_ConsumeHostProbeDirty();
+    const uint8_t pong3A[3] = { 1u, 6u, 10u };
+    SteamP2P_InjectTestFrameForTest(
+        76561198300000077ULL, 6u /* P2P_FRAME_HOST_PONG */, SAVE_SYNC_PORT, 0u, pong3A, sizeof(pong3A));
+    TEST_CHECK(SteamP2P_ConsumeHostProbeDirty());
+    TEST_CHECK(!SteamP2P_ConsumeHostProbeDirty());
+    // Identical curPlayers/maxPlayers keeps dirty == false; curPlayers change 6 -> 7 marks dirty == true!
+    SteamP2P_InjectTestFrameForTest(
+        76561198300000077ULL, 6u /* P2P_FRAME_HOST_PONG */, SAVE_SYNC_PORT, 0u, pong3A, sizeof(pong3A));
+    TEST_CHECK(!SteamP2P_ConsumeHostProbeDirty());
+    const uint8_t pong3B[3] = { 1u, 7u, 10u };
+    SteamP2P_InjectTestFrameForTest(
+        76561198300000077ULL, 6u /* P2P_FRAME_HOST_PONG */, SAVE_SYNC_PORT, 0u, pong3B, sizeof(pong3B));
+    TEST_CHECK(SteamP2P_ConsumeHostProbeDirty());
+    SteamP2P_ResetHostProbes();
+
+    // 4. SteamP2P_CloseListenSocket & SteamP2P_GetSocketPerfStats under Mock GNS
+    ScopedMockGnsEnv gnsEnv(5u, 512u * 1024u);
+    gnsEnv.hub.conn1Relayed = true;
+    SteamP2P_PrepareAccept(SAVE_SYNC_PORT);
+    TEST_CHECK(gnsEnv.hub.listenSock != 0u);
+    SteamP2P_CloseListenSocket(SAVE_SYNC_PORT);
+    TEST_CHECK(gnsEnv.hub.listenSock == 0u);
+
+    ScopedSteamTestSocket gnsHostSock, gnsCliSock;
+    TEST_CHECK(OpenMockGnsConnectedPair(&gnsEnv.hub, &gnsHostSock.s, &gnsCliSock.s));
+    bool connected = false;
+    bool relay = false;
+    int queuedBytes = -1;
+    int pingMs = -1;
+    TEST_CHECK(!SteamP2P_GetSocketPerfStats(INVALID_SOCKET, &connected, &relay, &queuedBytes, &pingMs));
+    TEST_CHECK(SteamP2P_GetSocketPerfStats(gnsCliSock.s, &connected, &relay, &queuedBytes, &pingMs));
+    TEST_CHECK(connected && relay && queuedBytes >= 0 && pingMs == 25);
+    TEST_CHECK(SteamP2P_GetSocketPerfStats(gnsHostSock.s, &connected, &relay, &queuedBytes, &pingMs));
+    TEST_CHECK(connected && !relay && queuedBytes >= 0 && pingMs == 25);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Subtest B: 10-Peer Star Lockstep (1 Host + 9 Clients), Mode=0 Commands
+//            (senderPlayerId vs stateOwner==1) & CoopPluginSync HOST_ONLY Fix
+// ---------------------------------------------------------------------------
+
+struct S10PluginCmdObserveState {
+    int  calls = 0;
+    bool lastIsRemote = false;
+    int  lastStateOwner = 0;
+    int  lastSenderRole = -1;
+    int  lastSenderStateIdx = -1;
+};
+
+S10PluginCmdObserveState g_s10PlugObs = {};
+
+void S10TestPluginOnCommand(int senderRole, int senderStateIdx, unsigned short cmdId,
+                            const void* payload, unsigned payloadLen)
+{
+    (void)cmdId;
+    (void)payload;
+    (void)payloadLen;
+    ++g_s10PlugObs.calls;
+    g_s10PlugObs.lastIsRemote       = Commands_IsApplyingRemote();
+    g_s10PlugObs.lastStateOwner     = TwoStates_GetCommandOwner();
+    g_s10PlugObs.lastSenderRole     = senderRole;
+    g_s10PlugObs.lastSenderStateIdx = senderStateIdx;
+}
+
+std::vector<uint8_t> BuildS10PluginOpaquePacket(uint64_t pluginHash, uint16_t flags, int32_t spoofedSenderRole)
+{
+    LsPluginOpaqueHeader hdr = {};
+    hdr.pluginIdHash   = pluginHash;
+    hdr.cmdId          = 7u;
+    hdr.flags          = flags;
+    hdr.senderRole     = spoofedSenderRole;
+    hdr.senderStateIdx = 0;
+    hdr.payloadLen     = 4u;
+    const uint32_t bodyWord = 0x12345678u;
+    std::vector<uint8_t> out(sizeof(hdr) + sizeof(bodyWord), 0u);
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    memcpy(out.data() + sizeof(hdr), &bodyWord, sizeof(bodyWord));
+    return out;
+}
+
+bool VerifySubTestB_TenPeerStarLockstep120Ticks()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    TwoStates_SetMode(COOP_MODE_ONE_STATE);
+
+    ScopedS10StarCluster star;
+    LockstepNet_HostInitSession();
+    LockstepNet_SetHostOnlySpeedControl(true);
+    Commands_SetSession(COMMANDS_HOST);
+
+    TEST_CHECK(LockstepNet_IsHost() && LockstepNet_LocalPlayerId() == 1);
+    TEST_CHECK(star.ConnectNinePeersToHost(true));
+    TEST_CHECK(LockstepNet_ActivePeerCount() == 9);
+
+    LockstepRosterEntry roster[REPUBLICMP_MAX_ONE_STATE_PLAYERS] = {};
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PLAYERS; ++i) {
+        roster[i].playerSlot = static_cast<uint8_t>(i + 1);
+        roster[i].colorIdx   = static_cast<uint8_t>(i);
+        roster[i].active     = 1u;
+        roster[i].rttMs      = static_cast<uint16_t>(5u + i);
+        _snprintf_s(roster[i].playerName, sizeof(roster[i].playerName), _TRUNCATE,
+                    i == 0 ? "Host_1" : "Comrade_%d", i + 1);
+    }
+    LockstepNet_BroadcastRoster(roster, REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+
+    double* worldRub = reinterpret_cast<double*>(g_mockExeBuffer + 0xA1EF20 + 0x5B0);
+    *worldRub = 10000.0;
+
+    TEST_CHECK(AdvanceHostTicksBounded(1ULL, 124ULL, 4000u));
+    TEST_CHECK(WaitUntilHostMatchedTick(120ULL, 4000u));
+
+    TEST_CHECK(LockstepNet_ActivePeerCount() == 9);
+    TEST_CHECK(LockstepNet_LastMatchedTick() == 120ULL);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+
+    // Sum of 100.0 * slot for slots 2..10 is 100.0 * 54 == 5400.0
+    TEST_CHECK(fabs(*worldRub - 15400.0) < 0.01);
+
+    // Verify Host collected all 9 distinct peer cursors (slots 2..10)
+    PartnerCursorInfo peerCursors[REPUBLICMP_MAX_ONE_STATE_PLAYERS] = {};
+    uint32_t hostCursorMask = 0u;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        LockstepNet_Poll();
+        hostCursorMask = 0u;
+        int nCur = 0;
+        LockstepNet_GetPeerCursors(peerCursors, REPUBLICMP_MAX_ONE_STATE_PLAYERS, &nCur);
+        for (int i = 0; i < nCur; ++i) {
+            if (peerCursors[i].valid && peerCursors[i].playerSlot >= 2u && peerCursors[i].playerSlot <= 10u &&
+                fabsf(peerCursors[i].x - 100.0f * static_cast<float>(peerCursors[i].playerSlot)) < 0.5f) {
+                hostCursorMask |= (1u << peerCursors[i].playerSlot);
+            }
+        }
+        if (hostCursorMask == 0x7FCu) break; // bits 2..10
+        Sleep(10);
+    }
+    TEST_CHECK(hostCursorMask == 0x7FCu);
+
+    // Verify star relay delivered all 9 LS_CMDS, all 8 peer cursors, and 10-entry LS_ROSTER to every client
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        const int mySlot = i + 2;
+        const uint32_t expectedOtherCursors = 0x7FCu & ~(1u << mySlot);
+        for (int wait = 0; wait < 50; ++wait) {
+            if (star.peers[i].relayedCmdSenderMask.load() == 0x7FCu &&
+                (star.peers[i].relayedCursorSlotMask.load() & expectedOtherCursors) == expectedOtherCursors &&
+                star.peers[i].lastRosterEntries.load() == 10u) {
+                break;
+            }
+            Sleep(10);
+        }
+        TEST_CHECK(star.peers[i].relayedCmdCount.load() == 9u);
+        TEST_CHECK(star.peers[i].relayedCmdSenderMask.load() == 0x7FCu);
+        TEST_CHECK((star.peers[i].relayedCursorSlotMask.load() & expectedOtherCursors) == expectedOtherCursors);
+        TEST_CHECK(star.peers[i].lastRosterEntries.load() == 10u);
+    }
+    star.ShutdownAll();
+    return true;
+}
+
+bool VerifySubTestB_CommandsMode0AndPluginHostOnly()
+{
+    struct ScopedPluginRegCleanup {
+        ~ScopedPluginRegCleanup()
+        {
+            LockstepNet_Close();
+            Commands_SetSession(COMMANDS_OFF);
+            CoopPluginSync_ResetRegistryForTest();
+            CoopPluginSync_Bind(&g_mockHost);
+            TwoStates_OnSessionEnded();
+        }
+    } cleanup;
+
+    TwoStates_OnSessionEnded();
+    TwoStates_SetMode(COOP_MODE_ONE_STATE);
+    CoopPluginSync_ResetRegistryForTest();
+    CoopPluginSync_Bind(&g_mockHost);
+
+    const TsmCoopSyncApi_v1* api = CoopPluginSync_GetApi();
+    TEST_CHECK(api != nullptr && api->registerPlugin != nullptr);
+    TsmCoopPluginCallbacks_v1 cb = {};
+    cb.structSize        = sizeof(cb);
+    cb.pluginId          = "s10_hub_probe";
+    cb.pluginNetVersion  = 1u;
+    cb.onCommand         = &S10TestPluginOnCommand;
+    TEST_CHECK(api->registerPlugin(&cb) != 0);
+
+    char normId[COOP_PLUGIN_ID_CAP] = {};
+    uint64_t plugHash = 0ULL;
+    TEST_CHECK(CoopPluginSync_ParseAndHashPluginId("s10_hub_probe", normId, &plugHash));
+
+    // 1. Mode=0 command separation: Client #2 sends command -> stateOwner == 1 everywhere,
+    //    isRemote == true on Host (slot 1) & Clients #3..#10, and isRemote == false ONLY on Client #2!
+    const auto normalPkt = BuildS10PluginOpaquePacket(plugHash, 0u, 1);
+    g_s10PlugObs = {};
+    LockstepNet_HostInitSession();
+    Commands_SetSession(COMMANDS_HOST);
+    Commands_SubmitRemote(LS_CMD_PLUGIN_OPAQUE, /*fromPlayerId=*/2, normalPkt.data(), normalPkt.size());
+    Commands_Boundary(10ULL);
+    TEST_CHECK(g_s10PlugObs.calls == 1);
+    TEST_CHECK(g_s10PlugObs.lastStateOwner == 1 && g_s10PlugObs.lastIsRemote);
+    LockstepNet_Close();
+
+    const int packedFromClient2 = LS_CMD_PLUGIN_OPAQUE | (1 << 16) | (2 << 24);
+    for (int clientSlot = 2; clientSlot <= REPUBLICMP_MAX_ONE_STATE_PLAYERS; ++clientSlot) {
+        ScopedWinSocket srvPeer;
+        SOCKET cliSock = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&srvPeer.s, &cliSock));
+        TEST_CHECK(LockstepNet_ClientAdoptHost(clientSlot, static_cast<uintptr_t>(cliSock), 0ULL, nullptr));
+        TEST_CHECK(LockstepNet_LocalPlayerId() == clientSlot);
+        Commands_SetSession(COMMANDS_PLAYER);
+
+        g_s10PlugObs = {};
+        Commands_Receive(packedFromClient2, static_cast<unsigned long long>(20 + clientSlot),
+                         normalPkt.data(), normalPkt.size());
+        Commands_Boundary(static_cast<unsigned long long>(20 + clientSlot));
+        TEST_CHECK(g_s10PlugObs.calls == 1);
+        TEST_CHECK(g_s10PlugObs.lastStateOwner == 1);
+        if (clientSlot == 2) {
+            TEST_CHECK(!g_s10PlugObs.lastIsRemote);
+        } else {
+            TEST_CHECK(g_s10PlugObs.lastIsRemote);
+        }
+        LockstepNet_Close();
+    }
+
+    // 2. CoopPluginSync HOST_ONLY fix: MUST reject TSM_COOP_CMD_HOST_ONLY for ALL clients 2..10
+    //    even when stateOwner == 1 and packet header maliciously spoofs senderRole == 0!
+    LockstepNet_HostInitSession();
+    Commands_SetSession(COMMANDS_HOST);
+    g_s10PlugObs = {};
+
+    for (int senderId = 2; senderId <= REPUBLICMP_MAX_ONE_STATE_PLAYERS; ++senderId) {
+        auto sanitizePkt = BuildS10PluginOpaquePacket(plugHash, TSM_COOP_CMD_HOST_ONLY, /*spoofedSenderRole=*/0);
+        TEST_CHECK(CoopPluginSync_SanitizeRemoteOpaqueCommand(
+            sanitizePkt.data(), sanitizePkt.size(), senderId, /*stateOwner=*/1));
+        LsPluginOpaqueHeader afterSanitize = {};
+        memcpy(&afterSanitize, sanitizePkt.data(), sizeof(afterSanitize));
+        TEST_CHECK(afterSanitize.senderRole == (senderId - 1) && afterSanitize.senderRole != 0);
+        TEST_CHECK(afterSanitize.senderStateIdx == 0);
+
+        // Rejected by ApplyOpaqueCommand (both sanitized and raw spoofed) and via Host Commands_SubmitRemote!
+        TEST_CHECK(!CoopPluginSync_ApplyOpaqueCommand(
+            sanitizePkt.data(), sanitizePkt.size(), senderId, /*stateOwner=*/1));
+        const auto rawSpoofed = BuildS10PluginOpaquePacket(plugHash, TSM_COOP_CMD_HOST_ONLY, /*spoofedSenderRole=*/0);
+        TEST_CHECK(!CoopPluginSync_ApplyOpaqueCommand(
+            rawSpoofed.data(), rawSpoofed.size(), senderId, /*stateOwner=*/1));
+        Commands_SubmitRemote(LS_CMD_PLUGIN_OPAQUE, senderId, rawSpoofed.data(), rawSpoofed.size());
+        Commands_Boundary(static_cast<unsigned long long>(50 + senderId));
+        TEST_CHECK(g_s10PlugObs.calls == 0);
+    }
+
+    // Positive control: actual Host (senderPlayerId == 1, effRole == 0) is accepted in stateOwner == 1!
+    const auto hostPkt = BuildS10PluginOpaquePacket(plugHash, TSM_COOP_CMD_HOST_ONLY, 0);
+    TEST_CHECK(CoopPluginSync_ApplyOpaqueCommand(hostPkt.data(), hostPkt.size(), /*senderPlayerId=*/1, /*stateOwner=*/1));
+    TEST_CHECK(g_s10PlugObs.calls == 1 && g_s10PlugObs.lastSenderRole == 0 && g_s10PlugObs.lastSenderStateIdx == 0);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Subtest C: Decision #2 — Host-Only Pause/Speed, RemoteBoost Auto-Clear on
+//            HostRemovePeer, and Explicit LS_PAUSE(wantPaused=1) Idempotency
+// ---------------------------------------------------------------------------
+
+bool SubTestC_HostOnlySpeedPauseAndBoostCleanup()
+{
+    struct ScopedLockstepClose {
+        ~ScopedLockstepClose()
+        {
+            LockstepNet_Close();
+            LockstepNet_SetHostOnlySpeedControl(false);
+        }
+    } guard;
+
+    // 1. Host-only speed control active (Mode=0): LS_PAUSE, LS_SPEED, and boost 11 from Clients #3 & #7 ignored!
+    LockstepNet_HostInitSession();
+    LockstepNet_SetHostOnlySpeedControl(true);
+
+    ScopedWinSocket cli3, cli7;
+    SOCKET srv3 = INVALID_SOCKET, srv7 = INVALID_SOCKET;
+    TEST_CHECK(OpenLoopbackTcpPair(&srv3, &cli3.s));
+    TEST_CHECK(OpenLoopbackTcpPair(&srv7, &cli7.s));
+    TEST_CHECK(LockstepNet_HostAddPeer(3, static_cast<uintptr_t>(srv3), 0ULL, "Peer3", 2u));
+    TEST_CHECK(LockstepNet_HostAddPeer(7, static_cast<uintptr_t>(srv7), 0ULL, "Peer7", 6u));
+
+    const uint8_t wantPausedOne = 1u;
+    const int32_t speedTwo      = 2;
+    const int32_t boostOn       = 11;
+    const uint64_t syncAck      = 1ULL;
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsPause, nullptr, 0u));
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsPause, &wantPausedOne, sizeof(wantPausedOne)));
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsSpeed, &speedTwo, sizeof(speedTwo)));
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsSpeed, &boostOn, sizeof(boostOn)));
+    TEST_CHECK(SendS10Frame(cli7.s, kS10LsPause, &wantPausedOne, sizeof(wantPausedOne)));
+    TEST_CHECK(SendS10Frame(cli7.s, kS10LsSpeed, &boostOn, sizeof(boostOn)));
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsAck, &syncAck, sizeof(syncAck)));
+    TEST_CHECK(SendS10Frame(cli7.s, kS10LsAck, &syncAck, sizeof(syncAck)));
+
+    LockstepNet_Grant(1ULL, 1);
+    for (int i = 0; i < 40; ++i) {
+        LockstepNet_Poll();
+        if (LockstepNet_Flow().behind == 0ULL) break;
+        Sleep(5);
+    }
+    bool wantPausedOut = false;
+    TEST_CHECK(LockstepNet_Flow().behind == 0ULL);
+    TEST_CHECK(LockstepNet_TakePauseToggles() == 0);
+    TEST_CHECK(!LockstepNet_TakePauseRequest(&wantPausedOut));
+    TEST_CHECK(LockstepNet_TakeSpeedRequest() == 0);
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 0);
+
+    // 2. Shared speed control (Mode=1): per-slot remoteBoost auto-cleared on HostRemovePeer +
+    //    explicit LS_PAUSE(wantPaused=1) from two peers stays paused (no double toggle!)
+    LockstepNet_SetHostOnlySpeedControl(false);
+    const uint64_t syncAck2 = 2ULL;
+    LockstepNet_Grant(2ULL, 1);
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsSpeed, &boostOn, sizeof(boostOn)));
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsPause, &wantPausedOne, sizeof(wantPausedOne)));
+    TEST_CHECK(SendS10Frame(cli7.s, kS10LsPause, &wantPausedOne, sizeof(wantPausedOne)));
+    TEST_CHECK(SendS10Frame(cli3.s, kS10LsAck, &syncAck2, sizeof(syncAck2)));
+    TEST_CHECK(SendS10Frame(cli7.s, kS10LsAck, &syncAck2, sizeof(syncAck2)));
+
+    for (int i = 0; i < 40; ++i) {
+        LockstepNet_Poll();
+        if (LockstepNet_Flow().behind == 0ULL && LockstepNet_MaxRemoteBoost() == 1) break;
+        Sleep(5);
+    }
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 1);
+    TEST_CHECK(LockstepNet_TakePauseToggles() == 0);
+    wantPausedOut = false;
+    TEST_CHECK(LockstepNet_TakePauseRequest(&wantPausedOut) && wantPausedOut);
+
+    // Evicting Peer #3 must immediately clear its remoteBoost (no permanent 3x boost leak!)
+    LockstepNet_HostRemovePeer(3, "disconnect", false);
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 0);
+    TEST_CHECK(LockstepNet_ActivePeerCount() == 1);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Subtest D: Decision #3 — Single-Peer Desync Eviction ("только одного дебила")
+//            & Peer #5 Silence Timeout Un-Stall
+// ---------------------------------------------------------------------------
+
+bool SubTestD_SinglePeerDesyncAndSilenceTimeoutIsolation()
+{
+    TwoStates_OnSessionEnded();
+    TwoStates_SetMode(COOP_MODE_ONE_STATE);
+
+    ScopedS10StarCluster star;
+    LockstepNet_HostInitSession();
+    LockstepNet_SetHostOnlySpeedControl(true);
+    Commands_SetSession(COMMANDS_HOST);
+
+    TEST_CHECK(star.ConnectNinePeersToHost(false));
+    TEST_CHECK(LockstepNet_ActivePeerCount() == 9);
+
+    // Peer #7 (index 5) sends 3 consecutive mismatched LS_HASH at ticks 60, 120, 180
+    star.peers[7 - 2].divergeHashes.store(true, std::memory_order_release);
+
+    TEST_CHECK(AdvanceHostTicksBounded(1ULL, 182ULL, 4000u));
+    TEST_CHECK(WaitUntilHostMatchedTick(180ULL, 4000u));
+
+    for (int wait = 0; wait < 60 && !star.peers[7 - 2].gotDesyncFrame.load(); ++wait) {
+        LockstepNet_Poll();
+        Sleep(10);
+    }
+
+    // ONLY Peer #7 received LS_DESYNC and was evicted; global Desync() stays empty!
+    TEST_CHECK(star.peers[7 - 2].gotDesyncFrame.load());
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        if ((i + 2) != 7) {
+            TEST_CHECK(!star.peers[i].gotDesyncFrame.load());
+        }
+    }
+    TEST_CHECK(LockstepNet_ActivePeerCount() == 8);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+
+    LockstepPeerHealthEvent events[16] = {};
+    const int nDesyncEv = LockstepNet_CheckPeerHealthAndDrainEvents(20000ULL, 20000ULL, events, 16);
+    bool sawPeer7DesyncEvent = false;
+    for (int i = 0; i < nDesyncEv; ++i) {
+        if (events[i].playerSlot == 7 && strcmp(events[i].reason, "desync") == 0) {
+            sawPeer7DesyncEvent = true;
+        }
+    }
+    TEST_CHECK(sawPeer7DesyncEvent);
+
+    // Host + remaining 8 healthy peers (#2..#6, #8..#10) continue uninterrupted to tick 240!
+    TEST_CHECK(AdvanceHostTicksBounded(183ULL, 240ULL, 4000u));
+    TEST_CHECK(WaitUntilHostMatchedTick(240ULL, 4000u));
+    TEST_CHECK(LockstepNet_ActivePeerCount() == 8);
+    TEST_CHECK(LockstepNet_LastMatchedTick() == 240ULL);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+
+    // Freeze Peer #5 at completedTick == 240 while the other 7 healthy peers keep sending pings & ACKs
+    star.peers[5 - 2].freezeAfterTick.store(240ULL, std::memory_order_release);
+    for (int i = 0; i < REPUBLICMP_MAX_ONE_STATE_PEERS; ++i) {
+        const int s = i + 2;
+        if (s != 7 && s != 5) {
+            star.peers[i].sendIdlePings.store(true, std::memory_order_release);
+        }
+    }
+
+    uint64_t stallTick = 241ULL;
+    for (uint64_t t = 241ULL; t <= 265ULL; ++t) {
+        LockstepNet_Poll();
+        if (!LockstepNet_MayRun(t)) {
+            stallTick = t;
+            break;
+        }
+        LockstepNet_Grant(t, 2);
+        stallTick = t + 1ULL;
+        Sleep(2);
+    }
+    TEST_CHECK(!LockstepNet_MayRun(stallTick));
+    TEST_CHECK(LockstepNet_SlowestPeerSlot() == 5);
+
+    // Wait past short silence budget (70ms > 45ms) while healthy peers keep pinging every ~15ms
+    Sleep(75);
+    LockstepNet_Poll();
+    memset(events, 0, sizeof(events));
+    const int nTimeoutEv = LockstepNet_CheckPeerHealthAndDrainEvents(45ULL, 45ULL, events, 16);
+    bool sawPeer5Timeout = false;
+    for (int i = 0; i < nTimeoutEv; ++i) {
+        if (events[i].playerSlot == 5 && strcmp(events[i].reason, "silence_timeout") == 0) {
+            sawPeer5Timeout = true;
+        } else {
+            // No healthy peer may be evicted!
+            TEST_CHECK(false);
+        }
+    }
+    TEST_CHECK(sawPeer5Timeout);
+    TEST_CHECK(LockstepNet_ActivePeerCount() == 7);
+    TEST_CHECK(LockstepNet_MayRun(stallTick));
+
+    star.ShutdownAll();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Subtest E: Decision #1 — MaxPlayers vs Mode=1 Lock, SessionHello/WelcomeV74,
+//            Locked DLC Mask, LS_HOTJOIN_BARRIER + PendingHotJoinTick(T_join),
+//            10-Slot Cameras in republicmp_coop.ini & Concurrent _P<slot>_ Logs
+// ---------------------------------------------------------------------------
+
+void NoopS10MockLoadWorld() {}
+
+bool SeedMockSimPatchesForSessionLoadTest()
+{
+    static const unsigned kSimPatchRvas[] = {
+        0x6D8F25u, 0x6DF912u, 0x6E3131u, 0x6E19A0u, 0x69F1DCu, 0x69FA21u, 0x56F016u,
+        0x1557E7u, 0x1741E6u, 0x0138C2u, 0x0138F7u, 0x01392Du, 0x0139A2u, 0x41E0EFu,
+        0x15615Eu, 0x1561DEu, 0x6D1BDCu, 0x334A7Au, 0x334C03u, 0x76F383u, 0x165195u,
+        0x1D63FBu, 0x32B3BBu, 0x8742F3u, 0x012411u, 0x1B1E03u, 0x155559u, 0x69BF35u,
+        0x1EC822u, BLD_INIT_VIS_PATCH_RVA, SEG_SITE_VIS_PATCH_RVA,
+    };
+    for (unsigned rva : kSimPatchRvas) {
+        unsigned char orig[32] = {};
+        unsigned char sz = 0u;
+        if (!SimPatches_GetBytePatchBytesForTest(rva, orig, nullptr, &sz) || sz == 0u) {
+            return false;
+        }
+        memcpy(g_mockExeBuffer + rva, orig, sz);
+    }
+    return true;
+}
+
+bool VerifySubTestE_MaxPlayersHandshakeAndLockedDlc()
+{
+    struct ScopedSubERestore {
+        BYTE savedDlcBytes[5] = {};
+        ScopedSubERestore()
+        {
+            memcpy(savedDlcBytes, g_mockExeBuffer + 0x9E0838u, sizeof(savedDlcBytes));
+        }
+        ~ScopedSubERestore()
+        {
+            ModSync_RestoreSessionDlcMask(g_mockExeBuffer);
+            memcpy(g_mockExeBuffer + 0x9E0838u, savedDlcBytes, sizeof(savedDlcBytes));
+            ModSync_ResetDlcMaskCacheForTest();
+            ModSync_EndSession();
+            SaveSync_SetTestSessionState(SESSION_IDLE);
+            TwoStates_SetMode(COOP_MODE_ONE_STATE);
+            TwoStates_SetMaxPlayers(REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+            TwoStates_OnSessionEnded();
+        }
+    } restore;
+
+    // 1. TwoStates_SetMaxPlayers(10) in Mode=0 vs strict EffectiveMaxPlayers() == 2 in Mode=1
+    TwoStates_SetMode(COOP_MODE_ONE_STATE);
+    TwoStates_SetMaxPlayers(10);
+    TEST_CHECK(TwoStates_GetMaxPlayers() == 10 && TwoStates_GetEffectiveMaxPlayers() == 10);
+    TwoStates_SetMaxPlayers(1);
+    TEST_CHECK(TwoStates_GetMaxPlayers() == 2);
+    TwoStates_SetMaxPlayers(99);
+    TEST_CHECK(TwoStates_GetMaxPlayers() == 10);
+
+    TwoStates_SetMode(COOP_MODE_TWO_STATES);
+    TEST_CHECK(TwoStates_GetEffectiveMaxPlayers() == 2);
+    TEST_CHECK(TwoStates_GetMaxPlayers() == 10);
+    TwoStates_SetMode(COOP_MODE_ONE_STATE);
+    TEST_CHECK(TwoStates_GetEffectiveMaxPlayers() == 10);
+
+    // 2. SessionHelloV74 (128B) / SessionWelcomeV74 (256B) wire layout & loopback v74 exchange
+    static_assert(sizeof(SessionHelloV74) == 128u, "SessionHelloV74 must be 128B");
+    static_assert(sizeof(SessionWelcomeV74) == 256u, "SessionWelcomeV74 must be 256B");
+    ScopedWinSocket hsSrv, hsCli;
+    TEST_CHECK(OpenLoopbackTcpPair(&hsSrv.s, &hsCli.s));
+    bool hostHsOk = false;
+    char hostWhy[128] = {}, cliWhy[128] = {};
+    std::thread hsTh([&]() {
+        hostHsOk = SaveSync_ExchangeHelloOverSocketForTest(
+            static_cast<uintptr_t>(hsSrv.s), true, hostWhy, sizeof(hostWhy));
+    });
+    const bool cliHsOk = SaveSync_ExchangeHelloOverSocketForTest(
+        static_cast<uintptr_t>(hsCli.s), false, cliWhy, sizeof(cliWhy));
+    hsTh.join();
+    TEST_CHECK(hostHsOk && cliHsOk);
+
+    // 3. ModSync lobby DLC intersection + post-load locked common DLC mask (reject missing, mask extra)
+    ModSync_EndSession();
+    ModSync_ResetDlcMaskCacheForTest();
+    const uint32_t peerMasks[2] = { 0x07u, 0x0Du }; // {dlc1,2,3} & {dlc1,3,4} -> 0x05u (dlc1, dlc3)
+    TEST_CHECK(ModSync_ComputeLobbyCommonDlcMask(0x1Fu, peerMasks, 2, 0x01u) == 0x05u);
+
+    ModSync_SetHostDlcMask(0x1Fu);
+    ModSync_SetPeerDlcMask(2, 0x07u, true);
+    ModSync_SetPeerDlcMask(3, 0x0Du, true);
+    TEST_CHECK(ModSync_GetActiveCommonDlcMask() == 0x05u);
+
+    ModSync_LockSessionDlcMask(0x05u);
+    TEST_CHECK(ModSync_IsSessionDlcMaskLocked() && ModSync_GetLockedCommonDlcMask() == 0x05u);
+    // Post-load peer mutation cannot alter locked session mask!
+    ModSync_SetPeerDlcMask(4, 0x01u, true);
+    TEST_CHECK(ModSync_GetActiveCommonDlcMask() == 0x05u);
+
+    // Hot-join client missing required DLC3 (owns only 0x01u) fails locked mask check;
+    // client owning extra DLCs (0x1Fu) has extra DLC bytes [dlc2, dlc4, dlc5] masked off!
+    const uint32_t locked = ModSync_GetLockedCommonDlcMask();
+    const uint32_t missingDlcClientMask = 0x01u; // missing dlc3 (0x04)
+    TEST_CHECK((locked & ~missingDlcClientMask) == 0x04u);
+
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME);
+    TEST_CHECK(SaveSync_CheckBuildingDlcAllowed("dlc1_monument"));
+    TEST_CHECK(SaveSync_CheckBuildingDlcAllowed("dlc3_early_depot"));
+    TEST_CHECK(!SaveSync_CheckBuildingDlcAllowed("dlc2_biomes_hq"));
+    TEST_CHECK(!SaveSync_CheckBuildingDlcAllowed("dlc5_space_pad"));
+
+    const BYTE allFiveOwned[5] = { 1u, 1u, 1u, 1u, 1u };
+    memcpy(g_mockExeBuffer + 0x9E0838u, allFiveOwned, sizeof(allFiveOwned));
+    TEST_CHECK(ModSync_ApplyLockedCommonDlcMask(g_mockExeBuffer, 0x1Fu, locked, true));
+    const BYTE expectedMasked[5] = { 1u, 0u, 1u, 0u, 0u };
+    TEST_CHECK(memcmp(g_mockExeBuffer + 0x9E0838u, expectedMasked, sizeof(expectedMasked)) == 0);
+    ModSync_RestoreSessionDlcMask(g_mockExeBuffer);
+    TEST_CHECK(memcmp(g_mockExeBuffer + 0x9E0838u, allFiveOwned, sizeof(allFiveOwned)) == 0);
+    return true;
+}
+
+bool VerifySubTestE_HotJoinBarrierCamerasAndConcurrentLogs()
+{
+    // 1. LS_HOTJOIN_BARRIER(T_join) wire delivery + TakeHotJoinBarrier + Determinism_SetPendingHotJoinTick(T_join)
+    {
+        struct ScopedDetCleanup {
+            ~ScopedDetCleanup()
+            {
+                LockstepNet_Close();
+                Determinism_EndSession();
+                Determinism_SetSessionRunningForTest(false);
+                Determinism_SetSessionLoadPendingForTest(false);
+                Determinism_SetActiveForTest(false);
+                SimPatches_Tick();
+                Determinism_ResetSessionTelemetry();
+                Determinism_ResetLoadingScreenEventsForTest();
+                Commands_SetSession(COMMANDS_OFF);
+            }
+        } detGuard;
+
+        // First verify Host broadcasts LS_HOTJOIN_BARRIER(T_join) on wire to connected peers
+        constexpr uint64_t kJoinTick = 14880ULL;
+        LockstepNet_HostInitSession();
+        ScopedWinSocket rawCli;
+        SOCKET hostPeerSock = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&hostPeerSock, &rawCli.s));
+        TEST_CHECK(LockstepNet_HostAddPeer(2, static_cast<uintptr_t>(hostPeerSock), 0ULL, "Peer2", 1u));
+        LockstepNet_SendHotJoinBarrier(kJoinTick);
+
+        S10WireHdr rxHdr = {};
+        uint64_t rxTick  = 0ULL;
+        TEST_CHECK(NetworkRecvExact(rawCli.s, &rxHdr, sizeof(rxHdr)));
+        TEST_CHECK(rxHdr.type == kS10LsHotJoinBarrier && rxHdr.size == sizeof(uint64_t));
+        TEST_CHECK(NetworkRecvExact(rawCli.s, &rxTick, sizeof(rxTick)) && rxTick == kJoinTick);
+        NetworkCloseSocket(rawCli.s);
+        rawCli.s = INVALID_SOCKET;
+        LockstepNet_Close();
+
+        // Next verify Client endpoint receives LS_HOTJOIN_BARRIER and surfaces it via TakeHotJoinBarrier
+        ScopedWinSocket fakeHost;
+        SOCKET adoptedCli = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&fakeHost.s, &adoptedCli));
+        TEST_CHECK(LockstepNet_ClientAdoptHost(4, static_cast<uintptr_t>(adoptedCli), 0ULL, nullptr));
+        TEST_CHECK(SendS10Frame(fakeHost.s, kS10LsHotJoinBarrier, &kJoinTick, sizeof(kJoinTick)));
+
+        uint64_t takenTick = 0ULL;
+        for (int i = 0; i < 60 && takenTick == 0ULL; ++i) {
+            LockstepNet_Poll();
+            if (LockstepNet_TakeHotJoinBarrier(&takenTick)) break;
+            Sleep(5);
+        }
+        TEST_CHECK(takenTick == kJoinTick);
+        uint64_t secondTake = 0ULL;
+        TEST_CHECK(!LockstepNet_TakeHotJoinBarrier(&secondTake));
+        LockstepNet_Close();
+
+        // Verify Determinism_SetPendingHotJoinTick(T_join) sets StepCount() == T_join on next session load (one-shot!)
+        TEST_CHECK(SeedMockSimPatchesForSessionLoadTest());
+        Determinism_ResetSessionTelemetry();
+        Determinism_SetPendingHotJoinTick(kJoinTick);
+        Determinism_SetActiveForTest(true);
+        Determinism_SetSessionLoadPendingForTest(true);
+        Determinism_RunHookedLoadWorldForTest(&NoopS10MockLoadWorld);
+        TEST_CHECK(Determinism_StepCount() == kJoinTick);
+
+        Determinism_SetSessionLoadPendingForTest(true);
+        Determinism_RunHookedLoadWorldForTest(&NoopS10MockLoadWorld);
+        TEST_CHECK(Determinism_StepCount() == 0ULL);
+    }
+
+    // 2. cam1..cam10 + reconnect playerId ("steam:..." / "tok:...") round-trip in republicmp_coop.ini
+    {
+        ScopedTempDirGuard camDir(std::filesystem::path(g_mockBaseDir) / "s10_cam10_meta");
+        std::filesystem::create_directories(camDir.dir);
+        TwoStates_OnSessionEnded();
+        TwoStates_SetMode(COOP_MODE_ONE_STATE);
+        TwoStates_SetMaxPlayers(10);
+
+        for (int slot = 1; slot <= REPUBLICMP_MAX_ONE_STATE_PLAYERS; ++slot) {
+            const float pos[3]  = { 100.0f * slot, 50.0f + slot, -200.0f * slot };
+            const float look[3] = { 100.0f * slot + 5.0f, 10.0f, -200.0f * slot + 5.0f };
+            char pid[64] = {};
+            if ((slot % 2) == 0) {
+                _snprintf_s(pid, sizeof(pid), _TRUNCATE, "steam:76561198000000%02d", slot);
+            } else {
+                _snprintf_s(pid, sizeof(pid), _TRUNCATE, "tok:00112233445566%02X", static_cast<unsigned>(slot));
+            }
+            TwoStates_SetSavedSlotCamera(slot, pos, look, pid);
+        }
+        const std::string dirStr = camDir.dir.string();
+        TEST_CHECK(TwoStates_WriteSaveMetaToDir(dirStr.c_str()));
+
+        // Wipe in-memory cameras before reading back from republicmp_coop.ini
+        for (int slot = 1; slot <= REPUBLICMP_MAX_ONE_STATE_PLAYERS; ++slot) {
+            const float zero3[3] = { 0.0f, 0.0f, 0.0f };
+            TwoStates_SetSavedSlotCamera(slot, zero3, zero3, "cleared");
+        }
+        TEST_CHECK(TwoStates_ReadSaveMetaFromDir(dirStr.c_str(), false));
+        TEST_CHECK(TwoStates_GetMaxPlayers() == 10);
+
+        for (int slot = 1; slot <= REPUBLICMP_MAX_ONE_STATE_PLAYERS; ++slot) {
+            float gotPos[3] = {}, gotLook[3] = {};
+            char gotId[64] = {};
+            TEST_CHECK(TwoStates_GetSavedSlotCamera(slot, gotPos, gotLook, gotId, sizeof(gotId)));
+            TEST_CHECK(fabsf(gotPos[0] - 100.0f * slot) < 0.05f);
+            TEST_CHECK(fabsf(gotPos[2] - (-200.0f * slot)) < 0.05f);
+            TEST_CHECK(fabsf(gotLook[0] - (100.0f * slot + 5.0f)) < 0.05f);
+            if ((slot % 2) == 0) {
+                TEST_CHECK(strncmp(gotId, "steam:76561198000000", 20) == 0);
+            } else {
+                TEST_CHECK(strncmp(gotId, "tok:00112233445566", 18) == 0);
+            }
+        }
+    }
+
+    // 3. DiagLog_SaveRemoteClientLogBundleEx concurrent unique _P<slot>_ directories
+    {
+        const bool prevSendLogs = TwoStates_GetSendClientLogs();
+        struct ScopedSendLogsRestore {
+            bool prev;
+            ~ScopedSendLogsRestore() { TwoStates_SetSendClientLogs(prev); }
+        } restoreSendLogs{ prevSendLogs };
+
+        (void)DiagLog_InitAndWrapHost(&g_mockHost);
+        TwoStates_SetSendClientLogs(true);
+        const char* gameDirStr = DiagLog_GetGameDir();
+        TEST_CHECK(gameDirStr != nullptr && gameDirStr[0] != '\0');
+        const std::filesystem::path gameDirPath(gameDirStr);
+        std::error_code ec;
+        std::filesystem::create_directories(gameDirPath, ec);
+        const std::string sampleLog = "[INFO] s10 concurrent remote log bundle test\n";
+        const std::vector<uint8_t> sampleBytes(sampleLog.begin(), sampleLog.end());
+        TEST_CHECK(WriteBytesFile(gameDirPath / "tesmioloader.log", sampleBytes));
+
+        std::vector<uint8_t> bundle;
+        TEST_CHECK(DiagLog_BuildClientLogBundle(bundle, "S10CONCTEST") && !bundle.empty());
+
+        const std::filesystem::path remoteRoot = gameDirPath / "RemoteLogs";
+        std::filesystem::create_directories(remoteRoot, ec);
+
+        std::atomic<int> savedOkCount{ 0 };
+        std::thread workers[6];
+        for (int i = 0; i < 6; ++i) {
+            const int slot = i + 2; // slots 2..7 concurrently
+            workers[i] = std::thread([&bundle, &savedOkCount, slot]() {
+                if (DiagLog_SaveRemoteClientLogBundleEx(bundle.data(), bundle.size(), slot)) {
+                    savedOkCount.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (int i = 0; i < 6; ++i) {
+            workers[i].join();
+        }
+        TEST_CHECK(savedOkCount.load() == 6);
+
+        uint32_t slotDirMask = 0u;
+        int createdCount = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(remoteRoot, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("S10CONCTEST_P", 0) == 0) {
+                ++createdCount;
+                for (int slot = 2; slot <= 7; ++slot) {
+                    const std::string tag = "S10CONCTEST_P" + std::to_string(slot) + "_";
+                    if (name.rfind(tag, 0) == 0 &&
+                        std::filesystem::is_regular_file(entry.path() / "info.txt", ec)) {
+                        slotDirMask |= (1u << slot);
+                    }
+                }
+                std::filesystem::remove_all(entry.path(), ec);
+            }
+        }
+        TEST_CHECK(createdCount == 6 && slotDirMask == 0xFCu); // bits 2..7
+    }
+    return true;
+}
+
+} // namespace
+
+bool Test_TenPlayerOneStateHub()
+{
+    printf("    [S10-A: RPMPANN2 + RPMPANN1 Compat, 9-Client NetworkHostListener & 64-Slot SteamP2P] ...\n");
+    fflush(stdout);
+    if (!VerifySubTestA_AnnounceV2AndMultiAcceptListener()) return false;
+    if (!VerifySubTestA_SteamP2P64SlotsSlotCvPongAndPerfStats()) return false;
+
+    printf("    [S10-B: 10-Peer Star Lockstep 120+ Ticks, Mode=0 Commands & Plugin HOST_ONLY Security] ...\n");
+    fflush(stdout);
+    if (!VerifySubTestB_TenPeerStarLockstep120Ticks()) return false;
+    if (!VerifySubTestB_CommandsMode0AndPluginHostOnly()) return false;
+
+    printf("    [S10-C: Host-Only Pause/Speed, RemoteBoost Auto-Clear & Explicit LS_PAUSE Idempotency] ...\n");
+    fflush(stdout);
+    if (!SubTestC_HostOnlySpeedPauseAndBoostCleanup()) return false;
+
+    printf("    [S10-D: Single-Peer Desync Eviction (Peer #7) & Silence Timeout Un-Stall (Peer #5)] ...\n");
+    fflush(stdout);
+    if (!SubTestD_SinglePeerDesyncAndSilenceTimeoutIsolation()) return false;
+
+    printf("    [S10-E: MaxPlayers vs Mode=1, v74 Handshake, Locked DLC, T_join Barrier & 10-Slot Cams] ...\n");
+    fflush(stdout);
+    if (!VerifySubTestE_MaxPlayersHandshakeAndLockedDlc()) return false;
+    if (!VerifySubTestE_HotJoinBarrierCamerasAndConcurrentLogs()) return false;
 
     return true;
 }

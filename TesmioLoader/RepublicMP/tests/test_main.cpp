@@ -306,6 +306,7 @@ int main()
         { "TesmioLoaderBackcompat_V3V4V5 (Exports v3/0.4.6, Page-Guarded v3 Host, v4 Host Fallback, Bundled v5 Interop, Sidebar Icon Self-Sync)", &Test_TesmioLoaderBackcompat_V3V4V5 },
         { "V1833_BrushViewScopeAndStepTapTarget (Brush Replay ViewListScope, Shortlist Clear, 2ndRail, Step-Tap Target)", &Test_V1833_BrushViewScopeAndStepTapTarget },
         { "V1833_ShutdownPresentAndVehBypass (WM_DESTROY PresentHook Bypass, External LdrShutdown VEH Guard)", &Test_V1833_ShutdownPresentAndVehBypass },
+        { "TenPlayerOneStateHub_Wave3 (RPMPANN2, 64SlotP2P, 10PeerStarLockstep, HostOnlySpeed, SinglePeerDesync, TJoinHotJoin)", &Test_TenPlayerOneStateHub },
     };
 
     for (const auto& tc : kTests) {

@@ -380,3 +380,4 @@ bool Test_DllSync_FrontlineMultiRootWipAndCustomResources();
 bool Test_TesmioLoaderBackcompat_V3V4V5();
 bool Test_V1833_BrushViewScopeAndStepTapTarget();
 bool Test_V1833_ShutdownPresentAndVehBypass();
+bool Test_TenPlayerOneStateHub();

@@ -774,9 +774,10 @@ static LanProbePacket MakeProbePacket(uint16_t proto, uint32_t nonce, uint32_t p
 static LanAnnouncePacket MakeAnnouncePacket(uint64_t guid, uint32_t pid, uint16_t tcpPort,
                                             uint8_t open, const char* hostName, const char* mapName,
                                             uint16_t proto = REPUBLICMP_PROTOCOL, uint8_t mode = 1,
-                                            uint8_t steamOn = 0) {
+                                            uint8_t steamOn = 0,
+                                            uint8_t curPlayers = 1, uint8_t maxPlayers = 0) {
     LanAnnouncePacket a = {};
-    std::memcpy(a.magic, "RPMPANN1", 8);
+    std::memcpy(a.magic, "RPMPANN2", 8);
     a.protocol = proto;
     a.tcpPort = tcpPort;
     a.serverGuid = guid;
@@ -789,6 +790,9 @@ static LanAnnouncePacket MakeAnnouncePacket(uint64_t guid, uint32_t pid, uint16_
     std::strncpy(a.version, REPUBLICMP_VERSION, sizeof(a.version) - 1);
     if (hostName != nullptr) std::strncpy(a.hostName, hostName, sizeof(a.hostName) - 1);
     if (mapName != nullptr) std::strncpy(a.mapName, mapName, sizeof(a.mapName) - 1);
+    a.curPlayers = curPlayers;
+    a.maxPlayers = (maxPlayers != 0) ? maxPlayers
+        : static_cast<uint8_t>(mode != 0 ? REPUBLICMP_TWO_STATES_PLAYERS : REPUBLICMP_MAX_ONE_STATE_PLAYERS);
     return a;
 }
 
@@ -1462,19 +1466,22 @@ static bool T1_F2_01_ProbeSerializeParseRoundTrip() {
 }
 
 static bool T1_F2_02_AnnounceSerializeParseRoundTrip() {
-    const LanAnnouncePacket in = MakeAnnouncePacket(0xCAFEBABE12345678ULL, 9001u, 5556u, 1u, "HostPC", "Siberia");
+    const LanAnnouncePacket in = MakeAnnouncePacket(
+        0xCAFEBABE12345678ULL, 9001u, 5556u, 1u, "HostPC", "Siberia",
+        REPUBLICMP_PROTOCOL, 0u, 0u, 5u, 10u);
     std::vector<uint8_t> buf(256, 0);
     const size_t n = LanDiscovery_SerializeAnnounce(in, buf.data(), buf.size());
     LAN_CHECK(n == sizeof(LanAnnouncePacket));
     LanAnnouncePacket out = {};
     LAN_CHECK(LanDiscovery_ParseAnnounce(buf.data(), n, &out));
-    LAN_CHECK(std::memcmp(out.magic, "RPMPANN1", 8) == 0);
+    LAN_CHECK(std::memcmp(out.magic, "RPMPANN2", 8) == 0);
     LAN_CHECK(out.open == 1u);
     LAN_CHECK(out.tcpPort == 5556u);
     LAN_CHECK(out.serverGuid == 0xCAFEBABE12345678ULL);
     LAN_CHECK(out.hostPid == 9001u);
     LAN_CHECK(std::strcmp(out.hostName, "HostPC") == 0);
     LAN_CHECK(std::strcmp(out.mapName, "Siberia") == 0);
+    LAN_CHECK(out.curPlayers == 5u && out.maxPlayers == 10u);
     return true;
 }
 
@@ -2249,10 +2256,16 @@ static bool T2_F2_01_TruncatedAndOversizedPacketsRejected() {
     LAN_CHECK(!LanDiscovery_ParseProbe(tiny, sizeof(tiny), &p));
     LAN_CHECK(!LanDiscovery_ParseAnnounce(tiny, sizeof(tiny), &a));
     std::vector<uint8_t> almost(sizeof(LanAnnouncePacket) - 1u, 0);
-    std::memcpy(almost.data(), "RPMPANN1", 8);
+    std::memcpy(almost.data(), "RPMPANN2", 8);
     LAN_CHECK(!LanDiscovery_ParseAnnounce(almost.data(), almost.size(), &a));
+    std::vector<uint8_t> almostLegacy(143u, 0);
+    std::memcpy(almostLegacy.data(), "RPMPANN1", 8);
+    LAN_CHECK(!LanDiscovery_ParseAnnounce(almostLegacy.data(), almostLegacy.size(), &a));
+    std::vector<uint8_t> wrongV2Len(144u, 0);
+    std::memcpy(wrongV2Len.data(), "RPMPANN2", 8);
+    LAN_CHECK(!LanDiscovery_ParseAnnounce(wrongV2Len.data(), wrongV2Len.size(), &a));
     std::vector<uint8_t> big(512, 0);
-    std::memcpy(big.data(), "RPMPANN1", 8);
+    std::memcpy(big.data(), "RPMPANN2", 8);
     LAN_CHECK(!LanDiscovery_ParseAnnounce(big.data(), big.size(), &a));
     return true;
 }
@@ -2275,7 +2288,7 @@ static bool T2_F2_02_BadMagicAndZeroPortRejected() {
 
 static bool T2_F2_03_UnterminatedStringsBoundedSafely() {
     LanAnnouncePacket raw = {};
-    std::memcpy(raw.magic, "RPMPANN1", 8);
+    std::memcpy(raw.magic, "RPMPANN2", 8);
     raw.protocol = REPUBLICMP_PROTOCOL;
     raw.tcpPort = 5556u;
     raw.serverGuid = 0xDEADULL;
@@ -3274,6 +3287,16 @@ static bool T3_09_IncompatibleProtocolWarningFlaggedInBrowser() {
     LAN_CHECK(LanDiscovery_UpsertHost(hosts, parsed, "192.168.1.91", 1000ULL));
     LAN_CHECK(hosts.size() == 1u);
     LAN_CHECK(!hosts[0].protocolMatch);
+
+    // Also verify legacy 144-byte RPMPANN1 packet parses cleanly and marks protocolMatch=false.
+    LanAnnouncePacket legacySrc = MakeAnnouncePacket(
+        0x3901ULL, 6002u, 5556u, 1u, "LegacyV1Host", "M", static_cast<uint16_t>(REPUBLICMP_PROTOCOL - 1), 0u);
+    std::memcpy(legacySrc.magic, "RPMPANN1", 8);
+    LanAnnouncePacket parsedLegacy = {};
+    LAN_CHECK(LanDiscovery_ParseAnnounce(&legacySrc, 144u, &parsedLegacy));
+    LAN_CHECK(parsedLegacy.curPlayers == 1u && parsedLegacy.maxPlayers == REPUBLICMP_MAX_ONE_STATE_PLAYERS);
+    LAN_CHECK(LanDiscovery_UpsertHost(hosts, parsedLegacy, "192.168.1.92", 1005ULL));
+    LAN_CHECK(hosts.size() == 2u && !hosts[1].protocolMatch);
     return true;
 }
 

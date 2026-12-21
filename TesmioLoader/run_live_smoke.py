@@ -205,6 +205,7 @@ def launch_game_process(
     work_dir: Path,
     extra_env: Dict[str, str],
     show_cmd: int = SW_SHOWNOACTIVATE,
+    extra_cli_args: Sequence[str] = (),
 ) -> PROCESS_INFORMATION:
     si = STARTUPINFOW()
     si.cb = ctypes.sizeof(STARTUPINFOW)
@@ -217,10 +218,11 @@ def launch_game_process(
     env.update(extra_env)
     env_buf = build_unicode_env_block(env)
 
+    cmd_line = f'"{exe_path}"' if not extra_cli_args else (f'"{exe_path}" ' + " ".join(extra_cli_args))
     flags = CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT
     ok = kernel32.CreateProcessW(
         str(exe_path),
-        f'"{exe_path}"',
+        cmd_line,
         None,
         None,
         False,
@@ -314,10 +316,9 @@ class MinimizedWindowWatcher:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def set_pids(self, host_pid: Optional[int], client_pid: Optional[int]) -> None:
+    def set_pids(self, host_pid: Optional[int], *client_pids: Optional[int]) -> None:
         with self._lock:
-            self._pids[0] = host_pid
-            self._pids[1] = client_pid
+            self._pids = [host_pid, *client_pids] if client_pids else [host_pid, None]
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -335,7 +336,7 @@ class MinimizedWindowWatcher:
         try:
             while not self._stop.wait(self._poll_s):
                 with self._lock:
-                    pids = (self._pids[0], self._pids[1])
+                    pids = tuple(self._pids)
                 for pid in pids:
                     if pid:
                         minimize_process_windows(pid)
@@ -389,10 +390,9 @@ class RealInputDriver:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def set_pids(self, host_pid: Optional[int], client_pid: Optional[int]) -> None:
+    def set_pids(self, host_pid: Optional[int], *client_pids: Optional[int]) -> None:
         with self._lock:
-            self._pids[0] = host_pid
-            self._pids[1] = client_pid
+            self._pids = [host_pid, *client_pids] if client_pids else [host_pid, None]
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -417,7 +417,7 @@ class RealInputDriver:
                 ):
                     continue
                 with self._lock:
-                    pids = (self._pids[0], self._pids[1])
+                    pids = tuple(self._pids)
                 for idx, pid in enumerate(pids):
                     if not pid:
                         continue
@@ -451,24 +451,187 @@ def file_sha256(p: Path) -> str:
     return h.hexdigest().upper()
 
 
-def sync_testbed_binaries(repo_root: Path, host_dir: Path, client_dir: Path) -> None:
+_ISOLATED_CLIENT_MEDIA_SUBDIRS = frozenset({
+    "save",
+    "save_coop",
+    "save_sp",
+    "saved_last",
+    "save_cloud",
+    "save_terraineditor",
+    "workshop_subscribed",
+    "workshop_wip",
+    "screenshots",
+})
+
+_SKIP_EXTRA_CLIENT_ROOT_FILES = frozenset({
+    "dinput8.dll",
+    "tesmioloader.dll",
+    "tesmiolauncher.exe",
+    "tesmioloader.ini",
+    "tesmioloader.log",
+    "tesmioloader.prev.log",
+    "republicmp_diagnostics.log",
+    "republicmp_diagnostics.prev.log",
+    "republicmp_lastcrash.log",
+    "republicmp_prevcrashsent.marker",
+    "republicmp_crash_sent.dat",
+})
+
+
+def _resolve_updater_ini_source(repo_root: Path, base_client_dir: Path) -> Optional[Path]:
+    for cand in (
+        repo_root / "TesmioLoader" / "build" / "plugins" / "republicmp_updater.ini",
+        repo_root / "steam_workshop" / "content" / "TesmioLoader" / "build" / "plugins" / "republicmp_updater.ini",
+        base_client_dir / "TesmioLoader" / "build" / "plugins" / "republicmp_updater.ini",
+        base_client_dir / "plugins" / "republicmp_updater.ini",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def provision_extra_client_testbed(
+    repo_root: Path,
+    base_client_dir: Path,
+    target_client_dir: Path,
+    client_idx: int = 2,
+) -> None:
+    if not base_client_dir.is_dir():
+        raise FileNotFoundError(f"Base client testbed directory not found: {base_client_dir}")
+    target_client_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Copy top-level engine executables/DLLs (SOVIET64.exe, C3DDLL64.dll, steam_api64.dll, etc.)
+    for entry in base_client_dir.iterdir():
+        if not entry.is_file():
+            continue
+        low = entry.name.lower()
+        if (
+            low in _SKIP_EXTRA_CLIENT_ROOT_FILES
+            or low.endswith((".log", ".pre_smoke", ".pre_reconnect", ".marker", ".dat"))
+        ):
+            continue
+        dst_file = target_client_dir / entry.name
+        if not dst_file.is_file() or dst_file.stat().st_size != entry.stat().st_size:
+            shutil.copy2(entry, dst_file)
+
+    # 2. Isolated loader & plugin folders (root + TesmioLoader/build/plugins) so .mp_session_ini never races
+    nested_build = target_client_dir / "TesmioLoader" / "build"
+    nested_plugins = nested_build / "plugins"
+    flat_plugins = target_client_dir / "plugins"
+    nested_plugins.mkdir(parents=True, exist_ok=True)
+    flat_plugins.mkdir(parents=True, exist_ok=True)
+
+    build_src = repo_root / "TesmioLoader" / "build"
+    rmp_src = build_src / "plugins" / "RepublicMP.dll"
+    tl_src = build_src / "tesmioloader.dll"
+    di_src = build_src / "dinput8.dll"
+    if not rmp_src.is_file():
+        rmp_src = base_client_dir / "plugins" / "RepublicMP.dll"
+    if not tl_src.is_file():
+        tl_src = base_client_dir / "tesmioloader.dll"
+    if not di_src.is_file():
+        di_src = base_client_dir / "dinput8.dll"
+
+    for src, dst in (
+        (di_src, target_client_dir / "dinput8.dll"),
+        (tl_src, target_client_dir / "tesmioloader.dll"),
+        (tl_src, nested_build / "tesmioloader.dll"),
+        (rmp_src, flat_plugins / "RepublicMP.dll"),
+        (rmp_src, nested_plugins / "RepublicMP.dll"),
+    ):
+        if src.is_file():
+            shutil.copy2(src, dst)
+
+    upd_src = _resolve_updater_ini_source(repo_root, base_client_dir)
+    for upd_dst in (nested_plugins / "republicmp_updater.ini", flat_plugins / "republicmp_updater.ini"):
+        if upd_src is not None:
+            shutil.copy2(upd_src, upd_dst)
+        elif not upd_dst.is_file():
+            upd_dst.write_text("[updater]\ncurrent_version=1.8.33\n", encoding="utf-8")
+
+    loader_ini_text = (
+        "[tesmioloader]\n"
+        f"game_exe={target_client_dir / 'SOVIET64.exe'}\n"
+        "plugins =1\n"
+        "version_check =0\n"
+        "menu_patch =1\n\n"
+        "[plugins]\n"
+        "RepublicMP =1\n"
+    )
+    for ini_dst in (target_client_dir / "tesmioloader.ini", nested_build / "tesmioloader.ini"):
+        if not ini_dst.is_file():
+            ini_dst.write_text(loader_ini_text, encoding="utf-8")
+
+    # 3. media_soviet: junction read-only game asset directories; create real isolated save directories!
+    ms_src = base_client_dir / "media_soviet"
+    ms_dst = target_client_dir / "media_soviet"
+    ms_dst.mkdir(parents=True, exist_ok=True)
+    for req_iso in ("save", "save_coop", "workshop_subscribed", "workshop_wip"):
+        iso_path = ms_dst / req_iso
+        if _is_win32_reparse_dir(iso_path):
+            os.rmdir(iso_path)
+        iso_path.mkdir(parents=True, exist_ok=True)
+
+    if ms_src.is_dir():
+        for entry in ms_src.iterdir():
+            dst_entry = ms_dst / entry.name
+            if entry.name.lower() in _ISOLATED_CLIENT_MEDIA_SUBDIRS:
+                if _is_win32_reparse_dir(dst_entry):
+                    os.rmdir(dst_entry)
+                dst_entry.mkdir(parents=True, exist_ok=True)
+            elif entry.is_dir() or _is_win32_reparse_dir(entry):
+                if not dst_entry.exists() and not _is_win32_reparse_dir(dst_entry):
+                    real_target = Path(os.path.realpath(str(entry)))
+                    _winapi.CreateJunction(str(real_target), str(dst_entry))
+            elif entry.is_file():
+                if not dst_entry.is_file():
+                    shutil.copy2(entry, dst_entry)
+
+    print(f"[PROVISION] Verified isolated Client #{client_idx} testbed at: {target_client_dir}", flush=True)
+
+
+def sync_testbed_binaries(
+    repo_root: Path,
+    host_dir: Path,
+    client_dir: Path,
+    *extra_client_dirs: Path,
+) -> None:
     build_dir = repo_root / "TesmioLoader" / "build"
     pairs = [
         (build_dir / "plugins" / "RepublicMP.dll", Path("plugins") / "RepublicMP.dll"),
         (build_dir / "tesmioloader.dll", Path("tesmioloader.dll")),
         (build_dir / "dinput8.dll", Path("dinput8.dll")),
     ]
+    all_targets = (host_dir, client_dir, *extra_client_dirs)
     for src, rel in pairs:
         if not src.is_file():
             raise FileNotFoundError(f"Built binary not found: {src}")
         src_hash = file_sha256(src)
-        for dst_root in (host_dir, client_dir):
+        for dst_root in all_targets:
             dst = dst_root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             if file_sha256(dst) != src_hash:
                 raise RuntimeError(f"SHA256 verification failed after copy: {dst}")
-    print("[SYNC] Synced & verified SHA256 for RepublicMP.dll, tesmioloader.dll, dinput8.dll -> host & client.", flush=True)
+            nested_build = dst_root / "TesmioLoader" / "build"
+            if nested_build.is_dir() and rel.name in ("RepublicMP.dll", "tesmioloader.dll"):
+                nested_dst = nested_build / rel
+                nested_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, nested_dst)
+                if file_sha256(nested_dst) != src_hash:
+                    raise RuntimeError(f"SHA256 verification failed after copy: {nested_dst}")
+    upd_src = _resolve_updater_ini_source(repo_root, client_dir)
+    if upd_src is not None:
+        for extra_root in extra_client_dirs:
+            for upd_rel in (
+                Path("TesmioLoader") / "build" / "plugins" / "republicmp_updater.ini",
+                Path("plugins") / "republicmp_updater.ini",
+            ):
+                upd_dst = extra_root / upd_rel
+                upd_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(upd_src, upd_dst)
+    target_desc = "host & client" if not extra_client_dirs else f"host & {1 + len(extra_client_dirs)} clients"
+    print(f"[SYNC] Synced & verified SHA256 for RepublicMP.dll, tesmioloader.dll, dinput8.dll -> {target_desc}.", flush=True)
 
 
 def _dir_size_bytes(d: Path) -> int:
@@ -805,12 +968,35 @@ class RolePerfStats:
     accum_imm_sweeps: int = 0
 
 
+def client_roles_for_count(expected_clients: int) -> Tuple[str, ...]:
+    if expected_clients <= 1:
+        return ("CLIENT",)
+    return tuple(f"CLI{idx}" for idx in range(1, expected_clients + 1))
+
+
+def _is_client_diag_key(key: str) -> bool:
+    return key == "CLI_DIAG" or (key.startswith("CLI") and key.endswith("_DIAG"))
+
+
+def _role_for_log_key(key: str, expected_clients: int = 1) -> str:
+    if key.startswith("HOST"):
+        return "HOST"
+    if expected_clients >= 2:
+        m_idx = re.match(r"^(CLI\d+)_", key)
+        if m_idx:
+            return m_idx.group(1)
+    return "CLIENT"
+
+
 @dataclass
 class SmokeState:
     host_in_game: bool = False
     client_in_game: bool = False
     host_conflict_clean_seen: bool = False
     client_conflict_clean_seen: bool = False
+    expected_clients: int = 1
+    clients_in_game: Dict[str, bool] = field(default_factory=dict)
+    clients_conflict_clean_seen: Dict[str, bool] = field(default_factory=dict)
     join_elapsed_s: Optional[float] = None
     in_game_t0: Optional[float] = None
     start_tick: Optional[int] = None
@@ -836,6 +1022,9 @@ class SmokeState:
     warmed_client: ProcessStats = (None, None, None)
     host_end: ProcessStats = (None, None, None)
     client_end: ProcessStats = (None, None, None)
+    clients_base: Dict[str, ProcessStats] = field(default_factory=dict)
+    warmed_clients: Dict[str, ProcessStats] = field(default_factory=dict)
+    clients_end: Dict[str, ProcessStats] = field(default_factory=dict)
     act_states: Dict[Tuple[str, str], str] = field(default_factory=dict)
     parity_samples: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
     parity_verified_tags: List[str] = field(default_factory=list)
@@ -844,6 +1033,7 @@ class SmokeState:
     autosave_verified: bool = False
     host_perf: RolePerfStats = field(default_factory=RolePerfStats)
     client_perf: RolePerfStats = field(default_factory=RolePerfStats)
+    per_client_perf: Dict[str, RolePerfStats] = field(default_factory=dict)
     max_behind: int = 0
     first_stalls_s: Optional[int] = None
     max_stalls_s: int = 0
@@ -851,10 +1041,17 @@ class SmokeState:
     client_action_latencies: List[Tuple[str, int]] = field(default_factory=list)
     host_delta_events: List[Dict[str, Any]] = field(default_factory=list)
     client_delta_events: List[Dict[str, Any]] = field(default_factory=list)
+    per_client_delta_events: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     host_bulk_events: List[Dict[str, Any]] = field(default_factory=list)
     client_bulk_events: List[Dict[str, Any]] = field(default_factory=list)
+    per_client_bulk_events: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     lockstep_net_events: List[Dict[str, Any]] = field(default_factory=list)
     spurious_prev_crash_events: List[str] = field(default_factory=list)
+
+    def all_clients_in_game(self) -> bool:
+        if self.expected_clients <= 1:
+            return bool(self.client_in_game or self.clients_in_game.get("CLIENT", False))
+        return all(self.clients_in_game.get(r, False) for r in client_roles_for_count(self.expected_clients))
 
     def current_phase_ticks(self) -> int:
         if self.start_tick is None or self.max_host_tick < self.start_tick:
@@ -870,9 +1067,19 @@ class SmokeState:
         return self.current_phase_ticks()
 
 
-def _handle_smoke_parity_event(state: SmokeState, m: re.Match[str]) -> Optional[str]:
+def _handle_smoke_parity_event(
+    state: SmokeState,
+    m: re.Match[str],
+    log_role: Optional[str] = None,
+) -> Optional[str]:
     tag = m.group(1)
-    role = m.group(2)
+    wire_role = m.group(2)
+    if wire_role == "HOST" or log_role == "HOST":
+        sample_role = "HOST"
+    elif state.expected_clients <= 1:
+        sample_role = "CLIENT"
+    else:
+        sample_role = log_role if (log_role and log_role != "HOST") else wire_role
     sample: Dict[str, str] = {
         "tick": m.group(3),
         "all": m.group(4).upper(),
@@ -891,18 +1098,26 @@ def _handle_smoke_parity_event(state: SmokeState, m: re.Match[str]) -> Optional[
             val = m.group(idx)
             if val is not None:
                 sample[sub_key] = val.upper()
-    state.parity_samples[(tag, role)] = sample
-    other_role = "CLIENT" if role == "HOST" else "HOST"
-    other = state.parity_samples.get((tag, other_role))
-    if other is not None:
-        host_sample = state.parity_samples[(tag, "HOST")]
-        cli_sample = state.parity_samples[(tag, "CLIENT")]
+    state.parity_samples[(tag, sample_role)] = sample
+    host_sample = state.parity_samples.get((tag, "HOST"))
+    if host_sample is None:
+        return None
+
+    expected_cli_roles = client_roles_for_count(state.expected_clients)
+    all_clients_present = True
+    for cli_role in expected_cli_roles:
+        cli_sample = state.parity_samples.get((tag, cli_role))
+        if cli_sample is None:
+            all_clients_present = False
+            continue
         check_keys: List[str] = list(PARITY_BASE_KEYS)
         for sub_key in PARITY_SUBSYS_KEYS:
             if sub_key in host_sample and sub_key in cli_sample:
                 check_keys.append(sub_key)
         diff_keys = [k for k in check_keys if host_sample[k] != cli_sample[k]]
-        softsync_poked = ("SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT") in state.act_states
+        softsync_poked = any(
+            step == "SOFTSYNC_ACTIVE_PATH_CATCHUP" for (step, _act_r) in state.act_states
+        )
         allow_pos_residual = (
             softsync_poked
             and "clk" in host_sample
@@ -912,14 +1127,17 @@ def _handle_smoke_parity_event(state: SmokeState, m: re.Match[str]) -> Optional[
             and set(diff_keys).issubset({"all", "pos"})
         )
         if diff_keys and not allow_pos_residual:
-            diffs = [f"{k}(HOST={host_sample[k]} vs CLI={cli_sample[k]})" for k in diff_keys]
-            return f"[PARITY] HOST != CLIENT mismatch at tag={tag}: " + ", ".join(diffs)
+            cli_short = "CLI" if cli_role == "CLIENT" else cli_role
+            diffs = [f"{k}(HOST={host_sample[k]} vs {cli_short}={cli_sample[k]})" for k in diff_keys]
+            return f"[PARITY] HOST != {cli_role} mismatch at tag={tag}: " + ", ".join(diffs)
+
+    if all_clients_present:
         if tag not in state.parity_verified_tags:
             state.parity_verified_tags.append(tag)
         print(
-            f"[PARITY] {tag} MATCHED tick={sample['tick']} all={sample['all']} "
-            f"bld={sample['bld']} veh={sample['veh']} cit={sample['cit']} "
-            f"loans={sample['loans']} rub={sample['rub']}",
+            f"[PARITY] {tag} MATCHED tick={host_sample['tick']} all={host_sample['all']} "
+            f"bld={host_sample['bld']} veh={host_sample['veh']} cit={host_sample['cit']} "
+            f"loans={host_sample['loans']} rub={host_sample['rub']}",
             flush=True,
         )
     return None
@@ -1045,7 +1263,8 @@ def process_log_chunk(
     bad = scan_forbidden_lines(complete, role, allow_conflict=allow_conflict)
     if bad:
         return bad
-    if key not in ("HOST_DIAG", "CLI_DIAG", "HOST_LOAD"):
+    is_cli_diag = _is_client_diag_key(key)
+    if key not in ("HOST_DIAG", "HOST_LOAD") and not is_cli_diag:
         return None
 
     for raw_line in complete.splitlines():
@@ -1058,13 +1277,20 @@ def process_log_chunk(
                 state.autosave_verified = False
                 print(f"[AUTOSAVE] Observed COOP_META: saved at cumTick={cur_cum}", flush=True)
 
-        if key not in ("HOST_DIAG", "CLI_DIAG"):
+        if key != "HOST_DIAG" and not is_cli_diag:
             continue
         if CONFLICT_CLEAN_MARKER in line:
             if key == "HOST_DIAG":
                 state.host_conflict_clean_seen = True
             else:
-                state.client_conflict_clean_seen = True
+                state.clients_conflict_clean_seen[role] = True
+                if state.expected_clients <= 1:
+                    state.client_conflict_clean_seen = True
+                else:
+                    state.client_conflict_clean_seen = all(
+                        state.clients_conflict_clean_seen.get(r, False)
+                        for r in client_roles_for_count(state.expected_clients)
+                    )
         if UI_MIRROR_LINE_RE.search(line):
             continue
 
@@ -1094,7 +1320,7 @@ def process_log_chunk(
 
         m_par = SMOKE_PARITY_RE.search(line)
         if m_par:
-            err = _handle_smoke_parity_event(state, m_par)
+            err = _handle_smoke_parity_event(state, m_par, log_role=role)
             if err:
                 return err
 
@@ -1110,7 +1336,11 @@ def process_log_chunk(
                 new_in_game = (st_name == "CLIENT_IN_GAME")
                 if state.resync_in_progress and not new_in_game:
                     state.resync_saw_reset = True
-                state.client_in_game = new_in_game
+                state.clients_in_game[role] = new_in_game
+                if state.expected_clients <= 1:
+                    state.client_in_game = new_in_game
+                else:
+                    state.client_in_game = state.all_clients_in_game()
 
         m_lat = SMOKE_LATENCY_RE.search(line)
         if m_lat:
@@ -1150,7 +1380,7 @@ def process_log_chunk(
             )
 
         m_dc = SAVE_DELTA_CLI_RE.search(line)
-        if m_dc and key == "CLI_DIAG":
+        if m_dc and is_cli_diag:
             rec = {
                 "used": int(m_dc.group(1)),
                 "verified": int(m_dc.group(2)),
@@ -1167,9 +1397,11 @@ def process_log_chunk(
                 rec["err"] = m_dc.group(11)
                 rec["failFile"] = m_dc.group(12) or ""
             state.client_delta_events.append(rec)
+            role_ev = state.per_client_delta_events.setdefault(role, [])
+            role_ev.append(rec)
             err_s = f" err={rec['err']}" if "err" in rec else ""
             print(
-                f"[SAVE_DELTA] [CLIENT] #{len(state.client_delta_events)} used={rec['used']} "
+                f"[SAVE_DELTA] [{role}] #{len(role_ev)} used={rec['used']} "
                 f"verified={rec['verified']} archive={rec['archive']} reused={rec['reused']}/{rec['raw']} "
                 f"skipped={rec['skipped']} patched={rec['patched']}{err_s}",
                 flush=True,
@@ -1201,8 +1433,9 @@ def process_log_chunk(
                 }
                 if key == "HOST_DIAG" and brec["dir"] == "SEND":
                     state.host_bulk_events.append(brec)
-                elif key == "CLI_DIAG" and brec["dir"] == "RECV":
+                elif is_cli_diag and brec["dir"] == "RECV":
                     state.client_bulk_events.append(brec)
+                    state.per_client_bulk_events.setdefault(role, []).append(brec)
         else:
             m_ack = NET_ACK_PACED_RE.search(line)
             if m_ack:
@@ -1252,7 +1485,7 @@ def process_log_chunk(
                 if m_pause:
                     state.last_paused = int(m_pause.group(1))
 
-        _record_steady_perf_line(state, key, line)
+        _record_steady_perf_line(state, key, line, role=role)
         _maybe_complete_resync(state)
 
     return None
@@ -1268,7 +1501,7 @@ def _is_steady_state(state: SmokeState) -> bool:
     )
 
 
-def _record_steady_perf_line(state: SmokeState, key: str, line: str) -> None:
+def _record_steady_perf_line(state: SmokeState, key: str, line: str, role: str = "") -> None:
     if not _is_steady_state(state):
         return
     if key == "HOST_DIAG":
@@ -1283,7 +1516,13 @@ def _record_steady_perf_line(state: SmokeState, key: str, line: str) -> None:
             if stalls_s > state.max_stalls_s:
                 state.max_stalls_s = stalls_s
 
-    rp = state.host_perf if key == "HOST_DIAG" else state.client_perf
+    if key == "HOST_DIAG":
+        rp = state.host_perf
+    elif state.expected_clients <= 1:
+        rp = state.client_perf
+    else:
+        eff_role = role or _role_for_log_key(key, state.expected_clients)
+        rp = state.per_client_perf.setdefault(eff_role, RolePerfStats())
     m_vq = PERFRND_VQ_RE.search(line)
     if m_vq:
         vq_count = int(m_vq.group(1))
@@ -1357,8 +1596,14 @@ def evaluate_conflict_clean_gate(state: SmokeState, allow_client_conflict: bool 
     missing: List[str] = []
     if not state.host_conflict_clean_seen:
         missing.append("HOST")
-    if not allow_client_conflict and not state.client_conflict_clean_seen:
-        missing.append("CLIENT")
+    if not allow_client_conflict:
+        if state.expected_clients <= 1:
+            if not (state.client_conflict_clean_seen or state.clients_conflict_clean_seen.get("CLIENT", False)):
+                missing.append("CLIENT")
+        else:
+            for c_role in client_roles_for_count(state.expected_clients):
+                if not state.clients_conflict_clean_seen.get(c_role, False):
+                    missing.append(c_role)
     if missing:
         return f"[CONFLICT_CHECK] Missing '{CONFLICT_CLEAN_MARKER}' in Diagnostics.log for: {', '.join(missing)}"
     return None
@@ -1708,12 +1953,13 @@ def _is_win32_reparse_dir(path: Path) -> bool:
 def stage_dual_testbed_workshop_bridge(
     host_dir: Path,
     client_dir: Path,
+    *extra_client_dirs: Path,
     real_ws_784150: Optional[Path] = None,
 ):
     """
     Temporarily bridges <testbed>/../../workshop/content/784150 -> Steam workshop/content/784150
     so that on a single PC where Host connects to ISteamUGC (enumerating subscribed Workshop mods)
-    and Client is the 2nd SOVIET64.exe process (ISteamUGC offline), Client's disk fallback
+    and Client(s) are extra SOVIET64.exe processes (ISteamUGC offline), each Client's disk fallback
     ModSync_FindLocalModFolder sees the exact same subscribed Workshop items.
     """
     target_ws = real_ws_784150.resolve() if real_ws_784150 is not None else _resolve_steam_workshop_784150_dir()
@@ -1721,7 +1967,7 @@ def stage_dual_testbed_workshop_bridge(
     seen_two_up: set[str] = set()
     try:
         if target_ws is not None and target_ws.is_dir():
-            for gd in (host_dir, client_dir):
+            for gd in (host_dir, client_dir, *extra_client_dirs):
                 gd_res = Path(os.path.abspath(str(gd)))
                 if len(gd_res.parents) < 2:
                     continue
@@ -2482,7 +2728,15 @@ def evaluate_perf_gates(state: SmokeState, in_game_s: float = 0.0) -> Tuple[List
     failures: List[str] = []
     role_summaries: List[str] = []
 
-    for rname, rp in (("HOST", state.host_perf), ("CLIENT", state.client_perf)):
+    if state.expected_clients <= 1:
+        perf_roles: List[Tuple[str, RolePerfStats]] = [("HOST", state.host_perf), ("CLIENT", state.client_perf)]
+    else:
+        perf_roles = [("HOST", state.host_perf)] + [
+            (r, state.per_client_perf.get(r, RolePerfStats()))
+            for r in client_roles_for_count(state.expected_clients)
+        ]
+
+    for rname, rp in perf_roles:
         if in_game_s >= 15.0 and rp.vq_samples < 1:
             failures.append(f"{rname} missing steady-state PerfRnd VQ telemetry (vq_samples=0, inGame={in_game_s:.1f}s)")
         if in_game_s >= 30.0 and rp.held_samples < 4:
@@ -2567,6 +2821,44 @@ def evaluate_delta_gate(
         return 35.0, 65.0
 
     host_events = state.host_delta_events
+    if state.expected_clients >= 2:
+        per_client_expected = 1 + max(0, expected_warm_count)
+        # Host packs one lobby batch archive when lobby peers start together (or up to N if hot-joined),
+        # plus at least 1 archive per warm resync generation.
+        min_host_events = 1 + max(0, expected_warm_count)
+        if len(host_events) < min_host_events:
+            failures.append(f"HOST missing [SAVE_DELTA] events ({len(host_events)}/{min_host_events})")
+        h0 = host_events[0] if host_events else None
+        if h0 is not None:
+            if h0["archive"] <= 0:
+                failures.append(f"initial join HOST archive={h0['archive']} <= 0")
+            if cold_first_join and (h0["used"] != 0 or h0["reused"] != 0):
+                failures.append(f"initial join expected cold HOST used=0 reused=0 (used={h0['used']}, reused={h0['reused']})")
+        cli_summaries: List[str] = []
+        for c_role in client_roles_for_count(state.expected_clients):
+            c_ev = state.per_client_delta_events.get(c_role, [])
+            if len(c_ev) < per_client_expected:
+                failures.append(f"{c_role} missing [SAVE_DELTA] events ({len(c_ev)}/{per_client_expected})")
+                continue
+            c0 = c_ev[0]
+            if c0["verified"] != 1:
+                failures.append(f"initial join {c_role} verified={c0['verified']} != 1")
+            if cold_first_join and (c0["used"] != 0 or c0["reused"] != 0):
+                failures.append(f"initial cold join {c_role} expected used=0 reused=0 (used={c0['used']}, reused={c0['reused']})")
+            for w_idx, crec in enumerate(c_ev[1:], 1):
+                min_reuse_pct, _ = _warm_bounds(w_idx)
+                c_raw = int(crec["raw"])
+                c_reuse_pct = (100.0 * crec["reused"] / c_raw) if c_raw > 0 else 0.0
+                if crec["used"] != 1 or crec["verified"] != 1:
+                    failures.append(f"{c_role} warm #{w_idx} delta verify failed (used={crec['used']}, verified={crec['verified']})")
+                if c_raw <= 0 or c_reuse_pct < min_reuse_pct:
+                    failures.append(f"{c_role} warm #{w_idx} reuse={c_reuse_pct:.1f}% < {min_reuse_pct:.1f}%")
+            cli_summaries.append(f"{c_role}:{len(c_ev)}")
+        cold_arch = int(h0["archive"]) if h0 else 0
+        status = "PASS" if not failures else f"FAIL({len(failures)}: {'; '.join(failures)})"
+        summary = f"multi_clients={state.expected_clients} host={len(host_events)} cold={cold_arch}B clients=[{', '.join(cli_summaries)}] Status={status}"
+        return failures, summary
+
     client_events = state.client_delta_events
     expected_total = 1 + max(0, expected_warm_count)
     if len(host_events) < expected_total:
@@ -2664,14 +2956,24 @@ def evaluate_delta_gate(
     return failures, summary
 
 
+evaluate_save_delta_gate = evaluate_delta_gate
+
+
 def evaluate_net_bulk_gate(state: SmokeState, expected_transfers: int) -> Tuple[List[str], str]:
     failures: List[str] = []
     host_ev = state.host_bulk_events
     cli_ev = state.client_bulk_events
-    if len(host_ev) < expected_transfers:
-        failures.append(f"HOST missing [NET_BULK] SEND events ({len(host_ev)}/{expected_transfers})")
-    if len(cli_ev) < expected_transfers:
-        failures.append(f"CLIENT missing [NET_BULK] RECV events ({len(cli_ev)}/{expected_transfers})")
+    expected_host_xfers = expected_transfers * max(1, state.expected_clients)
+    if len(host_ev) < expected_host_xfers:
+        failures.append(f"HOST missing [NET_BULK] SEND events ({len(host_ev)}/{expected_host_xfers})")
+    if state.expected_clients <= 1:
+        if len(cli_ev) < expected_transfers:
+            failures.append(f"CLIENT missing [NET_BULK] RECV events ({len(cli_ev)}/{expected_transfers})")
+    else:
+        for c_role in client_roles_for_count(state.expected_clients):
+            role_ev = state.per_client_bulk_events.get(c_role, [])
+            if len(role_ev) < expected_transfers:
+                failures.append(f"{c_role} missing [NET_BULK] RECV events ({len(role_ev)}/{expected_transfers})")
 
     transports: List[str] = []
     mbps_vals: List[float] = []
@@ -2783,7 +3085,9 @@ def evaluate_shutdown_result(
     allow_client_conflict: bool = False,
 ) -> Optional[str]:
     issues: List[str] = []
-    for role in ("CLIENT", "HOST"):
+    extra_cli_roles = sorted(r for r in role_results.keys() if r not in ("CLIENT", "HOST"))
+    ordered_roles = ("CLIENT", *extra_cli_roles, "HOST")
+    for role in ordered_roles:
         if role not in role_results:
             continue
         rc, timed_out = role_results[role]
@@ -2798,8 +3102,14 @@ def evaluate_shutdown_result(
     for key, text in drained_texts.items():
         if not text:
             continue
-        role = "HOST" if key.startswith("HOST") else "CLIENT"
-        bad = scan_forbidden_lines(text, role, allow_conflict=(allow_client_conflict and role == "CLIENT"))
+        m_cidx = re.match(r"^(CLI\d+)_", key)
+        if key.startswith("HOST"):
+            role = "HOST"
+        elif m_cidx:
+            role = m_cidx.group(1)
+        else:
+            role = "CLIENT"
+        bad = scan_forbidden_lines(text, role, allow_conflict=(allow_client_conflict and role != "HOST"))
         if bad:
             issues.append(f"post-WM_CLOSE drain ({key}): {bad}")
     return "; ".join(issues) if issues else None
@@ -3200,6 +3510,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--actions", action="store_true", help="Enable active smoke scenario (REPUBLICMP_SMOKE_ACTIONS=1)")
     parser.add_argument("--profile", default="quick", choices=("quick", "full", "one_state", "soak", "chaos", "lifecycle"),
                         help="Active smoke scenario profile (default: quick)")
+    parser.add_argument("--clients", type=int, default=1,
+                        help="Number of Client SOVIET64.exe instances to launch (1..2, default: 1)")
     parser.add_argument("--mode", type=int, default=None, choices=(0, 1),
                         help="Override co-op mode in ephemeral save & REPUBLICMP_AUTO_MODE (0=OneState, 1=TwoStates)")
     parser.add_argument("--border-orient", type=int, default=None, choices=(0, 1),
@@ -3238,6 +3550,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frontline-e2e", action="store_true",
                         help="Stage Frontline 0.6.3 (3835680832) via stage_frontline_test.ps1, run full Co-op E2E + Live Resync, and clean in try/finally")
     return parser
+
+
+def validate_cli_args(args: argparse.Namespace) -> Optional[str]:
+    if args.clients < 1 or args.clients > 2:
+        return f"--clients must be 1..2 (got {args.clients})"
+    if args.clients > 1 and args.mode == 1:
+        return "--clients > 1 is not supported with --mode 1 (Two-States mode is strictly locked to 2 players)"
+    if args.clients > 1 and (not args.minimize or args.foreground_ui):
+        return "--clients > 1 requires minimized mode (cannot combine with --no-minimize / --foreground / --foreground-ui)"
+    return None
 
 
 def resolve_csv_path(repo_root: Path, report_csv: Optional[str], actions_enabled: bool, ticks: int) -> Optional[Path]:
@@ -4586,6 +4908,134 @@ def _self_test_border_orient_override() -> None:
         assert "border_orientation=0" in ini_text2 and "border_orientation=1" not in ini_text2, ini_text2
 
 
+def _self_test_multi_client_harness() -> None:
+    parser = build_parser()
+    assert parser.parse_args([]).clients == 1
+    assert validate_cli_args(parser.parse_args([])) is None
+    assert validate_cli_args(parser.parse_args(["--clients", "1", "--mode", "1", "--no-minimize"])) is None
+    assert validate_cli_args(parser.parse_args(["--clients", "2", "--mode", "0"])) is None
+    assert validate_cli_args(parser.parse_args(["--clients", "2"])) is None
+
+    err_m1 = validate_cli_args(parser.parse_args(["--clients", "2", "--mode", "1"]))
+    assert err_m1 is not None and "--mode 1" in err_m1
+    err_nomin = validate_cli_args(parser.parse_args(["--clients", "2", "--no-minimize"]))
+    assert err_nomin is not None and "minimized" in err_nomin
+    err_fg = validate_cli_args(parser.parse_args(["--clients", "2", "--foreground-ui"]))
+    assert err_fg is not None and "minimized" in err_fg
+    assert validate_cli_args(parser.parse_args(["--clients", "0"])) is not None
+    assert validate_cli_args(parser.parse_args(["--clients", "3"])) is not None
+
+    # Multi-PID tracking in MinimizedWindowWatcher & RealInputDriver
+    watcher = MinimizedWindowWatcher()
+    watcher.set_pids(1001, 2001, 2002)
+    assert watcher._pids == [1001, 2001, 2002]
+    drv = RealInputDriver(SmokeState(expected_clients=2), 42, False)
+    drv.set_pids(1001, 2001, 2002)
+    assert drv._pids == [1001, 2001, 2002]
+
+    # Provisioning isolated local/test-client-2 with asset junctions + real isolated media_soviet/save
+    with tempfile.TemporaryDirectory(prefix="rmp_s10_mc_") as td:
+        root = Path(td)
+        build_dir = root / "TesmioLoader" / "build"
+        (build_dir / "plugins").mkdir(parents=True)
+        (build_dir / "plugins" / "RepublicMP.dll").write_bytes(b"MZ_RMP_V74")
+        (build_dir / "plugins" / "republicmp_updater.ini").write_text("[updater]\ncurrent_version=1.8.33\n", encoding="utf-8")
+        (build_dir / "tesmioloader.dll").write_bytes(b"MZ_LOADER_V5")
+        (build_dir / "dinput8.dll").write_bytes(b"MZ_DINPUT8")
+
+        h_dir = root / "local" / "test-host"
+        c1_dir = root / "local" / "test-client"
+        c2_dir = root / "local" / "test-client-2"
+        real_assets = root / "steam_game" / "media_soviet" / "buildings"
+        real_assets.mkdir(parents=True)
+        (real_assets / "depot.ini").write_text("$TYPE depot\n", encoding="ascii")
+
+        h_dir.mkdir(parents=True)
+        (c1_dir / "media_soviet" / "save" / "coop_client_backup").mkdir(parents=True)
+        (c1_dir / "media_soviet" / "save" / "coop_client_backup" / "c1_only.bin").write_bytes(b"CLI1")
+        (c1_dir / "media_soviet" / "config.ini").write_text("$RESOLUTION 1280 720\n", encoding="ascii")
+        _winapi.CreateJunction(str(real_assets), str(c1_dir / "media_soviet" / "buildings"))
+        (c1_dir / "SOVIET64.exe").write_bytes(b"MZ_SOVIET64")
+        (c1_dir / "C3DDLL64.dll").write_bytes(b"MZ_C3D")
+        (c1_dir / "RepublicMP_Diagnostics.log").write_text("old c1 log\n", encoding="utf-8")
+
+        provision_extra_client_testbed(root, c1_dir, c2_dir, client_idx=2)
+        sync_testbed_binaries(root, h_dir, c1_dir, c2_dir)
+
+        try:
+            assert (c2_dir / "SOVIET64.exe").is_file()
+            assert (c2_dir / "dinput8.dll").is_file()
+            assert (c2_dir / "tesmioloader.dll").is_file()
+            assert (c2_dir / "TesmioLoader" / "build" / "plugins" / "RepublicMP.dll").is_file()
+            assert (c2_dir / "TesmioLoader" / "build" / "plugins" / "republicmp_updater.ini").is_file()
+            assert not (c2_dir / "RepublicMP_Diagnostics.log").exists()
+            assert _is_win32_reparse_dir(c2_dir / "media_soviet" / "buildings")
+            assert (c2_dir / "media_soviet" / "buildings" / "depot.ini").is_file()
+            assert (c2_dir / "media_soviet" / "save").is_dir()
+            assert not _is_win32_reparse_dir(c2_dir / "media_soviet" / "save")
+            assert not (c2_dir / "media_soviet" / "save" / "coop_client_backup").exists()
+        finally:
+            for jp in (c2_dir / "media_soviet" / "buildings", c1_dir / "media_soviet" / "buildings"):
+                if _is_win32_reparse_dir(jp):
+                    os.rmdir(jp)
+
+    # 3-way (HOST + CLI1 + CLI2) admission, conflict-clean, parity, save-delta, net-bulk, and shutdown gates
+    st3 = SmokeState(expected_clients=2)
+    line_h = (
+        f"[INIT   ] {CONFLICT_CLEAN_MARKER}\n"
+        "State=HOST_IN_GAME\n"
+        "[SAVE_DELTA] host: used=0 raw=10000000 archive=3000000 reused=0 files=40 (skipped=0 patched=0 full=40) aborts80=0 blkStream=0 packMs=200 reason=cold_join\n"
+        "[NET_BULK] dir=SEND transport=TCP bytes=3000000 ms=40 mbps=75.00 window=8388608 peakInFlight=3000000 winWaits=0(0ms) acks=8 chunks=48 ok=1 err=none\n"
+        "[NET_BULK] dir=SEND transport=TCP bytes=3000000 ms=42 mbps=71.43 window=8388608 peakInFlight=3000000 winWaits=0(0ms) acks=8 chunks=48 ok=1 err=none\n"
+        "[SMOKE_PARITY] tag=BASELINE role=HOST tick=120 all=AABBCCDD11223344 bld=50 con=0 veh=12 cit=900 lines=2 loans=0 net=1122334455667788 rub=500000 usd=200000\n"
+    )
+    line_cli_ok = (
+        f"[INIT   ] {CONFLICT_CLEAN_MARKER}\n"
+        "State=CLIENT_IN_GAME\n"
+        "[SAVE_DELTA] client: used=0 verified=1 raw=10000000 archive=3000000 reused=0 files=40 (skipped=0 patched=0 full=40) applyMs=90 err=none failFile=[]\n"
+        "[NET_BULK] dir=RECV transport=TCP bytes=3000000 ms=41 mbps=73.17 window=8388608 peakInFlight=0 winWaits=0(0ms) acks=8 chunks=48 ok=1 err=none\n"
+        "[SMOKE_PARITY] tag=BASELINE role=CLIENT tick=120 all=AABBCCDD11223344 bld=50 con=0 veh=12 cit=900 lines=2 loans=0 net=1122334455667788 rub=500000 usd=200000\n"
+    )
+    assert process_log_chunk(st3, "HOST_DIAG", "HOST", line_h, True) is None
+    assert process_log_chunk(st3, "CLI1_DIAG", "CLI1", line_cli_ok, True) is None
+    # CLI2 not yet reported -> not all in game, conflict clean missing CLI2, BASELINE parity not yet verified!
+    assert not st3.client_in_game
+    err_cc_partial = evaluate_conflict_clean_gate(st3)
+    assert err_cc_partial is not None and "CLI2" in err_cc_partial
+    assert "BASELINE" not in st3.parity_verified_tags
+
+    assert process_log_chunk(st3, "CLI2_DIAG", "CLI2", line_cli_ok, True) is None
+    assert st3.client_in_game and st3.clients_in_game == {"CLI1": True, "CLI2": True}
+    assert evaluate_conflict_clean_gate(st3) is None
+    assert "BASELINE" in st3.parity_verified_tags
+
+    d_fails, d_sum = evaluate_save_delta_gate(st3, expected_warm_count=0, cold_first_join=True)
+    assert not d_fails and "Status=PASS" in d_sum, (d_fails, d_sum)
+    b_fails, b_sum = evaluate_net_bulk_gate(st3, expected_transfers=1)
+    assert not b_fails and "Status=PASS" in b_sum, (b_fails, b_sum)
+
+    # CLI2 parity divergence from HOST+CLI1 must fail immediately naming CLI2
+    st3_bad = SmokeState(expected_clients=2)
+    assert process_log_chunk(st3_bad, "HOST_DIAG", "HOST", line_h, True) is None
+    assert process_log_chunk(st3_bad, "CLI1_DIAG", "CLI1", line_cli_ok, True) is None
+    bad_cli2 = line_cli_ok.replace("veh=12", "veh=13")
+    par_err = process_log_chunk(st3_bad, "CLI2_DIAG", "CLI2", bad_cli2, True)
+    assert par_err is not None and "CLI2" in par_err and "veh(HOST=12 vs CLI2=13)" in par_err
+
+    # 3-way shutdown evaluation
+    assert evaluate_shutdown_result(
+        {"CLI1": (0, False), "CLI2": (0, False), "HOST": (0, False)},
+        [],
+        {"HOST_DIAG": "", "CLI1_DIAG": "", "CLI2_DIAG": ""},
+    ) is None
+    sh_err = evaluate_shutdown_result(
+        {"CLI1": (0, False), "CLI2": (1, False), "HOST": (0, False)},
+        [],
+        {"HOST_DIAG": "", "CLI1_DIAG": "", "CLI2_DIAG": ""},
+    )
+    assert sh_err is not None and "[CLI2] non-zero exit code" in sh_err
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -4600,6 +5050,7 @@ def run_self_test() -> int:
         _self_test_frontline_e2e()
         _self_test_dual_testbed_workshop_bridge()
         _self_test_border_orient_override()
+        _self_test_multi_client_harness()
     print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash, minimized, save-filter & shutdown gate checks PASSED.", flush=True)
     return 0
 
@@ -4614,6 +5065,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv_list)
     if args.self_test:
         return run_self_test()
+
+    cli_err = validate_cli_args(args)
+    if cli_err is not None:
+        print(f"[FAIL] Invalid CLI arguments: {cli_err}", flush=True)
+        return 2
 
     if args.frontline_e2e:
         if "--profile" not in argv_list:
@@ -4637,33 +5093,44 @@ def main(argv: Optional[List[str]] = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     host_dir = repo_root / "local" / "test-host"
     client_dir = repo_root / "local" / "test-client"
+    extra_client_dirs: List[Path] = [
+        repo_root / "local" / f"test-client-{idx}"
+        for idx in range(2, args.clients + 1)
+    ]
+    all_client_dirs: List[Path] = [client_dir, *extra_client_dirs]
+    cli_roles = client_roles_for_count(args.clients)
 
     existing = check_no_existing_soviet64(wait_seconds=5.0)
     if existing:
         print(f"[FAIL] SOVIET64.exe is already running: {existing}", flush=True)
         return 1
 
+    for idx, extra_cdir in enumerate(extra_client_dirs, 2):
+        provision_extra_client_testbed(repo_root, client_dir, extra_cdir, client_idx=idx)
+
     normalize_coop_save_bank(host_dir, clear_client_backup=False)
-    normalize_coop_save_bank(client_dir, clear_client_backup=cold_first_join)
+    for cdir in all_client_dirs:
+        normalize_coop_save_bank(cdir, clear_client_backup=cold_first_join)
 
     cleanup_stale_conflict_probe_dlls(host_dir / "plugins")
     if not args.conflict_probe:
-        cleanup_stale_conflict_probe_dlls(client_dir / "plugins")
-    cleanup_stale_test_probe_artifacts(host_dir, client_dir)
+        cleanup_stale_conflict_probe_dlls(*(cdir / "plugins" for cdir in all_client_dirs))
+    cleanup_stale_test_probe_artifacts(host_dir, *all_client_dirs)
 
     if not args.no_sync:
-        sync_testbed_binaries(repo_root, host_dir, client_dir)
+        sync_testbed_binaries(repo_root, host_dir, client_dir, *extra_client_dirs)
 
+    eff_save_mode = 0 if (args.clients > 1 and args.mode is None) else args.mode
     src_save_name, src_save_dir = resolve_smoke_save(host_dir, args.save, actions_enabled)
     ephemeral_dir: Optional[Path] = None
     launch_save_name = src_save_name
-    if (actions_enabled or args.mode is not None or args.border_orient is not None or args.save) and not args.no_ephemeral_copy:
-        ephemeral_dir = prepare_ephemeral_save_copy(host_dir, src_save_dir, args.mode, args.border_orient)
+    if (actions_enabled or eff_save_mode is not None or args.border_orient is not None or args.save) and not args.no_ephemeral_copy:
+        ephemeral_dir = prepare_ephemeral_save_copy(host_dir, src_save_dir, eff_save_mode, args.border_orient)
         launch_save_name = ephemeral_dir.name
     csv_path = resolve_csv_path(repo_root, args.report_csv, actions_enabled, args.ticks)
     print(
-        f"[INFO] Selected save: [{src_save_name}] (launch={launch_save_name}) | Profile={args.profile} | "
-        f"Mode={args.mode if args.mode is not None else 'save'} | "
+        f"[INFO] Selected save: [{src_save_name}] (launch={launch_save_name}) | Clients={args.clients} | Profile={args.profile} | "
+        f"Mode={eff_save_mode if eff_save_mode is not None else 'save'} | "
         f"BorderOrient={args.border_orient if args.border_orient is not None else 'save'} | Seed={effective_seed} | "
         f"Poison={int(args.poison)} | RealInput={int(args.real_input)} | FgUI={int(args.foreground_ui)} | "
         f"Minimize={int(minimize_windows)} | "
@@ -4674,14 +5141,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     if csv_path is not None:
         print(f"[INFO] Soak CSV telemetry: {csv_path}", flush=True)
 
-    cleanup_stale_crash_markers(host_dir, client_dir)
+    cleanup_stale_crash_markers(host_dir, *all_client_dirs)
 
-    logs = {
+    logs: Dict[str, Path] = {
         "HOST_DIAG": host_dir / "RepublicMP_Diagnostics.log",
         "HOST_LOAD": host_dir / "tesmioloader.log",
-        "CLI_DIAG": client_dir / "RepublicMP_Diagnostics.log",
-        "CLI_LOAD": client_dir / "tesmioloader.log",
     }
+    if args.clients == 1:
+        logs["CLI_DIAG"] = client_dir / "RepublicMP_Diagnostics.log"
+        logs["CLI_LOAD"] = client_dir / "tesmioloader.log"
+    else:
+        for idx, cdir in enumerate(all_client_dirs, 1):
+            logs[f"CLI{idx}_DIAG"] = cdir / "RepublicMP_Diagnostics.log"
+            logs[f"CLI{idx}_LOAD"] = cdir / "tesmioloader.log"
     for p in logs.values():
         if p.is_file():
             backup = p.with_name(p.name + ".pre_smoke")
@@ -4721,8 +5193,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "REPUBLICMP_SMOKE_PROFILE": args.profile,
         "REPUBLICMP_SMOKE_SEED": str(effective_seed),
     }
-    if args.mode is not None:
-        host_env["REPUBLICMP_AUTO_MODE"] = str(args.mode)
+    if eff_save_mode is not None:
+        host_env["REPUBLICMP_AUTO_MODE"] = str(eff_save_mode)
+    if args.clients >= 2:
+        host_env["REPUBLICMP_AUTO_EXPECTED_CLIENTS"] = str(args.clients)
     if args.border_orient is not None:
         host_env["REPUBLICMP_AUTO_BORDER_ORIENT"] = str(args.border_orient)
     if args.pack_mode is not None:
@@ -4748,8 +5222,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     t0 = time.monotonic()
     host_pi: Optional[PROCESS_INFORMATION] = None
-    client_pi: Optional[PROCESS_INFORMATION] = None
-    state = SmokeState(last_speed=args.speed, last_progress_time=t0)
+    client_pis: List[Optional[PROCESS_INFORMATION]] = [None] * args.clients
+    state = SmokeState(expected_clients=args.clients, last_speed=args.speed, last_progress_time=t0)
     input_driver: Optional[RealInputDriver] = None
     if args.real_input or args.foreground_ui:
         input_driver = RealInputDriver(state, effective_seed, args.foreground_ui)
@@ -4760,6 +5234,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     last_sample_time = t0
     failure_reason: Optional[str] = None
     dump_diag_tails = False
+
+    def _active_client_pids() -> List[Optional[int]]:
+        return [pi.dwProcessId if pi is not None else None for pi in client_pis]
 
     tesmio_dir = Path(__file__).resolve().parent
     if args.conflict_probe:
@@ -4773,34 +5250,56 @@ def main(argv: Optional[List[str]] = None) -> int:
     ws_bridge_ctx: Any = (
         contextlib.nullcontext()
         if args.frontline_e2e
-        else stage_dual_testbed_workshop_bridge(host_dir, client_dir)
+        else stage_dual_testbed_workshop_bridge(host_dir, client_dir, *extra_client_dirs)
     )
     with ws_bridge_ctx, stage_ctx:
         try:
             show_cmd = window_show_command(minimize_windows)
             host_pi = launch_game_process(host_dir / "SOVIET64.exe", host_dir, host_env, show_cmd=show_cmd)
             if min_watcher is not None:
-                min_watcher.set_pids(host_pi.dwProcessId, None)
+                min_watcher.set_pids(host_pi.dwProcessId, *_active_client_pids())
             time.sleep(1.5)
-            client_pi = launch_game_process(client_dir / "SOVIET64.exe", client_dir, client_env, show_cmd=show_cmd)
-            print(f"[PROC] Launched HOST pid={host_pi.dwProcessId} and CLIENT pid={client_pi.dwProcessId}", flush=True)
-            if min_watcher is not None:
-                min_watcher.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
+            for idx, cdir in enumerate(all_client_dirs):
+                c_env = dict(client_env)
+                c_cli_args: Tuple[str, ...] = ()
+                c_show_cmd = show_cmd
+                if args.clients >= 2:
+                    c_env["REPUBLICMP_CLIENT_IDX"] = str(idx + 1)
+                    c_cli_args = (f"--mp-client={idx + 1}",)
+                    c_show_cmd = SW_SHOWMINNOACTIVE
+                client_pis[idx] = launch_game_process(
+                    cdir / "SOVIET64.exe", cdir, c_env, show_cmd=c_show_cmd, extra_cli_args=c_cli_args
+                )
+                if min_watcher is not None:
+                    min_watcher.set_pids(host_pi.dwProcessId, *_active_client_pids())
+                if idx + 1 < len(all_client_dirs):
+                    time.sleep(0.75)
+            if args.clients == 1 and client_pis[0] is not None:
+                print(f"[PROC] Launched HOST pid={host_pi.dwProcessId} and CLIENT pid={client_pis[0].dwProcessId}", flush=True)
+            else:
+                cli_pid_str = ", ".join(
+                    f"{cli_roles[i]}={pi.dwProcessId if pi is not None else 'n/a'}"
+                    for i, pi in enumerate(client_pis)
+                )
+                print(f"[PROC] Launched HOST pid={host_pi.dwProcessId} and Clients [{cli_pid_str}]", flush=True)
             if input_driver is not None:
-                input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
+                input_driver.set_pids(host_pi.dwProcessId, *_active_client_pids())
                 input_driver.start()
             deadline = t0 + float(args.timeout)
             while time.monotonic() < deadline:
                 h_rc = get_process_exit_code(host_pi.hProcess)
-                c_rc = get_process_exit_code(client_pi.hProcess) if client_pi is not None else None
                 if h_rc is not None:
                     failure_reason = f"HOST exited prematurely with code {h_rc}"
                     break
-                if c_rc is not None and not state.reconnect_in_progress:
-                    failure_reason = f"CLIENT exited prematurely with code {c_rc}"
+                for idx, c_pi in enumerate(client_pis):
+                    c_rc = get_process_exit_code(c_pi.hProcess) if c_pi is not None else None
+                    if c_rc is not None and not (idx == 0 and state.reconnect_in_progress):
+                        failure_reason = f"{cli_roles[idx]} exited prematurely with code {c_rc}"
+                        break
+                if failure_reason:
                     break
 
-                for d, role in ((host_dir, "HOST"), (client_dir, "CLIENT")):
+                for d, role in [(host_dir, "HOST"), *zip(all_client_dirs, cli_roles)]:
                     if (d / "RepublicMP_LastCrash.log").is_file():
                         failure_reason = f"[{role}] RepublicMP_LastCrash.log appeared during smoke run!"
                         break
@@ -4819,10 +5318,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     complete = combined[:last_nl + 1]
                     partials[key] = combined[last_nl + 1:]
 
-                    role = "HOST" if key.startswith("HOST") else "CLIENT"
+                    role = _role_for_log_key(key, args.clients)
                     err = process_log_chunk(
                         state, key, role, complete, args.strict_actions,
-                        allow_conflict=(args.conflict_probe and role == "CLIENT"),
+                        allow_conflict=(args.conflict_probe and role != "HOST"),
                     )
                     if err:
                         failure_reason = err
@@ -4831,18 +5330,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                     break
 
                 now_mono = time.monotonic()
-                if state.host_in_game and state.client_in_game and not state.base_stats_captured:
+                if state.host_in_game and state.client_in_game and not state.base_stats_captured and client_pis[0] is not None:
                     state.base_stats_captured = True
                     state.in_game_t0 = now_mono
                     state.join_elapsed_s = now_mono - t0
                     state.last_progress_time = now_mono
                     last_sample_time = now_mono
                     state.host_base = sample_process_stats(host_pi.hProcess)
-                    state.client_base = sample_process_stats(client_pi.hProcess)
+                    state.client_base = sample_process_stats(client_pis[0].hProcess)
+                    for idx, c_pi in enumerate(client_pis):
+                        if c_pi is not None:
+                            state.clients_base[cli_roles[idx]] = sample_process_stats(c_pi.hProcess)
                     if state.start_tick is None:
                         state.start_tick = state.max_host_tick
                     print(
-                        f"[JOIN] Both Host & Client IN_GAME in {state.join_elapsed_s:.1f}s "
+                        f"[JOIN] Host & {args.clients} Client(s) IN_GAME in {state.join_elapsed_s:.1f}s "
                         f"(startTick={state.start_tick}, hostHandles={_fmt_stat_int(state.host_base[0])}, "
                         f"cliHandles={_fmt_stat_int(state.client_base[0])})",
                         flush=True,
@@ -4852,32 +5354,35 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 if (
                     args.reconnect_at > 0
+                    and args.clients == 1
                     and state.base_stats_captured
                     and not state.reconnect_done
                     and not state.reconnect_in_progress
                     and not state.resync_in_progress
                     and state.cumulative_ticks() >= args.reconnect_at
-                    and client_pi is not None
+                    and client_pis[0] is not None
                 ):
                     print(f"[RECONNECT] Dropping CLIENT at cumTick={state.cumulative_ticks()} ...", flush=True)
                     state.reconnect_in_progress = True
                     state.client_in_game = False
+                    state.clients_in_game["CLIENT"] = False
                     state.client_conflict_clean_seen = False
+                    state.clients_conflict_clean_seen["CLIENT"] = False
                     if input_driver is not None:
                         input_driver.set_pids(host_pi.dwProcessId, None)
                     if min_watcher is not None:
                         min_watcher.set_pids(host_pi.dwProcessId, None)
                     new_cli_pi, reconn_err = perform_client_reconnect(
-                        client_dir, client_pi, client_env, logs, offsets, partials, minimize=minimize_windows
+                        client_dir, client_pis[0], client_env, logs, offsets, partials, minimize=minimize_windows
                     )
-                    client_pi = new_cli_pi
-                    if reconn_err or client_pi is None:
+                    client_pis[0] = new_cli_pi
+                    if reconn_err or client_pis[0] is None:
                         failure_reason = reconn_err or "Reconnect failed to relaunch CLIENT"
                         break
                     if min_watcher is not None:
-                        min_watcher.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
+                        min_watcher.set_pids(host_pi.dwProcessId, client_pis[0].dwProcessId)
                     if input_driver is not None:
-                        input_driver.set_pids(host_pi.dwProcessId, client_pi.dwProcessId)
+                        input_driver.set_pids(host_pi.dwProcessId, client_pis[0].dwProcessId)
                     state.last_progress_time = time.monotonic()
 
                 if state.base_stats_captured and args.stall_timeout > 0.0:
@@ -4902,12 +5407,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     and state.client_in_game
                     and not state.resync_in_progress
                     and not state.reconnect_in_progress
-                    and client_pi is not None
+                    and all(pi is not None for pi in client_pis)
                     and state.in_game_t0 is not None
                     and (now_mono - state.in_game_t0) >= 60.0
                 ):
                     state.warmed_host = sample_process_stats(host_pi.hProcess)
-                    state.warmed_client = sample_process_stats(client_pi.hProcess)
+                    assert client_pis[0] is not None
+                    state.warmed_client = sample_process_stats(client_pis[0].hProcess)
+                    for idx, c_pi in enumerate(client_pis):
+                        if c_pi is not None:
+                            state.warmed_clients[cli_roles[idx]] = sample_process_stats(c_pi.hProcess)
                     state.warmed_captured = True
                     just_warmed = True
                     print(
@@ -4925,24 +5434,43 @@ def main(argv: Optional[List[str]] = None) -> int:
                     and state.client_in_game
                     and not state.resync_in_progress
                     and not state.reconnect_in_progress
-                    and client_pi is not None
+                    and all(pi is not None for pi in client_pis)
                     and args.sample_interval > 0.0
                     and (now_mono - last_sample_time) >= args.sample_interval
                 ):
                     last_sample_time = now_mono
+                    assert client_pis[0] is not None
                     h_cur = state.warmed_host if just_warmed else sample_process_stats(host_pi.hProcess)
-                    c_cur = state.warmed_client if just_warmed else sample_process_stats(client_pi.hProcess)
+                    c_cur = state.warmed_client if just_warmed else sample_process_stats(client_pis[0].hProcess)
                     if csv_writer is not None and csv_file is not None:
                         write_csv_sample(csv_writer, csv_file, now_mono - t0, state, h_cur, c_cur)
                     if state.warmed_captured and not just_warmed:
                         leak = check_all_leaks(state, h_cur, c_cur, args.max_handle_drift, args.max_ram_drift_mb)
+                        if not leak and args.clients >= 2:
+                            for idx in range(1, args.clients):
+                                c_pi_x = client_pis[idx]
+                                r_x = cli_roles[idx]
+                                if c_pi_x is not None and r_x in state.warmed_clients:
+                                    leak = _check_role_leak(
+                                        r_x,
+                                        sample_process_stats(c_pi_x.hProcess),
+                                        state.warmed_clients[r_x],
+                                        args.max_handle_drift,
+                                        args.max_ram_drift_mb,
+                                    )
+                                    if leak:
+                                        break
                         if leak:
                             failure_reason = leak
                             break
 
-                if all_completion_criteria_met(state, args, actions_enabled) and client_pi is not None:
+                if all_completion_criteria_met(state, args, actions_enabled) and all(pi is not None for pi in client_pis):
+                    assert client_pis[0] is not None
                     state.host_end = sample_process_stats(host_pi.hProcess)
-                    state.client_end = sample_process_stats(client_pi.hProcess)
+                    state.client_end = sample_process_stats(client_pis[0].hProcess)
+                    for idx, c_pi in enumerate(client_pis):
+                        if c_pi is not None:
+                            state.clients_end[cli_roles[idx]] = sample_process_stats(c_pi.hProcess)
                     if csv_writer is not None and csv_file is not None:
                         write_csv_sample(csv_writer, csv_file, now_mono - t0, state, state.host_end, state.client_end)
                     leak = check_all_leaks(state, state.host_end, state.client_end, args.max_handle_drift, args.max_ram_drift_mb)
@@ -5002,9 +5530,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                         return "\n".join(parts)
 
                     host_diag_txt = _read_diag_combined(logs["HOST_DIAG"])
-                    cli_diag_txt = _read_diag_combined(logs["CLI_DIAG"])
                     host_tl_txt = logs["HOST_LOAD"].read_text(encoding="utf-8", errors="replace") if logs["HOST_LOAD"].is_file() else ""
-                    cli_tl_txt = _read_diag_combined(logs["CLI_LOAD"])
+                    first_cli_diag_key = "CLI_DIAG" if args.clients == 1 else "CLI1_DIAG"
+                    first_cli_load_key = "CLI_LOAD" if args.clients == 1 else "CLI1_LOAD"
+                    cli_diag_txt = _read_diag_combined(logs[first_cli_diag_key])
+                    cli_tl_txt = _read_diag_combined(logs[first_cli_load_key])
                     cli_disk_ini_txt = ""
                     cli_has_srwar_ini = False
                     host_srwar_txt = ""
@@ -5088,13 +5618,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 input_driver.stop()
             if csv_file is not None:
                 csv_file.close()
-            if client_pi is not None:
-                post_wm_close_to_pid(client_pi.dwProcessId)
+            for c_pi in client_pis:
+                if c_pi is not None:
+                    post_wm_close_to_pid(c_pi.dwProcessId)
             if host_pi is not None:
                 post_wm_close_to_pid(host_pi.dwProcessId)
             close_deadline = time.monotonic() + 20.0
             shutdown_results: Dict[str, Tuple[Optional[int], bool]] = {}
-            for label, pi in (("CLIENT", client_pi), ("HOST", host_pi)):
+            shutdown_targets: List[Tuple[str, Optional[PROCESS_INFORMATION]]] = [
+                *zip(cli_roles, client_pis),
+                ("HOST", host_pi),
+            ]
+            for label, pi in shutdown_targets:
                 if pi is None:
                     continue
                 rc_found: Optional[int] = None
@@ -5123,7 +5658,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 drained_texts[key] = partials[key] + chunk
                 partials[key] = ""
             post_exit_crash_roles = [
-                role for d, role in ((host_dir, "HOST"), (client_dir, "CLIENT"))
+                role for d, role in [(host_dir, "HOST"), *zip(all_client_dirs, cli_roles)]
                 if (d / "RepublicMP_LastCrash.log").is_file()
             ]
             shutdown_err = evaluate_shutdown_result(
@@ -5179,7 +5714,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if dump_diag_tails:
         print_diag_tail(logs["HOST_DIAG"], "HOST_DIAG", 40)
-        print_diag_tail(logs["CLI_DIAG"], "CLI_DIAG", 40)
+        for diag_k in sorted(k for k in logs if _is_client_diag_key(k)):
+            print_diag_tail(logs[diag_k], diag_k, 40)
 
     if failure_reason:
         print(f"[FAIL] Live smoke test failed: {failure_reason}", flush=True)
