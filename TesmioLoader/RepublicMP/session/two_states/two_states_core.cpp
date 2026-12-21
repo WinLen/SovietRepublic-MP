@@ -842,8 +842,15 @@ int TwoStates_LocalState()
 
 const char* TwoStates_StateName(int state)
 {
-    if (state == 1) return Tr("Западная ССР (Хост)", "West SSR (Host)");
-    if (state == 2) return Tr("Восточная ССР (Игрок 2)", "East SSR (Player 2)");
+    const bool isDiag = (g_borderOrientation == COOP_BORDER_DIAGONAL);
+    if (state == 1) {
+        return isDiag ? Tr("СЗ ССР (Хост)", "NW SSR (Host)")
+                      : Tr("Западная ССР (Хост)", "West SSR (Host)");
+    }
+    if (state == 2) {
+        return isDiag ? Tr("ЮВ ССР (Игрок 2)", "SE SSR (Player 2)")
+                      : Tr("Восточная ССР (Игрок 2)", "East SSR (Player 2)");
+    }
     return Tr("Общая пограничная зона", "Shared Border Zone");
 }
 
@@ -1029,8 +1036,11 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
         SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Режим активен! Вы: %s | %s (общая зона ±%.0f м)",
                       "[TWO STATES] Mode active! You: %s | %s (shared zone ±%.0f m)"),
                    TwoStates_StateName(TwoStates_LocalState()), CurrentBorderStatusLabel(), g_borderHalfWidth);
-        SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Казна Запада: %.0f ₽ / %.0f $ | Казна Востока: %.0f ₽ / %.0f $",
-                      "[TWO STATES] West Treasury: %.0f RUB / %.0f USD | East Treasury: %.0f RUB / %.0f USD"),
+        SaveStatus((g_borderOrientation == COOP_BORDER_DIAGONAL)
+                       ? Tr("[ДВА ГОСУДАРСТВА] Казна СЗ: %.0f ₽ / %.0f $ | Казна ЮВ: %.0f ₽ / %.0f $",
+                            "[TWO STATES] NW Treasury: %.0f RUB / %.0f USD | SE Treasury: %.0f RUB / %.0f USD")
+                       : Tr("[ДВА ГОСУДАРСТВА] Казна Запада: %.0f ₽ / %.0f $ | Казна Востока: %.0f ₽ / %.0f $",
+                            "[TWO STATES] West Treasury: %.0f RUB / %.0f USD | East Treasury: %.0f RUB / %.0f USD"),
                    g_stateRub[0], g_stateUsd[0], g_stateRub[1], g_stateUsd[1]);
         char toast[220];
         _snprintf_s(toast, sizeof(toast), _TRUNCATE,

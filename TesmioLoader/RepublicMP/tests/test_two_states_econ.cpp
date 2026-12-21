@@ -3873,7 +3873,10 @@ static bool SubTest_Perf_TwoStatesBorderHeightAndCountLimitCache()
     TwoStates_ResetBorderHeightCacheForTest();
     TwoStates_ResetCountLimitCacheForTest();
 
-    // 1. Border height cache: 81-point grid TTL (1000ms), borderHalfWidth & zStart bucket keying
+    const int savedOrient = TwoStates_GetBorderOrientation();
+    TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+
+    // 1. Border height cache: 81-point grid TTL (1000ms), borderHalfWidth, zStart & orientation keying
     TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 0);
     float heights[81] = {};
     TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(0.0f, 250.0f, 1000ULL, heights));
@@ -3898,6 +3901,34 @@ static bool SubTest_Perf_TwoStatesBorderHeightAndCountLimitCache()
     // zStart bucket changed -> re-samples (batchCount == 4)
     TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(4000.0f, 350.0f, 2200ULL, heights));
     TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 4);
+
+    // borderOrientation changed within TTL -> invalidates cache and re-samples (batchCount == 5)
+    TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(4000.0f, 350.0f, 2250ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 5);
+    TEST_CHECK(TwoStates_GetBorderHeightsCachedForTest(4000.0f, 350.0f, 2290ULL, heights));
+    TEST_CHECK(TwoStates_GetBorderHeightSampleBatchCountForTest() == 5);
+
+    // Initial framing fallback places Host and Client orthogonally on their respective sides
+    {
+        float hostPos[3] = {}, hostLook[3] = {};
+        float cliPos[3] = {}, cliLook[3] = {};
+        TwoStates_SetBorderOrientation(COOP_BORDER_VERTICAL);
+        TwoStates_ComputeInitialFramingFallback(true, true, hostPos, hostLook);
+        TwoStates_ComputeInitialFramingFallback(false, true, cliPos, cliLook);
+        TEST_CHECK(TwoStates_BorderSignedDistance(hostPos[0], hostPos[2]) < 0.0f);
+        TEST_CHECK(TwoStates_BorderSignedDistance(cliPos[0], cliPos[2]) > 0.0f);
+        TEST_CHECK_NEAR(hostPos[2], 0.0f, 1e-3f);
+
+        TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+        TwoStates_ComputeInitialFramingFallback(true, true, hostPos, hostLook);
+        TwoStates_ComputeInitialFramingFallback(false, true, cliPos, cliLook);
+        TEST_CHECK(TwoStates_BorderSignedDistance(hostPos[0], hostPos[2]) < 0.0f);
+        TEST_CHECK(TwoStates_BorderSignedDistance(cliPos[0], cliPos[2]) > 0.0f);
+        TEST_CHECK_NEAR(hostPos[0], -hostPos[2], 1e-3f);
+        TEST_CHECK_NEAR(cliPos[0], -cliPos[2], 1e-3f);
+    }
+    TwoStates_SetBorderOrientation(savedOrient);
 
     // 1b. Non-finite NaN / +Inf camera coordinates must stay bounded and return finite heights
     {
