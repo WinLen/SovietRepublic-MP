@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See sync_block.h.
 #include "sync_block.h"
+#include "native_menu.h"
 #include "lang.h"
 #include "ui_common.h"
 #include "../core/version.h"
@@ -471,6 +472,42 @@ static const char* ResolveLobbyRowStateText(const SaveSyncLobbyPeerRow& row)
     }
 }
 
+static bool IsLobbyHostGovernanceRole(SessionState st)
+{
+    return SaveSync_IsHostRole() || st == SESSION_HOST_LISTENING || NativeMenu_IsHostOnNextLoad();
+}
+
+static void DrawLobbyClientSpeedControlBadge()
+{
+    const int hostMode = LockstepNet_GetSpeedControlMode();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.38f, 1.0f));
+    ImGui::TextUnformatted(Lang_SpeedControlLobbyBtn(hostMode));
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", Lang_SpeedControlTooltip(hostMode));
+    }
+}
+
+static void DrawLobbySpeedGovernanceControl(SessionState st, float hostBtnWidth)
+{
+    if (!IsLobbyHostGovernanceRole(st)) {
+        DrawLobbyClientSpeedControlBadge();
+        return;
+    }
+    const int curMode = TwoStates_GetSpeedControlMode();
+    char btnLbl[128] = {};
+    _snprintf_s(btnLbl, sizeof(btnLbl), _TRUNCATE, "%s###lobby_speed_ctrl",
+                Lang_SpeedControlLobbyBtn(curMode));
+    if (ImGui::Button(btnLbl, ImVec2(hostBtnWidth, 26.0f))) {
+        const int next = TwoStates_CycleSpeedControlMode();
+        SyncHostLobbyPresenceAfterSettingEdit();
+        TwoStates_AddToast(Lang_SpeedControlToast(next), 0);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", Lang_SpeedControlTooltip(TwoStates_GetSpeedControlMode()));
+    }
+}
+
 static void DrawLobbyMode0HostEndpointBar(SessionState st, bool enteredListening, float winW)
 {
     const bool localIsHost = SaveSync_IsHostRole() || st == SESSION_HOST_LISTENING || st == SESSION_HOST_JOINING;
@@ -511,6 +548,7 @@ static void DrawLobbyMode0HostEndpointBar(SessionState st, bool enteredListening
             ImGui::Text(Tr("Сервер Хоста: %s (TCP :%d)   |   Ваш слот: #%d",
                            "Host Server: %s (TCP :%d)   |   Your Slot: #%d"),
                         hostAddr, SAVE_SYNC_PORT, mySlot > 0 ? mySlot : 2);
+            DrawLobbyClientSpeedControlBadge();
         }
     }
     ImGui::EndChild();
@@ -720,6 +758,8 @@ static void DrawLobbyPlayersBox(SessionState st, bool isReconnect, float winW)
             ImGui::Text(Tr("Подключение к Хосту (%s | TCP :%d)",
                            "Connecting to Host (%s | TCP :%d)"),
                         hostAddr, SAVE_SYNC_PORT);
+            ImGui::SetCursorPosX(275.0f);
+            DrawLobbyClientSpeedControlBadge();
         }
 
         ImGui::Separator();
@@ -855,7 +895,7 @@ static void DrawLobbySyncProgressBox(int step, int totalSteps, int percent,
     ImGui::PopStyleColor();
 }
 
-static void DrawLobbyEditableBorderRow(bool isDiag, float borderW)
+static void DrawLobbyEditableBorderRow(SessionState st, bool isDiag, float borderW)
 {
     const char* orientBtn = isDiag
         ? Tr("Граница: Диагональ (ЮЗ -> СВ)", "Border: Diagonal (SW -> NE)")
@@ -877,15 +917,16 @@ static void DrawLobbyEditableBorderRow(bool isDiag, float borderW)
         TwoStates_SetBorderHalfWidth(nextW);
         TwoStates_SaveSettings();
     }
+    DrawLobbySpeedGovernanceControl(st, 380.0f);
 }
 
-static void DrawLobbyMode0HostPolicyRow()
+static void DrawLobbyMode0HostPolicyRow(SessionState st)
 {
     const int curMax = TwoStates_GetMaxPlayers();
     char maxBtn[96] = {};
     _snprintf_s(maxBtn, sizeof(maxBtn), _TRUNCATE,
                 Tr("Макс. игроков: %d", "Max Players: %d"), curMax);
-    if (ImGui::Button(maxBtn, ImVec2(210.0f, 26.0f))) {
+    if (ImGui::Button(maxBtn, ImVec2(185.0f, 26.0f))) {
         int nextMax = (curMax >= REPUBLICMP_MAX_ONE_STATE_PLAYERS) ? 2 : (curMax + 1);
         if (nextMax < 2) nextMax = 2;
         TwoStates_SetMaxPlayers(nextMax);
@@ -895,7 +936,7 @@ static void DrawLobbyMode0HostPolicyRow()
 
     ImGui::SameLine();
     const bool allowHj = TwoStates_GetAllowHotJoin();
-    if (ImGui::Button(Lang_HotJoinToggleLabel(allowHj), ImVec2(195.0f, 26.0f))) {
+    if (ImGui::Button(Lang_HotJoinToggleLabel(allowHj), ImVec2(175.0f, 26.0f))) {
         const bool nextHj = !allowHj;
         TwoStates_SetAllowHotJoin(nextHj);
         TwoStates_SaveSettings();
@@ -904,15 +945,10 @@ static void DrawLobbyMode0HostPolicyRow()
     }
 
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.38f, 1.0f));
-    ImGui::TextUnformatted(Lang_HostOnlySpeedBadge());
-    ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", Lang_HostOnlySpeedTooltip());
-    }
+    DrawLobbySpeedGovernanceControl(st, 335.0f);
 }
 
-static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool fullCap, float borderW)
+static void DrawLobbyEditableHostControls(SessionState st, bool twoStates, bool isDiag, bool fullCap, float borderW)
 {
     char modeBtn[128];
     _snprintf_s(modeBtn, sizeof(modeBtn), _TRUNCATE,
@@ -929,7 +965,7 @@ static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool full
     }
 
     if (!twoStates) {
-        DrawLobbyMode0HostPolicyRow();
+        DrawLobbyMode0HostPolicyRow(st);
         return;
     }
 
@@ -944,10 +980,10 @@ static void DrawLobbyEditableHostControls(bool twoStates, bool isDiag, bool full
         TwoStates_SaveSettings();
     }
 
-    DrawLobbyEditableBorderRow(isDiag, borderW);
+    DrawLobbyEditableBorderRow(st, isDiag, borderW);
 }
 
-static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
+static void DrawLobbyHostSettingsBox(SessionState st, bool isReconnect, float winW)
 {
     const bool twoStates = IsTwoStatesLobbyActive();
     const bool fullCap = TwoStates_GetFullStartingCapital();
@@ -955,10 +991,10 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
     const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
     const bool lockTreasuryRules = isReconnect || TwoStates_IsLoadedFromCoopSave();
     const int effMax = TwoStates_GetEffectiveMaxPlayers();
-    const float childHeight = twoStates ? (lockTreasuryRules ? 182.0f : 186.0f) : 178.0f;
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.10f, 0.08f, 0.95f));
-    ImGui::BeginChild("##lobby_host_settings", ImVec2(winW - 40.0f, childHeight), true);
+    ImGui::BeginChild("##lobby_host_settings", ImVec2(winW - 40.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.34f, 1.0f));
         if (lockTreasuryRules) {
@@ -974,7 +1010,7 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
 
         PushSovietButtonStyle(false);
         if (!lockTreasuryRules) {
-            DrawLobbyEditableHostControls(twoStates, isDiag, fullCap, borderW);
+            DrawLobbyEditableHostControls(st, twoStates, isDiag, fullCap, borderW);
         } else if (twoStates) {
             const char* modeDesc = isDiag
                 ? Tr("Два государства (СЗ и ЮВ)", "Two States (NW & SE)")
@@ -982,12 +1018,14 @@ static void DrawLobbyHostSettingsBox(bool isReconnect, float winW)
             ImGui::Text(Tr("Режим: %s (казна и прогресс из сохранения)",
                            "Mode: %s (treasury & progress from save)"),
                         modeDesc);
-            DrawLobbyEditableBorderRow(isDiag, borderW);
+            DrawLobbyEditableBorderRow(st, isDiag, borderW);
         } else {
             ImGui::Text(Tr("Режим: %s", "Mode: %s"),
                         Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"));
-            if (SaveSync_IsHostRole()) {
-                DrawLobbyMode0HostPolicyRow();
+            if (IsLobbyHostGovernanceRole(st)) {
+                DrawLobbyMode0HostPolicyRow(st);
+            } else {
+                DrawLobbyClientSpeedControlBadge();
             }
         }
         PopSovietButtonStyle();
@@ -1729,7 +1767,7 @@ void SyncBlock_Draw()
             DrawLobbySyncProgressBox(step, totalSteps, percent, queuedBytes, totalBytes,
                                      speedMbSec, stepElapsedSec, text, winW);
         } else {
-            DrawLobbyHostSettingsBox(isReconnect, winW);
+            DrawLobbyHostSettingsBox(st, isReconnect, winW);
         }
 
         DrawLobbyActionButtons(st, syncActive, isReconnect, winW);

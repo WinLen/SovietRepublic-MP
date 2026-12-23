@@ -70,6 +70,12 @@ struct SmokeTreeSeqState {
     unsigned long long submitMs;
 };
 
+struct SmokeCompletedBldSnap {
+    int cat;
+    float x;
+    float z;
+};
+
 struct SmokeWorldScenarios {
     int generation;
     bool camerasDiverged;
@@ -308,6 +314,32 @@ struct SmokeWorldScenarios {
     unsigned long long softBldUpdatedBefore;
     unsigned long long softBldWaitTick;
 
+    int softBldIdPhase; // 0=pending, 1=wait_pair, 2=monitoring_shift, 3=done
+    int softBldIdHostPhase; // 0=pending, 1=wait_placed, 2=wait_early_demol, 3=wait_sweep, 4=done
+    int softBldIdSnapCount;
+    int softBldIdInitialVecCount;
+    int softBldIdEarlyCat;
+    int softBldIdUnfinCat;
+    int softBldIdSurviveCat;
+    int softBldIdSurviveIdxBefore;
+    int softBldIdSurviveIdxAfter;
+    bool softBldIdHasUnfin;
+    bool softBldIdDropped;
+    bool softBldIdSawCoexist;
+    bool softBldIdSawIndexShift;
+    float softBldIdMinProg;
+    float softBldIdEarlyCand[3];
+    float softBldIdUnfinCand[3];
+    float softBldIdSurviveCand[3];
+    float softBldIdEarlyPos[3];
+    float softBldIdUnfinPos[3];
+    float softBldIdSurvivePos[3];
+    unsigned long long softBldIdSubmitTick;
+    unsigned long long softBldIdHostWaitTick;
+    unsigned long long softBldIdBatchesBefore;
+    unsigned long long softBldIdBatchesAtShift;
+    SmokeCompletedBldSnap softBldIdSnaps[64];
+
     bool postLoadDone;
 
     // v1.8.28 tree planting/clearing & achievement eligibility scenarios
@@ -399,6 +431,8 @@ void SmokeWorld_TickNetVehDemolAndRailUpg(SmokeWorldScenarios* s, bool isHost,
                                           unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickSoftSyncBldProdConverge(SmokeWorldScenarios* s, bool isHost,
                                             unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickSoftSyncBldIdentity(SmokeWorldScenarios* s, bool isHost,
+                                        unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickPostLoadTransitionParity(SmokeWorldScenarios* s, bool isHost,
                                              unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickTreePlantAndClear(SmokeWorldScenarios* s, bool isHost,

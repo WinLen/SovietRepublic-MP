@@ -1020,13 +1020,20 @@ static bool g_framesReady = false, g_paused = false, g_buttonsArmed = false;
 static int g_tickSpeed = 1, g_requestedSpeed = 1;
 // Lockstep tick speeds: 1 normal, 2 fast, 3 Hyper (max allowed speed). Speeds > 3
 // (Plaid / LCtrl+Numpad2) are blocked; holding the UI fast button caps at Hyper.
-static int g_remoteBoost = 0, g_sentBoost = 0;
+static int g_remoteBoost = 0;
+static std::atomic<int> g_lastSentBoost{ 0 };
+static std::atomic<int> g_smokeBoostOverride{ -1 };
+static std::atomic<int> g_pendingPauseTarget{ -1 };
+static std::atomic<ULONGLONG> g_lastBlockedSpeedToastMs{ 0ULL };
 static volatile LONG g_uiButtonSpeed = -1;
 static volatile LONG g_uiFastHeld = 0;
 
 // This PC's boost from allowed inputs: 0 none, 1 Hyper (LCtrl+Numpad1 or UI fast button held).
 static int LocalBoost()
 {
+    const int smokeBoost = g_smokeBoostOverride.load(std::memory_order_acquire);
+    if (smokeBoost >= 0) return smokeBoost > 0 ? 1 : 0;
+    if (!g_exeBase) return 0;
     const BYTE* keys = g_exeBase + KEYS_RVA;
     if (keys[KEY_LCTRL] && keys[KEY_NUMPAD1]) return 1;
     if (g_exeBase[FAST_HELD_RVA] || g_uiFastHeld != 0) return 1;
@@ -1918,6 +1925,22 @@ static void ResetPacingTimingState()
     g_stalledSinceLastStep = false;
 }
 
+static int g_sentPaused = -1, g_sentSpeed = -1, g_sentSpeedMode = -1;
+static int64_t g_sentPeerAdmissionGen = -1;
+
+static void ResetSentStateAndBoostTrackers()
+{
+    g_remoteBoost = 0;
+    g_lastSentBoost.store(0, std::memory_order_release);
+    g_smokeBoostOverride.store(-1, std::memory_order_release);
+    g_pendingPauseTarget.store(-1, std::memory_order_release);
+    g_lastBlockedSpeedToastMs.store(0ULL, std::memory_order_release);
+    g_sentPaused = -1;
+    g_sentSpeed = -1;
+    g_sentSpeedMode = -1;
+    g_sentPeerAdmissionGen = -1;
+}
+
 static void ResetFrames()
 {
     g_afterLateEndQpc.store(0, std::memory_order_relaxed);
@@ -1929,6 +1952,7 @@ static void ResetFrames()
     InterlockedExchange(&g_pauseRequests, 0);
     InterlockedExchange(&g_uiButtonSpeed, -1);
     InterlockedExchange(&g_uiFastHeld, 0);
+    ResetSentStateAndBoostTrackers();
     g_tickDebt = 1.0;
     g_subTickAlpha = 0.0;
     ResetPacingTimingState();
@@ -1984,8 +2008,6 @@ void Determinism_ToolScopeEnd()
     --g_toolScope;
 }
 
-static int g_sentPaused = -1, g_sentSpeed = -1;
-
 void Determinism_SetPendingHotJoinTick(uint64_t joinTick)
 {
     g_pendingHotJoinTick.store(joinTick, std::memory_order_release);
@@ -1994,8 +2016,7 @@ void Determinism_SetPendingHotJoinTick(uint64_t joinTick)
 bool Determinism_BeginSession(bool host)
 {
     if (!g_framesReady || g_probeBusy) return false;
-    g_remoteBoost = g_sentBoost = 0;
-    g_sentPaused = g_sentSpeed = -1;
+    ResetSentStateAndBoostTrackers();
     g_sessionHost = host;
     g_sessionRunning = false;
     g_sessionArmed = true;
@@ -2042,10 +2063,11 @@ void Determinism_EndSession()
     g_sessionArmed = false;
     g_sessionRunning = false;
     g_sessionLoadPending = false;
+    g_sessionHost = false;
     g_postLoadInitPending = false;
     g_pendingHotJoinTick.store(0ULL, std::memory_order_release);
     g_framePhase = 0;
-    g_sentPaused = g_sentSpeed = -1;
+    ResetSentStateAndBoostTrackers();
     Commands_SetSession(COMMANDS_OFF);
     Determinism_SetActive(false, 0);
     Logf("republicmp  LOCKSTEP: session ended after %llu ticks", (unsigned long long)g_stepCount);
@@ -2070,6 +2092,138 @@ bool Determinism_RequestSpeed(int speed)
     return true;
 }
 
+static const char* FormatClientBlockedSpeedToast(int speedMode, bool isPauseAttempt, bool isBoostAttempt)
+{
+    if (isPauseAttempt || speedMode <= COOP_SPEED_HOST_ONLY) {
+        return Tr("⏸ Паузой и скоростью управляет только Хост.",
+                  "⏸ Only the Host can control pause and speed.");
+    }
+    if (speedMode == COOP_SPEED_CLIENT_PAUSE) {
+        return Tr("⏩ Скоростью управляет Хост (вам доступна пауза).",
+                  "⏩ Host controls speed (pause is available to you).");
+    }
+    if (isBoostAttempt) {
+        return Tr("⚡ Гиперскорость (>>>) доступна только Хосту.",
+                  "⚡ Hyper-speed (>>>) is Host-only.");
+    }
+    return Tr("⏸ Паузой и скоростью управляет только Хост.",
+              "⏸ Only the Host can control pause and speed.");
+}
+
+static void ShowRateLimitedClientSpeedBlockedToast(int speedMode, bool isPauseAttempt, bool isBoostAttempt)
+{
+    const ULONGLONG nowMs = GetTickCount64();
+    const ULONGLONG prevMs = g_lastBlockedSpeedToastMs.load(std::memory_order_acquire);
+    if (prevMs != 0ULL && nowMs >= prevMs && (nowMs - prevMs) < 2500ULL) {
+        return;
+    }
+    g_lastBlockedSpeedToastMs.store(nowMs != 0ULL ? nowMs : 1ULL, std::memory_order_release);
+    TwoStates_AddToast(FormatClientBlockedSpeedToast(speedMode, isPauseAttempt, isBoostAttempt), 1);
+}
+
+static const char* FormatClientSpeedPolicyChangedToast(int mode)
+{
+    switch (mode) {
+    case COOP_SPEED_CLIENT_PAUSE:
+        return Tr("⚙ Хост обновил режим скорости: клиентам доступна пауза (Space / [||]).",
+                  "⚙ Host updated speed policy: Clients can now pause/resume (Space / [||]).");
+    case COOP_SPEED_CLIENT_NORMAL:
+        return Tr("⚙ Хост обновил режим скорости: клиентам доступны пауза и 1x/2x.",
+                  "⚙ Host updated speed policy: Clients can control pause and 1x/2x speed.");
+    case COOP_SPEED_FULL_EQUAL:
+        return Tr("⚙ Хост включил полное равноправие управления паузой и скоростью (включая >>>).",
+                  "⚙ Host enabled full equality for pause & speed control (including >>>).");
+    case COOP_SPEED_HOST_ONLY:
+    default:
+        return Tr("⚙ Хост переключил управление паузой и скоростью в режим «Только Хост».",
+                  "⚙ Host switched pause & speed control to Host-Only.");
+    }
+}
+
+static void RestoreClientSpeedTimer()
+{
+    if (g_exeBase && (g_haveStep || g_buttonsArmed)) {
+        memcpy(g_exeBase + GAME_TIMER_RVA, g_tickTimer, 13);
+    }
+}
+
+static void HandleClientSpeedInputPolicy(bool wasPaused, int wasSpeed, int* speedWord)
+{
+    const int speedMode = LockstepNet_GetSpeedControlMode();
+    const bool pauseChanged = (g_paused != wasPaused);
+    const bool speedChanged = (g_requestedSpeed != wasSpeed);
+    bool notifiedBlocked = false;
+
+    RestoreClientSpeedTimer();
+    if (pauseChanged) {
+        if (speedMode >= COOP_SPEED_CLIENT_PAUSE) {
+            LockstepNet_SendPause(g_paused);
+        } else {
+            ShowRateLimitedClientSpeedBlockedToast(speedMode, true, false);
+            notifiedBlocked = true;
+        }
+    }
+    if (speedChanged) {
+        if (speedMode >= COOP_SPEED_CLIENT_NORMAL) {
+            LockstepNet_SendSpeed(g_requestedSpeed);
+        } else if (!notifiedBlocked) {
+            ShowRateLimitedClientSpeedBlockedToast(speedMode, false, false);
+        }
+    }
+    g_paused = wasPaused;
+    g_requestedSpeed = wasSpeed;
+    *speedWord = 0;
+    speedWord[1] = g_requestedSpeed;
+    speedWord[2] = kSpeedSentinel;
+}
+
+static bool IsActiveClientForSmokeSpeedAction()
+{
+    if (!LockstepNet_IsConnected()) return false;
+    return g_sessionRunning ? !g_sessionHost : !LockstepNet_IsHost();
+}
+
+static bool CheckSmokeSpeedActionAllowed(int speedMode, bool hasPause, bool hasSpeed, bool hasBoost)
+{
+    if (hasPause && speedMode < COOP_SPEED_CLIENT_PAUSE) {
+        ShowRateLimitedClientSpeedBlockedToast(speedMode, true, false);
+        return false;
+    }
+    if (hasSpeed && speedMode < COOP_SPEED_CLIENT_NORMAL) {
+        ShowRateLimitedClientSpeedBlockedToast(speedMode, false, false);
+        return false;
+    }
+    if (hasBoost && speedMode != COOP_SPEED_FULL_EQUAL) {
+        ShowRateLimitedClientSpeedBlockedToast(speedMode, false, true);
+        return false;
+    }
+    return true;
+}
+
+bool Determinism_ClientSubmitSpeedActionForSmoke(int pauseAction, int speedReq, int boostAction)
+{
+    if (pauseAction < -1 || pauseAction > 1) return false;
+    if (speedReq < 0 || speedReq > 2) return false;
+    if (boostAction < -1 || boostAction > 1) return false;
+
+    const bool hasPause = (pauseAction >= 0);
+    const bool hasSpeed = (speedReq > 0);
+    const bool hasBoost = (boostAction >= 0);
+    if ((!hasPause && !hasSpeed && !hasBoost) || !IsActiveClientForSmokeSpeedAction()) {
+        return false;
+    }
+    if (boostAction == 0) {
+        g_smokeBoostOverride.store(-1, std::memory_order_release);
+    }
+    if (!CheckSmokeSpeedActionAllowed(LockstepNet_GetSpeedControlMode(), hasPause, hasSpeed, hasBoost)) {
+        return false;
+    }
+    if (hasSpeed) InterlockedExchange(&g_uiButtonSpeed, static_cast<LONG>(speedReq));
+    if (hasPause) g_pendingPauseTarget.store(pauseAction != 0 ? 1 : 0, std::memory_order_release);
+    if (boostAction > 0) g_smokeBoostOverride.store(1, std::memory_order_release);
+    return true;
+}
+
 static void TakeSpeedInput()
 {
     bool wasPaused = g_paused;
@@ -2078,6 +2232,7 @@ static void TakeSpeedInput()
     if (SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded())) {
         g_paused = true;
         InterlockedExchange(&g_pauseRequests, 0);
+        g_pendingPauseTarget.store(-1, std::memory_order_release);
         InterlockedExchange(&g_uiButtonSpeed, -1);
         InterlockedExchange(&g_uiFastHeld, 0);
         *speed = 0;
@@ -2099,33 +2254,18 @@ static void TakeSpeedInput()
     }
     LONG toggles = InterlockedExchange(&g_pauseRequests, 0);
     if (toggles & 1) g_paused = !g_paused;
+    const int pauseTarget = g_pendingPauseTarget.exchange(-1, std::memory_order_acq_rel);
+    if (pauseTarget == 0 || pauseTarget == 1) {
+        g_paused = (pauseTarget != 0);
+    }
     *speed = 0;
     speed[1] = g_requestedSpeed;
     speed[2] = kSpeedSentinel;
     g_buttonsArmed = true;
     // In a session the host owns pause and speed: the player's keys and
-    // buttons become requests (unless Host-only speed control is active), and its own state stays the host's.
+    // buttons become requests when permitted by CoopSpeedControlMode, and local state stays the host's.
     if (g_sessionRunning && !g_sessionHost) {
-        const bool triedChange = (g_paused != wasPaused) || (g_requestedSpeed != wasSpeed);
-        if (LockstepNet_IsHostOnlySpeedControl()) {
-            if (triedChange) {
-                static ULONGLONG s_lastHostOnlyToastMs = 0ULL;
-                const ULONGLONG nowMs = GetTickCount64();
-                if (s_lastHostOnlyToastMs == 0ULL || (nowMs - s_lastHostOnlyToastMs) >= 3000ULL) {
-                    s_lastHostOnlyToastMs = nowMs;
-                    TwoStates_AddToast(
-                        Tr("⏸ Паузой и скоростью управляет только Хост.",
-                           "⏸ Only the Host controls pause and speed."),
-                        1);
-                }
-            }
-        } else {
-            if (g_paused != wasPaused) LockstepNet_SendPause(g_paused);
-            if (g_requestedSpeed != wasSpeed) LockstepNet_SendSpeed(g_requestedSpeed);
-        }
-        g_paused = wasPaused;
-        g_requestedSpeed = wasSpeed;
-        speed[1] = g_requestedSpeed;
+        HandleClientSpeedInputPolicy(wasPaused, wasSpeed, speed);
     }
 }
 
@@ -2159,7 +2299,12 @@ void Determinism_UiSpeedEnd()
     LONG wasFastHeld = InterlockedExchange(&g_uiFastHeld, fastHeld ? 1 : 0);
     if (!g_menuFrames) {
         if (fastHeld) {
-            if (!wasFastHeld) InterlockedExchange(&g_uiButtonSpeed, 2);
+            const bool allowUiFastBaseSpeed =
+                !(g_sessionRunning && !g_sessionHost &&
+                  LockstepNet_GetSpeedControlMode() < COOP_SPEED_FULL_EQUAL);
+            if (!wasFastHeld && allowUiFastBaseSpeed) {
+                InterlockedExchange(&g_uiButtonSpeed, 2);
+            }
         } else if (speed[2] != kSpeedSentinel) {
             InterlockedExchange(&g_uiButtonSpeed, *speed);
         } else if (*speed != g_uiShown) {
@@ -2523,12 +2668,34 @@ bool Determinism_StepPacingForTest(DeterminismPacingTestState* state, double ela
     return false;
 }
 
-static void SessionClientAdmission(BYTE* timer, double elapsed, LARGE_INTEGER now)
+static void HandleClientBoostInAdmission(int speedMode, int boost)
 {
-    // Under Host-only speed/pause control, opening Esc on a Client must NOT block grant
-    // consumption or stall the other 1..9 players; HookedSimStep runs the step with timer[13]=0.
-    const bool hostOnlySpeed = LockstepNet_IsHostOnlySpeedControl();
-    const bool menu = !hostOnlySpeed && (timer[13] != 0);
+    if (speedMode == COOP_SPEED_FULL_EQUAL) {
+        const int prevBoost = g_lastSentBoost.load(std::memory_order_acquire);
+        if (boost != prevBoost) {
+            LockstepNet_SendSpeed(10 + boost);
+            g_lastSentBoost.store(boost, std::memory_order_release);
+        }
+        return;
+    }
+    g_smokeBoostOverride.store(-1, std::memory_order_release);
+    if (g_lastSentBoost.exchange(0, std::memory_order_acq_rel) != 0) {
+        LockstepNet_SendSpeed(10);
+    }
+    if (boost > 0) {
+        ShowRateLimitedClientSpeedBlockedToast(speedMode, false, true);
+    }
+}
+
+static void SessionClientAdmission(BYTE* /*timer*/, double elapsed, LARGE_INTEGER now)
+{
+    // Opening Esc on a Client must NEVER block grant consumption or stall the session in any speed mode;
+    // HookedSimStep executes the step with timer[13]=0 while Clients pause explicitly via Space / [||].
+    int newPolicyMode = 0;
+    if (LockstepNet_TakeClientSpeedPolicyChanged(&newPolicyMode)) {
+        g_lastBlockedSpeedToastMs.store(0ULL, std::memory_order_release);
+        TwoStates_AddToast(FormatClientSpeedPolicyChangedToast(newPolicyMode), 0);
+    }
     bool paused;
     int speed;
     if (LockstepNet_HostState(&paused, &speed)) {
@@ -2536,7 +2703,7 @@ static void SessionClientAdmission(BYTE* timer, double elapsed, LARGE_INTEGER no
         g_requestedSpeed = speed;
     }
     int backlog = LockstepNet_GrantBacklog(g_stepCount + 1);
-    bool hold = menu || g_frameFault || !LockstepNet_IsConnected() || (g_paused && backlog == 0);
+    bool hold = g_frameFault || !LockstepNet_IsConnected() || (g_paused && backlog == 0);
     if (hold) {
         if (g_paused) {
             UpdatePacingOnPause(g_tickDebt, g_subTickAlpha, g_emaTickIntervalSec,
@@ -2547,7 +2714,7 @@ static void SessionClientAdmission(BYTE* timer, double elapsed, LARGE_INTEGER no
         const double maxDebt = (backlog <= 3) ? 1.95 : 2.0;
         AccumulatePacingDebt(g_tickDebt, g_stalledSinceLastStep, elapsed, rate, backlog == 0, maxDebt);
     }
-    if (!menu && !g_frameFault && LockstepNet_IsConnected() &&
+    if (!g_frameFault && LockstepNet_IsConnected() &&
         g_tickDebt >= 1.0 && LockstepNet_TakeGrant(g_stepCount + 1, &speed)) {
         g_frameStep = true;
         const bool hadStepClock = g_haveLastStepClock;
@@ -2562,13 +2729,34 @@ static void SessionClientAdmission(BYTE* timer, double elapsed, LARGE_INTEGER no
     } else if (!hold) {
         AdvanceSubTickOnHold(g_subTickAlpha, g_emaTickIntervalSec, elapsed);
     }
-    int boost = LocalBoost();
-    if (hostOnlySpeed) {
-        g_sentBoost = 0;
-    } else if (boost != g_sentBoost) {
-        LockstepNet_SendSpeed(10 + boost);
-        g_sentBoost = boost;
+    HandleClientBoostInAdmission(LockstepNet_GetSpeedControlMode(), LocalBoost());
+}
+
+static void ApplyHostRemoteSpeedRequests(int speedMode)
+{
+    if (speedMode >= COOP_SPEED_CLIENT_PAUSE) {
+        bool wantPaused = false;
+        if (LockstepNet_TakePauseRequest(&wantPaused)) {
+            g_paused = wantPaused;
+        }
+        if (LockstepNet_TakePauseToggles() & 1) {
+            g_paused = !g_paused;
+        }
+    } else {
+        (void)LockstepNet_TakePauseRequest(nullptr);
+        (void)LockstepNet_TakePauseToggles();
     }
+
+    if (speedMode >= COOP_SPEED_CLIENT_NORMAL) {
+        const int wanted = LockstepNet_TakeSpeedRequest();
+        if (wanted == 1 || wanted == 2) {
+            g_requestedSpeed = wanted;
+        }
+    } else {
+        (void)LockstepNet_TakeSpeedRequest();
+    }
+
+    g_remoteBoost = (speedMode == COOP_SPEED_FULL_EQUAL) ? LockstepNet_MaxRemoteBoost() : 0;
 }
 
 static void SessionAdmission(BYTE* timer)
@@ -2587,30 +2775,22 @@ static void SessionAdmission(BYTE* timer)
         SessionClientAdmission(timer, elapsed, now);
         return;
     }
-    if (!LockstepNet_IsHostOnlySpeedControl()) {
-        bool wantPaused = false;
-        if (LockstepNet_TakePauseRequest(&wantPaused)) {
-            g_paused = wantPaused;
-        }
-        if (LockstepNet_TakePauseToggles() & 1) {
-            g_paused = !g_paused;
-        }
-        int wanted = LockstepNet_TakeSpeedRequest();
-        if (wanted > 0 && wanted < 10) {
-            g_requestedSpeed = wanted > 1 ? 2 : 1;
-        }
-        g_remoteBoost = LockstepNet_MaxRemoteBoost();
-    } else {
-        (void)LockstepNet_TakePauseToggles();
-        (void)LockstepNet_TakeSpeedRequest();
-        g_remoteBoost = 0;
-    }
+    const int speedMode = LockstepNet_GetSpeedControlMode();
+    ApplyHostRemoteSpeedRequests(speedMode);
     bool waitingLobby = SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_IsWorldLoaded());
     if (waitingLobby) g_paused = true;
-    if ((int)g_paused != g_sentPaused || g_requestedSpeed != g_sentSpeed) {
+    const int activePeers = LockstepNet_ActivePeerCount();
+    const int64_t peerAdmissionGen = static_cast<int64_t>(LockstepNet_GetPeerAdmissionGen());
+    if (activePeers > 0 &&
+        ((int)g_paused != g_sentPaused ||
+         g_requestedSpeed != g_sentSpeed ||
+         speedMode != g_sentSpeedMode ||
+         peerAdmissionGen != g_sentPeerAdmissionGen)) {
         LockstepNet_SendState(g_paused, g_requestedSpeed);
         g_sentPaused = g_paused;
         g_sentSpeed = g_requestedSpeed;
+        g_sentSpeedMode = speedMode;
+        g_sentPeerAdmissionGen = peerAdmissionGen;
     }
     bool hold = g_paused || waitingLobby || timer[13] != 0 || !LockstepNet_IsConnected();
     bool mayRun = !hold && !g_frameFault && LockstepNet_MayRun(g_stepCount + 1);
@@ -2688,7 +2868,7 @@ static void HookedSimStep(__int64 world)
     if (GetProbeState() == PROBE_RUNNING && g_runStep == 0) ProbeWatch_Step(g_probeRun, 0, false);
     g_framePhase = 2;
     BYTE* timer = g_exeBase + GAME_TIMER_RVA;
-    const bool maskClientEscInStep = g_sessionRunning && !g_sessionHost && LockstepNet_IsHostOnlySpeedControl();
+    const bool maskClientEscInStep = g_sessionRunning && !g_sessionHost;
     const BYTE savedEscMenuByte = timer[13];
     if (maskClientEscInStep && savedEscMenuByte != 0) {
         timer[13] = 0;
@@ -3052,6 +3232,77 @@ void Determinism_SetSessionRunningForTest(bool running)
     g_sessionRunning = running;
 }
 
+static void PrepareClientTestFrameGlobals(int wantBoost, bool escOpen)
+{
+    if (!g_active) {
+        Determinism_SetActiveForTest(true);
+    }
+    g_sessionRunning = true;
+    g_sessionHost = false;
+    g_sessionLoadPending = false;
+    g_buttonsArmed = true;
+    g_simThread = GetCurrentThreadId();
+    if (g_tickDebt < 1.0) g_tickDebt = 1.0;
+    if (*(float*)(g_exeBase + FAST_FACTOR_RVA) <= 0.0f) {
+        *(float*)(g_exeBase + FAST_FACTOR_RVA) = 2.0f;
+    }
+    if (*(float*)(g_exeBase + HYPER_FACTOR_RVA) <= 0.0f) {
+        *(float*)(g_exeBase + HYPER_FACTOR_RVA) = 5.0f;
+    }
+    g_exeBase[GAME_TIMER_RVA + 13] = escOpen ? 1u : 0u;
+    g_menuFrames = escOpen ? 30u : 0u;
+    if (wantBoost >= 0) {
+        g_smokeBoostOverride.store(-1, std::memory_order_release);
+        g_exeBase[FAST_HELD_RVA] = (wantBoost > 0) ? 1u : 0u;
+        if (wantBoost == 0) InterlockedExchange(&g_uiFastHeld, 0);
+    }
+}
+
+static void SimulateClientUiSpeedInputForTest(bool wantTogglePause, int wantUiSpeed, int wantBoost, bool escOpen)
+{
+    const bool hasUiSpeed = (wantUiSpeed >= 0 && wantUiSpeed <= 2);
+    if (!wantTogglePause && !hasUiSpeed && wantBoost < 0) return;
+
+    Determinism_UiSpeedBegin();
+    int* speedWord = reinterpret_cast<int*>(g_exeBase + 0xA1F4EC);
+    if (hasUiSpeed) {
+        *speedWord = wantUiSpeed;
+        speedWord[2] = 0;
+    } else if (wantTogglePause) {
+        *speedWord = (g_uiShown == 0) ? g_requestedSpeed : 0;
+    }
+    Determinism_UiSpeedEnd();
+
+    if (!escOpen && (wantTogglePause || hasUiSpeed)) {
+        BYTE* timer = g_exeBase + GAME_TIMER_RVA;
+        *(float*)timer = 123.0f;
+        timer[12] = timer[12] ? 0u : 1u;
+    }
+}
+
+void Determinism_TestClientSpeedInputFrame(bool wantTogglePause, int wantUiSpeed, int wantBoost, bool escOpen)
+{
+    if (!g_exeBase) return;
+    PrepareClientTestFrameGlobals(wantBoost, escOpen);
+    Determinism_BeforePrepare();
+    SimulateClientUiSpeedInputForTest(wantTogglePause, wantUiSpeed, wantBoost, escOpen);
+    TakeSpeedInput();
+    if (!g_frameStep) return;
+
+    BYTE* timer = g_exeBase + GAME_TIMER_RVA;
+    const BYTE savedEscByte = timer[13];
+    if (savedEscByte != 0) timer[13] = 0;
+    memcpy(g_tickTimer, timer, sizeof(g_tickTimer));
+    if (savedEscByte != 0) {
+        reinterpret_cast<BYTE*>(g_tickTimer)[13] = 0;
+        timer[13] = savedEscByte;
+    }
+    g_haveStep = true;
+    ++g_stepCount;
+    LockstepNet_Ack(g_stepCount);
+    g_frameStep = false;
+}
+
 void Determinism_SetStepCountForTest(unsigned long long stepCount)
 {
     g_stepCount = stepCount;
@@ -3061,6 +3312,8 @@ void Determinism_ResetSessionTelemetry()
 {
     if (!g_sessionRunning && !g_sessionLoadPending) {
         g_pendingHotJoinTick.store(0ULL, std::memory_order_release);
+        g_sessionHost = false;
+        ResetSentStateAndBoostTrackers();
         g_stepCount = 0;
         g_tickDebt = 1.0;
         g_subTickAlpha = 0.0;

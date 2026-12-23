@@ -148,6 +148,47 @@ int main()
         }
     }
     {
+        // Warm up mswsock.dll concurrent thread-helper handles before baseline handle count.
+        SOCKET warmListen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (warmListen != INVALID_SOCKET) {
+            sockaddr_in addr = {};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            socklen_t addrLen = static_cast<socklen_t>(sizeof(addr));
+            if (bind(warmListen, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                getsockname(warmListen, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0 &&
+                listen(warmListen, 16) == 0) {
+                std::thread workers[9];
+                for (int i = 0; i < 9; ++i) {
+                    workers[i] = std::thread([addr]() {
+                        SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                        if (cs != INVALID_SOCKET) {
+                            if (connect(cs, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+                                fd_set rfds;
+                                FD_ZERO(&rfds);
+                                FD_SET(cs, &rfds);
+                                timeval tv = { 0, 1000 };
+                                (void)select(0, &rfds, nullptr, nullptr, &tv);
+                            }
+                            closesocket(cs);
+                        }
+                    });
+                }
+                for (int i = 0; i < 9; ++i) {
+                    SOCKET acc = accept(warmListen, nullptr, nullptr);
+                    if (acc != INVALID_SOCKET) {
+                        closesocket(acc);
+                    }
+                }
+                for (int i = 0; i < 9; ++i) {
+                    workers[i].join();
+                }
+            }
+            closesocket(warmListen);
+        }
+    }
+    {
         char warmWav[16] = {};
         MMIOINFO warmMi = {};
         warmMi.fccIOProc = FOURCC_MEM;

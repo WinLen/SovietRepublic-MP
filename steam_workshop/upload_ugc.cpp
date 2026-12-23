@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed lag, desync & 0x3383C7 crash when forcing a train past a red signal: Lockstep-synced ignore-red-signal, manual train stop/start & turn-around/cableway reverse buttons, plus remote & load-time cleanup of stale vehicle/line open windows.",
+                "v%s (Protocol %d) - Added 4-mode Co-op Speed & Pause Control (Host Only / Client Pause / Client 1x-2x / Full Equal) in Main Menu, Gosplan Lobby & Co-op sidebar; fixed exit teardown Loader-Lock crash, VehicleSoftSync building index shift & site sync, terrain levelling queue drain, dlc3 detection & 30x30 km ExpandBorders.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

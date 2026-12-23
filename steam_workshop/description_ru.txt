@@ -1,7 +1,7 @@
-[h1]☭ RepublicMP v1.8.35 — Кооперативный мультиплеер (RU / EN)[/h1]
+[h1]☭ RepublicMP v1.8.36 — Кооперативный мультиплеер (RU / EN)[/h1]
 
-[b]Новое в v1.8.35 (Protocol 75):[/b] Синхронизированы кнопки окна техники «Разрешить следовать на красный», «Остановить/Отправить поезд» и разворот поезда/реверс канатной дороги (устранены лаги и рассинхрон при проезде на красный), а также исправлен вылет [i]SOVIET64.exe+0x3383C7[/i] при продаже/удалении техники или линий с открытым/сохранённым окном.
-[b]В v1.8.34:[/b] Кооператив до 10 игроков («Одно государство»), лобби ГОСПЛАН 2–10, дозаход и реконнект посреди игры ([i]T_join[/i]), пауза/скорость у Хоста, изоляция сбоя одного клиента и 10 цветов/курсоров/камер ([b]F6[/b]).
+[b]Новое в v1.8.36 (Protocol 76):[/b] 4 режима управления скоростью и паузой («Только Хост», «Клиент: пауза», «Клиент: пауза и 1x–2x», «Полное равноправие») в меню, лобби ГОСПЛАН и вкладке «☭ -> Кооператив»; исправлены краш при выходе из игры, сдвиг индексов зданий/строек в [i]SoftSync[/i], очередь выравнивания рельефа, распознавание [i]dlc3[/i] и границы [i]30x30 км[/i].
+[b]В v1.8.34–1.8.35:[/b] До 10 игроков («Одно государство»), лобби ГОСПЛАН и дозаход на лету, синхронизация проезда поезда на красный/стоп/разворот и фикс вылета [i]0x3383C7[/i].
 [b]В v1.8.28–1.8.33:[/b] Граница «2 гос-в» (`X=0`/`X=Z`), семафоры/знаки/поезда (`65536`), синк DLL-модов, `C3D_FOREST`, терраформинг.
 
 Кооператив [b]Lockstep[/b]: [b]Steam P2P в 1 клик[/b] и [b]автопоиск LAN / Radmin VPN / Hamachi / ZeroTier (без Steam)[/b], [b]нативное меню[/b] ([b]v1.2.0.9[/b]), режим [b]«Два государства»[/b], [b]синхронизация модов Workshop[/b] и [b]60–144+ FPS интерполяция[/b]!
@@ -10,7 +10,7 @@
 [list]
 [*] [b]Нативное меню и штаб:[/b] [b]«КООПЕРАТИВ»[/b] в меню и [b]«☭ -> Кооператив»[/b] (выбор игрока, камера, скрытие меток, кик). Одиночная изолирована.
 [*] [b]Два режима кооператива:[/b]
-  1. [b]Одно государство (до 10 игроков)[/b] — общий бюджет, лобби 2–10 игроков, [b]дозаход на лету[/b] и управление скоростью у Хоста.
+  1. [b]Одно государство (до 10 игроков)[/b] — общий бюджет, лобби 2–10 игроков, [b]дозаход на лету[/b] и 4 режима прав на скорость/паузу.
   2. [b]Два государства (2 игрока: Западная и Восточная ССР)[/b] — граница ([i]X=0[/i] или [i]ЮЗ->СВ[/i]), погранзона ([i]150–1000 м[/i]) и разметка на миникарте:
      • [b]Раздельная казна и банк:[/b] свои рубли/доллары (100% или 50/50), переводы ([b]50 000[/b]), раздельные кредиты, инфляция и статистика.
      • [b]Изолированные исследования, космос и население:[/b] свои исследования, лицензии, лимиты зданий, [b]Космическая гонка (dlc5)[/b], здоровье/лояльность, склады.
@@ -23,7 +23,7 @@
 [/list]
 
 [h2]🚀 Установка и запуск (RU):[/h2]
-1. Подпишитесь на мод в Steam Workshop (все игроки, [b]v1.8.35[/b]).
+1. Подпишитесь на мод в Steam Workshop (все игроки, [b]v1.8.36[/b]).
 2. Откройте папку мода (`Steam\steamapps\workshop\content\784150\3823543010\`) и [b]один раз[/b] запустите [b]START-COOP.bat[/b] (скопирует `dinput8.dll` и иконки в `SovietRepublic\`).
 3. Далее запускайте игру кнопкой [b]«Играть»[/b] в Steam — обновления подхватываются автоматически!
 4. [b]Хост:[/b] `КООПЕРАТИВ` -> `Создать сервер` -> настройте число игроков (`2..10`) и дозаход -> выберите сохранение и жмите [i]«Начать игру»[/i] в лобби.
@@ -31,15 +31,15 @@
 
 [hr][/hr]
 
-[h1]🇬🇧 RepublicMP v1.8.35 — Co-op Multiplayer for Workers & Resources[/h1]
+[h1]🇬🇧 RepublicMP v1.8.36 — Co-op Multiplayer for Workers & Resources[/h1]
 
-[b]New in v1.8.35 (Protocol 75):[/b] Lockstep-synced train "Ignore red signal", manual train stop/start, and vehicle/cableway turn-around buttons (fixing lag & desync when forcing a red signal), plus fix for the [i]0x3383C7[/i] crash on sold/deleted vehicles & lines with open inspector windows. Includes v1.8.34 up to 10-player One-State co-op, Gosplan lobby, mid-game Hot-Join, Host speed control, and 10 player colors/cameras ([b]F6[/b]).
+[b]New in v1.8.36 (Protocol 76):[/b] 4 configurable Co-op Speed & Pause modes (Host Only, Client Pause, Client Pause + 1x/2x, Full Equal) in Main Menu, Gosplan Lobby & "☭ -> Co-op" sidebar; fixed game-exit teardown crash, [i]VehicleSoftSync[/i] building index-shift & construction site sync, terrain levelling queue drain, [i]dlc3[/i] detection, and [i]30x30 km[/i] ExpandBorders. Includes v1.8.34–1.8.35 10-player One-State co-op, mid-game Hot-Join, and train red-signal/stop/turn-around sync.
 
 [h2]🔥 Key Features (EN):[/h2]
 [list]
 [*] [b]Native UI, Lobby & Sidebar:[/b] [b]"CO-OP"[/b] main menu & [b]"☭ -> Co-op"[/b] (peer selector, jump camera, hide pings, kick). Singleplayer 100% isolated.
 [*] [b]Two Co-op Modes:[/b]
-  1. [b]One State (up to 10 players)[/b] — shared treasury, 2–10 player lobby, [b]mid-game hot-join[/b], Host-only speed/pause control.
+  1. [b]One State (up to 10 players)[/b] — shared treasury, 2–10 player lobby, [b]mid-game hot-join[/b], 4 speed/pause governance modes.
   2. [b]Two States (2 players: West & East SSR)[/b] — splits map ([i]X=0[/i] or diagonal [i]SW->NE[/i]) with Shared Border ([i]150–1000 m[/i]), separate treasuries, loans, research, [b]Space Race (dlc5)[/b], and citizens.
 [*] [b]Full Lockstep & 60–144+ FPS Interpolation:[/b]
   • Smooth vehicles, trains, trailers, wheels & cameras; sliders, factory queues, waypoints, waste filters, signals, join-segments.
@@ -47,7 +47,7 @@
 [/list]
 
 [h2]🚀 Installation & Launch (EN):[/h2]
-1. Subscribe on Steam Workshop (all players, [b]v1.8.35[/b]).
+1. Subscribe on Steam Workshop (all players, [b]v1.8.36[/b]).
 2. Run [b]START-COOP.bat[/b] [b]once[/b] from `Steam\steamapps\workshop\content\784150\3823543010\`. Launch via Steam [b]"Play"[/b]!
 3. [b]Host:[/b] `CO-OP -> Host Server` -> configure max players (`2..10`) / hot-join -> launch & start in Gosplan lobby.
 4. [b]Client:[/b] `CO-OP -> Join Server` -> click [b]LAN / Radmin / Hamachi / ZeroTier[/b] or [b]"Host: <Friend> [X/N]"[/b] (works Steam-free too).

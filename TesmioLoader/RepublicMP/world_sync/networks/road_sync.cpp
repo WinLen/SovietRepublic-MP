@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See road_sync.h for the overall design.
 #include "road_sync.h"
+#include "../buildings/build_sync.h"
 #include "../../lockstep/commands.h"
 #include "../../lockstep/world_refs.h"
 #include "../../transport/network.h"
@@ -343,9 +344,14 @@ void RoadSync_ClearHover()
     }
 }
 
-// Local building at `pos` (0.5m in x/z, 1m in y), or 0.
+// Local building at `pos` (0.5m in x/z, 1m in y), preferring active
+// non-demolishing buildings (+0xEA8 == 0) and nearest XZ distance; 0 if none.
 static __int64 FindLocalBuildingAt(const float pos[3])
 {
+    __int64 foundActive = 0;
+    float bestActiveD = 1e30f;
+    __int64 foundDemol = 0;
+    float bestDemolD = 1e30f;
     __try {
         const unsigned int kBeginRvas[2] = { VEC_BUILDINGS_BEGIN_RVA, VEC_CONSTRUCTIONS_BEGIN_RVA };
         const unsigned int kEndRvas[2]   = { VEC_BUILDINGS_END_RVA,   VEC_CONSTRUCTIONS_END_RVA };
@@ -356,13 +362,22 @@ static __int64 FindLocalBuildingAt(const float pos[3])
                 __int64 b = *it;
                 if (!b) continue;
                 const float* p = (const float*)(b + BUILDING_POS_OFFSET);
-                if (fabsf(p[0] - pos[0]) < 0.5f && fabsf(p[2] - pos[2]) < 0.5f && fabsf(p[1] - pos[1]) < 1.0f)
-                    return b;
+                const float dx = p[0] - pos[0];
+                const float dz = p[2] - pos[2];
+                if (fabsf(dx) >= 0.5f || fabsf(dz) >= 0.5f || fabsf(p[1] - pos[1]) >= 1.0f) continue;
+                const float d = dx * dx + dz * dz;
+                if (*(const unsigned char*)(b + BLD_IS_DEMOLITION_SITE_OFFSET) == 0) {
+                    if (d < bestActiveD) { bestActiveD = d; foundActive = b; }
+                } else {
+                    if (d < bestDemolD) { bestDemolD = d; foundDemol = b; }
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        foundActive = 0;
+        foundDemol = 0;
     }
-    return 0;
+    return foundActive ? foundActive : foundDemol;
 }
 
 // Sets the hovered-port globals to the local copy of `port`'s building, or
@@ -908,6 +923,33 @@ static void BoxAdd(ScopeBox& b, const float p[3])
 static bool BeginScope(const ScopeBox& b, float margin)
 {
     return b.any && ViewListScope_Begin(b.minX - margin, b.minZ - margin, b.maxX + margin, b.maxZ + margin);
+}
+
+static void DetachDragNode(__int64 manager, int nodeOffset, int attachedOffset, const float target[3]);
+
+static __int64 FindAttachedPortNode(__int64 manager, const RoadSyncBuildingPort& port)
+{
+    if (!manager || !port.valid || port.portIndex < 0) return 0;
+    __int64 node = 0;
+    __try {
+        const __int64 bld = FindLocalBuildingAt(port.bldPos);
+        if (bld) {
+            const BYTE* portBegin = *(const BYTE* const*)(bld + 0xA10);
+            const BYTE* portEnd = *(const BYTE* const*)(bld + 0xA18);
+            if (portBegin && portEnd > portBegin && ((uintptr_t)(portEnd - portBegin) % 0x60u) == 0) {
+                const size_t portCount = (size_t)(portEnd - portBegin) / 0x60u;
+                if ((size_t)port.portIndex < portCount) {
+                    const __int64 cand = *(const __int64*)(portBegin + (size_t)port.portIndex * 0x60u + 0x30u);
+                    if (cand && InPointerList(manager + NET_NODES_OFFSET, cand)) {
+                        node = cand;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        node = 0;
+    }
+    return node;
 }
 
 static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAccepted);
@@ -1845,6 +1887,97 @@ void RoadSync_RestoreAllManagersDragState(RoadSyncAllDragGuard* saved)
     saved->active = false;
 }
 
+static void PrimeReplayStartHoverNode(__int64 manager, const RoadSyncSegment& seg, bool wantStartAttached)
+{
+    if (wantStartAttached && *(long long*)((uintptr_t)g_exe + 0xA2E610) == 0) {
+        __int64 fallbackStart = FindAttachedPortNode(manager, seg.startPort);
+        if (!fallbackStart) fallbackStart = FindNetworkNodeAt(manager, seg.startNode);
+        if (fallbackStart) {
+            *(long long*)((uintptr_t)g_exe + 0xA2E610) = fallbackStart;
+            *(long long*)((uintptr_t)g_exe + 0xA2E690) = fallbackStart;
+            *(unsigned char*)((uintptr_t)g_exe + 0xA2E618) = 1;
+            memcpy((void*)((uintptr_t)g_exe + 0xA2E61C), (const void*)(fallbackStart + NODE_POS_OFFSET), 12);
+        }
+    }
+    if (seg.snapModeStart == 2) {
+        *(unsigned char*)((uintptr_t)g_exe + 0xA2E628) = 1;
+        float* snapPtA = (float*)((uintptr_t)g_exe + 0xA2E62C);
+        snapPtA[0] = seg.startNode[0] - seg.snapOffsetStart[0];
+        snapPtA[1] = seg.startNode[1] - seg.snapOffsetStart[1];
+        snapPtA[2] = seg.startNode[2] - seg.snapOffsetStart[2];
+    }
+}
+
+static void FinalizeReplayStartNode(__int64 manager, const RoadSyncSegment& seg, bool wantStartAttached)
+{
+    float start[3] = { seg.startNode[0], seg.startNode[1], seg.startNode[2] };
+    float startDir[3] = {
+        (seg.snapModeStart == 2) ? (seg.startNode[0] - seg.snapOffsetStart[0]) : 0.0f,
+        (seg.snapModeStart == 2) ? (seg.startNode[1] - seg.snapOffsetStart[1]) : 0.0f,
+        (seg.snapModeStart == 2) ? (seg.startNode[2] - seg.snapOffsetStart[2]) : 0.0f
+    };
+    if (wantStartAttached) {
+        unsigned __int64 existingStartHover = *(unsigned __int64*)((uintptr_t)g_exe + 0xA2E610);
+        // fc040's fuzzy=1 scan (0x5226F0) ignores Y completely; avoid it when an explicit
+        // hover/port node was resolved or for power lines (underground type=20 vs overhead poles).
+        char fuzzyStart = (seg.snapModeStart == 2 || existingStartHover != 0 || IsPowerLine(seg.category)) ? 0 : 1;
+        ((Fc040Fn)((uintptr_t)g_exe + FC040_RVA))(manager, start, 0, fuzzyStart,
+            Fc040Param5ForCategory(seg.category, seg.typeId), existingStartHover, startDir);
+    } else {
+        ((Fc040Fn)((uintptr_t)g_exe + FC040_RVA))(manager, start, 0, 0,
+            Fc040Param5ForCategory(seg.category, seg.typeId), 0, startDir);
+    }
+    if (wantStartAttached && *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0) {
+        __int64 existingStart = FindAttachedPortNode(manager, seg.startPort);
+        if (!existingStart) existingStart = FindNetworkNodeAt(manager, seg.startNode);
+        if (existingStart) {
+            *(__int64*)(manager + MGR_START_NODE_OFFSET) = existingStart;
+            *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) = 1;
+        }
+    } else if (!wantStartAttached && *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) != 0) {
+        // fc040's non-fuzzy exact X/Z check (0x52275F) also ignores Y; detach if the sender
+        // created a fresh node (e.g. underground type=20 below an existing overhead node).
+        DetachDragNode(manager, MGR_START_NODE_OFFSET, MGR_START_ATTACHED_OFFSET, seg.startNode);
+    }
+    EnsureDragNode(manager, MGR_START_NODE_OFFSET);
+    EnsureDragNode(manager, MGR_END_NODE_OFFSET);
+    *(unsigned char*)(manager + 0x74A) = 0;
+    *(unsigned char*)(manager + 0x74B) = 0;
+    *(long long*)(manager + MGR_HOVER_SEGMENT_COPY_OFFSET) = 0;
+    if (*(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0)
+        SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), seg.startNode);
+    else if (IsPowerLine(seg.category))
+        CheckAttachedPowerNode(*(__int64*)(manager + MGR_START_NODE_OFFSET), seg.startNode, "start");
+    *(float*)(manager + MGR_RELAX_TIMER_OFFSET) = 2.0f;
+}
+
+static void FinalizeReplayEndNodeAfterFcaf0(__int64 manager, const RoadSyncSegment& seg, __int64 endHoverNode)
+{
+    if (*(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0 && *(__int64*)(manager + MGR_START_NODE_OFFSET))
+        SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), seg.startNode);
+    __int64 existingEnd = 0;
+    if (*(__int64*)(manager + MGR_END_NODE_OFFSET)) {
+        const bool wantEndAttached = ((seg.snapFlags & 0x02) != 0) || (endHoverNode != 0);
+        if (wantEndAttached) {
+            existingEnd = endHoverNode ? endHoverNode : FindAttachedPortNode(manager, seg.endPort);
+            if (!existingEnd) existingEnd = FindNetworkNodeAt(manager, seg.endNode);
+        }
+        if (existingEnd) {
+            SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), (const float*)(existingEnd + NODE_POS_OFFSET));
+            *(__int64*)(manager + 0x740) = existingEnd;
+            *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 1;
+        } else {
+            SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), seg.endNode);
+            *(__int64*)(manager + 0x740) = 0;
+            *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 0;
+        }
+    }
+    if (IsPowerLine(seg.category) && !existingEnd && *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) != 0)
+        CheckAttachedPowerNode(*(__int64*)(manager + MGR_END_NODE_OFFSET), seg.endNode, "end");
+    if (IsPowerLine(seg.category))
+        Logf("republicmp  ROAD_SYNC:   power line end: %s", endHoverNode ? "on an existing node (hovered)" : "free");
+}
+
 static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAccepted)
 {
     *outEngineAccepted = false;
@@ -1883,6 +2016,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
     float savedCursor[3] = { 0.0f, 0.0f, 0.0f };
     unsigned char savedDragScratch[WORLD_DRAG_SCRATCH_BYTES] = {};
     int savedPresetCurveMode = -1;
+    int savedMgrType = 0, savedMgrVariant = 0, savedMgrFlag5c4 = 0;
     bool threw = false;
     SavedManagerDragState savedDrag = {};
     RoadReplayInputGuard inputGuard = {};
@@ -1907,6 +2041,9 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             savedCursor[2] = *(float*)(thisPtr + CURSOR_Z_OFFSET);
             savedCurve = *(float*)(manager + MGR_CURVE_OFFSET);
             savedRelax = *(float*)(manager + MGR_RELAX_TIMER_OFFSET);
+            savedMgrType = *(int*)(manager + MGR_TYPE_OFFSET);
+            savedMgrVariant = *(int*)(manager + MGR_VARIANT_OFFSET);
+            savedMgrFlag5c4 = *(int*)(manager + MGR_FLAG_5C4_OFFSET);
             savedPresetCurveMode = *presetCurveMode;
             saved = true;
             SaveManagerDragState(thisPtr, manager, &savedDrag, info->name);
@@ -1916,6 +2053,8 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             ClearWorldToolDragScratch(thisPtr);
             *presetCurveMode = -1;
             *(float*)(manager + MGR_CURVE_OFFSET) = seg.curveValue;
+            *(int*)(manager + MGR_TYPE_OFFSET) = seg.typeId;
+            *(int*)(manager + MGR_VARIANT_OFFSET) = seg.variant;
 
             // Drag start: the wrapper sets up its drag state and calls fc040;
             // fc040 is then re-run with fuzzy node matching so the start
@@ -1926,22 +2065,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             SetOwnHover(manager, seg.startOwnLink, "start", seg.startNode);
             SetHoveredPort(seg.startPort, "start");
             bool wantStartAttached = (seg.snapFlags & 0x01) != 0;
-            if (wantStartAttached && *(long long*)((uintptr_t)g_exe + 0xA2E610) == 0) {
-                __int64 fallbackStart = FindNetworkNodeAt(manager, seg.startNode);
-                if (fallbackStart) {
-                    *(long long*)((uintptr_t)g_exe + 0xA2E610) = fallbackStart;
-                    *(long long*)((uintptr_t)g_exe + 0xA2E690) = fallbackStart;
-                    *(unsigned char*)((uintptr_t)g_exe + 0xA2E618) = 1;
-                    memcpy((void*)((uintptr_t)g_exe + 0xA2E61C), (const void*)(fallbackStart + NODE_POS_OFFSET), 12);
-                }
-            }
-            if (seg.snapModeStart == 2) {
-                *(unsigned char*)((uintptr_t)g_exe + 0xA2E628) = 1;
-                float* snapPtA = (float*)((uintptr_t)g_exe + 0xA2E62C);
-                snapPtA[0] = seg.startNode[0] - seg.snapOffsetStart[0];
-                snapPtA[1] = seg.startNode[1] - seg.snapOffsetStart[1];
-                snapPtA[2] = seg.startNode[2] - seg.snapOffsetStart[2];
-            }
+            PrimeReplayStartHoverNode(manager, seg, wantStartAttached);
             *(float*)(thisPtr + CURSOR_X_OFFSET) = seg.startNode[0];
             *(float*)(thisPtr + CURSOR_Y_OFFSET) = seg.startNode[1];
             *(float*)(thisPtr + CURSOR_Z_OFFSET) = seg.startNode[2];
@@ -1951,46 +2075,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             *lmbJustPressed = 0;
             EnsureDragNode(manager, MGR_START_NODE_OFFSET);
             EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-
-            float start[3] = { seg.startNode[0], seg.startNode[1], seg.startNode[2] };
-            float startDir[3] = {
-                (seg.snapModeStart == 2) ? (seg.startNode[0] - seg.snapOffsetStart[0]) : 0.0f,
-                (seg.snapModeStart == 2) ? (seg.startNode[1] - seg.snapOffsetStart[1]) : 0.0f,
-                (seg.snapModeStart == 2) ? (seg.startNode[2] - seg.snapOffsetStart[2]) : 0.0f
-            };
-            if (wantStartAttached) {
-                unsigned __int64 existingStartHover = *(unsigned __int64*)((uintptr_t)g_exe + 0xA2E610);
-                char fuzzyStart = (seg.snapModeStart == 2) ? 0 : 1;
-                ((Fc040Fn)((uintptr_t)g_exe + FC040_RVA))(manager, start, 0, fuzzyStart,
-                    Fc040Param5ForCategory(seg.category, seg.typeId), existingStartHover, startDir);
-            } else {
-                ((Fc040Fn)((uintptr_t)g_exe + FC040_RVA))(manager, start, 0, 0,
-                    Fc040Param5ForCategory(seg.category, seg.typeId), 0, startDir);
-            }
-            if ((seg.snapFlags & 0x01) != 0 && *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0) {
-                __int64 existingStart = FindNetworkNodeAt(manager, seg.startNode);
-                if (existingStart) {
-                    *(__int64*)(manager + MGR_START_NODE_OFFSET) = existingStart;
-                    *(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) = 1;
-                }
-            }
-            EnsureDragNode(manager, MGR_START_NODE_OFFSET);
-            EnsureDragNode(manager, MGR_END_NODE_OFFSET);
-            // Keep snapModeStart/End (+0x74A/+0x74B) zero while fcaf0 runs:
-            // 0x4FCAF0 (0x140514FB7..0x140515186) inserts startNode/endNode into manager+0x410
-            // whenever +0x74A/+0x74B == 1 or 3, and seg.points captured at 0x518A80 entry
-            // already contains those points. Setting +0x74A/+0x74B before fcaf0 duplicated
-            // the point at index 0/N-1 (distance == 0 -> 0/0 = -nan(ind) in 0x552090 -> crash).
-            *(unsigned char*)(manager + 0x74A) = 0;
-            *(unsigned char*)(manager + 0x74B) = 0;
-            *(long long*)(manager + MGR_HOVER_SEGMENT_COPY_OFFSET) = 0;
-            // A fresh start node gets manager+0x24 added to its height; the
-            // sender's position already includes it.
-            if (*(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0)
-                SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), seg.startNode);
-            else if (IsPowerLine(seg.category))
-                CheckAttachedPowerNode(*(__int64*)(manager + MGR_START_NODE_OFFSET), seg.startNode, "start");
-            *(float*)(manager + MGR_RELAX_TIMER_OFFSET) = 2.0f;
+            FinalizeReplayStartNode(manager, seg, wantStartAttached);
 
             // One drag tick with the sender's route as param_8: the engine
             // copies it into its route buffer instead of routing itself, and
@@ -2016,7 +2101,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             // carried no power on that PC (#22) and was missed by the
             // sender's demolition (#23).
             __int64 endHoverNode = 0;
-            if (IsPowerLine(seg.category) && !seg.endPort.valid) {
+            if (IsPowerLine(seg.category) && (seg.snapFlags & 0x02) != 0 && !seg.endPort.valid) {
                 endHoverNode = FindNetworkNodeAt(manager, seg.endNode);
                 if (endHoverNode) *(long long*)((uintptr_t)g_exe + HOVER_NODE_RVA) = endHoverNode;
             }
@@ -2041,38 +2126,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             EnsureDragNode(manager, MGR_START_NODE_OFFSET);
             EnsureDragNode(manager, MGR_END_NODE_OFFSET);
 
-            // Restore startNode and endNode positions after fcaf0:
-            // - fcaf0 can overwrite startNode->pos (0x140517BB1) and endNode->pos (0x1404FF420,
-            //   0x140511C44, 0x140515A5C).
-            // - manager+0x430 (endNode) is always a temporary node before 0x518A80 runs, and
-            //   0x518A80 uses endNode->pos with exact float equality (ucomiss) both to match
-            //   attached end nodes (0x14051AC30) and to split mid-segments (0x14051AD70).
-            if (*(unsigned char*)(manager + MGR_START_ATTACHED_OFFSET) == 0 && *(__int64*)(manager + MGR_START_NODE_OFFSET))
-                SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), seg.startNode);
-            if (*(__int64*)(manager + MGR_END_NODE_OFFSET))
-            {
-                bool wantEndAttached = ((seg.snapFlags & 0x02) != 0) || (endHoverNode != 0);
-                if (wantEndAttached) {
-                    __int64 existingEnd = endHoverNode ? endHoverNode : FindNetworkNodeAt(manager, seg.endNode);
-                    if (existingEnd) {
-                        SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), (const float*)(existingEnd + NODE_POS_OFFSET));
-                        *(__int64*)(manager + 0x740) = existingEnd;
-                        *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 1;
-                    } else {
-                        SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), seg.endNode);
-                        *(__int64*)(manager + 0x740) = 0;
-                        *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 0;
-                    }
-                } else {
-                    SetNodePos(*(__int64*)(manager + MGR_END_NODE_OFFSET), seg.endNode);
-                    *(__int64*)(manager + 0x740) = 0;
-                    *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) = 0;
-                }
-            }
-            if (IsPowerLine(seg.category) && *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) != 0)
-                CheckAttachedPowerNode(*(__int64*)(manager + MGR_END_NODE_OFFSET), seg.endNode, "end");
-            if (IsPowerLine(seg.category))
-                Logf("republicmp  ROAD_SYNC:   power line end: %s", endHoverNode ? "on an existing node (hovered)" : "free");
+            FinalizeReplayEndNodeAfterFcaf0(manager, seg, endHoverNode);
 
             // Restore snap modes, offsets, +0x5CB/+0x5CC, and terrain auto-level flag (+0x312)
             // for RoadCommit (0x518A80).
@@ -2134,6 +2188,9 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
                 *presetCurveMode = savedPresetCurveMode;
                 *(float*)(manager + MGR_CURVE_OFFSET) = savedCurve;
                 *(float*)(manager + MGR_RELAX_TIMER_OFFSET) = savedRelax;
+                *(int*)(manager + MGR_TYPE_OFFSET) = savedMgrType;
+                *(int*)(manager + MGR_VARIANT_OFFSET) = savedMgrVariant;
+                *(int*)(manager + MGR_FLAG_5C4_OFFSET) = savedMgrFlag5c4;
                 RestoreManagerDragState(thisPtr, manager, &savedDrag);
             } else {
                 FreeSavedManagerRoute(&savedDrag);
@@ -2178,6 +2235,7 @@ static bool ApplySegment(const RoadSyncSegment& seg, bool* outEngineAccepted)
     bool foreignReplay = !Determinism_IsActive();
     if (foreignReplay) TerrainSync_BeginForeignReplay();
     bool result = ApplySegmentImpl(seg, outEngineAccepted);
+    if (!foreignReplay && result) BuildSync_DrainPendingLevellingQueue(GetWorldThisPtr());
     if (foreignReplay) TerrainSync_EndForeignReplay();
     InterlockedDecrement(&g_applyingSegment);
     return result;
@@ -2295,8 +2353,6 @@ static bool ApplyUpgradePiece(int category, const RoadSyncUpgradeMsg& msg, const
     return ok;
 }
 
-static void DetachDragNode(__int64 manager, int nodeOffset, int attachedOffset, const float target[3]);
-
 static void ResolveUpgradeTarget(int pieceOldType, int pieceOldVariant,
                                  int msgNewType, int msgNewVariant,
                                  int segType, int segVariant, int dirFlag,
@@ -2364,6 +2420,9 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
 
         float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
         float savedCursor[3] = { cursor[0], cursor[1], cursor[2] };
+        int savedMgrType = *(int*)(manager + MGR_TYPE_OFFSET);
+        int savedMgrVariant = *(int*)(manager + MGR_VARIANT_OFFSET);
+        int savedMgrFlag5c4 = *(int*)(manager + MGR_FLAG_5C4_OFFSET);
         RoadReplayInputGuard inputGuard = {};
         __int64 pedMgr = 0;
         bool ok = false;
@@ -2436,6 +2495,9 @@ static bool ApplyUpgradePieceInner(int category, const RoadSyncUpgradeMsg& msg, 
                 *(long long*)(pedMgr + MGR_ROAD_LINK_OFFSET) = 0;
                 *(long long*)(pedMgr + MGR_ROAD_LINK_EXTRA_OFFSET) = 0;
             }
+            *(int*)(manager + MGR_TYPE_OFFSET) = savedMgrType;
+            *(int*)(manager + MGR_VARIANT_OFFSET) = savedMgrVariant;
+            *(int*)(manager + MGR_FLAG_5C4_OFFSET) = savedMgrFlag5c4;
             ResetManagerDragState(manager);
             HoverGlobals_Clear();
             RestoreRoadReplayInputGuard((uintptr_t)g_exe, thisPtr, &inputGuard);
@@ -4679,7 +4741,7 @@ static bool EraseSubblockSlotZero(uintptr_t sub, uintptr_t vehBeg, uintptr_t veh
     return SafeWritePod((void*)(sub + RAIL_SUBBLOCK_VEH_REFS_END_OFF), vehEnd - 16u);
 }
 
-static void UnlinkSlotFromOtherBlocks(__int64 blk, __int64 veh, RailBlockUnregisterVehFn unregFn)
+static void UnlinkSlotFromOtherBlocks(__int64 /*blk*/, __int64 veh, RailBlockUnregisterVehFn unregFn)
 {
     if (!IsPointerLikeX64((uint64_t)veh) || !unregFn) return;
     __int64 curBlk = 0, prevBlk = 0;
@@ -4984,6 +5046,7 @@ static void ApplyPlanStartAndAck(const RoadSyncPlanStartMsg& m, bool fromLockste
     InterlockedDecrement(&g_applyingSegment);
     BuildMode_Write(mine);
     if (ok) RegisterNewConstructionsForOwner(conBefore, cmdOwner);
+    if (ok && fromLockstep && Determinism_IsActive()) BuildSync_DrainPendingLevellingQueue(GetWorldThisPtr());
     int started = before - CountStartablePlans(network, except, m.count, m.group);
     char theirs[96];
     char summary[128];
@@ -5069,12 +5132,54 @@ static int CountPlannedPieces(__int64 world)
     return n;
 }
 
-static bool CheckGroupToolCommit(__int64 world, GroupToolState& outState)
+static bool IsModalUiBlocked(__int64 world)
+{
+    if (!IsPointerLikeX64((uint64_t)world)) return false;
+    int32_t modalI32 = 0;
+    unsigned char modalU8 = 0;
+    if (SafeReadPod((const void*)(world + WORLD_MODAL_BLOCK_I32_OFFSET), &modalI32) && modalI32 != 0)
+        return true;
+    if (SafeReadPod((const void*)(world + WORLD_MODAL_BLOCK_U8_OFFSET), &modalU8) && modalU8 != 0)
+        return true;
+    return false;
+}
+
+static const unsigned char kFreeLandscapeBoundsExpect[8] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x80, 0x3D
+};
+
+static bool IsFreeLandscapeCursorOutOfBounds(__int64 world, const float cursor[3])
+{
+    if (!g_exeBase || !cursor) return false;
+    const BYTE* fn = g_exeBase + FREE_LANDSCAPE_BOUNDS_CHECK_RVA;
+    bool callable = SafeOriginalBytesMatch(fn, kFreeLandscapeBoundsExpect, sizeof(kFreeLandscapeBoundsExpect));
+    if (!callable) {
+        BYTE stub[12] = {};
+        callable = SafeMemcpyPod(stub, fn, sizeof(stub)) &&
+                   (stub[0] == 0xC3u || stub[0] == 0xE9u ||
+                    (stub[0] == 0x48u && stub[1] == 0xB8u && stub[10] == 0xFFu && stub[11] == 0xE0u));
+    }
+    if (!callable) return false;
+    typedef unsigned char (*FreeLandscapeBoundsCheckFn)(__int64, const float*);
+    float posCopy[3] = { cursor[0], cursor[1], cursor[2] };
+    return reinterpret_cast<FreeLandscapeBoundsCheckFn>(const_cast<BYTE*>(fn))(world, posCopy) != 0;
+}
+
+static bool CheckGroupToolCommit(__int64 world, int mode, GroupToolState& outState)
 {
     __try {
         BYTE* w = (BYTE*)world;
         ReadGroupToolState(world, outState);
-        return !w[0xfec] && !w[0xfee] && !w[0xff3] && !outState.down && outState.drag;
+        if (w[0xfec] || w[0xfee] || w[0xff3]) return false;
+        if (mode >= 0 && mode <= 3) {
+            if (mode < 2 && w[WORLD_REALISTIC_MODE_OFFSET] != 0) return false;
+            if (w[WORLD_FREE_LANDSCAPE_OFFSET] != 0 &&
+                IsFreeLandscapeCursorOutOfBounds(world, outState.cursor)) {
+                return false;
+            }
+        }
+        if (IsModalUiBlocked(world)) return false;
+        return !outState.down && outState.drag;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -5094,7 +5199,7 @@ static __int64 HookedGroupTool(__int64 world, int mode)
     // mark instead of committing, so the next frame does not commit again.
     if (Commands_TakeLocal() && InterlockedCompareExchange(&g_applyingSegment, 0, 0) == 0) {
         GroupToolState s = {};
-        if (!CheckGroupToolCommit(world, s)) {
+        if (!CheckGroupToolCommit(world, mode, s)) {
             ScopedPlannedSegMask mask(world, TwoStates_IsActive() ? TwoStates_LocalState() : 0, true);
             return g_origGroupTool(world, mode);
         }
@@ -5124,7 +5229,7 @@ static __int64 HookedGroupTool(__int64 world, int mode)
     // The commit frame as the game decides it (menus closed, button up, a
     // drag marked); every other frame only tracks the drag.
     GroupToolState s = {};
-    if (!CheckGroupToolCommit(world, s)) {
+    if (!CheckGroupToolCommit(world, mode, s)) {
         ScopedPlannedSegMask mask(world, TwoStates_IsActive() ? TwoStates_LocalState() : 0, true);
         return g_origGroupTool(world, mode);
     }
@@ -5151,18 +5256,6 @@ static __int64 HookedGroupTool(__int64 world, int mode)
     return result;
 }
 
-static bool IsModalUiBlocked(__int64 world)
-{
-    if (!IsPointerLikeX64((uint64_t)world)) return false;
-    int32_t modalI32 = 0;
-    unsigned char modalU8 = 0;
-    if (SafeReadPod((const void*)(world + WORLD_MODAL_BLOCK_I32_OFFSET), &modalI32) && modalI32 != 0)
-        return true;
-    if (SafeReadPod((const void*)(world + WORLD_MODAL_BLOCK_U8_OFFSET), &modalU8) && modalU8 != 0)
-        return true;
-    return false;
-}
-
 static void HandleCtrlRectTool(__int64 world, int mode, unsigned int rva)
 {
     typedef void (*RectToolFn)(__int64);
@@ -5177,16 +5270,8 @@ static void HandleCtrlRectTool(__int64 world, int mode, unsigned int rva)
         return;
     }
     if (Commands_TakeLocal() && InterlockedCompareExchange(&g_applyingSegment, 0, 0) == 0) {
-        GroupToolState s;
-        bool commit = false;
-        __try {
-            BYTE* w = (BYTE*)world;
-            ReadGroupToolState(world, s);
-            commit = !w[0xfec] && !w[0xfee] && !w[0xff3] && !IsModalUiBlocked(world) && !s.down && s.drag;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            commit = false;
-        }
-        if (!commit) {
+        GroupToolState s = {};
+        if (!CheckGroupToolCommit(world, mode, s)) {
             orig(world);
             return;
         }
@@ -5319,7 +5404,23 @@ static bool CallGroupTool(__int64 world, const RoadSyncGroupToolMsg& m)
 {
     __try {
         if (m.mode >= 0 && m.mode <= 3) {
-            g_origGroupTool(world, m.mode);
+            BYTE* w = (BYTE*)world;
+            int32_t savedModalI32 = *(int32_t*)(world + WORLD_MODAL_BLOCK_I32_OFFSET);
+            unsigned char savedModalU8 = *(unsigned char*)(world + WORLD_MODAL_BLOCK_U8_OFFSET);
+            unsigned char savedRealistic = w[WORLD_REALISTIC_MODE_OFFSET];
+            unsigned char savedFreeLandscape = w[WORLD_FREE_LANDSCAPE_OFFSET];
+            __try {
+                *(int32_t*)(world + WORLD_MODAL_BLOCK_I32_OFFSET) = 0;
+                *(unsigned char*)(world + WORLD_MODAL_BLOCK_U8_OFFSET) = 0;
+                w[WORLD_REALISTIC_MODE_OFFSET] = 0;
+                w[WORLD_FREE_LANDSCAPE_OFFSET] = 0;
+                g_origGroupTool(world, m.mode);
+            } __finally {
+                w[WORLD_FREE_LANDSCAPE_OFFSET] = savedFreeLandscape;
+                w[WORLD_REALISTIC_MODE_OFFSET] = savedRealistic;
+                *(unsigned char*)(world + WORLD_MODAL_BLOCK_U8_OFFSET) = savedModalU8;
+                *(int32_t*)(world + WORLD_MODAL_BLOCK_I32_OFFSET) = savedModalI32;
+            }
             return true;
         }
         static char s_fakeToolRecord[0x400];
@@ -5435,6 +5536,7 @@ static void ApplyGroupToolAndAck(const RoadSyncGroupToolMsg& m, bool fromLockste
     WriteGroupToolState(world, own); // this PC's own drag, cursor, camera and input
     BuildMode_Write(mine);
     if (ok && m.mode <= 3) RegisterNewConstructionsForOwner(conBefore, cmdOwner);
+    if (ok && fromLockstep && m.mode <= 3 && Determinism_IsActive()) BuildSync_DrainPendingLevellingQueue(world);
     int started = before - CountPlannedPieces(world);
     char theirs[96];
     char summary[128];

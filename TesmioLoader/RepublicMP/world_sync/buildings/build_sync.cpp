@@ -1412,15 +1412,167 @@ static bool ApplyOneRemoteDemolish(__int64 thisPtr, const BuildSyncMsg& msg)
 // its roads - the same outcome on every PC either way. No rotation is written
 // afterwards: every PC smooths the same yaw input alike.
 
+static void RegisterNewPlacedBuildingOwners(int owner)
+{
+    if (!TwoStates_IsActive() || (owner != 1 && owner != 2) || !g_exeBase) return;
+    void** it = nullptr;
+    void** end = nullptr;
+    if (!SafeReadPod(g_exeBase + VEC_BUILDINGS_BEGIN_RVA, &it) ||
+        !SafeReadPod(g_exeBase + VEC_BUILDINGS_END_RVA, &end) ||
+        !it || !end || end <= it || !IsPointerLikeX64((uint64_t)(uintptr_t)it)) {
+        return;
+    }
+    const uintptr_t span = (uintptr_t)end - (uintptr_t)it;
+    if ((span & (sizeof(void*) - 1u)) != 0u) return;
+    const size_t count = span / sizeof(void*);
+    if (count > 2000000u) return;
+    for (size_t i = 0; i < count; ++i) {
+        void* obj = nullptr;
+        if (!SafeReadPod(it + i, &obj) || !obj || !IsPointerLikeX64((uint64_t)(uintptr_t)obj)) continue;
+        if (WasBeforePlacement(obj)) continue;
+        float pos[3] = {};
+        if (!SafeMemcpyPod(pos, (const char*)obj + OBJ_POS_OFFSET, sizeof(pos))) continue;
+        if (isfinite(pos[0]) && isfinite(pos[2])) {
+            TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(pos[0], pos[2]), owner);
+        }
+    }
+}
+
+static const unsigned char kRecomputeLevellingExpect[8] = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55
+};
+
+static bool IsMockLevellingTrampolineStub(const unsigned char* fn)
+{
+    unsigned char stub[12] = {};
+    if (!fn || !SafeMemcpyPod(stub, fn, sizeof(stub))) return false;
+    return stub[0] == 0xC3u || stub[0] == 0xE9u ||
+           (stub[0] == 0x48u && stub[1] == 0xB8u && stub[10] == 0xFFu && stub[11] == 0xE0u);
+}
+
+static bool ReadWorldLevellingQueueBounds(__int64 worldPtr, __int64*& outFirst, __int64*& outLast, size_t& outCount)
+{
+    outFirst = *(__int64**)(worldPtr + WORLD_LEVELLING_QUEUE_BEGIN_OFF);
+    outLast = *(__int64**)(worldPtr + WORLD_LEVELLING_QUEUE_END_OFF);
+    outCount = 0;
+    if (!outFirst || !outLast || outLast <= outFirst) return false;
+    const uintptr_t byteSpan = (uintptr_t)outLast - (uintptr_t)outFirst;
+    if ((byteSpan & 7u) != 0u) return false;
+    outCount = (size_t)(byteSpan >> 3);
+    return outCount > 0 && outCount <= 65536u;
+}
+
+static bool IsSiteInWorldConstructions(__int64 worldPtr, __int64 targetBld)
+{
+    if (!targetBld) return false;
+    __int64* cBeg = *(__int64**)(worldPtr + WORLD_CONSTRUCTIONS_OFFSET);
+    __int64* cEnd = *(__int64**)(worldPtr + WORLD_CONSTRUCTIONS_OFFSET + 8);
+    if (!cBeg && g_exeBase) {
+        cBeg = *(__int64**)((uintptr_t)g_exeBase + VEC_CONSTRUCTIONS_BEGIN_RVA);
+        cEnd = *(__int64**)((uintptr_t)g_exeBase + VEC_CONSTRUCTIONS_END_RVA);
+    }
+    if (!cBeg || !cEnd || cEnd <= cBeg) return false;
+    const uintptr_t byteSpan = (uintptr_t)cEnd - (uintptr_t)cBeg;
+    if ((byteSpan & 7u) != 0u) return false;
+    const size_t n = (size_t)(byteSpan >> 3);
+    if (n == 0 || n > 2000000u) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (cBeg[i] == targetBld) return true;
+    }
+    return false;
+}
+
+typedef void (__fastcall* LevellingTerrainMaskFn)(void* terrain);
+typedef void (*RecomputeLevellingFn)(__int64, __int64, __int64, unsigned char, unsigned char);
+
+static bool ResolveTerrainMaskBracket(void*& outTerrain,
+                                      LevellingTerrainMaskFn& outOpenFn,
+                                      LevellingTerrainMaskFn& outCloseFn)
+{
+    outTerrain = nullptr;
+    outOpenFn = nullptr;
+    outCloseFn = nullptr;
+    if (!g_exeBase) return false;
+    unsigned char* enginePtr = nullptr;
+    if (!SafeReadPod(g_exeBase + ENGINE_RVA, &enginePtr) ||
+        !enginePtr || !IsPointerLikeX64((uint64_t)(uintptr_t)enginePtr)) {
+        return false;
+    }
+    if (!SafeReadPod(enginePtr + ENGINE_TERRAIN_OFFSET, &outTerrain) ||
+        !outTerrain || !IsPointerLikeX64((uint64_t)(uintptr_t)outTerrain)) {
+        outTerrain = nullptr;
+        return false;
+    }
+    if (!SafeReadPod(g_exeBase + IMPORT_TERRAIN_MASK_OPEN_RVA, &outOpenFn) ||
+        !SafeReadPod(g_exeBase + IMPORT_TERRAIN_MASK_CLOSE_RVA, &outCloseFn)) {
+        outOpenFn = nullptr;
+        outCloseFn = nullptr;
+        return false;
+    }
+    return IsPointerLikeX64((uint64_t)(uintptr_t)outOpenFn) &&
+           IsPointerLikeX64((uint64_t)(uintptr_t)outCloseFn);
+}
+
+void BuildSync_DrainPendingLevellingQueue(__int64 worldPtr)
+{
+    if (!g_exeBase || !IsPointerLikeX64((uint64_t)worldPtr)) return;
+    if (!SafeOriginalBytesMatch(g_exeBase + RECOMPUTE_LEVELLING_RVA,
+                                kRecomputeLevellingExpect,
+                                sizeof(kRecomputeLevellingExpect)) &&
+        !IsMockLevellingTrampolineStub(g_exeBase + RECOMPUTE_LEVELLING_RVA)) {
+        return;
+    }
+    const RecomputeLevellingFn recomputeFn =
+        reinterpret_cast<RecomputeLevellingFn>(g_exeBase + RECOMPUTE_LEVELLING_RVA);
+    void* terrain = nullptr;
+    LevellingTerrainMaskFn maskOpenFn = nullptr;
+    LevellingTerrainMaskFn maskCloseFn = nullptr;
+    const bool canBracketMask = ResolveTerrainMaskBracket(terrain, maskOpenFn, maskCloseFn);
+
+    DiagLog_BeginSafeSeh();
+    __try {
+        __int64* qFirst = nullptr;
+        __int64* qLast = nullptr;
+        size_t qCount = 0;
+        if (ReadWorldLevellingQueueBounds(worldPtr, qFirst, qLast, qCount)) {
+            bool maskOpened = false;
+            __try {
+                if (canBracketMask) {
+                    maskOpenFn(terrain);
+                    maskOpened = true;
+                }
+                for (size_t idx = 0; idx < 65536u; ++idx) {
+                    if (!ReadWorldLevellingQueueBounds(worldPtr, qFirst, qLast, qCount) || idx >= qCount) {
+                        break;
+                    }
+                    const __int64 site = qFirst[idx];
+                    if (IsSiteInWorldConstructions(worldPtr, site)) {
+                        recomputeFn(worldPtr, site, 0, 0, 0);
+                    }
+                }
+            } __finally {
+                if (maskOpened) {
+                    maskCloseFn(terrain);
+                }
+            }
+            *(__int64**)(worldPtr + WORLD_LEVELLING_QUEUE_END_OFF) =
+                *(__int64**)(worldPtr + WORLD_LEVELLING_QUEUE_BEGIN_OFF);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
 {
     if (!IsRemoteBuildingPlacementModAllowed(g_exeBase, msg.typeName)) {
         return false;
     }
-    if (TwoStates_IsActive() && TwoStates_GetCommandOwner() != 0 &&
-        !TwoStates_CanBuildAt(msg.cursorX, msg.cursorZ, TwoStates_GetCommandOwner())) {
+    const int cmdOwner = TwoStates_GetCommandOwner();
+    if (TwoStates_IsActive() && cmdOwner != 0 &&
+        !TwoStates_CanBuildAt(msg.cursorX, msg.cursorZ, cmdOwner)) {
         Logf("republicmp  BUILD_SYNC: command placement type=[%s] cursor=(%.2f,%.2f,%.2f) - refused (foreign territory owner=%d)",
-             msg.typeName, msg.cursorX, msg.cursorY, msg.cursorZ, TwoStates_GetCommandOwner());
+             msg.typeName, msg.cursorX, msg.cursorY, msg.cursorZ, cmdOwner);
         return false;
     }
     __int64 thisPtr = GetPlacementManagerThisPtr();
@@ -1468,6 +1620,12 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
                 InterlockedDecrement(&g_applyingRemote);
                 LocalBuilds_EndBuildingPlacement();
                 if (scoped) ViewListScope_End();
+            }
+            if (placed) {
+                RegisterNewPlacedBuildingOwners(cmdOwner != 0 ? cmdOwner : TwoStates_LocalState());
+                if (Determinism_IsActive()) {
+                    BuildSync_DrainPendingLevellingQueue(thisPtr);
+                }
             }
             char modeText[96];
             char made[320];

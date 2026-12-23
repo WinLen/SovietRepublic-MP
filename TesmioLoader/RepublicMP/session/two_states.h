@@ -31,6 +31,20 @@ enum CoopStateMode {
     COOP_MODE_TWO_STATES = 1,
 };
 
+enum CoopSpeedControlMode : int {
+    COOP_SPEED_HOST_ONLY     = 0,
+    COOP_SPEED_CLIENT_PAUSE  = 1,
+    COOP_SPEED_CLIENT_NORMAL = 2,
+    COOP_SPEED_FULL_EQUAL    = 3,
+};
+
+inline constexpr int ClampCoopSpeedControlMode(int mode)
+{
+    return (mode < COOP_SPEED_HOST_ONLY)
+        ? COOP_SPEED_HOST_ONLY
+        : ((mode > COOP_SPEED_FULL_EQUAL) ? COOP_SPEED_FULL_EQUAL : mode);
+}
+
 enum TwoStatesBorderOrientation {
     COOP_BORDER_VERTICAL = 0, // Center vertical border X = 0 (West X < 0 vs East X > 0)
     COOP_BORDER_DIAGONAL = 1, // Bottom-left (-X,-Z) to top-right (+X,+Z) diagonal X = Z
@@ -100,6 +114,11 @@ int  TwoStates_GetEffectiveMaxPlayers();
 void TwoStates_SetAllowHotJoin(bool allow);
 bool TwoStates_GetAllowHotJoin();
 
+int  TwoStates_GetSpeedControlMode();
+void TwoStates_SetSpeedControlMode(int mode);
+int  TwoStates_CycleSpeedControlMode();
+bool TwoStates_ApplyAutoSpeedModeEnv();
+
 // 10-slot player camera persistence (slot 1..10; slots 1 & 2 stay mirrored with cam1/cam2).
 void TwoStates_SetSavedSlotCamera(int slot, const float pos[3], const float look[3], const char* playerId = nullptr);
 bool TwoStates_GetSavedSlotCamera(int slot, float outPos[3], float outLook[3],
@@ -117,6 +136,8 @@ int   TwoStates_GetBorderOrientation();
 float TwoStates_BorderSignedDistance(float x, float z);
 void  TwoStates_NotePreloadBorderSettingEdited(bool editedOrient, bool editedWidth);
 void  TwoStates_NotePreloadMaxPlayersEdited();
+void  TwoStates_NotePreloadSpeedModeEdited();
+bool  TwoStates_TakePreloadSpeedModeEdited();
 
 // Whether each state receives 100% of the save's starting money (true, default) or splits 50/50 (false).
 void TwoStates_SetFullStartingCapital(bool full);
@@ -238,6 +259,9 @@ void TwoStates_DrawOverlay();
 // Map expansion: unlock 2km border buffer on all maps (20x20 km full area)
 void TwoStates_SetExpandBorders(bool on);
 bool TwoStates_GetExpandBorders();
+bool TwoStates_GetChosenExpandBorders();
+void TwoStates_ApplyClientSessionExpandBorders(bool expandBorders);
+void TwoStates_ApplyExpandedTerrainBorders();
 bool TwoStates_PatchSaveScriptIni(const char* saveDir, float customWorldSizeMeters = 0.0f);
 
 // Persistent global Co-op settings (republicmp_settings.ini)

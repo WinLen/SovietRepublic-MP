@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "two_states_internal.h"
+#include <locale.h>
 
 void TwoStates_BindPersistence(const TsmHost* host) { if (host) TsmBind(host); }
 
@@ -42,14 +43,61 @@ unsigned long long TwoStates_GetCompletedSaveCount()
 // Map Expansion: Border Unlocker (20x20 km) & 30x30 km Generator
 // ---------------------------------------------------------------------------
 
+static volatile bool g_chosenExpandBorders = false;
+static volatile bool g_sessionExpandBorders = false;
+
 void TwoStates_SetExpandBorders(bool on)
 {
-    g_expandBorders = on;
+    g_chosenExpandBorders = on;
+    if (!g_inSession || g_isHost) {
+        g_sessionExpandBorders = on;
+        g_expandBorders = on;
+    }
 }
 
 bool TwoStates_GetExpandBorders()
 {
-    return g_expandBorders;
+    return g_inSession ? g_sessionExpandBorders : g_expandBorders;
+}
+
+bool TwoStates_GetChosenExpandBorders()
+{
+    return g_chosenExpandBorders;
+}
+
+void TwoStates_ApplyClientSessionExpandBorders(bool expandBorders)
+{
+    g_sessionExpandBorders = expandBorders;
+    g_expandBorders = expandBorders;
+}
+
+void TwoStates_ApplyExpandedTerrainBorders()
+{
+    if (!g_expandBorders || !g_exeBase) return;
+    uintptr_t engineAddr = 0;
+    if (!SafeReadPod(g_exeBase + ENGINE_RVA, &engineAddr) || !IsPointerLikeX64(engineAddr)) return;
+    uintptr_t terrainAddr = 0;
+    if (!SafeReadPod(reinterpret_cast<const BYTE*>(engineAddr) + ENGINE_TERRAIN_OFFSET, &terrainAddr) ||
+        !IsPointerLikeX64(terrainAddr)) {
+        return;
+    }
+    BYTE* terrain = reinterpret_cast<BYTE*>(terrainAddr);
+    static constexpr size_t kMinOffsets[2] = { 0x8DCu, 0x8E0u };
+    static constexpr size_t kMaxOffsets[2] = { 0x8E4u, 0x8E8u };
+    const float minBound = EXPANDED_BOUNDARY_MARGIN;
+    const float maxBound = -EXPANDED_BOUNDARY_MARGIN;
+    for (size_t off : kMinOffsets) {
+        float cur = 0.0f;
+        if (SafeReadPod(terrain + off, &cur) && cur > minBound) {
+            (void)SafeWritePod(terrain + off, minBound);
+        }
+    }
+    for (size_t off : kMaxOffsets) {
+        float cur = 0.0f;
+        if (SafeReadPod(terrain + off, &cur) && cur < maxBound) {
+            (void)SafeWritePod(terrain + off, maxBound);
+        }
+    }
 }
 
 // Invariant #4 (AGENTS.md): Base terrain maps (media_soviet\terrains, dlc*\terrains) are inviolable.
@@ -76,6 +124,125 @@ bool TwoStates_IsSafeSaveScriptPath(const char* saveDir)
     return false;
 }
 
+static _locale_t GetScriptIniCLocale()
+{
+    static const _locale_t s_cLocale = _create_locale(LC_NUMERIC, "C");
+    return s_cLocale;
+}
+
+static void ParseScriptIniWorldSize(const std::string& content, float* outSizeX, float* outSizeZ)
+{
+    float sizeX = 20000.0f;
+    float sizeZ = 20000.0f;
+    std::istringstream scan(content);
+    std::string line;
+    const _locale_t cLoc = GetScriptIniCLocale();
+    while (std::getline(scan, line)) {
+        if (line.rfind("$WORLDSIZE", 0) != 0) continue;
+        const char nextCh = line.size() > 10 ? line[10] : '\0';
+        if (nextCh != ' ' && nextCh != '\t') continue;
+        float sx = 0.0f;
+        float sz = 0.0f;
+        const int n = _sscanf_s_l(line.c_str() + 10, "%f %f", cLoc, &sx, &sz);
+        if (n == 1) sz = sx;
+        if (n >= 1 && isfinite(sx) && isfinite(sz) &&
+            sx >= 1000.0f && sx <= 200000.0f &&
+            sz >= 1000.0f && sz <= 200000.0f) {
+            sizeX = sx;
+            sizeZ = sz;
+            break;
+        }
+    }
+    if (outSizeX) *outSizeX = sizeX;
+    if (outSizeZ) *outSizeZ = sizeZ;
+}
+
+static bool TryRewriteScriptIniDirective(const std::string& line, float customWorldSizeMeters,
+                                         std::ostringstream& out, int* outPolyVertsLeft)
+{
+    const _locale_t cLoc = GetScriptIniCLocale();
+    if (customWorldSizeMeters > 20000.0f && line.rfind("$WORLDSIZE", 0) == 0) {
+        char buf[128] = {};
+        _snprintf_s_l(buf, sizeof(buf), _TRUNCATE, "$WORLDSIZE %.6f %.6f",
+                      cLoc, customWorldSizeMeters, customWorldSizeMeters);
+        out << buf << "\r\n";
+        return true;
+    }
+    if (customWorldSizeMeters > 20000.0f && line.rfind("$DRAWDISTANCE", 0) == 0) {
+        out << "$DRAWDISTANCE 75000.000000\r\n";
+        return true;
+    }
+    static const struct { const char* prefix; const char* replacement; } kBoundaryRewrites[4] = {
+        { "$BOUNDARY_XMIN", "$BOUNDARY_XMIN 150.000000\r\n" },
+        { "$BOUNDARY_ZMIN", "$BOUNDARY_ZMIN 150.000000\r\n" },
+        { "$BOUNDARY_XMAX", "$BOUNDARY_XMAX -150.000000\r\n" },
+        { "$BOUNDARY_ZMAX", "$BOUNDARY_ZMAX -150.000000\r\n" },
+    };
+    for (const auto& rule : kBoundaryRewrites) {
+        if (line.rfind(rule.prefix, 0) == 0) {
+            out << rule.replacement;
+            return true;
+        }
+    }
+    if (line.rfind("$BORDER_POLYGON", 0) == 0) {
+        int count = 0;
+        if (_sscanf_s_l(line.c_str(), "$BORDER_POLYGON %d", cLoc, &count) == 1 &&
+            count > 0 && count <= 64 && outPolyVertsLeft) {
+            *outPolyVertsLeft = count;
+        }
+        out << line << "\r\n";
+        return true;
+    }
+    return false;
+}
+
+static std::string PatchSaveScriptIniText(const std::string& content, float customWorldSizeMeters,
+                                          float* outSizeX, float* outSizeZ)
+{
+    float worldSizeX = 20000.0f;
+    float worldSizeZ = 20000.0f;
+    if (customWorldSizeMeters > 0.0f) {
+        worldSizeX = customWorldSizeMeters;
+        worldSizeZ = customWorldSizeMeters;
+    } else {
+        ParseScriptIniWorldSize(content, &worldSizeX, &worldSizeZ);
+    }
+    if (outSizeX) *outSizeX = worldSizeX;
+    if (outSizeZ) *outSizeZ = worldSizeZ;
+
+    const float halfEdgeX = worldSizeX * 0.5f - EXPANDED_BOUNDARY_MARGIN;
+    const float halfEdgeZ = worldSizeZ * 0.5f - EXPANDED_BOUNDARY_MARGIN;
+    const _locale_t cLoc = GetScriptIniCLocale();
+
+    std::istringstream in(content);
+    std::ostringstream out;
+    std::string line;
+    int polyVertsLeft = 0;
+
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (polyVertsLeft > 0) {
+            float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+            int flag = 0;
+            if (_sscanf_s_l(line.c_str(), "%f %f %f %d", cLoc, &vx, &vy, &vz, &flag) == 4) {
+                vx = (vx < 0.0f) ? -halfEdgeX : halfEdgeX;
+                vz = (vz < 0.0f) ? -halfEdgeZ : halfEdgeZ;
+                char buf[128] = {};
+                _snprintf_s_l(buf, sizeof(buf), _TRUNCATE, "%.1f %.1f %.1f %d", cLoc, vx, vy, vz, flag);
+                out << buf << "\r\n";
+                --polyVertsLeft;
+                continue;
+            }
+            polyVertsLeft = 0;
+        }
+        if (TryRewriteScriptIniDirective(line, customWorldSizeMeters, out, &polyVertsLeft)) {
+            continue;
+        }
+        out << line << "\r\n";
+    }
+    return out.str();
+}
+
 bool TwoStates_PatchSaveScriptIni(const char* saveDir, float customWorldSizeMeters)
 {
     if (!TwoStates_IsSafeSaveScriptPath(saveDir)) return false;
@@ -96,76 +263,16 @@ bool TwoStates_PatchSaveScriptIni(const char* saveDir, float customWorldSizeMete
     fread(&content[0], 1, (size_t)sz, f);
     fclose(f);
 
-    float worldSize = customWorldSizeMeters > 20000.0f ? customWorldSizeMeters : 20000.0f;
-    float halfEdge = worldSize * 0.5f - EXPANDED_BOUNDARY_MARGIN; // 9850m for 20km, 14850m for 30km
-
-    std::istringstream in(content);
-    std::ostringstream out;
-    std::string line;
-    int polyVertsLeft = 0;
-
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-
-        if (polyVertsLeft > 0) {
-            float vx = 0, vy = 0, vz = 0;
-            int flag = 0;
-            if (sscanf_s(line.c_str(), "%f %f %f %d", &vx, &vy, &vz, &flag) == 4) {
-                vx = (vx < 0.0f) ? -halfEdge : halfEdge;
-                vz = (vz < 0.0f) ? -halfEdge : halfEdge;
-                char buf[128];
-                _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.1f %.1f %.1f %d", vx, vy, vz, flag);
-                out << buf << "\r\n";
-                polyVertsLeft--;
-                continue;
-            }
-            polyVertsLeft = 0;
-        }
-
-        if (customWorldSizeMeters > 20000.0f && line.rfind("$WORLDSIZE", 0) == 0) {
-            char buf[128];
-            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "$WORLDSIZE %.6f %.6f", customWorldSizeMeters, customWorldSizeMeters);
-            out << buf << "\r\n";
-            continue;
-        }
-        if (customWorldSizeMeters > 20000.0f && line.rfind("$DRAWDISTANCE", 0) == 0) {
-            out << "$DRAWDISTANCE 75000.000000\r\n";
-            continue;
-        }
-        if ((g_expandBorders || customWorldSizeMeters > 0.0f) && line.rfind("$BOUNDARY_XMIN", 0) == 0) {
-            out << "$BOUNDARY_XMIN 150.000000\r\n";
-            continue;
-        }
-        if ((g_expandBorders || customWorldSizeMeters > 0.0f) && line.rfind("$BOUNDARY_ZMIN", 0) == 0) {
-            out << "$BOUNDARY_ZMIN 150.000000\r\n";
-            continue;
-        }
-        if ((g_expandBorders || customWorldSizeMeters > 0.0f) && line.rfind("$BOUNDARY_XMAX", 0) == 0) {
-            out << "$BOUNDARY_XMAX -150.000000\r\n";
-            continue;
-        }
-        if ((g_expandBorders || customWorldSizeMeters > 0.0f) && line.rfind("$BOUNDARY_ZMAX", 0) == 0) {
-            out << "$BOUNDARY_ZMAX -150.000000\r\n";
-            continue;
-        }
-        if ((g_expandBorders || customWorldSizeMeters > 0.0f) && line.rfind("$BORDER_POLYGON", 0) == 0) {
-            int count = 0;
-            if (sscanf_s(line.c_str(), "$BORDER_POLYGON %d", &count) == 1 && count > 0 && count <= 64) {
-                polyVertsLeft = count;
-            }
-            out << line << "\r\n";
-            continue;
-        }
-
-        out << line << "\r\n";
-    }
-
-    std::string patched = out.str();
+    float worldSizeX = 20000.0f;
+    float worldSizeZ = 20000.0f;
+    const std::string patched = PatchSaveScriptIniText(content, customWorldSizeMeters, &worldSizeX, &worldSizeZ);
     if (fopen_s(&f, path, "wb") != 0 || !f) return false;
     fwrite(patched.data(), 1, patched.size(), f);
     fclose(f);
 
-    Logf("republicmp  TWO_STATES: patched [%s] (worldSize=%.0fm, border=±%.0fm)", path, worldSize, halfEdge);
+    const float halfEdgeX = worldSizeX * 0.5f - EXPANDED_BOUNDARY_MARGIN;
+    Logf("republicmp  TWO_STATES: patched [%s] (worldSize=%.0fx%.0fm, border=±%.0fm)",
+         path, worldSizeX, worldSizeZ, halfEdgeX);
     return true;
 }
 
@@ -246,7 +353,10 @@ static bool GetExeDir(char* outDir, size_t outSize)
 void TwoStates_LoadSettings()
 {
     std::string ini = Lang_GetConfigPath();
-    if (GetFileAttributesA(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (GetFileAttributesA(ini.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        (void)TwoStates_ApplyAutoSpeedModeEnv();
+        return;
+    }
 
     int mode = GetPrivateProfileIntA("coop", "mode", (int)g_chosenMode, ini.c_str());
     g_chosenMode = (mode == COOP_MODE_TWO_STATES) ? COOP_MODE_TWO_STATES : COOP_MODE_ONE_STATE;
@@ -258,6 +368,10 @@ void TwoStates_LoadSettings()
     int allowHj = GetPrivateProfileIntA("coop", "allow_hot_join", TwoStates_GetAllowHotJoin() ? 1 : 0, ini.c_str());
     TwoStates_SetAllowHotJoin(allowHj != 0);
 
+    int speedMode = GetPrivateProfileIntA("coop", "speed_control_mode", TwoStates_GetSpeedControlMode(), ini.c_str());
+    TwoStates_SetSpeedControlMode(speedMode);
+    (void)TwoStates_ApplyAutoSpeedModeEnv();
+
     int fullCap = GetPrivateProfileIntA("coop", "full_starting_capital", g_fullStartingCapital ? 1 : 0, ini.c_str());
     g_fullStartingCapital = (fullCap != 0);
 
@@ -267,8 +381,12 @@ void TwoStates_LoadSettings()
     int bo = GetPrivateProfileIntA("coop", "border_orientation", g_borderOrientation, ini.c_str());
     TwoStates_SetBorderOrientation(bo);
 
-    int expB = GetPrivateProfileIntA("coop", "expand_borders", g_expandBorders ? 1 : 0, ini.c_str());
-    g_expandBorders = (expB != 0);
+    int expB = GetPrivateProfileIntA("coop", "expand_borders", g_chosenExpandBorders ? 1 : 0, ini.c_str());
+    g_chosenExpandBorders = (expB != 0);
+    if (!g_inSession) {
+        g_sessionExpandBorders = g_chosenExpandBorders;
+        g_expandBorders = g_chosenExpandBorders;
+    }
 
     int show3d = GetPrivateProfileIntA("coop", "show_3d_border", g_show3DBorder ? 1 : 0, ini.c_str());
     g_show3DBorder = (show3d != 0);
@@ -299,7 +417,7 @@ void TwoStates_LoadSettings()
 
     Logf("republicmp  SETTINGS: loaded from [%s] (mode=%d, fullCap=%d, border=%dm, borderOrient=%d, expand=%d, show3d=%d, showMini=%d, dlc=%d, sendLogs=%d, uploadCrash=%d, addr='%s')",
          ini.c_str(), (int)g_chosenMode, g_fullStartingCapital ? 1 : 0, (int)g_borderHalfWidth, g_borderOrientation,
-         g_expandBorders ? 1 : 0, g_show3DBorder ? 1 : 0, g_showMinimapBorders ? 1 : 0,
+         g_chosenExpandBorders ? 1 : 0, g_show3DBorder ? 1 : 0, g_showMinimapBorders ? 1 : 0,
          SaveSync_GetDlcCheck() ? 1 : 0, g_sendClientLogs ? 1 : 0, g_uploadCrashReports ? 1 : 0, g_savedJoinAddress);
 }
 
@@ -316,6 +434,9 @@ void TwoStates_SaveSettings()
 
     WritePrivateProfileStringA("coop", "allow_hot_join", TwoStates_GetAllowHotJoin() ? "1" : "0", ini.c_str());
 
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", TwoStates_GetSpeedControlMode());
+    WritePrivateProfileStringA("coop", "speed_control_mode", buf, ini.c_str());
+
     WritePrivateProfileStringA("coop", "full_starting_capital", g_fullStartingCapital ? "1" : "0", ini.c_str());
 
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%d", (int)lroundf(g_borderHalfWidth));
@@ -324,7 +445,7 @@ void TwoStates_SaveSettings()
     WritePrivateProfileStringA("coop", "border_orientation",
                                (g_borderOrientation == COOP_BORDER_DIAGONAL) ? "1" : "0", ini.c_str());
 
-    WritePrivateProfileStringA("coop", "expand_borders", g_expandBorders ? "1" : "0", ini.c_str());
+    WritePrivateProfileStringA("coop", "expand_borders", g_chosenExpandBorders ? "1" : "0", ini.c_str());
     WritePrivateProfileStringA("coop", "show_3d_border", g_show3DBorder ? "1" : "0", ini.c_str());
     WritePrivateProfileStringA("coop", "show_minimap_borders", g_showMinimapBorders ? "1" : "0", ini.c_str());
     WritePrivateProfileStringA("coop", "dlc_check", SaveSync_GetDlcCheck() ? "1" : "0", ini.c_str());
@@ -337,7 +458,7 @@ void TwoStates_SaveSettings()
     ModSync_SaveSettingsToIni(ini.c_str());
     DiagLog_Printf("SETTINGS", "Saved settings to [%s] (mode=%d, fullCap=%d, border=%dm, borderOrient=%d, expand=%d, show3d=%d, showMini=%d, dlc=%d)",
                    ini.c_str(), (int)g_chosenMode, g_fullStartingCapital ? 1 : 0, (int)lroundf(g_borderHalfWidth),
-                   g_borderOrientation, g_expandBorders ? 1 : 0, g_show3DBorder ? 1 : 0,
+                   g_borderOrientation, g_chosenExpandBorders ? 1 : 0, g_show3DBorder ? 1 : 0,
                    g_showMinimapBorders ? 1 : 0, SaveSync_GetDlcCheck() ? 1 : 0);
 }
 
@@ -1379,8 +1500,12 @@ static void WriteCoopSaveMetaInternal(const char* fullSaveDir)
     std::ostringstream out;
     out << "[republicmp_coop]\r\n";
     out << "version=1\r\n";
+    const int metaSpeedMode = (g_inSession && !g_isHost)
+        ? LockstepNet_GetSpeedControlMode()
+        : TwoStates_GetSpeedControlMode();
     out << "coop_mode=" << mode << "\r\n";
     out << "max_players=" << TwoStates_GetMaxPlayers() << "\r\n";
+    out << "speed_control_mode=" << metaSpeedMode << "\r\n";
     out << "border_half_width_m=" << (int)lroundf(g_borderHalfWidth) << "\r\n";
     out << "border_orientation=" << g_borderOrientation << "\r\n";
     out << "expand_borders=" << (g_expandBorders ? 1 : 0) << "\r\n";
@@ -1806,6 +1931,7 @@ static bool ParseCoopMetaAchievementsKey(const std::string& key, const std::stri
 struct CoopCoreMetaParseState {
     int       mode = COOP_MODE_ONE_STATE;
     int       maxPlayers = REPUBLICMP_MAX_ONE_STATE_PLAYERS;
+    int       speedControlMode = COOP_SPEED_HOST_ONLY;
     int       bw = 250;
     int       borderOrient = COOP_BORDER_VERTICAL;
     int       expB = 0;
@@ -1814,6 +1940,7 @@ struct CoopCoreMetaParseState {
     long long tradeRubCents[2] = { 0, 0 };
     long long tradeUsdCents[2] = { 0, 0 };
     bool      haveMaxPlayers = false;
+    bool      haveSpeedControlMode = false;
     bool      haveRub = false;
     bool      haveUsd = false;
     bool      hadPoisonedZero = false;
@@ -1823,6 +1950,7 @@ static bool ParseCoopMetaCoreKey(const std::string& key, const std::string& val,
 {
     if (key == "coop_mode")              { st.mode = atoi(val.c_str()); return true; }
     if (key == "max_players")            { st.maxPlayers = atoi(val.c_str()); st.haveMaxPlayers = true; return true; }
+    if (key == "speed_control_mode")     { st.speedControlMode = ClampCoopSpeedControlMode(atoi(val.c_str())); st.haveSpeedControlMode = true; return true; }
     if (key == "border_half_width_m")    { st.bw = atoi(val.c_str()); return true; }
     if (key == "border_orientation")     { st.borderOrient = atoi(val.c_str()); return true; }
     if (key == "expand_borders")         { st.expB = atoi(val.c_str()); return true; }
@@ -1988,7 +2116,15 @@ static void ApplyLoadedCoopBudgetsAndMode(const CoopCoreMetaParseState& coreStat
     }
     if (coreState.bw >= 50 && coreState.bw <= 2000) TwoStates_SetBorderHalfWidth((float)coreState.bw);
     TwoStates_SetBorderOrientation(coreState.borderOrient);
-    g_expandBorders = (coreState.expB != 0);
+    if (!(g_inSession && !g_isHost)) {
+        const bool loadedExpand = (coreState.expB != 0);
+        g_chosenExpandBorders = loadedExpand;
+        g_sessionExpandBorders = loadedExpand;
+        g_expandBorders = loadedExpand;
+        if (coreState.haveSpeedControlMode) {
+            TwoStates_SetSpeedControlMode(coreState.speedControlMode);
+        }
+    }
     if (coreState.haveRub) {
         g_stateRub[0] = (double)coreState.rubCents[0] / 100.0;
         g_stateRub[1] = (double)coreState.rubCents[1] / 100.0;
@@ -2142,6 +2278,10 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
             coreState.maxPlayers = g_maxPlayers;
             coreState.haveMaxPlayers = true;
             g_menuMaxPlayersOverride = false;
+        }
+        if (TwoStates_TakePreloadSpeedModeEdited()) {
+            coreState.speedControlMode = TwoStates_GetSpeedControlMode();
+            coreState.haveSpeedControlMode = true;
         }
     }
 
@@ -2426,6 +2566,9 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
     const bool inCoop = g_inSession || NativeMenu_IsHostOnNextLoad() || SaveSync_IsBusy();
     const bool isCoopContext = inCoop || coopMetaExists || TwoStates_IsCoopBankMounted();
     if ((inCoop || coopMetaExists) && hasSaveDir && ReadCoopSaveMetaInternal(fullSaveDir, true)) {
+        if (g_expandBorders) {
+            TwoStates_ApplyExpandedTerrainBorders();
+        }
         g_haveLobbyBaseMoney = false;
         g_loadedFromCoopSave = true;
         if (g_chosenMode == COOP_MODE_TWO_STATES) {
@@ -2476,6 +2619,9 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
         TwoStates_BumpHistSwapGen();
         TwoStates_InvalidateUiHistBackupCache();
         ResetAllSavedPlayerCameras();
+        if (g_expandBorders) {
+            TwoStates_ApplyExpandedTerrainBorders();
+        }
         Achievements_OnWorldLoaded(g_exeBase + WORLD_RVA, hasSaveDir ? fullSaveDir : nullptr, isCoopContext);
         if (inCoop) {
             RestoreOrFrameCoopCamera(g_isHost, false);
@@ -2593,7 +2739,7 @@ static void __fastcall H_MasterSave(BYTE* world)
     InterlockedIncrement(&g_saveInProgress);
     TwoStates_RestoreUiMoneySwap();
 
-    bool isCoopSave = g_inSession || NativeMenu_IsHostOnNextLoad() || TwoStates_IsCoopBankMounted();
+    bool isCoopSave = g_inSession || NativeMenu_IsHostOnNextLoad() || TwoStates_IsCoopBankMounted() || SaveSync_IsBusy();
     bool twoStates  = TwoStates_IsActive() ||
                       (isCoopSave && g_treasuryInitialized &&
                        (g_inSession ? g_sessionMode : g_chosenMode) == COOP_MODE_TWO_STATES);

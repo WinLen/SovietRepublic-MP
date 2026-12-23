@@ -102,3 +102,5 @@ int NativeMenu_SyncSidebarIconsFromDirsForTest(const char* srcEditorDir, const c
 void NativeMenu_FormatMaxPlayersSettingLabel(bool twoStates, int maxPlayers, bool isEnglish,
                                              wchar_t* outBuf, size_t outCap);
 bool NativeMenu_ClickMaxPlayersSettingForTest(bool isEnglish, wchar_t* outLabel, size_t outCap);
+bool NativeMenu_FormatSpeedControlSettingLabel(int mode, bool isEnglish,
+                                               wchar_t* outBuf, size_t outCap);

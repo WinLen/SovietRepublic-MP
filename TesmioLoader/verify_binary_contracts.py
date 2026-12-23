@@ -1376,6 +1376,8 @@ def check_4_iat_resolution(pe: PeFile, contracts: ExtractedContracts) -> Tuple[b
         0x8B1CA8: "GetClipHeightOffsetRealWithZoom",
         0x8B1D58: "GetValueExist",
         0x8B1D60: "GetValueString",
+        0x8B1F80: "MaskTextureClose@C3D_TERRAIN",
+        0x8B1F88: "MaskTextureOpen@C3D_TERRAIN",
         0x8B2008: "GetFragment",
         0x8B2058: "GetZDistance",
         0x8B22B0: "EditorAddCursorTreesSoviet",

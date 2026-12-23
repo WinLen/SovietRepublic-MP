@@ -3889,7 +3889,11 @@ static void ReadActiveBldResCollapseState(unsigned long long resPtr, int* outRul
     if (outCitNow) *outCitNow = 0;
     if (!resPtr) return;
     if (outCol) (void)SafeReadPod(reinterpret_cast<const unsigned char*>(resPtr + 0x761u), outCol);
-    if (outEa8) (void)SafeReadPod(reinterpret_cast<const int*>(resPtr + 0xEA8u), outEa8);
+    if (outEa8) {
+        uint8_t ea8Byte = 0u;
+        (void)SafeReadPod(reinterpret_cast<const uint8_t*>(resPtr + BLD_IS_DEMOLITION_SITE_OFFSET), &ea8Byte);
+        *outEa8 = static_cast<int>(ea8Byte);
+    }
     if (outTimer) (void)SafeReadPod(reinterpret_cast<const float*>(resPtr + 0xEACu), outTimer);
     if (outCitNow) (void)SmokeProbe_ReadBuildingCitizenCount(resPtr, outCitNow);
 }
@@ -5452,4 +5456,332 @@ void SmokeWorld_TickAchievementsEligibilityProbe(SmokeWorldScenarios* s, bool is
                 wipeRestored ? 1 : 0, spBlocked ? 1 : 0, hashInv ? 1 : 0);
     LogWorldAct(s->generation, tick, "ACHIEVEMENTS_ELIGIBILITY_PROBE", role,
                 ok ? "VERIFIED" : "FAILED", det);
+}
+
+static bool ReadSoftSyncBldIdentityAndState(uintptr_t bld, int* outCat, float* outX, float* outZ,
+                                            float* outProg, bool* outDemolishing)
+{
+    if (!IsPointerLikeX64(bld)) return false;
+    uintptr_t typePtr = 0;
+    int32_t cat = -1;
+    float pos[3] = {};
+    float prog = 0.0f;
+    uint8_t ea8 = 0u;
+    unsigned char col761 = 0u;
+    if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_TYPE_OFFSET), &typePtr) ||
+        !IsPointerLikeX64(typePtr) ||
+        !SafeReadPod(reinterpret_cast<const int32_t*>(typePtr + BLD_TYPE_CAT_OFF), &cat) ||
+        cat < 0 ||
+        !SafeMemcpyPod(pos, reinterpret_cast<const void*>(bld + OBJ_POS_OFFSET), sizeof(pos)) ||
+        !isfinite(pos[0]) || !isfinite(pos[2]) ||
+        !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_PROGRESS_OFFSET), &prog) ||
+        !isfinite(prog)) {
+        return false;
+    }
+    (void)SafeReadPod(reinterpret_cast<const uint8_t*>(bld + BLD_IS_DEMOLITION_SITE_OFFSET), &ea8);
+    (void)SafeReadPod(reinterpret_cast<const unsigned char*>(bld + BLD_COLLAPSE_ACTIVE_OFFSET), &col761);
+    if (outCat) *outCat = static_cast<int>(cat);
+    if (outX) *outX = pos[0];
+    if (outZ) *outZ = pos[2];
+    if (outProg) *outProg = prog;
+    if (outDemolishing) *outDemolishing = (ea8 != 0u) || (col761 != 0u);
+    return true;
+}
+
+static bool ReadWorldPtrRangeForSoftBldId(unsigned beginRva, uintptr_t* outBeg, size_t* outCount)
+{
+    if (outBeg) *outBeg = 0;
+    if (outCount) *outCount = 0;
+    if (!s_worldExeBase) return false;
+    uintptr_t range[2] = {};
+    if (!SafeMemcpyPod(range, s_worldExeBase + beginRva, sizeof(range)) ||
+        !IsPointerLikeX64(range[0]) || range[1] <= range[0] ||
+        ((range[1] - range[0]) % sizeof(uintptr_t)) != 0u) {
+        return false;
+    }
+    const size_t cnt = static_cast<size_t>((range[1] - range[0]) / sizeof(uintptr_t));
+    if (cnt > 65536u) return false;
+    if (outBeg) *outBeg = range[0];
+    if (outCount) *outCount = cnt;
+    return true;
+}
+
+static int CaptureCompletedBldIdentitySnapshot(SmokeWorldScenarios* s)
+{
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!s || !ReadWorldPtrRangeForSoftBldId(VEC_BUILDINGS_BEGIN_RVA, &beg, &count)) return 0;
+    s->softBldIdInitialVecCount = static_cast<int>(count);
+    s->softBldIdSnapCount = 0;
+    s->softBldIdSurviveIdxBefore = -1;
+    s->softBldIdSurviveIdxAfter = -1;
+    const size_t stride = (count > 62u) ? (count / 62u) : 1u;
+    for (size_t i = 0; i < count && s->softBldIdSnapCount < 62; i += stride) {
+        uintptr_t bld = 0;
+        int cat = -1;
+        float x = 0.0f, z = 0.0f, prog = 0.0f;
+        bool demol = false;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bld) ||
+            !ReadSoftSyncBldIdentityAndState(bld, &cat, &x, &z, &prog, &demol) ||
+            demol || prog < 0.9999f) {
+            continue;
+        }
+        SmokeCompletedBldSnap& slot = s->softBldIdSnaps[s->softBldIdSnapCount++];
+        slot.cat = cat;
+        slot.x = x;
+        slot.z = z;
+    }
+    return s->softBldIdSnapCount;
+}
+
+static bool TryLatchClientNewTailSurvivePair(SmokeWorldScenarios* s)
+{
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!s || !ReadWorldPtrRangeForSoftBldId(VEC_BUILDINGS_BEGIN_RVA, &beg, &count)) return false;
+    const size_t startIdx = (s->softBldIdInitialVecCount > 0)
+        ? static_cast<size_t>(s->softBldIdInitialVecCount) : 0u;
+    if (count <= startIdx + 1u) return false;
+
+    int lastIdx = -1;
+    int lastCat = -1;
+    float lastX = 0.0f, lastZ = 0.0f;
+    for (size_t i = startIdx; i < count; ++i) {
+        uintptr_t bld = 0;
+        int cat = -1;
+        float x = 0.0f, z = 0.0f, prog = 0.0f;
+        bool demol = false;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bld) ||
+            !ReadSoftSyncBldIdentityAndState(bld, &cat, &x, &z, &prog, &demol)) {
+            continue;
+        }
+        if (demol || prog < 0.9999f) {
+            s->softBldIdSawCoexist = true;
+            continue;
+        }
+        lastIdx = static_cast<int>(i);
+        lastCat = cat;
+        lastX = x;
+        lastZ = z;
+    }
+    if (lastIdx <= static_cast<int>(startIdx)) return false;
+
+    s->softBldIdSurviveCat = lastCat;
+    s->softBldIdSurvivePos[0] = lastX;
+    s->softBldIdSurvivePos[1] = 0.0f;
+    s->softBldIdSurvivePos[2] = lastZ;
+    s->softBldIdSurviveIdxBefore = lastIdx;
+    s->softBldIdSurviveIdxAfter = lastIdx;
+    if (s->softBldIdSnapCount < 64) {
+        SmokeCompletedBldSnap& slot = s->softBldIdSnaps[s->softBldIdSnapCount++];
+        slot.cat = lastCat;
+        slot.x = lastX;
+        slot.z = lastZ;
+    }
+    return true;
+}
+
+static int AuditCompletedBldIdentityProgress(SmokeWorldScenarios* s, unsigned long long curBatches)
+{
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!s || !ReadWorldPtrRangeForSoftBldId(VEC_BUILDINGS_BEGIN_RVA, &beg, &count)) return 0;
+    if (static_cast<int>(count) != s->softBldIdInitialVecCount) {
+        s->softBldIdSawCoexist = true;
+    }
+    size_t conCount = 0;
+    if (ReadWorldPtrRangeForSoftBldId(VEC_CONSTRUCTIONS_BEGIN_RVA, nullptr, &conCount) && conCount > 0u) {
+        s->softBldIdSawCoexist = true;
+    }
+
+    int surviving = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t bld = 0;
+        int cat = -1;
+        float x = 0.0f, z = 0.0f, prog = 0.0f;
+        bool demol = false;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bld) ||
+            !ReadSoftSyncBldIdentityAndState(bld, &cat, &x, &z, &prog, &demol)) {
+            continue;
+        }
+        if (demol || prog < 0.9999f) {
+            s->softBldIdSawCoexist = true;
+        }
+        if (demol) continue;
+        if (s->softBldIdSurviveIdxBefore >= 0 &&
+            cat == s->softBldIdSurviveCat &&
+            fabsf(s->softBldIdSurvivePos[0] - x) <= 0.5f &&
+            fabsf(s->softBldIdSurvivePos[2] - z) <= 0.5f) {
+            s->softBldIdSurviveIdxAfter = static_cast<int>(i);
+            if (!s->softBldIdSawIndexShift && static_cast<int>(i) < s->softBldIdSurviveIdxBefore) {
+                s->softBldIdSawIndexShift = true;
+                s->softBldIdBatchesAtShift = curBatches;
+            }
+        }
+        for (int k = 0; k < s->softBldIdSnapCount; ++k) {
+            const SmokeCompletedBldSnap& snap = s->softBldIdSnaps[k];
+            if (snap.cat == cat && fabsf(snap.x - x) <= 0.5f && fabsf(snap.z - z) <= 0.5f) {
+                ++surviving;
+                if (prog < s->softBldIdMinProg) s->softBldIdMinProg = prog;
+                if (prog < 0.9999f) s->softBldIdDropped = true;
+                break;
+            }
+        }
+    }
+    return surviving;
+}
+
+static void TickHostSoftSyncBldIdentity(SmokeWorldScenarios* s,
+                                        unsigned long long startTick, unsigned long long tick)
+{
+    if (s->softBldIdHostPhase >= 4 || tick < startTick) return;
+    if (s->softBldIdHostPhase == 0) {
+        char resType[64] = {};
+        if (!SmokeProbe_FindSmallestResidentialTypeInMenu(resType, sizeof(resType)) &&
+            !SmokeProbe_FindResidentialTypeInMenu(resType, sizeof(resType))) {
+            s->softBldIdHostPhase = 4;
+            return;
+        }
+        float cands[6][3] = {};
+        const int nCand = SmokeProbe_FindClearBuildSites(1, false, 36.0f, cands, nullptr, 6);
+        if (nCand < 2) {
+            s->softBldIdHostPhase = 4;
+            return;
+        }
+        memcpy(s->softBldIdEarlyCand, cands[0], sizeof(s->softBldIdEarlyCand));
+        // Place early as an unfinished blueprint (paid=false) so DrainCommandDemolishAndCancel erases it
+        // immediately from VEC_BUILDINGS in 1 tick under all demolition modes (including WORLD+0x5E0 == 2).
+        SubmitPlaceBuilding(resType, s->softBldIdEarlyCand, false, 0);
+        s->softBldIdHasUnfin = (nCand >= 3);
+        if (s->softBldIdHasUnfin) {
+            memcpy(s->softBldIdUnfinCand, cands[1], sizeof(s->softBldIdUnfinCand));
+            SubmitPlaceBuilding(resType, s->softBldIdUnfinCand, false, 0);
+            memcpy(s->softBldIdSurviveCand, cands[2], sizeof(s->softBldIdSurviveCand));
+        } else {
+            memcpy(s->softBldIdSurviveCand, cands[1], sizeof(s->softBldIdSurviveCand));
+        }
+        SubmitPlaceBuilding(resType, s->softBldIdSurviveCand, true, 0);
+        s->softBldIdHostWaitTick = tick + 5ULL;
+        s->softBldIdHostPhase = 1;
+        return;
+    }
+
+    if (s->softBldIdHostPhase == 1) {
+        const bool gotEarly = SmokeProbe_FindNewestBuildingNear(
+            s->softBldIdEarlyCand, 24.0f, s->softBldIdEarlyPos, &s->softBldIdEarlyCat);
+        const bool gotSurvive = SmokeProbe_FindNewestBuildingNear(
+            s->softBldIdSurviveCand, 24.0f, s->softBldIdSurvivePos, &s->softBldIdSurviveCat);
+        if (s->softBldIdHasUnfin) {
+            (void)SmokeProbe_FindNewestBuildingNear(
+                s->softBldIdUnfinCand, 24.0f, s->softBldIdUnfinPos, &s->softBldIdUnfinCat);
+        }
+        if ((!gotEarly || !gotSurvive || tick < s->softBldIdHostWaitTick) &&
+            tick < startTick + 20ULL) {
+            return;
+        }
+        if (gotEarly) {
+            // Demolish ONLY the earlier blueprint so the surviving completed building shifts index!
+            SubmitDemolishBuilding(s->softBldIdEarlyPos, s->softBldIdEarlyCat, true);
+        }
+        s->softBldIdHostWaitTick = tick + 20ULL;
+        s->softBldIdHostPhase = 2;
+        return;
+    }
+
+    if (s->softBldIdHostPhase == 2) {
+        const bool earlyGone =
+            SmokeProbe_FindBuildingPtrAtPos(s->softBldIdEarlyPos, s->softBldIdEarlyCat) == 0ULL;
+        if (!earlyGone && tick < s->softBldIdHostWaitTick) return;
+        VehicleSoftSync_RequestImmediate();
+        s->softBldIdHostWaitTick = tick + 24ULL;
+        s->softBldIdHostPhase = 3;
+        return;
+    }
+
+    if (s->softBldIdHostPhase == 3) {
+        if (tick == s->softBldIdHostWaitTick - 11ULL) {
+            VehicleSoftSync_RequestImmediate();
+        }
+        if (tick >= s->softBldIdHostWaitTick) {
+            if (SmokeProbe_FindBuildingPtrAtPos(s->softBldIdSurvivePos, s->softBldIdSurviveCat) != 0ULL) {
+                SubmitDemolishBuilding(s->softBldIdSurvivePos, s->softBldIdSurviveCat, true);
+            }
+            if (s->softBldIdHasUnfin &&
+                SmokeProbe_FindBuildingPtrAtPos(s->softBldIdUnfinPos, s->softBldIdUnfinCat) != 0ULL) {
+                SubmitDemolishBuilding(s->softBldIdUnfinPos, s->softBldIdUnfinCat, true);
+            }
+            s->softBldIdHostPhase = 4;
+        }
+    }
+}
+
+void SmokeWorld_TickSoftSyncBldIdentity(SmokeWorldScenarios* s, bool isHost,
+                                        unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !s_worldExeBase || startTick == 0ULL) return;
+    if (isHost) {
+        TickHostSoftSyncBldIdentity(s, startTick, tick);
+        return;
+    }
+
+    if (s->softBldIdPhase >= 3 || tick < startTick) return;
+    if (s->softBldIdPhase == 0) {
+        s->softBldIdMinProg = 1.0f;
+        const int snapped = CaptureCompletedBldIdentitySnapshot(s);
+        if (snapped <= 0) {
+            s->softBldIdPhase = 3;
+            LogWorldAct(s->generation, tick, "SOFT_SYNC_BLD_IDENTITY", "CLIENT", "FAILED", "no_completed_blds");
+            return;
+        }
+        VehicleSoftSyncDiagStats stBefore = {};
+        VehicleSoftSync_GetDiagStats(&stBefore);
+        s->softBldIdBatchesBefore = stBefore.batchesApplied;
+        s->softBldIdSubmitTick = tick;
+        s->softBldIdPhase = 1;
+        return;
+    }
+
+    if (s->softBldIdPhase == 1) {
+        if (TryLatchClientNewTailSurvivePair(s)) {
+            s->softBldIdPhase = 2;
+            char det[112] = {};
+            _snprintf_s(det, sizeof(det), _TRUNCATE, "snapped=%d,vecBlds=%d,surviveIdx=%d",
+                        s->softBldIdSnapCount, s->softBldIdInitialVecCount, s->softBldIdSurviveIdxBefore);
+            LogWorldAct(s->generation, tick, "SOFT_SYNC_BLD_IDENTITY", "CLIENT", "SUBMITTED", det);
+            return;
+        }
+        if (tick >= s->softBldIdSubmitTick + 22ULL) {
+            s->softBldIdPhase = 3;
+            LogWorldAct(s->generation, tick, "SOFT_SYNC_BLD_IDENTITY", "CLIENT", "FAILED", "tail_pair_place_timeout");
+        }
+        return;
+    }
+
+    if (s->softBldIdPhase == 2) {
+        VehicleSoftSyncDiagStats stNow = {};
+        VehicleSoftSync_GetDiagStats(&stNow);
+        const int surviving = AuditCompletedBldIdentityProgress(s, stNow.batchesApplied);
+        const unsigned long long postShiftBatches =
+            (s->softBldIdSawIndexShift && stNow.batchesApplied >= s->softBldIdBatchesAtShift)
+                ? (stNow.batchesApplied - s->softBldIdBatchesAtShift) : 0ULL;
+        const bool ready = s->softBldIdSawIndexShift && (postShiftBatches >= 1ULL) && s->softBldIdSawCoexist;
+        if (!ready && tick < s->softBldIdSubmitTick + 36ULL) return;
+
+        s->softBldIdPhase = 3;
+        const bool ok = !s->softBldIdDropped && (surviving > 0) &&
+                        s->softBldIdSawIndexShift && (postShiftBatches >= 1ULL) && s->softBldIdSawCoexist;
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_SOFTSYNC_BLD_ID] snapped=%d surviving=%d idx=%d->%d shifted=%d minProg=%.4f dropped=%d coexist=%d postShiftBatches=+%llu",
+                       s->softBldIdSnapCount, surviving,
+                       s->softBldIdSurviveIdxBefore, s->softBldIdSurviveIdxAfter,
+                       s->softBldIdSawIndexShift ? 1 : 0, static_cast<double>(s->softBldIdMinProg),
+                       s->softBldIdDropped ? 1 : 0, s->softBldIdSawCoexist ? 1 : 0, postShiftBatches);
+        char det[160] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "idx=%d->%d,snapped=%d,surviving=%d,minProg=%.4f,dropped=%d,coexist=%d,batches=+%llu",
+                    s->softBldIdSurviveIdxBefore, s->softBldIdSurviveIdxAfter,
+                    s->softBldIdSnapCount, surviving, static_cast<double>(s->softBldIdMinProg),
+                    s->softBldIdDropped ? 1 : 0, s->softBldIdSawCoexist ? 1 : 0, postShiftBatches);
+        LogWorldAct(s->generation, tick, "SOFT_SYNC_BLD_IDENTITY", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+    }
 }

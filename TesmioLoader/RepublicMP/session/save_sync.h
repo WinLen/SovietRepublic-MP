@@ -115,7 +115,8 @@ struct SessionWelcomeV74 {
     double   stateUsd[2];            // 16B (80..95)
     uint64_t hostSteamId;            // 8B (96..103)
     char     hostPlayerName[48];     // 48B (104..151)
-    char     rejectReason[96];       // 96B (152..247)
+    char     rejectReason[95];       // 95B (152..246)
+    uint8_t  speedControlMode;       // CoopSpeedControlMode 0..3 (247)
     uint64_t hotJoinTick;            // 8B (248..255) - T_join when hot-joining, else 0
 };
 #pragma pack(pop)

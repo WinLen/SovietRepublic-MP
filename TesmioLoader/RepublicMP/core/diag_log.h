@@ -27,6 +27,9 @@ bool DiagLog_FlushCrashSafe(void);
 // Writes an idempotent "=== RepublicMP Diagnostics Shutting Down ===" marker (unless a fatal crash was logged) and flushes crash-safely.
 void DiagLog_WriteCleanShutdownMarker(void);
 void DiagLog_BeginProcessShutdown(void);
+bool DiagLog_TryClaimPreExitTeardown(volatile LONG* gate);
+bool DiagLog_IsLoaderLockHeldByCurrentThread(void);
+void DiagLog_OnProcessDetach(bool dynamicUnload);
 bool DiagLog_IsProcessShuttingDown(void);
 bool DiagLog_IsAddressInSelfModule(const void* addr);
 bool DiagLog_ShouldIgnoreShutdownException(bool shuttingDown, bool inSelfModule);

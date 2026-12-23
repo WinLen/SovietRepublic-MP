@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <atomic>
 #include <string>
+#include "../session/two_states.h"
 
 enum MpLang {
     MP_LANG_RU = 0,
@@ -159,20 +160,119 @@ inline const wchar_t* Lang_CopySteamCodeLabelW()
     return TrW(L"Скопировать код Steam", L"Copy Steam Code");
 }
 
-inline const char* Lang_HostOnlySpeedBadge()
+inline constexpr size_t kLangSpeedMenuMaxChars = 21;
+
+inline constexpr wchar_t kSpeedMenuLabelRu0[] = L"Скорость: Только Хост";
+inline constexpr wchar_t kSpeedMenuLabelRu1[] = L"Скорость: +Пауза";
+inline constexpr wchar_t kSpeedMenuLabelRu2[] = L"Скорость: Пауза+1x/2x";
+inline constexpr wchar_t kSpeedMenuLabelRu3[] = L"Скорость: Равноправие";
+
+inline constexpr wchar_t kSpeedMenuLabelEn0[] = L"Speed: Host Only";
+inline constexpr wchar_t kSpeedMenuLabelEn1[] = L"Speed: +Client Pause";
+inline constexpr wchar_t kSpeedMenuLabelEn2[] = L"Speed: Pause + 1x/2x";
+inline constexpr wchar_t kSpeedMenuLabelEn3[] = L"Speed: Full Equality";
+
+static_assert((sizeof(kSpeedMenuLabelRu0) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "RU speed menu label 0 must be <= 21 chars");
+static_assert((sizeof(kSpeedMenuLabelRu1) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "RU speed menu label 1 must be <= 21 chars");
+static_assert((sizeof(kSpeedMenuLabelRu2) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "RU speed menu label 2 must be <= 21 chars");
+static_assert((sizeof(kSpeedMenuLabelRu3) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "RU speed menu label 3 must be <= 21 chars");
+static_assert((sizeof(kSpeedMenuLabelEn0) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "EN speed menu label 0 must be <= 21 chars");
+static_assert((sizeof(kSpeedMenuLabelEn1) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "EN speed menu label 1 must be <= 21 chars");
+static_assert((sizeof(kSpeedMenuLabelEn2) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "EN speed menu label 2 must be <= 21 chars");
+static_assert((sizeof(kSpeedMenuLabelEn3) / sizeof(wchar_t)) - 1 <= kLangSpeedMenuMaxChars,
+              "EN speed menu label 3 must be <= 21 chars");
+
+struct LangSpeedControlEntry {
+    const wchar_t* menuW[2];
+    const char*    lobbyBtn[2];
+    const char*    tooltip[2];
+    const char*    toast[2];
+};
+
+inline constexpr LangSpeedControlEntry kLangSpeedControlTable[4] = {
+    {
+        { kSpeedMenuLabelRu0, kSpeedMenuLabelEn0 },
+        { "Скор./Пауза: Только Хост", "Speed/Pause: Host Only" },
+        { "Режим 1/4 — Только Хост: паузой и скоростью симуляции (1x/2x/>>>) управляет только Хост.\n"
+          "Меню Esc у клиентов никогда не ставит сервер на паузу.\n"
+          "Доступные режимы: Только Хост -> Пауза клиентам -> Пауза и 1x/2x -> Полное равноправие.",
+          "Mode 1/4 — Host Only: only the Host controls pause and simulation speed (1x/2x/>>>).\n"
+          "Opening Esc on clients never pauses the server.\n"
+          "Modes: Host Only -> Client Pause -> Pause & 1x/2x -> Full Equality." },
+        { "Права скорости/паузы: Только Хост (клиенты не меняют паузу и скорость; Esc не ставит сервер на паузу)",
+          "Speed/Pause policy: Host Only (clients cannot change pause or speed; Esc never pauses server)" },
+    },
+    {
+        { kSpeedMenuLabelRu1, kSpeedMenuLabelEn1 },
+        { "Скор./Пауза: Пауза клиентам", "Speed/Pause: Client Pause" },
+        { "Режим 2/4 — Пауза клиентам: клиенты могут ставить и снимать паузу (Space / [||]),\n"
+          "но скорость (1x/2x и ускорение >>>) меняет только Хост.\n"
+          "Меню Esc у клиентов никогда не ставит сервер на паузу.",
+          "Mode 2/4 — Client Pause: clients can pause and unpause (Space / [||]),\n"
+          "while simulation speed (1x/2x and >>> fast-forward) stays Host-only.\n"
+          "Opening Esc on clients never pauses the server." },
+        { "Права скорости/паузы: Пауза клиентам (клиентам доступна пауза; скорость 1x/2x и >>> — только Хост)",
+          "Speed/Pause policy: Client Pause (clients can pause/unpause; 1x/2x & >>> speed stay Host-only)" },
+    },
+    {
+        { kSpeedMenuLabelRu2, kSpeedMenuLabelEn2 },
+        { "Скор./Пауза: Пауза и 1x/2x", "Speed/Pause: Pause & 1x/2x" },
+        { "Режим 3/4 — Пауза и 1x/2x: клиенты могут управлять паузой и обычной скоростью (1x/2x),\n"
+          "а гиперскорость (>>>) доступна только Хосту.\n"
+          "Меню Esc у клиентов никогда не ставит сервер на паузу.",
+          "Mode 3/4 — Pause & 1x/2x: clients can toggle pause and normal speeds (1x/2x),\n"
+          "while hyper-speed boost (>>>) stays Host-only.\n"
+          "Opening Esc on clients never pauses the server." },
+        { "Права скорости/паузы: Пауза и 1x/2x (клиентам доступны пауза и 1x/2x; гиперскорость >>> — только Хост)",
+          "Speed/Pause policy: Pause & 1x/2x (clients can pause and set 1x/2x; >>> boost stays Host-only)" },
+    },
+    {
+        { kSpeedMenuLabelRu3, kSpeedMenuLabelEn3 },
+        { "Скор./Пауза: Полное равноправие", "Speed/Pause: Full Equality" },
+        { "Режим 4/4 — Полное равноправие: все игроки наравне с Хостом управляют паузой,\n"
+          "обычной скоростью (1x/2x) и гиперскоростью (>>>).\n"
+          "Меню Esc у клиентов никогда не ставит сервер на паузу.",
+          "Mode 4/4 — Full Equality: all players share full control over pause,\n"
+          "normal speeds (1x/2x), and hyper-speed boost (>>>).\n"
+          "Opening Esc on clients never pauses the server." },
+        { "Права скорости/паузы: Полное равноправие (все игроки управляют паузой, 1x/2x и гиперскоростью >>>)",
+          "Speed/Pause policy: Full Equality (all players control pause, 1x/2x, and >>> hyper-speed)" },
+    },
+};
+
+inline const wchar_t* Lang_SpeedControlMenuLabelWForLang(int mode, bool isEnglish)
 {
-    return Tr("Пауза/Скор.: Только Хост", "Pause/Speed: Host Only");
+    return kLangSpeedControlTable[ClampCoopSpeedControlMode(mode)].menuW[isEnglish ? 1 : 0];
 }
 
-inline const wchar_t* Lang_HostOnlySpeedBadgeW()
+inline const wchar_t* Lang_SpeedControlMenuLabelW(int mode)
 {
-    return TrW(L"Пауза/Скор.: Только Хост", L"Pause/Speed: Host Only");
+    return Lang_SpeedControlMenuLabelWForLang(mode, Lang_Get() == MP_LANG_EN);
 }
 
-inline const char* Lang_HostOnlySpeedTooltip()
+inline const char* Lang_SpeedControlLobbyBtn(int mode)
 {
-    return Tr("В режиме «1 государство» паузой и скоростью симуляции управляет только Хост (Esc у клиентов не ставит сервер на паузу).",
-              "In One-State mode, only the Host controls pause and simulation speed (opening Esc on clients never pauses the server).");
+    const int langIdx = (Lang_Get() == MP_LANG_EN) ? 1 : 0;
+    return kLangSpeedControlTable[ClampCoopSpeedControlMode(mode)].lobbyBtn[langIdx];
+}
+
+inline const char* Lang_SpeedControlTooltip(int mode)
+{
+    const int langIdx = (Lang_Get() == MP_LANG_EN) ? 1 : 0;
+    return kLangSpeedControlTable[ClampCoopSpeedControlMode(mode)].tooltip[langIdx];
+}
+
+inline const char* Lang_SpeedControlToast(int mode)
+{
+    const int langIdx = (Lang_Get() == MP_LANG_EN) ? 1 : 0;
+    return kLangSpeedControlTable[ClampCoopSpeedControlMode(mode)].toast[langIdx];
 }
 
 inline const char* Lang_HotJoinToggleLabel(bool enabled)

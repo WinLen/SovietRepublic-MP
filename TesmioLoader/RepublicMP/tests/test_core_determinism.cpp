@@ -4,6 +4,8 @@
 #include "test_harness.h"
 #include "../core/c3d_guards.h"
 #include "../core/plugin_conflict.h"
+#include "../game/imgui_hook.h"
+#include "../transport/lan_discovery.h"
 #include "../session/smoke_chaos_poison.h"
 #include "../session/smoke_world_probe.h"
 #include "../session/weather.h"
@@ -1673,7 +1675,7 @@ static bool SubTest_M9_4_VehicleSoftSyncRemediation()
     // Feature 38: Fuel, speed, 4-class passengers, machinery on construction sites, cargo mismatch resilience
     TEST_CHECK(VEH_FUEL_OFFSET == 0x5F0u);
     TEST_CHECK(VEH_SPEED_OFFSET == 0xD44u);
-    TEST_CHECK(sizeof(VehicleSoftSyncEntry_M4) == 148);
+    TEST_CHECK(sizeof(VehicleSoftSyncEntry_M4) == 156);
 
     ResetMockWorldMemory();
     VehicleSoftSync_Reset();
@@ -1740,6 +1742,7 @@ static bool SubTest_M9_4_VehicleSoftSyncRemediation()
 
     // Machinery on construction site resolution
     std::vector<BYTE> conBld(BUILDING_STRUCT_BYTES, 0);
+    InitMockSoftSyncBuildingIdentity(conBld.data(), 900);
     *(float*)(conBld.data() + BLD_PROGRESS_OFFSET) = 0.40f;
     std::vector<BYTE> excavator(VEHICLE_STRUCT_BYTES, 0);
     *(BYTE**)(excavator.data() + VEH_STOPPED_BLD_OFFSET) = conBld.data();
@@ -2538,7 +2541,7 @@ static bool SubTest_M9_4_Challenger1_MachineryAndTransitSmoothing()
 
     // Construction building
     std::vector<BYTE> conBld(BUILDING_STRUCT_BYTES, 0);
-    *(int*)conBld.data() = 901;
+    InitMockSoftSyncBuildingIdentity(conBld.data(), 901);
     *(float*)(conBld.data() + BLD_PROGRESS_OFFSET) = 0.45f; // Unfinished construction!
 
     std::vector<BYTE> crane(VEHICLE_STRUCT_BYTES, 0);
@@ -11423,7 +11426,59 @@ bool Test_V1833_ShutdownPresentAndVehBypass()
     std::string diagText(reinterpret_cast<const char*>(tailBytes.data()), tailBytes.size());
     TEST_CHECK(diagText.find("=== RepublicMP Diagnostics Shutting Down ===") != std::string::npos);
 
+    // 4) M-A1: ImGuiHook_RunExitTeardownForTest InitOnceExecuteOnce one-shot, Loader-Lock fast bailout,
+    //    DiagLog_OnProcessDetach(true) UEF chain preservation, and LanDiscovery thread teardown safety
+    volatile LONG teardownGate = 0;
+    TEST_CHECK(!DiagLog_TryClaimPreExitTeardown(nullptr));
+    TEST_CHECK(DiagLog_TryClaimPreExitTeardown(&teardownGate));
+    TEST_CHECK(!DiagLog_TryClaimPreExitTeardown(&teardownGate));
+
+    DiagLog_ResetCrashStateForTest();
     DiagLog_ResetCrashHandlersForTest();
+    ImGuiHook_ResetExitTeardownForTest();
+    TEST_CHECK(!DiagLog_IsProcessShuttingDown());
+    TEST_CHECK(!DiagLog_IsLoaderLockHeldByCurrentThread());
+
+    bool exec1 = false;
+    bool exec2 = true;
+    TEST_CHECK(ImGuiHook_RunExitTeardownForTest("crt_exit", &exec1));
+    TEST_CHECK(exec1 && DiagLog_IsProcessShuttingDown());
+    TEST_CHECK(ImGuiHook_RunExitTeardownForTest("WM_DESTROY", &exec2));
+    TEST_CHECK(!exec2 && DiagLog_IsProcessShuttingDown());
+
+    // Under simulated LdrShutdownProcess (g_inProcessDetach == 1), Loader-Lock guard fast-bails without running once-body
+    DiagLog_ResetCrashStateForTest();
+    ImGuiHook_ResetExitTeardownForTest();
+    TEST_CHECK(!DiagLog_IsLoaderLockHeldByCurrentThread());
+    DiagLog_OnProcessDetach(false);
+    TEST_CHECK(DiagLog_IsProcessShuttingDown());
+    TEST_CHECK(DiagLog_IsLoaderLockHeldByCurrentThread());
+    bool execLocked = true;
+    TEST_CHECK(!ImGuiHook_RunExitTeardownForTest("under_loader_lock", &execLocked));
+    TEST_CHECK(!execLocked);
+
+    // DiagLog_OnProcessDetach(true) clears g_inProcessDetach and preserves any later-chained UEF
+    static auto DummyChainedUef = +[](PEXCEPTION_POINTERS) -> LONG { return EXCEPTION_CONTINUE_SEARCH; };
+    LPTOP_LEVEL_EXCEPTION_FILTER savedSysUef = SetUnhandledExceptionFilter(DummyChainedUef);
+    DiagLog_OnProcessDetach(true);
+    TEST_CHECK(!DiagLog_IsLoaderLockHeldByCurrentThread());
+    LPTOP_LEVEL_EXCEPTION_FILTER afterDetachUef = SetUnhandledExceptionFilter(savedSysUef);
+    TEST_CHECK(afterDetachUef == DummyChainedUef);
+
+    // LanDiscovery clean scan start/stop cycle via StopManagedThread (no deadlock on concurrent worker stop)
+    LanDiscovery_SetLoopbackOnlyForTest(true);
+    LanDiscovery_Init();
+    LanDiscovery_StartScan();
+    std::thread concurrentStopper([]() { LanDiscovery_StopScan(); });
+    concurrentStopper.join();
+    LanDiscovery_Shutdown();
+    LanDiscovery_Init();
+
+    DiagLog_ResetCrashStateForTest();
+    DiagLog_ResetCrashHandlersForTest();
+    ImGuiHook_ResetExitTeardownForTest();
+    TEST_CHECK(!DiagLog_IsProcessShuttingDown());
+    TEST_CHECK(!DiagLog_IsLoaderLockHeldByCurrentThread());
     std::filesystem::remove_all(root, ec);
     return true;
 }

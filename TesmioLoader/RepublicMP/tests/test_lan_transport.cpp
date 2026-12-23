@@ -12,6 +12,7 @@
 #include "../transport/steam_gns_abi.h"
 #include "../lockstep/lockstep_net.h"
 #include "../session/coop_plugin_sync.h"
+#include "../ui/native_menu.h"
 #include "../third_party/miniz/miniz.h"
 #include <deque>
 #include <limits>
@@ -4358,15 +4359,15 @@ static bool SubTest_Perf_LsMessageSsoBatchDrainAndControlInterleave()
 
 #pragma pack(push, 1)
     struct WireGrant { unsigned long long tick; int speed; };
-    struct WireState { int paused; int speed; };
+    struct WireState { int paused; int speed; uint8_t speedControlMode; };
 #pragma pack(pop)
 
     for (unsigned long long t = 1ULL; t <= 5ULL; ++t) {
         const WireGrant g = { t, 2 };
-        LockstepNet_EnqueueInboxForTest(1u /* LS_GRANT */, &g, sizeof(g));
+        LockstepNet_EnqueueInboxForTest(LS_GRANT, &g, sizeof(g));
     }
-    const WireState stMsg = { 1, 3 };
-    LockstepNet_EnqueueInboxForTest(9u /* LS_STATE */, &stMsg, sizeof(stMsg));
+    const WireState stMsg = { 1, 3, 0u };
+    LockstepNet_EnqueueInboxForTest(LS_STATE, &stMsg, sizeof(stMsg));
 
     LockstepNet_Poll();
 
@@ -5643,6 +5644,303 @@ bool VerifySubTestB_CommandsMode0AndPluginHostOnly()
 //            HostRemovePeer, and Explicit LS_PAUSE(wantPaused=1) Idempotency
 // ---------------------------------------------------------------------------
 
+static bool PollHostUntilAcked(uint64_t expectedTick)
+{
+    LockstepNet_Grant(expectedTick, 1);
+    for (int i = 0; i < 40; ++i) {
+        LockstepNet_Poll();
+        if (LockstepNet_Flow().behind == 0ULL) return true;
+        Sleep(5);
+    }
+    return LockstepNet_Flow().behind == 0ULL;
+}
+
+static bool VerifyAllFourSpeedControlModesOnHostPoll()
+{
+    LockstepNet_Close();
+    LockstepNet_HostInitSession();
+
+    ScopedWinSocket cli;
+    SOCKET srv = INVALID_SOCKET;
+    TEST_CHECK(OpenLoopbackTcpPair(&srv, &cli.s));
+    TEST_CHECK(LockstepNet_HostAddPeer(2, static_cast<uintptr_t>(srv), 0ULL, "SpeedModePeer", 1u));
+
+    const uint8_t pauseOn  = 1u;
+    const uint8_t pauseOff = 0u;
+    const int32_t speed1   = 1;
+    const int32_t speed2   = 2;
+    const int32_t boostOn  = 11;
+    uint64_t ackTick       = 1ULL;
+    bool wantPaused        = false;
+
+    // Mode 0 (HOST_ONLY): ignores LS_PAUSE (0B & 1B), LS_SPEED(2), LS_SPEED(11)
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+    TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_HOST_ONLY);
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsPause, nullptr, 0u));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsPause, &pauseOn, sizeof(pauseOn)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &speed2, sizeof(speed2)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &boostOn, sizeof(boostOn)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsAck, &ackTick, sizeof(ackTick)));
+    TEST_CHECK(PollHostUntilAcked(ackTick++));
+    TEST_CHECK(LockstepNet_TakePauseToggles() == 0);
+    TEST_CHECK(!LockstepNet_TakePauseRequest(&wantPaused));
+    TEST_CHECK(LockstepNet_TakeSpeedRequest() == 0);
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 0);
+
+    // Mode 1 (CLIENT_PAUSE): accepts LS_PAUSE(1) & LS_PAUSE(0), ignores LS_SPEED(2) & LS_SPEED(11)
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_CLIENT_PAUSE);
+    TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_CLIENT_PAUSE);
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsPause, &pauseOn, sizeof(pauseOn)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &speed2, sizeof(speed2)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &boostOn, sizeof(boostOn)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsAck, &ackTick, sizeof(ackTick)));
+    TEST_CHECK(PollHostUntilAcked(ackTick++));
+    TEST_CHECK(LockstepNet_TakePauseRequest(&wantPaused) && wantPaused);
+    TEST_CHECK(LockstepNet_TakeSpeedRequest() == 0);
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 0);
+
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsPause, &pauseOff, sizeof(pauseOff)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsAck, &ackTick, sizeof(ackTick)));
+    TEST_CHECK(PollHostUntilAcked(ackTick++));
+    TEST_CHECK(LockstepNet_TakePauseRequest(&wantPaused) && !wantPaused);
+
+    // Mode 2 (CLIENT_NORMAL): accepts LS_PAUSE, LS_SPEED(1), LS_SPEED(2); ignores LS_SPEED(11)
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_CLIENT_NORMAL);
+    TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_CLIENT_NORMAL);
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsPause, &pauseOn, sizeof(pauseOn)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &speed1, sizeof(speed1)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsAck, &ackTick, sizeof(ackTick)));
+    TEST_CHECK(PollHostUntilAcked(ackTick++));
+    TEST_CHECK(LockstepNet_TakePauseRequest(&wantPaused) && wantPaused);
+    TEST_CHECK(LockstepNet_TakeSpeedRequest() == 1);
+
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &speed2, sizeof(speed2)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &boostOn, sizeof(boostOn)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsAck, &ackTick, sizeof(ackTick)));
+    TEST_CHECK(PollHostUntilAcked(ackTick++));
+    TEST_CHECK(LockstepNet_TakeSpeedRequest() == 2);
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 0);
+
+    // Mode 3 (FULL_EQUAL): accepts LS_PAUSE, LS_SPEED(1..2), and LS_SPEED(11); downgrade 3->2 clears boost
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_FULL_EQUAL);
+    TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_FULL_EQUAL);
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsPause, &pauseOff, sizeof(pauseOff)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &speed2, sizeof(speed2)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsSpeed, &boostOn, sizeof(boostOn)));
+    TEST_CHECK(SendS10Frame(cli.s, kS10LsAck, &ackTick, sizeof(ackTick)));
+    TEST_CHECK(PollHostUntilAcked(ackTick++));
+    TEST_CHECK(LockstepNet_TakePauseRequest(&wantPaused) && !wantPaused);
+    TEST_CHECK(LockstepNet_TakeSpeedRequest() == 2);
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 1);
+
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_CLIENT_NORMAL);
+    TEST_CHECK(LockstepNet_MaxRemoteBoost() == 0);
+
+    LockstepNet_Close();
+    return true;
+}
+
+static bool VerifyLiveLsStateSpeedModeAndNativeMenuLabels()
+{
+    // 1. Live LS_STATE speedControlMode propagation Host -> Client & TakeClientSpeedPolicyChanged
+    LockstepNet_Close();
+    ScopedWinSocket rawHostSide;
+    SOCKET cliSock = INVALID_SOCKET;
+    TEST_CHECK(OpenLoopbackTcpPair(&rawHostSide.s, &cliSock));
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+    TEST_CHECK(LockstepNet_ClientAdoptHost(2, static_cast<uintptr_t>(cliSock), 0ULL, nullptr));
+
+    int changedMode = -1;
+    (void)LockstepNet_TakeClientSpeedPolicyChanged(&changedMode);
+
+    static constexpr unsigned kLsStateType = LS_STATE;
+#pragma pack(push, 1)
+    struct WireLsState9 {
+        int32_t paused;
+        int32_t speed;
+        uint8_t speedControlMode;
+    };
+#pragma pack(pop)
+    static_assert(sizeof(WireLsState9) == 9u, "WireLsState9 must be 9B");
+
+    for (int mode = 1; mode <= 3; ++mode) {
+        WireLsState9 st = { (mode == 2) ? 1 : 0, (mode == 3) ? 2 : 1, static_cast<uint8_t>(mode) };
+        TEST_CHECK(SendS10Frame(rawHostSide.s, kLsStateType, &st, sizeof(st)));
+        for (int w = 0; w < 40; ++w) {
+            LockstepNet_Poll();
+            if (LockstepNet_GetSpeedControlMode() == mode) break;
+            Sleep(5);
+        }
+        TEST_CHECK(LockstepNet_GetSpeedControlMode() == mode);
+        changedMode = -1;
+        TEST_CHECK(LockstepNet_TakeClientSpeedPolicyChanged(&changedMode));
+        TEST_CHECK(changedMode == mode);
+        TEST_CHECK(!LockstepNet_TakeClientSpeedPolicyChanged(&changedMode));
+        bool hPaused = false;
+        int hSpeed = 0;
+        TEST_CHECK(LockstepNet_HostState(&hPaused, &hSpeed));
+        TEST_CHECK(hPaused == (st.paused != 0) && hSpeed == st.speed);
+    }
+    LockstepNet_Close();
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+
+    // 2. NativeMenu_FormatSpeedControlSettingLabel across mode 0..3 x {false, true}
+    for (int langIdx = 0; langIdx < 2; ++langIdx) {
+        const bool isEn = (langIdx == 1);
+        wchar_t labels[4][64] = {};
+        for (int mode = 0; mode < 4; ++mode) {
+            NativeMenu_FormatSpeedControlSettingLabel(mode, isEn, labels[mode], 64);
+            const size_t len = wcslen(labels[mode]);
+            TEST_CHECK(len >= 1u && len <= 21u);
+            for (int prev = 0; prev < mode; ++prev) {
+                TEST_CHECK(wcscmp(labels[mode], labels[prev]) != 0);
+            }
+        }
+    }
+
+    // 3. M-S6: LockstepNet_GetPeerAdmissionGen() advances monotonically on each PEER_ACTIVE admission
+    //    (including hot-join / reconnect re-admission) and stays unchanged while ActivePeerCount() == 0
+    {
+        LockstepNet_Close();
+        LockstepNet_HostInitSession();
+        const uint32_t gen0 = LockstepNet_GetPeerAdmissionGen();
+        TEST_CHECK(LockstepNet_ActivePeerCount() == 0);
+        LockstepNet_SetSpeedControlMode(COOP_SPEED_FULL_EQUAL);
+        TEST_CHECK(LockstepNet_GetPeerAdmissionGen() == gen0);
+
+        ScopedWinSocket c1, c2, c3;
+        SOCKET s1 = INVALID_SOCKET, s2 = INVALID_SOCKET, s3 = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&s1, &c1.s));
+        TEST_CHECK(OpenLoopbackTcpPair(&s2, &c2.s));
+        TEST_CHECK(OpenLoopbackTcpPair(&s3, &c3.s));
+
+        TEST_CHECK(LockstepNet_HostAddPeer(2, static_cast<uintptr_t>(s1), 0ULL, "Peer2", 1u));
+        const uint32_t gen1 = LockstepNet_GetPeerAdmissionGen();
+        TEST_CHECK(LockstepNet_ActivePeerCount() == 1 && gen1 == gen0 + 1u);
+
+        TEST_CHECK(LockstepNet_HostAddPeer(3, static_cast<uintptr_t>(s2), 0ULL, "Peer3", 2u));
+        const uint32_t gen2 = LockstepNet_GetPeerAdmissionGen();
+        TEST_CHECK(LockstepNet_ActivePeerCount() == 2 && gen2 == gen1 + 1u);
+
+        LockstepNet_HostRemovePeer(3, "drop_test", false);
+        TEST_CHECK(LockstepNet_ActivePeerCount() == 1);
+        TEST_CHECK(LockstepNet_HostAddPeer(3, static_cast<uintptr_t>(s3), 12ULL, "Peer3Rejoin", 2u));
+        const uint32_t gen3 = LockstepNet_GetPeerAdmissionGen();
+        TEST_CHECK(LockstepNet_ActivePeerCount() == 2 && gen3 == gen2 + 1u);
+        LockstepNet_Close();
+    }
+
+    // 4. M-S6: Determinism_TestClientSpeedInputFrame unconditional RestoreClientSpeedTimer on ALLOWED
+    //    pause/speed inputs (CLIENT_PAUSE & FULL_EQUAL), single-writer HandleClientBoostInAdmission
+    //    LS_SPEED(11/10), Smoke action real-pipeline routing, and Client Esc isolation
+    {
+        struct ClientDetFrameCleanup {
+            ~ClientDetFrameCleanup()
+            {
+                Determinism_EndSession();
+                Determinism_SetSessionRunningForTest(false);
+                Determinism_SetActiveForTest(false);
+                Determinism_ResetSessionTelemetry();
+                LockstepNet_Close();
+                LockstepNet_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+            }
+        } detClean;
+
+        Determinism_EndSession();
+        Determinism_SetSessionRunningForTest(false);
+        Determinism_SetActiveForTest(false);
+        Determinism_ResetSessionTelemetry();
+        LockstepNet_Close();
+
+        ScopedWinSocket hostSide;
+        SOCKET cliAdopted = INVALID_SOCKET;
+        TEST_CHECK(OpenLoopbackTcpPair(&hostSide.s, &cliAdopted));
+        TEST_CHECK(LockstepNet_ClientAdoptHost(2, static_cast<uintptr_t>(cliAdopted), 0ULL, nullptr));
+
+#pragma pack(push, 1)
+        struct WireGrant12 { uint64_t tick; int32_t speed; };
+#pragma pack(pop)
+        auto sendGrantAndPoll = [&](uint64_t tick, int32_t spd) -> bool {
+            const WireGrant12 gr = { tick, spd };
+            if (!SendS10Frame(hostSide.s, LS_GRANT, &gr, sizeof(gr))) return false;
+            for (int w = 0; w < 40; ++w) {
+                LockstepNet_Poll();
+                if (LockstepNet_GrantBacklog(tick) > 0) return true;
+                Sleep(5);
+            }
+            return LockstepNet_GrantBacklog(tick) > 0;
+        };
+        auto drainClientFrames = [&](bool* outSawPause, uint8_t* outPauseVal,
+                                     bool* outSawSpeed2, bool* outSawBoost11, bool* outSawBoost10) {
+            if (outSawPause) *outSawPause = false;
+            if (outSawSpeed2) *outSawSpeed2 = false;
+            if (outSawBoost11) *outSawBoost11 = false;
+            if (outSawBoost10) *outSawBoost10 = false;
+            const ULONGLONG deadline = GetTickCount64() + 180ULL;
+            while (GetTickCount64() < deadline) {
+                if (NetworkPollReadableBytes(hostSide.s, 15u, 8u) <= 0) break;
+                uint32_t hdr[2] = {};
+                if (!NetworkRecvExact(hostSide.s, hdr, sizeof(hdr))) break;
+                std::vector<uint8_t> body(hdr[1], 0u);
+                if (hdr[1] > 0u && !NetworkRecvExact(hostSide.s, body.data(), hdr[1])) break;
+                if (hdr[0] == LS_PAUSE && hdr[1] == 1u) {
+                    if (outSawPause) *outSawPause = true;
+                    if (outPauseVal) *outPauseVal = body[0];
+                } else if (hdr[0] == LS_SPEED && hdr[1] == sizeof(int32_t)) {
+                    int32_t v = 0;
+                    memcpy(&v, body.data(), sizeof(v));
+                    if (v == 2 && outSawSpeed2) *outSawSpeed2 = true;
+                    if (v == 11 && outSawBoost11) *outSawBoost11 = true;
+                    if (v == 10 && outSawBoost10) *outSawBoost10 = true;
+                }
+            }
+        };
+
+        static constexpr uintptr_t kGameTimerRva = 0xA1EEF0u;
+        BYTE* timer = g_mockExeBuffer + kGameTimerRva;
+        Determinism_SetStepCountForTest(0ULL);
+
+        // 4a. Mode 1 (CLIENT_PAUSE): pause IS ALLOWED -> LS_PAUSE sent AND GAME_TIMER_RVA[0..12] restored (30.0f, 0)!
+        LockstepNet_SetSpeedControlMode(COOP_SPEED_CLIENT_PAUSE);
+        TEST_CHECK(sendGrantAndPoll(1ULL, 1));
+        Determinism_TestClientSpeedInputFrame(/*wantTogglePause=*/true, /*wantUiSpeed=*/-1, /*wantBoost=*/-1, /*escOpen=*/false);
+        TEST_CHECK(Determinism_StepCount() == 1ULL);
+        TEST_CHECK(fabsf(*reinterpret_cast<const float*>(timer) - DETERMINISM_FIXED_FPS) < 1e-4f);
+        TEST_CHECK(timer[12] == 0u);
+        bool sawPause = false, sawSpd2 = false, sawB11 = false, sawB10 = false;
+        uint8_t pauseByte = 0xFFu;
+        drainClientFrames(&sawPause, &pauseByte, &sawSpd2, &sawB11, &sawB10);
+        TEST_CHECK(sawPause && !sawSpd2 && !sawB11);
+
+        // 4b. Mode 3 (FULL_EQUAL): 2x + boost ARE ALLOWED -> LS_SPEED(11) & LS_SPEED(2) sent AND timer restored (30.0f, 0)!
+        LockstepNet_SetSpeedControlMode(COOP_SPEED_FULL_EQUAL);
+        TEST_CHECK(sendGrantAndPoll(2ULL, 1));
+        Determinism_TestClientSpeedInputFrame(/*wantTogglePause=*/false, /*wantUiSpeed=*/2, /*wantBoost=*/1, /*escOpen=*/false);
+        TEST_CHECK(Determinism_StepCount() == 2ULL);
+        TEST_CHECK(fabsf(*reinterpret_cast<const float*>(timer) - DETERMINISM_FIXED_FPS) < 1e-4f);
+        TEST_CHECK(timer[12] == 0u);
+        drainClientFrames(&sawPause, &pauseByte, &sawSpd2, &sawB11, &sawB10);
+        TEST_CHECK(sawSpd2 && sawB11 && !sawB10);
+
+        // 4c. Client Esc open (escOpen=true) + boost release (0): step STILL admits & LS_SPEED(10) sent!
+        TEST_CHECK(sendGrantAndPoll(3ULL, 1));
+        Determinism_TestClientSpeedInputFrame(false, -1, /*wantBoost=*/0, /*escOpen=*/true);
+        TEST_CHECK(Determinism_StepCount() == 3ULL);
+        TEST_CHECK(timer[13] == 1u);
+        drainClientFrames(&sawPause, &pauseByte, &sawSpd2, &sawB11, &sawB10);
+        TEST_CHECK(sawB10 && !sawB11);
+
+        // 4d. Determinism_ClientSubmitSpeedActionForSmoke routes through real TakeSpeedInput + HandleClientBoostInAdmission
+        TEST_CHECK(Determinism_ClientSubmitSpeedActionForSmoke(1, 2, 1));
+        TEST_CHECK(sendGrantAndPoll(4ULL, 1));
+        Determinism_TestClientSpeedInputFrame(false, -1, -1, false);
+        TEST_CHECK(Determinism_StepCount() == 4ULL);
+        drainClientFrames(&sawPause, &pauseByte, &sawSpd2, &sawB11, &sawB10);
+        TEST_CHECK(sawPause && pauseByte == 1u && sawSpd2 && sawB11);
+    }
+    return true;
+}
+
 bool SubTestC_HostOnlySpeedPauseAndBoostCleanup()
 {
     struct ScopedLockstepClose {
@@ -5715,6 +6013,9 @@ bool SubTestC_HostOnlySpeedPauseAndBoostCleanup()
     LockstepNet_HostRemovePeer(3, "disconnect", false);
     TEST_CHECK(LockstepNet_MaxRemoteBoost() == 0);
     TEST_CHECK(LockstepNet_ActivePeerCount() == 1);
+
+    if (!VerifyAllFourSpeedControlModesOnHostPoll()) return false;
+    if (!VerifyLiveLsStateSpeedModeAndNativeMenuLabels()) return false;
     return true;
 }
 

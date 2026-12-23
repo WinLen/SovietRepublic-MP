@@ -20,7 +20,13 @@ void ImGuiHook_NewFrameAndRender();
 // True when minimized in dual-testbed mode and PresentFrame should yield 10 ms outside DIAG_PERF_PRESENT_HOOK.
 bool ImGuiHook_ShouldThrottleMinimizedPresent();
 
+// Idempotent pre-Loader-Lock clean exit teardown and CRT/UCRT exit IAT hooks.
+void RepublicMP_BeginCleanExitTeardown(const char* trigger);
+void ImGuiHook_InstallExitProcessHooks();
+
 // Test helpers for unit tests in tests/test_main.cpp.
+bool ImGuiHook_RunExitTeardownForTest(const char* trigger, bool* outExecutedBody);
+void ImGuiHook_ResetExitTeardownForTest();
 void ImGuiHook_UpdateWindowTitleForTest(HWND hwnd);
 void ImGuiHook_ResetTitleTrackingForTest();
 bool ImGuiHook_ShouldFastExitOnDestroyDuringLoad(bool worldLoadPrepared, bool determinismLoading);

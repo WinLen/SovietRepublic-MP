@@ -160,6 +160,13 @@ bool BuildSync_IsApplyingRemote();
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg);
 bool BuildSync_ApplyDemolishCommand(const BuildSyncMsg& msg);
 
+// Deterministically drains WORLD+0x11CF0 (pending ground-levelling sites queue,
+// normally deferred to render frames at 0x3335EC and skipped while holding Shift
+// at 0x33361D) inside Lockstep command boundaries, bracketed by C3D_TERRAIN mask
+// open/close so Construction Offices (autoSearch=1) observe identical +0xE58/+0xE60
+// groundworks stages across all peers.
+void BuildSync_DrainPendingLevellingQueue(__int64 worldPtr);
+
 // Last building pointer acted on by ApplyOneRemoteDemolish / BuildSync_ApplyDemolishCommand
 // (0 if skipped, absent, or already removed). Used by lockstep/commands to drain
 // immediate building deletions at command boundaries even while paused.

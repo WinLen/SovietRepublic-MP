@@ -33,6 +33,12 @@ static bool SubTest_DlcTokenExtractionAndMasks()
 
     TEST_CHECK(!SaveSync_ExtractDlcToken("media_soviet/vehicles/bus.ini", dlcTok, sizeof(dlcTok)));
     TEST_CHECK(!SaveSync_ExtractDlcToken("workshop/123456/truck.ini", dlcTok, sizeof(dlcTok)));
+    TEST_CHECK(SaveSync_ExtractDlcToken("media_soviet/cwc/vehicles/25d49/script.ini", dlcTok, sizeof(dlcTok)));
+    TEST_CHECK(strcmp(dlcTok, "dlc3") == 0);
+    TEST_CHECK(SaveSync_ExtractDlcToken("cwc\\buildings\\early_house.ini", dlcTok, sizeof(dlcTok)));
+    TEST_CHECK(strcmp(dlcTok, "dlc3") == 0);
+    TEST_CHECK(!SaveSync_ExtractDlcToken("CWC_BusStation3", dlcTok, sizeof(dlcTok)));
+    TEST_CHECK(!SaveSync_ExtractDlcToken("media_soviet/workshop_wip/12345/CWC_BusStation3.ini", dlcTok, sizeof(dlcTok)));
     TEST_CHECK(!SaveSync_ExtractDlcToken(nullptr, dlcTok, sizeof(dlcTok)));
     TEST_CHECK(!SaveSync_ExtractDlcToken("", dlcTok, sizeof(dlcTok)));
 
@@ -1068,7 +1074,7 @@ bool Test_VehicleDlcFilter_ScriptName_DiagLog()
 static bool SubTest_StoppedTrainAndWagonEffectiveBld()
 {
     std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
-    *(int*)bld.data() = 64;
+    InitMockSoftSyncBuildingIdentity(bld.data(), 64);
 
     std::vector<BYTE> truck(VEHICLE_STRUCT_BYTES, 0);
     *(BYTE**)(truck.data() + VEH_CUR_BLD_OFFSET) = bld.data();
@@ -1141,7 +1147,7 @@ static bool SubTest_BuildingStorageAndWagonLoadingSoftSync()
 
     // 2. Setup Bld [64] steel_mill_v2 with 3 storage slots (0: empty on Host, 1: 120t coal on Host, 2: 10t steel on Host)
     std::vector<BYTE> bld64(BUILDING_STRUCT_BYTES, 0);
-    *(int*)bld64.data() = 64;
+    InitMockSoftSyncBuildingIdentity(bld64.data(), 64);
     *(float*)(bld64.data() + BLD_PROGRESS_OFFSET) = 1.0f;
     *(float*)(bld64.data() + BLD_PRODUCED_OFFSET) = 10.0f;
 
@@ -1229,6 +1235,174 @@ static bool SubTest_BuildingStorageAndWagonLoadingSoftSync()
     VehicleSoftSyncDiagStats vss = {};
     VehicleSoftSync_GetDiagStats(&vss);
     TEST_CHECK(vss.bldStorageUpdated >= 2);
+    TEST_CHECK(VehicleSoftSync_TestShiftedBldApply());
+
+    // 8. M-A2: Shifted parked vehicle currentBldPosX/Z snap vs demolishing/collapsing effBld skip,
+    //    RefreshBuildingBatchAtBoundary shifted index (1->0) + CONSTRUCTIONS->BUILDINGS promotion,
+    //    closed [0.9999f, 1.0f) deadband, <1.0f <-> 1.0f storage guard, and duplicate-match ambiguity skip.
+    {
+        ResetMockWorldMemory();
+        VehicleSoftSync_Reset();
+        BYTE* w = g_mockExeBuffer + WORLD_RVA;
+        std::vector<BYTE> resTab(WORLD_RESOURCE_STRIDE, 0);
+        char* coalName = reinterpret_cast<char*>(resTab.data());
+        strcpy_s(coalName, 32, "coal");
+        *(BYTE**)(w + WORLD_RESOURCES_OFFSET) = resTab.data();
+        *(BYTE**)(w + WORLD_RESOURCES_OFFSET + 8) = resTab.data() + resTab.size();
+
+        std::vector<BYTE> bGone(BUILDING_STRUCT_BYTES, 0);
+        std::vector<BYTE> bDepot(BUILDING_STRUCT_BYTES, 0);
+        std::vector<BYTE> bDecoy5(BUILDING_STRUCT_BYTES, 0);
+        std::vector<BYTE> conProm(BUILDING_STRUCT_BYTES, 0);
+        InitMockSoftSyncBuildingIdentity(bGone.data(), 0, 3, 100.0f, 100.0f);
+        InitMockSoftSyncBuildingIdentity(bDepot.data(), 5, 7, 420.0f, 640.0f);
+        InitMockSoftSyncBuildingIdentity(bDecoy5.data(), 5, 7, 920.0f, 940.0f);
+        InitMockSoftSyncBuildingIdentity(conProm.data(), 0, 11, 520.0f, 620.0f);
+        *(float*)(bGone.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+        *(float*)(bGone.data() + BLD_PRODUCED_OFFSET) = 3.0f;
+        *(float*)(bDepot.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+        *(float*)(bDepot.data() + BLD_PRODUCED_OFFSET) = 4.0f;
+        *(float*)(bDecoy5.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+        *(float*)(conProm.data() + BLD_PROGRESS_OFFSET) = 0.80f;
+
+        struct LocalEntry { const char* res; float amt; float pad; };
+        LocalEntry promEntry = { coalName, 33.0f, 0.0f };
+        std::vector<BYTE> promSlot(BLD_STORAGE_SLOT_SIZE, 0);
+        *(BYTE**)(promSlot.data() + 0x00) = reinterpret_cast<BYTE*>(&promEntry);
+        *(BYTE**)(promSlot.data() + 0x08) = reinterpret_cast<BYTE*>(&promEntry + 1);
+        *(BYTE**)(promSlot.data() + 0x10) = reinterpret_cast<BYTE*>(&promEntry + 1);
+        *(BYTE**)(conProm.data() + BLD_STORAGE_OFFSET) = promSlot.data();
+        *(BYTE**)(conProm.data() + BLD_STORAGE_OFFSET + 8) = promSlot.data() + BLD_STORAGE_SLOT_SIZE;
+
+        std::vector<BYTE> parkedTruck(VEHICLE_STRUCT_BYTES, 0);
+        *(unsigned*)(parkedTruck.data() + VEH_ID_OFFSET) = 701u;
+        *(BYTE**)(parkedTruck.data() + 0x4F0) = bDepot.data(); // VEH_CUR_BLD_OFFSET
+        *(float*)(parkedTruck.data() + VEH_FUEL_OFFSET) = 60.0f;
+        *(float*)(parkedTruck.data() + VEH_POS_OFFSET + 0) = 425.0f;
+        *(float*)(parkedTruck.data() + VEH_POS_OFFSET + 4) = 10.0f;
+        *(float*)(parkedTruck.data() + VEH_POS_OFFSET + 8) = 642.0f;
+        const unsigned kNodes[6] = { 0xD98, 0xE54, 0xF10, 0xFCC, 0x10B8, VEH_SIXTH_NODE_OFFSET };
+        for (unsigned noff : kNodes) {
+            *(float*)(parkedTruck.data() + noff + 0x80) = 425.0f;
+            *(float*)(parkedTruck.data() + noff + 0x84) = 10.0f;
+            *(float*)(parkedTruck.data() + noff + 0x88) = 642.0f;
+        }
+
+        std::vector<BYTE*> hostBldVec = { bGone.data(), bDepot.data() };
+        std::vector<BYTE*> hostConVec = { conProm.data() };
+        std::vector<BYTE*> hostVehVec = { parkedTruck.data() };
+        WriteMockVectorHeader(w + WORLD_BUILDINGS_OFFSET, hostBldVec);
+        WriteMockVectorHeader(w + WORLD_CONSTRUCTIONS_OFFSET, hostConVec);
+        WriteMockVectorHeader(w + WORLD_VEHICLES_OFFSET, hostVehVec);
+
+        std::vector<BYTE> pkt(65536u, 0);
+        size_t pktSz = 0;
+        TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSz, true));
+        TEST_CHECK(pktSz >= sizeof(unsigned) + sizeof(VehicleSoftSyncEntry_M4));
+        const auto* wireEnt = reinterpret_cast<const VehicleSoftSyncEntry_M4*>(pkt.data() + sizeof(unsigned));
+        TEST_CHECK(wireEnt->vehicleId == 701u && wireEnt->currentBldId == 5);
+        TEST_CHECK_NEAR(wireEnt->currentBldPosX, 420.0f, 1e-4f);
+        TEST_CHECK_NEAR(wireEnt->currentBldPosZ, 640.0f, 1e-4f);
+
+        // Before boundary refresh: bGone removed -> bDepot shifts 1->0 (*(int*)bDepot = 0 != 5),
+        // and conProm promoted from CONSTRUCTIONS -> BUILDINGS[1] at 0.99995f (< 1.0f deadband closed!)
+        *(int*)bDepot.data() = 0;
+        *(float*)(bDepot.data() + BLD_PRODUCED_OFFSET) = 19.5f;
+        *(int*)conProm.data() = 1;
+        *(float*)(conProm.data() + BLD_PROGRESS_OFFSET) = 0.99995f;
+        hostBldVec = { bDepot.data(), conProm.data() };
+        hostConVec.clear();
+        WriteMockVectorHeader(w + WORLD_BUILDINGS_OFFSET, hostBldVec);
+        WriteMockVectorHeader(w + WORLD_CONSTRUCTIONS_OFFSET, hostConVec);
+        VehicleSoftSync_RefreshCommandTreasury(pkt.data(), pktSz);
+
+        // Client: bDepot has shifted *(int*)bDepot == 4 (while bDecoy5 has id==5 at 920,940!),
+        // conProm is still in CONSTRUCTIONS[0] at 0.80f with 33t coal, and parked truck drifted +3.0m
+        *(int*)bDepot.data() = 4;
+        *(float*)(bDepot.data() + BLD_PRODUCED_OFFSET) = 2.0f;
+        *(float*)(conProm.data() + BLD_PROGRESS_OFFSET) = 0.80f;
+        promEntry.amt = 33.0f;
+        *(float*)(parkedTruck.data() + VEH_POS_OFFSET + 0) = 428.0f;
+        for (unsigned noff : kNodes) *(float*)(parkedTruck.data() + noff + 0x80) = 428.0f;
+
+        std::vector<BYTE*> cliBldVec = { bDepot.data(), bDecoy5.data() };
+        std::vector<BYTE*> cliConVec = { conProm.data() };
+        WriteMockVectorHeader(w + WORLD_BUILDINGS_OFFSET, cliBldVec);
+        WriteMockVectorHeader(w + WORLD_CONSTRUCTIONS_OFFSET, cliConVec);
+
+        VehicleSoftSyncDiagStats beforeSnap = {};
+        VehicleSoftSync_GetDiagStats(&beforeSnap);
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+        VehicleSoftSyncDiagStats afterSnap = {};
+        VehicleSoftSync_GetDiagStats(&afterSnap);
+
+        // Parked vehicle snapped hard to 425.0f via (currentBldPosX, currentBldPosZ) despite *(int*)bDepot == 4 != 5!
+        TEST_CHECK(afterSnap.posSnapped > beforeSnap.posSnapped);
+        TEST_CHECK_NEAR(*(const float*)(parkedTruck.data() + VEH_POS_OFFSET + 0), 425.0f, 1e-4f);
+        TEST_CHECK_NEAR(*(const float*)(bDepot.data() + BLD_PRODUCED_OFFSET), 19.5f, 1e-4f);
+        TEST_CHECK_NEAR(*(const float*)(conProm.data() + BLD_PROGRESS_OFFSET), 0.99995f, 1e-5f);
+        TEST_CHECK_NEAR(promEntry.amt, 33.0f, 1e-4f);
+
+        // Demolishing/collapsing effBld (1-byte uint8_t +0xEA8 != 0 or +0x761 != 0) must NOT count as sameParkedBld snap
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+        *(float*)(parkedTruck.data() + VEH_POS_OFFSET + 0) = 428.0f;
+        for (unsigned noff : kNodes) *(float*)(parkedTruck.data() + noff + 0x80) = 428.0f;
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+        VehicleSoftSyncDiagStats afterDemolEff = {};
+        VehicleSoftSync_GetDiagStats(&afterDemolEff);
+        TEST_CHECK(afterDemolEff.posSnapped == afterSnap.posSnapped);
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+
+        // Mutant-killing padding test: +0xEA8 == 0u with dirty non-zero padding bytes +0xEA9..+0xEAB on BOTH
+        // Host and Client MUST still recognize live depot (sameParkedBld == true), increment posSnapped (NOT posBlended),
+        // and snap parkedTruck back to 425.0f!
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 1u] = 0xEEu;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 2u] = 0xAFu;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 3u] = 0x55u;
+        *(float*)(parkedTruck.data() + VEH_POS_OFFSET + 0) = 425.0f;
+        for (unsigned noff : kNodes) *(float*)(parkedTruck.data() + noff + 0x80) = 425.0f;
+        WriteMockVectorHeader(w + WORLD_BUILDINGS_OFFSET, hostBldVec);
+        WriteMockVectorHeader(w + WORLD_CONSTRUCTIONS_OFFSET, hostConVec);
+        std::vector<BYTE> dirtyPadPkt(65536u, 0);
+        size_t dirtyPadPktSz = 0;
+        TEST_CHECK(VehicleSoftSync_BuildPacketForTest(dirtyPadPkt.data(), dirtyPadPkt.size(), &dirtyPadPktSz, true));
+        const auto* dirtyWireEnt = reinterpret_cast<const VehicleSoftSyncEntry_M4*>(dirtyPadPkt.data() + sizeof(unsigned));
+        TEST_CHECK_NEAR(dirtyWireEnt->currentBldPosX, 420.0f, 1e-4f);
+        TEST_CHECK_NEAR(dirtyWireEnt->currentBldPosZ, 640.0f, 1e-4f);
+
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 1u] = 0x7Fu;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 2u] = 0xABu;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 3u] = 0xCDu;
+        *(float*)(parkedTruck.data() + VEH_POS_OFFSET + 0) = 428.0f;
+        for (unsigned noff : kNodes) *(float*)(parkedTruck.data() + noff + 0x80) = 428.0f;
+        WriteMockVectorHeader(w + WORLD_BUILDINGS_OFFSET, cliBldVec);
+        WriteMockVectorHeader(w + WORLD_CONSTRUCTIONS_OFFSET, cliConVec);
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(dirtyPadPkt.data(), dirtyPadPktSz));
+        VehicleSoftSyncDiagStats afterDirtyPad = {};
+        VehicleSoftSync_GetDiagStats(&afterDirtyPad);
+        TEST_CHECK(afterDirtyPad.posSnapped == afterDemolEff.posSnapped + 1ULL);
+        TEST_CHECK(afterDirtyPad.posBlended == afterDemolEff.posBlended);
+        TEST_CHECK_NEAR(afterDirtyPad.lastMaxDriftM, 3.0f, 1e-2f);
+        TEST_CHECK_NEAR(afterDirtyPad.lastPostSyncMaxDriftM, 0.0f, 1e-4f);
+        TEST_CHECK_NEAR(*(const float*)(parkedTruck.data() + VEH_POS_OFFSET + 0), 425.0f, 1e-4f);
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 1u] = 0u;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 2u] = 0u;
+        bDepot[BLD_IS_DEMOLITION_SITE_OFFSET + 3u] = 0u;
+
+        // Duplicate-match ambiguity (two cat-7 buildings at exact (420,640) with mismatched bldId) skips safely
+        std::vector<BYTE> bDup(BUILDING_STRUCT_BYTES, 0);
+        InitMockSoftSyncBuildingIdentity(bDup.data(), 99, 7, 420.0f, 640.0f);
+        *(float*)(bDup.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+        *(float*)(bDup.data() + BLD_PRODUCED_OFFSET) = 1.0f;
+        *(float*)(bDepot.data() + BLD_PRODUCED_OFFSET) = 2.0f;
+        std::vector<BYTE*> ambigVec = { bDepot.data(), bDup.data() };
+        WriteMockVectorHeader(w + WORLD_BUILDINGS_OFFSET, ambigVec);
+        TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSz));
+        TEST_CHECK_NEAR(*(const float*)(bDepot.data() + BLD_PRODUCED_OFFSET), 2.0f, 1e-4f);
+        TEST_CHECK_NEAR(*(const float*)(bDup.data() + BLD_PRODUCED_OFFSET), 1.0f, 1e-4f);
+    }
     return true;
 }
 
@@ -1910,7 +2084,7 @@ static bool SubTest_LargeMapImmediateBuildingSweep1087Blds()
     for (size_t i = 0; i < kNumBlds; ++i) {
         BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
         BYTE* sl = slotsPool.data() + i * BLD_STORAGE_SLOT_SIZE;
-        *(int*)b = static_cast<int>(1000u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(1000u + i));
         *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
         entriesPool[i] = { resFuel, (i == 950u) ? 53.277f : 10.0f, 0.0f };
         *(BYTE**)(sl + 0x00) = (BYTE*)(&entriesPool[i]);
@@ -1925,7 +2099,7 @@ static bool SubTest_LargeMapImmediateBuildingSweep1087Blds()
     std::vector<BYTE*> conPtrs(kNumCons, nullptr);
     for (size_t i = 0; i < kNumCons; ++i) {
         BYTE* c = conPool.data() + i * BUILDING_STRUCT_BYTES;
-        *(int*)c = static_cast<int>(5000u + i);
+        InitMockSoftSyncBuildingIdentity(c, static_cast<int>(5000u + i), -1);
         *(float*)(c + BLD_PROGRESS_OFFSET) = 0.25f;
         conPtrs[i] = c;
     }
@@ -1986,7 +2160,7 @@ static bool SubTest_Fleet702ImmediateSweepExactCargo()
     *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
 
     std::vector<BYTE> activeSite(BUILDING_STRUCT_BYTES, 0);
-    *(int*)activeSite.data() = 888;
+    InitMockSoftSyncBuildingIdentity(activeSite.data(), 888);
     *(float*)(activeSite.data() + BLD_PROGRESS_OFFSET) = 0.50f;
 
     struct MockOilCargo {
@@ -2111,7 +2285,7 @@ static bool SubTest_ActivePathCatchupChildWagonAndDeadband()
 
     // < 1 cm in-building deadband does NOT snap; > 1 cm DOES snap
     std::vector<BYTE> depot(BUILDING_STRUCT_BYTES, 0);
-    *(int*)depot.data() = 77;
+    InitMockSoftSyncBuildingIdentity(depot.data(), 77);
     *(float*)(depot.data() + BLD_PROGRESS_OFFSET) = 1.0f;
     *(uintptr_t*)(loco.data() + 0x6A0) = 0u;
     *(uintptr_t*)(loco.data() + 0x6A8) = 0u;
@@ -2902,11 +3076,11 @@ static bool SubTest_T63_SoftSyncExactCargoAndDesyncDump()
     *(BYTE**)(world + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
 
     std::vector<BYTE> conBld(BUILDING_STRUCT_BYTES, 0);
-    *(int*)conBld.data() = 401;
+    InitMockSoftSyncBuildingIdentity(conBld.data(), 401);
     *(float*)(conBld.data() + BLD_PROGRESS_OFFSET) = 0.45f;
 
     std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0);
-    *(int*)bld.data() = 12;
+    InitMockSoftSyncBuildingIdentity(bld.data(), 12);
     *(float*)(bld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
     *(float*)(bld.data() + BLD_PRODUCED_OFFSET) = 3.5f;
 
@@ -3014,7 +3188,7 @@ static bool SubTest_T63_OrderIndependentHashAndFastBldSoftSync()
         { resBricks, -0.0f, 0.0f },
         { resGravel, 10.0f, 0.0f },
     };
-    *(int*)b0.data() = 1;
+    InitMockSoftSyncBuildingIdentity(b0.data(), 1);
     *(float*)(b0.data() + BLD_PROGRESS_OFFSET) = 1.0f;
     *(BYTE**)(b0Slot.data() + 0x00) = (BYTE*)b0Host.data();
     *(BYTE**)(b0Slot.data() + 0x08) = (BYTE*)(b0Host.data() + b0Host.size());
@@ -3070,13 +3244,13 @@ static bool SubTest_T63_OrderIndependentHashAndFastBldSoftSync()
     std::vector<BYTE*> allBlds;
 
     for (size_t i = 0; i < inertBlds.size(); ++i) {
-        *(int*)inertBlds[i].data() = (int)(10 + i);
+        InitMockSoftSyncBuildingIdentity(inertBlds[i].data(), (int)(10 + i));
         *(float*)(inertBlds[i].data() + BLD_PROGRESS_OFFSET) = 1.0f;
         *(float*)(inertBlds[i].data() + BLD_PRODUCED_OFFSET) = 0.0f;
         allBlds.push_back(inertBlds[i].data());
     }
     for (size_t i = 0; i < activeBlds.size(); ++i) {
-        *(int*)activeBlds[i].data() = (int)(100 + i);
+        InitMockSoftSyncBuildingIdentity(activeBlds[i].data(), (int)(100 + i));
         *(float*)(activeBlds[i].data() + BLD_PROGRESS_OFFSET) = 1.0f;
         activeEntries[i] = { { resGravel, 4.5f + (float)i * 0.25f, 0.0f }, { nullptr, 0.0f, 0.0f } };
         activeEntries[i].reserve(4);
@@ -3089,9 +3263,9 @@ static bool SubTest_T63_OrderIndependentHashAndFastBldSoftSync()
     }
 
     std::vector<BYTE> con0(BUILDING_STRUCT_BYTES, 0), con1(BUILDING_STRUCT_BYTES, 0);
-    *(int*)con0.data() = 200;
+    InitMockSoftSyncBuildingIdentity(con0.data(), 200);
     *(float*)(con0.data() + BLD_PROGRESS_OFFSET) = 0.25f;
-    *(int*)con1.data() = 201;
+    InitMockSoftSyncBuildingIdentity(con1.data(), 201);
     *(float*)(con1.data() + BLD_PROGRESS_OFFSET) = 0.50f;
     BYTE* conList[2] = { con0.data(), con1.data() };
 
@@ -3503,7 +3677,7 @@ static bool SubTest_SoftSyncConBatchesAndCanonicalLogs()
     std::vector<BYTE*> bldPtrs(kBldsSmall, nullptr);
     for (size_t i = 0; i < kBldsSmall; ++i) {
         BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
-        *(int*)b = static_cast<int>(100u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(100u + i));
         *(float*)(b + BLD_PRODUCED_OFFSET) = 1.0f;
         *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
         bldPtrs[i] = b;
@@ -3512,7 +3686,7 @@ static bool SubTest_SoftSyncConBatchesAndCanonicalLogs()
     std::vector<BYTE*> conPtrs(kCons, nullptr);
     for (size_t i = 0; i < kCons; ++i) {
         BYTE* c = consPool.data() + i * BUILDING_STRUCT_BYTES;
-        *(int*)c = static_cast<int>(2000u + i);
+        InitMockSoftSyncBuildingIdentity(c, static_cast<int>(2000u + i));
         *(float*)(c + BLD_PROGRESS_OFFSET) = 0.25f;
         conPtrs[i] = c;
     }
@@ -3536,7 +3710,7 @@ static bool SubTest_SoftSyncConBatchesAndCanonicalLogs()
     std::vector<BYTE*> fastBldPtrs(kBldsFast, nullptr);
     for (size_t i = 0; i < kBldsFast; ++i) {
         BYTE* b = fastBldsPool.data() + i * BUILDING_STRUCT_BYTES;
-        *(int*)b = static_cast<int>(3000u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(3000u + i));
         *(float*)(b + BLD_PRODUCED_OFFSET) = 1.0f;
         *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
         fastBldPtrs[i] = b;
@@ -3657,10 +3831,12 @@ static bool RunRailSplineSoftSyncCase(int cat, uint8_t roadMode, uintptr_t curSe
         TEST_CHECK(stats.posBlended == 1ULL);
         TEST_CHECK(stats.activePathCatchups == expectedCatchup);
         TEST_CHECK_NEAR(*(const float*)(veh.data() + VEH_POS_OFFSET), 100.0f + expectedStep, 1e-4f);
+        TEST_CHECK_NEAR(stats.lastPostSyncMaxDriftM, driftM - expectedStep, 1e-2f);
     } else {
         TEST_CHECK(stats.posBlended == 0ULL);
         TEST_CHECK(stats.activePathCatchups == 0ULL);
         TEST_CHECK_NEAR(*(const float*)(veh.data() + VEH_POS_OFFSET), 100.0f, 1e-4f);
+        TEST_CHECK_NEAR(stats.lastPostSyncMaxDriftM, driftM, 1e-2f);
     }
     return true;
 }
@@ -3685,7 +3861,8 @@ static bool SubTest_RailSplinePositionManagedSoftSync()
         { 4, 0u, 0x3000u, 120.0f, false }, // rail motorcar/metro (spline-managed, >=50m)
         { 4, 0u, 0x3000u,  20.0f, false }, // rail motorcar/metro (spline-managed, <50m)
         { 5, 0u, 0x3000u, 120.0f, false }, // rail track builder/tram (spline-managed)
-        { 1, 0u,      0u, 120.0f, true  }, // road truck
+        { 1, 0u,      0u, 120.0f, true  }, // road truck (>=50m 1-step catchup -> residual 90m)
+        { 1, 0u,      0u,  20.0f, true  }, // road truck (<50m blend -> residual 0m)
         { 3, 1u, 0x3000u, 120.0f, true  }, // rail vehicle in road mode (0x67D == 1)
         { 4, 0u,      0u, 120.0f, true  }, // segment-less rail (0x798 == nullptr)
         { 8, 0u,      0u, 120.0f, true  }, // airplane
@@ -3921,7 +4098,7 @@ bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash()
     std::vector<BYTE*> largePtrs(kBldsLarge, nullptr);
     for (size_t i = 0; i < kBldsLarge; ++i) {
         BYTE* b = largePool.data() + i * BUILDING_STRUCT_BYTES;
-        *(int*)b = static_cast<int>(5000u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(5000u + i));
         *(float*)(b + BLD_PRODUCED_OFFSET) = 1.0f;
         *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
         largePtrs[i] = b;
@@ -3957,7 +4134,7 @@ bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash()
     std::vector<BYTE> b0(BUILDING_STRUCT_BYTES, 0);
     std::vector<BYTE> b0Slot(BLD_STORAGE_SLOT_SIZE, 0);
     std::vector<CargoSlot> b0Entries = { { resGravel, 10.0000f, 0.0f } };
-    *(int*)b0.data() = 101;
+    InitMockSoftSyncBuildingIdentity(b0.data(), 101);
     *(float*)(b0.data() + BLD_PROGRESS_OFFSET) = 0.65001f;
     *(float*)(b0.data() + BLD_PRODUCED_OFFSET) = 1.0001f;
     *(BYTE**)(b0Slot.data() + 0x00) = (BYTE*)b0Entries.data();
@@ -3999,7 +4176,7 @@ bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash()
     std::vector<BYTE*> sparsePtrs(kBldsLarge, nullptr);
     for (size_t i = 0; i < kBldsLarge; ++i) {
         BYTE* b = sparsePool.data() + i * BUILDING_STRUCT_BYTES;
-        *(int*)b = static_cast<int>(7000u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(7000u + i));
         *(float*)(b + BLD_PROGRESS_OFFSET) = 1.0f;
         *(float*)(b + BLD_PRODUCED_OFFSET) = (i < 40u) ? (5.0f + static_cast<float>(i)) : 0.0f;
         sparsePtrs[i] = b;
@@ -4045,7 +4222,7 @@ bool Test_V1822_LargeMapSoftSyncAndQuantizedStorageHash()
     ResetMockWorldMemory();
     VehicleSoftSync_Reset();
     std::vector<BYTE> parkedHome(BUILDING_STRUCT_BYTES, 0);
-    *(int*)parkedHome.data() = 9901;
+    InitMockSoftSyncBuildingIdentity(parkedHome.data(), 9901);
     *(float*)(parkedHome.data() + BLD_PROGRESS_OFFSET) = 1.0f;
 
     const size_t kParkedVehs = 45u;
@@ -4107,7 +4284,7 @@ bool Test_V1823_SoftSyncBoundaryRefreshAndRollover()
     std::vector<BYTE> b1Gone(BUILDING_STRUCT_BYTES, 0u);
     std::vector<BYTE> b0Slot(BLD_STORAGE_SLOT_SIZE, 0u);
     std::vector<CargoSlot> b0Entries = { { resCoal, 12.0f, 0.0f } };
-    *reinterpret_cast<int*>(b0.data()) = 201;
+    InitMockSoftSyncBuildingIdentity(b0.data(), 201);
     *reinterpret_cast<float*>(b0.data() + BLD_PROGRESS_OFFSET) = 1.0f;
     *reinterpret_cast<float*>(b0.data() + BLD_UTILIZATION_RATIO_OFFSET) = 0.25f;
     *reinterpret_cast<float*>(b0.data() + BLD_PRODUCED_OFFSET) = 4.0f;
@@ -4118,7 +4295,7 @@ bool Test_V1823_SoftSyncBoundaryRefreshAndRollover()
     *reinterpret_cast<BYTE**>(b0.data() + BLD_STORAGE_OFFSET) = b0Slot.data();
     *reinterpret_cast<BYTE**>(b0.data() + BLD_STORAGE_OFFSET + 8u) = b0Slot.data() + BLD_STORAGE_SLOT_SIZE;
 
-    *reinterpret_cast<int*>(b1Gone.data()) = 202;
+    InitMockSoftSyncBuildingIdentity(b1Gone.data(), 202);
     *reinterpret_cast<float*>(b1Gone.data() + BLD_PROGRESS_OFFSET) = 1.0f;
     *reinterpret_cast<float*>(b1Gone.data() + BLD_PRODUCED_OFFSET) = 9.0f;
     std::vector<BYTE*> hostBlds = { b0.data(), b1Gone.data() };
@@ -4196,7 +4373,7 @@ bool Test_V1823_SoftSyncBoundaryRefreshAndRollover()
     std::vector<BYTE*> ptrs532(k532, nullptr);
     for (size_t i = 0; i < k532; ++i) {
         BYTE* b = pool532.data() + i * BUILDING_STRUCT_BYTES;
-        *reinterpret_cast<int*>(b) = static_cast<int>(1000u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(1000u + i));
         *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
         *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 1.0f;
         ptrs532[i] = b;
@@ -4243,7 +4420,7 @@ static bool SubTest_Perf_SoftSyncScratchReuseParity()
     std::vector<BYTE*> bldPtrs(6u, nullptr);
     for (size_t i = 0; i < 6u; ++i) {
         BYTE* b = bldPool.data() + i * BUILDING_STRUCT_BYTES;
-        *reinterpret_cast<int*>(b) = static_cast<int>(800u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(800u + i));
         *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
         *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 10.0f + static_cast<float>(i);
         bldPtrs[i] = b;
@@ -4337,13 +4514,13 @@ static bool SubTest_Perf_SoftSyncMissMapSpaceAndResCacheParity()
     std::vector<BYTE*> hostBlds(kCnt, nullptr), hostCons(kCnt, nullptr), hostVehs(kCnt, nullptr);
     for (size_t i = 0; i < kCnt; ++i) {
         BYTE* b = bldPool.data() + i * BUILDING_STRUCT_BYTES;
-        *reinterpret_cast<int*>(b) = static_cast<int>(1000u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(1000u + i));
         *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
         *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 20.0f + static_cast<float>(i);
         hostBlds[i] = b;
 
         BYTE* c = conPool.data() + i * BUILDING_STRUCT_BYTES;
-        *reinterpret_cast<int*>(c) = static_cast<int>(2000u + i);
+        InitMockSoftSyncBuildingIdentity(c, static_cast<int>(2000u + i), -1);
         *reinterpret_cast<float*>(c + BLD_PROGRESS_OFFSET) = 0.50f + 0.01f * static_cast<float>(i);
         hostCons[i] = c;
 
@@ -4496,7 +4673,7 @@ static bool SubTest_V1827_LargeMap1721SoftSyncAdaptiveConvergence()
     std::vector<BYTE*> ptrs1721(kLargeBlds, nullptr);
     for (size_t i = 0; i < kLargeBlds; ++i) {
         BYTE* b = pool1721.data() + i * BUILDING_STRUCT_BYTES;
-        *reinterpret_cast<int*>(b) = static_cast<int>(10000u + i);
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(10000u + i));
         *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
         *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 10.0f + static_cast<float>(i % 97u);
         if (i >= 1700u) {

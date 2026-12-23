@@ -235,13 +235,65 @@ struct VehicleSoftSyncEntry_M4 {
     float workers;
     float students;
     float tourists;
+    float currentBldPosX;
+    float currentBldPosZ;
 };
+
+static_assert(sizeof(VehicleSoftSyncEntry_M4) == 156u,
+              "VehicleSoftSyncEntry_M4 must match VehicleSoftSyncEntry (156B)");
+#if defined(__clang__)
+static_assert(__builtin_offsetof(VehicleSoftSyncEntry_M4, currentBldPosX) == 148u &&
+              __builtin_offsetof(VehicleSoftSyncEntry_M4, currentBldPosZ) == 152u,
+              "VehicleSoftSyncEntry_M4 currentBldPosX/Z offsets must be 148/152");
+#else
+static_assert(offsetof(VehicleSoftSyncEntry_M4, currentBldPosX) == 148u &&
+              offsetof(VehicleSoftSyncEntry_M4, currentBldPosZ) == 152u,
+              "VehicleSoftSyncEntry_M4 currentBldPosX/Z offsets must be 148/152");
+#endif
 
 struct VehicleSoftSyncMsg_M4 {
     unsigned count;
     VehicleSoftSyncEntry_M4 entries[1];
 };
 #pragma pack(pop)
+
+inline void InitMockSoftSyncBuildingIdentity(BYTE* b, int id, int category = 1,
+                                             float posX = -999999.0f, float posZ = 0.0f)
+{
+    if (!b) return;
+    static SRWLOCK s_lock = SRWLOCK_INIT;
+    static BYTE s_typePool[32][0x400] = {};
+    static int s_typeCats[32] = {};
+    static int s_typeCount = 0;
+
+    BYTE* chosenType = nullptr;
+    if (category >= 0) {
+        AcquireSRWLockExclusive(&s_lock);
+        for (int i = 0; i < s_typeCount; ++i) {
+            if (s_typeCats[i] == category) {
+                chosenType = s_typePool[i];
+                break;
+            }
+        }
+        if (!chosenType) {
+            const int slot = (s_typeCount >= 0 && s_typeCount < 32) ? s_typeCount++ : 31;
+            memset(s_typePool[slot], 0, sizeof(s_typePool[slot]));
+            *reinterpret_cast<int32_t*>(s_typePool[slot] + BLD_TYPE_CAT_OFF) = category;
+            s_typeCats[slot] = category;
+            chosenType = s_typePool[slot];
+        }
+        ReleaseSRWLockExclusive(&s_lock);
+    }
+
+    *reinterpret_cast<int*>(b) = id;
+    *reinterpret_cast<BYTE**>(b + BLD_TYPE_OFFSET) = chosenType;
+    const unsigned nonNeg = (id >= 0) ? static_cast<unsigned>(id)
+                                      : static_cast<unsigned>(-id + 65536);
+    const float effX = (posX <= -999990.0f) ? static_cast<float>((nonNeg % 128u) * 20u) : posX;
+    const float effZ = (posX <= -999990.0f) ? static_cast<float>((nonNeg / 128u) * 20u) : posZ;
+    *reinterpret_cast<float*>(b + OBJ_POS_OFFSET + 0u) = effX;
+    *reinterpret_cast<float*>(b + OBJ_POS_OFFSET + 8u) = effZ;
+}
 
 // ---------------------------------------------------------------------------
 // All 74 Test Suite Entry Points (order matches kTests[74] in test_main.cpp)

@@ -23,6 +23,7 @@
 #include "../game/window_focus.h"
 
 #include <windows.h>
+#include <intrin.h>
 #include <atomic>
 #include <cstdio>
 #include <cstdarg>
@@ -42,8 +43,13 @@ static TsmHost g_wrappedHost = {};
 static PVOID g_vehHandle = nullptr;
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
 static std::terminate_handler g_prevTerminate = nullptr;
-static bool g_fatalHooksInstalled = false;
+static volatile LONG g_fatalHooksInstalled = 0;
+static volatile LONG g_inProcessDetach = 0;
 static thread_local int t_safeSehDepth = 0;
+
+static_assert(sizeof(LPTOP_LEVEL_EXCEPTION_FILTER) == sizeof(PVOID) &&
+              sizeof(std::terminate_handler) == sizeof(PVOID),
+              "Crash handler pointers must fit in atomic PVOID slots on x64");
 
 void DiagLog_BeginSafeSeh(void)
 {
@@ -369,7 +375,8 @@ static bool ShouldImmediateFlushDiagLine(const char* category, const char* body)
         if (strcmp(category, "CRASH") == 0 || strcmp(category, "CONFLICT") == 0 ||
             strcmp(category, "ERROR") == 0 || strcmp(category, "STATE") == 0 ||
             strcmp(category, "LOGSEND") == 0 || strcmp(category, "STARTUP") == 0 ||
-            strcmp(category, "INIT") == 0) {
+            strcmp(category, "INIT") == 0 || strcmp(category, "SHUTDOWN") == 0 ||
+            strcmp(category, "SHUTDWN") == 0) {
             return true;
         }
     }
@@ -932,6 +939,88 @@ void DiagLog_BeginProcessShutdown(void)
     DiagLog_WriteCleanShutdownMarker();
 }
 
+bool DiagLog_TryClaimPreExitTeardown(volatile LONG* gate)
+{
+    return gate != nullptr && InterlockedCompareExchange(gate, 1, 0) == 0;
+}
+
+typedef BOOLEAN (NTAPI* FnRtlIsCsLockedByThread)(PCRITICAL_SECTION);
+static INIT_ONCE s_loaderLockProbeOnce = INIT_ONCE_STATIC_INIT;
+static FnRtlIsCsLockedByThread s_rtlIsCsLockedByThread = nullptr;
+
+static BOOL CALLBACK InitLoaderLockProbeOnce(PINIT_ONCE, PVOID, PVOID*)
+{
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (hNtdll) {
+        s_rtlIsCsLockedByThread = reinterpret_cast<FnRtlIsCsLockedByThread>(
+            reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlIsCriticalSectionLockedByThread")));
+    }
+    return TRUE;
+}
+
+static bool ProbePebLoaderLockHeldGuarded(FnRtlIsCsLockedByThread rtlCheckFn)
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    __try {
+        const BYTE* peb = reinterpret_cast<const BYTE*>(__readgsqword(0x60));
+        if (!peb) return false;
+        // Windows x64 PEB+0x110 is PRTL_CRITICAL_SECTION LoaderLock (NT 6.0 through Windows 11).
+        PCRITICAL_SECTION loaderLock = *reinterpret_cast<PCRITICAL_SECTION const*>(peb + 0x110);
+        if (!loaderLock) return false;
+        if (rtlCheckFn) {
+            return rtlCheckFn(loaderLock) != 0;
+        }
+        const DWORD ownerTid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(loaderLock->OwningThread));
+        return ownerTid == GetCurrentThreadId() && loaderLock->LockCount != -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    (void)rtlCheckFn;
+    return false;
+#endif
+}
+
+bool DiagLog_IsLoaderLockHeldByCurrentThread(void)
+{
+    if (InterlockedCompareExchange(&g_inProcessDetach, 0, 0) != 0) {
+        return true;
+    }
+    InitOnceExecuteOnce(&s_loaderLockProbeOnce, InitLoaderLockProbeOnce, nullptr, nullptr);
+    return ProbePebLoaderLockHeldGuarded(s_rtlIsCsLockedByThread);
+}
+
+static LONG WINAPI DiagUnhandledExceptionFilter(PEXCEPTION_POINTERS ep);
+
+void DiagLog_OnProcessDetach(bool dynamicUnload)
+{
+    InterlockedExchange(&g_inProcessDetach, 1);
+    (void)DiagLog_IsAddressInSelfModule(reinterpret_cast<const void*>(&DiagLog_OnProcessDetach));
+    InterlockedExchange(&g_processShuttingDown, 1);
+    DiagLog_WriteCleanShutdownMarker();
+    if (dynamicUnload) {
+        PVOID veh = InterlockedExchangePointer(&g_vehHandle, nullptr);
+        if (veh != nullptr) {
+            RemoveVectoredExceptionHandler(veh);
+        }
+        if (InterlockedCompareExchange(&g_fatalHooksInstalled, 0, 1) == 1) {
+            LPTOP_LEVEL_EXCEPTION_FILTER prevUef = reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(
+                InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevUef), nullptr));
+            LPTOP_LEVEL_EXCEPTION_FILTER curUef = SetUnhandledExceptionFilter(prevUef);
+            if (curUef != &DiagUnhandledExceptionFilter) {
+                // Another module chained a newer filter after us; preserve it rather than clobbering it.
+                SetUnhandledExceptionFilter(curUef);
+            }
+            std::terminate_handler prevTerm = reinterpret_cast<std::terminate_handler>(
+                InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevTerminate), nullptr));
+            if (prevTerm != nullptr) {
+                std::set_terminate(prevTerm);
+            }
+        }
+        InterlockedExchange(&g_inProcessDetach, 0);
+    }
+}
+
 void DiagLog_WriteCleanShutdownMarker(void)
 {
     if (InterlockedCompareExchange(&g_fatalCrashLogged, 0, 0) != 0) {
@@ -1064,7 +1153,9 @@ static LONG WINAPI DiagUnhandledExceptionFilter(PEXCEPTION_POINTERS ep)
             }
         }
     }
-    return (g_prevUef && ep) ? g_prevUef(ep) : EXCEPTION_CONTINUE_SEARCH;
+    LPTOP_LEVEL_EXCEPTION_FILTER prevUef = reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(
+        InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevUef), nullptr, nullptr));
+    return (prevUef && ep) ? prevUef(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
 static void RunTerminateDumpBody() noexcept
@@ -1106,8 +1197,10 @@ static void RunTerminateDumpBody() noexcept
 static void DiagTerminateHandler()
 {
     RunTerminateDumpBody();
-    if (g_prevTerminate) {
-        g_prevTerminate();
+    std::terminate_handler prevTerm = reinterpret_cast<std::terminate_handler>(
+        InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevTerminate), nullptr, nullptr));
+    if (prevTerm) {
+        prevTerm();
     }
     std::abort();
 }
@@ -1124,6 +1217,7 @@ void DiagLog_ResetCrashHandlersForTest(void)
     InterlockedExchange(&g_foreignVehLogged, 0);
     InterlockedExchange(&g_cleanShutdownMarkerWritten, 0);
     InterlockedExchange(&g_processShuttingDown, 0);
+    InterlockedExchange(&g_inProcessDetach, 0);
     InterlockedExchange(&g_crashNetSent, 0);
     InterlockedExchange(&g_frameThreadId, 0);
 }
@@ -1164,10 +1258,10 @@ long DiagLog_InvokeVehForTest(EXCEPTION_POINTERS* ep)
 
 long DiagLog_InvokeUefForTest(EXCEPTION_POINTERS* ep, LPTOP_LEVEL_EXCEPTION_FILTER prevUef)
 {
-    LPTOP_LEVEL_EXCEPTION_FILTER savedPrev = g_prevUef;
-    g_prevUef = prevUef;
+    LPTOP_LEVEL_EXCEPTION_FILTER savedPrev = reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevUef), reinterpret_cast<PVOID>(prevUef)));
     const LONG ret = DiagUnhandledExceptionFilter(ep);
-    g_prevUef = savedPrev;
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevUef), reinterpret_cast<PVOID>(savedPrev));
     return ret;
 }
 
@@ -1246,15 +1340,21 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
     InterlockedExchange(&g_cleanShutdownMarkerWritten, 0);
     LeaveCriticalSection(&g_diagLock);
 
-    if (!g_vehHandle) {
-        g_vehHandle = AddVectoredExceptionHandler(1, DiagVectoredExceptionHandler);
+    (void)DiagLog_IsAddressInSelfModule(reinterpret_cast<const void*>(&DiagLog_InitAndWrapHost));
+    (void)DiagLog_IsLoaderLockHeldByCurrentThread();
+    if (InterlockedCompareExchangePointer(&g_vehHandle, nullptr, nullptr) == nullptr) {
+        PVOID newVeh = AddVectoredExceptionHandler(1, DiagVectoredExceptionHandler);
+        if (InterlockedCompareExchangePointer(&g_vehHandle, newVeh, nullptr) != nullptr && newVeh != nullptr) {
+            RemoveVectoredExceptionHandler(newVeh);
+        }
     }
-    if (!g_fatalHooksInstalled) {
-        g_fatalHooksInstalled = true;
-        g_prevUef = SetUnhandledExceptionFilter(DiagUnhandledExceptionFilter);
+    if (InterlockedCompareExchange(&g_fatalHooksInstalled, 1, 0) == 0) {
+        LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = SetUnhandledExceptionFilter(DiagUnhandledExceptionFilter);
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevUef), reinterpret_cast<PVOID>(prevFilter));
         // Note: MSVC static CRT (/MT) stores std::set_terminate per-thread; uncaught C++
         // exceptions on worker threads still reach process-wide DiagUnhandledExceptionFilter (0xE06D7363).
-        g_prevTerminate = std::set_terminate(DiagTerminateHandler);
+        std::terminate_handler prevTerm = std::set_terminate(DiagTerminateHandler);
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevTerminate), reinterpret_cast<PVOID>(prevTerm));
     }
 
     DiagLog_Printf("INIT", "=================================================================");
@@ -1278,11 +1378,14 @@ const TsmHost* DiagLog_InitAndWrapHost(const TsmHost* origHost)
                    origHost ? origHost->apiVersion : 0u,
                    origHost ? origHost->structSize : 0u,
                    (int)hasOrigCode, (int)hasPlugV1, (int)hasPlugV2, (int)hasConflicts, (int)hasSandbox);
+    const bool hooksInstalled = InterlockedCompareExchange(&g_fatalHooksInstalled, 0, 0) != 0;
+    const PVOID loggedVeh = InterlockedCompareExchangePointer(&g_vehHandle, nullptr, nullptr);
+    const PVOID loggedPrevUef = InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_prevUef), nullptr, nullptr);
     DiagLog_Printf("INIT", "Crash hooks installed: veh=%d uef=%d terminate=%d prevUef=0x%p tid=%lu",
-                   g_vehHandle != nullptr ? 1 : 0,
-                   g_fatalHooksInstalled ? 1 : 0,
-                   g_fatalHooksInstalled ? 1 : 0,
-                   (void*)g_prevUef,
+                   loggedVeh != nullptr ? 1 : 0,
+                   hooksInstalled ? 1 : 0,
+                   hooksInstalled ? 1 : 0,
+                   loggedPrevUef,
                    (unsigned long)GetCurrentThreadId());
     return &g_wrappedHost;
 }

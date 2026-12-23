@@ -15,6 +15,7 @@
 #include "../determinism/sim_patches.h"
 #include "../lockstep/commands.h"
 #include "../lockstep/game_calls.h"
+#include "../lockstep/lockstep_net.h"
 #include "../lockstep/purchase.h"
 #include "../lockstep/rename.h"
 #include "../world_sync/vehicles/vehicle_soft_sync.h"
@@ -54,6 +55,42 @@ struct SmokeSpeedStep {
     bool observedPaused;
     ULONGLONG stageStartMs;
     unsigned long long resumeBaseTick;
+};
+
+struct SmokeClientSpeedModesState {
+    int stage;
+    int savedMode;
+    bool capturedInitialMode;
+    bool active;
+    bool done;
+    bool sawSpeed1;
+    bool observedPaused;
+    bool sawSpeed2;
+    bool sawBoost;
+    bool clientSentUnpause;
+    bool clientReleasedBoost;
+    ULONGLONG stageStartMs;
+    ULONGLONG holdStartMs;
+    unsigned long long holdBaseTick;
+    unsigned long long resumeBaseTick;
+    unsigned long long restoreBaseTick;
+};
+
+enum SmokeClientSpeedOpKind {
+    SMOKE_CSM_OP_NONE = 0,
+    SMOKE_CSM_OP_CLI_STAGE0_BLOCKED = 1,
+    SMOKE_CSM_OP_CLI_STAGE1_PAUSE = 2,
+    SMOKE_CSM_OP_CLI_STAGE1_UNPAUSE = 3,
+    SMOKE_CSM_OP_CLI_STAGE2_SPEED2 = 4,
+    SMOKE_CSM_OP_CLI_STAGE3_BOOST = 5,
+    SMOKE_CSM_OP_CLI_STAGE3_RELEASE = 6,
+};
+
+struct SmokeClientSpeedOps {
+    int setHostMode;
+    int reqHostSpeed;
+    bool testHostDowngradeClear;
+    SmokeClientSpeedOpKind cliOp;
 };
 
 struct SmokeSoftSyncStep {
@@ -158,6 +195,7 @@ struct SmokeSchedule {
     unsigned long long afterBurst;
     unsigned long long speedPause;
     unsigned long long demolishClean;
+    unsigned long long clientSpeedModes;
     unsigned long long preResync;
     unsigned long long liveResync;
     unsigned long long utilHashCheck;
@@ -237,6 +275,7 @@ struct SmokeDriverState {
     SmokeBasicStep hostBurst;
     SmokeBasicStep clientBurst;
     SmokeSpeedStep hostSpeed;
+    SmokeClientSpeedModesState clientSpeedModes;
     SmokeSoftSyncStep softSyncStep;
     SmokeDisasterGuardState disasterGuard;
     SmokeDllProbeState dllProbe;
@@ -360,8 +399,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBurst = 900ULL;
         sc.speedPause = 905ULL;
         sc.demolishClean = 940ULL;
-        sc.preResync = 985ULL;
-        sc.liveResync = 1010ULL;
+        sc.clientSpeedModes = 976ULL;
+        sc.preResync = 1040ULL;
+        sc.liveResync = 1070ULL;
         sc.utilHashCheck = 62ULL;
         sc.pedDragCliPath = 180ULL;
         sc.pedDragHostSetup = 205ULL;
@@ -380,7 +420,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.heldFrameVeh = 485ULL;
         sc.cat6Lshift = 675ULL;
         sc.dlcPowerHigh = 690ULL;
-        sc.activeBldScrub = 785ULL;
+        sc.activeBldScrub = 780ULL;
         sc.netVehRailUpg = 705ULL;
         sc.softSyncBldProd = 478ULL;
         sc.postLoadCheck = 65ULL;
@@ -418,8 +458,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.afterBlock4 = 555ULL;
         sc.speedPause = 560ULL;
         sc.demolishClean = 590ULL;
-        sc.preResync = 655ULL;
-        sc.liveResync = 685ULL;
+        sc.clientSpeedModes = 645ULL;
+        sc.preResync = 705ULL;
+        sc.liveResync = 735ULL;
         sc.utilHashCheck = 62ULL;
         sc.pedDragCliPath = 602ULL;
         sc.pedDragHostSetup = 610ULL;
@@ -436,7 +477,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.heldFrameVeh = 432ULL;
         sc.cat6Lshift = 425ULL;
         sc.dlcPowerHigh = 452ULL;
-        sc.activeBldScrub = 504ULL;
+        sc.activeBldScrub = 494ULL;
         sc.netVehRailUpg = 465ULL;
         sc.softSyncBldProd = 358ULL;
         sc.postLoadCheck = 65ULL;
@@ -512,6 +553,7 @@ static void ResetPerGenSteps(bool isHost, bool twoStates)
     memset(&s_state.hostBurst, 0, sizeof(s_state.hostBurst));
     memset(&s_state.clientBurst, 0, sizeof(s_state.clientBurst));
     memset(&s_state.hostSpeed, 0, sizeof(s_state.hostSpeed));
+    memset(&s_state.clientSpeedModes, 0, sizeof(s_state.clientSpeedModes));
     memset(&s_state.softSyncStep, 0, sizeof(s_state.softSyncStep));
     memset(&s_state.disasterGuard, 0, sizeof(s_state.disasterGuard));
     s_state.dllProbe.gen0CmdSubmitted = false;
@@ -1257,6 +1299,341 @@ static void StepHostSpeedAndPauseLocked(unsigned long long submitTick, unsigned 
     }
 }
 
+static void FailHostClientSpeedModesLocked(unsigned long long tick, SmokeClientSpeedModesState* st,
+                                           SmokeClientSpeedOps* ops, const char* reason)
+{
+    st->done = true;
+    st->active = false;
+    if (ops) {
+        ops->setHostMode = st->savedMode;
+        ops->reqHostSpeed = 1;
+    }
+    LogSmokeAct(tick, "CLIENT_SPEED_MODES", "HOST", "FAILED", reason);
+}
+
+static void StepHostClientSpeedEarlyLocked(const SmokeSchedule& sc, bool twoStates,
+                                           unsigned long long tick, bool paused, int speed,
+                                           int maxBoost, ULONGLONG nowMs, ULONGLONG stageElapsed,
+                                           SmokeClientSpeedModesState* st, SmokeClientSpeedOps* ops)
+{
+    if (st->stage == 0) {
+        const bool demolDone = (sc.demolishClean == 0ULL) || (s_state.world.demolishAllPhase == SW_DONE);
+        if (tick < sc.clientSpeedModes || s_state.hostSpeed.stage != 5 || !demolDone) return;
+        if (!st->capturedInitialMode) {
+            st->savedMode = twoStates ? static_cast<int>(COOP_SPEED_FULL_EQUAL)
+                                      : static_cast<int>(COOP_SPEED_HOST_ONLY);
+            st->capturedInitialMode = true;
+        }
+        st->active = true;
+        st->stage = 1;
+        st->sawSpeed1 = false;
+        st->stageStartMs = nowMs;
+        ops->setHostMode = static_cast<int>(COOP_SPEED_HOST_ONLY);
+        ops->reqHostSpeed = 1;
+        LogSmokeAct(tick, "CLIENT_SPEED_MODES", "HOST", "SUBMITTED", "m0_m1_m2_m3");
+        return;
+    }
+    if (st->stage == 1) {
+        if (!st->sawSpeed1) {
+            if (!paused && speed == 1 && maxBoost == 0) {
+                st->sawSpeed1 = true;
+                st->holdStartMs = nowMs;
+                st->holdBaseTick = tick;
+            } else if (stageElapsed >= 5000ULL) {
+                FailHostClientSpeedModesLocked(tick, st, ops, "m0_enter_1x_timeout");
+            }
+            return;
+        }
+        if (paused || speed != 1 || maxBoost != 0) {
+            FailHostClientSpeedModesLocked(tick, st, ops, "m0_blocked_client_mutated_host");
+            return;
+        }
+        if ((nowMs - st->holdStartMs) >= 480ULL && (tick - st->holdBaseTick) >= 8ULL) {
+            st->stage = 2;
+            st->observedPaused = false;
+            st->stageStartMs = nowMs;
+            ops->setHostMode = static_cast<int>(COOP_SPEED_CLIENT_PAUSE);
+        }
+        return;
+    }
+    if (speed != 1 || maxBoost != 0) {
+        FailHostClientSpeedModesLocked(tick, st, ops, "m1_unexpected_speed_or_boost");
+        return;
+    }
+    if (paused && !st->observedPaused) {
+        st->observedPaused = true;
+        st->resumeBaseTick = tick;
+    }
+    if (st->observedPaused && !paused && tick > st->resumeBaseTick) {
+        st->stage = 3;
+        st->sawSpeed2 = false;
+        st->stageStartMs = nowMs;
+        ops->setHostMode = static_cast<int>(COOP_SPEED_CLIENT_NORMAL);
+    } else if (stageElapsed >= 8000ULL) {
+        FailHostClientSpeedModesLocked(tick, st, ops, "m1_pause_unpause_timeout");
+    }
+}
+
+static void StepHostClientSpeedLateLocked(unsigned long long tick, bool paused, int speed,
+                                          int maxBoost, ULONGLONG nowMs, ULONGLONG stageElapsed,
+                                          SmokeClientSpeedModesState* st, SmokeClientSpeedOps* ops)
+{
+    if (st->stage == 3) {
+        if (maxBoost != 0) {
+            FailHostClientSpeedModesLocked(tick, st, ops, "m2_unexpected_remote_boost");
+            return;
+        }
+        if (!st->sawSpeed2) {
+            if (!paused && speed == 2) {
+                st->sawSpeed2 = true;
+                st->holdStartMs = nowMs;
+                st->holdBaseTick = tick;
+            } else if (stageElapsed >= 8000ULL) {
+                FailHostClientSpeedModesLocked(tick, st, ops, "m2_speed2_timeout");
+            }
+            return;
+        }
+        if ((nowMs - st->holdStartMs) >= 150ULL && (tick - st->holdBaseTick) >= 3ULL) {
+            st->stage = 4;
+            st->sawBoost = false;
+            st->stageStartMs = nowMs;
+            ops->setHostMode = static_cast<int>(COOP_SPEED_FULL_EQUAL);
+        }
+        return;
+    }
+    if (st->stage == 4) {
+        if (!st->sawBoost) {
+            if (maxBoost == 1 && speed == 3) {
+                st->sawBoost = true;
+                st->holdStartMs = nowMs;
+                st->holdBaseTick = tick;
+            } else if (stageElapsed >= 8000ULL) {
+                FailHostClientSpeedModesLocked(tick, st, ops, "m3_boost_timeout");
+            }
+            return;
+        }
+        const ULONGLONG boostHeldMs = nowMs - st->holdStartMs;
+        if (boostHeldMs >= 260ULL && (maxBoost == 0 || boostHeldMs >= 2500ULL)) {
+            st->stage = 5;
+            st->stageStartMs = nowMs;
+            st->restoreBaseTick = tick;
+            ops->testHostDowngradeClear = true;
+            ops->setHostMode = st->savedMode;
+            ops->reqHostSpeed = 1;
+        }
+        return;
+    }
+    if (!paused && speed == 1 && maxBoost == 0 && tick > st->restoreBaseTick) {
+        st->done = true;
+        st->active = false;
+        LogSmokeAct(tick, "CLIENT_SPEED_MODES", "HOST", "VERIFIED", "m0_reject_m1_pause_m2_2x_m3_boost");
+    } else if (stageElapsed >= 5000ULL) {
+        FailHostClientSpeedModesLocked(tick, st, ops, "m3_restore_1x_timeout");
+    }
+}
+
+static void StepHostClientSpeedModesLocked(const SmokeSchedule& sc, bool twoStates,
+                                           unsigned long long tick, bool paused, int speed,
+                                           SmokeClientSpeedModesState* st, SmokeClientSpeedOps* ops)
+{
+    if (!st || !ops || sc.clientSpeedModes == 0ULL || st->done) return;
+    if (!st->capturedInitialMode && tick >= 10ULL && tick < sc.clientSpeedModes) {
+        st->savedMode = static_cast<int>(TwoStates_GetSpeedControlMode());
+        st->capturedInitialMode = true;
+    }
+    const ULONGLONG nowMs = GetTickCount64();
+    const ULONGLONG stageElapsed = nowMs - st->stageStartMs;
+    const int maxBoost = LockstepNet_MaxRemoteBoost();
+    if (st->stage <= 2) {
+        StepHostClientSpeedEarlyLocked(sc, twoStates, tick, paused, speed, maxBoost,
+                                       nowMs, stageElapsed, st, ops);
+    } else {
+        StepHostClientSpeedLateLocked(tick, paused, speed, maxBoost, nowMs, stageElapsed, st, ops);
+    }
+}
+
+static void StepClientSpeedModesClientLocked(const SmokeSchedule& sc, bool twoStates,
+                                             unsigned long long tick, bool paused, int speed,
+                                             SmokeClientSpeedModesState* st, SmokeClientSpeedOps* ops)
+{
+    if (!st || !ops || sc.clientSpeedModes == 0ULL || st->done) return;
+    const int netMode = LockstepNet_GetSpeedControlMode();
+    if (!st->capturedInitialMode && tick >= 10ULL && tick < sc.clientSpeedModes) {
+        st->savedMode = netMode;
+        st->capturedInitialMode = true;
+    }
+    const ULONGLONG nowMs = GetTickCount64();
+
+    if (st->stage == 0) {
+        if (tick < sc.clientSpeedModes) return;
+        if (!st->capturedInitialMode) {
+            st->savedMode = twoStates ? static_cast<int>(COOP_SPEED_FULL_EQUAL)
+                                      : static_cast<int>(COOP_SPEED_HOST_ONLY);
+            st->capturedInitialMode = true;
+        }
+        if (netMode != static_cast<int>(COOP_SPEED_HOST_ONLY) || paused || speed != 1) return;
+        st->active = true;
+        st->stage = 1;
+        st->stageStartMs = nowMs;
+        ops->cliOp = SMOKE_CSM_OP_CLI_STAGE0_BLOCKED;
+        LogSmokeAct(tick, "CLIENT_SPEED_MODES", "CLIENT", "SUBMITTED", "m0_m1_m2_m3");
+        return;
+    }
+
+    const ULONGLONG stageElapsed = nowMs - st->stageStartMs;
+    if (stageElapsed >= 10000ULL) {
+        st->done = true;
+        st->active = false;
+        ops->cliOp = SMOKE_CSM_OP_CLI_STAGE3_RELEASE;
+        LogSmokeAct(tick, "CLIENT_SPEED_MODES", "CLIENT", "FAILED", "client_stage_timeout");
+        return;
+    }
+
+    if (st->stage == 1) {
+        if (netMode == static_cast<int>(COOP_SPEED_CLIENT_PAUSE)) {
+            st->stage = 2;
+            st->observedPaused = false;
+            st->clientSentUnpause = false;
+            st->stageStartMs = nowMs;
+            ops->cliOp = SMOKE_CSM_OP_CLI_STAGE1_PAUSE;
+        }
+        return;
+    }
+
+    if (st->stage == 2) {
+        if (paused && !st->observedPaused) {
+            st->observedPaused = true;
+            st->holdStartMs = nowMs;
+        }
+        if (st->observedPaused && !st->clientSentUnpause && (nowMs - st->holdStartMs) >= 250ULL) {
+            st->clientSentUnpause = true;
+            ops->cliOp = SMOKE_CSM_OP_CLI_STAGE1_UNPAUSE;
+            return;
+        }
+        if (st->clientSentUnpause && !paused && netMode == static_cast<int>(COOP_SPEED_CLIENT_NORMAL)) {
+            st->stage = 3;
+            st->stageStartMs = nowMs;
+            ops->cliOp = SMOKE_CSM_OP_CLI_STAGE2_SPEED2;
+        }
+        return;
+    }
+
+    if (st->stage == 3) {
+        if (netMode == static_cast<int>(COOP_SPEED_FULL_EQUAL)) {
+            st->stage = 4;
+            st->sawBoost = false;
+            st->clientReleasedBoost = false;
+            st->stageStartMs = nowMs;
+            ops->cliOp = SMOKE_CSM_OP_CLI_STAGE3_BOOST;
+        }
+        return;
+    }
+
+    if (st->stage == 4) {
+        if (!st->sawBoost && speed == 3) {
+            st->sawBoost = true;
+            st->holdStartMs = nowMs;
+        }
+        if (st->sawBoost && !st->clientReleasedBoost) {
+            if (netMode != static_cast<int>(COOP_SPEED_FULL_EQUAL)) {
+                st->clientReleasedBoost = true;
+                st->stage = 5;
+                st->stageStartMs = nowMs;
+                st->restoreBaseTick = tick;
+                return;
+            }
+            if ((nowMs - st->holdStartMs) >= 260ULL) {
+                st->clientReleasedBoost = true;
+                st->stage = 5;
+                st->stageStartMs = nowMs;
+                st->restoreBaseTick = tick;
+                ops->cliOp = SMOKE_CSM_OP_CLI_STAGE3_RELEASE;
+            }
+        }
+        return;
+    }
+
+    if (st->stage == 5) {
+        if (!paused && speed == 1 && netMode == st->savedMode && tick > st->restoreBaseTick) {
+            st->done = true;
+            st->active = false;
+            LogSmokeAct(tick, "CLIENT_SPEED_MODES", "CLIENT", "VERIFIED", "m0_reject_m1_pause_m2_2x_m3_boost");
+        }
+    }
+}
+
+static void ExecuteClientSpeedModesOps(const SmokeClientSpeedOps& ops, unsigned long long tick)
+{
+    const char* failReason = nullptr;
+    bool failHost = false;
+
+    if (ops.testHostDowngradeClear) {
+        TwoStates_SetSpeedControlMode(COOP_SPEED_CLIENT_NORMAL);
+        if (LockstepNet_MaxRemoteBoost() != 0) {
+            failHost = true;
+            failReason = "m3_downgrade_boost_not_cleared";
+        }
+    }
+    if (ops.setHostMode >= 0) {
+        TwoStates_SetSpeedControlMode(static_cast<CoopSpeedControlMode>(ops.setHostMode));
+    }
+    if (ops.reqHostSpeed >= 0) {
+        Determinism_RequestSpeed(ops.reqHostSpeed);
+    }
+
+    switch (ops.cliOp) {
+    case SMOKE_CSM_OP_NONE:
+        break;
+    case SMOKE_CSM_OP_CLI_STAGE0_BLOCKED: {
+        const bool okBlock = !Determinism_ClientSubmitSpeedActionForSmoke(1, 2, 1) &&
+                             !Determinism_ClientSubmitSpeedActionForSmoke(1, 0, -1) &&
+                             !Determinism_ClientSubmitSpeedActionForSmoke(-1, 2, -1) &&
+                             !Determinism_ClientSubmitSpeedActionForSmoke(-1, 0, 1);
+        LockstepNet_SendPause(true);
+        LockstepNet_SendSpeed(2);
+        LockstepNet_SendSpeed(11);
+        if (!okBlock) failReason = "m0_client_submit_not_blocked";
+        break;
+    }
+    case SMOKE_CSM_OP_CLI_STAGE1_PAUSE: {
+        const bool okM1 = !Determinism_ClientSubmitSpeedActionForSmoke(-1, 2, -1) &&
+                          !Determinism_ClientSubmitSpeedActionForSmoke(-1, 0, 1) &&
+                          Determinism_ClientSubmitSpeedActionForSmoke(1, 0, -1);
+        if (!okM1) failReason = "m1_pause_or_speed2_block_failed";
+        break;
+    }
+    case SMOKE_CSM_OP_CLI_STAGE1_UNPAUSE:
+        if (!Determinism_ClientSubmitSpeedActionForSmoke(0, 0, -1)) {
+            failReason = "m1_unpause_submit_failed";
+        }
+        break;
+    case SMOKE_CSM_OP_CLI_STAGE2_SPEED2: {
+        const bool okM2 = !Determinism_ClientSubmitSpeedActionForSmoke(-1, 0, 1) &&
+                          Determinism_ClientSubmitSpeedActionForSmoke(-1, 2, -1);
+        LockstepNet_SendSpeed(11);
+        if (!okM2) failReason = "m2_speed2_or_boost_block_failed";
+        break;
+    }
+    case SMOKE_CSM_OP_CLI_STAGE3_BOOST:
+        if (!Determinism_ClientSubmitSpeedActionForSmoke(-1, 0, 1)) {
+            failReason = "m3_boost_submit_failed";
+        }
+        break;
+    case SMOKE_CSM_OP_CLI_STAGE3_RELEASE:
+        (void)Determinism_ClientSubmitSpeedActionForSmoke(-1, 1, 0);
+        break;
+    }
+
+    if (failReason) {
+        TsmScopedCsLock lock(&s_smokeCsOnce, &s_smokeCs);
+        if (!s_state.clientSpeedModes.done) {
+            s_state.clientSpeedModes.done = true;
+            s_state.clientSpeedModes.active = false;
+            LogSmokeAct(tick, "CLIENT_SPEED_MODES", failHost ? "HOST" : "CLIENT", "FAILED", failReason);
+        }
+    }
+}
+
 static void DivergeMidDayTimerBeforeResync(bool isHost)
 {
     if (!s_exeBase || s_state.preResyncTimerDiverged) return;
@@ -1924,14 +2301,15 @@ static void StepSoftSyncActivePathCatchup(const SmokeSchedule& sc,
         const unsigned long long dSnapped = (after.posSnapped >= st->before.posSnapped)
             ? (after.posSnapped - st->before.posSnapped) : 0ULL;
         const bool ok = (dCatchups >= 1ULL) && (dBlended >= 2ULL) && (dSnapped == 0ULL) &&
-                        (after.allTimeMaxDriftM >= 50.0f) && (after.lastMaxDriftM < 5.0f);
+                        (after.allTimeMaxDriftM >= 50.0f) && (after.lastPostSyncMaxDriftM < 5.0f);
         st->phase = SMOKE_DONE;
-        char det[128] = {};
+        char det[144] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE,
-                    "vehId=%u,catchups=+%llu,blended=+%llu,snapped=+%llu,peakM=%.1f,lastM=%.2f",
+                    "vehId=%u,catchups=+%llu,blended=+%llu,snapped=+%llu,peakM=%.1f,lastM=%.2f,postM=%.2f",
                     st->vehId, dCatchups, dBlended, dSnapped,
                     static_cast<double>(after.allTimeMaxDriftM),
-                    static_cast<double>(after.lastMaxDriftM));
+                    static_cast<double>(after.lastMaxDriftM),
+                    static_cast<double>(after.lastPostSyncMaxDriftM));
         LogSmokeAct(tick, "SOFTSYNC_ACTIVE_PATH_CATCHUP", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
     }
 }
@@ -1969,6 +2347,7 @@ static void TickWorldWaveScenariosLocked(const SmokeSchedule& sc, bool isHost, u
     }
     if (sc.activeBldScrub > 0ULL) {
         SmokeWorld_TickActiveBldDemolishScrub(&s_state.world, isHost, sc.activeBldScrub, tick);
+        SmokeWorld_TickSoftSyncBldIdentity(&s_state.world, isHost, sc.activeBldScrub + 18ULL, tick);
     }
     if (sc.netVehRailUpg > 0ULL) {
         SmokeWorld_TickNetVehDemolAndRailUpg(&s_state.world, isHost, sc.netVehRailUpg, tick);
@@ -2214,11 +2593,12 @@ void SmokeDriver_Tick(bool worldLoaded)
     const unsigned long long tick = inGame ? Determinism_StepCount() : 0ULL;
     bool paused = false;
     int speed = 1;
-    if (inGame && isHost) {
+    if (inGame) {
         Determinism_SessionSpeed(&paused, &speed);
     }
 
     int speedReq = -1;
+    SmokeClientSpeedOps speedModeOps = { -1, -1, false, SMOKE_CSM_OP_NONE };
     bool applyPoison = false;
     bool skipInputPoison = false;
     uint64_t poisonSeed = 0ULL;
@@ -2229,13 +2609,20 @@ void SmokeDriver_Tick(bool worldLoaded)
         if (!inGame) return;
         const SmokeSchedule sc = BuildSchedule(twoStates);
         // Pause/speed transitions MUST stay on the DX11 Render thread so pause never deadlocks OnSimStep.
-        if (isHost && !sc.isChaos && !sc.isLifecycle && s_state.generation == 0) {
-            const bool pausedDemoDone = (!sc.isFull && !sc.isOneState) ||
-                (SmokeWorld_IsPausedBlueprintDemolishDone() &&
-                 SmokeWorld_IsPausedCancelDemolishDone() &&
-                 SmokeWorld_IsPausedTerrainBrushDone(&s_state.world));
-            StepHostSpeedAndPauseLocked(sc.speedPause, tick, paused, speed, pausedDemoDone,
-                                        &s_state.hostSpeed, &speedReq);
+        if (!sc.isChaos && !sc.isLifecycle && s_state.generation == 0) {
+            if (isHost) {
+                const bool pausedDemoDone = (!sc.isFull && !sc.isOneState) ||
+                    (SmokeWorld_IsPausedBlueprintDemolishDone() &&
+                     SmokeWorld_IsPausedCancelDemolishDone() &&
+                     SmokeWorld_IsPausedTerrainBrushDone(&s_state.world));
+                StepHostSpeedAndPauseLocked(sc.speedPause, tick, paused, speed, pausedDemoDone,
+                                            &s_state.hostSpeed, &speedReq);
+                StepHostClientSpeedModesLocked(sc, twoStates, tick, paused, speed,
+                                               &s_state.clientSpeedModes, &speedModeOps);
+            } else if (isClient) {
+                StepClientSpeedModesClientLocked(sc, twoStates, tick, paused, speed,
+                                                 &s_state.clientSpeedModes, &speedModeOps);
+            }
         }
         if (SmokePoison_IsEnabled() && !(isHost && SmokeWorld_IsF1WireframeArmed())) {
             applyPoison = true;
@@ -2246,6 +2633,10 @@ void SmokeDriver_Tick(bool worldLoaded)
     }
     if (speedReq >= 0) {
         Determinism_RequestSpeed(speedReq);
+    }
+    if (speedModeOps.setHostMode >= 0 || speedModeOps.reqHostSpeed >= 0 ||
+        speedModeOps.testHostDowngradeClear || speedModeOps.cliOp != SMOKE_CSM_OP_NONE) {
+        ExecuteClientSpeedModesOps(speedModeOps, tick);
     }
     if (applyPoison) {
         SmokePoison_ApplyFrameDivergence(exeBase, isHost, tick, poisonSeed, skipInputPoison);

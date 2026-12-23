@@ -507,6 +507,7 @@ enum SettingsMenuAction {
     SACT_BORDER_ORIENT,
     SACT_BORDER_WIDTH,
     SACT_MAP_BORDERS,
+    SACT_SPEED_CONTROL,
     SACT_MODS,
     SACT_DLC_CHECK,
     SACT_SEND_LOGS,
@@ -547,6 +548,25 @@ static void HandleMaxPlayersSettingClick()
     }
 }
 
+static void CycleSpeedControlModeAndToast()
+{
+    const int next = TwoStates_CycleSpeedControlMode();
+    if (SaveSync_GetState() == SESSION_IDLE) {
+        TwoStates_NotePreloadSpeedModeEdited();
+    }
+    TwoStates_AddToast(Lang_SpeedControlToast(next), 0);
+}
+
+bool NativeMenu_FormatSpeedControlSettingLabel(int mode, bool isEnglish,
+                                               wchar_t* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0) return false;
+    const wchar_t* src = Lang_SpeedControlMenuLabelWForLang(mode, isEnglish);
+    const size_t len = wcslen(src);
+    wcsncpy_s(outBuf, outCap, src, _TRUNCATE);
+    return outCap > len;
+}
+
 void NativeMenu_FormatMaxPlayersSettingLabel(bool twoStates, int maxPlayers, bool isEnglish,
                                              wchar_t* outBuf, size_t outCap)
 {
@@ -571,9 +591,9 @@ bool NativeMenu_ClickMaxPlayersSettingForTest(bool isEnglish, wchar_t* outLabel,
     return true;
 }
 
-static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, int clickedIdx)
+static void PopulateSettingsSubMenuEntries(std::vector<SettingsMenuEntry>& entries)
 {
-    std::vector<SettingsMenuEntry> entries;
+    entries.clear();
     auto addEntry = [&](SettingsMenuAction act, const wchar_t* text) {
         SettingsMenuEntry e = {};
         e.action = act;
@@ -581,173 +601,181 @@ static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, i
         entries.push_back(e);
     };
 
-    auto populate = [&]() {
-        entries.clear();
-        bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
-        addEntry(SACT_MODE, twoStates
-            ? TrW(L"Режим: 2 государства", L"Mode: Two States")
-            : TrW(L"Режим: 1 государство", L"Mode: One State"));
+    const bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
+    addEntry(SACT_MODE, twoStates
+        ? TrW(L"Режим: 2 государства", L"Mode: Two States")
+        : TrW(L"Режим: 1 государство", L"Mode: One State"));
 
-        const bool isEn = (Lang_Get() == MP_LANG_EN);
-        if (twoStates) {
-            wchar_t mpLocked[64] = {};
-            NativeMenu_FormatMaxPlayersSettingLabel(true, TwoStates_GetMaxPlayers(), isEn,
-                                                    mpLocked, sizeof(mpLocked) / sizeof(mpLocked[0]));
-            addEntry(SACT_MAX_PLAYERS, mpLocked);
+    const bool isEn = (Lang_Get() == MP_LANG_EN);
+    if (twoStates) {
+        wchar_t mpLocked[64] = {};
+        NativeMenu_FormatMaxPlayersSettingLabel(true, TwoStates_GetMaxPlayers(), isEn,
+                                                mpLocked, sizeof(mpLocked) / sizeof(mpLocked[0]));
+        addEntry(SACT_MAX_PLAYERS, mpLocked);
 
-            bool fullCap = TwoStates_GetFullStartingCapital();
-            addEntry(SACT_CAPITAL, fullCap
-                ? TrW(L"Казна: 100% каждому", L"Budget: 100% Each")
-                : TrW(L"Казна: Делить 50/50", L"Budget: Split 50/50"));
+        const bool fullCap = TwoStates_GetFullStartingCapital();
+        addEntry(SACT_CAPITAL, fullCap
+            ? TrW(L"Казна: 100% каждому", L"Budget: 100% Each")
+            : TrW(L"Казна: Делить 50/50", L"Budget: Split 50/50"));
 
-            bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
-            addEntry(SACT_BORDER_ORIENT, isDiag
-                ? TrW(L"Граница: Диагональ", L"Border: Diagonal")
-                : TrW(L"Граница: По центру", L"Border: Center"));
+        const bool isDiag = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+        addEntry(SACT_BORDER_ORIENT, isDiag
+            ? TrW(L"Граница: Диагональ", L"Border: Diagonal")
+            : TrW(L"Граница: По центру", L"Border: Center"));
 
-            wchar_t bwLine[64] = {};
-            int bw = (int)std::lround(TwoStates_GetBorderHalfWidth());
-            _snwprintf_s(bwLine, _TRUNCATE,
-                         TrW(L"Погранзона: %d м", L"Border Zone: %d m"), bw);
-            addEntry(SACT_BORDER_WIDTH, bwLine);
-        } else {
-            wchar_t mpLine[64] = {};
-            NativeMenu_FormatMaxPlayersSettingLabel(false, TwoStates_GetMaxPlayers(), isEn,
-                                                    mpLine, sizeof(mpLine) / sizeof(mpLine[0]));
-            addEntry(SACT_MAX_PLAYERS, mpLine);
-            addEntry(SACT_HOT_JOIN, Lang_HotJoinToggleLabelW(TwoStates_GetAllowHotJoin()));
-        }
+        wchar_t bwLine[64] = {};
+        const int bw = (int)std::lround(TwoStates_GetBorderHalfWidth());
+        _snwprintf_s(bwLine, _TRUNCATE,
+                     TrW(L"Погранзона: %d м", L"Border Zone: %d m"), bw);
+        addEntry(SACT_BORDER_WIDTH, bwLine);
+    } else {
+        wchar_t mpLine[64] = {};
+        NativeMenu_FormatMaxPlayersSettingLabel(false, TwoStates_GetMaxPlayers(), isEn,
+                                                mpLine, sizeof(mpLine) / sizeof(mpLine[0]));
+        addEntry(SACT_MAX_PLAYERS, mpLine);
+        addEntry(SACT_HOT_JOIN, Lang_HotJoinToggleLabelW(TwoStates_GetAllowHotJoin()));
+    }
 
-        bool expandBorders = TwoStates_GetExpandBorders();
-        addEntry(SACT_MAP_BORDERS, expandBorders
-            ? TrW(L"Карта: Вся без границ", L"Map: Full Borderless")
-            : TrW(L"Карта: 20x20 граница", L"Map: 20x20 w/ Borders"));
+    const bool expandBorders = TwoStates_GetExpandBorders();
+    addEntry(SACT_MAP_BORDERS, expandBorders
+        ? TrW(L"Карта: Вся без границ", L"Map: Full Borderless")
+        : TrW(L"Карта: 20x20 граница", L"Map: 20x20 w/ Borders"));
 
-        ModPackMode pm = ModSync_GetPackMode();
+    wchar_t speedLine[64] = {};
+    NativeMenu_FormatSpeedControlSettingLabel(TwoStates_GetSpeedControlMode(), isEn,
+                                              speedLine, sizeof(speedLine) / sizeof(speedLine[0]));
+    addEntry(SACT_SPEED_CONTROL, speedLine);
+
+    const ModPackMode pm = ModSync_GetPackMode();
+    if (pm == MOD_PACK_HOST_ONLY) {
+        addEntry(SACT_MODS, TrW(L"Моды: Моды Хоста", L"Mods: Host Mods"));
+    } else if (pm == MOD_PACK_SAVE_ONLY) {
+        addEntry(SACT_MODS, TrW(L"Моды: Только из сейва", L"Mods: Save Only"));
+    } else {
+        addEntry(SACT_MODS, TrW(L"Моды: Без модов (Ваниль)", L"Mods: Vanilla (0 Mods)"));
+    }
+
+    addEntry(SACT_DLC_CHECK, SaveSync_GetDlcCheck()
+        ? TrW(L"Проверка DLC: ВКЛ",  L"DLC Check: ON")
+        : TrW(L"Проверка DLC: ВЫКЛ", L"DLC Check: OFF"));
+
+    addEntry(SACT_SEND_LOGS, TwoStates_GetSendClientLogs()
+        ? TrW(L"Логи Хосту: ВКЛ",  L"Logs to Host: ON")
+        : TrW(L"Логи Хосту: ВЫКЛ", L"Logs to Host: OFF"));
+
+    addEntry(SACT_CRASH_REPORTS, TwoStates_GetUploadCrashReports()
+        ? TrW(L"Краш-логи: ВКЛ",  L"Crash Logs: ON")
+        : TrW(L"Краш-логи: ВЫКЛ", L"Crash Logs: OFF"));
+
+    addEntry(SACT_LANG, isEn ? L"Language: English" : L"Язык: Русский");
+    addEntry(SACT_BACK, TrW(L"<< Готово", L"<< Done"));
+}
+
+static bool HandleSettingsSubMenuClick(SettingsMenuAction act, BYTE* menuObj, bool hasContinue)
+{
+    if (act == SACT_MODE) {
+        const bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
+        TwoStates_SetMode(twoStates ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES);
+        TwoStates_SaveSettings();
+    } else if (act == SACT_MAX_PLAYERS) {
+        HandleMaxPlayersSettingClick();
+    } else if (act == SACT_HOT_JOIN) {
+        ToggleMode0AllowHotJoinAndSave();
+    } else if (act == SACT_CAPITAL) {
+        TwoStates_SetFullStartingCapital(!TwoStates_GetFullStartingCapital());
+        TwoStates_SaveSettings();
+    } else if (act == SACT_BORDER_ORIENT) {
+        const int next = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL)
+            ? COOP_BORDER_VERTICAL
+            : COOP_BORDER_DIAGONAL;
+        TwoStates_SetBorderOrientation(next);
+        TwoStates_NotePreloadBorderSettingEdited(true, false);
+        TwoStates_SaveSettings();
+        TwoStates_AddToast((next == COOP_BORDER_DIAGONAL)
+            ? Tr("Граница 2 гос.: по диагонали с нижнего левого угла на верхний правый",
+                 "2-State border: diagonal from bottom-left corner to top-right corner")
+            : Tr("Граница 2 гос.: по центру карты с севера на юг (Запад / Восток)",
+                 "2-State border: center of map North-South (West / East)"), 0);
+    } else if (act == SACT_BORDER_WIDTH) {
+        const float cur = TwoStates_GetBorderHalfWidth();
+        float next = 150.0f;
+        if (cur < 200.0f) next = 250.0f;
+        else if (cur < 400.0f) next = 500.0f;
+        else if (cur < 800.0f) next = 1000.0f;
+        TwoStates_SetBorderHalfWidth(next);
+        TwoStates_NotePreloadBorderSettingEdited(false, true);
+        TwoStates_SaveSettings();
+    } else if (act == SACT_MAP_BORDERS) {
+        TwoStates_SetExpandBorders(!TwoStates_GetExpandBorders());
+        TwoStates_SaveSettings();
+    } else if (act == SACT_SPEED_CONTROL) {
+        CycleSpeedControlModeAndToast();
+    } else if (act == SACT_MODS) {
+        ModSync_CyclePackMode();
+        const ModPackMode pm = ModSync_GetPackMode();
         if (pm == MOD_PACK_HOST_ONLY) {
-            addEntry(SACT_MODS, TrW(L"Моды: Моды Хоста", L"Mods: Host Mods"));
+            TwoStates_AddToast(Tr("Моды: Подписанные игровые моды Хоста и сейва (Клиент подтверждает загрузку)",
+                                  "Mods: Host's subscribed gameplay & save mods (Client confirms download)"), 0);
         } else if (pm == MOD_PACK_SAVE_ONLY) {
-            addEntry(SACT_MODS, TrW(L"Моды: Только из сейва", L"Mods: Save Only"));
+            TwoStates_AddToast(Tr("Моды: Только моды, использованные в текущем сохранении или мире",
+                                  "Mods: Only mods used in the active save or world"), 0);
         } else {
-            addEntry(SACT_MODS, TrW(L"Моды: Без модов (Ваниль)", L"Mods: Vanilla (0 Mods)"));
+            TwoStates_AddToast(Tr("Моды: Ваниль (0 модов Мастерской — без загрузок для друзей)",
+                                  "Mods: Vanilla (0 Workshop mods — zero downloads for friends)"), 0);
         }
+    } else if (act == SACT_DLC_CHECK) {
+        SaveSync_SetDlcCheck(!SaveSync_GetDlcCheck());
+        TwoStates_SaveSettings();
+    } else if (act == SACT_SEND_LOGS) {
+        const bool next = !TwoStates_GetSendClientLogs();
+        TwoStates_SetSendClientLogs(next);
+        TwoStates_SaveSettings();
+        TwoStates_AddToast(next
+            ? Tr("Авто-отправка логов Хосту включена (при рассинхроне, вылете и выходе)",
+                 "Auto-upload of client logs to Host enabled (on desync, crash & disconnect)")
+            : Tr("Авто-отправка логов Хосту отключена",
+                 "Auto-upload of client logs to Host disabled"), next ? 1 : 0);
+    } else if (act == SACT_CRASH_REPORTS) {
+        const bool next = !TwoStates_GetUploadCrashReports();
+        TwoStates_SetUploadCrashReports(next);
+        TwoStates_SaveSettings();
+        TwoStates_AddToast(next
+            ? Tr("Авто-отправка отчётов о вылетах и рассинхроне включена",
+                 "Auto-upload of crash & desync reports enabled")
+            : Tr("Авто-отправка отчётов о вылетах отключена",
+                 "Auto-upload of crash & desync reports disabled"), next ? 1 : 0);
+    } else if (act == SACT_LANG) {
+        Lang_Toggle();
+        TwoStates_SaveSettings();
+    } else if (act == SACT_BACK) {
+        SetNativeMenuPage(g_settingsReturnPage);
+        if (g_nativePage == NATIVE_PAGE_HOST) {
+            BuildHostSubMenu(menuObj, hasContinue, 0, 0);
+        } else {
+            BuildCoopHubMenu(menuObj, hasContinue, 0, 0);
+        }
+        return true;
+    }
+    return false;
+}
 
-        bool dlc = SaveSync_GetDlcCheck();
-        addEntry(SACT_DLC_CHECK, dlc
-            ? TrW(L"Проверка DLC: ВКЛ",  L"DLC Check: ON")
-            : TrW(L"Проверка DLC: ВЫКЛ", L"DLC Check: OFF"));
-
-        bool sendLogs = TwoStates_GetSendClientLogs();
-        addEntry(SACT_SEND_LOGS, sendLogs
-            ? TrW(L"Логи Хосту: ВКЛ",  L"Logs to Host: ON")
-            : TrW(L"Логи Хосту: ВЫКЛ", L"Logs to Host: OFF"));
-
-        bool uploadCrash = TwoStates_GetUploadCrashReports();
-        addEntry(SACT_CRASH_REPORTS, uploadCrash
-            ? TrW(L"Краш-логи: ВКЛ",  L"Crash Logs: ON")
-            : TrW(L"Краш-логи: ВЫКЛ", L"Crash Logs: OFF"));
-
-        addEntry(SACT_LANG, (Lang_Get() == MP_LANG_EN)
-            ? L"Language: English"
-            : L"Язык: Русский");
-
-        addEntry(SACT_BACK, TrW(L"<< Готово", L"<< Done"));
-    };
-
-    populate();
+static void BuildSettingsSubMenu(BYTE* menuObj, bool hasContinue, int clicked, int clickedIdx)
+{
+    std::vector<SettingsMenuEntry> entries;
+    PopulateSettingsSubMenuEntries(entries);
 
     if (clicked == 1 && clickedIdx >= 0 && clickedIdx < (int)entries.size()) {
-        SettingsMenuAction act = entries[clickedIdx].action;
-        if (act == SACT_MODE) {
-            bool twoStates = (TwoStates_GetMode() == COOP_MODE_TWO_STATES);
-            TwoStates_SetMode(twoStates ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES);
-            TwoStates_SaveSettings();
-        } else if (act == SACT_MAX_PLAYERS) {
-            HandleMaxPlayersSettingClick();
-        } else if (act == SACT_HOT_JOIN) {
-            ToggleMode0AllowHotJoinAndSave();
-        } else if (act == SACT_CAPITAL) {
-            TwoStates_SetFullStartingCapital(!TwoStates_GetFullStartingCapital());
-            TwoStates_SaveSettings();
-        } else if (act == SACT_BORDER_ORIENT) {
-            int next = (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL)
-                ? COOP_BORDER_VERTICAL
-                : COOP_BORDER_DIAGONAL;
-            TwoStates_SetBorderOrientation(next);
-            TwoStates_NotePreloadBorderSettingEdited(true, false);
-            TwoStates_SaveSettings();
-            TwoStates_AddToast((next == COOP_BORDER_DIAGONAL)
-                ? Tr("Граница 2 гос.: по диагонали с нижнего левого угла на верхний правый",
-                     "2-State border: diagonal from bottom-left corner to top-right corner")
-                : Tr("Граница 2 гос.: по центру карты с севера на юг (Запад / Восток)",
-                     "2-State border: center of map North-South (West / East)"), 0);
-        } else if (act == SACT_BORDER_WIDTH) {
-            float cur = TwoStates_GetBorderHalfWidth();
-            float next = 250.0f;
-            if (cur < 200.0f) next = 250.0f;
-            else if (cur < 400.0f) next = 500.0f;
-            else if (cur < 800.0f) next = 1000.0f;
-            else next = 150.0f;
-            TwoStates_SetBorderHalfWidth(next);
-            TwoStates_NotePreloadBorderSettingEdited(false, true);
-            TwoStates_SaveSettings();
-        } else if (act == SACT_MAP_BORDERS) {
-            TwoStates_SetExpandBorders(!TwoStates_GetExpandBorders());
-            TwoStates_SaveSettings();
-        } else if (act == SACT_MODS) {
-            ModSync_CyclePackMode();
-            ModPackMode pm = ModSync_GetPackMode();
-            if (pm == MOD_PACK_HOST_ONLY) {
-                TwoStates_AddToast(Tr("Моды: Подписанные игровые моды Хоста и сейва (Клиент подтверждает загрузку)",
-                                      "Mods: Host's subscribed gameplay & save mods (Client confirms download)"), 0);
-            } else if (pm == MOD_PACK_SAVE_ONLY) {
-                TwoStates_AddToast(Tr("Моды: Только моды, использованные в текущем сохранении или мире",
-                                      "Mods: Only mods used in the active save or world"), 0);
-            } else {
-                TwoStates_AddToast(Tr("Моды: Ваниль (0 модов Мастерской — без загрузок для друзей)",
-                                      "Mods: Vanilla (0 Workshop mods — zero downloads for friends)"), 0);
-            }
-        } else if (act == SACT_DLC_CHECK) {
-            SaveSync_SetDlcCheck(!SaveSync_GetDlcCheck());
-            TwoStates_SaveSettings();
-        } else if (act == SACT_SEND_LOGS) {
-            bool next = !TwoStates_GetSendClientLogs();
-            TwoStates_SetSendClientLogs(next);
-            TwoStates_SaveSettings();
-            TwoStates_AddToast(next
-                ? Tr("Авто-отправка логов Хосту включена (при рассинхроне, вылете и выходе)",
-                     "Auto-upload of client logs to Host enabled (on desync, crash & disconnect)")
-                : Tr("Авто-отправка логов Хосту отключена",
-                     "Auto-upload of client logs to Host disabled"), next ? 1 : 0);
-        } else if (act == SACT_CRASH_REPORTS) {
-            bool next = !TwoStates_GetUploadCrashReports();
-            TwoStates_SetUploadCrashReports(next);
-            TwoStates_SaveSettings();
-            TwoStates_AddToast(next
-                ? Tr("Авто-отправка отчётов о вылетах и рассинхроне включена",
-                     "Auto-upload of crash & desync reports enabled")
-                : Tr("Авто-отправка отчётов о вылетах отключена",
-                     "Auto-upload of crash & desync reports disabled"), next ? 1 : 0);
-        } else if (act == SACT_LANG) {
-            Lang_Toggle();
-            TwoStates_SaveSettings();
-        } else if (act == SACT_BACK) {
-            SetNativeMenuPage(g_settingsReturnPage);
-            if (g_nativePage == NATIVE_PAGE_HOST) {
-                BuildHostSubMenu(menuObj, hasContinue, 0, 0);
-            } else {
-                BuildCoopHubMenu(menuObj, hasContinue, 0, 0);
-            }
+        if (HandleSettingsSubMenuClick(entries[clickedIdx].action, menuObj, hasContinue)) {
             return;
         }
     }
 
     *(int*)(menuObj + MENU_CLICKED_FLAG_OFF) = 0;
     g_origMainMenuBuild(menuObj);
-    populate();
+    PopulateSettingsSubMenuEntries(entries);
 
     SetMenuTitleText(menuObj, TrW(L"НАСТРОЙКИ КООПА", L"CO-OP SETTINGS"));
-    int count = (int)entries.size();
+    const int count = (int)entries.size();
     for (int i = 0; i < count; ++i) {
         SetMenuItemText(menuObj, i, entries[i].label);
     }
@@ -1622,6 +1650,13 @@ static void DrawSidebarSingleplayerSection(BYTE* menuObj, float leftX, float& cu
         currentY += btnStep;
     }
 
+    if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
+                          Lang_SpeedControlMenuLabelW(TwoStates_GetSpeedControlMode()),
+                          "editor/mp_icon_sync.png")) {
+        CycleSpeedControlModeAndToast();
+    }
+    currentY += btnStep;
+
     {
         ModPackMode pm = ModSync_GetPackMode();
         int activeMods = ModSync_GetActiveServerModCount();
@@ -1669,6 +1704,11 @@ static bool IsSidebarTwoStatesSession(SessionState st)
     return TwoStates_IsActive() || (st == SESSION_HOST_LISTENING && TwoStates_GetMode() == COOP_MODE_TWO_STATES);
 }
 
+static bool IsSidebarActiveHostSession(SessionState st)
+{
+    return st == SESSION_HOST_LISTENING || st == SESSION_HOST_IN_GAME;
+}
+
 static void BroadcastSidebarHostPresenceUpdate(SessionState st)
 {
     if (st != SESSION_HOST_LISTENING && st != SESSION_HOST_IN_GAME) return;
@@ -1698,8 +1738,11 @@ static void DrawSidebarMode0StatusLines(SessionState st, float leftX, float& cur
     DrawSidebarText(leftX, currentY, 0xFF183D5D, false, countLine);
     currentY += textStep;
 
-    DrawSidebarText(leftX, currentY, 0xFF663311, false, Lang_HostOnlySpeedBadgeW());
-    currentY += textStep;
+    if (!IsSidebarActiveHostSession(st)) {
+        DrawSidebarText(leftX, currentY, 0xFF663311, false,
+                        Lang_SpeedControlMenuLabelW(LockstepNet_GetSpeedControlMode()));
+        currentY += textStep;
+    }
 
     if (st == SESSION_HOST_IN_GAME || st == SESSION_CLIENT_IN_GAME) {
         const LockstepFlow flow = LockstepNet_Flow();
@@ -1860,6 +1903,10 @@ static void DrawSidebarActiveCoopStatus(SessionState st, float leftX, float& cur
 
     if (!twoStates) {
         DrawSidebarMode0StatusLines(st, leftX, currentY, textStep);
+    } else if (!IsSidebarActiveHostSession(st)) {
+        DrawSidebarText(leftX, currentY, 0xFF663311, false,
+                        Lang_SpeedControlMenuLabelW(LockstepNet_GetSpeedControlMode()));
+        currentY += textStep;
     }
 
     if (st == SESSION_HOST_LISTENING) {
@@ -2079,6 +2126,15 @@ static void DrawSidebarActiveCoopSection(BYTE* menuObj, SessionState st, float l
                               TrW(L"Сохранить кооп-игру", L"Save Co-op Game"),
                               "editor/settings_save.png")) {
             TwoStates_TriggerQuickCoopSave();
+        }
+        currentY += btnStep;
+    }
+
+    if (IsSidebarActiveHostSession(st)) {
+        if (DrawSidebarButton(menuObj, leftX, currentY, 0xFF282420,
+                              Lang_SpeedControlMenuLabelW(TwoStates_GetSpeedControlMode()),
+                              "editor/mp_icon_sync.png")) {
+            CycleSpeedControlModeAndToast();
         }
         currentY += btnStep;
     }

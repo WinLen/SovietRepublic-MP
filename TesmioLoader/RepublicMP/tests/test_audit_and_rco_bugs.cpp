@@ -3348,6 +3348,353 @@ static bool SubTest_V1814_GroupToolMode12ViewListAndModalBlock()
     return true;
 }
 
+namespace {
+
+struct V1835GroupAndLevelMockState {
+    int origGroupCalls = 0;
+    int lastGroupMode = -1;
+    unsigned char seenRealisticInCall = 0xFFu;
+    unsigned char seenFreeLandscapeInCall = 0xFFu;
+    unsigned char freeLandscapeOutOfBounds = 0u;
+    int freeBoundsCalls = 0;
+
+    int maskOpenCalls = 0;
+    int maskCloseCalls = 0;
+    void* lastMaskTerrain = nullptr;
+    int recomputeCalls = 0;
+    std::vector<__int64> recomputedSites;
+    __int64* dynamicQueueEndSlot = nullptr;
+    __int64 dynamicShrinkToCount = -1;
+    __int64* dynamicQueueFirst = nullptr;
+
+    __int64 seenHoverNodeInFcaf0 = -1;
+    __int64 seenEndNodeInCommit = 0;
+    __int64 seenSnap740InCommit = 0;
+    unsigned char seenEndAttachedInCommit = 0xFFu;
+    bool throwInCommit = false;
+};
+
+static V1835GroupAndLevelMockState g_v1835Mock;
+
+static __int64 MockV1835OrigGroupTool(__int64 world, int mode)
+{
+    ++g_v1835Mock.origGroupCalls;
+    g_v1835Mock.lastGroupMode = mode;
+    const BYTE* w = reinterpret_cast<const BYTE*>(world);
+    g_v1835Mock.seenRealisticInCall = w[WORLD_REALISTIC_MODE_OFFSET];
+    g_v1835Mock.seenFreeLandscapeInCall = w[WORLD_FREE_LANDSCAPE_OFFSET];
+    return 1;
+}
+
+static unsigned char MockV1835FreeLandscapeBoundsCheck(__int64, const float*)
+{
+    ++g_v1835Mock.freeBoundsCalls;
+    return g_v1835Mock.freeLandscapeOutOfBounds;
+}
+
+static void __fastcall MockV1835TerrainMaskOpen(void* terrain)
+{
+    ++g_v1835Mock.maskOpenCalls;
+    g_v1835Mock.lastMaskTerrain = terrain;
+}
+
+static void __fastcall MockV1835TerrainMaskClose(void* terrain)
+{
+    ++g_v1835Mock.maskCloseCalls;
+    g_v1835Mock.lastMaskTerrain = terrain;
+}
+
+static void MockV1835RecomputeLevelling(__int64, __int64 site, __int64, unsigned char, unsigned char)
+{
+    ++g_v1835Mock.recomputeCalls;
+    g_v1835Mock.recomputedSites.push_back(site);
+    // On first call, dynamically shrink queue end to prove per-iteration (qLast - qFirst) >> 3 recomputation!
+    if (g_v1835Mock.recomputeCalls == 1 &&
+        g_v1835Mock.dynamicQueueEndSlot != nullptr &&
+        g_v1835Mock.dynamicQueueFirst != nullptr &&
+        g_v1835Mock.dynamicShrinkToCount >= 0) {
+        *g_v1835Mock.dynamicQueueEndSlot = reinterpret_cast<__int64>(
+            g_v1835Mock.dynamicQueueFirst + g_v1835Mock.dynamicShrinkToCount);
+    }
+}
+
+static void* g_capturedHookedGroupTool = nullptr;
+static int MockCaptureGroupToolInlineHook(void*, void* detour, void** origOut, const unsigned char*, size_t, const char*)
+{
+    g_capturedHookedGroupTool = detour;
+    if (origOut) *origOut = reinterpret_cast<void*>(&MockV1835OrigGroupTool);
+    return 1;
+}
+
+static RoadSyncPoint g_v1835RouteScratch[16];
+static __int64* MockV1835VecAssign(__int64* dst, const void* srcHdr)
+{
+    if (!dst) return dst;
+    struct Hdr { const RoadSyncPoint* b; const RoadSyncPoint* e; const RoadSyncPoint* c; };
+    const Hdr* h = static_cast<const Hdr*>(srcHdr);
+    size_t n = (h && h->b && h->e && h->e >= h->b) ? static_cast<size_t>(h->e - h->b) : 0u;
+    if (n > 16u) n = 16u;
+    if (n > 0u) memcpy(g_v1835RouteScratch, h->b, n * sizeof(RoadSyncPoint));
+    dst[0] = reinterpret_cast<__int64>(g_v1835RouteScratch);
+    dst[1] = reinterpret_cast<__int64>(g_v1835RouteScratch + n);
+    dst[2] = reinterpret_cast<__int64>(g_v1835RouteScratch + 16u);
+    return dst;
+}
+
+static void MockV1835MgrReset(__int64 mgr, __int64)
+{
+    if (!mgr) return;
+    *reinterpret_cast<__int64*>(mgr + 0x410) = reinterpret_cast<__int64>(g_v1835RouteScratch);
+    *reinterpret_cast<__int64*>(mgr + 0x418) = reinterpret_cast<__int64>(g_v1835RouteScratch);
+    *reinterpret_cast<__int64*>(mgr + 0x420) = reinterpret_cast<__int64>(g_v1835RouteScratch + 16u);
+}
+
+static void MockV1835Fcaf0(__int64, float*, int, unsigned int, __int64, __int64, __int64, __int64, __int64, __int64)
+{
+    g_v1835Mock.seenHoverNodeInFcaf0 = *reinterpret_cast<const long long*>(g_mockExeBuffer + 0xA2E610u);
+}
+
+static void MockV1835Commit(__int64 mgr, int, int, int, int, int, int)
+{
+    g_v1835Mock.seenEndNodeInCommit = *reinterpret_cast<const __int64*>(mgr + 0x430);
+    g_v1835Mock.seenSnap740InCommit = *reinterpret_cast<const __int64*>(mgr + 0x740);
+    g_v1835Mock.seenEndAttachedInCommit = *reinterpret_cast<const unsigned char*>(mgr + 0x749);
+    if (g_v1835Mock.throwInCommit) {
+        RaiseException(0xC0000005u, 0, 0, nullptr);
+    }
+}
+
+static void MockV1835PowerLowWrapper(__int64 thisPtr, int typeId, unsigned int variant)
+{
+    if (g_mockExeBuffer[0xA9EF50u] == 0u && g_mockExeBuffer[0xA9EF51u] == 0u) {
+        const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_POWER_LOW);
+        const __int64 mgr = info ? *reinterpret_cast<const __int64*>(thisPtr + info->managerOffset) : 0;
+        MockV1835Commit(mgr, typeId, static_cast<int>(variant), 0, 0, 0, 0);
+    }
+}
+
+static __int64 MockV1835AllocDragNode()
+{
+    static BYTE s_dragNodes[16][0x100] = {};
+    static int s_idx = 0;
+    const int slot = (s_idx++) & 15;
+    memset(s_dragNodes[slot], 0, sizeof(s_dragNodes[slot]));
+    return reinterpret_cast<__int64>(s_dragNodes[slot]);
+}
+
+} // namespace
+
+static bool SubTest_V1835_GroupToolPowerLowAndLevellingDrain()
+{
+    const bool prevSessionRunning = Determinism_SessionRunning();
+    struct V1835CleanupGuard {
+        bool prevRunning;
+        ~V1835CleanupGuard() {
+            g_v1835Mock.throwInCommit = false;
+            Commands_SetSession(COMMANDS_OFF);
+            (void)Commands_TakeLocal();
+            RoadSync_SetDragNodeAllocatorForTest(nullptr);
+            RoadSync_Bind(&g_mockHost);
+            BuildSync_Bind(&g_mockHost);
+            Determinism_SetSessionRunningForTest(prevRunning);
+            Determinism_SetActiveForTest(false);
+            SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+            ResetMockWorldMemory();
+        }
+    } cleanup{ prevSessionRunning };
+
+    ResetMockWorldMemory();
+    g_v1835Mock = {};
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // --- 1. M-A5: BuildSync_DrainPendingLevellingQueue (0x13AF20 + MaskTextureOpen/Close + per-iter qCount) ---
+    std::vector<BYTE> mockEngine(0x1200u, 0u);
+    std::vector<BYTE> mockTerrain(0x400u, 0u);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + ENGINE_RVA) = mockEngine.data();
+    *reinterpret_cast<BYTE**>(mockEngine.data() + ENGINE_TERRAIN_OFFSET) = mockTerrain.data();
+    *reinterpret_cast<void**>(g_mockExeBuffer + IMPORT_TERRAIN_MASK_OPEN_RVA) = reinterpret_cast<void*>(&MockV1835TerrainMaskOpen);
+    *reinterpret_cast<void**>(g_mockExeBuffer + IMPORT_TERRAIN_MASK_CLOSE_RVA) = reinterpret_cast<void*>(&MockV1835TerrainMaskClose);
+    WriteAbsJmp12(g_mockExeBuffer + RECOMPUTE_LEVELLING_RVA, reinterpret_cast<void*>(&MockV1835RecomputeLevelling));
+
+    std::vector<BYTE> conSiteA(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> nonConBld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> conSiteC(BUILDING_STRUCT_BYTES, 0u);
+    __int64 conVec[2] = {
+        reinterpret_cast<__int64>(conSiteA.data()),
+        reinterpret_cast<__int64>(conSiteC.data()),
+    };
+    *reinterpret_cast<__int64**>(world + WORLD_CONSTRUCTIONS_OFFSET) = conVec;
+    *reinterpret_cast<__int64**>(world + WORLD_CONSTRUCTIONS_OFFSET + 8u) = conVec + 2;
+
+    __int64 levelQueue[3] = {
+        reinterpret_cast<__int64>(conSiteA.data()),
+        reinterpret_cast<__int64>(nonConBld.data()),
+        reinterpret_cast<__int64>(conSiteC.data()),
+    };
+    *reinterpret_cast<__int64**>(world + WORLD_LEVELLING_QUEUE_BEGIN_OFF) = levelQueue;
+    *reinterpret_cast<__int64**>(world + WORLD_LEVELLING_QUEUE_END_OFF) = levelQueue + 3;
+    // When conSiteA runs, shrink queue end from 3 -> 2 so conSiteC at [2] must NOT be read (per-iter qCount!)
+    g_v1835Mock.dynamicQueueFirst = levelQueue;
+    g_v1835Mock.dynamicQueueEndSlot = reinterpret_cast<__int64*>(world + WORLD_LEVELLING_QUEUE_END_OFF);
+    g_v1835Mock.dynamicShrinkToCount = 2;
+
+    BuildSync_Bind(&g_mockHost);
+    BuildSync_DrainPendingLevellingQueue(reinterpret_cast<__int64>(world));
+    TEST_CHECK(g_v1835Mock.maskOpenCalls == 1 && g_v1835Mock.maskCloseCalls == 1);
+    TEST_CHECK(g_v1835Mock.lastMaskTerrain == mockTerrain.data());
+    TEST_CHECK(g_v1835Mock.recomputeCalls == 1 && g_v1835Mock.recomputedSites.size() == 1u);
+    TEST_CHECK(g_v1835Mock.recomputedSites[0] == reinterpret_cast<__int64>(conSiteA.data()));
+    // Queue reset to empty (qLast == qFirst)
+    TEST_CHECK(*reinterpret_cast<__int64**>(world + WORLD_LEVELLING_QUEUE_END_OFF) ==
+               *reinterpret_cast<__int64**>(world + WORLD_LEVELLING_QUEUE_BEGIN_OFF));
+
+    // --- 2. M-A4a: HookedGroupTool / CheckGroupToolCommit realistic & 0x434DC0 free-landscape bounds + CallGroupTool ---
+    WriteAbsJmp12(g_mockExeBuffer + FREE_LANDSCAPE_BOUNDS_CHECK_RVA,
+                  reinterpret_cast<void*>(&MockV1835FreeLandscapeBoundsCheck));
+    TsmHost captureHost = g_mockHost;
+    captureHost.installInlineHook = &MockCaptureGroupToolInlineHook;
+    g_capturedHookedGroupTool = nullptr;
+    RoadSync_Bind(&captureHost);
+    TEST_CHECK(RoadSync_InstallGroupToolHook() && g_capturedHookedGroupTool != nullptr);
+    typedef __int64 (*GroupToolEntryFn)(__int64, int);
+    const auto hookedGroupTool = reinterpret_cast<GroupToolEntryFn>(g_capturedHookedGroupTool);
+
+    SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    Commands_SetSession(COMMANDS_HOST);
+    TEST_CHECK(Commands_TakeLocal());
+
+    auto primeGroupDragRelease = [&]() {
+        const float box[6] = { -120.0f, 10.0f, -80.0f, -60.0f, 10.0f, -20.0f };
+        const float cur[3] = { -90.0f, 10.0f, -50.0f };
+        memcpy(world + 0x14014u, box, sizeof(box));
+        memcpy(world + 0xF9Cu, cur, sizeof(cur));
+        world[0x140EBu] = 1u; // drag = 1
+        g_mockExeBuffer[0xA9EF50u] = 0u; // down = 0 (button released -> commit frame!)
+    };
+
+    // Realistic mode (world[0x1450A]=1) blocks mode=0 (auto-build) commit, allows mode=2 (CO assign)
+    world[WORLD_REALISTIC_MODE_OFFSET] = 1u;
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 0u;
+    primeGroupDragRelease();
+    (void)hookedGroupTool(reinterpret_cast<__int64>(world), 0);
+    TEST_CHECK(!Commands_Due(Commands_ApplyEpoch()));
+
+    // Free-landscape out-of-bounds (world[0x10C0]=1 & 0x434DC0 -> 1) blocks mode=2 commit
+    world[WORLD_REALISTIC_MODE_OFFSET] = 0u;
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 1u;
+    g_v1835Mock.freeLandscapeOutOfBounds = 1u;
+    primeGroupDragRelease();
+    (void)hookedGroupTool(reinterpret_cast<__int64>(world), 2);
+    TEST_CHECK(g_v1835Mock.freeBoundsCalls >= 1 && !Commands_Due(Commands_ApplyEpoch()));
+
+    // Free-landscape in-bounds (0x434DC0 -> 0) submits LS_CMD_GROUP_TOOL and clears drag!
+    g_v1835Mock.freeLandscapeOutOfBounds = 0u;
+    primeGroupDragRelease();
+    (void)hookedGroupTool(reinterpret_cast<__int64>(world), 2);
+    TEST_CHECK(Commands_Due(Commands_ApplyEpoch()) && world[0x140EBu] == 0u);
+    Commands_SetSession(COMMANDS_OFF);
+
+    // CallGroupTool(mode=0) temporarily zeroes WORLD_REALISTIC_MODE_OFFSET & WORLD_FREE_LANDSCAPE_OFFSET,
+    // restores them afterward, and drains WORLD+0x11CF0 levelling queue when Determinism_IsActive()!
+    world[WORLD_REALISTIC_MODE_OFFSET] = 1u;
+    world[WORLD_FREE_LANDSCAPE_OFFSET] = 1u;
+    g_v1835Mock.recomputeCalls = 0;
+    g_v1835Mock.dynamicShrinkToCount = -1;
+    *reinterpret_cast<__int64**>(world + WORLD_LEVELLING_QUEUE_BEGIN_OFF) = levelQueue;
+    *reinterpret_cast<__int64**>(world + WORLD_LEVELLING_QUEUE_END_OFF) = levelQueue + 1;
+    RoadSyncGroupToolMsg grp0 = {};
+    grp0.category = ROAD_SYNC_GROUP_TOOL_CATEGORY;
+    grp0.mode = 0;
+    TEST_CHECK(RoadSync_ApplyCommandGroupTool(grp0));
+    TEST_CHECK(g_v1835Mock.seenRealisticInCall == 0u && g_v1835Mock.seenFreeLandscapeInCall == 0u);
+    TEST_CHECK(world[WORLD_REALISTIC_MODE_OFFSET] == 1u && world[WORLD_FREE_LANDSCAPE_OFFSET] == 1u);
+    TEST_CHECK(g_v1835Mock.recomputeCalls == 1);
+
+    // --- 3. M-A4b: POWER_LOW typeId=20 (snapFlags & 0x02) endHoverNode gating, port node (+0xA10 stride 0x60),
+    //               non-overwrite of MGR_END_NODE_OFFSET (+0x430), and SEH restore of MGR_TYPE/VARIANT/5C4 ---
+    RoadSync_Bind(&g_mockHost);
+    RoadSync_SetDragNodeAllocatorForTest(&MockV1835AllocDragNode);
+    WriteAbsJmp12(g_mockExeBuffer + 0x3D9F30u, reinterpret_cast<void*>(&MockV1835PowerLowWrapper));
+    g_mockExeBuffer[0x522630u] = 0xC3u; // FC040_RVA
+    g_mockExeBuffer[0x568DC0u] = 0xC3u; // queueDeleteMesh
+    WriteAbsJmp12(g_mockExeBuffer + 0x5230E0u, reinterpret_cast<void*>(&MockV1835Fcaf0));
+    WriteAbsJmp12(g_mockExeBuffer + 0x53F070u, reinterpret_cast<void*>(&MockV1835Commit));
+    WriteAbsJmp12(g_mockExeBuffer + 0x238310u, reinterpret_cast<void*>(&MockV1835VecAssign));
+    WriteAbsJmp12(g_mockExeBuffer + 0x568EF0u, reinterpret_cast<void*>(&MockV1835MgrReset));
+
+    const RoadSyncCategoryInfo* pwrLowInfo = RoadSync_GetCategoryInfo(ROAD_SYNC_CATEGORY_POWER_LOW);
+    TEST_CHECK(pwrLowInfo != nullptr);
+    std::vector<BYTE> pwrMgr(0x1000u, 0u);
+    *reinterpret_cast<BYTE**>(world + pwrLowInfo->managerOffset) = pwrMgr.data();
+    *reinterpret_cast<int*>(pwrMgr.data() + 0x528u) = 77; // saved MGR_TYPE_OFFSET
+    *reinterpret_cast<int*>(pwrMgr.data() + 0x52Cu) = 3;  // saved MGR_VARIANT_OFFSET
+    *reinterpret_cast<int*>(pwrMgr.data() + 0x5C4u) = 9;  // saved MGR_FLAG_5C4_OFFSET
+
+    std::vector<BYTE> overheadEndNode(0x100u, 0u);
+    std::vector<BYTE> portEndNode(0x100u, 0u);
+    const float overheadPos[3] = { 240.0f, 28.0f, 360.0f };
+    const float underEndPos[3] = { 240.0f, 10.0f, 360.0f };
+    const float portNodePos[3] = { 280.0f, 10.0f, 360.0f };
+    memcpy(overheadEndNode.data() + 4u, overheadPos, 12u);
+    memcpy(portEndNode.data() + 4u, portNodePos, 12u);
+    std::vector<BYTE*> netNodes = { overheadEndNode.data(), portEndNode.data() };
+    WriteMockVectorHeader(pwrMgr.data() + NET_NODES_OFFSET, netNodes);
+
+    std::vector<BYTE> subBld(BUILDING_STRUCT_BYTES, 0u);
+    InitMockSoftSyncBuildingIdentity(subBld.data(), 15, 14, 280.0f, 360.0f);
+    std::vector<BYTE> portSlots(2u * 0x60u, 0u);
+    *reinterpret_cast<__int64*>(portSlots.data() + 1u * 0x60u + 0x30u) = reinterpret_cast<__int64>(portEndNode.data());
+    *reinterpret_cast<BYTE**>(subBld.data() + 0xA10u) = portSlots.data();
+    *reinterpret_cast<BYTE**>(subBld.data() + 0xA18u) = portSlots.data() + portSlots.size();
+    std::vector<BYTE*> worldBlds = { subBld.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, worldBlds);
+
+    // Case A: Underground typeId=20 with snapFlags==0 directly beneath overheadEndNode (same X/Z, different Y)
+    // -> endHoverNode MUST stay 0 (NOT snapping to overhead pole!)
+    auto pwrMsg = std::make_unique<RoadSyncMsg>();
+    pwrMsg->seg.category = ROAD_SYNC_CATEGORY_POWER_LOW;
+    pwrMsg->seg.typeId = 20;
+    pwrMsg->seg.variant = 0;
+    pwrMsg->seg.snapFlags = 0u;
+    pwrMsg->seg.startNode[0] = 200.0f; pwrMsg->seg.startNode[1] = 10.0f; pwrMsg->seg.startNode[2] = 360.0f;
+    memcpy(pwrMsg->seg.endNode, underEndPos, 12u);
+    RoadSync_ApplyCommandSegment(*pwrMsg);
+    TEST_CHECK(g_v1835Mock.seenHoverNodeInFcaf0 == 0);
+    TEST_CHECK(g_v1835Mock.seenSnap740InCommit == 0 && g_v1835Mock.seenEndAttachedInCommit == 0u);
+    TEST_CHECK(g_v1835Mock.seenEndNodeInCommit != 0 &&
+               g_v1835Mock.seenEndNodeInCommit != reinterpret_cast<__int64>(overheadEndNode.data()));
+
+    // Case B: snapFlags = 0x02 with endPort (portIndex=1) -> resolves portEndNode into +0x740 without overwriting +0x430!
+    pwrMsg->seg.snapFlags = 0x02u;
+    pwrMsg->seg.endPort.valid = 1;
+    pwrMsg->seg.endPort.portIndex = 1;
+    pwrMsg->seg.endPort.bldPos[0] = 280.0f;
+    pwrMsg->seg.endPort.bldPos[1] = 10.0f;
+    pwrMsg->seg.endPort.bldPos[2] = 360.0f;
+    memcpy(pwrMsg->seg.endNode, portNodePos, 12u);
+    RoadSync_ApplyCommandSegment(*pwrMsg);
+    TEST_CHECK(g_v1835Mock.seenSnap740InCommit == reinterpret_cast<__int64>(portEndNode.data()));
+    TEST_CHECK(g_v1835Mock.seenEndAttachedInCommit == 1u);
+    TEST_CHECK(g_v1835Mock.seenEndNodeInCommit != 0 &&
+               g_v1835Mock.seenEndNodeInCommit != reinterpret_cast<__int64>(portEndNode.data()));
+
+    // Case C: SEH exception in COMMIT still restores MGR_TYPE (77), MGR_VARIANT (3), MGR_FLAG_5C4 (9)
+    g_v1835Mock.throwInCommit = true;
+    RoadSync_ApplyCommandSegment(*pwrMsg);
+    g_v1835Mock.throwInCommit = false;
+    TEST_CHECK(*reinterpret_cast<const int*>(pwrMgr.data() + 0x528u) == 77);
+    TEST_CHECK(*reinterpret_cast<const int*>(pwrMgr.data() + 0x52Cu) == 3);
+    TEST_CHECK(*reinterpret_cast<const int*>(pwrMgr.data() + 0x5C4u) == 9);
+
+    RoadSync_SetDragNodeAllocatorForTest(nullptr);
+    Determinism_SetActiveForTest(false);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    ResetMockWorldMemory();
+    return true;
+}
+
 struct JoinHubMockRecorder {
     int toolCalls;
     int joinEdgesCalls;
@@ -3923,6 +4270,9 @@ bool Test_Audit7Fixes_M1()
 
     printf("    [V1814-3: Group Tool Mode 12 ViewListScope & Modal Blocker Parity] ...\n"); fflush(stdout);
     if (!SubTest_V1814_GroupToolMode12ViewListAndModalBlock()) return false;
+
+    printf("    [V1835-4: Group Tool Realistic/434DC0 Bounds, POWER_LOW type=20 Snap/Port & 0x13AF20 Levelling Drain] ...\n"); fflush(stdout);
+    if (!SubTest_V1835_GroupToolPowerLowAndLevellingDrain()) return false;
 
     printf("    [V1816-1: JoinHub Exact ABI (Road/Ped/Rail/Pipe/Loop), Blocker Guard & Stride 0x50] ...\n"); fflush(stdout);
     if (!SubTest_V1816_JoinHubExactAbiAndStride0x50()) return false;

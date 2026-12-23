@@ -59,6 +59,8 @@ struct VehicleSoftSyncEntry {
     float workers;
     float students;
     float tourists;
+    float currentBldPosX;
+    float currentBldPosZ;
 };
 
 struct VehicleSoftSyncTreasury {
@@ -80,6 +82,10 @@ struct VehicleSoftSyncBldEntry {
     unsigned char reserved;
     unsigned resHash[SOFT_SYNC_BLD_SLOTS_MAX][SOFT_SYNC_BLD_SLOT_ENTRIES_MAX];
     float amount[SOFT_SYNC_BLD_SLOTS_MAX][SOFT_SYNC_BLD_SLOT_ENTRIES_MAX];
+    float posX;
+    float posY;
+    float posZ;
+    int16_t category;
 };
 
 struct VehicleSoftSyncBldBatch {
@@ -105,6 +111,8 @@ struct VehicleSoftSyncMsg {
 };
 #pragma pack(pop)
 
+static_assert(sizeof(VehicleSoftSyncEntry) == 156,
+              "VehicleSoftSyncEntry wire size must be 156 bytes");
 static_assert(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch) <= LS_MAX_PAYLOAD,
               "SoftSync wire packet must fit in LS_MAX_PAYLOAD");
 
@@ -171,7 +179,7 @@ struct MissIdTable {
     std::vector<MissIdSlot> slots;
     uint32_t stamp;
 };
-static MissIdTable g_missTables[3];
+static MissIdTable g_vehMissTable;
 
 struct ResHashCacheSlot {
     unsigned hash;
@@ -211,10 +219,8 @@ void VehicleSoftSync_Reset()
     memset(&g_vssDiag, 0, sizeof(g_vssDiag));
     g_lastSweepBldSent = 0;
     g_lastSweepVehSent = 0;
-    for (MissIdTable& tbl : g_missTables) {
-        tbl.slots.clear();
-        tbl.stamp = 0;
-    }
+    g_vehMissTable.slots.clear();
+    g_vehMissTable.stamp = 0;
     memset(g_resHashCache, 0, sizeof(g_resHashCache));
     g_resHashCacheStamp = 0;
     g_resCacheBegin = nullptr;
@@ -555,6 +561,55 @@ static bool WriteVehiclePassengers(BYTE* v, float passengers, float workers, flo
     return changed;
 }
 
+static bool IsDemolishingOrCollapsingBldRaw(const BYTE* b)
+{
+    return *(const uint8_t*)(b + BLD_IS_DEMOLITION_SITE_OFFSET) != 0 ||
+           *(const uint8_t*)(b + BLD_COLLAPSE_ACTIVE_OFFSET) != 0;
+}
+
+static bool TryReadParkedBuildingPosRaw(const BYTE* b, float& outX, float& outZ)
+{
+    outX = 0.0f;
+    outZ = 0.0f;
+    if (!b || !IsPointerLikeX64((uint64_t)(uintptr_t)b)) return false;
+    if (IsDemolishingOrCollapsingBldRaw(b)) return false;
+    const float bx = *(const float*)(b + OBJ_POS_OFFSET);
+    const float bz = *(const float*)(b + OBJ_POS_OFFSET + 8);
+    if (!isfinite(bx) || !isfinite(bz)) return false;
+    outX = bx;
+    outZ = bz;
+    return true;
+}
+
+static bool TryReadValidSoftSyncBuildingIdentity(const BYTE* b,
+                                                 float& outX, float& outY, float& outZ,
+                                                 int16_t& outCat)
+{
+    outX = 0.0f;
+    outY = 0.0f;
+    outZ = 0.0f;
+    outCat = -2;
+    if (!b || !IsPointerLikeX64((uint64_t)(uintptr_t)b)) return false;
+    if (IsDemolishingOrCollapsingBldRaw(b)) return false;
+    const BYTE* typePtr = *(const BYTE* const*)(b + BLD_TYPE_OFFSET);
+    if (typePtr == nullptr) {
+        outCat = -1;
+    } else {
+        if (!IsPointerLikeX64((uint64_t)(uintptr_t)typePtr)) return false;
+        const int32_t cat = *(const int32_t*)(typePtr + BLD_TYPE_CAT_OFF);
+        if (cat < 0 || cat > 32767) return false;
+        outCat = static_cast<int16_t>(cat);
+    }
+    const float bx = *(const float*)(b + OBJ_POS_OFFSET);
+    const float by = *(const float*)(b + OBJ_POS_OFFSET + 4);
+    const float bz = *(const float*)(b + OBJ_POS_OFFSET + 8);
+    if (!isfinite(bx) || !isfinite(by) || !isfinite(bz)) return false;
+    outX = bx;
+    outY = by;
+    outZ = bz;
+    return true;
+}
+
 static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEntry& out)
 {
     bool ok = false;
@@ -563,7 +618,18 @@ static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEn
         out.place = place;
         out.vehicleId = *(unsigned*)(v + VEH_ID_OFFSET);
         BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
-        out.currentBldId = effBld ? *(int*)effBld : -1;
+        float bldPosX = 0.0f;
+        float bldPosZ = 0.0f;
+        if (TryReadParkedBuildingPosRaw(effBld, bldPosX, bldPosZ)) {
+            const int rawBldId = *(const int*)effBld;
+            out.currentBldId = (rawBldId >= 0) ? rawBldId : 0;
+            out.currentBldPosX = bldPosX;
+            out.currentBldPosZ = bldPosZ;
+        } else {
+            out.currentBldId = -1;
+            out.currentBldPosX = 0.0f;
+            out.currentBldPosZ = 0.0f;
+        }
         out.scheduleIdx = *(int*)(v + VEH_SCHED_IDX_OFFSET);
         out.fuel = *(float*)(v + VEH_FUEL_OFFSET);
         out.speed = *(float*)(v + VEH_SPEED_OFFSET);
@@ -613,6 +679,12 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
 {
     bool ok = false;
     __try {
+        float posX = 0.0f;
+        float posY = 0.0f;
+        float posZ = 0.0f;
+        int16_t category = -2;
+        if (!TryReadValidSoftSyncBuildingIdentity(b, posX, posY, posZ, category)) return false;
+
         BYTE* sBeg = *(BYTE**)(b + BLD_STORAGE_OFFSET);
         BYTE* sEnd = *(BYTE**)(b + BLD_STORAGE_OFFSET + 8);
         float produced = *(float*)(b + BLD_PRODUCED_OFFSET);
@@ -621,7 +693,7 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
         if (sBeg && sEnd >= sBeg && (sEnd - sBeg) % BLD_STORAGE_SLOT_SIZE == 0) {
             ns = (size_t)((sEnd - sBeg) / BLD_STORAGE_SLOT_SIZE);
         }
-        if (skipEmpty && ns == 0 && produced == 0.0f && progress >= 0.9999f) return false;
+        if (skipEmpty && ns == 0 && produced == 0.0f && progress >= 1.0f) return false;
         if (ns > SOFT_SYNC_BLD_SLOTS_MAX) ns = SOFT_SYNC_BLD_SLOTS_MAX;
 
         memset(&out, 0, sizeof(out));
@@ -631,6 +703,10 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
         out.produced = produced;
         out.slotCount = (unsigned char)ns;
         out.reserved = list;
+        out.posX = posX;
+        out.posY = posY;
+        out.posZ = posZ;
+        out.category = category;
         if (outRoll) {
             outRoll->utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
             outRoll->prodTimer = *(const float*)(b + BLD_PRODUCED_TIMER_OFFSET);
@@ -674,7 +750,7 @@ static bool IsActivelyOperatingBuildingRaw(const BYTE* b)
 {
     if (!b) return false;
     const float progress = *(const float*)(b + BLD_PROGRESS_OFFSET);
-    if (isfinite(progress) && progress < 0.9999f) return true;
+    if (isfinite(progress) && progress < 1.0f) return true;
     const float produced = *(const float*)(b + BLD_PRODUCED_OFFSET);
     if (isfinite(produced) && produced > 0.0f) return true;
     const float utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
@@ -1324,7 +1400,7 @@ static void RefreshVehicleBatchAtBoundary(const BYTE* w, VehicleSoftSyncMsg* msg
         if (e.vehicleId == 0xFFFFFFFFu) continue;
         int resolvedPlace = e.place;
         BYTE* v = FindIdWithHint(begin, total, e.place, e.vehicleId, VEH_ID_OFFSET,
-                                 g_missTables[0], missVehBuilt, &resolvedPlace);
+                                 g_vehMissTable, missVehBuilt, &resolvedPlace);
         if (!v || IsVehicleInSpaceFlightRaw(w, v)) {
             e.vehicleId = 0xFFFFFFFFu;
             e.place = -1;
@@ -1336,6 +1412,94 @@ static void RefreshVehicleBatchAtBoundary(const BYTE* w, VehicleSoftSyncMsg* msg
             e.place = -1;
         }
     }
+}
+
+static bool MatchesSoftSyncBldIdentity(const BYTE* b, const VehicleSoftSyncBldEntry& e)
+{
+    if (e.category < -1 || !isfinite(e.posX) || !isfinite(e.posY) || !isfinite(e.posZ)) return false;
+    float bx = 0.0f;
+    float by = 0.0f;
+    float bz = 0.0f;
+    int16_t cat = -2;
+    if (!TryReadValidSoftSyncBuildingIdentity(b, bx, by, bz, cat)) return false;
+    return cat == e.category &&
+           fabsf(bx - e.posX) <= 0.5f &&
+           fabsf(bz - e.posZ) <= 0.5f &&
+           fabsf(by - e.posY) < 1.0f;
+}
+
+static BYTE* TryResolveBldHintInList(BYTE* const* begin, size_t total, int idx,
+                                     unsigned char listKind, const VehicleSoftSyncBldEntry& e,
+                                     int* outPlace, unsigned char* outListKind)
+{
+    if (!begin || idx < 0 || (size_t)idx >= total) return nullptr;
+    BYTE* cand = begin[idx];
+    if (!cand || *(const int*)cand != e.bldId) return nullptr;
+    if (!MatchesSoftSyncBldIdentity(cand, e)) return nullptr;
+    if (outPlace) *outPlace = idx;
+    if (outListKind) *outListKind = listKind;
+    return cand;
+}
+
+static void ScanBldListForUniqueMatch(BYTE* const* begin, size_t total, unsigned char listKind,
+                                      const VehicleSoftSyncBldEntry& e,
+                                      BYTE*& ioMatch, int& ioPlace, unsigned char& ioListKind,
+                                      int& ioMatchCount)
+{
+    if (!begin || total == 0 || ioMatchCount > 1) return;
+    for (size_t i = 0; i < total; ++i) {
+        BYTE* cand = begin[i];
+        if (!cand || cand == ioMatch) continue;
+        if (!MatchesSoftSyncBldIdentity(cand, e)) continue;
+        ++ioMatchCount;
+        if (ioMatchCount == 1) {
+            ioMatch = cand;
+            ioPlace = static_cast<int>(i);
+            ioListKind = listKind;
+        } else {
+            ioMatch = nullptr;
+            return;
+        }
+    }
+}
+
+static BYTE* ResolveBuildingByIdentity(BYTE* const* beginBld, size_t totalBld,
+                                       BYTE* const* beginCon, size_t totalCon,
+                                       const VehicleSoftSyncBldEntry& e,
+                                       int* outPlace = nullptr,
+                                       unsigned char* outListKind = nullptr)
+{
+    if (e.bldId < 0 || e.category < -1) return nullptr;
+    BYTE* const* firstList = (e.reserved == 1) ? beginCon : beginBld;
+    const size_t firstTotal = (e.reserved == 1) ? totalCon : totalBld;
+    const unsigned char firstKind = (e.reserved == 1) ? 1u : 0u;
+    BYTE* const* secondList = (e.reserved == 1) ? beginBld : beginCon;
+    const size_t secondTotal = (e.reserved == 1) ? totalBld : totalCon;
+    const unsigned char secondKind = (e.reserved == 1) ? 0u : 1u;
+
+    const int hints[2] = { e.place, e.bldId };
+    for (int h = 0; h < 2; ++h) {
+        if (h == 1 && hints[1] == hints[0]) continue;
+        if (BYTE* hit = TryResolveBldHintInList(firstList, firstTotal, hints[h], firstKind, e, outPlace, outListKind)) {
+            return hit;
+        }
+        if (BYTE* hit = TryResolveBldHintInList(secondList, secondTotal, hints[h], secondKind, e, outPlace, outListKind)) {
+            return hit;
+        }
+    }
+
+    BYTE* uniqueMatch = nullptr;
+    int uniquePlace = -1;
+    unsigned char uniqueKind = e.reserved;
+    int matchCount = 0;
+    ScanBldListForUniqueMatch(firstList, firstTotal, firstKind, e,
+                              uniqueMatch, uniquePlace, uniqueKind, matchCount);
+    ScanBldListForUniqueMatch(secondList, secondTotal, secondKind, e,
+                              uniqueMatch, uniquePlace, uniqueKind, matchCount);
+    if (matchCount != 1 || !uniqueMatch) return nullptr;
+    if (outPlace) *outPlace = uniquePlace;
+    if (outListKind) *outListKind = uniqueKind;
+    return uniqueMatch;
 }
 
 static void RefreshBuildingBatchAtBoundary(const BYTE* w, VehicleSoftSyncBldBatch* bldBatch,
@@ -1352,36 +1516,13 @@ static void RefreshBuildingBatchAtBoundary(const BYTE* w, VehicleSoftSyncBldBatc
     size_t totalCon = (beginCon && endCon > beginCon) ? (size_t)(endCon - beginCon) : 0;
     if (totalCon > MAX_BUILDINGS_SCAN) totalCon = 0;
 
-    bool missBldBuilt = false;
-    bool missConBuilt = false;
     for (unsigned i = 0; i < bldBatch->count; ++i) {
         VehicleSoftSyncBldEntry& e = bldBatch->entries[i];
         if (e.bldId < 0) continue;
         int resolvedPlace = e.place;
         unsigned char listKind = e.reserved;
-        BYTE* b = nullptr;
-        const uint32_t targetId = (uint32_t)e.bldId;
-        if (listKind == 1) {
-            if (beginCon && totalCon > 0) {
-                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u,
-                                   g_missTables[2], missConBuilt, &resolvedPlace);
-            }
-            if (!b && beginBld && totalBld > 0) {
-                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u,
-                                   g_missTables[1], missBldBuilt, &resolvedPlace);
-                if (b) listKind = 0;
-            }
-        } else {
-            if (beginBld && totalBld > 0) {
-                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u,
-                                   g_missTables[1], missBldBuilt, &resolvedPlace);
-            }
-            if (!b && beginCon && totalCon > 0) {
-                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u,
-                                   g_missTables[2], missConBuilt, &resolvedPlace);
-                if (b) listKind = 1;
-            }
-        }
+        BYTE* b = ResolveBuildingByIdentity(beginBld, totalBld, beginCon, totalCon, e,
+                                            &resolvedPlace, &listKind);
         VehicleSoftSyncBldRolloverEntry* rollEntry =
             (rollBatch && i < rollBatch->count) ? &rollBatch->entries[i] : nullptr;
         if (!b || !FillBldEntrySafe(b, resolvedPlace, listKind, e, rollEntry, false)) {
@@ -1561,6 +1702,53 @@ static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
     }
 }
 
+static void ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t totalBld,
+                                             const VehicleSoftSyncBldEntry& e,
+                                             const VehicleSoftSyncBldRolloverEntry* rollEntry)
+{
+    const float prevProg = *(const float*)(b + BLD_PROGRESS_OFFSET);
+    if (!isfinite(prevProg) || !isfinite(e.progress)) return;
+    // Never mix construction-phase staged materials (< 1.0f) with operational storage (>= 1.0f),
+    // nor force-complete or revert a completed building across the 1.0f completion transition.
+    const bool localUnderConstruction = (prevProg < 1.0f);
+    const bool hostUnderConstruction = (e.progress < 1.0f);
+    if (localUnderConstruction != hostUnderConstruction) return;
+
+    const float prevProd = *(const float*)(b + BLD_PRODUCED_OFFSET);
+    const bool progChanged = localUnderConstruction && fabsf(prevProg - e.progress) > 1e-4f;
+    const bool prodChanged = isfinite(e.produced) &&
+                             (!isfinite(prevProd) || fabsf(prevProd - e.produced) > 1e-4f);
+    if (progChanged) *(float*)(b + BLD_PROGRESS_OFFSET) = e.progress;
+    if (isfinite(e.produced)) *(float*)(b + BLD_PRODUCED_OFFSET) = e.produced;
+    if (rollEntry) {
+        if (isfinite(rollEntry->utilRatio) && rollEntry->utilRatio >= 0.0f) {
+            *(float*)(b + BLD_UTILIZATION_RATIO_OFFSET) = rollEntry->utilRatio;
+        }
+        if (isfinite(rollEntry->prodTimer) && rollEntry->prodTimer >= 0.0f) {
+            *(float*)(b + BLD_PRODUCED_TIMER_OFFSET) = rollEntry->prodTimer;
+        }
+    }
+
+    bool storChanged = false;
+    BYTE* sBeg = *(BYTE**)(b + BLD_STORAGE_OFFSET);
+    BYTE* sEnd = *(BYTE**)(b + BLD_STORAGE_OFFSET + 8);
+    if (sBeg && sEnd >= sBeg && (sEnd - sBeg) % BLD_STORAGE_SLOT_SIZE == 0) {
+        size_t ns = (size_t)((sEnd - sBeg) / BLD_STORAGE_SLOT_SIZE);
+        size_t syncSlots = e.slotCount < ns ? e.slotCount : ns;
+        if (syncSlots > SOFT_SYNC_BLD_SLOTS_MAX) syncSlots = SOFT_SYNC_BLD_SLOTS_MAX;
+        for (size_t s = 0; s < syncSlots; s++) {
+            if (SyncBuildingStorageSlot(w, sBeg + s * BLD_STORAGE_SLOT_SIZE,
+                                        e.slotEntryCount[s], e.resHash[s], e.amount[s])) {
+                storChanged = true;
+            }
+        }
+    }
+    if (progChanged || prodChanged || storChanged) {
+        g_vssDiag.bldUpdated++;
+        MaybeLogSoftSyncBldHealSample(e, totalBld, prevProg, progChanged, prevProd, prodChanged, storChanged);
+    }
+}
+
 static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCount,
                                    const VehicleSoftSyncBldRolloverBatch* rollBatch)
 {
@@ -1576,67 +1764,15 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
 
     if (totalBld == 0 && totalCon == 0) return false;
 
-    bool missBldBuilt = false;
-    bool missConBuilt = false;
     const VehicleSoftSyncBldEntry* entries = (const VehicleSoftSyncBldEntry*)(bldPtr + sizeof(unsigned) * 2);
     for (unsigned i = 0; i < bldCount; i++) {
         const VehicleSoftSyncBldEntry& e = entries[i];
         if (e.bldId < 0) continue;
-        BYTE* b = nullptr;
-        const uint32_t targetId = (uint32_t)e.bldId;
-        if (e.reserved == 1) {
-            if (beginCon && totalCon > 0) {
-                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u, g_missTables[2], missConBuilt);
-            }
-            if (!b && beginBld && totalBld > 0) {
-                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u, g_missTables[1], missBldBuilt);
-            }
-        } else {
-            if (beginBld && totalBld > 0) {
-                b = FindIdWithHint(beginBld, totalBld, e.place, targetId, 0u, g_missTables[1], missBldBuilt);
-            }
-            if (!b && beginCon && totalCon > 0) {
-                b = FindIdWithHint(beginCon, totalCon, e.place, targetId, 0u, g_missTables[2], missConBuilt);
-            }
-        }
+        BYTE* b = ResolveBuildingByIdentity(beginBld, totalBld, beginCon, totalCon, e);
         if (!b) continue;
-        const float prevProg = *(float*)(b + BLD_PROGRESS_OFFSET);
-        const float prevProd = *(float*)(b + BLD_PRODUCED_OFFSET);
-        const bool progChanged = isfinite(e.progress) &&
-                                 (!isfinite(prevProg) || fabsf(prevProg - e.progress) > 1e-4f ||
-                                  ((prevProg < 1.0f) != (e.progress < 1.0f)));
-        const bool prodChanged = isfinite(e.produced) &&
-                                 (!isfinite(prevProd) || fabsf(prevProd - e.produced) > 1e-4f);
-        if (isfinite(e.progress)) *(float*)(b + BLD_PROGRESS_OFFSET) = e.progress;
-        if (isfinite(e.produced)) *(float*)(b + BLD_PRODUCED_OFFSET) = e.produced;
-        if (rollBatch && i < rollBatch->count) {
-            const VehicleSoftSyncBldRolloverEntry& re = rollBatch->entries[i];
-            if (isfinite(re.utilRatio) && re.utilRatio >= 0.0f) {
-                *(float*)(b + BLD_UTILIZATION_RATIO_OFFSET) = re.utilRatio;
-            }
-            if (isfinite(re.prodTimer) && re.prodTimer >= 0.0f) {
-                *(float*)(b + BLD_PRODUCED_TIMER_OFFSET) = re.prodTimer;
-            }
-        }
-
-        bool storChanged = false;
-        BYTE* sBeg = *(BYTE**)(b + BLD_STORAGE_OFFSET);
-        BYTE* sEnd = *(BYTE**)(b + BLD_STORAGE_OFFSET + 8);
-        if (sBeg && sEnd >= sBeg && (sEnd - sBeg) % BLD_STORAGE_SLOT_SIZE == 0) {
-            size_t ns = (size_t)((sEnd - sBeg) / BLD_STORAGE_SLOT_SIZE);
-            size_t syncSlots = e.slotCount < ns ? e.slotCount : ns;
-            if (syncSlots > SOFT_SYNC_BLD_SLOTS_MAX) syncSlots = SOFT_SYNC_BLD_SLOTS_MAX;
-            for (size_t s = 0; s < syncSlots; s++) {
-                if (SyncBuildingStorageSlot(w, sBeg + s * BLD_STORAGE_SLOT_SIZE,
-                                            e.slotEntryCount[s], e.resHash[s], e.amount[s])) {
-                    storChanged = true;
-                }
-            }
-        }
-        if (progChanged || prodChanged || storChanged) {
-            g_vssDiag.bldUpdated++;
-            MaybeLogSoftSyncBldHealSample(e, totalBld, prevProg, progChanged, prevProd, prodChanged, storChanged);
-        }
+        const VehicleSoftSyncBldRolloverEntry* rollEntry =
+            (rollBatch && i < rollBatch->count) ? &rollBatch->entries[i] : nullptr;
+        ApplySingleSoftSyncBuildingEntry(w, b, totalBld, e, rollEntry);
     }
     return true;
 }
@@ -1980,7 +2116,21 @@ static void LogSchedIdxMismatchWithWeatherAndCo(const BYTE* w, const BYTE* effBl
          precip, temp, snowing, sky, coTimer, coCooldown);
 }
 
-static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e, float& batchMaxDriftSq)
+static void AccumulatePostSyncDriftSq(const BYTE* v, const VehicleSoftSyncEntry& e,
+                                      float& batchMaxPostDriftSq)
+{
+    const float* pos = (const float*)(v + VEH_POS_OFFSET);
+    const float pdx = e.pos[0] - pos[0];
+    const float pdy = e.pos[1] - pos[1];
+    const float pdz = e.pos[2] - pos[2];
+    const float postDistSq = pdx * pdx + pdy * pdy + pdz * pdz;
+    if (isfinite(postDistSq) && postDistSq > batchMaxPostDriftSq && postDistSq < 1e6f) {
+        batchMaxPostDriftSq = postDistSq;
+    }
+}
+
+static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
+                                   float& batchMaxDriftSq, float& batchMaxPostDriftSq)
 {
     if (IsVehicleInSpaceFlightRaw(w, v)) return;
     g_vssDiag.vehiclesSynced++;
@@ -1992,8 +2142,15 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
     if (AssignFloatIfChanged(v, VEH_WEAR2_OFFSET, e.wear[2], false)) vehChanged = true;
 
     BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
-    int localBldId = effBld ? *(int*)effBld : -1;
-    bool stoppedAtBld = (effBld != nullptr || e.currentBldId >= 0);
+    float localBldX = 0.0f;
+    float localBldZ = 0.0f;
+    const bool localHasBld = TryReadParkedBuildingPosRaw(effBld, localBldX, localBldZ);
+    const bool hostHasBld = (e.currentBldId >= 0) &&
+                            isfinite(e.currentBldPosX) && isfinite(e.currentBldPosZ);
+    const bool sameParkedBld = (localHasBld == hostHasBld) &&
+                               (!hostHasBld || (fabsf(localBldX - e.currentBldPosX) <= 0.5f &&
+                                                fabsf(localBldZ - e.currentBldPosZ) <= 0.5f));
+    bool stoppedAtBld = (localHasBld || hostHasBld);
     const unsigned long long cargoBefore = g_vssDiag.cargoUpdated;
     SyncVehicleCargo(w, v, e, stoppedAtBld);
     if (g_vssDiag.cargoUpdated != cargoBefore) vehChanged = true;
@@ -2005,6 +2162,7 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
     int localSched = *(int*)(v + VEH_SCHED_IDX_OFFSET);
     if (localSched != e.scheduleIdx) {
         if (vehChanged) g_vssDiag.vehUpdated++;
+        const int localBldId = localHasBld ? *(const int*)effBld : -1;
         LogSchedIdxMismatchWithWeatherAndCo(w, effBld, e, localSched, localBldId);
         return;
     }
@@ -2024,16 +2182,17 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
                     *(const void* const*)(v + VEH_LINK_PTR_OFFSET) != nullptr);
     bool isDocked = (*(const void* const*)(v + 0x528) != nullptr);
 
-    if (e.currentBldId >= 0 && localBldId == e.currentBldId) {
+    if (hostHasBld && sameParkedBld) {
         if (distSq > 1e-4f && distSq < 400.0f && !isChild && !isDocked) {
             ApplyVehicleTranslationWithChildren(v, dx, dy, dz, false);
             g_vssDiag.posSnapped++;
             vehChanged = true;
         }
+        AccumulatePostSyncDriftSq(v, e, batchMaxPostDriftSq);
         if (vehChanged) g_vssDiag.vehUpdated++;
         return;
     }
-    if (e.currentBldId < 0 && localBldId < 0 && !isChild && !isDocked) {
+    if (!hostHasBld && !localHasBld && !isChild && !isDocked) {
         if (VehicleSoftSync_IsRailSplinePositionManaged(v)) {
             if (TryBlendRailSplineLeadVehicle(v, e, dx, dy, dz, distSq)) {
                 vehChanged = true;
@@ -2053,6 +2212,7 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
             }
         }
     }
+    AccumulatePostSyncDriftSq(v, e, batchMaxPostDriftSq);
     if (vehChanged) g_vssDiag.vehUpdated++;
 }
 
@@ -2083,16 +2243,18 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
             size_t total = (size_t)(end - begin);
             if (total <= MAX_VEHICLES_SCAN) {
                 float batchMaxDriftSq = 0.0f;
+                float batchMaxPostDriftSq = 0.0f;
                 bool missVehBuilt = false;
                 for (unsigned i = 0; i < msg->count; i++) {
                     const VehicleSoftSyncEntry& e = msg->entries[i];
                     if (e.vehicleId == 0xFFFFFFFFu) continue;
                     BYTE* v = FindIdWithHint(begin, total, e.place, e.vehicleId, VEH_ID_OFFSET,
-                                             g_missTables[0], missVehBuilt);
-                    if (v) SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq);
+                                             g_vehMissTable, missVehBuilt);
+                    if (v) SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq, batchMaxPostDriftSq);
                 }
                 float maxDriftM = sqrtf(batchMaxDriftSq);
                 g_vssDiag.lastMaxDriftM = maxDriftM;
+                g_vssDiag.lastPostSyncMaxDriftM = sqrtf(batchMaxPostDriftSq);
                 if (maxDriftM > g_vssDiag.allTimeMaxDriftM) g_vssDiag.allTimeMaxDriftM = maxDriftM;
                 g_vssDiag.batchesApplied++;
                 ok = true;
@@ -2103,4 +2265,188 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
     }
     DiagLog_EndSafeSeh();
     return ok;
+}
+
+static void InitMockSoftSyncBldForTest(BYTE* b, BYTE* typeBuf, int bldIdx, int32_t cat,
+                                       float x, float z, float progress, float produced,
+                                       BYTE* slotBuf, BYTE* entryBuf, const char* resName, float amount)
+{
+    memset(b, 0, 0x1000u);
+    if (typeBuf) {
+        memset(typeBuf, 0, 0x400u);
+        *(int32_t*)(typeBuf + BLD_TYPE_CAT_OFF) = cat;
+    }
+    *(int*)b = bldIdx;
+    *(BYTE**)(b + BLD_TYPE_OFFSET) = typeBuf;
+    *(float*)(b + OBJ_POS_OFFSET) = x;
+    *(float*)(b + OBJ_POS_OFFSET + 4) = 10.0f;
+    *(float*)(b + OBJ_POS_OFFSET + 8) = z;
+    *(float*)(b + BLD_PROGRESS_OFFSET) = progress;
+    *(float*)(b + BLD_PRODUCED_OFFSET) = produced;
+    memset(slotBuf, 0, BLD_STORAGE_SLOT_SIZE);
+    memset(entryBuf, 0, CARGO_ENTRY_SIZE);
+    *(const char**)entryBuf = resName;
+    *(float*)(entryBuf + CARGO_AMOUNT_OFFSET) = amount;
+    *(BYTE**)(slotBuf + 0x00) = entryBuf;
+    *(BYTE**)(slotBuf + 0x08) = entryBuf + CARGO_ENTRY_SIZE;
+    *(BYTE**)(slotBuf + 0x10) = entryBuf + CARGO_ENTRY_SIZE;
+    *(BYTE**)(b + BLD_STORAGE_OFFSET) = slotBuf;
+    *(BYTE**)(b + BLD_STORAGE_OFFSET + 8) = slotBuf + BLD_STORAGE_SLOT_SIZE;
+}
+
+bool VehicleSoftSync_TestShiftedBldApply()
+{
+    std::vector<BYTE> mockWorld(0x20000u, 0);
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0);
+    char* resCoal = reinterpret_cast<char*>(resTable.data());
+    strcpy_s(resCoal, 32, "coal");
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET + 8) = resTable.data() + resTable.size();
+
+    std::vector<BYTE> hostBlds(6u * 0x1000u, 0);
+    std::vector<BYTE> hostTypes(5u * 0x400u, 0);
+    std::vector<BYTE> hostSlots(6u * BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> hostEntries(6u * CARGO_ENTRY_SIZE, 0);
+    BYTE* hb0 = hostBlds.data() + 0u * 0x1000u;
+    BYTE* hb1 = hostBlds.data() + 1u * 0x1000u;
+    BYTE* hb2 = hostBlds.data() + 2u * 0x1000u;
+    BYTE* hbOp = hostBlds.data() + 3u * 0x1000u;
+    BYTE* hbNullCon = hostBlds.data() + 4u * 0x1000u;
+    BYTE* hbDemol = hostBlds.data() + 5u * 0x1000u;
+
+    InitMockSoftSyncBldForTest(hb0, hostTypes.data() + 0u * 0x400u, 0, 5,
+                               100.0f, 200.0f, 0.30f, 0.0f,
+                               hostSlots.data() + 0u * BLD_STORAGE_SLOT_SIZE,
+                               hostEntries.data() + 0u * CARGO_ENTRY_SIZE, resCoal, 15.0f);
+    InitMockSoftSyncBldForTest(hb1, hostTypes.data() + 1u * 0x400u, 1, 12,
+                               300.0f, 400.0f, 0.65f, 0.0f,
+                               hostSlots.data() + 1u * BLD_STORAGE_SLOT_SIZE,
+                               hostEntries.data() + 1u * CARGO_ENTRY_SIZE, resCoal, 42.5f);
+    // Uninitialized padding bytes +0xEA9..+0xEAB after 1-byte uint8_t +0xEA8 must NEVER be treated as demolishing.
+    hb1[BLD_IS_DEMOLITION_SITE_OFFSET + 1u] = 0xFFu;
+    hb1[BLD_IS_DEMOLITION_SITE_OFFSET + 2u] = 0xAAu;
+    hb1[BLD_IS_DEMOLITION_SITE_OFFSET + 3u] = 0x55u;
+    InitMockSoftSyncBldForTest(hb2, hostTypes.data() + 2u * 0x400u, 2, 8,
+                               500.0f, 600.0f, 0.75f, 18.0f,
+                               hostSlots.data() + 2u * BLD_STORAGE_SLOT_SIZE,
+                               hostEntries.data() + 2u * CARGO_ENTRY_SIZE, resCoal, 90.0f);
+    InitMockSoftSyncBldForTest(hbOp, hostTypes.data() + 3u * 0x400u, 3, 9,
+                               620.0f, 720.0f, 1.0f, 18.0f,
+                               hostSlots.data() + 3u * BLD_STORAGE_SLOT_SIZE,
+                               hostEntries.data() + 3u * CARGO_ENTRY_SIZE, resCoal, 90.0f);
+    // Null-type infrastructure construction site (typePtr == nullptr -> category == -1).
+    InitMockSoftSyncBldForTest(hbNullCon, nullptr, 14, -1,
+                               810.0f, 820.0f, 0.80f, 0.0f,
+                               hostSlots.data() + 4u * BLD_STORAGE_SLOT_SIZE,
+                               hostEntries.data() + 4u * CARGO_ENTRY_SIZE, resCoal, 28.0f);
+    InitMockSoftSyncBldForTest(hbDemol, hostTypes.data() + 4u * 0x400u, 5, 5,
+                               700.0f, 800.0f, 0.50f, 0.0f,
+                               hostSlots.data() + 5u * BLD_STORAGE_SLOT_SIZE,
+                               hostEntries.data() + 5u * CARGO_ENTRY_SIZE, resCoal, 11.0f);
+    hbDemol[BLD_IS_DEMOLITION_SITE_OFFSET] = 1u;
+
+    float parkedX = 0.0f;
+    float parkedZ = 0.0f;
+    if (!TryReadParkedBuildingPosRaw(hb1, parkedX, parkedZ)) return false;
+
+    std::unique_ptr<VehicleSoftSyncBldBatch> batch(new VehicleSoftSyncBldBatch());
+    memset(batch.get(), 0, sizeof(*batch));
+    batch->magic = VSS_BLD_STORAGE_MAGIC;
+    VehicleSoftSyncBldEntry demolTest = {};
+    if (FillBldEntrySafe(hbDemol, 5, 0, demolTest, nullptr, false)) return false;
+    hbDemol[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+    hbDemol[BLD_COLLAPSE_ACTIVE_OFFSET] = 1u;
+    if (FillBldEntrySafe(hbDemol, 5, 0, demolTest, nullptr, false)) return false;
+
+    if (!FillBldEntrySafe(hb0, 0, 0, batch->entries[0], nullptr, false)) return false;
+    if (!FillBldEntrySafe(hb1, 1, 0, batch->entries[1], nullptr, false)) return false;
+    if (!FillBldEntrySafe(hb2, 2, 0, batch->entries[2], nullptr, false)) return false;
+    if (!FillBldEntrySafe(hbOp, 3, 0, batch->entries[3], nullptr, false)) return false;
+    if (!FillBldEntrySafe(hbNullCon, 1, 1, batch->entries[4], nullptr, false)) return false;
+    if (batch->entries[4].category != -1) return false;
+    batch->count = 5u;
+
+    // Client: hb0 collapsed; [1, 2, 3] shifted to indices [0, 1, 2] with *(int*) updated,
+    // plus an unrelated category-5 building at index 3 that must NOT be corrupted by hb0,
+    // and a shifted null-type road/pipe construction site at conVec[0].
+    std::vector<BYTE> cliBlds(5u * 0x1000u, 0);
+    std::vector<BYTE> cliTypes(4u * 0x400u, 0);
+    std::vector<BYTE> cliSlots(5u * BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> cliEntries(5u * CARGO_ENTRY_SIZE, 0);
+    BYTE* cb1 = cliBlds.data() + 0u * 0x1000u;
+    BYTE* cb2 = cliBlds.data() + 1u * 0x1000u;
+    BYTE* cbOp = cliBlds.data() + 2u * 0x1000u;
+    BYTE* cbUnrelated = cliBlds.data() + 3u * 0x1000u;
+    BYTE* cbNullCon = cliBlds.data() + 4u * 0x1000u;
+
+    InitMockSoftSyncBldForTest(cb1, cliTypes.data() + 0u * 0x400u, 0, 12,
+                               300.1f, 399.9f, 0.40f, 0.0f,
+                               cliSlots.data() + 0u * BLD_STORAGE_SLOT_SIZE,
+                               cliEntries.data() + 0u * CARGO_ENTRY_SIZE, resCoal, 5.0f);
+    cb1[BLD_IS_DEMOLITION_SITE_OFFSET + 1u] = 0x11u;
+    cb1[BLD_IS_DEMOLITION_SITE_OFFSET + 2u] = 0x22u;
+    cb1[BLD_IS_DEMOLITION_SITE_OFFSET + 3u] = 0x33u;
+    // cb2 is already finished (1.0f) on Client while Host packet hb2 is still 0.75f:
+    // entire entry (progress, produced, AND storage) must be skipped cleanly!
+    InitMockSoftSyncBldForTest(cb2, cliTypes.data() + 1u * 0x400u, 1, 8,
+                               500.0f, 600.0f, 1.0f, 2.0f,
+                               cliSlots.data() + 1u * BLD_STORAGE_SLOT_SIZE,
+                               cliEntries.data() + 1u * CARGO_ENTRY_SIZE, resCoal, 10.0f);
+    InitMockSoftSyncBldForTest(cbOp, cliTypes.data() + 2u * 0x400u, 2, 9,
+                               620.0f, 720.0f, 1.0f, 2.0f,
+                               cliSlots.data() + 2u * BLD_STORAGE_SLOT_SIZE,
+                               cliEntries.data() + 2u * CARGO_ENTRY_SIZE, resCoal, 10.0f);
+    InitMockSoftSyncBldForTest(cbUnrelated, cliTypes.data() + 3u * 0x400u, 3, 5,
+                               900.0f, 950.0f, 0.20f, 0.0f,
+                               cliSlots.data() + 3u * BLD_STORAGE_SLOT_SIZE,
+                               cliEntries.data() + 3u * CARGO_ENTRY_SIZE, resCoal, 7.0f);
+    InitMockSoftSyncBldForTest(cbNullCon, nullptr, 13, -1,
+                               810.05f, 819.95f, 0.35f, 0.0f,
+                               cliSlots.data() + 4u * BLD_STORAGE_SLOT_SIZE,
+                               cliEntries.data() + 4u * CARGO_ENTRY_SIZE, resCoal, 4.0f);
+
+    BYTE* cliVec[4] = { cb1, cb2, cbOp, cbUnrelated };
+    BYTE* cliConVec[1] = { cbNullCon };
+    *(BYTE***)(mockWorld.data() + WORLD_BUILDINGS_OFFSET) = cliVec;
+    *(BYTE***)(mockWorld.data() + WORLD_BUILDINGS_OFFSET + 8) = cliVec + 4;
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET) = cliConVec;
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET + 8) = cliConVec + 1;
+
+    if (!ApplySoftSyncBuildings(mockWorld.data(), reinterpret_cast<const BYTE*>(batch.get()),
+                                batch->count, nullptr)) {
+        return false;
+    }
+
+    const float cb1Prog = *(const float*)(cb1 + BLD_PROGRESS_OFFSET);
+    const float cb1Coal = *(const float*)(cliEntries.data() + 0u * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+    const float cb2Prog = *(const float*)(cb2 + BLD_PROGRESS_OFFSET);
+    const float cb2Prod = *(const float*)(cb2 + BLD_PRODUCED_OFFSET);
+    const float cb2Coal = *(const float*)(cliEntries.data() + 1u * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+    const float cbOpProg = *(const float*)(cbOp + BLD_PROGRESS_OFFSET);
+    const float cbOpProd = *(const float*)(cbOp + BLD_PRODUCED_OFFSET);
+    const float cbOpCoal = *(const float*)(cliEntries.data() + 2u * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+    const float unrProg = *(const float*)(cbUnrelated + BLD_PROGRESS_OFFSET);
+    const float unrCoal = *(const float*)(cliEntries.data() + 3u * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+    const float nullConProg = *(const float*)(cbNullCon + BLD_PROGRESS_OFFSET);
+    const float nullConCoal = *(const float*)(cliEntries.data() + 4u * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+
+    if (fabsf(cb1Prog - 0.65f) > 1e-4f || fabsf(cb1Coal - 42.5f) > 1e-4f) return false;
+    if (fabsf(cb2Prog - 1.0f) > 1e-4f || fabsf(cb2Prod - 2.0f) > 1e-4f || fabsf(cb2Coal - 10.0f) > 1e-4f) return false;
+    if (fabsf(cbOpProg - 1.0f) > 1e-4f || fabsf(cbOpProd - 18.0f) > 1e-4f || fabsf(cbOpCoal - 90.0f) > 1e-4f) return false;
+    if (fabsf(unrProg - 0.20f) > 1e-4f || fabsf(unrCoal - 7.0f) > 1e-4f) return false;
+    if (fabsf(nullConProg - 0.80f) > 1e-4f || fabsf(nullConCoal - 28.0f) > 1e-4f) return false;
+
+    // Verify Host completion transition (e.progress = 1.0f, operational storage = 0.0f)
+    // skips the ENTIRE entry on unfinished Client cb1 (0.65f), preserving BOTH progress
+    // AND staged construction materials (42.5f coal in BLD_STORAGE_OFFSET)!
+    batch->entries[1].progress = 1.0f;
+    batch->entries[1].slotEntryCount[0] = 0u;
+    batch->entries[1].amount[0][0] = 0.0f;
+    if (!ApplySoftSyncBuildings(mockWorld.data(), reinterpret_cast<const BYTE*>(batch.get()),
+                                batch->count, nullptr)) {
+        return false;
+    }
+    const float cb1ProgAfter = *(const float*)(cb1 + BLD_PROGRESS_OFFSET);
+    const float cb1CoalAfter = *(const float*)(cliEntries.data() + 0u * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+    return fabsf(cb1ProgAfter - 0.65f) <= 1e-4f && fabsf(cb1CoalAfter - 42.5f) <= 1e-4f;
 }

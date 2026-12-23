@@ -4166,6 +4166,40 @@ static_assert(SITE_VEH_WIN_REVERSE_TURN_PATCH_RVA == 0x8192CAu &&
               WND_FOLLOW_CAM_TARGET_OFFSET == WND_SUB_PTR_OFFSET,
               "Vehicle window inline action patch RVAs, rail/turn/cableway offsets, and open-window sanitizer offsets must match SOVIET64.exe v1.2.0.9");
 
+// ===========================================================================
+// Pending Construction Ground-Levelling Queue & Group Tool Guards (v1.2.0.9)
+// ===========================================================================
+#ifndef RECOMPUTE_LEVELLING_RVA
+#define RECOMPUTE_LEVELLING_RVA             0x13AF20u // void(WORLD*, BUILDING*, __int64, uint8_t, uint8_t) called from 0x3336C9
+#endif
+#ifndef FREE_LANDSCAPE_BOUNDS_CHECK_RVA
+#define FREE_LANDSCAPE_BOUNDS_CHECK_RVA     0x434DC0u // uint8_t(WORLD*, const float pos[3]) called from 0x237210 when WORLD+0x10C0 != 0
+#endif
+#ifndef IMPORT_TERRAIN_MASK_CLOSE_RVA
+#define IMPORT_TERRAIN_MASK_CLOSE_RVA       0x8B1F80u // IAT slot: C3DDLL64.dll!?MaskTextureClose@C3D_TERRAIN@@QEAAXXZ (0x3336EE)
+#endif
+#ifndef IMPORT_TERRAIN_MASK_OPEN_RVA
+#define IMPORT_TERRAIN_MASK_OPEN_RVA        0x8B1F88u // IAT slot: C3DDLL64.dll!?MaskTextureOpen@C3D_TERRAIN@@QEAAXXZ (0x33362F)
+#endif
+#ifndef WORLD_LEVELLING_QUEUE_BEGIN_OFF
+#define WORLD_LEVELLING_QUEUE_BEGIN_OFF     0x11CF0u  // BUILDING** begin of pending ground-levelling sites vector on WORLD
+#endif
+#ifndef WORLD_LEVELLING_QUEUE_END_OFF
+#define WORLD_LEVELLING_QUEUE_END_OFF       0x11CF8u  // BUILDING** end of pending ground-levelling sites vector on WORLD
+#endif
+#ifndef WORLD_REALISTIC_MODE_OFFSET
+#define WORLD_REALISTIC_MODE_OFFSET         0x1450Au  // uint8_t realistic construction mode flag on WORLD (checked at 0x23721D for mode < 2)
+#endif
+
+static_assert(RECOMPUTE_LEVELLING_RVA == 0x13AF20u &&
+              FREE_LANDSCAPE_BOUNDS_CHECK_RVA == 0x434DC0u &&
+              IMPORT_TERRAIN_MASK_CLOSE_RVA == 0x8B1F80u &&
+              IMPORT_TERRAIN_MASK_OPEN_RVA == IMPORT_TERRAIN_MASK_CLOSE_RVA + 8u &&
+              WORLD_LEVELLING_QUEUE_BEGIN_OFF == WORLD_CONSTRUCTIONS_OFFSET + 0x18u &&
+              WORLD_LEVELLING_QUEUE_END_OFF == WORLD_LEVELLING_QUEUE_BEGIN_OFF + 8u &&
+              WORLD_REALISTIC_MODE_OFFSET == 0x1450Au,
+              "Pending levelling queue RVAs/IAT slots and group-tool WORLD offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

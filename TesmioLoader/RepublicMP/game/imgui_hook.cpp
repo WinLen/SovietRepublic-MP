@@ -343,18 +343,156 @@ bool ImGuiHook_ShouldFastExitOnDestroyDuringLoad(bool worldLoadPrepared, bool de
     return worldLoadPrepared || determinismLoading;
 }
 
+typedef void (__cdecl* FnCrtExit)(int status);
+typedef VOID (WINAPI* FnWinExitProcess)(UINT uExitCode);
+
+static INIT_ONCE s_exitTeardownOnce = INIT_ONCE_STATIC_INIT;
+static volatile LONG s_exitHooksInstalled = 0;
+static FnCrtExit g_origCrtExit = nullptr;
+static FnCrtExit g_origCrtQuickExit = nullptr;
+static FnWinExitProcess g_origUcrtExitProcess = nullptr;
+static FnWinExitProcess g_origExeExitProcess = nullptr;
+
+struct ExitTeardownOnceContext {
+    const char* trigger;
+    bool invokeSubsystems;
+    bool executedBody;
+};
+
+static BOOL CALLBACK ExecuteCleanExitTeardownOnce(PINIT_ONCE, PVOID param, PVOID*)
+{
+    ExitTeardownOnceContext* ctx = static_cast<ExitTeardownOnceContext*>(param);
+    if (ctx) {
+        ctx->executedBody = true;
+    }
+    const char* cleanTrigger = (ctx && ctx->trigger && ctx->trigger[0]) ? ctx->trigger : "unknown";
+    if (!ctx || ctx->invokeSubsystems) {
+        PresentHook_BeginProcessShutdown();
+        LanDiscovery_BeginProcessShutdown();
+    }
+    DiagLog_Printf("SHUTDOWN", "Clean exit teardown via %s", cleanTrigger);
+    if (!ctx || ctx->invokeSubsystems) {
+        SaveSync_Shutdown(1500);
+        LanDiscovery_Shutdown();
+        SteamP2P_UnregisterCallbacks();
+    }
+    DiagLog_BeginProcessShutdown();
+    return TRUE;
+}
+
+static bool RunCleanExitTeardownInternal(const char* trigger, bool invokeSubsystems, bool* outExecutedBody)
+{
+    if (outExecutedBody) {
+        *outExecutedBody = false;
+    }
+    // Never join threads, acquire winsock/critical-section locks, or unregister Steam callbacks
+    // if an unhooked module already entered LdrShutdownProcess under the OS Loader Lock.
+    if (DiagLog_IsLoaderLockHeldByCurrentThread()) {
+        DiagLog_BeginProcessShutdown();
+        return false;
+    }
+    ExitTeardownOnceContext ctx = { trigger, invokeSubsystems, false };
+    const BOOL ok = InitOnceExecuteOnce(&s_exitTeardownOnce, ExecuteCleanExitTeardownOnce, &ctx, nullptr);
+    if (outExecutedBody) {
+        *outExecutedBody = ctx.executedBody;
+    }
+    return ok != FALSE;
+}
+
+void RepublicMP_BeginCleanExitTeardown(const char* trigger)
+{
+    (void)RunCleanExitTeardownInternal(trigger, true, nullptr);
+}
+
+bool ImGuiHook_RunExitTeardownForTest(const char* trigger, bool* outExecutedBody)
+{
+    return RunCleanExitTeardownInternal(trigger, false, outExecutedBody);
+}
+
+void ImGuiHook_ResetExitTeardownForTest()
+{
+    s_exitTeardownOnce = INIT_ONCE_STATIC_INIT;
+}
+
+static void TeardownAndChainCrtExit(const char* trigger, FnCrtExit origFn, int status)
+{
+    RepublicMP_BeginCleanExitTeardown(trigger);
+    if (origFn) {
+        origFn(status);
+    }
+    ExitProcess(static_cast<UINT>(status));
+}
+
+static void TeardownAndChainWinExit(const char* trigger, FnWinExitProcess origFn, UINT uExitCode)
+{
+    RepublicMP_BeginCleanExitTeardown(trigger);
+    if (origFn) {
+        origFn(uExitCode);
+    }
+    TerminateProcess(GetCurrentProcess(), uExitCode);
+}
+
+static void __cdecl HookedCrtExit(int status)
+{
+    TeardownAndChainCrtExit("crt_exit", g_origCrtExit, status);
+}
+
+static void __cdecl HookedCrtQuickExit(int status)
+{
+    TeardownAndChainCrtExit("crt__exit", g_origCrtQuickExit, status);
+}
+
+static VOID WINAPI HookedUcrtExitProcess(UINT uExitCode)
+{
+    TeardownAndChainWinExit("ucrt_ExitProcess", g_origUcrtExitProcess, uExitCode);
+}
+
+static VOID WINAPI HookedExeExitProcess(UINT uExitCode)
+{
+    TeardownAndChainWinExit("exe_ExitProcess", g_origExeExitProcess, uExitCode);
+}
+
+void ImGuiHook_InstallExitProcessHooks()
+{
+    if (!H || !H->patchIat || !g_exe) {
+        return;
+    }
+    if (InterlockedCompareExchange(&s_exitHooksInstalled, 1, 0) != 0) {
+        return;
+    }
+    HMODULE exeMod = reinterpret_cast<HMODULE>(g_exe);
+    const bool okExit = PatchIat(exeMod, "api-ms-win-crt-runtime-l1-1-0.dll", "exit",
+                                 reinterpret_cast<void*>(&HookedCrtExit),
+                                 reinterpret_cast<void**>(&g_origCrtExit),
+                                 "republicmp crt exit");
+    const bool okQuickExit = PatchIat(exeMod, "api-ms-win-crt-runtime-l1-1-0.dll", "_exit",
+                                      reinterpret_cast<void*>(&HookedCrtQuickExit),
+                                      reinterpret_cast<void**>(&g_origCrtQuickExit),
+                                      "republicmp crt _exit");
+    bool okUcrtExitProc = false;
+    if (HMODULE hUcrt = GetModuleHandleA("ucrtbase.dll")) {
+        okUcrtExitProc = PatchIat(hUcrt, "api-ms-win-core-processthreads-l1-1-0.dll", "ExitProcess",
+                                  reinterpret_cast<void*>(&HookedUcrtExitProcess),
+                                  reinterpret_cast<void**>(&g_origUcrtExitProcess),
+                                  "republicmp ucrtbase ExitProcess");
+    }
+    const bool okExeExitProc = PatchIat(exeMod, "KERNEL32.dll", "ExitProcess",
+                                        reinterpret_cast<void*>(&HookedExeExitProcess),
+                                        reinterpret_cast<void**>(&g_origExeExitProcess),
+                                        "republicmp exe ExitProcess");
+    DiagLog_Printf("INIT",
+                   "Exit process IAT hooks: crt_exit=%d crt__exit=%d ucrt_ExitProcess=%d exe_ExitProcess=%d",
+                   okExit ? 1 : 0, okQuickExit ? 1 : 0,
+                   okUcrtExitProc ? 1 : 0, okExeExitProc ? 1 : 0);
+}
+
 static LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_DESTROY && hwnd == g_hwnd) {
-        PresentHook_BeginProcessShutdown();
         const bool loadPrepared = TwoStates_IsWorldLoadPrepared();
         const bool detLoading = Determinism_WorldLoading();
         const bool closingMidWorldLoad = ImGuiHook_ShouldFastExitOnDestroyDuringLoad(loadPrepared, detLoading);
-        LanDiscovery_BeginProcessShutdown();
-        SaveSync_Shutdown(2000);
-        LanDiscovery_Shutdown();
-        SteamP2P_UnregisterCallbacks();
-        DiagLog_BeginProcessShutdown();
+        RepublicMP_BeginCleanExitTeardown("WM_DESTROY");
         if (g_initialized) {
             ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
         }

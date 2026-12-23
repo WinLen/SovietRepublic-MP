@@ -181,6 +181,12 @@ bool Determinism_InStepFrame();
 bool Determinism_RequestPauseToggle();
 // Queues a speed change (0 = pause, 1 = normal, 2 = fast) via the UI speed channel.
 bool Determinism_RequestSpeed(int speed);
+// Submits a Client speed/pause/boost action under active CoopSpeedControlMode policy (for smoke/E2E verification).
+bool Determinism_ClientSubmitSpeedActionForSmoke(int pauseAction /* -1=none, 0=unpause, 1=pause */,
+                                                 int speedReq /* 0=none, 1=1x, 2=2x */,
+                                                 int boostAction /* -1=none, 0=off, 1=on */);
+// Simulates one complete Client UI + admission + pre-SimStep speed/Esc frame for unit testing.
+void Determinism_TestClientSpeedInputFrame(bool wantTogglePause, int wantUiSpeed, int wantBoost, bool escOpen);
 // Around the interface routine (render thread): it shows the speed the player
 // asked for instead of the 0 the frame keeps outside Early; a key it handled
 // there becomes a request, the word goes back to 0 after it.

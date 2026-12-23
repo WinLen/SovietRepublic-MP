@@ -2392,6 +2392,8 @@ def evaluate_v1818_markers(
         return failures
 
     common_diag_checks = [
+        ("exit_process_iat_hooks",
+         r'Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1'),
         ("sim_patches_install_hooks",
          r'SIM_PATCHES:\s+late hook 1, relays 1 \(stepCalls=40 incl\. 0x32C1DE, render world 0x4A8D15,.*tool stubs 1 \(187 calls incl\. 0x33337A\)'),
         ("sim_patches_31_applied",
@@ -3332,6 +3334,9 @@ def required_steps_for_profile(
             ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT"),
             ("POST_LOAD_TRANSITION_PARITY", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
+            ("CLIENT_SPEED_MODES", "HOST"),
+            ("CLIENT_SPEED_MODES", "CLIENT"),
+            ("SOFT_SYNC_BLD_IDENTITY", "CLIENT"),
         ])
     elif mode != 0:
         common.extend([
@@ -3401,6 +3406,9 @@ def required_steps_for_profile(
             ("FACTORY_DIR_AND_GROUP_PLAN_START", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "HOST"),
             ("POST_LOAD_TRANSITION_PARITY", "CLIENT"),
+            ("CLIENT_SPEED_MODES", "HOST"),
+            ("CLIENT_SPEED_MODES", "CLIENT"),
+            ("SOFT_SYNC_BLD_IDENTITY", "CLIENT"),
         ])
         if mode != 0:
             common.extend([
@@ -4261,6 +4269,7 @@ def _self_test_v1818_gates() -> None:
 
     # 6. test_v1818_markers_full_pass
     full_host_diag = "\n".join([
+        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0",
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
         "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
@@ -4297,6 +4306,7 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_TREE_PARITY] tag=CLEARED role=HOST tick=300 hostTrees=0 cliTrees=0 totalAlive=1200 saplings=0",
     ])
     full_cli_diag = "\n".join([
+        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0",
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
         "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
@@ -4422,6 +4432,18 @@ def _self_test_v1818_gates() -> None:
     fails_cancel = evaluate_v1818_markers("full", False, no_cancel_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_cancel and any("demolish_cancel_drain" in f for f in fails_cancel)
 
+    # 8c. Exit process IAT hooks gate rejects missing or failed crt_exit / crt__exit / ucrt_ExitProcess on HOST or CLIENT
+    for bad_hook_sub in ("crt_exit=0", "crt__exit=0", "ucrt_ExitProcess=0"):
+        bad_h_exit = full_host_diag.replace(bad_hook_sub.replace("=0", "=1"), bad_hook_sub)
+        fails_he = evaluate_v1818_markers("full", False, bad_h_exit, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
+        assert fails_he and any("HOST Diagnostics.log missing exit_process_iat_hooks" in f for f in fails_he)
+        bad_c_exit = full_cli_diag.replace(bad_hook_sub.replace("=0", "=1"), bad_hook_sub)
+        fails_ce = evaluate_v1818_markers("one_state", False, full_host_diag, bad_c_exit, client_tl=full_cli_tl, host_tl=full_host_tl)
+        assert fails_ce and any("CLIENT Diagnostics.log missing exit_process_iat_hooks" in f for f in fails_ce)
+    no_exit_cli = "\n".join(l for l in full_cli_diag.splitlines() if "Exit process IAT hooks:" not in l)
+    fails_ne = evaluate_v1818_markers("lifecycle", False, full_host_diag, no_exit_cli, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert fails_ne and any("CLIENT Diagnostics.log missing exit_process_iat_hooks" in f for f in fails_ne)
+
     # 9. test_required_steps_include_v1818_pillars
     req_full = required_steps_for_profile("full", resync=False, mode=1)
     req_one = required_steps_for_profile("one_state", resync=False, mode=0)
@@ -4487,9 +4509,34 @@ def _self_test_v1818_gates() -> None:
         ("TREE_PLANT_CLEAR_CLIENT", "CLIENT"),
         ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "HOST"),
         ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT"),
+        ("CLIENT_SPEED_MODES", "HOST"),
+        ("CLIENT_SPEED_MODES", "CLIENT"),
+        ("SOFT_SYNC_BLD_IDENTITY", "CLIENT"),
     ):
         assert new_step in req_full, f"Missing {new_step} in full"
         assert new_step in req_one, f"Missing {new_step} in one_state"
+    # Verify strict action gate parses & enforces CLIENT_SPEED_MODES and SOFT_SYNC_BLD_IDENTITY
+    st_speed_gate = SmokeState()
+    for step_name, role_name in req_one:
+        if (step_name, role_name) != ("CLIENT_SPEED_MODES", "CLIENT"):
+            st_speed_gate.act_states[(step_name, role_name)] = "VERIFIED"
+    missing_one = [s for s in req_one if st_speed_gate.act_states.get(s) != "VERIFIED"]
+    assert missing_one == [("CLIENT_SPEED_MODES", "CLIENT")], f"Unexpected missing steps: {missing_one}"
+    fail_spd_err = process_log_chunk(
+        st_speed_gate, "CLI_DIAG", "CLIENT",
+        "[SMOKE_ACT] step=CLIENT_SPEED_MODES role=CLIENT status=FAILED gen=0 tick=660 detail=stage1_pause_timeout\n",
+        strict_actions=True,
+    )
+    assert fail_spd_err is not None and "CLIENT_SPEED_MODES" in fail_spd_err
+    st_speed_ok = SmokeState()
+    assert process_log_chunk(
+        st_speed_ok, "CLI_DIAG", "CLIENT",
+        "[SMOKE_ACT] step=CLIENT_SPEED_MODES role=CLIENT status=VERIFIED gen=0 tick=668 detail=m0_reject_m1_pause_m2_2x_m3_boost\n"
+        "[SMOKE_ACT] step=SOFT_SYNC_BLD_IDENTITY role=CLIENT status=VERIFIED gen=0 tick=528 detail=idx=95->94,snapped=63\n",
+        strict_actions=True,
+    ) is None
+    assert st_speed_ok.act_states.get(("CLIENT_SPEED_MODES", "CLIENT")) == "VERIFIED"
+    assert st_speed_ok.act_states.get(("SOFT_SYNC_BLD_IDENTITY", "CLIENT")) == "VERIFIED"
     assert ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "HOST") in required_steps_for_profile("lifecycle", resync=False)
     assert ("ACHIEVEMENTS_ELIGIBILITY_PROBE", "CLIENT") in required_steps_for_profile("lifecycle", resync=False)
 
@@ -4558,6 +4605,7 @@ def _self_test_v1818_gates() -> None:
     assert fails_as and any("client_settings_autosearch_restored" in f for f in fails_as)
 
     life_cli_diag = "\n".join([
+        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0",
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
         "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
@@ -5076,6 +5124,72 @@ def _self_test_multi_client_harness() -> None:
     assert sh_err is not None and "[CLI2] non-zero exit code" in sh_err
 
 
+def apply_profile_cli_defaults(args: argparse.Namespace, argv_list: Sequence[str]) -> None:
+    has_explicit_profile = any(a == "--profile" or a.startswith("--profile=") for a in argv_list)
+    has_explicit_ticks = any(a == "--ticks" or a.startswith("--ticks=") for a in argv_list)
+    has_explicit_timeout = any(a == "--timeout" or a.startswith("--timeout=") for a in argv_list)
+
+    if args.frontline_e2e:
+        if not has_explicit_profile:
+            args.profile = "lifecycle"
+        args.resync = True
+        args.strict_actions = True
+        if not has_explicit_ticks and args.ticks < 590:
+            args.ticks = 590
+        if not has_explicit_timeout and args.timeout < 480:
+            args.timeout = 480
+
+    if args.resync_count > 1 and not args.resync:
+        args.resync = True
+
+    if args.profile == "one_state":
+        min_ticks = 960 if args.resync else 900
+        if not has_explicit_ticks and args.ticks < min_ticks:
+            args.ticks = min_ticks
+        if not has_explicit_timeout and args.timeout < 420:
+            args.timeout = 420
+    elif args.profile == "full":
+        min_ticks = 1250 if args.resync else 1150
+        if not has_explicit_ticks and args.ticks < min_ticks:
+            args.ticks = min_ticks
+        if not has_explicit_timeout and args.timeout < 540:
+            args.timeout = 540
+
+
+def _self_test_profile_cli_defaults() -> None:
+    parser = build_parser()
+
+    def parse_with_defaults(raw_argv: List[str]) -> argparse.Namespace:
+        ns = parser.parse_args(raw_argv)
+        apply_profile_cli_defaults(ns, raw_argv)
+        return ns
+
+    a_quick = parse_with_defaults(["--profile", "quick"])
+    assert a_quick.ticks == 360 and a_quick.timeout == 240
+
+    a_os = parse_with_defaults(["--profile", "one_state", "--mode", "0", "--actions", "--strict-actions"])
+    assert a_os.ticks == 900 and a_os.timeout == 420
+
+    a_os_resync = parse_with_defaults(["--profile=one_state", "--resync"])
+    assert a_os_resync.ticks == 960 and a_os_resync.timeout == 420
+
+    a_full = parse_with_defaults(["--profile", "full", "--mode", "1", "--actions", "--strict-actions"])
+    assert a_full.ticks == 1150 and a_full.timeout == 540
+
+    a_full_resync = parse_with_defaults(["--profile=full", "--resync"])
+    assert a_full_resync.ticks == 1250 and a_full_resync.timeout == 540
+
+    a_fl = parse_with_defaults(["--frontline-e2e"])
+    assert a_fl.profile == "lifecycle" and a_fl.resync and a_fl.strict_actions
+    assert a_fl.ticks == 590 and a_fl.timeout == 480
+
+    a_exp_space = parse_with_defaults(["--profile", "full", "--ticks", "400", "--timeout", "180"])
+    assert a_exp_space.ticks == 400 and a_exp_space.timeout == 180
+
+    a_exp_eq = parse_with_defaults(["--profile=one_state", "--resync", "--ticks=400", "--timeout=180"])
+    assert a_exp_eq.ticks == 400 and a_exp_eq.timeout == 180
+
+
 def run_self_test() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -5091,6 +5205,7 @@ def run_self_test() -> int:
         _self_test_dual_testbed_workshop_bridge()
         _self_test_border_orient_override()
         _self_test_multi_client_harness()
+        _self_test_profile_cli_defaults()
     print("[SELF-TEST] run_live_smoke.py: all regex, delta, perf, parity, lockstep_net, prev_crash, minimized, save-filter & shutdown gate checks PASSED.", flush=True)
     return 0
 
@@ -5111,22 +5226,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[FAIL] Invalid CLI arguments: {cli_err}", flush=True)
         return 2
 
-    if args.frontline_e2e:
-        if "--profile" not in argv_list:
-            args.profile = "lifecycle"
-        args.resync = True
-        args.strict_actions = True
-        if "--ticks" not in argv_list and args.ticks < 590:
-            args.ticks = 590
-        if "--timeout" not in argv_list and args.timeout < 480:
-            args.timeout = 480
+    apply_profile_cli_defaults(args, argv_list)
 
     actions_enabled = bool(args.actions or args.resync or args.frontline_e2e or args.profile != "quick")
     minimize_windows = bool(args.minimize and not args.foreground_ui)
     effective_seed = args.seed if args.seed > 0 else (int(time.time()) & 0x7FFFFFFF)
-    if args.resync_count > 1 and not args.resync:
-        args.resync = True
-        actions_enabled = True
     expected_warm_count = (args.resync_count if args.resync else 0) + (1 if args.reconnect_at > 0 else 0)
     cold_first_join = not args.keep_client_backup
 

@@ -1736,7 +1736,7 @@ static bool SubTest_T2_R10_VehicleSmoothingAndPassengers_Boundaries()
 
     // 3. Parked depot vehicle skipped in periodic (immediate=false) batch via VEH_STOPPED_BLD_OFFSET
     std::vector<BYTE> depot(BUILDING_STRUCT_BYTES, 0);
-    *(int*)depot.data() = 40;
+    InitMockSoftSyncBuildingIdentity(depot.data(), 40);
     *(float*)(depot.data() + BLD_PROGRESS_OFFSET) = 1.0f;
     std::vector<BYTE> parked;
     E2eInitVehicleWithPassengers(parked, 602u, 0.0f, 50.0f, nullptr, 0.0f);

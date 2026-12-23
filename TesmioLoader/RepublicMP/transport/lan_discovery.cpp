@@ -519,8 +519,12 @@ static bool StopManagedThread(HANDLE& hThread, std::shared_ptr<LanThreadContext>
     hThread = nullptr;
     bool stopped = true;
     if (threadCopy) {
-        DWORD waitRes = WaitForSingleObject(threadCopy, 2500);
-        stopped = (waitRes == WAIT_OBJECT_0);
+        if (GetThreadId(threadCopy) == GetCurrentThreadId()) {
+            stopped = false;
+        } else {
+            DWORD waitRes = WaitForSingleObject(threadCopy, 2500);
+            stopped = (waitRes == WAIT_OBJECT_0);
+        }
         CloseHandle(threadCopy);
     }
     ctx.reset();

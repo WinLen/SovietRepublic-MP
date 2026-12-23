@@ -4087,6 +4087,21 @@ static bool SubTest_Wave2_CoPlacementPreservesPositiveB00()
     TEST_CHECK(BuildSync_ApplyPlacementCommand(msg));
     TEST_CHECK(g_w2CoB00.replayCalls == 1 && g_w2CoB00.seenB00 == 280);
 
+    // M-A5.2: RegisterNewPlacedBuildingOwners attributes Client (cmdOwner=2) border-zone placement at x=0 to State 2
+    bldVec.clear();
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, bldVec);
+    *reinterpret_cast<float*>(spawnedBld.data() + OBJ_POS_OFFSET) = 0.0f;
+    *reinterpret_cast<float*>(spawnedBld.data() + OBJ_POS_OFFSET + 8u) = 340.0f;
+    const double tsRub[2] = { 100000.0, 100000.0 };
+    const double tsUsd[2] = { 50000.0, 50000.0 };
+    TwoStates_OnSessionJoined(true /*Host = State 1*/, COOP_MODE_TWO_STATES, 250.0f, false, tsRub, tsUsd);
+    msg.cursorX = msg.x = 0.0f;
+    TwoStates_BeginCommand(2);
+    TEST_CHECK(BuildSync_ApplyPlacementCommand(msg));
+    TwoStates_EndCommand(2);
+    TEST_CHECK(TwoStates_GetBuildingOwner(0, 0.0f, 340.0f) == 2);
+    TwoStates_OnSessionEnded();
+
     Commands_SetSession(COMMANDS_OFF);
     SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
     return true;
@@ -4999,6 +5014,318 @@ static bool SubTest_V1823_ModSyncImmediateDlcMaskAndLoadClear()
     return true;
 }
 
+static bool SubTest_SpeedControlIniWelcomeAndClientSaveMetaIsolation()
+{
+    struct ScopedSpeedSettingsGuard {
+        std::filesystem::path iniPath;
+        bool hadIni = false;
+        std::string savedBytes;
+        int prevMode;
+        int prevSpeedMode;
+        bool prevExpand;
+
+        ScopedSpeedSettingsGuard()
+            : prevMode(TwoStates_GetMode()),
+              prevSpeedMode(TwoStates_GetSpeedControlMode()),
+              prevExpand(TwoStates_GetExpandBorders())
+        {
+            iniPath = std::filesystem::path(Lang_GetConfigPath());
+            std::error_code ec;
+            if (std::filesystem::exists(iniPath, ec)) {
+                hadIni = true;
+                FILE* f = nullptr;
+                if (fopen_s(&f, iniPath.string().c_str(), "rb") == 0 && f) {
+                    fseek(f, 0, SEEK_END);
+                    const long sz = ftell(f);
+                    fseek(f, 0, SEEK_SET);
+                    if (sz > 0) {
+                        savedBytes.resize(static_cast<size_t>(sz));
+                        fread(savedBytes.data(), 1, static_cast<size_t>(sz), f);
+                    }
+                    fclose(f);
+                }
+            }
+        }
+
+        ~ScopedSpeedSettingsGuard()
+        {
+            TwoStates_OnSessionEnded();
+            TwoStates_SetMode(prevMode);
+            TwoStates_SetSpeedControlMode(prevSpeedMode);
+            TwoStates_SetExpandBorders(prevExpand);
+            LockstepNet_SetSpeedControlMode(COOP_SPEED_FULL_EQUAL);
+            std::error_code ec;
+            if (hadIni) {
+                FILE* f = nullptr;
+                if (fopen_s(&f, iniPath.string().c_str(), "wb") == 0 && f) {
+                    if (!savedBytes.empty()) {
+                        fwrite(savedBytes.data(), 1, savedBytes.size(), f);
+                    }
+                    fclose(f);
+                }
+            } else {
+                std::filesystem::remove(iniPath, ec);
+            }
+        }
+    } guard;
+
+    // 1. SessionWelcomeV74 wire size (256B) & speedControlMode field roundtrip
+    static_assert(sizeof(SessionWelcomeV74) == 256u, "SessionWelcomeV74 must remain 256 bytes");
+#if defined(__clang__)
+    static_assert(__builtin_offsetof(SessionWelcomeV74, speedControlMode) == 247u,
+                  "SessionWelcomeV74::speedControlMode offset must be 247");
+#else
+    static_assert(offsetof(SessionWelcomeV74, speedControlMode) == 247u,
+                  "SessionWelcomeV74::speedControlMode offset must be 247");
+#endif
+    TEST_CHECK(sizeof(SessionWelcomeV74) == 256u);
+    SessionWelcomeV74 welcome = {};
+    welcome.protocol = REPUBLICMP_PROTOCOL;
+    welcome.speedControlMode = static_cast<uint8_t>(COOP_SPEED_CLIENT_NORMAL);
+    TEST_CHECK(welcome.protocol == 76u && welcome.speedControlMode == 2u);
+
+    // 2. TwoStates_SetSpeedControlMode clamping, CycleSpeedControlMode, and .ini roundtrip
+    TwoStates_OnSessionEnded();
+    std::error_code ec;
+    std::filesystem::create_directories(guard.iniPath.parent_path(), ec);
+
+    TwoStates_SetSpeedControlMode(static_cast<CoopSpeedControlMode>(-5));
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_HOST_ONLY);
+    TwoStates_SetSpeedControlMode(static_cast<CoopSpeedControlMode>(99));
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_FULL_EQUAL);
+
+    TwoStates_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+    TwoStates_CycleSpeedControlMode();
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_CLIENT_PAUSE);
+    TwoStates_CycleSpeedControlMode();
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_CLIENT_NORMAL);
+    TwoStates_CycleSpeedControlMode();
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_FULL_EQUAL);
+    TwoStates_CycleSpeedControlMode();
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_HOST_ONLY);
+
+    for (int m = 0; m <= 3; ++m) {
+        const auto target = static_cast<CoopSpeedControlMode>(m);
+        TwoStates_SetSpeedControlMode(target);
+        TwoStates_SaveSettings();
+        TwoStates_SetSpeedControlMode(static_cast<CoopSpeedControlMode>((m + 1) & 3));
+        TEST_CHECK(TwoStates_GetSpeedControlMode() != target);
+        TwoStates_LoadSettings();
+        TEST_CHECK(TwoStates_GetSpeedControlMode() == target);
+    }
+
+    // 3. Client ApplyLoadedCoopBudgetsAndMode / ReadSaveMetaFromDir MUST NOT overwrite Client's
+    //    authoritative SessionWelcome expandBorders or speedControlMode!
+    const std::filesystem::path saveDirA = std::filesystem::path(g_mockBaseDir) / "v1835_cli_meta_iso_a";
+    const std::filesystem::path saveDirB = std::filesystem::path(g_mockBaseDir) / "v1835_cli_meta_iso_b";
+    std::filesystem::remove_all(saveDirA, ec);
+    std::filesystem::remove_all(saveDirB, ec);
+    std::filesystem::create_directories(saveDirA, ec);
+    std::filesystem::create_directories(saveDirB, ec);
+
+    // Author saveDirA with expand_borders=0 (Mode=0, which would otherwise default speedControlMode to HOST_ONLY)
+    TwoStates_OnSessionEnded();
+    TwoStates_SetMode(COOP_MODE_ONE_STATE);
+    TwoStates_SetExpandBorders(false);
+    TEST_CHECK(TwoStates_WriteSaveMetaToDir(saveDirA.string().c_str()));
+
+    // Author saveDirB with expand_borders=1 (Mode=1, which would otherwise default speedControlMode to FULL_EQUAL)
+    TwoStates_SetMode(COOP_MODE_TWO_STATES);
+    TwoStates_SetExpandBorders(true);
+    TEST_CHECK(TwoStates_WriteSaveMetaToDir(saveDirB.string().c_str()));
+
+    const double joinRub[2] = { 100000.0, 100000.0 };
+    const double joinUsd[2] = { 50000.0, 50000.0 };
+
+    // Case A: Client joins with expandBorders=true & speedControlMode=CLIENT_NORMAL(2), loads saveDirA (expand_borders=0)
+    TwoStates_OnSessionJoined(/*isHost=*/false, COOP_MODE_ONE_STATE, 250.0f, /*expandBorders=*/true, joinRub, joinUsd);
+    TwoStates_SetSpeedControlMode(COOP_SPEED_CLIENT_NORMAL);
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_CLIENT_NORMAL);
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(saveDirA.string().c_str(), /*applyState=*/true));
+    TEST_CHECK(TwoStates_GetExpandBorders() == true);
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_CLIENT_NORMAL);
+    TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_CLIENT_NORMAL);
+
+    // Case B: Client joins with expandBorders=false & speedControlMode=CLIENT_PAUSE(1), loads saveDirB (expand_borders=1)
+    TwoStates_OnSessionEnded();
+    TwoStates_OnSessionJoined(/*isHost=*/false, COOP_MODE_TWO_STATES, 250.0f, /*expandBorders=*/false, joinRub, joinUsd);
+    TwoStates_SetSpeedControlMode(COOP_SPEED_CLIENT_PAUSE);
+    LockstepNet_SetSpeedControlMode(COOP_SPEED_CLIENT_PAUSE);
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(saveDirB.string().c_str(), /*applyState=*/true));
+    TEST_CHECK(TwoStates_GetExpandBorders() == false);
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_CLIENT_PAUSE);
+    TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_CLIENT_PAUSE);
+
+    // 4. M-A3: Dynamic $WORLDSIZE 30000 30000 in TwoStates_PatchSaveScriptIni(..., 0.0f) preserves ±14850.0f,
+    //    TwoStates_ApplyClientSessionExpandBorders isolates g_chosenExpandBorders & republicmp_settings.ini,
+    //    and TwoStates_ApplyExpandedTerrainBorders clamps C3D_TERRAIN +0x8DC..+0x8E8 to ±150.0f!
+    const std::filesystem::path save30kDir = std::filesystem::path(g_mockBaseDir) / "save" / "v1835_30km_expand";
+    std::filesystem::remove_all(save30kDir, ec);
+    std::filesystem::create_directories(save30kDir, ec);
+    {
+        std::ofstream sf(save30kDir / "script.ini", std::ios::binary);
+        sf << "$WORLDSIZE 30000 30000\n"
+           << "$BORDER_POLYGON 4\n"
+           << "-12000.0 0.0 -12000.0 0\n"
+           << "12000.0 0.0 -12000.0 0\n"
+           << "12000.0 0.0 12000.0 0\n"
+           << "-12000.0 0.0 12000.0 0\n"
+           << "$END\n";
+    }
+    TwoStates_OnSessionEnded();
+    TwoStates_SetExpandBorders(false);
+    TwoStates_SaveSettings();
+    TEST_CHECK(!TwoStates_GetChosenExpandBorders());
+
+    // Client receives Host expandBorders=true for this session without polluting chosen setting or .ini
+    TwoStates_OnSessionJoined(false, COOP_MODE_ONE_STATE, 250.0f, false, joinRub, joinUsd);
+    TwoStates_ApplyClientSessionExpandBorders(true);
+    TEST_CHECK(TwoStates_GetExpandBorders());
+    TEST_CHECK(!TwoStates_GetChosenExpandBorders());
+    TEST_CHECK(TwoStates_PatchSaveScriptIni(save30kDir.string().c_str(), 0.0f));
+    {
+        std::ifstream rf(save30kDir / "script.ini", std::ios::binary);
+        std::string patched((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        TEST_CHECK(patched.find("14850") != std::string::npos);
+        TEST_CHECK(patched.find("9850") == std::string::npos);
+    }
+    TwoStates_OnSessionEnded();
+    TwoStates_LoadSettings();
+    TEST_CHECK(!TwoStates_GetChosenExpandBorders() && !TwoStates_GetExpandBorders());
+
+    // TwoStates_ApplyExpandedTerrainBorders clamps C3D_TERRAIN (+0x8DC..+0x8E8) from ±1800 -> +150 / -150
+    std::vector<BYTE> mockEngine(0x1200u, 0u);
+    std::vector<BYTE> mockTerrain(0x1000u, 0u);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + ENGINE_RVA) = mockEngine.data();
+    *reinterpret_cast<BYTE**>(mockEngine.data() + ENGINE_TERRAIN_OFFSET) = mockTerrain.data();
+    *reinterpret_cast<float*>(mockTerrain.data() + 0x8DCu) = 1800.0f;
+    *reinterpret_cast<float*>(mockTerrain.data() + 0x8E0u) = 1800.0f;
+    *reinterpret_cast<float*>(mockTerrain.data() + 0x8E4u) = -1800.0f;
+    *reinterpret_cast<float*>(mockTerrain.data() + 0x8E8u) = -1800.0f;
+    TwoStates_ApplyClientSessionExpandBorders(true);
+    TwoStates_ApplyExpandedTerrainBorders();
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(mockTerrain.data() + 0x8DCu), 150.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(mockTerrain.data() + 0x8E0u), 150.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(mockTerrain.data() + 0x8E4u), -150.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(mockTerrain.data() + 0x8E8u), -150.0f, 1e-4f);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + ENGINE_RVA) = nullptr;
+    TwoStates_ApplyClientSessionExpandBorders(false);
+
+    // 5. M-S6: ClampCoopSpeedControlMode & Lang_SpeedControl* helpers, TwoStates_NotePreloadSpeedModeEdited()
+    //    preserving Main Menu override against old save metadata, MakeWelcomeV74 + MSG_FILE_FOLLOWS ;speed_mode=3
+    //    live socket handshake round-trip, and fromHostLost speed-mode preservation!
+    TEST_CHECK(ClampCoopSpeedControlMode(-9) == COOP_SPEED_HOST_ONLY);
+    TEST_CHECK(ClampCoopSpeedControlMode(2) == COOP_SPEED_CLIENT_NORMAL);
+    TEST_CHECK(ClampCoopSpeedControlMode(42) == COOP_SPEED_FULL_EQUAL);
+    for (int m = 0; m <= 3; ++m) {
+        TEST_CHECK(Lang_SpeedControlLobbyBtn(m)[0] != '\0');
+        TEST_CHECK(Lang_SpeedControlTooltip(m)[0] != '\0');
+        TEST_CHECK(Lang_SpeedControlToast(m)[0] != '\0');
+    }
+
+    // Host explicit Main Menu preload choice (FULL_EQUAL=3) survives loading old Mode=0 saveDirA
+    TwoStates_OnSessionEnded();
+    TwoStates_SetSpeedControlMode(COOP_SPEED_FULL_EQUAL);
+    TwoStates_NotePreloadSpeedModeEdited();
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(saveDirA.string().c_str(), /*applyState=*/true));
+    TEST_CHECK(TwoStates_GetSpeedControlMode() == COOP_SPEED_FULL_EQUAL);
+
+    // Real TCP socket handshake (MakeWelcomeV74 speedControlMode=2) + RunClientJoin MSG_FILE_FOLLOWS ;speed_mode=3
+    TEST_CHECK(NetworkInit());
+    Network_SetLoopbackOnlyForTest(true);
+    {
+        SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        TEST_CHECK(listenSock != INVALID_SOCKET);
+        sockaddr_in laddr = {};
+        laddr.sin_family = AF_INET;
+        laddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        laddr.sin_port = 0;
+        TEST_CHECK(bind(listenSock, reinterpret_cast<const sockaddr*>(&laddr), sizeof(laddr)) == 0);
+        TEST_CHECK(listen(listenSock, 2) == 0);
+        int alen = sizeof(laddr);
+        TEST_CHECK(getsockname(listenSock, reinterpret_cast<sockaddr*>(&laddr), &alen) == 0);
+        const uint16_t joinPort = ntohs(laddr.sin_port);
+
+        // First: direct MakeWelcomeV74 wire verification via SaveSync_ExchangeHelloOverSocketForTest
+        TwoStates_SetSpeedControlMode(COOP_SPEED_CLIENT_NORMAL);
+        LockstepNet_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+        char targetAddr[64] = {};
+        _snprintf_s(targetAddr, sizeof(targetAddr), _TRUNCATE, "127.0.0.1:%u", static_cast<unsigned>(joinPort));
+        SOCKET rawCli = NetworkConnect("127.0.0.1", joinPort, 2000u, 2000u, nullptr);
+        SOCKET rawSrv = accept(listenSock, nullptr, nullptr);
+        TEST_CHECK(rawCli != INVALID_SOCKET && rawSrv != INVALID_SOCKET);
+        bool hostOk = false;
+        char hWhy[256] = {}, cWhy[256] = {};
+        std::thread hHello([&]() {
+            hostOk = SaveSync_ExchangeHelloOverSocketForTest(static_cast<uintptr_t>(rawSrv), true, hWhy, sizeof(hWhy));
+        });
+        const bool cliOk = SaveSync_ExchangeHelloOverSocketForTest(static_cast<uintptr_t>(rawCli), false, cWhy, sizeof(cWhy));
+        hHello.join();
+        NetworkCloseSocket(rawCli);
+        NetworkCloseSocket(rawSrv);
+        TEST_CHECK(hostOk && cliOk);
+        TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_CLIENT_NORMAL);
+
+        // Second: full RunClientJoin (fromHostLost with loaded world) receiving welcome.speedControlMode=1
+        // overridden by MSG_FILE_FOLLOWS ;speed_mode=3, and preserving speedControlMode=3 on drop!
+        *reinterpret_cast<int64_t*>(g_mockExeBuffer + 0xA2E760u) = 0x1000LL;
+        *reinterpret_cast<volatile char*>(g_mockExeBuffer + LOAD_TRIGGER_DAT_RVA) = 0;
+        TEST_CHECK(SaveSync_IsWorldLoaded());
+        SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+        SaveSync_ResetDisconnectForTest();
+        TwoStates_SetSpeedControlMode(COOP_SPEED_CLIENT_PAUSE);
+        LockstepNet_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+        SaveSync_SetClientHostLostForTest(true, targetAddr, "Host: Test", "dropped");
+        std::thread mockHostSrv([&]() {
+            SOCKET acc = accept(listenSock, nullptr, nullptr);
+            if (acc == INVALID_SOCKET) return;
+            char hsWhy[256] = {};
+            if (SaveSync_ExchangeHandshakeOverSocketForTest(
+                    static_cast<uintptr_t>(acc), true, "", false, "", hsWhy, sizeof(hsWhy))) {
+                struct WireSessionMsg {
+                    int code;
+                    int step;
+                    int percent;
+                    char text[64];
+                } ff = {};
+                ff.code = 1; // MSG_FILE_FOLLOWS
+                ff.step = 4;
+                ff.percent = -1;
+                strncpy_s(ff.text, "DLC=00000000;TICK=0;SLOT=2;speed_mode=3", _TRUNCATE);
+                (void)NetworkSendExact(acc, &ff, sizeof(ff));
+            }
+            NetworkCloseSocket(acc);
+        });
+        TEST_CHECK(SaveSync_ReconnectAfterHostLost());
+        for (int w = 0; w < 250 && SaveSync_GetState() != SESSION_IDLE; ++w) {
+            Sleep(20);
+        }
+        mockHostSrv.join();
+        closesocket(listenSock);
+        TEST_CHECK(SaveSync_GetState() == SESSION_IDLE);
+        TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_FULL_EQUAL);
+
+        // Third: subsequent failed fromHostLost reconnect (closed listener) still preserves Client's live
+        // LockstepNet speedControlMode=3 (while Client's own TwoStates setting is 0) until DismissClientHostLost!
+        TwoStates_SetSpeedControlMode(COOP_SPEED_HOST_ONLY);
+        LockstepNet_SetSpeedControlMode(COOP_SPEED_FULL_EQUAL);
+        TEST_CHECK(SaveSync_IsClientHostLost());
+        TEST_CHECK(SaveSync_ReconnectAfterHostLost());
+        for (int w = 0; w < 250 && SaveSync_GetState() != SESSION_IDLE; ++w) {
+            Sleep(20);
+        }
+        TEST_CHECK(SaveSync_GetState() == SESSION_IDLE);
+        TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_FULL_EQUAL);
+        SaveSync_DismissClientHostLost();
+        TEST_CHECK(LockstepNet_GetSpeedControlMode() == COOP_SPEED_HOST_ONLY);
+    }
+
+    std::filesystem::remove_all(save30kDir.parent_path(), ec);
+    std::filesystem::remove_all(saveDirA, ec);
+    std::filesystem::remove_all(saveDirB, ec);
+    return true;
+}
+
 bool Test_V1823_ModSyncWipTextDupAndLoadClear()
 {
     printf("    [V1823-3a: ModSync WIP TEXT exclusion, duplicate ID dedup & keptText/skippedDup logs] ...\n");
@@ -5008,6 +5335,10 @@ bool Test_V1823_ModSyncWipTextDupAndLoadClear()
     printf("    [V1823-3b: ModSync_TickMainThread immediate DLC mask & WorldLoad clear/EndSession parity] ...\n");
     fflush(stdout);
     if (!SubTest_V1823_ModSyncImmediateDlcMaskAndLoadClear()) return false;
+
+    printf("    [V1835-3c: SpeedControlMode .ini roundtrip, SessionWelcomeV74 256B & Client SaveMeta isolation] ...\n");
+    fflush(stdout);
+    if (!SubTest_SpeedControlIniWelcomeAndClientSaveMetaIsolation()) return false;
 
     return true;
 }

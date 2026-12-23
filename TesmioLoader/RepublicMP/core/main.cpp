@@ -231,6 +231,7 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
     NativeMenu_Install();
     NetworkInit();
     LanDiscovery_Init();
+    ImGuiHook_InstallExitProcessHooks();
     Updater_Init();
     CrashUpload_InitAndCheckPrevCrashAsync();
 
@@ -243,13 +244,14 @@ extern "C" __declspec(dllexport) int TsmPluginStart(void)
     return 0;
 }
 
-// Note: Do NOT call LanDiscovery_Shutdown() inside DllMain(DLL_PROCESS_DETACH) — joining
-// worker threads or tearing down Winsock under the OS Loader Lock risks deadlocks.
-// DiagLog_WriteCleanShutdownMarker() uses TryEnterCriticalSection + WriteFile only (loader-lock safe & idempotent).
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
+// Note: Do NOT call LanDiscovery_Shutdown() or SaveSync_Shutdown() inside DllMain(DLL_PROCESS_DETACH) —
+// joining worker threads or tearing down Winsock under the OS Loader Lock risks deadlocks.
+// Pre-exit teardown runs before Loader Lock via ImGuiHook_InstallExitProcessHooks() / WM_DESTROY;
+// DiagLog_OnProcessDetach() uses TryEnterCriticalSection + WriteFile only (loader-lock safe & idempotent).
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID lpvReserved)
 {
     if (reason == DLL_PROCESS_DETACH) {
-        DiagLog_WriteCleanShutdownMarker();
+        DiagLog_OnProcessDetach(lpvReserved == nullptr);
     }
     return TRUE;
 }

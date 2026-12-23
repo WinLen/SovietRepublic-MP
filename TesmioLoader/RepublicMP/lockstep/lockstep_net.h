@@ -81,6 +81,7 @@ bool LockstepNet_FormatTransportDiag(char* out, size_t outCap);
 // 1 on Host, 2..10 on Client, 0 when offline.
 int LockstepNet_LocalPlayerId();
 int LockstepNet_ActivePeerCount();
+uint32_t LockstepNet_GetPeerAdmissionGen();
 int LockstepNet_SlowestPeerSlot(char* outName = nullptr, size_t cap = 0);
 
 struct LockstepPeerHealthEvent {
@@ -108,7 +109,12 @@ int  LockstepNet_GetRoster(LockstepRosterEntry* outEntries, int maxEntries);
 void LockstepNet_SendHotJoinBarrier(uint64_t targetTick);
 bool LockstepNet_TakeHotJoinBarrier(uint64_t* outTargetTick);
 
-// Host-only Pause/Speed policy (default true in Mode=0 multi-peer sessions).
+// Configurable Client Pause/Speed control mode (CoopSpeedControlMode 0..3; default 0 = Host Only).
+void LockstepNet_SetSpeedControlMode(int mode);
+int  LockstepNet_GetSpeedControlMode();
+bool LockstepNet_TakeClientSpeedPolicyChanged(int* outNewMode);
+
+// Backward-compatible Host-only Pause/Speed wrappers (true -> 0, false -> 3).
 void LockstepNet_SetHostOnlySpeedControl(bool hostOnly);
 bool LockstepNet_IsHostOnlySpeedControl();
 

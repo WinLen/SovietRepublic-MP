@@ -646,6 +646,7 @@ static void MakeWelcomeV74(SessionWelcomeV74* w, bool isResync)
     TwoStates_PrepareHostSave(isResync, w->stateRub, w->stateUsd);
     w->hostSteamId = SteamP2P_IsAvailable() ? SteamP2P_GetLocalSteamId() : 0ULL;
     GetLocalPlayerDisplayName(w->hostPlayerName, sizeof(w->hostPlayerName));
+    w->speedControlMode = static_cast<uint8_t>(TwoStates_GetSpeedControlMode());
     w->hotJoinTick = 0ULL;
 }
 
@@ -677,46 +678,55 @@ static bool HelloHeaderMatches(const char magic[8], int32_t protocol,
 }
 
 static void FormatFileFollowsMeta(uint32_t lockedDlcMask, uint64_t joinTick, int slot,
-                                  char* outBuf, size_t outCap)
+                                  int speedControlMode, char* outBuf, size_t outCap)
 {
-    _snprintf_s(outBuf, outCap, _TRUNCATE, "DLC=%08X;TICK=%llu;SLOT=%d",
+    _snprintf_s(outBuf, outCap, _TRUNCATE, "DLC=%08X;TICK=%llu;SLOT=%d;speed_mode=%d",
                 static_cast<unsigned>(lockedDlcMask),
                 static_cast<unsigned long long>(joinTick),
-                slot);
+                slot,
+                ClampCoopSpeedControlMode(speedControlMode));
+}
+
+static bool TryParseBoundedMetaTagInt(const char* text, const char* tag,
+                                      int minVal, int maxVal, int* outVal)
+{
+    const char* found = strstr(text, tag);
+    if (!found) return false;
+    int parsed = 0;
+    if (sscanf_s(found + strlen(tag), "%d", &parsed) != 1) return false;
+    if (parsed < minVal || parsed > maxVal) return false;
+    if (outVal) *outVal = parsed;
+    return true;
 }
 
 static void ParseFileFollowsMeta(const char* text,
                                  bool* outHasDlc, uint32_t* outDlcMask,
                                  bool* outHasTick, uint64_t* outJoinTick,
-                                 int* outSlot)
+                                 int* outSlot,
+                                 bool* outHasSpeedMode = nullptr, int* outSpeedMode = nullptr)
 {
     if (outHasDlc) *outHasDlc = false;
     if (outHasTick) *outHasTick = false;
+    if (outHasSpeedMode) *outHasSpeedMode = false;
     if (!text || !text[0]) return;
 
     const char* dlcTag = strstr(text, "DLC=");
-    if (dlcTag) {
-        unsigned parsedDlc = 0u;
-        if (sscanf_s(dlcTag + 4, "%x", &parsedDlc) == 1) {
-            if (outHasDlc) *outHasDlc = true;
-            if (outDlcMask) *outDlcMask = static_cast<uint32_t>(parsedDlc);
-        }
+    unsigned parsedDlc = 0u;
+    if (dlcTag && sscanf_s(dlcTag + 4, "%x", &parsedDlc) == 1) {
+        if (outHasDlc) *outHasDlc = true;
+        if (outDlcMask) *outDlcMask = static_cast<uint32_t>(parsedDlc);
     }
     const char* tickTag = strstr(text, "TICK=");
-    if (tickTag) {
-        unsigned long long parsedTick = 0ULL;
-        if (sscanf_s(tickTag + 5, "%llu", &parsedTick) == 1) {
-            if (outHasTick) *outHasTick = true;
-            if (outJoinTick) *outJoinTick = static_cast<uint64_t>(parsedTick);
-        }
+    unsigned long long parsedTick = 0ULL;
+    if (tickTag && sscanf_s(tickTag + 5, "%llu", &parsedTick) == 1) {
+        if (outHasTick) *outHasTick = true;
+        if (outJoinTick) *outJoinTick = static_cast<uint64_t>(parsedTick);
     }
-    const char* slotTag = strstr(text, "SLOT=");
-    if (slotTag) {
-        int parsedSlot = 0;
-        if (sscanf_s(slotTag + 5, "%d", &parsedSlot) == 1 &&
-            parsedSlot >= 2 && parsedSlot <= LOCKSTEP_MAX_PLAYERS && outSlot) {
-            *outSlot = parsedSlot;
-        }
+    (void)TryParseBoundedMetaTagInt(text, "SLOT=", 2, LOCKSTEP_MAX_PLAYERS, outSlot);
+    int parsedSpeed = 0;
+    if (TryParseBoundedMetaTagInt(text, "speed_mode=", COOP_SPEED_HOST_ONLY, COOP_SPEED_FULL_EQUAL, &parsedSpeed)) {
+        if (outHasSpeedMode) *outHasSpeedMode = true;
+        if (outSpeedMode) *outSpeedMode = parsedSpeed;
     }
 }
 
@@ -1555,14 +1565,25 @@ static void ClearSessionDlcState()
     }
 }
 
+static inline bool IsDlcPathSlash(char c)
+{
+    return c == '/' || c == '\\';
+}
+
 bool SaveSync_ExtractDlcToken(const char* typeName, char* outToken, size_t outSize)
 {
     if (outToken && outSize > 0) outToken[0] = '\0';
     if (!typeName || !outToken || outSize < 6) return false;
 
     const char* p = typeName;
-    if (_strnicmp(p, "media_soviet/", 13) == 0 || _strnicmp(p, "media_soviet\\", 13) == 0) {
+    if (_strnicmp(p, "media_soviet", 12) == 0 && IsDlcPathSlash(p[12])) {
         p += 13;
+        while (IsDlcPathSlash(*p)) ++p;
+    }
+
+    if (_strnicmp(p, "cwc", 3) == 0 && IsDlcPathSlash(p[3])) {
+        strcpy_s(outToken, outSize, "dlc3");
+        return true;
     }
 
     if (_strnicmp(p, "dlc", 3) != 0) return false;
@@ -1571,7 +1592,7 @@ bool SaveSync_ExtractDlcToken(const char* typeName, char* outToken, size_t outSi
     if (i == 3 || i >= outSize) return false;
 
     const char sep = p[i];
-    if (sep != '_' && sep != '/' && sep != '\\') return false;
+    if (sep != '_' && !IsDlcPathSlash(sep)) return false;
 
     for (size_t k = 0; k < i; ++k) {
         outToken[k] = static_cast<char>(tolower(static_cast<unsigned char>(p[k])));
@@ -3828,7 +3849,8 @@ static bool PackAndStreamWorldToPeer(HostStagingBatch* batch, int peerIdx, SOCKE
     SetPeerStatusText(peerIdx, Tr("Передача сохранения...", "Streaming save..."));
 
     char fileMeta[64] = {};
-    FormatFileFollowsMeta(batch->lockedDlcMask, batch->joinTick, playerSlot, fileMeta, sizeof(fileMeta));
+    FormatFileFollowsMeta(batch->lockedDlcMask, batch->joinTick, playerSlot,
+                          TwoStates_GetSpeedControlMode(), fileMeta, sizeof(fileMeta));
     if (!SendMsg(sock, MSG_FILE_FOLLOWS, 4, -1, fileMeta)) {
         return false;
     }
@@ -4257,7 +4279,7 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
         }
 
         LockstepNet_HostInitSession();
-        LockstepNet_SetHostOnlySpeedControl(!TwoStates_IsActive());
+        LockstepNet_SetSpeedControlMode(TwoStates_GetSpeedControlMode());
 
         std::vector<HANDLE> workerHandles;
         workerHandles.reserve(batchPeers.size());
@@ -5085,7 +5107,7 @@ static bool ClientPerformHandshake(SOCKET sock, bool rejoin, bool fromHostLost,
     }
 
     g_lockstep = (outWelcome->lockstep != 0);
-    LockstepNet_SetHostOnlySpeedControl(outWelcome->twoStatesMode != COOP_MODE_TWO_STATES);
+    LockstepNet_SetSpeedControlMode(static_cast<int>(outWelcome->speedControlMode));
 
     if (outWelcome->joinPhase == SESSION_JOIN_HOTJOIN_BARRIER) {
         if (outWelcome->dlcMaskLocked != 0u) {
@@ -5833,37 +5855,59 @@ void SaveSync_ApplyPostLoadClientWorldSettingsForTest(unsigned char* exeBase, in
                                      preResyncAutoPopulate, preResyncAutoSearchOffices, rejoin);
 }
 
+static void CapturePreResyncClientWorldUiState(bool preserveClientUi, bool hotJoinBarrier,
+                                               int twoStatesMode, BuildMode* outBuildMode,
+                                               BYTE* outAutoPopulate, BYTE* outAutoSearchOffices)
+{
+    if (!preserveClientUi) return;
+    if (!hotJoinBarrier) {
+        TwoStates_CapturePreResyncCamera();
+    }
+    if (twoStatesMode != COOP_MODE_TWO_STATES) return;
+    *outBuildMode = BuildMode_Read();
+    if (g_exeBase) {
+        (void)SafeReadPod(g_exeBase + WORLD_RVA + 0xB30u, outAutoPopulate);
+        (void)SafeReadPod(g_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, outAutoSearchOffices);
+    }
+}
+
+static void ReportAndCleanupFailedClientWorldLoad(SOCKET sock)
+{
+    if (g_disconnectRequested) {
+        SendMsg(sock, MSG_ABORT, 0, -1, "the player cancelled while loading");
+    } else if (JoinHostGone(&sock)) {
+        SetSessionError(Tr("Хост отключился во время загрузки мира",
+                           "the host dropped while the world was loading"));
+    } else {
+        SendMsg(sock, MSG_ABORT, 0, -1, "client world load failed");
+        SetSessionError(Tr("Не удалось загрузить общий мир", "loading the shared world failed"));
+    }
+    if (g_lockstep) {
+        Determinism_EndSession();
+        TwoStates_OnSessionEnded();
+    }
+}
+
 static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionWelcomeV74& welcome,
                                       uint64_t joinTick, const char* destDir,
                                       bool rejoin, bool fromHostLostReconnect, bool hotJoinBarrier)
 {
-    const bool preserveClientUi = rejoin || hotJoinBarrier || (fromHostLostReconnect && SaveSync_IsWorldLoaded());
-    SaveSync_IsolateClientSettings(destDir, rejoin || hotJoinBarrier,
-                                   fromHostLostReconnect && SaveSync_IsWorldLoaded());
+    const bool reconnectWithWorld = fromHostLostReconnect && SaveSync_IsWorldLoaded();
+    const bool preserveClientUi = rejoin || hotJoinBarrier || reconnectWithWorld;
+    SaveSync_IsolateClientSettings(destDir, rejoin || hotJoinBarrier, reconnectWithWorld);
     RoadSync_ClearPlannedSegments();
 
     BuildMode preResyncBuildMode = {};
     BYTE preResyncAutoPopulate = 0;
     BYTE preResyncAutoSearchOffices = 0;
-    if (preserveClientUi) {
-        if (!hotJoinBarrier) {
-            TwoStates_CapturePreResyncCamera();
-        }
-        if (welcome.twoStatesMode == COOP_MODE_TWO_STATES) {
-            preResyncBuildMode = BuildMode_Read();
-            if (g_exeBase) {
-                (void)SafeReadPod(g_exeBase + WORLD_RVA + 0xB30u, &preResyncAutoPopulate);
-                (void)SafeReadPod(g_exeBase + WORLD_RVA + WORLD_AUTO_SEARCH_OFFICES_OFFSET, &preResyncAutoSearchOffices);
-            }
-        }
-    }
+    CapturePreResyncClientWorldUiState(preserveClientUi, hotJoinBarrier, welcome.twoStatesMode,
+                                       &preResyncBuildMode, &preResyncAutoPopulate, &preResyncAutoSearchOffices);
 
     if (!hotJoinBarrier) {
         const char* logReason = rejoin ? "RESYNC"
                               : (DiagLog_HasPrevCrashOrDesyncLog() ? "PREV_CRASH" : "CLIENT_JOIN");
         SendJoinDiagLogBundleIfEnabled(sock, logReason);
     }
-
     if (g_exeBase && ModSync_IsSessionDlcMaskLocked()) {
         const uint32_t localMask = g_clientCtx.localDlcMask.load(std::memory_order_acquire);
         const uint32_t lockedMask = ModSync_GetLockedCommonDlcMask();
@@ -5887,6 +5931,11 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionWelcomeV74& welc
                                   welcome.expandBorders != 0, welcome.stateRub,
                                   welcome.stateUsd, welcome.borderOrientation);
     }
+    LockstepNet_SetSpeedControlMode(ClampCoopSpeedControlMode(static_cast<int>(welcome.speedControlMode)));
+    TwoStates_ApplyClientSessionExpandBorders(welcome.expandBorders != 0);
+    if (welcome.expandBorders != 0) {
+        TwoStates_PatchSaveScriptIni(destDir, 0.0f);
+    }
 
     WorldLoadHeartbeatCtx clientHbCtx = {};
     clientHbCtx.sock = sock;
@@ -5907,28 +5956,15 @@ static bool ClientPrepareAndLoadWorld(SOCKET sock, const SessionWelcomeV74& welc
         Determinism_EndSession();
     }
 
-    const bool sessionReady = (!g_lockstep || Determinism_SessionRunning());
-    if (loadFinished && sessionReady) {
+    const bool ready = loadFinished && (!g_lockstep || Determinism_SessionRunning());
+    if (ready) {
         ApplyPostLoadClientWorldSettings(g_exeBase, welcome.twoStatesMode, preserveClientUi,
                                          &preResyncBuildMode, preResyncAutoPopulate,
                                          preResyncAutoSearchOffices, rejoin || hotJoinBarrier);
     }
-
-    FinalizeClientStagingAfterLoad(destDir, loadFinished && sessionReady);
-    if (!loadFinished || !sessionReady) {
-        if (g_disconnectRequested) {
-            SendMsg(sock, MSG_ABORT, 0, -1, "the player cancelled while loading");
-        } else if (JoinHostGone(&sock)) {
-            SetSessionError(Tr("Хост отключился во время загрузки мира",
-                               "the host dropped while the world was loading"));
-        } else {
-            SendMsg(sock, MSG_ABORT, 0, -1, "client world load failed");
-            SetSessionError(Tr("Не удалось загрузить общий мир", "loading the shared world failed"));
-        }
-        if (g_lockstep) {
-            Determinism_EndSession();
-            TwoStates_OnSessionEnded();
-        }
+    FinalizeClientStagingAfterLoad(destDir, ready);
+    if (!ready) {
+        ReportAndCleanupFailedClientWorldLoad(sock);
         return false;
     }
     return true;
@@ -6075,9 +6111,16 @@ static bool RunClientJoin(bool rejoin, bool holdPauseOnFailure,
         uint32_t metaDlcMask = 0u;
         bool hasMetaTick = false;
         uint64_t metaJoinTick = 0ULL;
+        bool hasMetaSpeedMode = false;
+        int metaSpeedMode = static_cast<int>(welcome.speedControlMode);
         int assignedSlot = g_clientCtx.assignedSlot.load(std::memory_order_acquire);
         ParseFileFollowsMeta(fileFollowsMsg.text, &hasMetaDlc, &metaDlcMask,
-                             &hasMetaTick, &metaJoinTick, &assignedSlot);
+                             &hasMetaTick, &metaJoinTick, &assignedSlot,
+                             &hasMetaSpeedMode, &metaSpeedMode);
+        if (hasMetaSpeedMode) {
+            welcome.speedControlMode = static_cast<uint8_t>(ClampCoopSpeedControlMode(metaSpeedMode));
+            LockstepNet_SetSpeedControlMode(static_cast<int>(welcome.speedControlMode));
+        }
         if (hasMetaDlc) {
             ModSync_LockSessionDlcMask(metaDlcMask);
             InterlockedExchange(&g_sessionDlcsValid, 1);
@@ -6123,16 +6166,21 @@ static void RunClientSession()
         const bool joined = RunClientJoin(rejoin, holdPauseOnFail, fromHostLost, hotJoinBarrier);
         g_resyncing = false;
         if (!joined) {
+            const int preservedSpeedMode = LockstepNet_GetSpeedControlMode();
+            const bool restoreHostLost = SaveSync_ShouldRestoreClientHostLostOnJoinFailure(
+                fromHostLost || hotJoinBarrier, SaveSync_IsWorldLoaded(), g_processShuttingDown.load());
             ModSync_EndSession();
             TwoStates_OnSessionEnded();
             ResetChannels();
+            if (restoreHostLost) {
+                LockstepNet_SetSpeedControlMode(preservedSpeedMode);
+            }
             if (g_disconnectRequested) {
                 SaveStatus("[CLIENT] cancelled");
             } else {
                 SaveStatus("[CLIENT] couldn't join: %s", SaveSync_GetLastError());
             }
-            if (SaveSync_ShouldRestoreClientHostLostOnJoinFailure(
-                    fromHostLost || hotJoinBarrier, SaveSync_IsWorldLoaded(), g_processShuttingDown.load())) {
+            if (restoreHostLost) {
                 const char* overrideReason = g_disconnectRequested
                     ? Tr("Повторное подключение отменено — сервер ещё не готов",
                          "Reconnect cancelled — host server is not ready yet")
@@ -6174,8 +6222,12 @@ static void RunClientSession()
         }
 
         const bool unexpectedHostLoss = (why != nullptr && !g_disconnectRequested && SaveSync_IsWorldLoaded());
+        const int preservedSpeedMode = LockstepNet_GetSpeedControlMode();
         ModSync_EndSession();
         TwoStates_OnSessionEnded();
+        if (unexpectedHostLoss) {
+            LockstepNet_SetSpeedControlMode(preservedSpeedMode);
+        }
         if (why) {
             SetSessionError(Tr("Отключено от хоста: %s", "disconnected from the host: %s"), why);
             SaveStatus("[CLIENT] disconnected from the host (%s)", why);
@@ -6357,6 +6409,8 @@ void SaveSync_StartHost()
     Purchase_ResetDiagStats();
     LockstepNet_ResetTelemetry();
     Determinism_ResetSessionTelemetry();
+    (void)TwoStates_ApplyAutoSpeedModeEnv();
+    LockstepNet_SetSpeedControlMode(TwoStates_GetSpeedControlMode());
     TwoStates_SetLocalPlayerSlotHint(1);
     TwoStates_RequestSessionHooksInstall();
     ModSync_RequestCatalogRefresh();
@@ -6592,6 +6646,9 @@ void SaveSync_DismissClientHostLost()
 {
     ClearClientHostLost();
     ClearHostLostReconnectState();
+    if (g_state == SESSION_IDLE) {
+        LockstepNet_SetSpeedControlMode(TwoStates_GetSpeedControlMode());
+    }
 }
 
 bool SaveSync_ShouldRestoreClientHostLostOnJoinFailure(bool fromHostLost, bool worldLoaded, bool shuttingDown)
@@ -6985,6 +7042,9 @@ static bool ExchangeHelloWelcomeV74OverSocket(SOCKET sock, bool isHost,
         if (!NetworkRecvExact(sock, &theirs, sizeof(theirs))) return false;
         ok = HelloHeaderMatches(theirs.magic, theirs.protocol, theirs.version, theirs.dllCrc,
                                 localWhy, sizeof(localWhy));
+        if (ok && theirs.accepted != 0u) {
+            LockstepNet_SetSpeedControlMode(static_cast<int>(theirs.speedControlMode));
+        }
         if (outWelcome) *outWelcome = theirs;
     }
     if (whyOut && whyCap > 0) strncpy_s(whyOut, whyCap, localWhy, _TRUNCATE);

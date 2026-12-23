@@ -23,6 +23,7 @@ volatile int g_chosenMode = COOP_MODE_ONE_STATE;
 volatile int g_sessionMode = COOP_MODE_ONE_STATE;
 volatile int g_maxPlayers = REPUBLICMP_MAX_ONE_STATE_PLAYERS;
 volatile bool g_allowHotJoin = true;
+static std::atomic<int> g_speedControlMode{ COOP_SPEED_HOST_ONLY };
 volatile bool g_inSession = false;
 volatile bool g_isHost = true;
 float g_borderHalfWidth = 250.0f; // [-250m .. +250m] = 500m shared border zone
@@ -30,6 +31,7 @@ int g_borderOrientation = COOP_BORDER_VERTICAL;
 bool g_menuBorderOrientOverride = false;
 bool g_menuBorderWidthOverride = false;
 bool g_menuMaxPlayersOverride = false;
+static bool g_menuSpeedModeOverride = false;
 bool g_fullStartingCapital = true;
 volatile bool g_expandBorders = false; // default: standard 20x20 km map with borders (16x16 km playable zone)
 
@@ -826,6 +828,44 @@ bool TwoStates_GetAllowHotJoin()
     return g_allowHotJoin;
 }
 
+int TwoStates_GetSpeedControlMode()
+{
+    return ClampCoopSpeedControlMode(g_speedControlMode.load(std::memory_order_acquire));
+}
+
+void TwoStates_SetSpeedControlMode(int mode)
+{
+    const int clamped = ClampCoopSpeedControlMode(mode);
+    g_speedControlMode.store(clamped, std::memory_order_release);
+    if (!g_inSession || g_isHost) {
+        LockstepNet_SetSpeedControlMode(clamped);
+    }
+}
+
+int TwoStates_CycleSpeedControlMode()
+{
+    const int next = ClampCoopSpeedControlMode(
+        (TwoStates_GetSpeedControlMode() + 1) % (COOP_SPEED_FULL_EQUAL + 1));
+    TwoStates_SetSpeedControlMode(next);
+    TwoStates_SaveSettings();
+    return next;
+}
+
+bool TwoStates_ApplyAutoSpeedModeEnv()
+{
+    char envBuf[32] = {};
+    const DWORD n = GetEnvironmentVariableA("REPUBLICMP_AUTO_SPEED_MODE", envBuf, sizeof(envBuf));
+    if (n == 0 || n >= sizeof(envBuf)) return false;
+    const char* p = envBuf;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0') return false;
+    char* endp = nullptr;
+    const long parsed = strtol(p, &endp, 10);
+    if (!endp || endp == p) return false;
+    TwoStates_SetSpeedControlMode(static_cast<int>(parsed));
+    return true;
+}
+
 void TwoStates_SetBorderHalfWidth(float meters)
 {
     if (meters < 50.0f) meters = 50.0f;
@@ -869,6 +909,18 @@ void TwoStates_NotePreloadBorderSettingEdited(bool editedOrient, bool editedWidt
 void TwoStates_NotePreloadMaxPlayersEdited()
 {
     g_menuMaxPlayersOverride = true;
+}
+
+void TwoStates_NotePreloadSpeedModeEdited()
+{
+    g_menuSpeedModeOverride = true;
+}
+
+bool TwoStates_TakePreloadSpeedModeEdited()
+{
+    const bool edited = g_menuSpeedModeOverride;
+    g_menuSpeedModeOverride = false;
+    return edited;
 }
 
 void TwoStates_SetFullStartingCapital(bool full)
@@ -1045,14 +1097,16 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
     else
         TwoStates_BumpOwnerMapGen();
     TwoStates_InvalidateMountCaches();
-    g_expandBorders = expandBorders;
+    TwoStates_ApplyClientSessionExpandBorders(expandBorders);
     g_stateRub[0] = stateRub[0];
     g_stateRub[1] = stateRub[1];
     g_stateUsd[0] = stateUsd[0];
     g_stateUsd[1] = stateUsd[1];
     g_treasuryInitialized = (g_sessionMode == COOP_MODE_TWO_STATES);
     g_inSession = true;
-    if (!isHost) {
+    if (isHost) {
+        LockstepNet_SetSpeedControlMode(TwoStates_GetSpeedControlMode());
+    } else {
         g_loadedFromCoopSave = false;
     }
 
@@ -1110,6 +1164,9 @@ void TwoStates_OnWorldLoaded()
     TwoStates_RestoreUiMoneySwap();
     TwoStates_BumpOwnerMapGen();
     TwoStates_InvalidateMountCaches();
+    if (g_expandBorders) {
+        TwoStates_ApplyExpandedTerrainBorders();
+    }
     if (!TwoStates_IsActive()) return;
     DiagLog_BeginSafeSeh();
     __try {
@@ -1146,6 +1203,8 @@ void TwoStates_OnSessionEnded()
     g_inSession = false;
     g_inSimStep = false;
     g_stepUnlimitedMoney = false;
+    TwoStates_ApplyClientSessionExpandBorders(TwoStates_GetChosenExpandBorders());
+    LockstepNet_SetSpeedControlMode(TwoStates_GetSpeedControlMode());
     TwoStates_FlushEconHookPerf();
     if (!SaveSync_IsWorldLoaded()) {
         g_treasuryInitialized = false;
@@ -1184,6 +1243,7 @@ void TwoStates_OnSessionEnded()
     g_menuBorderOrientOverride = false;
     g_menuBorderWidthOverride = false;
     g_menuMaxPlayersOverride = false;
+    g_menuSpeedModeOverride = false;
 
     TwoStates_MountSaveBank(false);
     TwoStates_CancelPendingSessionHooksInstall();
