@@ -1570,6 +1570,66 @@ static inline bool IsDlcPathSlash(char c)
     return c == '/' || c == '\\';
 }
 
+const char* SaveSync_StripVehicleNamePrefixes(const char* raw)
+{
+    if (!raw) return "";
+    const char* p = raw;
+    for (int pass = 0; pass < 4; ++pass) {
+        if (_strnicmp(p, "media_soviet", 12) == 0 && IsDlcPathSlash(p[12])) {
+            p += 13;
+            while (IsDlcPathSlash(*p)) ++p;
+        } else if (_strnicmp(p, "MIRRORZ_", 8) == 0) {
+            p += 8;
+        } else if (_strnicmp(p, "shadow_g_", 9) == 0) {
+            p += 9;
+        } else if (_strnicmp(p, "shadow_", 7) == 0) {
+            p += 7;
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
+static bool HasVehicleFolderPrefixCI(const char* p, const char* prefix, size_t len)
+{
+    return _strnicmp(p, prefix, len) == 0 && (IsDlcPathSlash(p[len]) || p[len] == '\0');
+}
+
+static bool ContainsSteamWorkshopAppPath(const char* raw)
+{
+    if (!raw) return false;
+    static constexpr char kNeedle[] = "workshop/content/784150";
+    static constexpr size_t kNeedleLen = sizeof(kNeedle) - 1u;
+    for (const char* s = raw; *s; ++s) {
+        size_t k = 0;
+        for (; k < kNeedleLen && s[k]; ++k) {
+            if (kNeedle[k] == '/') {
+                if (!IsDlcPathSlash(s[k])) break;
+            } else if (tolower(static_cast<unsigned char>(s[k])) != kNeedle[k]) {
+                break;
+            }
+        }
+        if (k == kNeedleLen && (s[k] == '\0' || IsDlcPathSlash(s[k]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SaveSync_IsBaseCwcOrWorkshopVehicleString(const char* raw)
+{
+    if (!raw || !raw[0]) return false;
+    if (ModSync_ParseWorkshopIdFromTypeName(raw) != 0) return true;
+    if (ContainsSteamWorkshopAppPath(raw)) return true;
+    const char* p = SaveSync_StripVehicleNamePrefixes(raw);
+    if (_strnicmp(p, "cwc_", 4) == 0 || HasVehicleFolderPrefixCI(p, "cwc", 3)) return true;
+    if (HasVehicleFolderPrefixCI(p, "workshop_wip", 12)) return true;
+    if (HasVehicleFolderPrefixCI(p, "workshop_subscribed", 19)) return true;
+    if (HasVehicleFolderPrefixCI(p, "workshop", 8)) return true;
+    return false;
+}
+
 bool SaveSync_ExtractDlcToken(const char* typeName, char* outToken, size_t outSize)
 {
     if (outToken && outSize > 0) outToken[0] = '\0';
@@ -1579,11 +1639,6 @@ bool SaveSync_ExtractDlcToken(const char* typeName, char* outToken, size_t outSi
     if (_strnicmp(p, "media_soviet", 12) == 0 && IsDlcPathSlash(p[12])) {
         p += 13;
         while (IsDlcPathSlash(*p)) ++p;
-    }
-
-    if (_strnicmp(p, "cwc", 3) == 0 && IsDlcPathSlash(p[3])) {
-        strcpy_s(outToken, outSize, "dlc3");
-        return true;
     }
 
     if (_strnicmp(p, "dlc", 3) != 0) return false;
@@ -1686,13 +1741,13 @@ void SaveSync_GetDlcMasks(uint32_t* outHostMask, uint32_t* outClientMask, uint32
 
     if (ModSync_IsSessionDlcMaskLocked()) {
         const uint32_t locked = ModSync_GetLockedCommonDlcMask();
+        const uint32_t hostOwned = ModSync_GetLockedHostDlcMask() | ModSync_GetHostDlcMask() | locked;
         if (g_isHost) {
-            const uint32_t hostOwned = ModSync_GetHostDlcMask() | locked;
             if (outHostMask) *outHostMask = hostOwned;
             if (outClientMask) *outClientMask = locked;
         } else {
             const uint32_t cliOwned = g_clientCtx.localDlcMask.load(std::memory_order_acquire) | locked;
-            if (outHostMask) *outHostMask = locked;
+            if (outHostMask) *outHostMask = hostOwned;
             if (outClientMask) *outClientMask = cliOwned;
         }
         if (outCommonMask) *outCommonMask = locked;
@@ -1821,18 +1876,36 @@ static void SaveSync_NotifyVehicleDlcBlocked(const char* typeName, const char* d
 
 static bool CheckSingleVehicleTypeNameDlcAllowed(const void* typePtr)
 {
+    static constexpr size_t kVehTypePathOffset = 0x000u;
+    char pathBuf[64] = {};
+    const bool hasPath = SafeReadAsciiDirect(static_cast<const char*>(typePtr) + kVehTypePathOffset,
+                                             pathBuf, sizeof(pathBuf)) && pathBuf[0] != '\0';
     char typeName[64] = {};
-    if (!SafeReadAsciiDirect(static_cast<const char*>(typePtr) + 0x200, typeName, sizeof(typeName)) || !typeName[0]) {
+    const bool hasTypeName = SafeReadAsciiDirect(static_cast<const char*>(typePtr) + VEH_TYPE_SCRIPT_NAME_OFFSET,
+                                                 typeName, sizeof(typeName)) && typeName[0] != '\0';
+    if (!hasPath && !hasTypeName) {
+        return true;
+    }
+    if ((hasPath && SaveSync_IsBaseCwcOrWorkshopVehicleString(pathBuf)) ||
+        (hasTypeName && SaveSync_IsBaseCwcOrWorkshopVehicleString(typeName))) {
         return true;
     }
     char dlcToken[16] = {};
-    if (!SaveSync_ExtractDlcToken(typeName, dlcToken, sizeof(dlcToken))) {
+    const char* matchedLabel = nullptr;
+    if (hasTypeName &&
+        SaveSync_ExtractDlcToken(SaveSync_StripVehicleNamePrefixes(typeName), dlcToken, sizeof(dlcToken))) {
+        matchedLabel = typeName;
+    } else if (hasPath &&
+               SaveSync_ExtractDlcToken(SaveSync_StripVehicleNamePrefixes(pathBuf), dlcToken, sizeof(dlcToken))) {
+        matchedLabel = hasTypeName ? typeName : pathBuf;
+    }
+    if (!matchedLabel) {
         return true;
     }
     if (IsDlcTokenAllowedInSession(dlcToken)) {
         return true;
     }
-    SaveSync_NotifyVehicleDlcBlocked(typeName, dlcToken);
+    SaveSync_NotifyVehicleDlcBlocked(matchedLabel, dlcToken);
     return false;
 }
 
@@ -1903,6 +1976,9 @@ static bool DlcsMatch(const SessionDlcs& mine, const SessionDlcs& theirs, bool h
 
     const uint32_t hostMask = SaveSync_GetDlcMask(hostList);
     const uint32_t playerMask = SaveSync_GetDlcMask(playerList);
+    if (!host) {
+        ModSync_SetHostDlcMask(hostMask);
+    }
     const uint32_t commonMask = hostMask & playerMask;
     const uint32_t disabledMask = (hostMask | playerMask) & ~commonMask;
     char hostNames[128] = {}, playerNames[128] = {}, commonNames[128] = {}, disabledNames[128] = {};
@@ -5128,6 +5204,11 @@ static bool ClientPerformHandshake(SOCKET sock, bool rejoin, bool fromHostLost,
         return false;
     }
 
+    char hostPeerDlcs[sizeof(theirDlcs.list) + 1] = {};
+    memcpy(hostPeerDlcs, theirDlcs.list, sizeof(theirDlcs.list));
+    const uint32_t hostOwnedMask = SaveSync_GetDlcMask(hostPeerDlcs);
+    ModSync_SetHostDlcMask(hostOwnedMask);
+
     char dlcWhy[512] = {};
     if (outWelcome->dlcMaskLocked != 0u) {
         const uint32_t myMask = g_clientCtx.localDlcMask.load(std::memory_order_acquire);
@@ -5136,7 +5217,7 @@ static bool ClientPerformHandshake(SOCKET sock, bool rejoin, bool fromHostLost,
             SaveStatus("[CLIENT] join refused: %s", dlcWhy);
             return false;
         }
-        ModSync_LockSessionDlcMask(outWelcome->effectiveCommonDlcMask);
+        ModSync_LockSessionDlcMasks(hostOwnedMask, outWelcome->effectiveCommonDlcMask);
         InterlockedExchange(&g_sessionDlcsValid, 1);
     } else if (!DlcsMatch(myDlcs, theirDlcs, false, dlcWhy, sizeof(dlcWhy))) {
         SetSessionError(Tr("Вход отклонён: %s", "join refused: %s"), dlcWhy);
@@ -7229,6 +7310,11 @@ bool SaveSync_ClientUpgradeControlSocketToLockstepForTest(uintptr_t controlSockH
 void SaveSync_SetHostRoleForTest(bool isHost)
 {
     g_isHost = isHost;
+}
+
+void SaveSync_SetClientLocalDlcMaskForTest(uint32_t mask)
+{
+    g_clientCtx.localDlcMask.store(mask, std::memory_order_release);
 }
 
 void SaveSync_SetLobbyPeerForTest(int playerSlot, int phase, uint8_t colorIdx,

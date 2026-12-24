@@ -458,6 +458,10 @@ void SmokeWorld_TickOpenWindowDemolishSafety(int gen, bool isHost,
                                              unsigned long long startTick, unsigned long long tick);
 void SmokeWorld_TickFactoryDirAndGroupPlan(int gen, bool isHost,
                                            unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickAutoConnPortToPort(SmokeWorldScenarios* s, bool isHost,
+                                       unsigned long long startTick, unsigned long long tick);
+void SmokeWorld_TickCtrlSuppressAutoConn(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                         unsigned long long startTick, unsigned long long tick);
 
 bool SmokeWorld_SubmitChaosBuild(int stateOwner, bool conflictBorder, unsigned long long* rng);
 bool SmokeWorld_SubmitChaosNetSegment(int category, int stateOwner, unsigned long long* rng);

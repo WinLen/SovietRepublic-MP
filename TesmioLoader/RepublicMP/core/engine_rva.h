@@ -754,9 +754,7 @@ struct SovietStatResEntry {
 #ifndef VEH_CUSTOM_LINE_FLAG_OFF
 #define VEH_CUSTOM_LINE_FLAG_OFF    0x5FD
 #endif
-#ifndef VEH_TARGET_STOP_BLD_OFF
-#define VEH_TARGET_STOP_BLD_OFF     0x610
-#endif
+constexpr unsigned VEH_TARGET_STOP_BLD_OFF = 0x610u;
 #ifndef VEH_STOPS_LIST_OFFSET
 #define VEH_STOPS_LIST_OFFSET       0x638
 #endif
@@ -4199,6 +4197,44 @@ static_assert(RECOMPUTE_LEVELLING_RVA == 0x13AF20u &&
               WORLD_LEVELLING_QUEUE_END_OFF == WORLD_LEVELLING_QUEUE_BEGIN_OFF + 8u &&
               WORLD_REALISTIC_MODE_OFFSET == 0x1450Au,
               "Pending levelling queue RVAs/IAT slots and group-tool WORLD offsets must match SOVIET64.exe v1.2.0.9");
+
+// ===========================================================================
+// Auto-Connection Placement Scope, Ctrl Suppression, Collision & Exit RVAs (v1.2.0.9)
+// ===========================================================================
+constexpr float PLACE_SCOPE_MARGIN = 400.0f;
+constexpr unsigned AUTO_CONN_CANDIDATES_VEC_RVA = 0x9E1588u;
+constexpr unsigned AUTO_CONN_CANDIDATE_STRIDE = 0x380u;
+constexpr unsigned AUTO_CONN_CAND_PREVIEW_OFF = 0x20u;
+constexpr unsigned PREVIEW_ROUTE_RELEASE_RVA = 0x568EF0u;
+constexpr unsigned AUTO_CONN_VEC_CLEAR_RVA = 0x46C270u;
+constexpr unsigned WORLD_CABLEWAY_BLDS_OFFSET = 0x11BE8u;
+constexpr unsigned WORLD_VISIBLE_BLDS_OFFSET = 0x11E78u;
+constexpr unsigned WORLD_AIRTAXI_MGR_OFFSET = 0xFAC8u;
+constexpr unsigned HOVER_PORT_BUILDING_RVA = 0xA2E660u;
+constexpr unsigned HOVER_PORT_INDEX_RVA = 0xA2E668u;
+constexpr unsigned FN_NET_COLLISION_A_RVA = 0x58FF30u;
+constexpr unsigned FN_NET_COLLISION_POWER_RVA = 0x58F870u;
+constexpr unsigned IMPORT_STEAM_API_SHUTDOWN_RVA = 0x8B3140u;
+constexpr unsigned VEH_CLEAR_PATH_NODES_ALT_RVA = 0x6B4330u;
+#ifndef INPUT_BIND_BUILDING_SLOW_ROTATE
+#define INPUT_BIND_BUILDING_SLOW_ROTATE "BUILDING_SLOW_ROTATE"
+#endif
+
+static_assert(PLACE_SCOPE_MARGIN == 400.0f &&
+              AUTO_CONN_CANDIDATES_VEC_RVA == 0x9E1588u &&
+              AUTO_CONN_CANDIDATE_STRIDE == 0x380u &&
+              AUTO_CONN_CAND_PREVIEW_OFF == 0x20u &&
+              PREVIEW_ROUTE_RELEASE_RVA == 0x568EF0u &&
+              AUTO_CONN_VEC_CLEAR_RVA == 0x46C270u &&
+              WORLD_CABLEWAY_BLDS_OFFSET == WORLD_BUILDINGS_OFFSET + 0x30u &&
+              WORLD_VISIBLE_BLDS_OFFSET == 0x11E78u &&
+              WORLD_AIRTAXI_MGR_OFFSET == 0xFAC8u &&
+              HOVER_PORT_INDEX_RVA == HOVER_PORT_BUILDING_RVA + 8u &&
+              FN_NET_COLLISION_POWER_RVA < FN_NET_COLLISION_A_RVA &&
+              IMPORT_STEAM_API_SHUTDOWN_RVA == 0x8B3140u &&
+              VEH_TARGET_STOP_BLD_OFF == 0x610u &&
+              VEH_CLEAR_PATH_NODES_ALT_RVA == RVA_VEH_CLEAR_PATH_NODES,
+              "Auto-connection placement scope, collision, vehicle heal, and Steam shutdown RVAs must match SOVIET64.exe v1.2.0.9");
 
 
 

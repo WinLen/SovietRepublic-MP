@@ -217,6 +217,7 @@ void PopulateConflictAndFaultMeta(const char* gameDir, const char* baseDir, Cras
 
 bool TryBuildZipWithScale(const char* gameDir, const char* baseDir,
                           const CrashUploadMeta& meta, size_t scaleDivisor,
+                          bool includeLastCrash,
                           std::vector<unsigned char>& outZip)
 {
     outZip.clear();
@@ -233,6 +234,9 @@ bool TryBuildZipWithScale(const char* gameDir, const char* baseDir,
     const bool isDesync = (_stricmp(meta.reason, "DESYNC") == 0);
     int logFilesAdded = 0;
     for (size_t i = 0; ok && i < kLogCount; ++i) {
+        if (i == 0 && (isDesync || !includeLastCrash)) {
+            continue;
+        }
         size_t cap = isDesync ? kLogSpecs[i].desyncCap : kLogSpecs[i].prevCrashCap;
         cap /= (scaleDivisor > 0 ? scaleDivisor : 1);
         if (cap < 16u * 1024u) cap = 16u * 1024u;
@@ -338,6 +342,7 @@ struct UploadWorkerJob {
     CrashUploadMeta meta;
     uint64_t prevFingerprint;
     uint64_t lastCrashOnlyFingerprint;
+    unsigned int freshFlags;
     bool hasPrevFingerprint;
 };
 
@@ -352,7 +357,8 @@ DWORD WINAPI CrashUploadWorkerProc(LPVOID param)
 
     if (job && !job->gameDir.empty() && !job->uploadUrl.empty()) {
         std::vector<unsigned char> zipData;
-        if (CrashUpload_BuildReportZip(job->gameDir.c_str(), job->baseDir.c_str(), job->meta, zipData)) {
+        if (CrashUpload_BuildReportZip(job->gameDir.c_str(), job->baseDir.c_str(),
+                                       job->meta, zipData, job->freshFlags)) {
             unsigned long status = 0;
             bool ok = CrashUpload_PostZipToUrl(job->uploadUrl.c_str(), REPUBLICMP_CRASH_INGEST_KEY,
                                                job->meta, zipData.data(), zipData.size(), &status);
@@ -455,14 +461,25 @@ std::string CrashUpload_BuildReportInfoJson(const CrashUploadMeta& meta)
 }
 
 bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
-                                const CrashUploadMeta& meta, std::vector<unsigned char>& outZip)
+                                const CrashUploadMeta& meta, std::vector<unsigned char>& outZip,
+                                unsigned int freshFlags)
 {
     outZip.clear();
     if (!gameDir || !gameDir[0]) return false;
 
+    const bool isDesync = (_stricmp(meta.reason, "DESYNC") == 0);
+    unsigned int effectiveFlags = 0u;
+    if (!isDesync) {
+        effectiveFlags = (freshFlags == CRASH_UPLOAD_AUTO_PREV_FLAGS)
+            ? CrashUpload_FilterFreshPrevCrashFlags(
+                  gameDir, baseDir, DiagLog_DetectPrevCrashFlagsForDir(gameDir, baseDir))
+            : freshFlags;
+    }
+    const bool includeLastCrash = !isDesync && ((effectiveFlags & DIAG_PREV_CRASH_LAST_FILE) != 0u);
+
     for (size_t scale = 1; scale <= 8; scale *= 2) {
         std::vector<unsigned char> candidate;
-        if (!TryBuildZipWithScale(gameDir, baseDir, meta, scale, candidate)) {
+        if (!TryBuildZipWithScale(gameDir, baseDir, meta, scale, includeLastCrash, candidate)) {
             return false;
         }
         if (candidate.size() <= CRASH_UPLOAD_MAX_ZIP_BYTES) {
@@ -684,6 +701,7 @@ void CrashUpload_InitAndCheckPrevCrashAsync(void)
     job->lastCrashOnlyFingerprint = ((freshFlags & DIAG_PREV_CRASH_LAST_FILE) != 0)
         ? CrashUpload_ComputeFingerprintForFlags(gameDir, baseDir, DIAG_PREV_CRASH_LAST_FILE)
         : 0;
+    job->freshFlags = freshFlags;
     job->hasPrevFingerprint = true;
 
     strncpy_s(job->meta.reason, "PREV_CRASH", _TRUNCATE);
@@ -719,6 +737,7 @@ void CrashUpload_NotifyDesyncAsync(const char* desyncMsg, unsigned long long tic
     job->baseDir = baseDir ? baseDir : "";
     job->uploadUrl = ResolveActiveUploadUrl();
     job->prevFingerprint = 0;
+    job->freshFlags = 0u;
     job->hasPrevFingerprint = false;
 
     strncpy_s(job->meta.reason, "DESYNC", _TRUNCATE);

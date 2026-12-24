@@ -2393,7 +2393,7 @@ def evaluate_v1818_markers(
 
     common_diag_checks = [
         ("exit_process_iat_hooks",
-         r'Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1'),
+         r'Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=[01] steam_shutdown=1'),
         ("sim_patches_install_hooks",
          r'SIM_PATCHES:\s+late hook 1, relays 1 \(stepCalls=40 incl\. 0x32C1DE, render world 0x4A8D15,.*tool stubs 1 \(187 calls incl\. 0x33337A\)'),
         ("sim_patches_31_applied",
@@ -2452,6 +2452,10 @@ def evaluate_v1818_markers(
              r'\[SMOKE_POST_LOAD\]\s+role=HOST\s+worldLoading=0\s+loadScreen=0\s+inLoad=0\s+session=1\s+loadCompleted=[1-9]\d*\b'),
             ("smoke_second_road_place_verified",
              r'\[SMOKE_SECOND_ROAD_PLACE\]\s+blds=\d+->\d+\s+roads=\d+->\d+->\d+->\d+\s+secRoad=\d+->\d+\s+mirrorDirty=1\s+mirror=1\s+ok=1\b'),
+            ("smoke_autoconn_port_to_port_host",
+             r'\[SMOKE_AUTOCONN\]\s+role=HOST\s+type=\S+\s+netCat=\d+\s+blds=\d+->\d+->\d+\s+segs=\d+->\d+->\d+\s+delta=\+[1-9]\d*\s+ok=1\b'),
+            ("smoke_ctrl_no_autoconn_host",
+             r'\[SMOKE_CTRL_NO_AUTOCONN\]\s+role=HOST\s+type=\S+\s+pickModes=0x4\s+blds=\d+->\d+\s+dRoad=0\s+dPath=0\s+dPipe=0\s+dConv=0\s+dFc=0\s+ok=1\b'),
         )
         for name, pat in host_gameplay_checks:
             if not re.search(pat, host_diag, re.MULTILINE):
@@ -2472,6 +2476,10 @@ def evaluate_v1818_markers(
              r'\[SMOKE_SOFTSYNC_BLD_PROD\]\s+bldId=\d+\s+origProd=[-\d.]+\s+perturbed=[-\d.]+\s+healed=[-\d.]+\s+origUtil=[-\d.]+\s+healedUtil=[-\d.]+\s+timer=[-\d.]+\s+bldUpdated=\+[1-9]\d*\b'),
             ("smoke_post_load_client",
              r'\[SMOKE_POST_LOAD\]\s+role=CLIENT\s+worldLoading=0\s+loadScreen=0\s+inLoad=0\s+session=1\s+loadCompleted=[1-9]\d*\b'),
+            ("smoke_autoconn_port_to_port_client",
+             r'\[SMOKE_AUTOCONN\]\s+role=CLIENT\s+type=\S+\s+netCat=\d+\s+blds=\d+->\d+->\d+\s+segs=\d+->\d+->\d+\s+delta=\+[1-9]\d*\s+ok=1\b'),
+            ("smoke_ctrl_no_autoconn_client",
+             r'\[SMOKE_CTRL_NO_AUTOCONN\]\s+role=CLIENT\s+type=\S+\s+pickModes=0x4\s+blds=\d+->\d+\s+dRoad=0\s+dPath=0\s+dPipe=0\s+dConv=0\s+dFc=0\s+ok=1\b'),
         ):
             if not re.search(pat, client_diag, re.MULTILINE):
                 failures.append(f"CLIENT Diagnostics.log missing {name}")
@@ -3337,6 +3345,10 @@ def required_steps_for_profile(
             ("CLIENT_SPEED_MODES", "HOST"),
             ("CLIENT_SPEED_MODES", "CLIENT"),
             ("SOFT_SYNC_BLD_IDENTITY", "CLIENT"),
+            ("BLD_AUTOCONN_PORT_TO_PORT", "HOST"),
+            ("BLD_AUTOCONN_PORT_TO_PORT", "CLIENT"),
+            ("BLD_CTRL_SUPPRESS_AUTOCONN", "HOST"),
+            ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
         ])
     elif mode != 0:
         common.extend([
@@ -3409,6 +3421,10 @@ def required_steps_for_profile(
             ("CLIENT_SPEED_MODES", "HOST"),
             ("CLIENT_SPEED_MODES", "CLIENT"),
             ("SOFT_SYNC_BLD_IDENTITY", "CLIENT"),
+            ("BLD_AUTOCONN_PORT_TO_PORT", "HOST"),
+            ("BLD_AUTOCONN_PORT_TO_PORT", "CLIENT"),
+            ("BLD_CTRL_SUPPRESS_AUTOCONN", "HOST"),
+            ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
         ])
         if mode != 0:
             common.extend([
@@ -3457,7 +3473,7 @@ def required_parity_tags_for_profile(
         return tuple(tags)
     tags = ["BASELINE", "AFTER_BLOCK1", "AFTER_BLOCK3", "AFTER_BLOCK4"]
     if profile in ("full", "one_state"):
-        tags.append("AFTER_BLOCK2")
+        tags.extend(["AFTER_BLOCK2", "POST_AUTOCONN", "AFTER_AUTOCONN"])
     if profile == "full":
         tags.append("AFTER_BURST")
     if resync:
@@ -4269,7 +4285,7 @@ def _self_test_v1818_gates() -> None:
 
     # 6. test_v1818_markers_full_pass
     full_host_diag = "\n".join([
-        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0",
+        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0 steam_shutdown=1",
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
         "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
@@ -4304,9 +4320,11 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_TREE] role=HOST x=-620.0 z=240.0 before=0 afterPlant=5 afterClear=0 planted=+5 cleared=-5 totalAlive=1200->1205->1200 saplings=0->5->0",
         "[SMOKE_TREE_PARITY] tag=PLANTED role=HOST tick=256 hostTrees=5 cliTrees=4 totalAlive=1209 saplings=9",
         "[SMOKE_TREE_PARITY] tag=CLEARED role=HOST tick=300 hostTrees=0 cliTrees=0 totalAlive=1200 saplings=0",
+        "[SMOKE_AUTOCONN] role=HOST type=pipe_pumping_station netCat=4 blds=84->85->86 segs=6->6->7 delta=+1 ok=1",
+        "[SMOKE_CTRL_NO_AUTOCONN] role=HOST type=pipe_pumping_station pickModes=0x4 blds=85->86 dRoad=0 dPath=0 dPipe=0 dConv=0 dFc=0 ok=1",
     ])
     full_cli_diag = "\n".join([
-        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0",
+        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0 steam_shutdown=1",
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
         "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",
@@ -4326,6 +4344,8 @@ def _self_test_v1818_gates() -> None:
         "[SMOKE_TREE] role=CLIENT x=620.0 z=240.0 before=0 afterPlant=4 afterClear=0 planted=+4 cleared=-4 totalAlive=1205->1209->1200 saplings=5->9->0",
         "[SMOKE_TREE_PARITY] tag=PLANTED role=CLIENT tick=256 hostTrees=5 cliTrees=4 totalAlive=1209 saplings=9",
         "[SMOKE_TREE_PARITY] tag=CLEARED role=CLIENT tick=300 hostTrees=0 cliTrees=0 totalAlive=1200 saplings=0",
+        "[SMOKE_AUTOCONN] role=CLIENT type=pipe_pumping_station netCat=4 blds=84->85->86 segs=6->6->7 delta=+1 ok=1",
+        "[SMOKE_CTRL_NO_AUTOCONN] role=CLIENT type=pipe_pumping_station pickModes=0x4 blds=85->86 dRoad=0 dPath=0 dPipe=0 dConv=0 dFc=0 ok=1",
     ])
     common_tl_lines = [
         "republicmp  DETERMINISM: 14/14 imports redirected, sim step hook 1, load hook 1, load screen 1",
@@ -4432,8 +4452,8 @@ def _self_test_v1818_gates() -> None:
     fails_cancel = evaluate_v1818_markers("full", False, no_cancel_host, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_cancel and any("demolish_cancel_drain" in f for f in fails_cancel)
 
-    # 8c. Exit process IAT hooks gate rejects missing or failed crt_exit / crt__exit / ucrt_ExitProcess on HOST or CLIENT
-    for bad_hook_sub in ("crt_exit=0", "crt__exit=0", "ucrt_ExitProcess=0"):
+    # 8c. Exit process IAT hooks gate rejects missing or failed crt_exit / crt__exit / ucrt_ExitProcess / steam_shutdown on HOST or CLIENT
+    for bad_hook_sub in ("crt_exit=0", "crt__exit=0", "ucrt_ExitProcess=0", "steam_shutdown=0"):
         bad_h_exit = full_host_diag.replace(bad_hook_sub.replace("=0", "=1"), bad_hook_sub)
         fails_he = evaluate_v1818_markers("full", False, bad_h_exit, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
         assert fails_he and any("HOST Diagnostics.log missing exit_process_iat_hooks" in f for f in fails_he)
@@ -4512,9 +4532,29 @@ def _self_test_v1818_gates() -> None:
         ("CLIENT_SPEED_MODES", "HOST"),
         ("CLIENT_SPEED_MODES", "CLIENT"),
         ("SOFT_SYNC_BLD_IDENTITY", "CLIENT"),
+        ("BLD_AUTOCONN_PORT_TO_PORT", "HOST"),
+        ("BLD_AUTOCONN_PORT_TO_PORT", "CLIENT"),
+        ("BLD_CTRL_SUPPRESS_AUTOCONN", "HOST"),
+        ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
     ):
         assert new_step in req_full, f"Missing {new_step} in full"
         assert new_step in req_one, f"Missing {new_step} in one_state"
+    assert "POST_AUTOCONN" in required_parity_tags_for_profile("full", resync=False)
+    assert "POST_AUTOCONN" in required_parity_tags_for_profile("one_state", resync=False)
+    assert "AFTER_AUTOCONN" in required_parity_tags_for_profile("full", resync=False)
+    assert "AFTER_AUTOCONN" in required_parity_tags_for_profile("one_state", resync=False)
+    bad_autoconn_h = full_host_diag.replace("delta=+1 ok=1", "delta=+0 ok=1")
+    fails_ac_h = evaluate_v1818_markers("full", False, bad_autoconn_h, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert fails_ac_h and any("smoke_autoconn_port_to_port_host" in x for x in fails_ac_h)
+    bad_autoconn_c = full_cli_diag.replace("delta=+1 ok=1", "delta=+0 ok=1")
+    fails_ac_c = evaluate_v1818_markers("full", False, full_host_diag, bad_autoconn_c, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert fails_ac_c and any("smoke_autoconn_port_to_port_client" in x for x in fails_ac_c)
+    bad_ctrl_h = full_host_diag.replace("dRoad=0 dPath=0 dPipe=0", "dRoad=1 dPath=0 dPipe=0")
+    fails_ctrl_h = evaluate_v1818_markers("full", False, bad_ctrl_h, full_cli_diag, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert fails_ctrl_h and any("smoke_ctrl_no_autoconn_host" in x for x in fails_ctrl_h)
+    bad_ctrl_c = full_cli_diag.replace("dRoad=0 dPath=0 dPipe=0", "dRoad=1 dPath=0 dPipe=0")
+    fails_ctrl_c = evaluate_v1818_markers("full", False, full_host_diag, bad_ctrl_c, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert fails_ctrl_c and any("smoke_ctrl_no_autoconn_client" in x for x in fails_ctrl_c)
     # Verify strict action gate parses & enforces CLIENT_SPEED_MODES and SOFT_SYNC_BLD_IDENTITY
     st_speed_gate = SmokeState()
     for step_name, role_name in req_one:
@@ -4605,7 +4645,7 @@ def _self_test_v1818_gates() -> None:
     assert fails_as and any("client_settings_autosearch_restored" in f for f in fails_as)
 
     life_cli_diag = "\n".join([
-        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0",
+        "Exit process IAT hooks: crt_exit=1 crt__exit=1 ucrt_ExitProcess=1 exe_ExitProcess=0 steam_shutdown=1",
         "SIM_PATCHES: late hook 1, relays 1 (stepCalls=40 incl. 0x32C1DE, render world 0x4A8D15, building visibility), tool stubs 1 (187 calls incl. 0x33337A)",
         "SIM_PATCHES: 31 applied (vehicle visibility and placement, sign zones, follow camera, debug keys, farm speed gate 0x69BF35, cat6 LShift 0x1EC822)",
         "SIM_PATCHES: normalized building visibility (count=84, reset=12)",

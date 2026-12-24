@@ -49,6 +49,7 @@
 #include "../ui/sync_block.h"
 #include "../world_sync/networks/road_sync.h"
 #include "../world_sync/local_builds.h"
+#include "../world_sync/view_list_scope.h"
 #include "../game/session_patches.h"
 #include "../game/input_block.h"
 #include "../game/imgui_hook.h"
@@ -59,6 +60,7 @@
 #include "../lockstep/rename.h"
 #include "../world_sync/buildings/build_mode.h"
 #include "../world_sync/buildings/build_sync.h"
+#include "../world_sync/buildings/placement_collision.h"
 #include "../world_sync/buildings/demolish_hook.h"
 #include "../determinism/sim_patches.h"
 #include "../game/present_hook.h"
@@ -101,7 +103,14 @@ extern bool TwoStates_GetBorderHeightsCachedForTest(float lz, float borderHalfWi
 extern float TwoStates_InterpolateBorderCenterHeightForTest(float lz, float borderHalfWidth, unsigned long long nowMs);
 extern void TwoStates_ResetCountLimitCacheForTest();
 extern uint64_t TwoStates_GetCountLimitScanCountForTest();
+extern bool PlacementCollision_IsSessionActiveForTest();
+extern bool PlacementCollision_ShouldSuppressShortlistExForTest(void* ret, bool buildApplying,
+                                                                bool roadApplying, bool sessionActive);
 extern bool PlacementCollision_ShouldSuppressShortlistForTest(void* ret, bool buildApplying, bool roadApplying);
+extern bool PlacementCollision_TestCollisionARedirect(__int64 network,
+                                                      bool (*mockOrigFn)(__int64, __int64, __int64, unsigned char, unsigned char));
+extern bool PlacementCollision_TestCollisionPowerSuppress(__int64 network,
+                                                          bool (*mockOrigFn)(__int64, __int64, float, float, unsigned char));
 extern int RoadSync_EmptyAllShortlistsForTest(__int64 worldPtr);
 extern void BuildSync_TestPlacementReplayContextNormalize(uintptr_t exeBase, __int64 thisPtr,
                                                           const BuildSyncMsg& msg, const char* typeName,
@@ -433,3 +442,4 @@ bool Test_TesmioLoaderBackcompat_V3V4V5();
 bool Test_V1833_BrushViewScopeAndStepTapTarget();
 bool Test_V1833_ShutdownPresentAndVehBypass();
 bool Test_TenPlayerOneStateHub();
+bool Test_V1837_AutoConnExitCrashDlcAndSoftSyncFixes();

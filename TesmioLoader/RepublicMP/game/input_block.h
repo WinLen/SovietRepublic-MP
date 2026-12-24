@@ -31,6 +31,18 @@ bool InputBlock_IsBlocked();
 void InputBlock_BeginNeutral();
 void InputBlock_EndNeutral();
 
+// Queries live C3D_INPUT::CommonInterfaceGetButtonDown on HUD_MOUSE_STATE_RVA
+// when world input is neither blocked nor in a neutral command scope.
+bool InputBlock_IsButtonDownRaw(const char* fn);
+
+// SEH C2712-safe depth-counted scope allowing INPUT_BIND_BUILDING_SLOW_ROTATE
+// (Ctrl) to read true in H_ButtonDown during Neutral() placement replay.
+void InputBlock_BeginNeutralSlowRotate(bool active);
+void InputBlock_EndNeutralSlowRotate(bool active);
+
+// Unit-test helper verifying H_ButtonDown evaluation in Neutral() without touching g_exeBase.
+bool InputBlock_TestButtonDownInNeutral(const char* fn, bool slowRotateActive);
+
 // Per-frame (game thread, Present hook): clears the left-button bytes while
 // blocked and tracks the start/end of a block.
 void InputBlock_Tick();

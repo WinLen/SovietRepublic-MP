@@ -65,6 +65,7 @@ static FnCityReassignBlds o_cityReassignBlds = nullptr;
 static bool g_inReplayCreate = false;
 static bool g_inReplayDelete = false;
 static bool g_suppressNextCityReassign = false;
+static volatile LONG g_inCityDeleteDepth = 0;
 
 static bool ApplyCityCreate(const RenameMsg& m);
 static bool ApplyCityDelete(const RenameMsg& m);
@@ -434,7 +435,7 @@ static __int64 __fastcall H_CityCreate(void* world, float* pos, const unsigned s
         return o_cityCreate ? o_cityCreate(world, pos, name) : 0;
     }
     float px = 0.0f, py = 0.0f, pz = 0.0f;
-    if (!pos || !SafeReadPod(&px, pos) || !SafeReadPod(&py, pos + 1) || !SafeReadPod(&pz, pos + 2)) {
+    if (!pos || !SafeReadPod(pos, &px) || !SafeReadPod(pos + 1, &py) || !SafeReadPod(pos + 2, &pz)) {
         return 0;
     }
     if (!TwoStates_CheckBuildAllowed(px, pz, Tr("создание города", "creating city"))) {
@@ -457,15 +458,23 @@ static __int64 __fastcall H_CityCreate(void* world, float* pos, const unsigned s
     return 0;
 }
 
+static bool ShouldCaptureLocalCityReassign()
+{
+    return Commands_TakeLocal() &&
+           !g_inReplayCreate &&
+           !g_inReplayDelete &&
+           InterlockedCompareExchange(&g_inCityDeleteDepth, 0, 0) == 0;
+}
+
 static void __fastcall H_CityReassignBlds(void* world, float* pos)
 {
-    if (!g_inReplayCreate && g_suppressNextCityReassign) {
-        g_suppressNextCityReassign = false;
-        return;
-    }
-    if (Commands_Capturing() && !g_inReplayCreate) {
+    if (ShouldCaptureLocalCityReassign()) {
+        if (g_suppressNextCityReassign) {
+            g_suppressNextCityReassign = false;
+            return;
+        }
         float px = 0.0f, py = 0.0f, pz = 0.0f;
-        if (pos && SafeReadPod(&px, pos) && SafeReadPod(&py, pos + 1) && SafeReadPod(&pz, pos + 2)) {
+        if (pos && SafeReadPod(pos, &px) && SafeReadPod(pos + 1, &py) && SafeReadPod(pos + 2, &pz)) {
             RenameMsg m;
             memset(&m, 0, sizeof(m));
             m.magic = MAGIC;
@@ -544,16 +553,29 @@ static int FindCityIndex(void* p)
     return -1;
 }
 
+static __int64 InvokeOrigCityDeleteGuarded(void* rcx, void* rdx, void* r8, void* r9)
+{
+    if (!o_cityDelete) return 0;
+    __int64 res = 0;
+    InterlockedIncrement(&g_inCityDeleteDepth);
+    __try {
+        res = o_cityDelete(rcx, rdx, r8, r9);
+    } __finally {
+        InterlockedDecrement(&g_inCityDeleteDepth);
+    }
+    return res;
+}
+
 static __int64 __fastcall H_CityDelete(void* rcx, void* rdx, void* r8, void* r9)
 {
     if (g_inReplayDelete || !Commands_TakeLocal()) {
-        return o_cityDelete ? o_cityDelete(rcx, rdx, r8, r9) : 0;
+        return InvokeOrigCityDeleteGuarded(rcx, rdx, r8, r9);
     }
     int idx = FindCityIndex(rcx);
     if (idx < 0) idx = FindCityIndex(rdx);
     if (idx < 0) {
         Logf("republicmp  CITY: delete for unknown target=%p, local only", rcx);
-        return o_cityDelete ? o_cityDelete(rcx, rdx, r8, r9) : 0;
+        return InvokeOrigCityDeleteGuarded(rcx, rdx, r8, r9);
     }
 
     U64 world = (U64)World(), begin = 0;
@@ -586,10 +608,9 @@ static __int64 __fastcall H_CityDelete(void* rcx, void* rdx, void* r8, void* r9)
 
 static bool (*g_cityDeleteTestFn)(void*, void*) = nullptr;
 
-static bool InvokeCityDeleteEngine(void* world, void* city)
+static bool CallCityDeleteRawSeh(void* world, void* city)
 {
     bool deleted = false;
-    g_inReplayDelete = true;
     DiagLog_BeginSafeSeh();
     __try {
         if (g_cityDeleteTestFn) {
@@ -601,7 +622,20 @@ static bool InvokeCityDeleteEngine(void* world, void* city)
         deleted = false;
     }
     DiagLog_EndSafeSeh();
-    g_inReplayDelete = false;
+    return deleted;
+}
+
+static bool InvokeCityDeleteEngine(void* world, void* city)
+{
+    bool deleted = false;
+    g_inReplayDelete = true;
+    InterlockedIncrement(&g_inCityDeleteDepth);
+    __try {
+        deleted = CallCityDeleteRawSeh(world, city);
+    } __finally {
+        InterlockedDecrement(&g_inCityDeleteDepth);
+        g_inReplayDelete = false;
+    }
     return deleted;
 }
 
@@ -649,6 +683,31 @@ bool Rename_InvokeApplyCityDeleteForTest(unsigned index, unsigned check, bool (*
     const bool ok = ApplyCityDelete(m);
     g_cityDeleteTestFn = nullptr;
     return ok;
+}
+
+void Rename_InvokeCityReassignForTest(void* world, float* pos,
+                                      void (__fastcall* mockOrigReassign)(void* world, float* pos),
+                                      bool simulateInCityDelete)
+{
+    FnCityReassignBlds prevOrig = o_cityReassignBlds;
+    o_cityReassignBlds = mockOrigReassign;
+    g_suppressNextCityReassign = false;
+    if (simulateInCityDelete) {
+        InterlockedIncrement(&g_inCityDeleteDepth);
+    }
+    __try {
+        H_CityReassignBlds(world, pos);
+    } __finally {
+        if (simulateInCityDelete) {
+            InterlockedDecrement(&g_inCityDeleteDepth);
+        }
+        o_cityReassignBlds = prevOrig;
+    }
+}
+
+long Rename_GetCityDeleteDepthForTest(void)
+{
+    return InterlockedCompareExchange(&g_inCityDeleteDepth, 0, 0);
 }
 
 bool Rename_ApplyDeleteCommand(const void* data, size_t size)

@@ -502,6 +502,11 @@ struct LsDemolishHoverMsg {
 bool RoadSync_ReadDemolishHover(__int64 manager, RoadSyncDemolishHover* out);
 bool RoadSync_ApplyCommandDemolishHover(const LsDemolishHoverMsg& msg);
 bool RoadSync_TestArmHoverNodeDemolish(__int64 manager, __int64 hoverNode);
+bool RoadSync_TestTryArmHoverNodeMismatch(__int64 manager, __int64 wrongArmedNode,
+                                          __int64 resolvedHoverNode);
+bool RoadSync_TestWriteHoverSlot2(__int64 node);
+bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted);
+bool RoadSync_TestDidDemolishCommitRemove();
 enum RoadLinkMatchMode {
     ROAD_LINK_MATCH_NONE = 0,
     ROAD_LINK_MATCH_EXACT = 1,
@@ -511,6 +516,8 @@ enum RoadLinkMatchMode {
 
 int RoadSync_GetPlannedSegmentOwner(__int64 seg);
 void RoadSync_RegisterPlannedSegmentOwner(__int64 seg, int owner);
+void RoadSync_BeginPlacementPlannedOwnerScope(int owner);
+int RoadSync_EndPlacementPlannedOwnerScope(int owner);
 void RoadSync_SetPlannedSegmentOwnerForTest(__int64 seg, int owner);
 bool RoadSync_ReadSegOwnerCoordsForTest(__int64 seg, float* outX, float* outZ);
 void RoadSync_ClearPlannedSegments();

@@ -1358,6 +1358,7 @@ def check_4_iat_resolution(pe: PeFile, contracts: ExtractedContracts) -> Tuple[b
         0x8B1538: "CalculateView",
         0x8B15D0: "GetNode",
         0x8B1858: "GetPosition",
+        0x8B1878: "CommonInterfaceGetButtonDown",
         0x8B18F0: "Collision@C3D_PANEL2D",
         0x8B18F8: "DrawFrom9Patch",
         0x8B1900: "Draw@C3D_PANEL2D",
@@ -1388,6 +1389,7 @@ def check_4_iat_resolution(pe: PeFile, contracts: ExtractedContracts) -> Tuple[b
         0x8B2830: "EnterCriticalSection",
         0x8B2858: "CreateEventW",
         0x8B30E8: "rand",
+        0x8B3140: "SteamAPI_Shutdown",
     }
     for rva in unique_rvas:
         if rva not in expected_substrings:
@@ -1610,7 +1612,35 @@ def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]
         (0x31818F, 0x60F980, "BrushTools_Tree -> REFRESH_FOLIAGE_GRID_TREES_RVA"),
         (0x1CD91A, 0x60F980, "WoodcuttingPost -> REFRESH_FOLIAGE_GRID_TREES_RVA"),
         (0x41D9E3, 0x053860, "OrbitManagerStep SpaceSpy -> RVA_ACH_CTRL_CHECK_OR_TRIGGER"),
+        (0x2D9A3A, 0x568EF0, "UniversalPlacement -> PREVIEW_ROUTE_RELEASE_RVA"),
+        (0x2D9A5B, 0x46C270, "UniversalPlacement -> AUTO_CONN_VEC_CLEAR_RVA"),
+        (0x6AF112, 0x6B4330, "VehicleClearSchedule -> RVA_VEH_CLEAR_PATH_NODES"),
     ]
+    _verify_ff15_iat(pe, 0x11CE0C, 0x8B3140, "WinMain SteamAPI_Shutdown", errs)
+    _verify_rip_target(pe, 0x2D9A54, 7, bytes.fromhex("488D0D"), 0x9E1588, "UniversalPlacement AUTO_CONN_CANDIDATES_VEC_RVA", errs)
+    _verify_rip_target(pe, 0x2D9B73, 7, bytes.fromhex("488D15"), 0x8EF150, "UniversalPlacement BUILDING_SLOW_ROTATE str", errs)
+    _verify_rip_target(pe, 0x2D9B7A, 7, bytes.fromhex("488D0D"), 0xA9EC50, "UniversalPlacement HUD_MOUSE_STATE_RVA", errs)
+    _verify_ff15_iat(pe, 0x2D9B81, 0x8B1878, "UniversalPlacement CommonInterfaceGetButtonDown", errs)
+    _verify_rip_target(pe, 0x526C9B, 7, bytes.fromhex("488B0D"), 0xA2E698, "fcaf0 SNAP_TARGET_PTR 0xA2E698", errs)
+    if pe.read_cstr_rva(0x8EF150) != "BUILDING_SLOW_ROTATE":
+        errs.append(f"0x8EF150 input binding literal != 'BUILDING_SLOW_ROTATE' (got {pe.read_cstr_rva(0x8EF150)!r})")
+    wave1_v37_bytes = [
+        (0x568EF0, bytes.fromhex("4056415441574883ec20"), "PREVIEW_ROUTE_RELEASE_RVA @0x568EF0 prologue"),
+        (0x46C270, bytes.fromhex("48895c24084889742410574883ec20"), "AUTO_CONN_VEC_CLEAR_RVA @0x46C270 prologue"),
+        (0x2D9A30, bytes.fromhex("8d5020498b8d40f80000"), "UniversalPlacement cand+0x20 & roadMgr+0xF840"),
+        (0x58FF30, bytes.fromhex("40535641564883ec70488b81080b00004d8bf0482b81000b"), "FN_NET_COLLISION_A_RVA @0x58FF30 +0xB00 shortlist"),
+        (0x58F870, bytes.fromhex("488bc4554154415541564157488d68a94881ecc0000000"), "FN_NET_COLLISION_POWER_RVA @0x58F870 prologue"),
+        (0x2F4308, bytes.fromhex("49898540f70000"), "Phase3 HOVER_PORT_BUILDING_RVA (0xA2E660 = WORLD+0xF740)"),
+        (0x2F4324, bytes.fromhex("41898d48f70000"), "Phase3 HOVER_PORT_INDEX_RVA (0xA2E668 = WORLD+0xF748)"),
+        (0x3EFE02, bytes.fromhex("48899f70f70000"), "HoverSlot1 HOVER_SLOT1_NODE_RVA (0xA2E690 = WORLD+0xF770)"),
+        (0x3EFE10, bytes.fromhex("48898768f70000"), "HoverSlot1 HOVER_SLOT1_EDGE_RVA (0xA2E688 = WORLD+0xF768)"),
+        (0x3F1D1A, bytes.fromhex("4889b778f70000"), "DragSnap SNAP_TARGET_PTR_OFFSET (0xA2E698 = WORLD+0xF778)"),
+        (0x6B4330, bytes.fromhex("48895c241048896c2418488974242057415441564883ec20"), "RVA_VEH_CLEAR_PATH_NODES @0x6B4330 prologue"),
+        (0x6CEB20, bytes.fromhex("498b87800600004c3904d0741d"), "RoadVehicleStep @0x6CEB20 stop-building scan (+0x680 vs +0x610)"),
+    ]
+    for rva, exp, desc in wave1_v37_bytes:
+        if pe.read_rva(rva, len(exp)) != exp:
+            errs.append(f"{desc} @0x{rva:X} mismatch")
     _verify_ff15_iat(pe, 0x0000E069, 0x8B1090, "RenderWorld wireframe GetPosition (pre)", errs)
     _verify_ff15_iat(pe, 0x0000E0A9, 0x8B1098, "RenderWorld wireframe SetPosition (pre)", errs)
     _verify_ff15_iat(pe, 0x0000E12E, 0x8B1090, "RenderWorld wireframe GetPosition (post)", errs)
@@ -2217,6 +2247,12 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("CIT_SHIFT_PROGRESS_OFFSET",         0x878166, "0f2f92",     4),
         ("CIT_WORK_SPEED_MUL_OFFSET",         0x878173, "f30f1092",   4),
         ("CIT_FOREIGN_NATION_OFFSET",         0x878155, "83ba",       4),
+        ("WORLD_CABLEWAY_BLDS_OFFSET",        0x2DC04F, "498d8d",     4),
+        ("WORLD_VISIBLE_BLDS_OFFSET",         0x2DAAB0, "498d85",     4),
+        ("WORLD_AIRTAXI_MGR_OFFSET",          0x330DB1, "498b86",     4),
+        ("VEH_TARGET_STOP_BLD_OFF",           0x6CEAF7, "4d8b87",     4),
+        ("VEH_STOPS_LIST_OFFSET",             0x6AF15B, "488d8b",     4),
+        ("VEH_STOP_BLD_PTR_VEC_OFF",          0x6CEB20, "498b87",     4),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

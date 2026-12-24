@@ -27,6 +27,7 @@ void ImGuiHook_InstallExitProcessHooks();
 // Test helpers for unit tests in tests/test_main.cpp.
 bool ImGuiHook_RunExitTeardownForTest(const char* trigger, bool* outExecutedBody);
 void ImGuiHook_ResetExitTeardownForTest();
+void ImGuiHook_InvokeSteamApiShutdownForTest(void (__cdecl* mockOrigShutdown)(void));
 void ImGuiHook_UpdateWindowTitleForTest(HWND hwnd);
 void ImGuiHook_ResetTitleTrackingForTest();
 bool ImGuiHook_ShouldFastExitOnDestroyDuringLoad(bool worldLoadPrepared, bool determinismLoading);

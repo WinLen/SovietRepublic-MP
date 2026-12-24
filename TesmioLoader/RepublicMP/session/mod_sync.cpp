@@ -69,6 +69,8 @@ enum EItemStateBits {
 
 static HMODULE s_hSteamUgcDll = nullptr;
 static void* s_pSteamUGC = nullptr;
+static std::atomic<bool> g_steamApiShutDown{ false };
+static Fn_SteamAPI_GetHSteamUser pUGC_GetHSteamUser = nullptr;
 static Fn_ISteamUGC_GetNumSubscribedItems pUGC_GetNumSubscribedItems = nullptr;
 static Fn_ISteamUGC_GetSubscribedItems    pUGC_GetSubscribedItems    = nullptr;
 static Fn_ISteamUGC_GetItemState          pUGC_GetItemState          = nullptr;
@@ -199,6 +201,7 @@ static uint32_t g_requiredSaveDlcMask = 0u;
 static uint32_t g_activeCommonDlcMask = 0xFFFFFFFFu;
 static std::atomic<bool>     g_sessionDlcMaskLocked{ false };
 static std::atomic<uint32_t> g_lockedCommonDlcMaskAtomic{ 0xFFFFFFFFu };
+static std::atomic<uint32_t> g_lockedHostDlcMaskAtomic{ 0u };
 
 // Immutable main-thread Host RPMPMOD4 manifest snapshot for zero-pause worker preflights
 static SessionModManifestSnapshot g_hostManifestSnapshot;
@@ -366,6 +369,7 @@ static void ClearSteamUgcPointersLocked()
 {
     s_hSteamUgcDll = nullptr;
     s_pSteamUGC = nullptr;
+    pUGC_GetHSteamUser = nullptr;
     pUGC_GetNumSubscribedItems = nullptr;
     pUGC_GetSubscribedItems    = nullptr;
     pUGC_GetItemState          = nullptr;
@@ -377,9 +381,16 @@ static void ClearSteamUgcPointersLocked()
 
 static bool VerifySteamUgcActiveLocked()
 {
+    if (g_steamApiShutDown.load(std::memory_order_acquire) ||
+        GetModuleHandleW(L"steamclient64.dll") == nullptr) {
+        ClearSteamUgcPointersLocked();
+        return false;
+    }
     HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
     if (!hSteam || s_hSteamUgcDll == nullptr || hSteam != s_hSteamUgcDll ||
-        !s_pSteamUGC || !pUGC_GetItemState || !pUGC_GetItemInstallInfo) {
+        !pUGC_GetHSteamUser || pUGC_GetHSteamUser() == 0 ||
+        !s_pSteamUGC || !SteamP2P_IsInterfaceVtableMapped(s_pSteamUGC) ||
+        !pUGC_GetItemState || !pUGC_GetItemInstallInfo) {
         ClearSteamUgcPointersLocked();
         return false;
     }
@@ -388,7 +399,16 @@ static bool VerifySteamUgcActiveLocked()
 
 static bool InitSteamUGC()
 {
+    if (g_steamApiShutDown.load(std::memory_order_acquire)) {
+        return false;
+    }
     LockMods();
+    if (g_steamApiShutDown.load(std::memory_order_acquire) ||
+        GetModuleHandleW(L"steamclient64.dll") == nullptr) {
+        ClearSteamUgcPointersLocked();
+        UnlockMods();
+        return false;
+    }
     HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
     if (!hSteam) {
         ClearSteamUgcPointersLocked();
@@ -421,7 +441,9 @@ static bool InitSteamUGC()
         return false; // SteamAPI_Init() has not run yet
     }
 
-    if (s_hSteamUgcDll == hSteam && s_pSteamUGC && pUGC_GetItemState && pUGC_GetItemInstallInfo) {
+    if (s_hSteamUgcDll == hSteam && s_pSteamUGC && SteamP2P_IsInterfaceVtableMapped(s_pSteamUGC) &&
+        pUGC_GetItemState && pUGC_GetItemInstallInfo) {
+        pUGC_GetHSteamUser = fnGetUser;
         UnlockMods();
         return true;
     }
@@ -429,6 +451,7 @@ static bool InitSteamUGC()
     Fn_SteamInternal_FindOrCreateUserInterface fnFindIface =
         (Fn_SteamInternal_FindOrCreateUserInterface)GetProcAddress(hSteam, "SteamInternal_FindOrCreateUserInterface");
 
+    pUGC_GetHSteamUser         = fnGetUser;
     pUGC_GetNumSubscribedItems = (Fn_ISteamUGC_GetNumSubscribedItems)GetProcAddress(hSteam, "SteamAPI_ISteamUGC_GetNumSubscribedItems");
     pUGC_GetSubscribedItems    = (Fn_ISteamUGC_GetSubscribedItems)GetProcAddress(hSteam, "SteamAPI_ISteamUGC_GetSubscribedItems");
     pUGC_GetItemState          = (Fn_ISteamUGC_GetItemState)GetProcAddress(hSteam, "SteamAPI_ISteamUGC_GetItemState");
@@ -445,7 +468,7 @@ static bool InitSteamUGC()
 
     // SOVIET64.exe + steam_api64.dll flat thunks are compiled against STEAMUGC_INTERFACE_VERSION012
     s_pSteamUGC = fnFindIface(hUser, "STEAMUGC_INTERFACE_VERSION012");
-    if (!s_pSteamUGC) {
+    if (!s_pSteamUGC || !SteamP2P_IsInterfaceVtableMapped(s_pSteamUGC)) {
         ClearSteamUgcPointersLocked();
         UnlockMods();
         return false;
@@ -455,6 +478,24 @@ static bool InitSteamUGC()
                    (int)hUser, s_pSteamUGC);
     UnlockMods();
     return true;
+}
+
+void ModSync_OnSteamApiShutdown(void)
+{
+    g_steamApiShutDown.store(true, std::memory_order_release);
+    LockMods();
+    ClearSteamUgcPointersLocked();
+    UnlockMods();
+}
+
+bool ModSync_IsSteamApiShutDownForTest(void)
+{
+    return g_steamApiShutDown.load(std::memory_order_acquire);
+}
+
+void ModSync_ResetSteamApiShutdownForTest(void)
+{
+    g_steamApiShutDown.store(false, std::memory_order_release);
 }
 
 bool ModSync_IsSteamUgcOnline()
@@ -582,6 +623,7 @@ static void ResetSessionDlcAndSnapshotLocked()
     g_activeCommonDlcMask = 0xFFFFFFFFu;
     g_sessionDlcMaskLocked.store(false, std::memory_order_release);
     g_lockedCommonDlcMaskAtomic.store(0xFFFFFFFFu, std::memory_order_release);
+    g_lockedHostDlcMaskAtomic.store(0u, std::memory_order_release);
     g_hostManifestSnapshot = SessionModManifestSnapshot{};
     g_snapshotBaseSaveAndLiveIds.clear();
 }
@@ -657,6 +699,7 @@ void ModSync_UnlockSessionDlcMask()
 {
     LockMods();
     g_sessionDlcMaskLocked.store(false, std::memory_order_release);
+    g_lockedHostDlcMaskAtomic.store(0u, std::memory_order_release);
     RecomputeLobbyCommonDlcMaskLocked();
     UnlockMods();
 }
@@ -669,6 +712,11 @@ bool ModSync_IsSessionDlcMaskLocked()
 uint32_t ModSync_GetLockedCommonDlcMask()
 {
     return g_lockedCommonDlcMaskAtomic.load(std::memory_order_acquire);
+}
+
+uint32_t ModSync_GetLockedHostDlcMask()
+{
+    return g_lockedHostDlcMaskAtomic.load(std::memory_order_acquire);
 }
 
 void ModSync_ResetDlcMaskCacheForTest()
@@ -2288,6 +2336,31 @@ static bool IsValidPackModeValue(int mode)
            mode == (int)MOD_PACK_VANILLA_ONLY;
 }
 
+uint32_t ModSync_EncodeWirePackMode(ModPackMode mode, uint32_t hostDlcMask)
+{
+    const uint32_t cleanMode = IsValidPackModeValue(static_cast<int>(mode))
+        ? static_cast<uint32_t>(mode)
+        : static_cast<uint32_t>(MOD_PACK_HOST_ONLY);
+    const uint32_t cleanHostDlc = (hostDlcMask & MODSYNC_WIRE_HOST_DLC_VALUE_MASK);
+    return cleanMode |
+           (cleanHostDlc << MODSYNC_WIRE_HOST_DLC_SHIFT) |
+           MODSYNC_WIRE_PACKMODE_HAS_HOST_DLC;
+}
+
+ModPackMode ModSync_DecodeWirePackMode(uint32_t wirePackMode, uint32_t* outHostDlcMask,
+                                       bool* outHasHostDlcMask)
+{
+    const bool hasHostDlc = (wirePackMode & MODSYNC_WIRE_PACKMODE_HAS_HOST_DLC) != 0u;
+    if (outHasHostDlcMask) *outHasHostDlcMask = hasHostDlc;
+    if (outHostDlcMask) {
+        *outHostDlcMask = hasHostDlc
+            ? ((wirePackMode >> MODSYNC_WIRE_HOST_DLC_SHIFT) & MODSYNC_WIRE_HOST_DLC_VALUE_MASK)
+            : 0u;
+    }
+    const int rawMode = static_cast<int>(wirePackMode & MODSYNC_WIRE_PACKMODE_MASK);
+    return IsValidPackModeValue(rawMode) ? static_cast<ModPackMode>(rawMode) : MOD_PACK_HOST_ONLY;
+}
+
 ModPackMode ModSync_GetPackMode()
 {
     LockMods();
@@ -2782,6 +2855,7 @@ static void BuildHostActiveModListLocked(const std::vector<uint64_t>& saveIds, s
 
 void ModSync_ResetCatalogForTest()
 {
+    g_steamApiShutDown.store(false, std::memory_order_release);
     ResetBlockedPluginLogCache();
     LockMods();
     g_mods.clear();
@@ -5219,7 +5293,7 @@ static bool BuildHostManifestSnapshotLocked(const std::vector<uint64_t>& saveIds
 
     outSnap->header = WireModManifestHeader{};
     memcpy(outSnap->header.magic, "RPMPMOD4", 8u);
-    outSnap->header.packMode = static_cast<uint32_t>(g_packMode);
+    outSnap->header.packMode = ModSync_EncodeWirePackMode(g_packMode, g_hostDlcMask);
     outSnap->header.modCount = static_cast<uint32_t>(outSnap->mods.size());
     outSnap->header.pluginCount = static_cast<uint32_t>(outSnap->plugins.size());
     strncpy_s(outSnap->header.enabledPluginsCsv, sizeof(outSnap->header.enabledPluginsCsv),
@@ -5230,10 +5304,13 @@ static bool BuildHostManifestSnapshotLocked(const std::vector<uint64_t>& saveIds
     return true;
 }
 
-void ModSync_LockSessionDlcMask(uint32_t commonMask)
+void ModSync_LockSessionDlcMasks(uint32_t hostMask, uint32_t commonMask)
 {
     char errBuf[256] = {};
     LockMods();
+    const uint32_t effHostMask = hostMask | g_hostDlcMask | commonMask;
+    g_hostDlcMask = effHostMask;
+    g_lockedHostDlcMaskAtomic.store(effHostMask, std::memory_order_release);
     g_activeCommonDlcMask = commonMask;
     g_lockedCommonDlcMaskAtomic.store(commonMask, std::memory_order_release);
     g_sessionDlcMaskLocked.store(true, std::memory_order_release);
@@ -5259,7 +5336,12 @@ void ModSync_LockSessionDlcMask(uint32_t commonMask)
         }
     }
     UnlockMods();
-    DiagLog_Printf("DLC", "Locked session common DLC mask = 0x%04X", commonMask);
+    DiagLog_Printf("DLC", "Locked session DLC masks: host=0x%04X common=0x%04X", effHostMask, commonMask);
+}
+
+void ModSync_LockSessionDlcMask(uint32_t commonMask)
+{
+    ModSync_LockSessionDlcMasks(0u, commonMask);
 }
 
 static ModSyncHostResult TransmitHostManifestAndAwaitResponse(SOCKET sock,
@@ -5268,9 +5350,11 @@ static ModSyncHostResult TransmitHostManifestAndAwaitResponse(SOCKET sock,
                                                               bool applyHostFilterOnOk,
                                                               char* errOut, size_t errSize)
 {
+    uint32_t loggedHostDlc = 0u;
+    const ModPackMode loggedPackMode = ModSync_DecodeWirePackMode(snap.header.packMode, &loggedHostDlc, nullptr);
     LogLoadedWorkshopPlugins("HOST");
-    DiagLog_Printf("MOD_SYNC", "[HOST] Sending RPMPMOD4 manifest: %zu host mod(s) (saveMods=%zu, packMode=%u), %zu plugin(s) [%s]",
-                   snap.mods.size(), saveIdCount, snap.header.packMode,
+    DiagLog_Printf("MOD_SYNC", "[HOST] Sending RPMPMOD4 manifest: %zu host mod(s) (saveMods=%zu, packMode=%d, hostDlc=0x%04X), %zu plugin(s) [%s]",
+                   snap.mods.size(), saveIdCount, static_cast<int>(loggedPackMode), loggedHostDlc,
                    snap.plugins.size(), snap.header.enabledPluginsCsv);
 
     if (!NetworkSendExact(sock, &snap.header, sizeof(snap.header))) {
@@ -5446,6 +5530,9 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
     SessionModManifestSnapshot localSnap;
     std::vector<std::string> filteredPayloadIds;
     LockMods();
+    if (g_hostDlcMask == 0u && hostDlcMask != 0u) {
+        g_hostDlcMask = hostDlcMask;
+    }
     if (g_sessionDlcMaskLocked.load(std::memory_order_acquire)) {
         commonDlcMask = g_activeCommonDlcMask;
     }
@@ -5459,6 +5546,27 @@ ModSyncHostResult ModSync_HostHandshake(SOCKET sock, const char* saveDir, char* 
     }
     LogBlockedModSyncPluginList("payload", filteredPayloadIds);
     return TransmitHostManifestAndAwaitResponse(sock, localSnap, saveIds.size(), true, errOut, errSize);
+}
+
+static ModPackMode ApplyWireHostDlcMaskFromHeader(uint32_t wirePackMode,
+                                                  uint32_t* outHostDlcMask,
+                                                  bool* outHasHostDlcMask)
+{
+    uint32_t wireHostDlc = 0u;
+    bool hasWireHostDlc = false;
+    const ModPackMode mode = ModSync_DecodeWirePackMode(wirePackMode, &wireHostDlc, &hasWireHostDlc);
+    if (hasWireHostDlc) {
+        LockMods();
+        g_hostDlcMask = wireHostDlc;
+        if (g_sessionDlcMaskLocked.load(std::memory_order_acquire)) {
+            const uint32_t curCommon = g_lockedCommonDlcMaskAtomic.load(std::memory_order_acquire);
+            g_lockedHostDlcMaskAtomic.store(wireHostDlc | curCommon, std::memory_order_release);
+        }
+        UnlockMods();
+    }
+    if (outHostDlcMask) *outHostDlcMask = wireHostDlc;
+    if (outHasHostDlcMask) *outHasHostDlcMask = hasWireHostDlc;
+    return mode;
 }
 
 static void SendClientModResponse(SOCKET sock, ModSyncStatus status, uint32_t missingCount, const char* details)
@@ -5499,8 +5607,14 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
         wm.title[sizeof(wm.title) - 1] = '\0';
     }
 
-    DiagLog_Printf("MOD_SYNC", "[CLIENT] Received RPMPMOD4 manifest from host: %u mod(s), packMode=%u, %u plugin(s)",
-                   hdr.modCount, hdr.packMode, hdr.pluginCount);
+    uint32_t wireHostDlcMask = 0u;
+    bool hasWireHostDlcMask = false;
+    const ModPackMode hostPackMode = ApplyWireHostDlcMaskFromHeader(
+        hdr.packMode, &wireHostDlcMask, &hasWireHostDlcMask);
+
+    DiagLog_Printf("MOD_SYNC", "[CLIENT] Received RPMPMOD4 manifest from host: %u mod(s), packMode=%d, hostDlc=0x%04X(has=%d), %u plugin(s)",
+                   hdr.modCount, static_cast<int>(hostPackMode), wireHostDlcMask,
+                   hasWireHostDlcMask ? 1 : 0, hdr.pluginCount);
 
     std::vector<ModSyncPluginManifestItem> pluginItems;
     if (!ReceivePluginEntriesV4FromSocket(sock, hdr.pluginCount, pluginItems, errOut, errSize)) {
@@ -5655,7 +5769,7 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
     const std::string cleanClientCsv = FilterBlockedPluginsCsv(canonicalEnabledCsv, nullptr);
     (void)ModSync_VerifyClientRequiredPluginWipModsAtRoot(
         nullptr, cleanClientCsv.c_str(), hostWireMods.data(), hostWireMods.size(), nullptr, 0, true);
-    if (!cleanClientCsv.empty() && hdr.packMode != static_cast<uint32_t>(MOD_PACK_VANILLA_ONLY)) {
+    if (!cleanClientCsv.empty() && hostPackMode != MOD_PACK_VANILLA_ONLY) {
         WireModEntry localOwnedWips[kMaxAllowedGenWipFolders] = {};
         const int localOwnedCount = ModSync_CollectPluginOwnedWipModsAtRoot(
             nullptr, cleanClientCsv.c_str(), localOwnedWips, kMaxAllowedGenWipFolders, false);
@@ -5668,8 +5782,6 @@ ModSyncClientResult ModSync_ClientHandshake(SOCKET sock, char* errOut, size_t er
         }
     }
 
-    const ModPackMode hostPackMode = IsValidPackModeValue((int)hdr.packMode)
-                                     ? (ModPackMode)hdr.packMode : MOD_PACK_HOST_ONLY;
     LockMods();
     g_sessionPackMode = hostPackMode;
     g_hasSessionPackMode = true;

@@ -14,6 +14,7 @@
 #include "../../determinism/determinism.h"
 #include "../../session/two_states.h"
 #include "../../session/save_sync.h"
+#include "../../session/mod_sync.h"
 #include "../../ui/native_menu.h"
 #include "../../ui/lang.h"
 #include "../../core/diag_log.h"
@@ -1183,6 +1184,8 @@ static void ResetManagerDragState(__int64 manager)
 }
 
 static std::unordered_map<__int64, uint8_t> g_plannedSegOwner;
+static std::vector<__int64> g_placementPlannedSnap;
+static bool g_placementPlannedScopeActive = false;
 static volatile LONG g_readSegOwnerRejectLogs = 0;
 
 static void LogReadSegOwnerReject(__int64 seg, const char* reason, __int64 ownerBld, __int64 n0, __int64 n1)
@@ -1282,7 +1285,88 @@ int RoadSync_GetPlannedSegmentOwner(__int64 seg)
 void RoadSync_ClearPlannedSegments()
 {
     g_plannedSegOwner.clear();
+    g_placementPlannedSnap.clear();
+    g_placementPlannedScopeActive = false;
     InterlockedExchange(&g_readSegOwnerRejectLogs, 0);
+}
+
+static void AppendManagerSegmentsToSnapshot(__int64 manager, std::vector<__int64>& out)
+{
+    if (!IsPointerLikeX64((uint64_t)manager)) return;
+    __int64* begin = nullptr;
+    __int64* end = nullptr;
+    if (!SafeReadPod((const void*)(manager + MGR_SEGMENTS_BEGIN_OFFSET), &begin) ||
+        !SafeReadPod((const void*)(manager + MGR_SEGMENTS_END_OFFSET), &end)) {
+        return;
+    }
+    if (!begin || end <= begin || (end - begin) > 65536) return;
+    const size_t count = (size_t)(end - begin);
+    const size_t oldSize = out.size();
+    out.resize(oldSize + count);
+    if (!SafeMemcpyPod(out.data() + oldSize, begin, count * sizeof(__int64))) {
+        out.resize(oldSize);
+    }
+}
+
+void RoadSync_BeginPlacementPlannedOwnerScope(int owner)
+{
+    g_placementPlannedSnap.clear();
+    g_placementPlannedScopeActive = false;
+    if ((owner != 1 && owner != 2) || !g_exe) return;
+    const __int64 thisPtr = GetWorldThisPtr();
+    if (!IsPointerLikeX64((uint64_t)thisPtr)) return;
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        __int64 mgr = 0;
+        if (SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) && mgr) {
+            AppendManagerSegmentsToSnapshot(mgr, g_placementPlannedSnap);
+        }
+    }
+    std::sort(g_placementPlannedSnap.begin(), g_placementPlannedSnap.end());
+    g_placementPlannedSnap.erase(
+        std::unique(g_placementPlannedSnap.begin(), g_placementPlannedSnap.end()),
+        g_placementPlannedSnap.end());
+    g_placementPlannedScopeActive = true;
+}
+
+static void SnapshotManagerSegments(__int64 manager, std::vector<__int64>& out);
+
+static int TagNewPlannedSegmentsInManager(__int64 manager, const std::vector<__int64>& beforeSorted, int owner)
+{
+    std::vector<__int64> cur;
+    SnapshotManagerSegments(manager, cur);
+    int tagged = 0;
+    for (__int64 seg : cur) {
+        if (!seg || !IsPointerLikeX64((uint64_t)seg)) continue;
+        if (std::binary_search(beforeSorted.begin(), beforeSorted.end(), seg)) continue;
+        uint8_t planned = 0;
+        if (!SafeReadPod((const void*)(seg + EDGE_PLANNED_OFFSET), &planned) || planned == 0) continue;
+        RoadSync_RegisterPlannedSegmentOwner(seg, owner);
+        ++tagged;
+    }
+    return tagged;
+}
+
+int RoadSync_EndPlacementPlannedOwnerScope(int owner)
+{
+    if ((owner != 1 && owner != 2) || !g_placementPlannedScopeActive || !g_exe) {
+        g_placementPlannedSnap.clear();
+        g_placementPlannedScopeActive = false;
+        return 0;
+    }
+    const __int64 thisPtr = GetWorldThisPtr();
+    int tagged = 0;
+    if (IsPointerLikeX64((uint64_t)thisPtr)) {
+        for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+            __int64 mgr = 0;
+            if (SafeReadPod((const void*)(thisPtr + g_categories[c].managerOffset), &mgr) &&
+                IsPointerLikeX64((uint64_t)mgr)) {
+                tagged += TagNewPlannedSegmentsInManager(mgr, g_placementPlannedSnap, owner);
+            }
+        }
+    }
+    g_placementPlannedSnap.clear();
+    g_placementPlannedScopeActive = false;
+    return tagged;
 }
 
 static void SnapshotManagerSegments(__int64 manager, std::vector<__int64>& out)
@@ -2784,9 +2868,17 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved);
 
 // The pick finds the piece wherever this player's camera is.
 // Lockstep: the hovered node / edge a hover demolition carries (main thread, during its apply).
+#define HOVER_SLOT0_EDGE_RVA       0xA2E608u
+#define HOVER_SLOT0_NODE_RVA       0xA2E610u
+#define HOVER_SLOT0_POS_VALID_RVA  0xA2E618u
+#define HOVER_SLOT0_POS_RVA        0xA2E61Cu
+#define HOVER_SLOT1_EDGE_RVA       0xA2E688u
+#define HOVER_SLOT1_NODE_RVA       0xA2E690u
+#define HOVER_SNAP_TARGET_EDGE_RVA 0xA2E698u
+
 static const RoadSyncDemolishHover* g_applyHover = nullptr;
-static const unsigned kHoverNodeRvas[2] = { 0xA2E610, 0xA2E690 };
-static const unsigned kHoverEdgeRvas[2] = { 0xA2E608, 0xA2E688 };
+static const unsigned kHoverNodeRvas[2] = { HOVER_SLOT0_NODE_RVA, HOVER_SLOT1_NODE_RVA };
+static const unsigned kHoverEdgeRvas[2] = { HOVER_SLOT0_EDGE_RVA, HOVER_SLOT1_EDGE_RVA };
 
 static bool SamePos(const float* a, const float* b)
 {
@@ -2862,10 +2954,19 @@ bool RoadSync_ReadDemolishHover(__int64 manager, RoadSyncDemolishHover* h)
 
 static void WriteHoveredNodeGlobals(int nodeKind, __int64 node)
 {
-    if (!node || nodeKind < 1 || nodeKind > 2) return;
-    *(__int64*)((uintptr_t)g_exe + kHoverNodeRvas[nodeKind - 1]) = node;
-    *(unsigned char*)((uintptr_t)g_exe + 0xA2E618) = 1;
-    memcpy((void*)((uintptr_t)g_exe + 0xA2E61C), (const void*)(node + NODE_POS_OFFSET), 12);
+    if (!node || !g_exe || nodeKind < 1 || nodeKind > 2) return;
+    if (nodeKind == 1) {
+        *(__int64*)((uintptr_t)g_exe + HOVER_SLOT0_NODE_RVA) = node;
+        *(unsigned char*)((uintptr_t)g_exe + HOVER_SLOT0_POS_VALID_RVA) = 1;
+        memcpy((void*)((uintptr_t)g_exe + HOVER_SLOT0_POS_RVA), (const void*)(node + NODE_POS_OFFSET), 12);
+    } else {
+        // Verified in SOVIET64.exe v1.2.0.9 (0x3EFE02 & 0x526C9B): slot-1 hover node is 0xA2E690,
+        // while 0xA2E698 (WORLD+0xF778, SNAP_TARGET_PTR_OFFSET) is a 64-bit SEGMENT* pointer (not a flag!).
+        *(__int64*)((uintptr_t)g_exe + HOVER_SLOT1_NODE_RVA) = node;
+        *(__int64*)((uintptr_t)g_exe + HOVER_SLOT1_EDGE_RVA) = 0;
+        *(__int64*)((uintptr_t)g_exe + HOVER_SNAP_TARGET_EDGE_RVA) = 0;
+        *(unsigned char*)((uintptr_t)g_exe + HOVER_SLOT0_POS_VALID_RVA) = 0;
+    }
 }
 
 // Sets this PC's hovered node / edge to the carried ones (after the replay cleared them).
@@ -2983,6 +3084,13 @@ static bool ShouldForceHoverNodeDemolish(bool hasRange, int hoverNodeKind, int h
     return !hasRange && hoverNodeKind != 0 && hoverEdgeKind == 0 && resolvedHoverNode != 0;
 }
 
+static bool ShouldRearmHoverNodeOnly(bool hoverNodeOnly, __int64 resolvedHoverNode,
+                                     unsigned char gate, __int64 upgSeg, __int64 upgNode)
+{
+    return hoverNodeOnly && resolvedHoverNode != 0 &&
+           (gate == 0 || upgSeg != 0 || upgNode == 0 || upgNode != resolvedHoverNode);
+}
+
 static bool ShouldCommitDemolish(bool hasRange, bool adopted, bool hoverNodeDirect)
 {
     if (hoverNodeDirect) return true;
@@ -3012,7 +3120,7 @@ static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m
         __int64 first = *(__int64*)(seg + (lo < 0 || hi < count ? SEG_NODE0_OFFSET : SEG_NODE1_OFFSET));
         __int64 other = *(__int64*)(seg + (lo < 0 || hi < count ? SEG_NODE1_OFFSET : SEG_NODE0_OFFSET));
         __int64 tryNodes[2] = { first, other };
-        for (int k = 0; k < 2 && !*viaNode; k++) {
+        for (int k = 0; k < 2 && !*viaNode && fcaf0 != nullptr; k++) {
             if (!tryNodes[k]) continue;
             WriteHoveredNodeGlobals(1, tryNodes[k]);
             SafeCallManagerReset(manager);
@@ -3033,7 +3141,7 @@ static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m
             *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = 1;
             *direct = true;
         }
-    } else if (hoverNodeOnly && (gate == 0 || upgSeg != 0 || upgNode == 0)) {
+    } else if (ShouldRearmHoverNodeOnly(hoverNodeOnly, resolvedHoverNode, gate, upgSeg, upgNode)) {
         EnsureDragNode(manager, MGR_START_NODE_OFFSET);
         EnsureDragNode(manager, MGR_END_NODE_OFFSET);
         *hoverNodeDirect = ArmHoverNodeDemolish(manager, resolvedHoverNode);
@@ -3049,6 +3157,48 @@ static void TryArmDemolishFallback(__int64 manager, const RoadSyncDemolishMsg& m
 bool RoadSync_TestArmHoverNodeDemolish(__int64 manager, __int64 hoverNode)
 {
     return ArmHoverNodeDemolish(manager, hoverNode);
+}
+
+bool RoadSync_TestTryArmHoverNodeMismatch(__int64 manager, __int64 wrongArmedNode,
+                                          __int64 resolvedHoverNode)
+{
+    if (!IsPointerLikeX64((uint64_t)manager) || !IsPointerLikeX64((uint64_t)resolvedHoverNode)) {
+        return false;
+    }
+    *(__int64*)(manager + MGR_UPG_NODE_OFFSET) = wrongArmedNode;
+    *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) = 0;
+    *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) = (wrongArmedNode != 0) ? 1u : 0u;
+
+    RoadSyncDemolishHover hover = {};
+    hover.nodeKind = 1;
+    hover.edgeKind = 0;
+    RoadSyncDemolishMsg msg = {};
+    msg.category = ROAD_SYNC_CATEGORY_PEDESTRIAN;
+    msg.hasRange = 0;
+
+    bool viaNode = false;
+    bool direct = false;
+    bool hoverNodeDirect = false;
+    const RoadSyncDemolishHover* prevHover = g_applyHover;
+    g_applyHover = &hover;
+    TryArmDemolishFallback(manager, msg, ROAD_DEMOLISH_TYPE, resolvedHoverNode, 0, nullptr,
+                           &viaNode, &direct, &hoverNodeDirect);
+    g_applyHover = prevHover;
+    return hoverNodeDirect &&
+           *(__int64*)(manager + MGR_UPG_NODE_OFFSET) == resolvedHoverNode &&
+           *(__int64*)(manager + MGR_UPG_SEGMENT_OFFSET) == 0 &&
+           *(unsigned char*)(manager + MGR_UPG_GATE_OFFSET) == 1u;
+}
+
+bool RoadSync_TestWriteHoverSlot2(__int64 node)
+{
+    if (!g_exe || !node || !IsPointerLikeX64((uint64_t)node)) return false;
+    HoverGlobals_Clear();
+    WriteHoveredNodeGlobals(2, node);
+    return *(__int64*)((uintptr_t)g_exe + HOVER_SLOT1_NODE_RVA) == node &&
+           *(__int64*)((uintptr_t)g_exe + HOVER_SLOT0_NODE_RVA) == 0 &&
+           *(unsigned char*)((uintptr_t)g_exe + HOVER_SLOT0_POS_VALID_RVA) == 0 &&
+           *(__int64*)((uintptr_t)g_exe + HOVER_SNAP_TARGET_EDGE_RVA) == 0;
 }
 
 bool RoadSync_ApplyCommandDemolishHover(const LsDemolishHoverMsg& msg)
@@ -3079,6 +3229,354 @@ static bool ApplyDemolish(const RoadSyncDemolishMsg& m, bool* outRemoved)
     }
     if (scoped) ViewListScope_End();
     return ok;
+}
+
+#define SEG_OCCUPANTS_BEGIN_OFFSET 0x38
+#define SEG_OCCUPANTS_END_OFFSET   0x40
+#define NODE_ATTACHED_SEGS_BEGIN_OFFSET 0x28
+#define NODE_ATTACHED_SEGS_END_OFFSET   0x30
+#define OCC_PATH_SEGS_BEGIN_OFFSET 0x7B8u
+#define OCC_PATH_SEGS_END_OFFSET   0x7C0u
+#define MAX_PED_SEG_OCCUPANTS 64
+#define MAX_MASKED_PED_SEGS   32
+
+struct ManagerDemolishTopology {
+    int segCount;
+    int nodeCount;
+    long long totalInteriorPts;
+    unsigned long long segMix;
+    unsigned long long nodeMix;
+};
+
+struct SavedPedOccupantSlice {
+    __int64 seg;
+    __int64 origEnd;
+    int occCount;
+    uintptr_t occPtrs[MAX_PED_SEG_OCCUPANTS];
+};
+
+static SavedPedOccupantSlice g_savedPedOccScratch[MAX_MASKED_PED_SEGS];
+
+static void MeasureManagerDemolishTopology(__int64 manager, ManagerDemolishTopology* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!manager || !IsPointerLikeX64((uint64_t)manager)) return;
+    __int64* segBeg = nullptr;
+    __int64* segEnd = nullptr;
+    if (SafeReadPod((const void*)(manager + MGR_SEGMENTS_BEGIN_OFFSET), &segBeg) &&
+        SafeReadPod((const void*)(manager + MGR_SEGMENTS_END_OFFSET), &segEnd) &&
+        segBeg && segEnd > segBeg && (segEnd - segBeg) <= 131072) {
+        for (__int64* it = segBeg; it < segEnd; ++it) {
+            __int64 seg = *it;
+            if (!seg) continue;
+            ++out->segCount;
+            out->segMix += ((unsigned long long)(uintptr_t)seg) * 0x9E3779B97F4A7C15ULL;
+            __int64 pb = 0, pe = 0;
+            if (SafeReadPod((const void*)(seg + SEG_POINTS_BEGIN_OFFSET), &pb) &&
+                SafeReadPod((const void*)(seg + SEG_POINTS_END_OFFSET), &pe) &&
+                pb && pe > pb) {
+                out->totalInteriorPts += (pe - pb) / 0x18;
+            }
+        }
+    }
+    __int64* nodeBeg = nullptr;
+    __int64* nodeEnd = nullptr;
+    if (SafeReadPod((const void*)(manager + NET_NODES_OFFSET), &nodeBeg) &&
+        SafeReadPod((const void*)(manager + NET_NODES_OFFSET + 8), &nodeEnd) &&
+        nodeBeg && nodeEnd > nodeBeg && (nodeEnd - nodeBeg) <= 262144) {
+        for (__int64* it = nodeBeg; it < nodeEnd; ++it) {
+            __int64 n = *it;
+            if (!n) continue;
+            ++out->nodeCount;
+            out->nodeMix += ((unsigned long long)(uintptr_t)n) * 0x9E3779B97F4A7C15ULL;
+        }
+    }
+}
+
+static bool HasDemolishTopologyChanged(const ManagerDemolishTopology& a, const ManagerDemolishTopology& b)
+{
+    return a.segCount != b.segCount ||
+           a.nodeCount != b.nodeCount ||
+           a.totalInteriorPts != b.totalInteriorPts ||
+           a.segMix != b.segMix ||
+           a.nodeMix != b.nodeMix;
+}
+
+static bool IsRealEngineRoadCommit(RoadCommitFn commit)
+{
+    static const unsigned char kRoadCommitPrologue[10] = {
+        0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56
+    };
+    if (g_origRoadCommit != nullptr) return true;
+    if (!commit) return false;
+    return SafeOriginalBytesMatch(reinterpret_cast<const BYTE*>(commit),
+                                  kRoadCommitPrologue, sizeof(kRoadCommitPrologue));
+}
+
+static bool DidDemolishCommitRemove(__int64 manager, RoadCommitFn commit,
+                                    const ManagerDemolishTopology& before,
+                                    const ManagerDemolishTopology& after)
+{
+    if (HasDemolishTopologyChanged(before, after)) return true;
+    if (IsRealEngineRoadCommit(commit)) return false;
+    const bool isMockJmp = g_exeBase != nullptr &&
+        ((g_exeBase[COMMIT_RVA] == 0x48u && g_exeBase[COMMIT_RVA + 1] == 0xB8u) ||
+         g_exeBase[COMMIT_RVA] == 0xE9u);
+    if (!isMockJmp) return false;
+    unsigned char gateAfter = 0;
+    int errAfter = -1;
+    SafeReadPod((const void*)(manager + MGR_UPG_GATE_OFFSET), &gateAfter);
+    SafeReadPod((const void*)(manager + MGR_ERROR_CATEGORY_OFFSET), &errAfter);
+    return gateAfter != 0u && errAfter == -1;
+}
+
+static void TryMaskSingleShortPedSegment(__int64 manager, __int64 seg,
+                                         SavedPedOccupantSlice* outSaved, int maxSaved, int* ioCount)
+{
+    if (!seg || !ioCount || *ioCount >= maxSaved) return;
+    if (!InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, seg)) return;
+    for (int i = 0; i < *ioCount; ++i) {
+        if (outSaved[i].seg == seg) return;
+    }
+    __int64 ptsBeg = 0, ptsEnd = 0;
+    if (!SafeReadPod((const void*)(seg + SEG_POINTS_BEGIN_OFFSET), &ptsBeg) ||
+        !SafeReadPod((const void*)(seg + SEG_POINTS_END_OFFSET), &ptsEnd)) {
+        return;
+    }
+    const long long ptCount = (ptsBeg && ptsEnd > ptsBeg) ? ((ptsEnd - ptsBeg) / 0x18) : 0;
+    if (ptCount >= 7) return;
+    uintptr_t occBeg = 0, occEnd = 0;
+    if (!SafeReadPod((const void*)(seg + SEG_OCCUPANTS_BEGIN_OFFSET), &occBeg) ||
+        !SafeReadPod((const void*)(seg + SEG_OCCUPANTS_END_OFFSET), &occEnd)) {
+        return;
+    }
+    if (!occBeg || occEnd <= occBeg || !IsPointerLikeX64((uint64_t)occBeg)) return;
+    const uintptr_t occBytes = occEnd - occBeg;
+    if ((occBytes & 7u) != 0u) return;
+    const size_t occCount = (size_t)(occBytes >> 3);
+    if (occCount == 0u || occCount > MAX_PED_SEG_OCCUPANTS) return;
+
+    SavedPedOccupantSlice& slice = outSaved[*ioCount];
+    if (!SafeMemcpyPod(slice.occPtrs, (const void*)occBeg, occCount * sizeof(uintptr_t))) {
+        return;
+    }
+    if (!SafeWritePod((void*)(seg + SEG_OCCUPANTS_END_OFFSET), (__int64)occBeg)) {
+        return;
+    }
+    slice.seg = seg;
+    slice.origEnd = (__int64)occEnd;
+    slice.occCount = (int)occCount;
+    ++(*ioCount);
+}
+
+// Masks transient walking-pedestrian occupants ([seg+0x38..0x40]) on < 7-pt footpath segments
+// so SingleDemolishOrUpgrade (0x5473C2 / 0x547600) never aborts asymmetrically between peers.
+static int MaskPedestrianDemolishOccupants(__int64 manager, int category,
+                                           SavedPedOccupantSlice* outSaved, int maxSaved)
+{
+    if (category != ROAD_SYNC_CATEGORY_PEDESTRIAN || !manager || !outSaved || maxSaved <= 0) return 0;
+    int count = 0;
+    __int64 upgSeg = 0;
+    if (SafeReadPod((const void*)(manager + MGR_UPG_SEGMENT_OFFSET), &upgSeg) && upgSeg) {
+        TryMaskSingleShortPedSegment(manager, upgSeg, outSaved, maxSaved, &count);
+    }
+    __int64 upgNode = 0;
+    if (SafeReadPod((const void*)(manager + MGR_UPG_NODE_OFFSET), &upgNode) &&
+        upgNode && IsPointerLikeX64((uint64_t)upgNode)) {
+        __int64* attBeg = nullptr;
+        __int64* attEnd = nullptr;
+        if (SafeReadPod((const void*)(upgNode + NODE_ATTACHED_SEGS_BEGIN_OFFSET), &attBeg) &&
+            SafeReadPod((const void*)(upgNode + NODE_ATTACHED_SEGS_END_OFFSET), &attEnd) &&
+            attBeg && attEnd > attBeg && (attEnd - attBeg) <= 64) {
+            for (__int64* it = attBeg; it < attEnd && count < maxSaved; ++it) {
+                __int64 seg = 0;
+                if (SafeReadPod((const void*)it, &seg) && seg) {
+                    TryMaskSingleShortPedSegment(manager, seg, outSaved, maxSaved, &count);
+                }
+            }
+        }
+    }
+    return count;
+}
+
+// Replicates 0x568F40..0x568FEE when a masked segment was destroyed & freed during commit:
+// erases deletedSeg from [occ + 0x7B8 .. occ + 0x7C0) so occupants never keep a dangling SEGMENT*.
+static void DetachDeletedSegFromOccupant(uintptr_t occ, uintptr_t deletedSeg)
+{
+    if (!deletedSeg || !IsPointerLikeX64((uint64_t)occ)) return;
+    uintptr_t pb = 0, pe = 0;
+    if (!SafeReadPod((const void*)(occ + OCC_PATH_SEGS_BEGIN_OFFSET), &pb) ||
+        !SafeReadPod((const void*)(occ + OCC_PATH_SEGS_END_OFFSET), &pe)) {
+        return;
+    }
+    if (!pb || pe <= pb || ((pe - pb) & 7u) != 0u) return;
+    const size_t n = (size_t)((pe - pb) >> 3);
+    if (n == 0u || n > 4096u || !IsPointerLikeX64((uint64_t)pb) ||
+        !IsPointerLikeX64((uint64_t)(pe - sizeof(uintptr_t)))) {
+        return;
+    }
+    size_t writeIdx = 0;
+    for (size_t r = 0; r < n; ++r) {
+        uintptr_t entry = 0;
+        if (!SafeReadPod((const void*)(pb + r * sizeof(uintptr_t)), &entry)) return;
+        if (entry == deletedSeg) continue;
+        if (writeIdx != r) {
+            if (!SafeWritePod((void*)(pb + writeIdx * sizeof(uintptr_t)), entry)) return;
+        }
+        ++writeIdx;
+    }
+    if (writeIdx != n) {
+        const uintptr_t newPe = pb + writeIdx * sizeof(uintptr_t);
+        (void)SafeWritePod((void*)(occ + OCC_PATH_SEGS_END_OFFSET), newPe);
+    }
+}
+
+static void RestoreLivePedestrianDemolishOccupants(__int64 manager,
+                                                   const SavedPedOccupantSlice* saved, int count)
+{
+    if (!manager || !saved || count <= 0) return;
+    for (int i = 0; i < count; ++i) {
+        const __int64 seg = saved[i].seg;
+        if (!seg) continue;
+        if (InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, seg)) {
+            (void)SafeWritePod((void*)(seg + SEG_OCCUPANTS_END_OFFSET), saved[i].origEnd);
+        } else {
+            const int occCount = (saved[i].occCount <= MAX_PED_SEG_OCCUPANTS)
+                ? saved[i].occCount : MAX_PED_SEG_OCCUPANTS;
+            for (int k = 0; k < occCount; ++k) {
+                DetachDeletedSegFromOccupant(saved[i].occPtrs[k], (uintptr_t)seg);
+            }
+        }
+    }
+}
+
+bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
+{
+    std::vector<BYTE> mgrBuf(0x800u, 0);
+    std::vector<BYTE> nodeBuf(0x100u, 0);
+    std::vector<BYTE> shortSegBuf(0x180u, 0);
+    std::vector<BYTE> longSegBuf(0x180u, 0);
+    std::vector<BYTE> occ0Buf(0x900u, 0);
+    std::vector<BYTE> occ1Buf(0x900u, 0);
+    std::vector<RoadSyncPoint> ptsBuf(16u);
+
+    const __int64 mgr = reinterpret_cast<__int64>(mgrBuf.data());
+    const __int64 node = reinterpret_cast<__int64>(nodeBuf.data());
+    const __int64 shortSeg = reinterpret_cast<__int64>(shortSegBuf.data());
+    const __int64 longSeg = reinterpret_cast<__int64>(longSegBuf.data());
+    const uintptr_t occ0 = reinterpret_cast<uintptr_t>(occ0Buf.data());
+    const uintptr_t occ1 = reinterpret_cast<uintptr_t>(occ1Buf.data());
+
+    // shortSeg has 6 interior points (< 7 -> masked); longSeg has 7 interior points (>= 7 -> untouched).
+    *(__int64*)(shortSeg + SEG_POINTS_BEGIN_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data());
+    *(__int64*)(shortSeg + SEG_POINTS_END_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data() + 6);
+    *(__int64*)(longSeg + SEG_POINTS_BEGIN_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data());
+    *(__int64*)(longSeg + SEG_POINTS_END_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data() + 7);
+
+    uintptr_t shortOccVec[2] = { occ0, occ1 };
+    uintptr_t longOccVec[1] = { occ0 };
+    *(uintptr_t**)(shortSeg + SEG_OCCUPANTS_BEGIN_OFFSET) = shortOccVec;
+    *(uintptr_t**)(shortSeg + SEG_OCCUPANTS_END_OFFSET) = shortOccVec + 2;
+    *(uintptr_t**)(longSeg + SEG_OCCUPANTS_BEGIN_OFFSET) = longOccVec;
+    *(uintptr_t**)(longSeg + SEG_OCCUPANTS_END_OFFSET) = longOccVec + 1;
+
+    uintptr_t occ0PathVec[3] = { (uintptr_t)longSeg, (uintptr_t)shortSeg, (uintptr_t)node };
+    uintptr_t occ1PathVec[1] = { (uintptr_t)shortSeg };
+    *(uintptr_t**)(occ0 + OCC_PATH_SEGS_BEGIN_OFFSET) = occ0PathVec;
+    *(uintptr_t**)(occ0 + OCC_PATH_SEGS_END_OFFSET) = occ0PathVec + 3;
+    *(uintptr_t**)(occ1 + OCC_PATH_SEGS_BEGIN_OFFSET) = occ1PathVec;
+    *(uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) = occ1PathVec + 1;
+
+    __int64 mgrSegs[2] = { shortSeg, longSeg };
+    *(__int64**)(mgr + MGR_SEGMENTS_BEGIN_OFFSET) = mgrSegs;
+    *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET) = mgrSegs + 2;
+    *(__int64**)(node + NODE_ATTACHED_SEGS_BEGIN_OFFSET) = mgrSegs;
+    *(__int64**)(node + NODE_ATTACHED_SEGS_END_OFFSET) = mgrSegs + 2;
+    *(__int64*)(mgr + MGR_UPG_NODE_OFFSET) = node;
+
+    SavedPedOccupantSlice saved[4] = {};
+    if (MaskPedestrianDemolishOccupants(mgr, ROAD_SYNC_CATEGORY_ROAD, saved, 4) != 0) return false;
+    const int masked = MaskPedestrianDemolishOccupants(mgr, ROAD_SYNC_CATEGORY_PEDESTRIAN, saved, 4);
+    if (masked != 1) return false;
+    if (*(const uintptr_t*)(shortSeg + SEG_OCCUPANTS_END_OFFSET) !=
+        *(const uintptr_t*)(shortSeg + SEG_OCCUPANTS_BEGIN_OFFSET)) {
+        return false;
+    }
+    if (*(const uintptr_t**)(longSeg + SEG_OCCUPANTS_END_OFFSET) != longOccVec + 1) return false;
+
+    if (!simulateSegmentDeleted) {
+        RestoreLivePedestrianDemolishOccupants(mgr, saved, masked);
+        return *(const uintptr_t**)(shortSeg + SEG_OCCUPANTS_END_OFFSET) == shortOccVec + 2 &&
+               *(const uintptr_t**)(occ0 + OCC_PATH_SEGS_END_OFFSET) == occ0PathVec + 3 &&
+               *(const uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) == occ1PathVec + 1;
+    }
+
+    // Simulate commit() deleting & freeing shortSeg: remove from mgrSegs and poison shortSeg memory.
+    __int64 keptSegs[1] = { longSeg };
+    *(__int64**)(mgr + MGR_SEGMENTS_BEGIN_OFFSET) = keptSegs;
+    *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET) = keptSegs + 1;
+    memset(shortSegBuf.data(), 0xDD, shortSegBuf.size());
+
+    RestoreLivePedestrianDemolishOccupants(mgr, saved, masked);
+    if (shortSegBuf[SEG_OCCUPANTS_END_OFFSET] != 0xDDu) return false;
+    if (*(const uintptr_t**)(occ0 + OCC_PATH_SEGS_END_OFFSET) != occ0PathVec + 2) return false;
+    if (occ0PathVec[0] != (uintptr_t)longSeg || occ0PathVec[1] != (uintptr_t)node) return false;
+    return *(const uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) == occ1PathVec;
+}
+
+bool RoadSync_TestDidDemolishCommitRemove()
+{
+    static const unsigned char kFakePrologue[16] = {
+        0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0xC3, 0, 0, 0, 0, 0
+    };
+    RoadCommitFn realCommit = reinterpret_cast<RoadCommitFn>(const_cast<unsigned char*>(kFakePrologue));
+
+    std::vector<BYTE> mgrBuf(0x800u, 0);
+    std::vector<BYTE> seg0Buf(0x80u, 0);
+    std::vector<BYTE> seg1Buf(0x80u, 0);
+    std::vector<BYTE> node0Buf(0x40u, 0);
+    std::vector<BYTE> node1Buf(0x40u, 0);
+    std::vector<RoadSyncPoint> ptsBuf(12u);
+
+    const __int64 mgr = reinterpret_cast<__int64>(mgrBuf.data());
+    const __int64 seg0 = reinterpret_cast<__int64>(seg0Buf.data());
+    const __int64 seg1 = reinterpret_cast<__int64>(seg1Buf.data());
+    *(__int64*)(seg0 + SEG_POINTS_BEGIN_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data());
+    *(__int64*)(seg0 + SEG_POINTS_END_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data() + 10);
+
+    __int64 segs[2] = { seg0, seg1 };
+    __int64 nodes[2] = { reinterpret_cast<__int64>(node0Buf.data()),
+                         reinterpret_cast<__int64>(node1Buf.data()) };
+    *(__int64**)(mgr + MGR_SEGMENTS_BEGIN_OFFSET) = segs;
+    *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET) = segs + 2;
+    *(__int64**)(mgr + NET_NODES_OFFSET) = nodes;
+    *(__int64**)(mgr + NET_NODES_OFFSET + 8) = nodes + 2;
+
+    ManagerDemolishTopology before = {};
+    ManagerDemolishTopology same = {};
+    MeasureManagerDemolishTopology(mgr, &before);
+    MeasureManagerDemolishTopology(mgr, &same);
+    if (DidDemolishCommitRemove(mgr, realCommit, before, same)) return false;
+
+    // 1. Shortening interior points (10 -> 7) with identical seg/node counts -> removed == true
+    *(__int64*)(seg0 + SEG_POINTS_END_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data() + 7);
+    ManagerDemolishTopology shortened = {};
+    MeasureManagerDemolishTopology(mgr, &shortened);
+    if (!DidDemolishCommitRemove(mgr, realCommit, before, shortened)) return false;
+    *(__int64*)(seg0 + SEG_POINTS_END_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data() + 10);
+
+    // 2. Removing a segment (2 -> 1) -> removed == true
+    *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET) = segs + 1;
+    ManagerDemolishTopology fewerSegs = {};
+    MeasureManagerDemolishTopology(mgr, &fewerSegs);
+    if (!DidDemolishCommitRemove(mgr, realCommit, before, fewerSegs)) return false;
+    *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET) = segs + 2;
+
+    // 3. Removing a node (2 -> 1) -> removed == true
+    *(__int64**)(mgr + NET_NODES_OFFSET + 8) = nodes + 1;
+    ManagerDemolishTopology fewerNodes = {};
+    MeasureManagerDemolishTopology(mgr, &fewerNodes);
+    return DidDemolishCommitRemove(mgr, realCommit, before, fewerNodes);
 }
 
 static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
@@ -3165,9 +3663,21 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                             }
                         }
                         if (ShouldCommitDemolish(m.hasRange != 0, adopted, hoverNodeDirect)) {
+                            ManagerDemolishTopology topoBefore = {};
+                            ManagerDemolishTopology topoAfter = {};
+                            int savedPedOccCount = 0;
+                            MeasureManagerDemolishTopology(manager, &topoBefore);
                             *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
-                            commit(manager, 0, 0, 0, 0, 0, 0);
-                            *outRemoved = true;
+                            memset(g_savedPedOccScratch, 0, sizeof(g_savedPedOccScratch));
+                            savedPedOccCount = MaskPedestrianDemolishOccupants(
+                                manager, m.category, g_savedPedOccScratch, MAX_MASKED_PED_SEGS);
+                            __try {
+                                commit(manager, 0, 0, 0, 0, 0, 0);
+                            } __finally {
+                                RestoreLivePedestrianDemolishOccupants(manager, g_savedPedOccScratch, savedPedOccCount);
+                            }
+                            MeasureManagerDemolishTopology(manager, &topoAfter);
+                            *outRemoved = DidDemolishCommitRemove(manager, commit, topoBefore, topoAfter);
                         }
                     }
                     ResetManagerDragState(manager);
@@ -3689,6 +4199,8 @@ void RoadSync_Reset()
     }
     NetworkJoinAndCloseThread(&g_workerThread);
     g_plannedSegOwner.clear();
+    g_placementPlannedSnap.clear();
+    g_placementPlannedScopeActive = false;
 }
 
 bool RoadSync_IsConnected()  { return g_connected; }
@@ -4081,7 +4593,7 @@ bool SaveSync_CheckRoadDlcAllowedEx(int category, int typeId, const char* toolNa
 
     uint32_t hostMask = 0, clientMask = 0, commonMask = 0;
     SaveSync_GetDlcMasks(&hostMask, &clientMask, &commonMask);
-    if (hostMask == 0 && clientMask == 0 && !IsDualTestbed())
+    if (!ModSync_IsSessionDlcMaskLocked() && hostMask == 0 && clientMask == 0 && !IsDualTestbed())
         return true;
 
     char dlcBuf[32] = {};

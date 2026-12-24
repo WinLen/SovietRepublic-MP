@@ -13,6 +13,7 @@
 #include "../session/mod_sync.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
+#include "../world_sync/vehicles/vehicle_soft_sync.h"
 #include <algorithm>
 #include <math.h>
 #include <string.h>
@@ -724,6 +725,9 @@ bool CargoSettings_ApplyCommand(const void* data, size_t size)
     const int kindIdx = (kind == KIND_LINK) ? 1 : 0;
     Logf("republicmp  CARGO: %s %u (%s) of %s #%d: %s", kRecordText[kindIdx], resolvedRecord, half ? "unloading" : "loading",
          kObjectText[kindIdx], ref.place, why ? why : "made");
+    if (why == nullptr) {
+        VehicleSoftSync_RequestImmediateSweep();
+    }
     return why == nullptr;
 }
 

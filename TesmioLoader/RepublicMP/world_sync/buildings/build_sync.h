@@ -66,6 +66,11 @@
 #define BUILD_SYNC_KIND_STATE 10        // client -> host: hourly state summary (session/sync_check)
 #define BUILD_SYNC_KIND_SETTING 11      // either way: a building window setting (session/settings_sync)
 
+// Bit flags carried in BuildSyncMsg::pickModes (sizeof(BuildSyncMsg) unchanged).
+constexpr int BUILD_PLACE_PICK_MODE_A      = 0x01; // WORLD + WORLD_PICK_MODE_A_OFFSET (0xF6A0)
+constexpr int BUILD_PLACE_PICK_MODE_B      = 0x02; // WORLD + WORLD_PICK_MODE_B_OFFSET (0xF738)
+constexpr int BUILD_PLACE_PICK_NO_AUTOCONN = 0x04; // sender held INPUT_BIND_BUILDING_SLOW_ROTATE (Ctrl)
+
 struct BuildSyncMsg {
     int kind;                   // BUILD_SYNC_KIND_*
     int terrainFence;           // TerrainSync_GetFenceSeq() at send
@@ -105,8 +110,8 @@ struct BuildSyncMsg {
     double moneyUsd;            // thisPtr+0x580
     // SETTING only
     SettingWire setting;
-    // PLACE (lockstep command): the sender's pick modes, world +f600 (bit 0) and +f698 (bit 1) -
-    // two of the player's own switches the network pick 3c4850 reads when the access road is laid
+    // PLACE: bitmask of BUILD_PLACE_PICK_MODE_A (bit 0), BUILD_PLACE_PICK_MODE_B (bit 1),
+    // and BUILD_PLACE_PICK_NO_AUTOCONN (bit 2, Ctrl suppresses all 8 auto-connect blocks).
     int pickModes;
 };
 
@@ -197,3 +202,20 @@ bool BuildSync_IsEditorUserBuildingType(const char* typeName);
 // 1500ms-debounced localized toast) when typeName is an editor userbuilding
 // during an active co-op session; always true in singleplayer.
 bool BuildSync_CheckUserBuildingAllowed(const char* typeName);
+
+// Unit-test helper: releases preview routes (+0x20 via 0x568EF0) and clears
+// AUTO_CONN_CANDIDATES_VEC_RVA (0x9E1588 via 0x46C270); returns cleared count.
+int BuildSync_ClearAutoConnCandidatesForTest(uintptr_t exeBase, __int64 thisPtr);
+
+// Unit-test helper: inspects normalized in-replay globals (PRESET_CURVE_MODE_RVA,
+// MIRROR_EFFECTIVE_OFFSET, SNAP_TARGET_PTR_OFFSET, HOVER_PORT_*, WORLD_PICK_MODE_*)
+// inside BeginPlacementReplayContext..EndPlacementReplayContext.
+void BuildSync_TestPlacementReplayContextNormalizeEx(uintptr_t exeBase, __int64 thisPtr,
+                                                     const BuildSyncMsg& msg, const char* typeName,
+                                                     int* outDuringCampaign,
+                                                     unsigned char* outDuringMirrorEff,
+                                                     long long* outDuringSnapTarget,
+                                                     __int64* outDuringHoverBld,
+                                                     int* outDuringHoverIdx,
+                                                     unsigned char* outDuringPickA,
+                                                     unsigned char* outDuringPickB);

@@ -16,6 +16,7 @@
 #include "../../ui/debug_log.h"
 #include "../../ui/sync_block.h"
 #include "../../ui/lang.h"
+#include "../../game/input_block.h"
 #include "../../session/two_states.h"
 #include "../../core/safe_mem.h"
 #include "../../core/engine_rva.h"
@@ -89,7 +90,6 @@
 #define OPEN_WINDOWS_END_OFFSET 0xCB68
 #define WINDOW_BUILDING_OFFSET 0x240
 #define OPEN_WINDOWS_MAX 64
-#define PLACE_SCOPE_MARGIN 150.0f // view-list scope around a placement
 #define REPLAY_ENTRY_SIZE 0x1000         // covers every field read off an entry
 
 #define RETRY_DELAY_MS 500
@@ -787,6 +787,9 @@ struct PlacementReplayContext {
     int savedResult[3];
     __int64 savedSelected;
     unsigned char savedPickModes[2];
+    __int64 savedHoverPortBuilding;
+    int savedHoverPortIndex;
+    int savedPresetCurveMode;
     BuildMode savedMode;
     PlacementDeterminismGuard detGuard;
     RoadSyncAllDragGuard dragGuard;
@@ -796,6 +799,77 @@ struct PlacementReplayContext {
     unsigned char savedHeld;
     unsigned char savedPressed;
 };
+
+static const unsigned char kPreviewRouteReleaseExpect[8] = {
+    0x40, 0x56, 0x41, 0x54, 0x41, 0x57, 0x48, 0x83
+};
+static const unsigned char kAutoConnVecClearExpect[8] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74
+};
+
+static bool IsMockCodeTrampolineStub(const unsigned char* fn)
+{
+    unsigned char stub[12] = {};
+    if (!fn || !SafeMemcpyPod(stub, fn, sizeof(stub))) return false;
+    return stub[0] == 0xC3u || stub[0] == 0xE9u ||
+           (stub[0] == 0x48u && stub[1] == 0xB8u && stub[10] == 0xFFu && stub[11] == 0xE0u);
+}
+
+static int ClearAutoConnCandidatesPreview(uintptr_t exeBase, __int64 thisPtr)
+{
+    if (!exeBase) return 0;
+    const uintptr_t vecAddr = exeBase + AUTO_CONN_CANDIDATES_VEC_RVA;
+    uintptr_t vecBegin = 0, vecEnd = 0;
+    if (!SafeReadPod(reinterpret_cast<const void*>(vecAddr), &vecBegin) ||
+        !SafeReadPod(reinterpret_cast<const void*>(vecAddr + 8u), &vecEnd) ||
+        !vecBegin || vecEnd <= vecBegin || !IsPointerLikeX64(static_cast<uint64_t>(vecBegin))) {
+        return 0;
+    }
+    const uintptr_t byteSpan = vecEnd - vecBegin;
+    if ((byteSpan % AUTO_CONN_CANDIDATE_STRIDE) != 0u) return 0;
+    const size_t count = static_cast<size_t>(byteSpan / AUTO_CONN_CANDIDATE_STRIDE);
+    if (count == 0 || count > 1024u) return 0;
+
+    typedef void (__fastcall* PreviewReleaseFn)(__int64 roadMgr, void* previewRoute);
+    typedef void (__fastcall* AutoConnClearFn)(void* vec);
+    const unsigned char* relBytes = reinterpret_cast<const unsigned char*>(exeBase + PREVIEW_ROUTE_RELEASE_RVA);
+    const unsigned char* clrBytes = reinterpret_cast<const unsigned char*>(exeBase + AUTO_CONN_VEC_CLEAR_RVA);
+    const bool canCallRel = SafeOriginalBytesMatch(relBytes, kPreviewRouteReleaseExpect, sizeof(kPreviewRouteReleaseExpect)) ||
+                            IsMockCodeTrampolineStub(relBytes);
+    const bool canCallClr = SafeOriginalBytesMatch(clrBytes, kAutoConnVecClearExpect, sizeof(kAutoConnVecClearExpect)) ||
+                            IsMockCodeTrampolineStub(clrBytes);
+
+    __int64 roadMgr = 0;
+    if (thisPtr) {
+        (void)SafeReadPod(reinterpret_cast<const void*>(thisPtr + WORLD_ROAD_MANAGER_OFFSET), &roadMgr);
+    }
+
+    int cleared = 0;
+    __try {
+        if (canCallRel && IsPointerLikeX64(static_cast<uint64_t>(roadMgr))) {
+            PreviewReleaseFn releaseFn = reinterpret_cast<PreviewReleaseFn>(exeBase + PREVIEW_ROUTE_RELEASE_RVA);
+            for (size_t i = 0; i < count; ++i) {
+                void* preview = reinterpret_cast<void*>(vecBegin + i * AUTO_CONN_CANDIDATE_STRIDE + AUTO_CONN_CAND_PREVIEW_OFF);
+                releaseFn(roadMgr, preview);
+            }
+        }
+        if (canCallClr) {
+            AutoConnClearFn clearFn = reinterpret_cast<AutoConnClearFn>(exeBase + AUTO_CONN_VEC_CLEAR_RVA);
+            clearFn(reinterpret_cast<void*>(vecAddr));
+        } else {
+            *reinterpret_cast<uintptr_t*>(vecAddr + 8u) = vecBegin;
+        }
+        cleared = static_cast<int>(count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        cleared = 0;
+    }
+    return cleared;
+}
+
+int BuildSync_ClearAutoConnCandidatesForTest(uintptr_t exeBase, __int64 thisPtr)
+{
+    return ClearAutoConnCandidatesPreview(exeBase, thisPtr);
+}
 
 static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, const BuildSyncMsg& msg,
                                         const char* typeName, bool clearMenus, bool saveMouseButtons,
@@ -825,6 +899,9 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
     ctx->savedSelected = *selected;
     ctx->savedPickModes[0] = *pickA;
     ctx->savedPickModes[1] = *pickB;
+    ctx->savedHoverPortBuilding = *(__int64*)(exeBase + HOVER_PORT_BUILDING_RVA);
+    ctx->savedHoverPortIndex = *(int*)(exeBase + HOVER_PORT_INDEX_RVA);
+    ctx->savedPresetCurveMode = *(int*)(thisPtr + WORLD_PRESET_CURVE_MODE_OFFSET);
     ctx->savedMode = BuildMode_Read();
     if (saveMouseButtons) {
         ctx->savedHeld = *(unsigned char*)(exeBase + LMB_HELD_RVA);
@@ -852,8 +929,10 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
         *(unsigned char*)(exeBase + LMB_JUST_PRESSED_RVA) = 0;
     }
     RoadSync_ClearHover();
-    *pickA = (msg.pickModes & 1) ? 1 : 0;
-    *pickB = (msg.pickModes & 2) ? 1 : 0;
+    *(__int64*)(exeBase + HOVER_PORT_BUILDING_RVA) = 0;
+    *(int*)(exeBase + HOVER_PORT_INDEX_RVA) = 0;
+    *pickA = (msg.pickModes & BUILD_PLACE_PICK_MODE_A) ? 1 : 0;
+    *pickB = (msg.pickModes & BUILD_PLACE_PICK_MODE_B) ? 1 : 0;
     BuildMode_Write(msg.mode);
     // Not strncpy_s: the debug CRT fills the rest of the buffer with
     // 0xFE, and the game follows +0x48 as a pointer when it is nonzero.
@@ -871,6 +950,7 @@ static void EndPlacementReplayContext(PlacementReplayContext* ctx)
     if (!ctx || !ctx->active) return;
     __int64 thisPtr = ctx->thisPtr;
     uintptr_t exeBase = ctx->exeBase;
+    (void)ClearAutoConnCandidatesPreview(exeBase, thisPtr);
     memcpy((void*)(thisPtr + CURSOR_X_OFFSET), ctx->savedCursor, sizeof(ctx->savedCursor));
     memcpy((void*)(thisPtr + CURSOR_COPY_OFFSET), ctx->savedCopy, sizeof(ctx->savedCopy));
     *(float*)(thisPtr + CURSOR_YAW_OFFSET) = ctx->savedYaw;
@@ -878,11 +958,14 @@ static void EndPlacementReplayContext(PlacementReplayContext* ctx)
     *(unsigned char*)(thisPtr + MIRROR_EFFECTIVE_OFFSET) = ctx->savedMirrorEffective;
     memcpy((void*)(thisPtr + PLACEMENT_RESULT_OFFSET), ctx->savedResult, sizeof(ctx->savedResult));
     *(__int64*)(thisPtr + SELECTED_ENTRY_OFFSET) = ctx->savedSelected;
+    *(int*)(thisPtr + WORLD_PRESET_CURVE_MODE_OFFSET) = ctx->savedPresetCurveMode;
     if (ctx->saveMouseButtons) {
         *(unsigned char*)(exeBase + LMB_HELD_RVA) = ctx->savedHeld;
         *(unsigned char*)(exeBase + LMB_JUST_PRESSED_RVA) = ctx->savedPressed;
     }
     RoadSync_ClearHover();
+    *(__int64*)(exeBase + HOVER_PORT_BUILDING_RVA) = ctx->savedHoverPortBuilding;
+    *(int*)(exeBase + HOVER_PORT_INDEX_RVA) = ctx->savedHoverPortIndex;
     *(unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET) = ctx->savedPickModes[0];
     *(unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET) = ctx->savedPickModes[1];
     if (ctx->clearMenus) {
@@ -895,18 +978,37 @@ static void EndPlacementReplayContext(PlacementReplayContext* ctx)
     ctx->active = false;
 }
 
-void BuildSync_TestPlacementReplayContextNormalize(uintptr_t exeBase, __int64 thisPtr,
-                                                   const BuildSyncMsg& msg, const char* typeName,
-                                                   int* outDuringCampaign,
-                                                   unsigned char* outDuringMirrorEff,
-                                                   long long* outDuringSnapTarget)
+void BuildSync_TestPlacementReplayContextNormalizeEx(uintptr_t exeBase, __int64 thisPtr,
+                                                     const BuildSyncMsg& msg, const char* typeName,
+                                                     int* outDuringCampaign,
+                                                     unsigned char* outDuringMirrorEff,
+                                                     long long* outDuringSnapTarget,
+                                                     __int64* outDuringHoverBld,
+                                                     int* outDuringHoverIdx,
+                                                     unsigned char* outDuringPickA,
+                                                     unsigned char* outDuringPickB)
 {
     PlacementReplayContext ctx = {};
     BeginPlacementReplayContext(exeBase, thisPtr, msg, typeName ? typeName : "", true, true, &ctx);
     if (outDuringCampaign) *outDuringCampaign = *(const int*)(exeBase + PRESET_CURVE_MODE_RVA);
     if (outDuringMirrorEff) *outDuringMirrorEff = *(const unsigned char*)(thisPtr + MIRROR_EFFECTIVE_OFFSET);
     if (outDuringSnapTarget) *outDuringSnapTarget = *(const long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET);
+    if (outDuringHoverBld) *outDuringHoverBld = *(const __int64*)(exeBase + HOVER_PORT_BUILDING_RVA);
+    if (outDuringHoverIdx) *outDuringHoverIdx = *(const int*)(exeBase + HOVER_PORT_INDEX_RVA);
+    if (outDuringPickA) *outDuringPickA = *(const unsigned char*)(thisPtr + WORLD_PICK_MODE_A_OFFSET);
+    if (outDuringPickB) *outDuringPickB = *(const unsigned char*)(thisPtr + WORLD_PICK_MODE_B_OFFSET);
     EndPlacementReplayContext(&ctx);
+}
+
+void BuildSync_TestPlacementReplayContextNormalize(uintptr_t exeBase, __int64 thisPtr,
+                                                   const BuildSyncMsg& msg, const char* typeName,
+                                                   int* outDuringCampaign,
+                                                   unsigned char* outDuringMirrorEff,
+                                                   long long* outDuringSnapTarget)
+{
+    BuildSync_TestPlacementReplayContextNormalizeEx(exeBase, thisPtr, msg, typeName,
+                                                    outDuringCampaign, outDuringMirrorEff, outDuringSnapTarget,
+                                                    nullptr, nullptr, nullptr, nullptr);
 }
 
 static bool FinalizeRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, const char* typeName,
@@ -971,18 +1073,31 @@ static bool ApplyOneRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, in
                  BuildMode_Describe(msg.mode, theirsText, sizeof(theirsText)),
                  BuildMode_Describe(ctx.savedMode, mineText, sizeof(mineText)));
 
+            const int cmdOwner = TwoStates_GetCommandOwner();
+            const int effOwner = TwoStates_IsActive()
+                ? ((cmdOwner == 1 || cmdOwner == 2) ? cmdOwner : (TwoStates_LocalState() == 1 ? 2 : 1))
+                : 0;
+            const bool ctrlHeld = (msg.pickModes & BUILD_PLACE_PICK_NO_AUTOCONN) != 0;
+
             // The original (not the hook), so the placement is not sent back.
             // param_4/param_8 = 1 confirm the placement without a mouse click.
             // Terrain levelling under the building arrives over terrain sync.
             LocalBuilds_BeginBuildingPlacement();
             TerrainSync_BeginForeignReplay();
             InterlockedIncrement(&g_applyingRemote);
-            bool scoped = ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
-                                              msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN);
+            InputBlock_BeginNeutral();
+            InputBlock_BeginNeutralSlowRotate(ctrlHeld);
+            RoadSync_BeginPlacementPlannedOwnerScope(effOwner);
+            bool scoped = ViewListScope_BeginPlacement(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
+                                                       msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN,
+                                                       effOwner);
             __try {
                 g_origUniversal(thisPtr, typeName, 0, 1, msg.param5, 0xffffffff, 0, 1);
             } __finally {
                 if (scoped) ViewListScope_End();
+                (void)RoadSync_EndPlacementPlannedOwnerScope(effOwner);
+                InputBlock_EndNeutralSlowRotate(ctrlHeld);
+                InputBlock_EndNeutral();
                 InterlockedDecrement(&g_applyingRemote);
                 TerrainSync_EndForeignReplay();
                 LocalBuilds_EndBuildingPlacement();
@@ -1444,10 +1559,7 @@ static const unsigned char kRecomputeLevellingExpect[8] = {
 
 static bool IsMockLevellingTrampolineStub(const unsigned char* fn)
 {
-    unsigned char stub[12] = {};
-    if (!fn || !SafeMemcpyPod(stub, fn, sizeof(stub))) return false;
-    return stub[0] == 0xC3u || stub[0] == 0xE9u ||
-           (stub[0] == 0x48u && stub[1] == 0xB8u && stub[10] == 0xFFu && stub[11] == 0xE0u);
+    return IsMockCodeTrampolineStub(fn);
 }
 
 static bool ReadWorldLevellingQueueBounds(__int64 worldPtr, __int64*& outFirst, __int64*& outLast, size_t& outCount)
@@ -1580,14 +1692,23 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
     __try {
         char typeName[64] = {};
         strncpy_s(typeName, msg.typeName, _TRUNCATE);
+        const int effOwner = TwoStates_IsActive()
+            ? ((cmdOwner == 1 || cmdOwner == 2) ? cmdOwner : TwoStates_LocalState())
+            : 0;
+        const bool ctrlHeld = (msg.pickModes & BUILD_PLACE_PICK_NO_AUTOCONN) != 0;
         PlacementReplayContext ctx = {};
         __try {
             BeginPlacementReplayContext((uintptr_t)g_exe, thisPtr, msg, typeName, true, true, &ctx);
             SnapshotBeforePlacement();
-            bool scoped = ViewListScope_Begin(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
-                                              msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN);
+            bool activeSlowRotate = ctrlHeld;
+            InputBlock_BeginNeutral();
+            InputBlock_BeginNeutralSlowRotate(activeSlowRotate);
+            RoadSync_BeginPlacementPlannedOwnerScope(effOwner);
+            bool scoped = ViewListScope_BeginPlacement(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
+                                                       msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN,
+                                                       effOwner);
             if (!scoped) {
-                Logf("republicmp  BUILD_SYNC: WARNING ViewListScope_Begin failed for placement type=[%s]", typeName);
+                Logf("republicmp  BUILD_SYNC: WARNING ViewListScope_BeginPlacement failed for placement type=[%s]", typeName);
             }
             LocalBuilds_BeginBuildingPlacement();
             InterlockedIncrement(&g_applyingRemote);
@@ -1604,11 +1725,21 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
                 memcpy(clickResult, result, sizeof(clickResult));
                 placed = withRoads = PickMainNewObject(msg.cursorX, msg.cursorZ, &newCount, &delta) != nullptr;
                 if (!placed) {
+                    if (!activeSlowRotate) {
+                        InputBlock_EndNeutralSlowRotate(false);
+                        InputBlock_BeginNeutralSlowRotate(true);
+                        activeSlowRotate = true;
+                    }
                     SnapshotBeforePlacement();
                     g_origUniversal(thisPtr, typeName, 0, 1, msg.param5, 0xffffffff, 0, 1);
                     placed = PickMainNewObject(msg.cursorX, msg.cursorZ, &newCount, &delta) != nullptr;
                 }
                 if (!placed && result[0] == 10) {
+                    if (!activeSlowRotate) {
+                        InputBlock_EndNeutralSlowRotate(false);
+                        InputBlock_BeginNeutralSlowRotate(true);
+                        activeSlowRotate = true;
+                    }
                     SnapshotBeforePlacement();
                     *pressed = 1;
                     g_origUniversal(thisPtr, typeName, 1, 1, msg.param5, 0xffffffff, 1, 1);
@@ -1620,6 +1751,9 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
                 InterlockedDecrement(&g_applyingRemote);
                 LocalBuilds_EndBuildingPlacement();
                 if (scoped) ViewListScope_End();
+                (void)RoadSync_EndPlacementPlannedOwnerScope(effOwner);
+                InputBlock_EndNeutralSlowRotate(activeSlowRotate);
+                InputBlock_EndNeutral();
             }
             if (placed) {
                 RegisterNewPlacedBuildingOwners(cmdOwner != 0 ? cmdOwner : TwoStates_LocalState());
@@ -1630,8 +1764,9 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
             char modeText[96];
             char made[320];
             DescribeNewObjects(msg.cursorX, msg.cursorZ, made, sizeof(made));
-            Logf("republicmp  BUILD_SYNC: command placement type=[%s] pay=%s cursor=(%.2f,%.2f,%.2f) - %s (objects %d, click result %d,%d,%d, result %d,%d,%d) %s",
+            Logf("republicmp  BUILD_SYNC: command placement type=[%s] pay=%s cursor=(%.2f,%.2f,%.2f) noAutoConn=%d - %s (objects %d, click result %d,%d,%d, result %d,%d,%d) %s",
                  typeName, BuildMode_Describe(msg.mode, modeText, sizeof(modeText)), msg.cursorX, msg.cursorY, msg.cursorZ,
+                 ctrlHeld ? 1 : 0,
                  withRoads ? "placed by the click frame" : placed ? "placed by the replay call, without access roads" : "refused by the engine",
                  newCount, clickResult[0], clickResult[1], clickResult[2], result[0], result[1], result[2], made);
         } __finally {
@@ -1796,8 +1931,9 @@ void BuildSync_Tick()
             int pathsAdded = RoadSync_SegmentCount(thisPtr, ROAD_SYNC_CATEGORY_PEDESTRIAN) - pathsBefore;
             BuildMode_Write(mine);
             char theirsText[96], mineText[96];
+            const RoadSyncCategoryInfo* catInfo = p.road ? RoadSync_GetCategoryInfo(p.road->category) : nullptr;
             Logf("republicmp  BUILD_SYNC: access road %s at (%.2f,%.2f,%.2f) %s, footpath segments %+d, pay=%s (mine: %s)",
-                 p.road ? (p.road->category == ROAD_SYNC_CATEGORY_PEDESTRIAN ? "FOOTPATH" : "ROAD") : "?",
+                 catInfo ? catInfo->name : "?",
                  p.msg.x, p.msg.y, p.msg.z, ok ? "built" : "REJECTED by the engine", pathsAdded,
                  BuildMode_Describe(p.msg.mode, theirsText, sizeof(theirsText)),
                  BuildMode_Describe(mine, mineText, sizeof(mineText)));

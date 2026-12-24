@@ -589,6 +589,10 @@ static const char* FramePhaseName(int phase)
 static volatile LONG g_frameThreadId = 0;
 static volatile LONG g_crashNetSent = 0;
 static volatile LONG g_vehCapLogged = 0;
+static volatile LONG64 g_lastVehCrashCopyTickMs = 0;
+static volatile LONG g_vehCrashCopyCount = 0;
+static char g_testCrashGameDir[MAX_PATH] = "";
+static char g_testCrashDiagPath[MAX_PATH] = "";
 
 struct DeferredRemoteLogToast {
     int playerSlot;
@@ -647,10 +651,32 @@ static void QueueOrEmitRemoteLogToast(int playerSlot, const char* reasonClean)
     }
 }
 
+static __declspec(noinline) bool TryCopyDiagToLastCrashFile()
+{
+    const char* activeGameDir = g_testCrashGameDir[0] ? g_testCrashGameDir : g_gameDir;
+    const char* activeDiagPath = g_testCrashDiagPath[0] ? g_testCrashDiagPath : g_diagFilePath;
+    if (!activeGameDir[0] || !activeDiagPath[0]) {
+        return false;
+    }
+    char crashLogPath[MAX_PATH] = {};
+    _snprintf_s(crashLogPath, sizeof(crashLogPath), _TRUNCATE, "%s\\RepublicMP_LastCrash.log", activeGameDir);
+    return CopyFileA(activeDiagPath, crashLogPath, FALSE) != FALSE;
+}
+
 static __declspec(noinline) void FlushAndCopyLastCrashLog(DWORD code, bool isFatalPath)
 {
     (void)DiagLog_FlushCrashSafe();
     if (!isFatalPath) {
+        if (code != EXCEPTION_STACK_OVERFLOW) {
+            const LONG64 nowMs = static_cast<LONG64>(DiagCurrentTickMs());
+            const LONG64 prevMs = InterlockedCompareExchange64(&g_lastVehCrashCopyTickMs, 0, 0);
+            const LONG copyCount = InterlockedCompareExchange(&g_vehCrashCopyCount, 0, 0);
+            if (copyCount < 8 && (prevMs == 0 || nowMs < prevMs || (nowMs - prevMs) >= 250LL)) {
+                InterlockedExchange64(&g_lastVehCrashCopyTickMs, nowMs);
+                InterlockedIncrement(&g_vehCrashCopyCount);
+                (void)TryCopyDiagToLastCrashFile();
+            }
+        }
         return;
     }
 
@@ -660,12 +686,7 @@ static __declspec(noinline) void FlushAndCopyLastCrashLog(DWORD code, bool isFat
     const DWORD frameTid = (DWORD)InterlockedCompareExchange(&g_frameThreadId, 0, 0);
     const bool isFrameThread = (frameTid != 0 && GetCurrentThreadId() == frameTid);
 
-    bool copyOk = false;
-    if (g_gameDir[0] && g_diagFilePath[0]) {
-        char crashLogPath[MAX_PATH] = {};
-        _snprintf_s(crashLogPath, sizeof(crashLogPath), _TRUNCATE, "%s\\RepublicMP_LastCrash.log", g_gameDir);
-        copyOk = (CopyFileA(g_diagFilePath, crashLogPath, FALSE) != FALSE);
-    }
+    const bool copyOk = TryCopyDiagToLastCrashFile();
 
     bool netSent = false;
     if (!unsafeForHeapOrNet && !SaveSync_IsHostRole() && LockstepNet_IsConnected() &&
@@ -688,6 +709,9 @@ static __declspec(noinline) void FlushAndCopyLastCrashLog(DWORD code, bool isFat
                         copyOk ? 1 : 0, netSent ? 1 : 0, unsafeForHeapOrNet ? 1 : 0,
                         isFrameThread ? 1 : 0, (unsigned long)code);
     (void)DiagLog_FlushCrashSafe();
+    if (copyOk) {
+        (void)TryCopyDiagToLastCrashFile();
+    }
 }
 
 static void LogCrashFrameContext()
@@ -1220,6 +1244,14 @@ void DiagLog_ResetCrashHandlersForTest(void)
     InterlockedExchange(&g_inProcessDetach, 0);
     InterlockedExchange(&g_crashNetSent, 0);
     InterlockedExchange(&g_frameThreadId, 0);
+    InterlockedExchange64(&g_lastVehCrashCopyTickMs, 0);
+    InterlockedExchange(&g_vehCrashCopyCount, 0);
+}
+
+void DiagLog_SetCrashCopyPathsForTest(const char* gameDir, const char* diagFilePath)
+{
+    strncpy_s(g_testCrashGameDir, sizeof(g_testCrashGameDir), gameDir ? gameDir : "", _TRUNCATE);
+    strncpy_s(g_testCrashDiagPath, sizeof(g_testCrashDiagPath), diagFilePath ? diagFilePath : "", _TRUNCATE);
 }
 
 void DiagLog_ResetCrashStateForTest(void)
@@ -1697,6 +1729,8 @@ bool DiagLog_OpenTestFileForTest(const char* path)
 void DiagLog_CloseTestFileForTest(void)
 {
     g_diagTestTickMs.store(0ULL, std::memory_order_release);
+    g_testCrashGameDir[0] = '\0';
+    g_testCrashDiagPath[0] = '\0';
     EnsureDiagLock();
     EnterCriticalSection(&g_diagLock);
     FlushDiagBufferLocked(true);

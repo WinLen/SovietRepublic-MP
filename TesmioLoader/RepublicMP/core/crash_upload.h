@@ -42,10 +42,13 @@ struct CrashUploadMeta {
 };
 
 // Pure / testable helpers
+static constexpr unsigned int CRASH_UPLOAD_AUTO_PREV_FLAGS = 0xFFFFFFFFu;
+
 bool CrashUpload_ExtractFaultModuleFromText(const char* text, char* outModule, size_t outCap);
 std::string CrashUpload_BuildReportInfoJson(const CrashUploadMeta& meta);
 bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
-                                const CrashUploadMeta& meta, std::vector<unsigned char>& outZip);
+                                const CrashUploadMeta& meta, std::vector<unsigned char>& outZip,
+                                unsigned int freshFlags = CRASH_UPLOAD_AUTO_PREV_FLAGS);
 uint64_t CrashUpload_ComputeFingerprintForFlags(const char* gameDir, const char* baseDir, unsigned int flags);
 uint64_t CrashUpload_ComputePrevCrashFingerprint(const char* gameDir, const char* baseDir);
 bool CrashUpload_HasUploadedFingerprint(const char* gameDir, uint64_t fp);

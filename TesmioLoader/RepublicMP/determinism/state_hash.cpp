@@ -254,7 +254,8 @@ static void MixBuildingProgress(unsigned long long& h, float prog)
     MixQuantizedFloatScale(h, prog, 100.0, 1e-4f);
 }
 
-static void HashConstructions(BYTE* w, StateSummary* out)
+static void HashConstructions(BYTE* w, StateSummary* out, int* ioUtilSkipped,
+                              const TransientUtilCache* utilCache)
 {
     long long nc = Count(w + WORLD_CONSTRUCTIONS_OFFSET, 8);
     out->constructions = (int)nc;
@@ -267,13 +268,13 @@ static void HashConstructions(BYTE* w, StateSummary* out)
         if (!b) { MixInt(out->hashConstructions, -1); continue; }
         MixInt(out->hashConstructions, *(int*)(b + BLD_INDEX_OFFSET));
         MixBuildingProgress(out->hashConstructions, *(float*)(b + BLD_PROGRESS_OFFSET));
-        MixInt(out->hashConstructions, (int)Count(b + BLD_WORKERS_OFFSET, 8));
         BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
         long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
         if (ns > 64) ns = 64;
         for (long long s = 0; s < ns; s++) {
             double dummy = 0;
-            MixEntries(out->hashConstructions, slots + s * BLD_STORAGE_SLOT_SIZE, dummy);
+            MixEntries(out->hashConstructions, slots + s * BLD_STORAGE_SLOT_SIZE, dummy,
+                       true, ioUtilSkipped, 100.0, 1e-3f, utilCache);
         }
     }
 }
@@ -678,7 +679,6 @@ bool StateHash_Compute(StateSummary* out)
                 float produced = *(float*)(b + BLD_PRODUCED_OFFSET);
                 MixQuantizedFloatScale(out->hashBuildings, produced, 100.0, 1e-4f);
                 out->productionTotal += produced;
-                MixInt(out->hashBuildings, (int)Count(b + BLD_WORKERS_OFFSET, 8));
                 BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
                 long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
                 if (ns > 64) ns = 64;
@@ -686,7 +686,7 @@ bool StateHash_Compute(StateSummary* out)
                     MixEntries(out->hashBuildings, slots + s * BLD_STORAGE_SLOT_SIZE, out->storageTotal, true, &utilSkipped, 100.0, 1e-3f, &utilCache);
             }
 
-            HashConstructions(w, out);
+            HashConstructions(w, out, &utilSkipped, &utilCache);
             HashOrbits(w, out->hashSpace);
 
             long long nv = Count(w + WORLD_VEHICLES_OFFSET, 8);
@@ -1049,13 +1049,10 @@ static bool ReadDesyncBldRow(BYTE* w, int listOff, long long idx, DesyncBldInfo*
             size_t storPos = 0;
             int storShown = 0;
             if (slots && IsPointerLikeX64((uint64_t)(uintptr_t)slots)) {
-                const bool isLiveBldList = (listOff == WORLD_BUILDINGS_OFFSET);
-                const double storScale = isLiveBldList ? 100.0 : 10000.0;
-                const float storDeadband = isLiveBldList ? 1e-3f : 1e-4f;
                 for (long long s = 0; s < ns; s++) {
                     BYTE* slotVec = slots + s * BLD_STORAGE_SLOT_SIZE;
                     out->hashedStorageCount += MixEntries(out->storageHash, slotVec, out->storageSum,
-                                                          isLiveBldList, &out->utilSkipped, storScale, storDeadband);
+                                                          true, &out->utilSkipped, 100.0, 1e-3f);
                     AppendStorageEntries(slotVec, out->storDetail, sizeof(out->storDetail),
                                          storPos, storShown, 8, true);
                 }

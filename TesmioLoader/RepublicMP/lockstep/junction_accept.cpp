@@ -7,6 +7,7 @@
 #include "world_refs.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
+#include "../world_sync/vehicles/vehicle_soft_sync.h"
 #include <math.h>
 #include <string.h>
 
@@ -229,5 +230,8 @@ bool JunctionAccept_ApplyCommand(const void* data, size_t size)
     static const char* const kKinds[3] = { "right-hand rule", "main road", "traffic lights" };
     Logf("republicmp  JUNCTION: accept, %s, %u node(s), %u arm(s), %u phase(s): %s", m.kind <= MAX_KIND ? kKinds[m.kind] : "?",
          m.nodes, m.arms, m.phases, why ? why : "done");
+    if (why == nullptr) {
+        VehicleSoftSync_RequestImmediateSweep();
+    }
     return why == nullptr;
 }

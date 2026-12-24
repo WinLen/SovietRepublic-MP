@@ -2215,12 +2215,12 @@ static bool SubTest_M9_4_Challenger1_StateHashSubsystemsMutations()
     TEST_CHECK(sBase.lines == 2);
     TEST_CHECK(sBase.loans == 1);
 
-    // Mutate construction workers
+    // Mutate construction workers -> Bucket D4: transient worker occupancy is excluded from hard hashConstructions
     workerVec.clear();
     WriteMockVectorHeader(con1.data() + BLD_WORKERS_OFFSET, workerVec);
     StateSummary sConWorkerMut = {};
     TEST_CHECK(StateHash_Compute(&sConWorkerMut));
-    TEST_CHECK(sConWorkerMut.hashConstructions != sBase.hashConstructions);
+    TEST_CHECK(sConWorkerMut.hashConstructions == sBase.hashConstructions);
 
     // Mutate construction storage slot
     *(float*)(resEntry.data() + 0x08) = 25.0f;
@@ -6546,7 +6546,7 @@ static bool SubTest_V1818_StateHashUtilitiesAndQuantization()
     WriteMockVectorHeader(bld.data() + BLD_WORKERS_OFFSET, workerVec);
     StateSummary sWrk = {};
     TEST_CHECK(StateHash_Compute(&sWrk));
-    TEST_CHECK(sWrk.hashBuildings != base.hashBuildings);
+    TEST_CHECK(sWrk.hashBuildings == base.hashBuildings); // Bucket D4: transient worker shift count excluded from hard hashBuildings
     workerVec.clear();
     WriteMockVectorHeader(bld.data() + BLD_WORKERS_OFFSET, workerVec);
 

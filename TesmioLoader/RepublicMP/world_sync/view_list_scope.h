@@ -25,6 +25,7 @@
 #pragma once
 
 #include "tesmio_plugin.h"
+#include <stddef.h>
 
 void ViewListScope_Bind(const TsmHost* host);
 
@@ -32,4 +33,26 @@ void ViewListScope_Bind(const TsmHost* host);
 // false leaves everything native (no lock, lists unreadable). Nested calls
 // count up and keep the outer box.
 bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ);
+
+// Placement XZ box: in addition to canonically-sorted network view lists
+// (including WORLD + WORLD_AIRTAXI_MGR_OFFSET), populates WORLD + 0x11E78
+// (WORLD_VISIBLE_BLDS_OFFSET) with non-demolition buildings inside the box in
+// canonical VEC_BUILDINGS order (filtered by TwoStates_CanBuildAt when
+// twoStatesOwner is 1 or 2), and filters WORLD + WORLD_CABLEWAY_BLDS_OFFSET
+// (0x11BE8) by TwoStates_CanBuildAt in Two-States mode.
+bool ViewListScope_BeginPlacement(float minX, float minZ, float maxX, float maxZ, int twoStatesOwner);
+
 void ViewListScope_End();
+
+// Pure unit-testable helpers for placement building filtering & canonical edge sorting.
+bool ViewListScope_ShouldIncludePlacementBuilding(
+    const void* bld, float minX, float minZ, float maxX, float maxZ,
+    int twoStatesOwner, bool (*canBuildAtFn)(float, float, int) = nullptr);
+
+size_t ViewListScope_FilterPlacementBuildings(
+    const __int64* buildings, size_t count,
+    float minX, float minZ, float maxX, float maxZ,
+    int twoStatesOwner, __int64* outSelected, size_t maxOut,
+    bool (*canBuildAtFn)(float, float, int) = nullptr);
+
+void ViewListScope_SortEdgesCanonical(__int64* edges, size_t count);

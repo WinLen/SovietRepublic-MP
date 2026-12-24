@@ -3,9 +3,11 @@
 #include "steam_p2p.h"
 #include "steam_gns_abi.h"
 #include "network.h"
+#include "../core/safe_mem.h"
 #include "../session/save_sync.h"
 #include "../lockstep/lockstep_net.h"
 #include <mmsystem.h>
+#include <atomic>
 #include <deque>
 #include <vector>
 #include <algorithm>
@@ -94,6 +96,7 @@ static bool s_available = false;
 static bool s_loggedNotLoggedOn = false;
 static bool s_loggedWaitingForSteam = false;
 static volatile bool s_shuttingDown = false;
+static std::atomic<bool> s_steamApiShutDown{ false };
 
 void SteamP2P_UnregisterCallbacks();
 static void SteamP2P_Shutdown();
@@ -211,6 +214,41 @@ static void WakeAllSlotsLocked();
 static void ShutdownGnsLocked(bool clearRemoteCallback);
 static void InitGnsLocked(HSteamUser hUser);
 static void OnGnsConnectionStatusChanged(steam_gns::SteamNetConnectionStatusChangedCallback_t* pInfo);
+static bool IsGnsInterfaceLiveLocked(const void* iface);
+static bool IsSteamCallbackBackendLiveLocked();
+
+bool SteamP2P_IsInterfaceVtableMapped(const void* iface)
+{
+    if (!iface) return false;
+    const void* vtbl = nullptr;
+    if (!SafeReadPod(iface, &vtbl) || !vtbl) {
+        return false;
+    }
+    HMODULE hVtblMod = nullptr;
+    return GetModuleHandleExW(
+               GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+               reinterpret_cast<LPCWSTR>(vtbl),
+               &hVtblMod) != FALSE &&
+           hVtblMod != nullptr;
+}
+
+static bool IsSteamCallbackBackendLiveLocked()
+{
+    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    if (!hSteam || s_hSteamDll == nullptr || hSteam != s_hSteamDll) {
+        return false;
+    }
+    if (GetModuleHandleW(L"steamclient64.dll") == nullptr) {
+        return false;
+    }
+    if (!pSteamAPI_GetHSteamUser || pSteamAPI_GetHSteamUser() == 0) {
+        return false;
+    }
+    return pSteamAPI_UnregisterCallback != nullptr;
+}
 
 static void ReleaseHighResTimerLocked()
 {
@@ -234,13 +272,12 @@ static void SyncHighResTimerLocked()
 
 static void ResetSteamBindingsLocked()
 {
-    const bool steamDllLive = !s_shuttingDown && s_hSteamDll != nullptr &&
-        GetModuleHandleA("steam_api64.dll") == s_hSteamDll;
+    const bool steamBackendLive = IsSteamCallbackBackendLiveLocked();
     if (!s_gnsMockMode) {
-        ShutdownGnsLocked(steamDllLive);
+        ShutdownGnsLocked(steamBackendLive);
     }
 
-    if (steamDllLive && s_callbacksRegistered && pSteamAPI_UnregisterCallback != nullptr) {
+    if (steamBackendLive && s_callbacksRegistered) {
         pSteamAPI_UnregisterCallback(&s_cbP2PRequest);
         pSteamAPI_UnregisterCallback(&s_cbP2PFail);
         pSteamAPI_UnregisterCallback(&s_cbRichPresenceJoin);
@@ -382,9 +419,9 @@ void SteamP2P_UnregisterCallbacks()
     EnsureLock();
     EnterCriticalSection(&s_lock);
     bool unregistered = false;
+    const bool steamBackendLive = IsSteamCallbackBackendLiveLocked();
     if (s_callbacksRegistered) {
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-        if (s_hSteamDll != nullptr && hSteam == s_hSteamDll && pSteamAPI_UnregisterCallback != nullptr) {
+        if (steamBackendLive) {
             ShutdownGnsLocked(true);
             pSteamAPI_UnregisterCallback(&s_cbP2PRequest);
             pSteamAPI_UnregisterCallback(&s_cbP2PFail);
@@ -395,8 +432,7 @@ void SteamP2P_UnregisterCallbacks()
             ResetSteamBindingsLocked();
         }
     } else if (s_gnsAvailable) {
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-        ShutdownGnsLocked(s_hSteamDll != nullptr && hSteam == s_hSteamDll);
+        ShutdownGnsLocked(s_gnsMockMode || steamBackendLive);
     }
     ReleaseHighResTimerLocked();
     WakeAllSlotsLocked();
@@ -404,6 +440,44 @@ void SteamP2P_UnregisterCallbacks()
     if (unregistered) {
         Logf("republicmp  STEAM_P2P: unmounted callbacks 1202, 1203, 337");
     }
+}
+
+void SteamP2P_OnBeforeSteamApiShutdown(void)
+{
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    if (s_steamApiShutDown.load(std::memory_order_acquire)) {
+        LeaveCriticalSection(&s_lock);
+        return;
+    }
+    bool unregistered = false;
+    const bool steamBackendLive = IsSteamCallbackBackendLiveLocked();
+    if (s_gnsAvailable) {
+        ShutdownGnsLocked(s_gnsMockMode || steamBackendLive);
+    }
+    if (s_callbacksRegistered && steamBackendLive) {
+        pSteamAPI_UnregisterCallback(&s_cbP2PRequest);
+        pSteamAPI_UnregisterCallback(&s_cbP2PFail);
+        pSteamAPI_UnregisterCallback(&s_cbRichPresenceJoin);
+        s_callbacksRegistered = false;
+        unregistered = true;
+    }
+    s_steamApiShutDown.store(true, std::memory_order_release);
+    if (!s_gnsMockMode) {
+        ResetSteamBindingsLocked();
+    }
+    ClearAllSlotBulkModesLocked();
+    ReleaseHighResTimerLocked();
+    WakeAllSlotsLocked();
+    LeaveCriticalSection(&s_lock);
+    if (unregistered) {
+        Logf("republicmp  STEAM_P2P: pre-SteamAPI_Shutdown unmounted callbacks 1202, 1203, 337");
+    }
+}
+
+bool SteamP2P_IsSteamApiShutDown(void)
+{
+    return s_steamApiShutDown.load(std::memory_order_acquire);
 }
 
 static void SteamP2P_Shutdown()
@@ -445,7 +519,7 @@ static void* FindInterface(HSteamUser hUser, const char* const* versions, int co
 
 bool SteamP2P_Init()
 {
-    if (s_shuttingDown || s_gnsMockMode) return false;
+    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) || s_gnsMockMode) return false;
     if (IsDualTestbedEnvActive()) {
         static bool s_loggedTestbedSkip = false;
         if (!s_loggedTestbedSkip) {
@@ -603,8 +677,13 @@ bool SteamP2P_Init()
 
 static bool VerifyActiveSteamModuleLocked()
 {
+    if (s_steamApiShutDown.load(std::memory_order_acquire)) {
+        ResetSteamBindingsLocked();
+        return false;
+    }
     HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    if (!hSteam || hSteam != s_hSteamDll || !pSteamAPI_GetHSteamUser || !pSteamAPI_GetHSteamUser()) {
+    if (!hSteam || hSteam != s_hSteamDll || GetModuleHandleW(L"steamclient64.dll") == nullptr ||
+        !pSteamAPI_GetHSteamUser || !pSteamAPI_GetHSteamUser()) {
         ResetSteamBindingsLocked();
         return false;
     }
@@ -613,7 +692,7 @@ static bool VerifyActiveSteamModuleLocked()
 
 static bool IsSteamP2PReadyLocked()
 {
-    if (s_shuttingDown || !s_available || !s_hSteamDll) return false;
+    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) || !s_available || !s_hSteamDll) return false;
     if (!s_pSteamUser || !s_pSteamFriends || !s_pSteamNetworking) return false;
     if (!pSteamAPI_IsSteamRunning || !pSteamAPI_RunCallbacks || !pSteamAPI_GetHSteamUser) return false;
     if (!pISteamUser_GetSteamID || !pISteamUser_BLoggedOn) return false;
@@ -680,18 +759,18 @@ static bool IsSteamUserLoggedOnLocked(HMODULE hSteam)
 
 bool SteamP2P_IsLoggedOn()
 {
-    if (s_shuttingDown || IsDualTestbedEnvActive()) return false;
+    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) || IsDualTestbedEnvActive()) return false;
     EnsureLock();
     EnterCriticalSection(&s_lock);
     HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    bool loggedOn = IsSteamUserLoggedOnLocked(hSteam);
+    bool loggedOn = (GetModuleHandleW(L"steamclient64.dll") != nullptr) && IsSteamUserLoggedOnLocked(hSteam);
     LeaveCriticalSection(&s_lock);
     return loggedOn;
 }
 
 bool SteamP2P_IsAvailable()
 {
-    if (s_shuttingDown || IsDualTestbedEnvActive()) return false;
+    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) || IsDualTestbedEnvActive()) return false;
     EnsureLock();
     EnterCriticalSection(&s_lock);
     if (s_available) {
@@ -1396,9 +1475,28 @@ bool SteamP2P_IsSteamSocket(SOCKET s)
     return (((uint64_t)s) & STEAM_SOCKET_MASK) == STEAM_SOCKET_TAG;
 }
 
+static bool IsGnsInterfaceLiveLocked(const void* iface)
+{
+    if (!iface || s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (s_gnsMockMode) {
+        const void* vtbl = nullptr;
+        return SafeReadPod(iface, &vtbl) && vtbl != nullptr;
+    }
+    if (GetModuleHandleW(L"steamclient64.dll") == nullptr) {
+        return false;
+    }
+    if (!pSteamAPI_GetHSteamUser || pSteamAPI_GetHSteamUser() == 0) {
+        return false;
+    }
+    return SteamP2P_IsInterfaceVtableMapped(iface);
+}
+
 static bool IsGnsReadyLocked()
 {
-    if (s_shuttingDown || !s_gnsAvailable || !s_pSteamNetSockets || !s_pSteamNetUtils) {
+    if (!s_gnsAvailable || !IsGnsInterfaceLiveLocked(s_pSteamNetSockets) ||
+        !IsGnsInterfaceLiveLocked(s_pSteamNetUtils)) {
         return false;
     }
     return s_gnsMockMode || VerifyActiveSteamModuleLocked();
@@ -1498,7 +1596,9 @@ static void InitGnsLocked(HSteamUser hUser)
 
 static void ShutdownGnsLocked(bool clearRemoteCallback)
 {
-    if (clearRemoteCallback && s_gnsCallbackInstalled && s_pSteamNetUtils != nullptr) {
+    const bool utilsLive = clearRemoteCallback && IsGnsInterfaceLiveLocked(s_pSteamNetUtils);
+    const bool socketsLive = clearRemoteCallback && IsGnsInterfaceLiveLocked(s_pSteamNetSockets);
+    if (utilsLive && s_gnsCallbackInstalled) {
         void* nullFn = nullptr;
         steam_gns::Utils_SetConfigValue(
             s_pSteamNetUtils,
@@ -1506,7 +1606,7 @@ static void ShutdownGnsLocked(bool clearRemoteCallback)
             steam_gns::kConfigScope_Global, 0,
             steam_gns::kConfigType_Ptr, &nullFn);
     }
-    if (clearRemoteCallback && s_pSteamNetSockets != nullptr) {
+    if (socketsLive) {
         for (const auto& pc : s_pendingGnsConns) {
             if (pc.hConn != steam_gns::kInvalidConnection) {
                 steam_gns::Sockets_CloseConnection(s_pSteamNetSockets, pc.hConn, 0, "shutdown", false);
@@ -1522,8 +1622,7 @@ static void ShutdownGnsLocked(bool clearRemoteCallback)
     s_gnsListenSockets.clear();
     for (int i = 0; i < MAX_STEAM_SOCKETS; ++i) {
         if (s_slots[i].inUse && s_slots[i].isGns) {
-            if (clearRemoteCallback && s_pSteamNetSockets != nullptr &&
-                s_slots[i].gnsConn != steam_gns::kInvalidConnection) {
+            if (socketsLive && s_slots[i].gnsConn != steam_gns::kInvalidConnection) {
                 steam_gns::Sockets_CloseConnection(s_pSteamNetSockets, s_slots[i].gnsConn, 0, "shutdown", false);
             }
             s_slots[i].gnsConn = steam_gns::kInvalidConnection;
@@ -3806,6 +3905,7 @@ void SteamP2P_SetMockGnsForTest(void* socketsIface, void* utilsIface)
     EnsureLock();
     EnterCriticalSection(&s_lock);
     if (socketsIface != nullptr && utilsIface != nullptr) {
+        s_steamApiShutDown.store(false, std::memory_order_release);
         ShutdownGnsLocked(false);
         s_gnsMockMode = true;
         int32_t readbackRate = 0;
@@ -3860,4 +3960,17 @@ void SteamP2P_InvokeLegacyConnectFailForTest(uint64_t remoteSteamId, uint8_t err
 {
     HandleLegacyConnectFail(remoteSteamId, static_cast<unsigned>(errCode),
                             false, outHasActiveSlot, outClosedSession, outCooldownMs);
+}
+
+void SteamP2P_SimulatePostSteamApiShutdownForTest(bool shutDown)
+{
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    s_steamApiShutDown.store(shutDown, std::memory_order_release);
+    LeaveCriticalSection(&s_lock);
+}
+
+bool SteamP2P_IsInterfaceVtableMappedForTest(const void* iface)
+{
+    return SteamP2P_IsInterfaceVtableMapped(iface);
 }

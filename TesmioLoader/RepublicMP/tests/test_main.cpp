@@ -348,6 +348,7 @@ int main()
         { "V1833_BrushViewScopeAndStepTapTarget (Brush Replay ViewListScope, Shortlist Clear, 2ndRail, Step-Tap Target)", &Test_V1833_BrushViewScopeAndStepTapTarget },
         { "V1833_ShutdownPresentAndVehBypass (WM_DESTROY PresentHook Bypass, External LdrShutdown VEH Guard)", &Test_V1833_ShutdownPresentAndVehBypass },
         { "TenPlayerOneStateHub_Wave3 (RPMPANN2, 64SlotP2P, 10PeerStarLockstep, HostOnlySpeed, SinglePeerDesync, TJoinHotJoin)", &Test_TenPlayerOneStateHub },
+        { "V1837_AutoConnExitCrashDlcAndSoftSyncFixes (A1/A2/D2 AutoConn+Ctrl+400mScope, C1 SteamShutdown+LastCrash, C2 CityDelete, D1 cwc+LockedDlc, D3..D5)", &Test_V1837_AutoConnExitCrashDlcAndSoftSyncFixes },
     };
 
     for (const auto& tc : kTests) {

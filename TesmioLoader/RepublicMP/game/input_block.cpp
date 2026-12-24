@@ -5,6 +5,7 @@
 #include "../session/save_sync.h"
 #include "../determinism/determinism.h"
 #include "../core/engine_rva.h"
+#include <string.h>
 
 #define LMB_HELD_RVA 0xA9EF50         // byte: left mouse button held
 #define LMB_JUST_PRESSED_RVA 0xA9EF51 // byte: left mouse button pressed this frame
@@ -50,9 +51,23 @@ bool InputBlock_IsBlocked()
 }
 
 static volatile LONG g_neutral = 0;
+static volatile LONG g_neutralSlowRotateDepth = 0;
 void InputBlock_BeginNeutral() { InterlockedIncrement(&g_neutral); }
 void InputBlock_EndNeutral() { InterlockedDecrement(&g_neutral); }
 static bool Neutral() { return g_neutral != 0; }
+void InputBlock_BeginNeutralSlowRotate(bool active)
+{
+    if (active) InterlockedIncrement(&g_neutralSlowRotateDepth);
+}
+void InputBlock_EndNeutralSlowRotate(bool active)
+{
+    if (active) InterlockedDecrement(&g_neutralSlowRotateDepth);
+}
+static bool EvalButtonDownInNeutral(const char* fn)
+{
+    return InterlockedCompareExchange(&g_neutralSlowRotateDepth, 0, 0) > 0 &&
+           fn != nullptr && strcmp(fn, INPUT_BIND_BUILDING_SLOW_ROTATE) == 0;
+}
 static bool HeldByte() { return *(g_exeBase + LMB_HELD_RVA) != 0; }
 static bool PressedByte() { return *(g_exeBase + LMB_JUST_PRESSED_RVA) != 0; }
 
@@ -94,8 +109,33 @@ BOOL_NOARG_HOOK(H_MiddleDown, o_MiddleDown)
 
 static bool H_KeyDown(void* self, int key)       { bool r = o_KeyDown(self, key); return Blocked() || Neutral() ? false : r; }
 static bool H_KeyPress(void* self, int key)      { bool r = o_KeyPress(self, key); return WorldActionBlocked() || Neutral() ? false : r; }
-static bool H_ButtonDown(void* self, char* fn)   { bool r = o_ButtonDown(self, fn); return Blocked() || Neutral() ? false : r; }
+static bool H_ButtonDown(void* self, char* fn)
+{
+    bool r = o_ButtonDown ? o_ButtonDown(self, fn) : false;
+    if (Neutral()) return EvalButtonDownInNeutral(fn);
+    return Blocked() ? false : r;
+}
 static bool H_ButtonPress(void* self, char* fn)  { bool r = o_ButtonPress(self, fn); return WorldActionBlocked() || Neutral() ? false : r; }
+
+bool InputBlock_IsButtonDownRaw(const char* fn)
+{
+    if (!fn || !fn[0] || !g_exeBase || !o_ButtonDown || Blocked() || Neutral()) return false;
+    __try {
+        return o_ButtonDown((void*)(g_exeBase + HUD_MOUSE_STATE_RVA), const_cast<char*>(fn));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool InputBlock_TestButtonDownInNeutral(const char* fn, bool slowRotateActive)
+{
+    InputBlock_BeginNeutral();
+    InputBlock_BeginNeutralSlowRotate(slowRotateActive);
+    const bool res = H_ButtonDown(nullptr, const_cast<char*>(fn));
+    InputBlock_EndNeutralSlowRotate(slowRotateActive);
+    InputBlock_EndNeutral();
+    return res;
+}
 
 static float H_AxisValue(void* self, char* fn, int* out, float a, float b)
 {

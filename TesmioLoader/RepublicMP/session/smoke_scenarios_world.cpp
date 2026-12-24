@@ -206,6 +206,49 @@ struct SmokeAdversarialWaveState {
     bool facFcFound;
     int facOrigDir;
     RoadSyncRoadLink facFcLink;
+
+    int autoConnPhase; // 0=pending, 1=wait_bldA, 2=wait_bldB_and_seg, 3=hold_live_parity, 4=done
+    int autoConnNetCat;
+    int autoConnBld0;
+    int autoConnBldAfterA;
+    int autoConnSeg0;
+    int autoConnSegAfterA;
+    int autoConnCatA;
+    int autoConnCatB;
+    bool autoConnGotA;
+    bool autoConnGotB;
+    float autoConnPosA[3];
+    float autoConnPosB[3];
+    float autoConnOutA[3];
+    float autoConnOutB[3];
+    char autoConnType[64];
+    unsigned long long autoConnWaitTick;
+    unsigned long long autoConnCleanupTick;
+
+    int ctrlSupPhase; // 0=pending, 1=wait_prep, 2=wait_bldB, 3=settle_check, 4=done
+    int ctrlSupNetCat;
+    int ctrlSupBld0;
+    int ctrlSupRoadBeforePrep;
+    int ctrlSupBldBeforeB;
+    int ctrlSupRoadsBeforeB;
+    int ctrlSupPathsBeforeB;
+    int ctrlSupPipesBeforeB;
+    int ctrlSupConvBeforeB;
+    int ctrlSupFcBeforeB;
+    int ctrlSupCatA;
+    int ctrlSupCatB;
+    bool ctrlSupGotA;
+    bool ctrlSupGotB;
+    float ctrlSupPosA[3];
+    float ctrlSupPosB[3];
+    float ctrlSupRoadA[3];
+    float ctrlSupRoadB[3];
+    float ctrlSupRoadMid[3];
+    float ctrlSupOutA[3];
+    float ctrlSupOutB[3];
+    char ctrlSupType[64];
+    unsigned long long ctrlSupWaitTick;
+    unsigned long long ctrlSupSubmitMs;
 };
 
 static SmokeAdversarialWaveState s_adv = {};
@@ -5783,5 +5826,505 @@ void SmokeWorld_TickSoftSyncBldIdentity(SmokeWorldScenarios* s, bool isHost,
                     s->softBldIdSnapCount, surviving, static_cast<double>(s->softBldIdMinProg),
                     s->softBldIdDropped ? 1 : 0, s->softBldIdSawCoexist ? 1 : 0, postShiftBatches);
         LogWorldAct(s->generation, tick, "SOFT_SYNC_BLD_IDENTITY", "CLIENT", ok ? "VERIFIED" : "FAILED", det);
+    }
+}
+
+struct SmokePortPairSpec {
+    const char* menuName;
+    int netCategory;
+    float dxA;
+    float dzA;
+    float dxB;
+    float dzB;
+    float roadOffX;
+    float roadOffZ0;
+    float roadOffZ1;
+};
+
+static bool SelectSmokePortPairSpec(SmokePortPairSpec* outSpec, char outType[64])
+{
+    static const SmokePortPairSpec kSpecs[3] = {
+        // pipe_pumping_station: +Z PIPE_OUTPUT (0.02, 1.26, +8.54) -> -Z PIPE_INPUT (-0.13, 1.26, -17.96), +X ROAD (+8.97, -9.84)
+        { "pipe_pumping_station", ROAD_SYNC_CATEGORY_PIPE, 0.0f, -22.0f, 0.0f, 28.0f, 18.0f, 8.0f, 30.0f },
+        // road_cargo_station_small: +X CONNECTION (+16.30, 0, 0) <-> -X CONNECTION (-19.81, 0, 0), +X ROAD (+16.30, -14.0)
+        { "road_cargo_station_small", ROAD_SYNC_CATEGORY_FACTORYCONN, -28.0f, 0.0f, 30.0f, 0.0f, 56.0f, -24.0f, -2.0f },
+        // conveyor_engine: +Z CONVEYOR_OUTPUT (0, 0.72, +4.49) -> -Z CONVEYOR_INPUT (0, 18.07, -14.23), +X ROAD (+4.84, -9.78)
+        { "conveyor_engine", ROAD_SYNC_CATEGORY_CONVEYOR, 0.0f, -30.0f, 0.0f, 38.0f, 16.0f, 18.0f, 38.0f },
+    };
+    for (int i = 0; i < 3; ++i) {
+        const char* names[1] = { kSpecs[i].menuName };
+        if (SmokeProbe_FindBuildingTypeInMenu(names, 1, 0xFFFFFFFFu, outType, 64u) &&
+            _stricmp(outType, kSpecs[i].menuName) == 0) {
+            *outSpec = kSpecs[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+struct SmokePortFlatnessLimits {
+    float minY;
+    float maxSpread;
+    float maxDiff;
+};
+
+static bool MeasureOwnedFootprintSpread(int owner, float cx, float cz, float halfExtent, float minY,
+                                        float* outCenterY, float* outSpread)
+{
+    const float offsets[3] = { -halfExtent, 0.0f, halfExtent };
+    float loY = 1e9f;
+    float hiY = -1e9f;
+    float centerY = 0.0f;
+    for (int iz = 0; iz < 3; ++iz) {
+        for (int ix = 0; ix < 3; ++ix) {
+            const float sx = cx + offsets[ix];
+            const float sz = cz + offsets[iz];
+            if (TwoStates_IsActive() && !TwoStates_CanBuildAt(sx, sz, owner)) return false;
+            float y = 0.0f;
+            if (!TwoStates_SampleTerrainHeight(sx, sz, &y) || !isfinite(y) || y < minY || y > 350.0f) {
+                return false;
+            }
+            if (y < loY) loY = y;
+            if (y > hiY) hiY = y;
+            if (ix == 1 && iz == 1) centerY = y;
+        }
+    }
+    if (outCenterY) *outCenterY = centerY;
+    if (outSpread) *outSpread = hiY - loY;
+    return true;
+}
+
+static bool IsSmokePortPointClear(const float pos[3], float bldClearRadius, float netClearRadius)
+{
+    if (SmokeProbe_FindNewestBuildingNear(pos, bldClearRadius, nullptr, nullptr)) return false;
+    static const int kBlockedCats[9] = {
+        ROAD_SYNC_CATEGORY_ROAD,
+        ROAD_SYNC_CATEGORY_PEDESTRIAN,
+        ROAD_SYNC_CATEGORY_RAIL,
+        ROAD_SYNC_CATEGORY_SECOND_ROAD,
+        ROAD_SYNC_CATEGORY_PIPE,
+        ROAD_SYNC_CATEGORY_CONVEYOR,
+        ROAD_SYNC_CATEGORY_FACTORYCONN,
+        ROAD_SYNC_CATEGORY_POWER_HIGH,
+        ROAD_SYNC_CATEGORY_WATERPIPE,
+    };
+    RoadSyncRoadLink dummy = {};
+    for (int cat : kBlockedCats) {
+        if (RoadSync_FindSmokeSegmentNearPos(cat, pos, netClearRadius, &dummy, nullptr, nullptr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct SmokePortPairResolvedSite {
+    float posA[3];
+    float posB[3];
+    float roadA[3];
+    float roadB[3];
+    float roadMid[3];
+    float worstSpread;
+};
+
+static bool EvaluatePortPairRoad(int owner, const SmokePortPairSpec& spec,
+                                 const SmokePortFlatnessLimits& lim, float bx, float bz, float yB,
+                                 SmokePortPairResolvedSite* out, float* outRoadSpread)
+{
+    const float rx = bx + spec.roadOffX;
+    const float rz[3] = {
+        bz + spec.roadOffZ0,
+        bz + 0.5f * (spec.roadOffZ0 + spec.roadOffZ1),
+        bz + spec.roadOffZ1,
+    };
+    float ry[3] = {};
+    float worst = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        float spread = 0.0f;
+        if (!MeasureOwnedFootprintSpread(owner, rx, rz[k], 8.0f, lim.minY, &ry[k], &spread)) return false;
+        const float diff = fabsf(ry[k] - yB);
+        if (spread > lim.maxSpread || diff > lim.maxDiff) return false;
+        const float pt[3] = { rx, ry[k], rz[k] };
+        if (!IsSmokePortPointClear(pt, 28.0f, 22.0f)) return false;
+        if (spread > worst) worst = spread;
+        const float dy = 0.5f * diff;
+        if (dy > worst) worst = dy;
+    }
+    out->roadA[0] = rx;   out->roadA[1] = ry[0];   out->roadA[2] = rz[0];
+    out->roadMid[0] = rx; out->roadMid[1] = ry[1]; out->roadMid[2] = rz[1];
+    out->roadB[0] = rx;   out->roadB[1] = ry[2];   out->roadB[2] = rz[2];
+    *outRoadSpread = worst;
+    return true;
+}
+
+static bool EvaluatePortPairCandidate(int owner, const SmokePortPairSpec& spec, bool needAdjRoad,
+                                      const SmokePortFlatnessLimits& lim,
+                                      float bx, float bz, SmokePortPairResolvedSite* out)
+{
+    float yA = 0.0f, spreadA = 0.0f;
+    float yB = 0.0f, spreadB = 0.0f;
+    if (!MeasureOwnedFootprintSpread(owner, bx + spec.dxA, bz + spec.dzA, 18.0f, lim.minY, &yA, &spreadA) ||
+        !MeasureOwnedFootprintSpread(owner, bx + spec.dxB, bz + spec.dzB, 18.0f, lim.minY, &yB, &spreadB)) {
+        return false;
+    }
+    const float abDiff = fabsf(yA - yB);
+    if (spreadA > lim.maxSpread || spreadB > lim.maxSpread || abDiff > lim.maxDiff) return false;
+
+    out->posA[0] = bx + spec.dxA; out->posA[1] = yA; out->posA[2] = bz + spec.dzA;
+    out->posB[0] = bx + spec.dxB; out->posB[1] = yB; out->posB[2] = bz + spec.dzB;
+    if (!IsSmokePortPointClear(out->posA, 38.0f, 26.0f) ||
+        !IsSmokePortPointClear(out->posB, 38.0f, 26.0f)) {
+        return false;
+    }
+
+    float roadSpread = 0.0f;
+    if (needAdjRoad && !EvaluatePortPairRoad(owner, spec, lim, bx, bz, yB, out, &roadSpread)) {
+        return false;
+    }
+
+    float worst = (spreadA > spreadB) ? spreadA : spreadB;
+    if (0.5f * abDiff > worst) worst = 0.5f * abDiff;
+    if (roadSpread > worst) worst = roadSpread;
+    out->worstSpread = worst;
+    return true;
+}
+
+struct SmokePortSearchContext {
+    int owner;
+    SmokePortPairSpec spec;
+    bool needAdjRoad;
+    SmokePortFlatnessLimits lim;
+    SmokePortPairResolvedSite best;
+    bool haveBest;
+};
+
+static bool ConsiderPortPairCenter(SmokePortSearchContext* ctx, float bx, float bz)
+{
+    SmokePortPairResolvedSite cur = {};
+    if (!EvaluatePortPairCandidate(ctx->owner, ctx->spec, ctx->needAdjRoad, ctx->lim, bx, bz, &cur)) {
+        return false;
+    }
+    if (!ctx->haveBest || cur.worstSpread < ctx->best.worstSpread) {
+        ctx->best = cur;
+        ctx->haveBest = true;
+    }
+    return ctx->haveBest && (ctx->best.worstSpread <= 0.05f);
+}
+
+static void RunSmokePortPairPass(SmokePortSearchContext* ctx)
+{
+    static const float kClearances[2] = { 48.0f, 38.0f };
+    for (float clearance : kClearances) {
+        float cands[24][3] = {};
+        const int n = SmokeProbe_FindClearBuildSites(ctx->owner, false, clearance, cands, nullptr, 24);
+        for (int i = 0; i < n; ++i) {
+            if (ConsiderPortPairCenter(ctx, cands[i][0], cands[i][2])) return;
+        }
+    }
+
+    const bool diag = TwoStates_IsActive() && (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+    const float nx = diag ? 0.70710678f : 1.0f;
+    const float nz = diag ? -0.70710678f : 0.0f;
+    const float tx = diag ? 0.70710678f : 0.0f;
+    const float tz = diag ? 0.70710678f : 1.0f;
+    const float sign = (ctx->owner == 1) ? -1.0f : 1.0f;
+    static const float kTDists[17] = {
+        0.0f, 200.0f, -200.0f, 400.0f, -400.0f, 650.0f, -650.0f, 950.0f, -950.0f,
+        1300.0f, -1300.0f, 1700.0f, -1700.0f, 2150.0f, -2150.0f, 2600.0f, -2600.0f
+    };
+    for (int step = 0; step < 16; ++step) {
+        const float signedNd = sign * (650.0f + 160.0f * static_cast<float>(step));
+        for (float td : kTDists) {
+            const float bx = signedNd * nx + td * tx;
+            const float bz = signedNd * nz + td * tz;
+            if (ConsiderPortPairCenter(ctx, bx, bz)) return;
+        }
+    }
+}
+
+static bool FindSmokePortPairSite(int owner, const SmokePortPairSpec& spec, bool needAdjRoad,
+                                  float outA[3], float outB[3],
+                                  float outRoadA[3], float outRoadB[3], float outRoadMid[3])
+{
+    static const SmokePortFlatnessLimits kPasses[2] = {
+        { 2.6f, 0.65f, 0.90f },
+        { 2.5f, 1.25f, 1.60f },
+    };
+    SmokePortSearchContext ctx = {};
+    ctx.owner = owner;
+    ctx.spec = spec;
+    ctx.needAdjRoad = needAdjRoad;
+    ctx.best.worstSpread = 1e9f;
+
+    int pass = 0;
+    for (; pass < 2; ++pass) {
+        ctx.lim = kPasses[pass];
+        RunSmokePortPairPass(&ctx);
+        if (ctx.haveBest) break;
+    }
+    if (!ctx.haveBest) return false;
+
+    const SmokePortPairResolvedSite& best = ctx.best;
+    DiagLog_Printf("SMOKE", "[SMOKE_PORTSITE] owner=%d needRoad=%d A=(%.1f,%.2f,%.1f) B=(%.1f,%.2f,%.1f) spread=%.3f pass=%d",
+                   owner, needAdjRoad ? 1 : 0,
+                   best.posA[0], best.posA[1], best.posA[2],
+                   best.posB[0], best.posB[1], best.posB[2],
+                   static_cast<double>(best.worstSpread), pass);
+
+    memcpy(outA, best.posA, sizeof(best.posA));
+    memcpy(outB, best.posB, sizeof(best.posB));
+    if (needAdjRoad) {
+        if (outRoadA) memcpy(outRoadA, best.roadA, sizeof(best.roadA));
+        if (outRoadB) memcpy(outRoadB, best.roadB, sizeof(best.roadB));
+        if (outRoadMid) memcpy(outRoadMid, best.roadMid, sizeof(best.roadMid));
+    }
+    return true;
+}
+
+static void CleanupAutoConnPortScenario(int netCat, bool gotA, const float posA[3], int catA,
+                                        bool gotB, const float posB[3], int catB)
+{
+    if (gotB) SubmitDemolishBuilding(posB, catB, true);
+    if (gotA) SubmitDemolishBuilding(posA, catA, true);
+    const float mid[3] = {
+        0.5f * (posA[0] + posB[0]),
+        0.5f * (posA[1] + posB[1]),
+        0.5f * (posA[2] + posB[2])
+    };
+    RoadSyncRoadLink netLink = {};
+    if (RoadSync_FindSmokeSegmentNearPos(netCat, mid, 36.0f, &netLink, nullptr, nullptr)) {
+        (void)SubmitDemolishSegment(netCat, netLink, false);
+    }
+    RoadSyncRoadLink strayRoad = {};
+    if (gotB && RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, posB, 28.0f, &strayRoad, nullptr, nullptr)) {
+        (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, strayRoad, false);
+    }
+}
+
+void SmokeWorld_TickAutoConnPortToPort(SmokeWorldScenarios* s, bool isHost,
+                                       unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !s_worldExeBase || startTick == 0ULL || s_adv.autoConnPhase >= 4) return;
+    const char* role = isHost ? "HOST" : "CLIENT";
+
+    if (s_adv.autoConnPhase == 0) {
+        if (tick < startTick) return;
+        SmokePortPairSpec spec = {};
+        const bool haveSpec = SelectSmokePortPairSpec(&spec, s_adv.autoConnType);
+        const bool haveSite = haveSpec && FindSmokePortPairSite(1, spec, false, s_adv.autoConnPosA, s_adv.autoConnPosB,
+                                                                nullptr, nullptr, nullptr);
+        if (!haveSpec || !haveSite) {
+            s_adv.autoConnPhase = 4;
+            LogWorldAct(s->generation, tick, "BLD_AUTOCONN_PORT_TO_PORT", role, "FAILED", "no_port_type_or_site");
+            return;
+        }
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s_adv.autoConnNetCat = spec.netCategory;
+        s_adv.autoConnBld0 = sum.buildings + sum.constructions;
+        s_adv.autoConnSeg0 = SmokeProbe_ReadNetCategoryCount(spec.netCategory);
+        if (isHost) {
+            // Place Building A with NO_AUTOCONN so A never lays a 150m access road across B's footprint.
+            SubmitPlaceBuilding(s_adv.autoConnType, s_adv.autoConnPosA, true, BUILD_PLACE_PICK_NO_AUTOCONN, 0);
+        }
+        s_adv.autoConnWaitTick = tick + (isHost ? 16ULL : 20ULL);
+        s_adv.autoConnPhase = 1;
+        LogWorldAct(s->generation, tick, "BLD_AUTOCONN_PORT_TO_PORT", role, "SUBMITTED", s_adv.autoConnType);
+        return;
+    }
+
+    if (s_adv.autoConnPhase == 1) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        const int bldNow = sum.buildings + sum.constructions;
+        s_adv.autoConnGotA = SmokeProbe_FindNewestBuildingNear(s_adv.autoConnPosA, 24.0f,
+                                                               s_adv.autoConnOutA, &s_adv.autoConnCatA);
+        if (!s_adv.autoConnGotA) {
+            if (tick >= s_adv.autoConnWaitTick) {
+                s_adv.autoConnPhase = 4;
+                LogWorldAct(s->generation, tick, "BLD_AUTOCONN_PORT_TO_PORT", role, "FAILED", "bldA_place_timeout");
+            }
+            return;
+        }
+        s_adv.autoConnBldAfterA = bldNow;
+        s_adv.autoConnSegAfterA = SmokeProbe_ReadNetCategoryCount(s_adv.autoConnNetCat);
+        if (isHost) {
+            // Place Building B WITHOUT Ctrl (pickModes = 0) -> must auto-connect port-to-port with Building A!
+            SubmitPlaceBuilding(s_adv.autoConnType, s_adv.autoConnPosB, true, 0, 0);
+        }
+        s_adv.autoConnWaitTick = tick + (isHost ? 16ULL : 20ULL);
+        s_adv.autoConnPhase = 2;
+        return;
+    }
+
+    if (s_adv.autoConnPhase == 2) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        const int bldNow = sum.buildings + sum.constructions;
+        const bool gotB = SmokeProbe_FindNewestBuildingNear(s_adv.autoConnPosB, 24.0f,
+                                                            s_adv.autoConnOutB, &s_adv.autoConnCatB);
+        const int segNow = SmokeProbe_ReadNetCategoryCount(s_adv.autoConnNetCat);
+        if ((!gotB || segNow <= s_adv.autoConnSegAfterA) && tick < s_adv.autoConnWaitTick) {
+            return;
+        }
+        const int segDelta = segNow - s_adv.autoConnSegAfterA;
+        const bool ok = s_adv.autoConnGotA && gotB && (segDelta >= 1);
+
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_AUTOCONN] role=%s type=%s netCat=%d blds=%d->%d->%d segs=%d->%d->%d delta=%+d ok=%d",
+                       role, s_adv.autoConnType, s_adv.autoConnNetCat,
+                       s_adv.autoConnBld0, s_adv.autoConnBldAfterA, bldNow,
+                       s_adv.autoConnSeg0, s_adv.autoConnSegAfterA, segNow,
+                       segDelta, ok ? 1 : 0);
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "type=%s,netCat=%d,blds=%d->%d->%d,segs=%d->%d->%d",
+                    s_adv.autoConnType, s_adv.autoConnNetCat,
+                    s_adv.autoConnBld0, s_adv.autoConnBldAfterA, bldNow,
+                    s_adv.autoConnSeg0, s_adv.autoConnSegAfterA, segNow);
+        LogWorldAct(s->generation, tick, "BLD_AUTOCONN_PORT_TO_PORT", role, ok ? "VERIFIED" : "FAILED", det);
+        if (isHost) {
+            // Keep A, B, and the auto-connected segment alive through POST_AUTOCONN parity (startTick + 16)!
+            s_adv.autoConnGotB = gotB;
+            s_adv.autoConnCleanupTick = startTick + 20ULL;
+            s_adv.autoConnPhase = 3;
+        } else {
+            s_adv.autoConnPhase = 4;
+        }
+        return;
+    }
+
+    if (s_adv.autoConnPhase == 3 && isHost && tick >= s_adv.autoConnCleanupTick) {
+        CleanupAutoConnPortScenario(s_adv.autoConnNetCat, s_adv.autoConnGotA, s_adv.autoConnOutA, s_adv.autoConnCatA,
+                                    s_adv.autoConnGotB, s_adv.autoConnOutB, s_adv.autoConnCatB);
+        s_adv.autoConnPhase = 4;
+    }
+}
+
+static bool IsPrimarySmokeClientInstance()
+{
+    char buf[16] = {};
+    const DWORD n = GetEnvironmentVariableA("REPUBLICMP_CLIENT_IDX", buf, sizeof(buf));
+    return (n == 0 || n >= sizeof(buf) || strcmp(buf, "1") == 0);
+}
+
+void SmokeWorld_TickCtrlSuppressAutoConn(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                         unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !s_worldExeBase || startTick == 0ULL || s_adv.ctrlSupPhase >= 4) return;
+    const bool isSubmitter = !isHost && IsPrimarySmokeClientInstance();
+    const char* role = isHost ? "HOST" : "CLIENT";
+
+    const int owner = twoStates ? 2 : 1;
+    if (s_adv.ctrlSupPhase == 0) {
+        if (tick < startTick) return;
+        SmokePortPairSpec spec = {};
+        const bool haveSpec = SelectSmokePortPairSpec(&spec, s_adv.ctrlSupType);
+        const bool haveSite = haveSpec && FindSmokePortPairSite(owner, spec, true,
+                                                                s_adv.ctrlSupPosA, s_adv.ctrlSupPosB,
+                                                                s_adv.ctrlSupRoadA, s_adv.ctrlSupRoadB,
+                                                                s_adv.ctrlSupRoadMid);
+        if (!haveSpec || !haveSite) {
+            s_adv.ctrlSupPhase = 4;
+            LogWorldAct(s->generation, tick, "BLD_CTRL_SUPPRESS_AUTOCONN", role, "FAILED", "no_ctrl_type_or_site");
+            return;
+        }
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        s_adv.ctrlSupNetCat = spec.netCategory;
+        s_adv.ctrlSupBld0 = sum.buildings + sum.constructions;
+        s_adv.ctrlSupRoadBeforePrep = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        if (isSubmitter) {
+            SubmitPlaceBuilding(s_adv.ctrlSupType, s_adv.ctrlSupPosA, true, BUILD_PLACE_PICK_NO_AUTOCONN, 0);
+            SubmitStraightSegment(ROAD_SYNC_CATEGORY_ROAD, s_adv.ctrlSupRoadA, s_adv.ctrlSupRoadB, 0, 0, nullptr);
+        }
+        s_adv.ctrlSupWaitTick = tick + (isSubmitter ? 16ULL : 20ULL);
+        s_adv.ctrlSupPhase = 1;
+        LogWorldAct(s->generation, tick, "BLD_CTRL_SUPPRESS_AUTOCONN", role, "SUBMITTED", s_adv.ctrlSupType);
+        return;
+    }
+
+    if (s_adv.ctrlSupPhase == 1) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        const int bldNow = sum.buildings + sum.constructions;
+        const int roadsNow = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+        RoadSyncRoadLink roadLink = {};
+        s_adv.ctrlSupGotA = SmokeProbe_FindNewestBuildingNear(s_adv.ctrlSupPosA, 24.0f,
+                                                              s_adv.ctrlSupOutA, &s_adv.ctrlSupCatA);
+        const bool gotRoad = RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s_adv.ctrlSupRoadMid,
+                                                              18.0f, &roadLink, nullptr, nullptr);
+        if (!s_adv.ctrlSupGotA || !gotRoad) {
+            if (tick >= s_adv.ctrlSupWaitTick) {
+                if (isSubmitter) {
+                    if (s_adv.ctrlSupGotA) SubmitDemolishBuilding(s_adv.ctrlSupOutA, s_adv.ctrlSupCatA, true);
+                    if (gotRoad) (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, roadLink, false);
+                }
+                s_adv.ctrlSupPhase = 4;
+                LogWorldAct(s->generation, tick, "BLD_CTRL_SUPPRESS_AUTOCONN", role, "FAILED", "prep_bldA_or_road_timeout");
+            }
+            return;
+        }
+        s_adv.ctrlSupBldBeforeB = bldNow;
+        s_adv.ctrlSupRoadsBeforeB = roadsNow;
+        s_adv.ctrlSupPathsBeforeB = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN);
+        s_adv.ctrlSupPipesBeforeB = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PIPE);
+        s_adv.ctrlSupConvBeforeB = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_CONVEYOR);
+        s_adv.ctrlSupFcBeforeB = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_FACTORYCONN);
+        if (isSubmitter) {
+            s_adv.ctrlSupSubmitMs = GetTickCount64();
+            // Place Building B right next to BOTH Building A's port AND the adjacent road WITH Ctrl (0x04)!
+            SubmitPlaceBuilding(s_adv.ctrlSupType, s_adv.ctrlSupPosB, true, BUILD_PLACE_PICK_NO_AUTOCONN, 0);
+        }
+        s_adv.ctrlSupWaitTick = tick + (isSubmitter ? 16ULL : 20ULL);
+        s_adv.ctrlSupPhase = 2;
+        return;
+    }
+
+    if (s_adv.ctrlSupPhase == 2) {
+        s_adv.ctrlSupGotB = SmokeProbe_FindNewestBuildingNear(s_adv.ctrlSupPosB, 24.0f,
+                                                              s_adv.ctrlSupOutB, &s_adv.ctrlSupCatB);
+        if (!s_adv.ctrlSupGotB && tick < s_adv.ctrlSupWaitTick) return;
+        // Observers verify 1 tick after B lands, BEFORE submitter verifies & cleans up 3 ticks after B lands.
+        s_adv.ctrlSupWaitTick = tick + (isSubmitter ? 3ULL : 1ULL);
+        s_adv.ctrlSupPhase = 3;
+        return;
+    }
+
+    if (s_adv.ctrlSupPhase == 3 && tick >= s_adv.ctrlSupWaitTick) {
+        StateSummary sum = {};
+        (void)SmokeProbe_ReadSummary(&sum);
+        const int bldAfterB = sum.buildings + sum.constructions;
+        const int dRoad = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD) - s_adv.ctrlSupRoadsBeforeB;
+        const int dPath = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PEDESTRIAN) - s_adv.ctrlSupPathsBeforeB;
+        const int dPipe = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_PIPE) - s_adv.ctrlSupPipesBeforeB;
+        const int dConv = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_CONVEYOR) - s_adv.ctrlSupConvBeforeB;
+        const int dFc = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_FACTORYCONN) - s_adv.ctrlSupFcBeforeB;
+        const bool ok = s_adv.ctrlSupGotB &&
+                        (dRoad == 0) && (dPath == 0) && (dPipe == 0) && (dConv == 0) && (dFc == 0);
+
+        DiagLog_Printf("SMOKE",
+                       "[SMOKE_CTRL_NO_AUTOCONN] role=%s type=%s pickModes=0x%X blds=%d->%d "
+                       "dRoad=%d dPath=%d dPipe=%d dConv=%d dFc=%d ok=%d",
+                       role, s_adv.ctrlSupType, BUILD_PLACE_PICK_NO_AUTOCONN,
+                       s_adv.ctrlSupBldBeforeB, bldAfterB,
+                       dRoad, dPath, dPipe, dConv, dFc, ok ? 1 : 0);
+
+        if (isSubmitter) {
+            if (s_adv.ctrlSupGotB) SubmitDemolishBuilding(s_adv.ctrlSupOutB, s_adv.ctrlSupCatB, true);
+            if (s_adv.ctrlSupGotA) SubmitDemolishBuilding(s_adv.ctrlSupOutA, s_adv.ctrlSupCatA, true);
+            RoadSyncRoadLink roadLink = {};
+            if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s_adv.ctrlSupRoadMid, 18.0f, &roadLink, nullptr, nullptr)) {
+                (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, roadLink, false);
+            }
+            if (ok) {
+                SmokeProbe_EmitClientLatency("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT", s_adv.ctrlSupSubmitMs);
+            }
+        }
+        s_adv.ctrlSupPhase = 4;
+        char det[144] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE,
+                    "type=%s,blds=%d->%d,dRoad=%d,dPath=%d,dPipe=%d,dConv=%d,dFc=%d",
+                    s_adv.ctrlSupType, s_adv.ctrlSupBldBeforeB, bldAfterB,
+                    dRoad, dPath, dPipe, dConv, dFc);
+        LogWorldAct(s->generation, tick, "BLD_CTRL_SUPPRESS_AUTOCONN", role, ok ? "VERIFIED" : "FAILED", det);
     }
 }

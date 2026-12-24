@@ -33,10 +33,9 @@ static bool SubTest_DlcTokenExtractionAndMasks()
 
     TEST_CHECK(!SaveSync_ExtractDlcToken("media_soviet/vehicles/bus.ini", dlcTok, sizeof(dlcTok)));
     TEST_CHECK(!SaveSync_ExtractDlcToken("workshop/123456/truck.ini", dlcTok, sizeof(dlcTok)));
-    TEST_CHECK(SaveSync_ExtractDlcToken("media_soviet/cwc/vehicles/25d49/script.ini", dlcTok, sizeof(dlcTok)));
-    TEST_CHECK(strcmp(dlcTok, "dlc3") == 0);
-    TEST_CHECK(SaveSync_ExtractDlcToken("cwc\\buildings\\early_house.ini", dlcTok, sizeof(dlcTok)));
-    TEST_CHECK(strcmp(dlcTok, "dlc3") == 0);
+    TEST_CHECK(!SaveSync_ExtractDlcToken("media_soviet/cwc/vehicles/25d49/script.ini", dlcTok, sizeof(dlcTok)));
+    TEST_CHECK(!SaveSync_ExtractDlcToken("cwc\\buildings\\early_house.ini", dlcTok, sizeof(dlcTok)));
+    TEST_CHECK(!SaveSync_ExtractDlcToken("cwc/vehicles/ds_W120P.ini", dlcTok, sizeof(dlcTok)));
     TEST_CHECK(!SaveSync_ExtractDlcToken("CWC_BusStation3", dlcTok, sizeof(dlcTok)));
     TEST_CHECK(!SaveSync_ExtractDlcToken("media_soviet/workshop_wip/12345/CWC_BusStation3.ini", dlcTok, sizeof(dlcTok)));
     TEST_CHECK(!SaveSync_ExtractDlcToken(nullptr, dlcTok, sizeof(dlcTok)));
@@ -4769,4 +4768,789 @@ bool Test_LargeMapSoftSyncHealAndMode1DepotPurchase()
     if (!SubTest_V1827_Mode1DepotCoPurchaseOwnerAndSpawnRegistration()) return false;
 
     return true;
+}
+
+// ===========================================================================
+// Wave-2 v1.8.37 Unit & Mutant-Killing Suite (Fixes A1, A2, C1, C2, D1..D5)
+// ===========================================================================
+
+extern long DiagLog_InvokeVehForTest(EXCEPTION_POINTERS* ep);
+extern void DiagLog_ResetCrashHandlersForTest(void);
+
+namespace {
+
+static void* MockV1837_GameAlloc(size_t count, size_t stride)
+{
+    return calloc(count ? count : 1u, stride ? stride : 1u);
+}
+
+static void MockV1837_GameFree(void* p, size_t, size_t)
+{
+    free(p);
+}
+
+static int g_v1837PreviewRelCalls = 0;
+static __int64 g_v1837PreviewRelLastMgr = 0;
+static uintptr_t g_v1837PreviewRelAddrs[4] = {};
+
+static void __fastcall MockV1837_PreviewRouteRelease(__int64 roadMgr, void* previewRoute)
+{
+    if (g_v1837PreviewRelCalls < 4) {
+        g_v1837PreviewRelAddrs[g_v1837PreviewRelCalls] = reinterpret_cast<uintptr_t>(previewRoute);
+    }
+    g_v1837PreviewRelLastMgr = roadMgr;
+    ++g_v1837PreviewRelCalls;
+}
+
+static int g_v1837AutoConnClearCalls = 0;
+static void __fastcall MockV1837_AutoConnVecClear(void* vecHdr)
+{
+    ++g_v1837AutoConnClearCalls;
+    auto* hdr = static_cast<uintptr_t*>(vecHdr);
+    hdr[1] = hdr[0];
+}
+
+static __int64 g_v1837ColASeenShortBeg = 0;
+static __int64 g_v1837ColASeenShortEnd = 0;
+static bool MockV1837_OrigCollisionA(__int64 network, __int64, __int64, unsigned char, unsigned char)
+{
+    g_v1837ColASeenShortBeg = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_BEGIN_OFFSET);
+    g_v1837ColASeenShortEnd = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_END_OFFSET);
+    return g_v1837ColASeenShortEnd > g_v1837ColASeenShortBeg;
+}
+
+static __int64 g_v1837ColPwrSeenShortBeg = -1;
+static __int64 g_v1837ColPwrSeenShortEnd = -1;
+static unsigned char g_v1837ColPwrSeenUseView = 0xFFu;
+static bool MockV1837_OrigCollisionPower(__int64 network, __int64, float, float, unsigned char useViewList)
+{
+    g_v1837ColPwrSeenShortBeg = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_BEGIN_OFFSET);
+    g_v1837ColPwrSeenShortEnd = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_END_OFFSET);
+    g_v1837ColPwrSeenUseView = useViewList;
+    return true;
+}
+
+static bool g_v1837SawP2PShutBeforeOrig = false;
+static bool g_v1837SawUgcShutBeforeOrig = false;
+static int g_v1837OrigSteamShutdownCalls = 0;
+static void __cdecl MockV1837_OrigSteamApiShutdown(void)
+{
+    ++g_v1837OrigSteamShutdownCalls;
+    g_v1837SawP2PShutBeforeOrig = SteamP2P_IsSteamApiShutDown();
+    g_v1837SawUgcShutBeforeOrig = ModSync_IsSteamApiShutDownForTest();
+}
+
+static int g_v1837OrigCityReassignCalls = 0;
+static float g_v1837OrigCityReassignSeenPos[3] = {};
+static void __fastcall MockV1837_OrigCityReassign(void*, float* pos)
+{
+    ++g_v1837OrigCityReassignCalls;
+    if (pos) {
+        g_v1837OrigCityReassignSeenPos[0] = pos[0];
+        g_v1837OrigCityReassignSeenPos[1] = pos[1];
+        g_v1837OrigCityReassignSeenPos[2] = pos[2];
+    }
+}
+
+static bool MockV1837_CanBuildWestOnly(float x, float, int owner)
+{
+    return (owner == 1) ? (x <= 50.0f) : (owner == 2 ? (x >= -50.0f) : true);
+}
+
+struct V1837UniversalMockState {
+    int calls;
+    bool slowRotatePerCall[4];
+    int setSlopeErrorOnCall1;
+};
+static V1837UniversalMockState g_v1837UnivMock = {};
+
+static bool MockV1837_C3dGetButtonDown(void*, const char*)
+{
+    return false;
+}
+
+static bool (*g_v1837HookedButtonDown)(void*, char*) = nullptr;
+
+static int MockV1837_PatchIatCaptureButtonDown(void*, const char*, const char* sym,
+                                               void* detour, void** origOut, const char*)
+{
+    if (sym && strstr(sym, "CommonInterfaceGetButtonDown") != nullptr) {
+        g_v1837HookedButtonDown = reinterpret_cast<bool (*)(void*, char*)>(detour);
+        if (origOut) *origOut = reinterpret_cast<void*>(&MockV1837_C3dGetButtonDown);
+        return 1;
+    }
+    return 0;
+}
+
+static void MockV1837_Universal(__int64 thisPtr, char*, char, char, unsigned __int64, unsigned int, char, char)
+{
+    const int idx = g_v1837UnivMock.calls++;
+    if (idx >= 0 && idx < 4) {
+        g_v1837UnivMock.slowRotatePerCall[idx] = g_v1837HookedButtonDown
+            ? g_v1837HookedButtonDown(g_mockExeBuffer + HUD_MOUSE_STATE_RVA,
+                                      const_cast<char*>(INPUT_BIND_BUILDING_SLOW_ROTATE))
+            : false;
+    }
+    if (idx == 0 && g_v1837UnivMock.setSlopeErrorOnCall1 != 0) {
+        *reinterpret_cast<int*>(thisPtr + 0x11AB0u) = g_v1837UnivMock.setSlopeErrorOnCall1;
+    }
+}
+
+static bool SubTest_V1837_A1_CtrlSuppressionAndPickModes()
+{
+    ResetMockWorldMemory();
+    TEST_CHECK(REPUBLICMP_PROTOCOL == 77);
+    TEST_CHECK(BUILD_PLACE_PICK_MODE_A == 0x01);
+    TEST_CHECK(BUILD_PLACE_PICK_MODE_B == 0x02);
+    TEST_CHECK(BUILD_PLACE_PICK_NO_AUTOCONN == 0x04);
+    TEST_CHECK(strcmp(INPUT_BIND_BUILDING_SLOW_ROTATE, "BUILDING_SLOW_ROTATE") == 0);
+
+    // 1. Neutral slow-rotate returns true ONLY for "BUILDING_SLOW_ROTATE" when active
+    TEST_CHECK(InputBlock_TestButtonDownInNeutral("BUILDING_SLOW_ROTATE", true));
+    TEST_CHECK(!InputBlock_TestButtonDownInNeutral("BUILDING_SLOW_ROTATE", false));
+    TEST_CHECK(!InputBlock_TestButtonDownInNeutral("CAMERA_MOVE_FORWARD", true));
+    TEST_CHECK(!InputBlock_TestButtonDownInNeutral("BUILDING_MIRROR", true));
+    TEST_CHECK(!InputBlock_TestButtonDownInNeutral("", true));
+    TEST_CHECK(!InputBlock_TestButtonDownInNeutral(nullptr, true));
+
+    // Nested Begin/EndNeutralSlowRotate balance
+    InputBlock_BeginNeutralSlowRotate(true);
+    InputBlock_EndNeutralSlowRotate(true);
+    TEST_CHECK(!InputBlock_TestButtonDownInNeutral("BUILDING_SLOW_ROTATE", false));
+
+    // 2. BuildSync_TestPlacementReplayContextNormalizeEx: verify in-replay HOVER_PORT_* zeroing & pickModes
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *reinterpret_cast<__int64*>(g_mockExeBuffer + HOVER_PORT_BUILDING_RVA) = 0x112233445566LL;
+    *reinterpret_cast<int*>(g_mockExeBuffer + HOVER_PORT_INDEX_RVA) = 7;
+    world[WORLD_PICK_MODE_A_OFFSET] = 0u;
+    world[WORLD_PICK_MODE_B_OFFSET] = 1u;
+
+    BuildSyncMsg msg = {};
+    msg.kind = BUILD_SYNC_KIND_PLACE;
+    strncpy_s(msg.typeName, "pipe_pumping_station", _TRUNCATE);
+    msg.cursorX = 100.0f;
+    msg.cursorY = 12.0f;
+    msg.cursorZ = 200.0f;
+    msg.pickModes = BUILD_PLACE_PICK_MODE_A | BUILD_PLACE_PICK_NO_AUTOCONN; // 0x05
+    int duringCampaign = 0;
+    unsigned char duringMirror = 0;
+    long long duringSnap = -1;
+    __int64 duringHoverBld = -1;
+    int duringHoverIdx = -1;
+    unsigned char duringPickA = 0u, duringPickB = 1u;
+    BuildSync_TestPlacementReplayContextNormalizeEx(
+        reinterpret_cast<uintptr_t>(g_mockExeBuffer), reinterpret_cast<__int64>(world),
+        msg, "pipe_pumping_station", &duringCampaign, &duringMirror, &duringSnap,
+        &duringHoverBld, &duringHoverIdx, &duringPickA, &duringPickB);
+
+    TEST_CHECK(duringHoverBld == 0 && duringHoverIdx == 0);
+    TEST_CHECK(duringPickA == 1u && duringPickB == 0u);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(g_mockExeBuffer + HOVER_PORT_BUILDING_RVA) == 0x112233445566LL);
+    TEST_CHECK(*reinterpret_cast<const int*>(g_mockExeBuffer + HOVER_PORT_INDEX_RVA) == 7);
+    TEST_CHECK(world[WORLD_PICK_MODE_A_OFFSET] == 0u && world[WORLD_PICK_MODE_B_OFFSET] == 1u);
+
+    // 3. BuildSync_ApplyPlacementCommand live H_ButtonDown IAT hook check:
+    //    - pickModes=0x04 -> primary & fallback calls see BUILDING_SLOW_ROTATE == true
+    //    - pickModes=0x00 -> primary call sees false, fallback retries (0,1 & 1,1 on slope err 10) switch to true,
+    //      and depth returns cleanly to false afterward!
+    g_v1837HookedButtonDown = nullptr;
+    TsmHost iatHost = g_mockHost;
+    iatHost.patchIat = &MockV1837_PatchIatCaptureButtonDown;
+    InputBlock_Bind(&iatHost);
+    (void)InstallInputBlockHooks();
+    InputBlock_Bind(&g_mockHost);
+    TEST_CHECK(g_v1837HookedButtonDown != nullptr);
+
+    BuildSync_Bind(&g_mockHost);
+    RoadSync_Bind(&g_mockHost);
+    const UniversalFn prevUniversal = g_origUniversal;
+    g_origUniversal = &MockV1837_Universal;
+
+    g_v1837UnivMock = {};
+    (void)BuildSync_ApplyPlacementCommand(msg); // msg.pickModes == 0x05 (has NO_AUTOCONN)
+    TEST_CHECK(g_v1837UnivMock.calls >= 2);
+    TEST_CHECK(g_v1837UnivMock.slowRotatePerCall[0]);
+    TEST_CHECK(g_v1837UnivMock.slowRotatePerCall[1]);
+
+    BuildSyncMsg msgNoCtrl = msg;
+    msgNoCtrl.pickModes = 0;
+    g_v1837UnivMock = {};
+    g_v1837UnivMock.setSlopeErrorOnCall1 = 10; // trigger both fallback #1 and slope fallback #2
+    (void)BuildSync_ApplyPlacementCommand(msgNoCtrl);
+    g_origUniversal = prevUniversal;
+
+    TEST_CHECK(g_v1837UnivMock.calls == 3);
+    TEST_CHECK(!g_v1837UnivMock.slowRotatePerCall[0]);
+    TEST_CHECK(g_v1837UnivMock.slowRotatePerCall[1]);
+    TEST_CHECK(g_v1837UnivMock.slowRotatePerCall[2]);
+    TEST_CHECK(!g_v1837HookedButtonDown(g_mockExeBuffer + HUD_MOUSE_STATE_RVA,
+                                        const_cast<char*>(INPUT_BIND_BUILDING_SLOW_ROTATE)));
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1837_A2_D2_PlacementScopeEdgesCollisionAndGhostCleanup()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    RoadSync_ClearPlannedSegments();
+    TEST_CHECK_NEAR(PLACE_SCOPE_MARGIN, 400.0f, 1e-5f);
+
+    // 1. Placement building filtering: canonical order, +-400m AABB (250-350m included, 450m excluded),
+    //    demolition site (+0xEA8 != 0) excluded, and Two-States border predicate respected.
+    std::vector<std::vector<BYTE>> blds(6, std::vector<BYTE>(BUILDING_STRUCT_BYTES, 0u));
+    auto setBld = [&](size_t idx, float x, float z, uint8_t demol) {
+        *reinterpret_cast<float*>(blds[idx].data() + OBJ_POS_OFFSET + 0u) = x;
+        *reinterpret_cast<float*>(blds[idx].data() + OBJ_POS_OFFSET + 8u) = z;
+        blds[idx][BLD_IS_DEMOLITION_SITE_OFFSET] = demol;
+    };
+    setBld(0, -280.0f, 100.0f, 0u); // West, 280m (conveyor/pipe range) -> INCLUDED for owner 1 & 0
+    setBld(1,  -20.0f, 350.0f, 0u); // Shared border zone, 350m -> INCLUDED for owner 1, 2 & 0
+    setBld(2, -120.0f,  50.0f, 1u); // Demolition site -> EXCLUDED
+    setBld(3, -450.0f,   0.0f, 0u); // 450m > 400m margin -> EXCLUDED
+    setBld(4,  220.0f,  80.0f, 0u); // East territory -> INCLUDED in One-State (0), EXCLUDED for owner 1
+    setBld(5, -400.0f, -400.0f, 0u); // Exact 400m boundary -> INCLUDED
+
+    __int64 rawPtrs[6] = {};
+    for (size_t i = 0; i < 6; ++i) rawPtrs[i] = reinterpret_cast<__int64>(blds[i].data());
+
+    __int64 selOneState[6] = {};
+    const size_t nOne = ViewListScope_FilterPlacementBuildings(
+        rawPtrs, 6, -400.0f, -400.0f, 400.0f, 400.0f, 0, selOneState, 6, &MockV1837_CanBuildWestOnly);
+    TEST_CHECK(nOne == 4u);
+    TEST_CHECK(selOneState[0] == rawPtrs[0] && selOneState[1] == rawPtrs[1] &&
+               selOneState[2] == rawPtrs[4] && selOneState[3] == rawPtrs[5]);
+
+    __int64 selWest[6] = {};
+    const size_t nWest = ViewListScope_FilterPlacementBuildings(
+        rawPtrs, 6, -400.0f, -400.0f, 400.0f, 400.0f, 1, selWest, 6, &MockV1837_CanBuildWestOnly);
+    TEST_CHECK(nWest == 3u);
+    TEST_CHECK(selWest[0] == rawPtrs[0] && selWest[1] == rawPtrs[1] && selWest[2] == rawPtrs[5]);
+    TEST_CHECK(!ViewListScope_ShouldIncludePlacementBuilding(nullptr, -400.0f, -400.0f, 400.0f, 400.0f, 0));
+
+    // 3. ViewListScope_BeginPlacement swaps WORLD+0x11E78, WORLD+0x11BE8 (Two-States), and WORLD+0xFAC8 (airtaxi)
+    std::vector<BYTE> nodeA(32, 0), nodeB(32, 0), nodeC(32, 0);
+    *reinterpret_cast<float*>(nodeA.data() + 4) = 10.0f;
+    *reinterpret_cast<float*>(nodeB.data() + 4) = 50.0f;
+    *reinterpret_cast<float*>(nodeC.data() + 4) = 90.0f;
+    std::vector<BYTE> edgeLo(0x180, 0), edgeHi(0x180, 0);
+    *reinterpret_cast<BYTE**>(edgeLo.data() + 0x20) = nodeA.data();
+    *reinterpret_cast<BYTE**>(edgeLo.data() + 0x28) = nodeB.data();
+    *reinterpret_cast<BYTE**>(edgeHi.data() + 0x20) = nodeB.data();
+    *reinterpret_cast<BYTE**>(edgeHi.data() + 0x28) = nodeC.data();
+    __int64 peer2[2] = { reinterpret_cast<__int64>(edgeLo.data()), reinterpret_cast<__int64>(edgeHi.data()) };
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> mockRenderer(0x200, 0);
+    auto* cs = reinterpret_cast<CRITICAL_SECTION*>(mockRenderer.data() + 0x80);
+    InitializeCriticalSection(cs);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + 0x9E03A0u) = mockRenderer.data();
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A20u, reinterpret_cast<void*>(&MockV1837_GameAlloc));
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A90u, reinterpret_cast<void*>(&MockV1837_GameFree));
+
+    const double rub[2] = { 100000.0, 100000.0 };
+    const double usd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 50.0f, false, rub, usd);
+
+    std::vector<BYTE*> worldBlds = { blds[0].data(), blds[1].data(), blds[2].data(), blds[3].data(), blds[4].data(), blds[5].data() };
+    std::vector<BYTE*> origVis = { blds[4].data() };
+    std::vector<BYTE*> origCab = { blds[0].data(), blds[4].data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, worldBlds);
+    WriteMockVectorHeader(world + WORLD_VISIBLE_BLDS_OFFSET, origVis);
+    WriteMockVectorHeader(world + WORLD_CABLEWAY_BLDS_OFFSET, origCab);
+
+    std::vector<BYTE> airtaxiMgr(0xC00, 0);
+    std::vector<BYTE*> airtaxiWhole = { edgeLo.data() };
+    std::vector<BYTE*> origAir = { edgeLo.data() };
+    WriteMockVectorHeader(airtaxiMgr.data() + 0x2B0u, airtaxiWhole);
+    WriteMockVectorHeader(airtaxiMgr.data() + 0xAA0u, origAir);
+    *reinterpret_cast<BYTE**>(world + WORLD_AIRTAXI_MGR_OFFSET) = airtaxiMgr.data();
+
+    TEST_CHECK(ViewListScope_BeginPlacement(-400.0f, -400.0f, 400.0f, 400.0f, 1));
+    const uintptr_t visBeg = *reinterpret_cast<const uintptr_t*>(world + WORLD_VISIBLE_BLDS_OFFSET);
+    const uintptr_t visEnd = *reinterpret_cast<const uintptr_t*>(world + WORLD_VISIBLE_BLDS_OFFSET + 8u);
+    const uintptr_t cabBeg = *reinterpret_cast<const uintptr_t*>(world + WORLD_CABLEWAY_BLDS_OFFSET);
+    const uintptr_t cabEnd = *reinterpret_cast<const uintptr_t*>(world + WORLD_CABLEWAY_BLDS_OFFSET + 8u);
+    const uintptr_t airBeg = *reinterpret_cast<const uintptr_t*>(airtaxiMgr.data() + 0xAA0u);
+    const uintptr_t airEnd = *reinterpret_cast<const uintptr_t*>(airtaxiMgr.data() + 0xAA8u);
+    TEST_CHECK((visEnd - visBeg) == 3u * sizeof(uintptr_t));
+    TEST_CHECK((cabEnd - cabBeg) == 1u * sizeof(uintptr_t)); // East cableway blds[4] filtered out!
+    TEST_CHECK((airEnd - airBeg) == 1u * sizeof(uintptr_t));
+    TEST_CHECK(airBeg != reinterpret_cast<uintptr_t>(origAir.data()));
+    ViewListScope_End();
+    TEST_CHECK(*reinterpret_cast<BYTE***>(world + WORLD_VISIBLE_BLDS_OFFSET) == origVis.data());
+    TEST_CHECK(*reinterpret_cast<BYTE***>(world + WORLD_CABLEWAY_BLDS_OFFSET) == origCab.data());
+    TEST_CHECK(*reinterpret_cast<BYTE***>(airtaxiMgr.data() + 0xAA0u) == origAir.data());
+    DeleteCriticalSection(cs);
+
+    // 4. PlacementCollision hooks + Singleplayer session guard (#832 P1 #2):
+    PlacementCollision_Bind(&g_mockHost);
+    void* toolRet = g_mockExeBuffer + 0x2E617Eu;
+    void* nonToolRet = g_mockExeBuffer + 0x1000u;
+    TEST_CHECK(!PlacementCollision_ShouldSuppressShortlistExForTest(toolRet, false, false, false)); // Singleplayer preview: untouched!
+    TEST_CHECK(PlacementCollision_ShouldSuppressShortlistExForTest(toolRet, false, false, true));   // Co-op preview: normalized!
+    TEST_CHECK(PlacementCollision_ShouldSuppressShortlistExForTest(nonToolRet, true, false, false));
+    TEST_CHECK(PlacementCollision_ShouldSuppressShortlistExForTest(nonToolRet, false, true, false));
+    TEST_CHECK(!PlacementCollision_ShouldSuppressShortlistExForTest(nonToolRet, false, false, true));
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    Determinism_SetSessionRunningForTest(false);
+    TEST_CHECK(!PlacementCollision_IsSessionActiveForTest());
+    SaveSync_SetTestSessionState(SESSION_CLIENT_IN_GAME, true, "127.0.0.1:5556");
+    TEST_CHECK(PlacementCollision_IsSessionActiveForTest());
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    std::vector<BYTE> netMgr(0xC00, 0);
+    __int64 wholeSegs[2] = { peer2[0], peer2[1] };
+    __int64 shortSegs[1] = { peer2[0] };
+    *reinterpret_cast<__int64**>(netMgr.data() + 0x2B0u) = wholeSegs;
+    *reinterpret_cast<__int64**>(netMgr.data() + 0x2B8u) = wholeSegs + 2;
+    *reinterpret_cast<__int64**>(netMgr.data() + NET_SHORTLIST_BEGIN_OFFSET) = shortSegs;
+    *reinterpret_cast<__int64**>(netMgr.data() + NET_SHORTLIST_END_OFFSET) = shortSegs + 1;
+
+    TEST_CHECK(PlacementCollision_TestCollisionARedirect(reinterpret_cast<__int64>(netMgr.data()), &MockV1837_OrigCollisionA));
+    TEST_CHECK(g_v1837ColASeenShortBeg == reinterpret_cast<__int64>(wholeSegs));
+    TEST_CHECK(g_v1837ColASeenShortEnd == reinterpret_cast<__int64>(wholeSegs + 2));
+    TEST_CHECK(*reinterpret_cast<__int64**>(netMgr.data() + NET_SHORTLIST_BEGIN_OFFSET) == shortSegs);
+    TEST_CHECK(*reinterpret_cast<__int64**>(netMgr.data() + NET_SHORTLIST_END_OFFSET) == shortSegs + 1);
+
+    TEST_CHECK(PlacementCollision_TestCollisionPowerSuppress(reinterpret_cast<__int64>(netMgr.data()), &MockV1837_OrigCollisionPower));
+    TEST_CHECK(g_v1837ColPwrSeenShortBeg == g_v1837ColPwrSeenShortEnd);
+    TEST_CHECK(g_v1837ColPwrSeenUseView == 0u);
+    TEST_CHECK(*reinterpret_cast<__int64**>(netMgr.data() + NET_SHORTLIST_BEGIN_OFFSET) == shortSegs);
+
+    // 5. AutoConnCandidate ghost cleanup (0x9E1588 -> 0x568EF0 per entry + 0x46C270 clear)
+    g_v1837PreviewRelCalls = 0;
+    g_v1837AutoConnClearCalls = 0;
+    std::vector<BYTE> fakeRoadMgr(0x600, 0);
+    *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = fakeRoadMgr.data();
+    std::vector<BYTE> candPool(3u * AUTO_CONN_CANDIDATE_STRIDE, 0u);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + AUTO_CONN_CANDIDATES_VEC_RVA) = candPool.data();
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + AUTO_CONN_CANDIDATES_VEC_RVA + 8u) = candPool.data() + candPool.size();
+    WriteAbsJmp12(g_mockExeBuffer + PREVIEW_ROUTE_RELEASE_RVA, reinterpret_cast<void*>(&MockV1837_PreviewRouteRelease));
+    WriteAbsJmp12(g_mockExeBuffer + AUTO_CONN_VEC_CLEAR_RVA, reinterpret_cast<void*>(&MockV1837_AutoConnVecClear));
+
+    TEST_CHECK(BuildSync_ClearAutoConnCandidatesForTest(
+        reinterpret_cast<uintptr_t>(g_mockExeBuffer), reinterpret_cast<__int64>(world)) == 3);
+    TEST_CHECK(g_v1837PreviewRelCalls == 3 && g_v1837AutoConnClearCalls == 1);
+    TEST_CHECK(g_v1837PreviewRelLastMgr == reinterpret_cast<__int64>(fakeRoadMgr.data()));
+    TEST_CHECK(g_v1837PreviewRelAddrs[0] == reinterpret_cast<uintptr_t>(candPool.data() + AUTO_CONN_CAND_PREVIEW_OFF));
+    TEST_CHECK(g_v1837PreviewRelAddrs[2] == reinterpret_cast<uintptr_t>(candPool.data() + 2u * AUTO_CONN_CANDIDATE_STRIDE + AUTO_CONN_CAND_PREVIEW_OFF));
+    TEST_CHECK(*reinterpret_cast<BYTE**>(g_mockExeBuffer + AUTO_CONN_CANDIDATES_VEC_RVA + 8u) == candPool.data());
+
+    // 6. Planned auto-connected segment owner scope tags new planned (+0x140 != 0) edges in Two-States
+    std::vector<BYTE> westNode0(32, 0), westNode1(32, 0), newNode0(32, 0), newNode1(32, 0);
+    *reinterpret_cast<float*>(westNode0.data() + 4) = -120.0f;
+    *reinterpret_cast<float*>(westNode1.data() + 4) = -80.0f;
+    *reinterpret_cast<float*>(newNode0.data() + 4) = -220.0f;
+    *reinterpret_cast<float*>(newNode1.data() + 4) = -180.0f;
+    std::vector<BYTE> segExisting(0x200, 0), segNewPlanned(0x200, 0), segNewBuilt(0x200, 0);
+    segExisting[0x140] = 1u;
+    segNewPlanned[0x140] = 1u;
+    segNewBuilt[0x140] = 0u;
+    *reinterpret_cast<BYTE**>(segExisting.data() + 0x20) = westNode0.data();
+    *reinterpret_cast<BYTE**>(segExisting.data() + 0x28) = westNode1.data();
+    *reinterpret_cast<BYTE**>(segNewPlanned.data() + 0x20) = newNode0.data();
+    *reinterpret_cast<BYTE**>(segNewPlanned.data() + 0x28) = newNode1.data();
+    std::vector<BYTE*> mgrSegs = { segExisting.data() };
+    WriteMockVectorHeader(fakeRoadMgr.data() + 0x2B0u, mgrSegs);
+    RoadSync_BeginPlacementPlannedOwnerScope(2);
+    mgrSegs.push_back(segNewPlanned.data());
+    mgrSegs.push_back(segNewBuilt.data());
+    WriteMockVectorHeader(fakeRoadMgr.data() + 0x2B0u, mgrSegs);
+    TEST_CHECK(RoadSync_EndPlacementPlannedOwnerScope(2) == 1);
+    TEST_CHECK(RoadSync_GetPlannedSegmentOwner(reinterpret_cast<__int64>(segExisting.data())) == 1); // West territory fallback (not tagged as 2)
+    TEST_CHECK(RoadSync_GetPlannedSegmentOwner(reinterpret_cast<__int64>(segNewPlanned.data())) == 2); // Explicitly tagged as 2!
+    TEST_CHECK(RoadSync_GetPlannedSegmentOwner(reinterpret_cast<__int64>(segNewBuilt.data())) == 0);
+
+    RoadSync_ClearPlannedSegments();
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    TEST_CHECK(RoadSync_GetPlannedSegmentOwner(reinterpret_cast<__int64>(segExisting.data())) == 1);
+    TEST_CHECK(RoadSync_GetPlannedSegmentOwner(reinterpret_cast<__int64>(segNewPlanned.data())) == 1);
+
+    // 7. ViewListScope_SortEdgesCanonical produces identical ordering from reversed insertion orders
+    __int64 peer1[2] = { reinterpret_cast<__int64>(edgeHi.data()), reinterpret_cast<__int64>(edgeLo.data()) };
+    ViewListScope_SortEdgesCanonical(peer1, 2);
+    ViewListScope_SortEdgesCanonical(peer2, 2);
+    TEST_CHECK(peer1[0] == reinterpret_cast<__int64>(edgeLo.data()) && peer1[0] == peer2[0] && peer1[1] == peer2[1]);
+    return true;
+}
+
+static bool ZipBufferContainsFileName(const std::vector<unsigned char>& zipBytes, const char* fileName)
+{
+    const size_t n = strlen(fileName);
+    if (n == 0 || zipBytes.size() < n) return false;
+    return std::search(zipBytes.begin(), zipBytes.end(),
+                       reinterpret_cast<const unsigned char*>(fileName),
+                       reinterpret_cast<const unsigned char*>(fileName) + n) != zipBytes.end();
+}
+
+static bool SubTest_V1837_C1_SteamApiShutdownVtableGuardAndFreshLastCrash()
+{
+    // 1. Pre-SteamAPI_Shutdown IAT hook transitions SteamP2P and ModSync BEFORE orig SteamAPI_Shutdown runs
+    SteamP2P_SimulatePostSteamApiShutdownForTest(false);
+    ModSync_ResetSteamApiShutdownForTest();
+    g_v1837SawP2PShutBeforeOrig = false;
+    g_v1837SawUgcShutBeforeOrig = false;
+    g_v1837OrigSteamShutdownCalls = 0;
+
+    TEST_CHECK(!SteamP2P_IsSteamApiShutDown());
+    TEST_CHECK(!ModSync_IsSteamApiShutDownForTest());
+    ImGuiHook_InvokeSteamApiShutdownForTest(&MockV1837_OrigSteamApiShutdown);
+    TEST_CHECK(g_v1837OrigSteamShutdownCalls == 1);
+    TEST_CHECK(g_v1837SawP2PShutBeforeOrig && g_v1837SawUgcShutBeforeOrig);
+    TEST_CHECK(SteamP2P_IsSteamApiShutDown() && ModSync_IsSteamApiShutDownForTest());
+
+    // 2. Dangling/unmapped vtable pointer check & safe post-shutdown teardown
+    TEST_CHECK(!SteamP2P_IsInterfaceVtableMappedForTest(nullptr));
+    TEST_CHECK(!SteamP2P_IsInterfaceVtableMappedForTest(reinterpret_cast<const void*>(0x1234ULL)));
+    void* unmappedVtblPage = VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    TEST_CHECK(unmappedVtblPage != nullptr);
+    void* fakeObjWithDanglingVtable = unmappedVtblPage;
+    TEST_CHECK(VirtualFree(unmappedVtblPage, 0, MEM_RELEASE) != FALSE);
+    TEST_CHECK(!SteamP2P_IsInterfaceVtableMappedForTest(&fakeObjWithDanglingVtable));
+
+    static void* s_liveInModuleVtable[4] = { reinterpret_cast<void*>(&MockV1837_OrigSteamApiShutdown) };
+    static void* s_liveObj = s_liveInModuleVtable;
+    TEST_CHECK(SteamP2P_IsInterfaceVtableMappedForTest(&s_liveObj));
+
+    SteamP2P_UnregisterCallbacks(); // must never touch unmapped GNS after SteamAPI_Shutdown
+    SteamP2P_SimulatePostSteamApiShutdownForTest(false);
+    ModSync_ResetSteamApiShutdownForTest();
+
+    // 3. VEH copies RepublicMP_LastCrash.log outside SafeSEH (skipped inside SafeSEH), and CrashUpload omits stale LastCrash
+    const std::filesystem::path crashDir = std::filesystem::path(g_mockBaseDir) / "v1837_crash_test";
+    std::error_code ec;
+    std::filesystem::remove_all(crashDir, ec);
+    std::filesystem::create_directories(crashDir, ec);
+    const std::filesystem::path diagPath = crashDir / "RepublicMP_Diagnostics.log";
+    const std::filesystem::path lastCrashPath = crashDir / "RepublicMP_LastCrash.log";
+    {
+        FILE* f = fopen(diagPath.string().c_str(), "wb");
+        TEST_CHECK(f != nullptr);
+        fputs("[CRASH] [VEH] synthetic fault line\n", f);
+        fclose(f);
+    }
+
+    DiagLog_ResetCrashHandlersForTest();
+    DiagLog_SetCrashCopyPathsForTest(crashDir.string().c_str(), diagPath.string().c_str());
+
+    EXCEPTION_RECORD rec = {};
+    CONTEXT ctx = {};
+    rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    rec.ExceptionAddress = reinterpret_cast<PVOID>(0x00401000ULL);
+    rec.NumberParameters = 2;
+    ctx.Rip = 0x00401000ULL;
+    EXCEPTION_POINTERS ep = { &rec, &ctx };
+
+    // Inside SafeSEH: VEH ignores fault and MUST NOT copy RepublicMP_LastCrash.log
+    DiagLog_BeginSafeSeh();
+    TEST_CHECK(DiagLog_InvokeVehForTest(&ep) == EXCEPTION_CONTINUE_SEARCH);
+    DiagLog_EndSafeSeh();
+    TEST_CHECK(!std::filesystem::exists(lastCrashPath));
+
+    // Outside SafeSEH: VEH logs crash and copies RepublicMP_LastCrash.log even when UEF never runs!
+    TEST_CHECK(DiagLog_InvokeVehForTest(&ep) == EXCEPTION_CONTINUE_SEARCH);
+    TEST_CHECK(std::filesystem::exists(lastCrashPath));
+    DiagLog_SetCrashCopyPathsForTest("", "");
+    DiagLog_ResetCrashHandlersForTest();
+
+    // 4. CrashUpload_BuildReportZip omits stale LastCrash.log on DESYNC or when DIAG_PREV_CRASH_LAST_FILE is absent
+    CrashUploadMeta metaDesync = {};
+    strcpy_s(metaDesync.reason, "DESYNC");
+    strcpy_s(metaDesync.role, "CLIENT");
+    strcpy_s(metaDesync.version, REPUBLICMP_VERSION);
+    std::vector<unsigned char> zipDesync;
+    TEST_CHECK(CrashUpload_BuildReportZip(crashDir.string().c_str(), crashDir.string().c_str(),
+                                          metaDesync, zipDesync, DIAG_PREV_CRASH_LAST_FILE | DIAG_PREV_DESYNC_DIAG_PREV));
+    TEST_CHECK(!ZipBufferContainsFileName(zipDesync, "RepublicMP_LastCrash.log"));
+
+    CrashUploadMeta metaPrev = metaDesync;
+    strcpy_s(metaPrev.reason, "PREV_CRASH");
+    std::vector<unsigned char> zipStaleLast, zipFreshLast;
+    TEST_CHECK(CrashUpload_BuildReportZip(crashDir.string().c_str(), crashDir.string().c_str(),
+                                          metaPrev, zipStaleLast, DIAG_PREV_CRASH_DIAG_PREV));
+    TEST_CHECK(!ZipBufferContainsFileName(zipStaleLast, "RepublicMP_LastCrash.log"));
+
+    TEST_CHECK(CrashUpload_BuildReportZip(crashDir.string().c_str(), crashDir.string().c_str(),
+                                          metaPrev, zipFreshLast, DIAG_PREV_CRASH_LAST_FILE));
+    TEST_CHECK(ZipBufferContainsFileName(zipFreshLast, "RepublicMP_LastCrash.log"));
+
+    std::filesystem::remove_all(crashDir, ec);
+    return true;
+}
+
+static bool SubTest_V1837_C2_CityDeleteSynchronousReassignAndPosPreservation()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    Commands_SetSession(COMMANDS_OFF);
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Inside CityDelete (simulateInCityDelete=true) even while COMMANDS_HOST is capturing:
+    //    H_CityReassignBlds MUST pass through synchronously to o_cityReassignBlds and preserve pos[0..2]!
+    Commands_SetSession(COMMANDS_HOST);
+    g_v1837OrigCityReassignCalls = 0;
+    float cityPos[3] = { 1234.5f, 45.25f, -678.75f };
+    Rename_InvokeCityReassignForTest(world, cityPos, &MockV1837_OrigCityReassign, /*simulateInCityDelete=*/true);
+    TEST_CHECK(Rename_GetCityDeleteDepthForTest() == 0);
+    TEST_CHECK(g_v1837OrigCityReassignCalls == 1);
+    TEST_CHECK_NEAR(cityPos[0], 1234.5f, 1e-4f);
+    TEST_CHECK_NEAR(cityPos[1], 45.25f, 1e-4f);
+    TEST_CHECK_NEAR(cityPos[2], -678.75f, 1e-4f);
+    TEST_CHECK_NEAR(g_v1837OrigCityReassignSeenPos[0], 1234.5f, 1e-4f);
+    TEST_CHECK(!Commands_Due(0));
+
+    // 2. Standalone UI call (simulateInCityDelete=false, COMMANDS_HOST capturing):
+    //    captures KIND_CITY_REASSIGN without calling orig immediately AND without clobbering cityPos to 0.0f!
+    g_v1837OrigCityReassignCalls = 0;
+    Rename_InvokeCityReassignForTest(world, cityPos, &MockV1837_OrigCityReassign, /*simulateInCityDelete=*/false);
+    TEST_CHECK(g_v1837OrigCityReassignCalls == 0);
+    TEST_CHECK_NEAR(cityPos[0], 1234.5f, 1e-4f);
+    TEST_CHECK_NEAR(cityPos[1], 45.25f, 1e-4f);
+    TEST_CHECK_NEAR(cityPos[2], -678.75f, 1e-4f);
+    TEST_CHECK(Commands_Due(0));
+
+    // 3. Determinism_InStepFrame() == true while COMMANDS_HOST is active: synchronous pass-through
+    Commands_SetSession(COMMANDS_OFF);
+    Commands_SetSession(COMMANDS_HOST);
+    Determinism_SetActiveForTest(true);
+    Determinism_SetSessionRunningForTest(false);
+    g_mockExeBuffer[0xA1EEF0u + 13u] = 0u;
+    *reinterpret_cast<__int64*>(world + 0xD4C8u) = 0;
+    Determinism_BeforePrepare();
+    TEST_CHECK(Determinism_InStepFrame());
+    g_v1837OrigCityReassignCalls = 0;
+    Rename_InvokeCityReassignForTest(world, cityPos, &MockV1837_OrigCityReassign, false);
+    Determinism_AfterLate();
+    Determinism_SetActiveForTest(false);
+    TEST_CHECK(g_v1837OrigCityReassignCalls == 1 && !Commands_Due(0));
+
+    // 4. H_CityCreate SafeReadPod pos preservation (no 0.0f clobber) & COMMANDS_OFF pass-through
+    static __int64 (__fastcall* s_hookedCityCreate)(void*, float*, const unsigned short*) = nullptr;
+    s_hookedCityCreate = nullptr;
+    TsmHost hookHost = g_mockHost;
+    hookHost.installInlineHook = [](void* target, void* detour, void** origOut,
+                                    const unsigned char*, size_t, const char*) -> int {
+        if (target == g_mockExeBuffer + CITY_CREATE_RVA) {
+            s_hookedCityCreate = reinterpret_cast<__int64 (__fastcall*)(void*, float*, const unsigned short*)>(detour);
+            if (origOut) *origOut = nullptr;
+            return 1;
+        }
+        return 0;
+    };
+    Rename_Bind(&hookHost);
+    Rename_Bind(&g_mockHost);
+    TEST_CHECK(s_hookedCityCreate != nullptr);
+    float createPos[3] = { 321.5f, 18.0f, -456.25f };
+    (void)s_hookedCityCreate(world, createPos, reinterpret_cast<const unsigned short*>(L"Novograd"));
+    TEST_CHECK_NEAR(createPos[0], 321.5f, 1e-4f);
+    TEST_CHECK_NEAR(createPos[1], 18.0f, 1e-4f);
+    TEST_CHECK_NEAR(createPos[2], -456.25f, 1e-4f);
+    TEST_CHECK(Commands_Due(0));
+
+    Commands_SetSession(COMMANDS_OFF);
+    g_v1837OrigCityReassignCalls = 0;
+    Rename_InvokeCityReassignForTest(world, cityPos, &MockV1837_OrigCityReassign, false);
+    TEST_CHECK(g_v1837OrigCityReassignCalls == 1);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1837_D1_CwcBaseAllowanceWireHostDlcAndSymmetricClientBlock()
+{
+    ResetMockWorldMemory();
+    ModSync_UnlockSessionDlcMask();
+
+    // 1. RPMPMOD4 WirePackMode bitfield round-trip + legacy 0..2 compatibility
+    for (ModPackMode m : { MOD_PACK_HOST_ONLY, MOD_PACK_SAVE_ONLY, MOD_PACK_VANILLA_ONLY }) {
+        for (uint32_t hMask : { 0x00u, 0x03u, 0x1Fu, 0x7FFFu }) {
+            uint32_t decHost = 0xFFFFFFFFu;
+            bool hasHost = false;
+            const uint32_t enc = ModSync_EncodeWirePackMode(m, hMask);
+            TEST_CHECK(ModSync_DecodeWirePackMode(enc, &decHost, &hasHost) == m);
+            TEST_CHECK(hasHost && decHost == hMask);
+        }
+    }
+    uint32_t legacyHost = 0x99u;
+    bool legacyHas = true;
+    TEST_CHECK(ModSync_DecodeWirePackMode(1u, &legacyHost, &legacyHas) == MOD_PACK_SAVE_ONLY);
+    TEST_CHECK(!legacyHas && legacyHost == 0u);
+
+    // 2. Client asymmetric DLC lock:ModSync_LockSessionDlcMasks(0x03, 0x00) WITHOUT calling ModSync_SetHostDlcMask(0x03)
+    //    proves SaveSync_GetDlcMasks reads ModSync_GetLockedHostDlcMask() (#831 P1 #2)!
+    SaveSync_SetTestDlcLists(nullptr, nullptr);
+    SaveSync_SetTestSessionState(SESSION_CLIENT_IN_GAME, true, "127.0.0.1:5556");
+    SaveSync_SetHostRoleForTest(false);
+    SaveSync_SetClientLocalDlcMaskForTest(0x00u);
+    ModSync_SetHostDlcMask(0x00u);
+    ModSync_LockSessionDlcMasks(/*hostMask=*/0x03u, /*commonMask=*/0x00u);
+
+    uint32_t hostM = 0, cliM = 0, comM = 0xFFu;
+    SaveSync_GetDlcMasks(&hostM, &cliM, &comM);
+    TEST_CHECK(hostM == 0x03u && cliM == 0x00u && comM == 0x00u);
+
+    // 2a. cwc/ & Workshop vehicles (+0x9CF4 == 0) are ALLOWED even if +0x200 starts with dlc3_ (#832 P2 #1),
+    //     whereas +0x9CF4 == 1/2/3 vehicles in WORLD_VEHICLE_TYPES_OFFSET are symmetrically BLOCKED on Client!
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> vtTable(5u * WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET) = vtTable.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET + 8u) = vtTable.data() + vtTable.size();
+
+    BYTE* vtCwc = vtTable.data();
+    strcpy_s(reinterpret_cast<char*>(vtCwc + 0x000u), 64, "cwc/vehicles/ds_W120P");
+    strcpy_s(reinterpret_cast<char*>(vtCwc + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "workshop_wip/12345/dlc3_skin");
+    *reinterpret_cast<int32_t*>(vtCwc + 0x9CF4u) = 0;
+    TEST_CHECK(SaveSync_CheckVehicleDlcAllowed(vtCwc));
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtCwc));
+
+    BYTE* vtWorkshopDlcName = vtTable.data() + 4u * WORLD_VEHICLE_TYPE_STRIDE;
+    strcpy_s(reinterpret_cast<char*>(vtWorkshopDlcName + 0x000u), 64, "workshop_wip/784150/dlc3_reskin/veh.ini");
+    strcpy_s(reinterpret_cast<char*>(vtWorkshopDlcName + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "dlc3_reskin_truck");
+    *reinterpret_cast<int32_t*>(vtWorkshopDlcName + 0x9CF4u) = 0;
+    TEST_CHECK(SaveSync_IsBaseCwcOrWorkshopVehicleString("workshop_wip/784150/dlc3_reskin/veh.ini"));
+    TEST_CHECK(!SaveSync_IsBaseCwcOrWorkshopVehicleString("dlc3_reskin_truck"));
+    TEST_CHECK(SaveSync_CheckVehicleDlcAllowed(vtWorkshopDlcName));
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtWorkshopDlcName));
+
+    for (int32_t dlcIdx = 1; dlcIdx <= 3; ++dlcIdx) {
+        BYTE* vtDlc = vtTable.data() + static_cast<size_t>(dlcIdx) * WORLD_VEHICLE_TYPE_STRIDE;
+        strcpy_s(reinterpret_cast<char*>(vtDlc + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "veh_dlc_test");
+        *reinterpret_cast<int32_t*>(vtDlc + 0x9CF4u) = dlcIdx;
+        TEST_CHECK(!Purchase_CheckVehicleDlcAllowed(vtDlc));
+    }
+
+    // 2b. SaveSync_CheckRoadDlcAllowed also blocks DLC1/DLC2/DLC3 roads symmetrically on Client while allowing base roads
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 200, "dlc2_eletric_high"));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, "dlc1_road"));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_RAIL, 200, "dlc3_rail"));
+    TEST_CHECK(SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_POWER_HIGH, 20, "eletric_uhigh0"));
+
+    // 2c. Mutant-killer (#831 P1 #2): hostMask == 0, clientMask == 0, commonMask == 0 while LOCKED
+    //     MUST still block DLC vehicles & DLC roads (kills removing !ModSync_IsSessionDlcMaskLocked())!
+    ModSync_SetHostDlcMask(0x00u);
+    SaveSync_SetClientLocalDlcMaskForTest(0x00u);
+    ModSync_LockSessionDlcMasks(/*hostMask=*/0x00u, /*commonMask=*/0x00u);
+    SaveSync_GetDlcMasks(&hostM, &cliM, &comM);
+    TEST_CHECK(ModSync_IsSessionDlcMaskLocked() && hostM == 0u && cliM == 0u && comM == 0u);
+    TEST_CHECK(!Purchase_CheckVehicleDlcAllowed(vtTable.data() + 1u * WORLD_VEHICLE_TYPE_STRIDE));
+    TEST_CHECK(!SaveSync_CheckRoadDlcAllowed(ROAD_SYNC_CATEGORY_ROAD, 200, "dlc1_road"));
+    TEST_CHECK(Purchase_CheckVehicleDlcAllowed(vtWorkshopDlcName));
+
+    ModSync_UnlockSessionDlcMask();
+    ModSync_SetHostDlcMask(0u);
+    SaveSync_SetClientLocalDlcMaskForTest(0u);
+    SaveSync_SetHostRoleForTest(true);
+    SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+    SaveSync_SetTestDlcLists("", "");
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1837_D3_D4_D5_HoverDemolStateHashAndVehScheduleIdxHeal()
+{
+    ResetMockWorldMemory();
+
+    // 1. Bucket D3: RoadSync_TestTryArmHoverNodeMismatch & RoadSync_TestWriteHoverSlot2 (0xA2E698 stays 0!)
+    std::vector<BYTE> pedMgr(0xC00, 0u);
+    std::vector<BYTE> startNode(64, 0u), endNode(64, 0u), wrongNode(64, 0u), rightNode(64, 0u);
+    *reinterpret_cast<float*>(wrongNode.data() + 4) = 10.0f;
+    *reinterpret_cast<float*>(rightNode.data() + 4) = 42.5f;
+    *reinterpret_cast<float*>(rightNode.data() + 12) = -18.0f;
+    *reinterpret_cast<BYTE**>(pedMgr.data() + 0x428u) = startNode.data();
+    *reinterpret_cast<BYTE**>(pedMgr.data() + 0x430u) = endNode.data();
+
+    TEST_CHECK(RoadSync_TestTryArmHoverNodeMismatch(
+        reinterpret_cast<__int64>(pedMgr.data()),
+        reinterpret_cast<__int64>(wrongNode.data()),
+        reinterpret_cast<__int64>(rightNode.data())));
+    TEST_CHECK(RoadSync_TestTryArmHoverNodeMismatch(
+        reinterpret_cast<__int64>(pedMgr.data()), 0, reinterpret_cast<__int64>(rightNode.data())));
+
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + 0xA2E698u) = 0xDEADBEEFCAFEBABEULL;
+    *reinterpret_cast<uint64_t*>(g_mockExeBuffer + 0xA2E688u) = 0x1111222233334444ULL;
+    g_mockExeBuffer[0xA2E618u] = 1u;
+    TEST_CHECK(RoadSync_TestWriteHoverSlot2(reinterpret_cast<__int64>(rightNode.data())));
+    TEST_CHECK(*reinterpret_cast<const __int64*>(g_mockExeBuffer + 0xA2E690u) == reinterpret_cast<__int64>(rightNode.data()));
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(g_mockExeBuffer + 0xA2E698u) == 0ULL);
+    TEST_CHECK(*reinterpret_cast<const uint64_t*>(g_mockExeBuffer + 0xA2E688u) == 0ULL);
+    TEST_CHECK(g_mockExeBuffer[0xA2E618u] == 0u);
+    TEST_CHECK(RoadSync_TestShortPedDemolishOccupantMask(false));
+    TEST_CHECK(RoadSync_TestShortPedDemolishOccupantMask(true));
+    TEST_CHECK(RoadSync_TestDidDemolishCommitRemove());
+
+    // 2. Bucket D4: HashConstructions ignores transient utility ticks ("water", "eletric") + cat == -1 disambiguation
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> readyBld(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(readyBld.data()) = 1;
+    *reinterpret_cast<float*>(readyBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    std::vector<BYTE*> readyVec = { readyBld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, readyVec);
+
+    std::vector<BYTE> conSite(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> conSlot(BLD_STORAGE_SLOT_SIZE, 0u);
+    std::vector<BYTE> conEntry(0x10u, 0u);
+    *reinterpret_cast<int*>(conSite.data()) = 501;
+    *reinterpret_cast<float*>(conSite.data() + BLD_PROGRESS_OFFSET) = 0.35f;
+    *reinterpret_cast<const char**>(conEntry.data()) = "water";
+    *reinterpret_cast<float*>(conEntry.data() + 0x08u) = 0.0f;
+    *reinterpret_cast<BYTE**>(conSlot.data()) = conEntry.data();
+    *reinterpret_cast<BYTE**>(conSlot.data() + 8u) = conEntry.data() + 0x10u;
+    *reinterpret_cast<BYTE**>(conSite.data() + BLD_STORAGE_OFFSET) = conSlot.data();
+    *reinterpret_cast<BYTE**>(conSite.data() + BLD_STORAGE_OFFSET + 8u) = conSlot.data() + BLD_STORAGE_SLOT_SIZE;
+    std::vector<BYTE*> conVec = { conSite.data() };
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVec);
+
+    StateSummary sCon0 = {}, sConWater = {}, sConGravel = {};
+    TEST_CHECK(StateHash_Compute(&sCon0));
+    *reinterpret_cast<float*>(conEntry.data() + 0x08u) = 88.5f;
+    TEST_CHECK(StateHash_Compute(&sConWater));
+    TEST_CHECK(sConWater.hashConstructions == sCon0.hashConstructions);
+
+    *reinterpret_cast<const char**>(conEntry.data()) = "gravel";
+    TEST_CHECK(StateHash_Compute(&sConGravel));
+    TEST_CHECK(sConGravel.hashConstructions != sCon0.hashConstructions);
+
+    TEST_CHECK(VehicleSoftSync_TestShiftedBldApply());
+
+    // 3. Bucket D5: VehicleSoftSync_TestScheduleIdxHeal & immediate sweep request
+    TEST_CHECK(VehicleSoftSync_TestScheduleIdxHeal());
+    (void)VehicleSoftSync_ConsumeImmediateRequestedForTest();
+    VehicleSoftSync_RequestImmediateSweep();
+    TEST_CHECK(VehicleSoftSync_ConsumeImmediateRequestedForTest());
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_V1837_AutoConnExitCrashDlcAndSoftSyncFixes()
+{
+    bool allOk = true;
+    printf("    [V1837-A1: Ctrl (BUILDING_SLOW_ROTATE) Neutral Suppression & BuildSyncMsg::pickModes] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1837_A1_CtrlSuppressionAndPickModes()) allOk = false;
+
+    printf("    [V1837-A2/D2: ViewListScope_BeginPlacement (+-400m), Canonical Edge Sort, Collision Hooks & 0x9E1588 Cleanup] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1837_A2_D2_PlacementScopeEdgesCollisionAndGhostCleanup()) allOk = false;
+
+    printf("    [V1837-C1: Pre-SteamAPI_Shutdown IAT Teardown, Dangling Vtable Guard & Fresh LastCrash.log] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1837_C1_SteamApiShutdownVtableGuardAndFreshLastCrash()) allOk = false;
+
+    printf("    [V1837-C2: CityDelete Synchronous H_CityReassignBlds Pass-Through & SafeReadPod Pos Preservation] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1837_C2_CityDeleteSynchronousReassignAndPosPreservation()) allOk = false;
+
+    printf("    [V1837-D1: cwc/ Base Allowance, RPMPMOD4 WireHostDlcMask & Symmetric Client DLC Lock] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1837_D1_CwcBaseAllowanceWireHostDlcAndSymmetricClientBlock()) allOk = false;
+
+    printf("    [V1837-D3/D4/D5: Hover-Node Rearm + 0xA2E698 Safety, StateHash Worker/Util Filter & scheduleIdx Heal] ...\n");
+    fflush(stdout);
+    if (!SubTest_V1837_D3_D4_D5_HoverDemolStateHashAndVehScheduleIdxHeal()) allOk = false;
+
+    return allOk;
 }

@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Added 4-mode Co-op Speed & Pause Control (Host Only / Client Pause / Client 1x-2x / Full Equal) in Main Menu, Gosplan Lobby & Co-op sidebar; fixed exit teardown Loader-Lock crash, VehicleSoftSync building index shift & site sync, terrain levelling queue drain, dlc3 detection & 30x30 km ExpandBorders.",
+                "v%s (Protocol %d) - Fixed Ctrl suppression of building auto-connections & automatic port-to-port connections (bulk/dry conveyors, factory cargo connections, pipes, footpaths, fences); fixed SteamAPI_Shutdown exit crash, CityDelete OOB, cwc/ & symmetric DLC lock, short footpath demolition, and VehicleSoftSync scheduleIdx convergence.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

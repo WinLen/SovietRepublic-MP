@@ -5082,7 +5082,7 @@ static bool SubTest_SpeedControlIniWelcomeAndClientSaveMetaIsolation()
     SessionWelcomeV74 welcome = {};
     welcome.protocol = REPUBLICMP_PROTOCOL;
     welcome.speedControlMode = static_cast<uint8_t>(COOP_SPEED_CLIENT_NORMAL);
-    TEST_CHECK(welcome.protocol == 76u && welcome.speedControlMode == 2u);
+    TEST_CHECK(welcome.protocol == 77u && welcome.speedControlMode == 2u);
 
     // 2. TwoStates_SetSpeedControlMode clamping, CycleSpeedControlMode, and .ini roundtrip
     TwoStates_OnSessionEnded();

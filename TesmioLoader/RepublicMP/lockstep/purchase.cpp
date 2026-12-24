@@ -65,20 +65,7 @@ static constexpr unsigned VEH_TYPE_ROCKET_PARTS_OFFSET = 0x9F60u; // vector of 0
 static uint32_t ExtractDlcBitFromVehicleString(const char* raw)
 {
     if (!raw || !raw[0]) return 0;
-    const char* p = raw;
-    for (int pass = 0; pass < 4; ++pass) {
-        if (_strnicmp(p, "media_soviet/", 13) == 0 || _strnicmp(p, "media_soviet\\", 13) == 0) {
-            p += 13;
-        } else if (_strnicmp(p, "MIRRORZ_", 8) == 0) {
-            p += 8;
-        } else if (_strnicmp(p, "shadow_g_", 9) == 0) {
-            p += 9;
-        } else if (_strnicmp(p, "shadow_", 7) == 0) {
-            p += 7;
-        } else {
-            break;
-        }
-    }
+    const char* p = SaveSync_StripVehicleNamePrefixes(raw);
     char dlcTok[16] = {};
     if (!SaveSync_ExtractDlcToken(p, dlcTok, sizeof(dlcTok))) return 0;
     return SaveSync_GetDlcMask(dlcTok);
@@ -106,21 +93,32 @@ static uint32_t DetectSingleVehicleTypeDlcBit(const void* vehTypePtr, bool fullS
 {
     if (!vehTypePtr) return 0;
     char scriptBuf[64] = {};
-    if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET, scriptBuf, sizeof(scriptBuf)) && scriptBuf[0]) {
-        uint32_t bit = ExtractDlcBitFromVehicleString(scriptBuf);
-        if (bit != 0) return bit;
-    }
+    const bool hasScript = SafeReadAsciiDirect(
+        (const char*)vehTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET, scriptBuf, sizeof(scriptBuf)) && scriptBuf[0];
     char pathBuf[64] = {};
-    if (SafeReadAsciiDirect((const char*)vehTypePtr + VEH_TYPE_PATH_OFFSET, pathBuf, sizeof(pathBuf)) && pathBuf[0]) {
-        uint32_t bit = ExtractDlcBitFromVehicleString(pathBuf);
-        if (bit != 0) return bit;
-    }
+    const bool hasPath = SafeReadAsciiDirect(
+        (const char*)vehTypePtr + VEH_TYPE_PATH_OFFSET, pathBuf, sizeof(pathBuf)) && pathBuf[0];
+
     if (fullStructSafe) {
         int32_t dlcIdx = 0;
-        if (SafeReadPod((const char*)vehTypePtr + VEH_TYPE_DLC_INDEX_OFFSET, &dlcIdx) &&
-            dlcIdx >= 1 && dlcIdx <= 31) {
-            return (1u << (unsigned)(dlcIdx - 1));
+        if (SafeReadPod((const char*)vehTypePtr + VEH_TYPE_DLC_INDEX_OFFSET, &dlcIdx)) {
+            if (dlcIdx >= 1 && dlcIdx <= 31) {
+                return (1u << (unsigned)(dlcIdx - 1));
+            }
+            if (dlcIdx == 0 &&
+                ((hasScript && SaveSync_IsBaseCwcOrWorkshopVehicleString(scriptBuf)) ||
+                 (hasPath && SaveSync_IsBaseCwcOrWorkshopVehicleString(pathBuf)))) {
+                return 0;
+            }
         }
+    }
+    if (hasScript && !SaveSync_IsBaseCwcOrWorkshopVehicleString(scriptBuf)) {
+        const uint32_t bit = ExtractDlcBitFromVehicleString(scriptBuf);
+        if (bit != 0) return bit;
+    }
+    if (hasPath && !SaveSync_IsBaseCwcOrWorkshopVehicleString(pathBuf)) {
+        const uint32_t bit = ExtractDlcBitFromVehicleString(pathBuf);
+        if (bit != 0) return bit;
     }
     return 0;
 }
@@ -235,7 +233,8 @@ bool Purchase_CheckVehicleDlcAllowed(const void* vehicleTypePtr)
     }
     uint32_t hostMask = 0, clientMask = 0, commonMask = 0;
     SaveSync_GetDlcMasks(&hostMask, &clientMask, &commonMask);
-    if ((hostMask | clientMask) == 0 || hostMask == clientMask) {
+    if (!ModSync_IsSessionDlcMaskLocked() &&
+        ((hostMask | clientMask) == 0 || hostMask == clientMask)) {
         return true;
     }
 

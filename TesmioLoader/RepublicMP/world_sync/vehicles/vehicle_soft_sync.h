@@ -21,6 +21,7 @@ void VehicleSoftSync_Reset();
 // Host: schedules an immediate soft-sync batch on the next tick boundary
 // (called when StateHash comparison notices vehicle logical or position drift).
 void VehicleSoftSync_RequestImmediate();
+void VehicleSoftSync_RequestImmediateSweep();
 bool VehicleSoftSync_ConsumeImmediateRequestedForTest();
 
 // Host, main thread after a simulation tick completes.
@@ -43,6 +44,7 @@ void VehicleSoftSync_TranslateWithChildrenForTest(BYTE* v, float dx, float dy, f
 bool VehicleSoftSync_BuildPacketForTest(void* outBuf, size_t maxBytes, size_t* outSize, bool immediate);
 bool VehicleSoftSync_BuildExactPacketForTest(void* outBuf, size_t maxBytes, size_t* outSize);
 bool VehicleSoftSync_TestShiftedBldApply();
+bool VehicleSoftSync_TestScheduleIdxHeal();
 unsigned VehicleSoftSync_LastSweepBldSentForTest();
 unsigned VehicleSoftSync_LastSweepVehSentForTest();
 

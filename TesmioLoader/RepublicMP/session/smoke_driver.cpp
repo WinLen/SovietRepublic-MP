@@ -142,6 +142,8 @@ struct SmokeParityMark {
     bool afterBlock3;
     bool afterBlock4;
     bool afterBurst;
+    bool postAutoConn;
+    bool afterAutoConn;
     bool preResync;
     bool postResync;
 };
@@ -230,6 +232,10 @@ struct SmokeSchedule {
     unsigned long long treeClearStart;
     unsigned long long treeClearedParity;
     unsigned long long achProbe;
+    unsigned long long autoConnPort;
+    unsigned long long postAutoConn;
+    unsigned long long ctrlSuppressAutoConn;
+    unsigned long long afterAutoConn;
 };
 
 struct SmokeDriverState {
@@ -400,8 +406,12 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.speedPause = 905ULL;
         sc.demolishClean = 940ULL;
         sc.clientSpeedModes = 976ULL;
-        sc.preResync = 1040ULL;
-        sc.liveResync = 1070ULL;
+        sc.autoConnPort = 1032ULL;
+        sc.postAutoConn = 1048ULL;
+        sc.ctrlSuppressAutoConn = 1064ULL;
+        sc.afterAutoConn = 1102ULL;
+        sc.preResync = 1118ULL;
+        sc.liveResync = 1145ULL;
         sc.utilHashCheck = 62ULL;
         sc.pedDragCliPath = 180ULL;
         sc.pedDragHostSetup = 205ULL;
@@ -459,8 +469,12 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.speedPause = 560ULL;
         sc.demolishClean = 590ULL;
         sc.clientSpeedModes = 645ULL;
-        sc.preResync = 705ULL;
-        sc.liveResync = 735ULL;
+        sc.autoConnPort = 700ULL;
+        sc.postAutoConn = 716ULL;
+        sc.ctrlSuppressAutoConn = 732ULL;
+        sc.afterAutoConn = 770ULL;
+        sc.preResync = 786ULL;
+        sc.liveResync = 815ULL;
         sc.utilHashCheck = 62ULL;
         sc.pedDragCliPath = 602ULL;
         sc.pedDragHostSetup = 610ULL;
@@ -1740,6 +1754,14 @@ static void EmitParityCheckpoints(const SmokeSchedule& sc, bool isHost, unsigned
             s_state.parity.afterBurst = true;
             SmokeProbe_LogParity("AFTER_BURST", role, tick);
         }
+        if (sc.postAutoConn > 0 && !s_state.parity.postAutoConn && tick >= sc.postAutoConn) {
+            s_state.parity.postAutoConn = true;
+            SmokeProbe_LogParity("POST_AUTOCONN", role, tick);
+        }
+        if (sc.afterAutoConn > 0 && !s_state.parity.afterAutoConn && tick >= sc.afterAutoConn) {
+            s_state.parity.afterAutoConn = true;
+            SmokeProbe_LogParity("AFTER_AUTOCONN", role, tick);
+        }
         if (sc.wantResync && !s_state.parity.preResync && tick >= sc.preResync) {
             s_state.parity.preResync = true;
             SmokeProbe_LogParity("PRE_RESYNC", role, tick);
@@ -2229,7 +2251,8 @@ static bool DoesWindowOverlapParityCheckpoint(const SmokeSchedule& sc,
 {
     const unsigned long long checkpoints[] = {
         sc.baseline, sc.afterBlock1, sc.afterBlock2, sc.afterBlock3,
-        sc.afterBlock4, sc.afterBurst, sc.wantResync ? sc.preResync : 0ULL
+        sc.afterBlock4, sc.afterBurst, sc.postAutoConn, sc.afterAutoConn,
+        sc.wantResync ? sc.preResync : 0ULL
     };
     for (size_t i = 0; i < sizeof(checkpoints) / sizeof(checkpoints[0]); ++i) {
         const unsigned long long cp = checkpoints[i];
@@ -2373,6 +2396,13 @@ static void TickWorldWaveScenariosLocked(const SmokeSchedule& sc, bool isHost, u
     }
     if (sc.factoryDirGroup > 0ULL) {
         SmokeWorld_TickFactoryDirAndGroupPlan(s_state.generation, isHost, sc.factoryDirGroup, tick);
+    }
+    if (sc.autoConnPort > 0ULL) {
+        SmokeWorld_TickAutoConnPortToPort(&s_state.world, isHost, sc.autoConnPort, tick);
+    }
+    if (sc.ctrlSuppressAutoConn > 0ULL) {
+        SmokeWorld_TickCtrlSuppressAutoConn(&s_state.world, isHost, TwoStates_IsActive(),
+                                            sc.ctrlSuppressAutoConn, tick);
     }
 }
 

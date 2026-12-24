@@ -43,4 +43,8 @@ bool Rename_ReadSmokeCityName(int cityIndex, wchar_t* outName, size_t outCap, in
 bool Rename_SubmitSmokeCityRename(int cityIndex, const wchar_t* newName,
                                   wchar_t* outPrevName, size_t prevCap);
 bool Rename_InvokeApplyCityDeleteForTest(unsigned index, unsigned check, bool (*mockCityDelete)(void* world, void* city));
+void Rename_InvokeCityReassignForTest(void* world, float* pos,
+                                      void (__fastcall* mockOrigReassign)(void* world, float* pos),
+                                      bool simulateInCityDelete = false);
+long Rename_GetCityDeleteDepthForTest(void);
 

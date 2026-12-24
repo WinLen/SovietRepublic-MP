@@ -255,6 +255,12 @@ inline bool SaveSync_ExtractBuildingDlcToken(const char* typeName, char* outToke
     return SaveSync_ExtractDlcToken(typeName, outToken, outSize);
 }
 
+// Strips optional engine prefixes ("media_soviet/", "MIRRORZ_", "shadow_g_", "shadow_") from a vehicle path/script string.
+const char* SaveSync_StripVehicleNamePrefixes(const char* raw);
+
+// True if a vehicle path (+0x000) or script name (+0x200) denotes free base-game CWC content or a Steam Workshop / WIP item.
+bool SaveSync_IsBaseCwcOrWorkshopVehicleString(const char* raw);
+
 // Safely reads a null-terminated ASCII string under SEH protection without page faults.
 bool SaveSync_SafeReadAscii(const char* src, char* outBuf, size_t outBufSize);
 inline bool SafeReadAsciiDirect(const char* src, char* outBuf, size_t outBufSize) {
@@ -368,6 +374,7 @@ void SaveSync_SetTcpPortForTest(uint16_t port);
 void SaveSync_SetTestSessionState(SessionState state, bool hadPartnerInSession = false,
                                   const char* lastPartnerPeer = nullptr);
 void SaveSync_SetHostRoleForTest(bool isHost);
+void SaveSync_SetClientLocalDlcMaskForTest(uint32_t mask);
 void SaveSync_SetLobbyPeerForTest(int playerSlot, int phase, uint8_t colorIdx,
                                   const char* playerName, int transferPercent = -1,
                                   float speedMbSec = 0.0f);

@@ -6,6 +6,7 @@
 #include "../ui/lang.h"
 #include "../session/two_states.h"
 #include "../session/save_sync.h"
+#include "../session/mod_sync.h"
 #include "../core/version.h"
 #include "../core/diag_log.h"
 #include "../determinism/determinism.h"
@@ -345,6 +346,7 @@ bool ImGuiHook_ShouldFastExitOnDestroyDuringLoad(bool worldLoadPrepared, bool de
 
 typedef void (__cdecl* FnCrtExit)(int status);
 typedef VOID (WINAPI* FnWinExitProcess)(UINT uExitCode);
+typedef void (__cdecl* FnSteamApiShutdown)(void);
 
 static INIT_ONCE s_exitTeardownOnce = INIT_ONCE_STATIC_INIT;
 static volatile LONG s_exitHooksInstalled = 0;
@@ -352,6 +354,7 @@ static FnCrtExit g_origCrtExit = nullptr;
 static FnCrtExit g_origCrtQuickExit = nullptr;
 static FnWinExitProcess g_origUcrtExitProcess = nullptr;
 static FnWinExitProcess g_origExeExitProcess = nullptr;
+static FnSteamApiShutdown g_origSteamApiShutdown = nullptr;
 
 struct ExitTeardownOnceContext {
     const char* trigger;
@@ -452,6 +455,26 @@ static VOID WINAPI HookedExeExitProcess(UINT uExitCode)
     TeardownAndChainWinExit("exe_ExitProcess", g_origExeExitProcess, uExitCode);
 }
 
+static void RunBeforeSteamApiShutdownHooks(FnSteamApiShutdown origFn)
+{
+    DiagLog_Printf("SHUTDOWN", "Pre-SteamAPI_Shutdown hook: releasing GNS, callbacks, and UGC interfaces");
+    SteamP2P_OnBeforeSteamApiShutdown();
+    ModSync_OnSteamApiShutdown();
+    if (origFn) {
+        origFn();
+    }
+}
+
+static void __cdecl HookedSteamApiShutdown(void)
+{
+    RunBeforeSteamApiShutdownHooks(g_origSteamApiShutdown);
+}
+
+void ImGuiHook_InvokeSteamApiShutdownForTest(void (__cdecl* mockOrigShutdown)(void))
+{
+    RunBeforeSteamApiShutdownHooks(mockOrigShutdown);
+}
+
 void ImGuiHook_InstallExitProcessHooks()
 {
     if (!H || !H->patchIat || !g_exe) {
@@ -480,10 +503,15 @@ void ImGuiHook_InstallExitProcessHooks()
                                         reinterpret_cast<void*>(&HookedExeExitProcess),
                                         reinterpret_cast<void**>(&g_origExeExitProcess),
                                         "republicmp exe ExitProcess");
+    const bool okSteamShutdown = PatchIat(exeMod, "steam_api64.dll", "SteamAPI_Shutdown",
+                                          reinterpret_cast<void*>(&HookedSteamApiShutdown),
+                                          reinterpret_cast<void**>(&g_origSteamApiShutdown),
+                                          "republicmp steam_api64 SteamAPI_Shutdown");
     DiagLog_Printf("INIT",
-                   "Exit process IAT hooks: crt_exit=%d crt__exit=%d ucrt_ExitProcess=%d exe_ExitProcess=%d",
+                   "Exit process IAT hooks: crt_exit=%d crt__exit=%d ucrt_ExitProcess=%d exe_ExitProcess=%d steam_shutdown=%d",
                    okExit ? 1 : 0, okQuickExit ? 1 : 0,
-                   okUcrtExitProc ? 1 : 0, okExeExitProc ? 1 : 0);
+                   okUcrtExitProc ? 1 : 0, okExeExitProc ? 1 : 0,
+                   okSteamShutdown ? 1 : 0);
 }
 
 static LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)

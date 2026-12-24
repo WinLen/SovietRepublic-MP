@@ -32,6 +32,15 @@ static constexpr uint32_t MODSYNC_MAX_TOTAL_PLUGIN_INI_BYTES = 512u * 1024u;
 static constexpr uint32_t MODSYNC_PLUGIN_CAP_COOP_SYNC = (1u << 0); // bit 0: uses TSM_SERVICE_COOP_SYNC
 static constexpr uint32_t MODSYNC_PLUGIN_CAP_VALID_SIG = (1u << 1); // bit 1: has valid Tesmio .dll.sig
 
+// WireModManifestHeader::packMode bitfield encoding (preserves 276-byte RPMPMOD4 header size):
+//   bits  0..7 : ModPackMode (0..2)
+//   bits  8..30: Host's installed DLC bitmask (when bit 31 is set)
+//   bit  31    : 1 when Host's installed DLC bitmask is encoded in bits 8..30
+static constexpr uint32_t MODSYNC_WIRE_PACKMODE_MASK         = 0xFFu;
+static constexpr unsigned MODSYNC_WIRE_HOST_DLC_SHIFT        = 8u;
+static constexpr uint32_t MODSYNC_WIRE_HOST_DLC_VALUE_MASK   = 0x007FFFFFu;
+static constexpr uint32_t MODSYNC_WIRE_PACKMODE_HAS_HOST_DLC = (1u << 31);
+
 #pragma pack(push, 1)
 struct WireModManifestHeader {
     char     magic[8];       // "RPMPMOD4"
@@ -200,6 +209,9 @@ bool ModSync_IsRestartRequiredAfterDownload();
 
 // SteamUGC availability & Steam-free disk fallback helpers
 bool ModSync_IsSteamUgcOnline();
+void ModSync_OnSteamApiShutdown(void);
+bool ModSync_IsSteamApiShutDownForTest(void);
+void ModSync_ResetSteamApiShutdownForTest(void);
 bool ModSync_FindLocalModFolder(uint64_t workshopId, char* outPath, size_t outPathCap);
 bool ModSync_FindLocalModFolderAtRoot(uint64_t workshopId, const char* exeDir, bool ugcOnline,
                                       char* outPath, size_t outPathCap);
@@ -269,10 +281,15 @@ void     ModSync_SetRequiredSaveDlcMask(uint32_t requiredSaveMask);
 uint32_t ModSync_GetRequiredSaveDlcMask();
 uint32_t ModSync_GetActiveCommonDlcMask();
 void     ModSync_LockSessionDlcMask(uint32_t commonMask);
+void     ModSync_LockSessionDlcMasks(uint32_t hostMask, uint32_t commonMask);
 void     ModSync_UnlockSessionDlcMask();
 bool     ModSync_IsSessionDlcMaskLocked();
 uint32_t ModSync_GetLockedCommonDlcMask();
+uint32_t ModSync_GetLockedHostDlcMask();
 uint32_t ModSync_InspectLiveWorldRequiredDlcMask(unsigned char* exeBase);
+uint32_t    ModSync_EncodeWirePackMode(ModPackMode mode, uint32_t hostDlcMask);
+ModPackMode ModSync_DecodeWirePackMode(uint32_t wirePackMode, uint32_t* outHostDlcMask = nullptr,
+                                       bool* outHasHostDlcMask = nullptr);
 
 // Clears stale New-Game Early Start year mode (WORLD + 0xD98, modes 3..6 = 1930/1940/1950/1920
 // or custom > 1000) to the engine's fresh-launch default (1) before loading a save

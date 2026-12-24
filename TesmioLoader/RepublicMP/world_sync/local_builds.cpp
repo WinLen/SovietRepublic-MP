@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See local_builds.h.
 #include "local_builds.h"
+#include "../game/input_block.h"
 #include "../game/present_hook.h"
 #include "../session/game_speed.h"
 #include "buildings/build_sync.h"
@@ -56,8 +57,6 @@ RoadCommitFn g_origRoadCommit = nullptr;
 // Engine addresses and offsets
 // ---------------------------------------------------------------------------
 
-#define HOVER_PORT_BUILDING_RVA 0xA2E660 // building whose connection port is hovered
-#define HOVER_PORT_INDEX_RVA 0xA2E668
 #define HOVER_NODE_RVA 0xA2E610          // network node under the cursor (power lines join on it)
 #define HOVER_EDGE_RVA 0xA2E608          // network edge under the cursor
 
@@ -114,7 +113,6 @@ RoadCommitFn g_origRoadCommit = nullptr;
 
 #define PLACE_LMB_HELD_RVA 0xA9EF50         // byte: left mouse button held
 #define PLACE_LMB_JUST_PRESSED_RVA 0xA9EF51 // byte: pressed this frame
-#define PLACE_SCOPE_MARGIN 150.0f           // view-list scope around a placement
 #ifndef MGR_SEGMENTS_BEGIN_OFFSET
 #define MGR_SEGMENTS_BEGIN_OFFSET 0x2b0  // the network's committed edges (+0xaa0 is only the camera's)
 #endif
@@ -477,7 +475,7 @@ static void CaptureSegment(__int64 manager, int category)
 // the building (param_4 = 1) skips the code that lays them (FUN_1402bade0,
 // the loop over the type's connection points at type+0x2f8), so they are
 // sent on the build_sync connection right after the building.
-#define MAX_ACCESS_ROADS 8
+#define MAX_ACCESS_ROADS 16
 static RoadSyncSegment g_accessRoads[MAX_ACCESS_ROADS];
 static int g_accessCount = 0;
 
@@ -1372,20 +1370,30 @@ static void PlacementAsCommand(__int64 param_1, char* param_2, char param_3, cha
     void** vecBeginPtr = (void**)((uintptr_t)g_exeBase + VEC_BUILDINGS_BEGIN_RVA);
     void** vecEndPtr = (void**)((uintptr_t)g_exeBase + VEC_BUILDINGS_END_RVA);
     long long before = BuildingCount(*vecBeginPtr, *vecEndPtr);
+    bool lmbDown = false;
+    float cx = 0.0f;
+    float cz = 0.0f;
     __try {
-        bool lmbDown = *(g_exeBase + PLACE_LMB_HELD_RVA) || *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA);
+        lmbDown = *(g_exeBase + PLACE_LMB_HELD_RVA) || *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA);
         if (lmbDown) {
             char typeName[64] = {};
             SafeReadCStringDirect(param_2, typeName, sizeof(typeName));
-            float cx = *(float*)(param_1 + CURSOR_X_OFFSET);
-            float cz = *(float*)(param_1 + CURSOR_Z_OFFSET);
+            cx = *(float*)(param_1 + CURSOR_X_OFFSET);
+            cz = *(float*)(param_1 + CURSOR_Z_OFFSET);
             if (!CheckLocalClickBuildingAllowed(typeName, cx, cz)) {
                 *(g_exeBase + PLACE_LMB_HELD_RVA) = 0;
                 *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA) = 0;
+                lmbDown = false;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        lmbDown = false;
     }
+    const int activeOwner = TwoStates_IsActive() ? TwoStates_LocalState() : 0;
+    const bool scoped = lmbDown &&
+                        ViewListScope_BeginPlacement(cx - PLACE_SCOPE_MARGIN, cz - PLACE_SCOPE_MARGIN,
+                                                     cx + PLACE_SCOPE_MARGIN, cz + PLACE_SCOPE_MARGIN,
+                                                     activeOwner);
     g_placeWorld = param_1;
     g_placeType = param_2;
     g_placeParam5 = param_5;
@@ -1396,6 +1404,7 @@ static void PlacementAsCommand(__int64 param_1, char* param_2, char param_3, cha
     } __finally {
         LocalBuilds_EndBuildingPlacement();
         g_placeOpen = false;
+        if (scoped) ViewListScope_End();
     }
     if (BuildingCount(*vecBeginPtr, *vecEndPtr) != before)
         Logf("republicmp  LOCKSTEP: the building tool placed a building here by itself - not covered, the PCs will differ");
@@ -1411,6 +1420,7 @@ bool LocalBuilds_PlacementPress()
     }
     if (!g_placeOpen || BuildSync_IsApplyingRemote() || !Commands_TakeLocal()) return false;
     __int64 world = g_placeWorld;
+    const bool noAutoConn = InputBlock_IsButtonDownRaw(INPUT_BIND_BUILDING_SLOW_ROTATE);
     BuildSyncMsg msg = {};
     __try {
         if (*(int*)(world + PLACEMENT_RESULT_OFFSET) != -1) return false; // not a valid place: the game shows why
@@ -1425,8 +1435,9 @@ bool LocalBuilds_PlacementPress()
         msg.cursorRot = *(float*)(world + CURSOR_YAW_OFFSET);
         msg.param5 = (unsigned long long)g_placeParam5;
         msg.mirrored = *(unsigned char*)(world + MIRROR_EFFECTIVE_OFFSET) != 0;
-        msg.pickModes = (*(unsigned char*)(world + WORLD_PICK_MODE_A_OFFSET) ? 1 : 0) |
-                        (*(unsigned char*)(world + WORLD_PICK_MODE_B_OFFSET) ? 2 : 0);
+        msg.pickModes = (*(unsigned char*)(world + WORLD_PICK_MODE_A_OFFSET) ? BUILD_PLACE_PICK_MODE_A : 0) |
+                        (*(unsigned char*)(world + WORLD_PICK_MODE_B_OFFSET) ? BUILD_PLACE_PICK_MODE_B : 0) |
+                        (noAutoConn ? BUILD_PLACE_PICK_NO_AUTOCONN : 0);
         strncpy_s(msg.typeName, typeName, _TRUNCATE);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1512,9 +1523,12 @@ void HookedUniversal(__int64 param_1, char* param_2, char param_3, char param_4,
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    const bool noAutoConn = InputBlock_IsButtonDownRaw(INPUT_BIND_BUILDING_SLOW_ROTATE);
+    const int activeOwner = TwoStates_IsActive() ? TwoStates_LocalState() : 0;
     bool scoped = BuildSync_IsConnected() && (lmbDown || s_lmbWasDown) &&
-                  ViewListScope_Begin(cursorX - PLACE_SCOPE_MARGIN, cursorZ - PLACE_SCOPE_MARGIN,
-                                      cursorX + PLACE_SCOPE_MARGIN, cursorZ + PLACE_SCOPE_MARGIN);
+                  ViewListScope_BeginPlacement(cursorX - PLACE_SCOPE_MARGIN, cursorZ - PLACE_SCOPE_MARGIN,
+                                               cursorX + PLACE_SCOPE_MARGIN, cursorZ + PLACE_SCOPE_MARGIN,
+                                               activeOwner);
     s_lmbWasDown = lmbDown;
     LocalBuilds_BeginBuildingPlacement();
     __try {
@@ -1560,14 +1574,15 @@ void HookedUniversal(__int64 param_1, char* param_2, char param_3, char param_4,
         msg.cursorRot = cursorYaw;
         msg.param5 = (unsigned long long)param_5;
         msg.mirrored = *(unsigned char*)(param_1 + MIRROR_EFFECTIVE_OFFSET) != 0;
-        msg.pickModes = (*(unsigned char*)(param_1 + WORLD_PICK_MODE_A_OFFSET) ? 1 : 0) |
-                        (*(unsigned char*)(param_1 + WORLD_PICK_MODE_B_OFFSET) ? 2 : 0);
+        msg.pickModes = (*(unsigned char*)(param_1 + WORLD_PICK_MODE_A_OFFSET) ? BUILD_PLACE_PICK_MODE_A : 0) |
+                        (*(unsigned char*)(param_1 + WORLD_PICK_MODE_B_OFFSET) ? BUILD_PLACE_PICK_MODE_B : 0) |
+                        (noAutoConn ? BUILD_PLACE_PICK_NO_AUTOCONN : 0);
         strncpy_s(msg.typeName, LooksLikeValidType(typeName) ? typeName : "<unknown>", _TRUNCATE);
 
-        Logf("republicmp  BUILD: placed type=[%s] objects=%lld pos=(%.2f,%.2f,%.2f) rotDeg=%.2f mirrored=%d cursor=(%.2f,%.2f,%.2f) footpath segments %+d",
+        Logf("republicmp  BUILD: placed type=[%s] objects=%lld pos=(%.2f,%.2f,%.2f) rotDeg=%.2f mirrored=%d noAutoConn=%d cursor=(%.2f,%.2f,%.2f) footpath segments %+d",
              msg.typeName, countDelta, msg.x, msg.y, msg.z,
              atan2(msg.rotSin, msg.rotCos) * 180.0 / 3.14159265358979323846,
-             msg.mirrored, cursorX, cursorY, cursorZ,
+             msg.mirrored, noAutoConn ? 1 : 0, cursorX, cursorY, cursorZ,
              RoadSync_SegmentCount(param_1, ROAD_SYNC_CATEGORY_PEDESTRIAN) - pathsBefore);
 
         BuildSync_SendPlacement(msg);

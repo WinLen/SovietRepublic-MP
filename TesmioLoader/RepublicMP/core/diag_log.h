@@ -46,6 +46,7 @@ void DiagLog_GetFlushStatsForTest(uint64_t* outWriteCalls, uint64_t* outFlushCal
 void DiagLog_ResetFlushStatsForTest(void);
 void DiagLog_SetTestTickMsForTest(uint64_t tickMs);
 bool DiagLog_RunCrashFlushUnderContentionForTest(const char* body, bool* outFlushAcquired);
+void DiagLog_SetCrashCopyPathsForTest(const char* gameDir, const char* diagFilePath);
 
 // Called every frame from SaveSync_Tick() to record state transitions and
 // periodic 5-second session/lockstep/SteamP2P telemetry snapshots.

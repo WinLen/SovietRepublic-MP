@@ -119,6 +119,12 @@ void SteamP2P_FrameTick();
 // Unregisters Steam P2P callbacks (1202, 1203, 337) during session teardown.
 void SteamP2P_UnregisterCallbacks();
 
+// Idempotent pre-SteamAPI_Shutdown teardown: unregisters callbacks and closes GNS handles
+// while steamclient64.dll is still mapped, then permanently gates off GNS/Steam API calls.
+void SteamP2P_OnBeforeSteamApiShutdown(void);
+bool SteamP2P_IsSteamApiShutDown(void);
+bool SteamP2P_IsInterfaceVtableMapped(const void* iface);
+
 // Queries live P2P session state (connection active, SDR relay flag, send queue bytes).
 void SteamP2P_GetPerfStats(bool* outConnected, bool* outUsingRelay, int32_t* outQueuedBytes);
 
@@ -156,3 +162,5 @@ void SteamP2P_InvokeGnsStatusCbForTest(const void* statusChangedCb);
 void SteamP2P_InvokeLegacyConnectFailForTest(uint64_t remoteSteamId, uint8_t errCode,
                                              bool* outHasActiveSlot, bool* outClosedSession,
                                              unsigned long* outCooldownMs);
+void SteamP2P_SimulatePostSteamApiShutdownForTest(bool shutDown);
+bool SteamP2P_IsInterfaceVtableMappedForTest(const void* iface);

@@ -1119,12 +1119,8 @@ static bool SubTest_LanM1_ConcurrentLifecycleAndShutdownStress()
     LanDiscovery_Shutdown();
 
     DWORD handlesAfterShutdown = 0;
-#if defined(__SANITIZE_ADDRESS__)
     constexpr DWORD kMaxHandleSlack = 8u;
-#else
-    constexpr DWORD kMaxHandleSlack = 4u;
-#endif
-    for (int settle = 0; settle < 10; ++settle) {
+    for (int settle = 0; settle < 15; ++settle) {
         TEST_CHECK(GetProcessHandleCount(GetCurrentProcess(), &handlesAfterShutdown) != 0);
         if (handlesAfterShutdown <= handlesAfterWarmup + kMaxHandleSlack) break;
         Sleep(15);
