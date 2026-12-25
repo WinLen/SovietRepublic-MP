@@ -358,11 +358,11 @@ static bool SubTest_M5_C2_R6_CityDeletionLockstepSafety()
     ResetMockWorldMemory();
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    // Prepare 3 mock city buffers (each at least 64 bytes)
+    // Prepare 3 mock city buffers (real CITY_STRUCT_BYTES = 0x1C0 bytes each)
     // Offset +4: x, y, z (3 floats, 12 bytes). Offset +0x10: wide string name.
-    std::vector<BYTE> city0(128, 0);
-    std::vector<BYTE> city1(128, 0);
-    std::vector<BYTE> city2(128, 0);
+    std::vector<BYTE> city0(CITY_STRUCT_BYTES, 0);
+    std::vector<BYTE> city1(CITY_STRUCT_BYTES, 0);
+    std::vector<BYTE> city2(CITY_STRUCT_BYTES, 0);
 
     *(float*)(city0.data() + 4) = 100.0f;
     *(float*)(city0.data() + 8) = 10.0f;
@@ -413,7 +413,7 @@ static bool SubTest_M5_C2_R6_CityDeletionLockstepSafety()
     if (wcscmp((const wchar_t*)(remaining[1] + 0x10), L"Sevastopol") != 0) return false;
 
     // 3. ADVERSARIAL CHALLENGE: Double-deletion on a single-city world
-    std::vector<BYTE> singleCity(128, 0);
+    std::vector<BYTE> singleCity(CITY_STRUCT_BYTES, 0);
     *(float*)(singleCity.data() + 4) = 700.0f;
     *(float*)(singleCity.data() + 8) = 15.0f;
     *(float*)(singleCity.data() + 12) = 800.0f;
@@ -705,8 +705,8 @@ static bool SubTest_M5_C2_R6_OutOfBoundsAndEmptyVectorDeletion()
     if (SafeCountStdVector(world + 0x103E8, sizeof(BYTE*), 100) != 0) return false;
 
     // 2. Populate 2 cities: valid indices are 0 and 1
-    std::vector<BYTE> cityA(128, 0);
-    std::vector<BYTE> cityB(128, 0);
+    std::vector<BYTE> cityA(CITY_STRUCT_BYTES, 0);
+    std::vector<BYTE> cityB(CITY_STRUCT_BYTES, 0);
     *(float*)(cityA.data() + 4) = 150.0f;
     *(float*)(cityA.data() + 8) = 12.0f;
     *(float*)(cityA.data() + 12) = 250.0f;

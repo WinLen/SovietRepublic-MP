@@ -7,6 +7,7 @@
 #include "../session/save_sync.h"
 #include "../session/mod_sync.h"
 #include "../session/two_states.h"
+#include <math.h>
 #include <string.h>
 
 #define LINES_OFFSET WORLD_LINES_OFFSET
@@ -463,4 +464,66 @@ bool Ref_IsSpaceLaunchPadBuilding(U64 building)
     if (!SafeReadPod((const int*)(bldType + BLD_TYPE_SUBTYPE_OFF), &subtype)) return false;
     return subtype == (int)BLD_SUBTYPE_SPACE_LAUNCH_PAD_SMALL ||
            subtype == (int)BLD_SUBTYPE_SPACE_LAUNCH_PAD_BIG;
+}
+
+static bool TryReadNullTypeSegmentMidpointSeh(const unsigned char* bld, float* outX, float* outY, float* outZ)
+{
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (*reinterpret_cast<const unsigned char* const*>(bld + BLD_TYPE_OFFSET) == nullptr) {
+            const unsigned char* seg = *reinterpret_cast<const unsigned char* const*>(bld + BLD_CONSTR_SITE_PTR_OFFSET);
+            if (IsCanonicalAlignedPtrX64(seg)) {
+                const unsigned char* n0 = *reinterpret_cast<const unsigned char* const*>(seg + RAIL_SEG_NODE0_OFFSET);
+                const unsigned char* n1 = *reinterpret_cast<const unsigned char* const*>(seg + RAIL_SEG_NODE1_OFFSET);
+                if (IsCanonicalAlignedPtrX64(n0) && IsCanonicalAlignedPtrX64(n1)) {
+                    const float* p0 = reinterpret_cast<const float*>(n0 + 4u);
+                    const float* p1 = reinterpret_cast<const float*>(n1 + 4u);
+                    const float mx = 0.5f * p0[0] + 0.5f * p1[0];
+                    const float my = 0.5f * p0[1] + 0.5f * p1[1];
+                    const float mz = 0.5f * p0[2] + 0.5f * p1[2];
+                    if (isfinite(mx) && isfinite(mz) &&
+                        fabsf(mx) < 50000.0f && fabsf(mz) < 50000.0f &&
+                        (!outY || (isfinite(my) && fabsf(my) < 50000.0f))) {
+                        if (outX) *outX = mx;
+                        if (outY) *outY = my;
+                        if (outZ) *outZ = mz;
+                        ok = true;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool TryReadStructureObjPosSeh(const unsigned char* bld, float* outX, float* outY, float* outZ)
+{
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const float bx = *reinterpret_cast<const float*>(bld + OBJ_POS_OFFSET);
+        const float by = *reinterpret_cast<const float*>(bld + OBJ_POS_OFFSET + 4u);
+        const float bz = *reinterpret_cast<const float*>(bld + OBJ_POS_OFFSET + 8u);
+        if (isfinite(bx) && isfinite(bz) && (!outY || isfinite(by))) {
+            if (outX) *outX = bx;
+            if (outY) *outY = by;
+            if (outZ) *outZ = bz;
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+bool Ref_SafeReadEffectiveStructureWorldPos(const unsigned char* bld, float* outX, float* outY, float* outZ)
+{
+    if (!IsCanonicalAlignedPtrX64(bld)) return false;
+    if (TryReadNullTypeSegmentMidpointSeh(bld, outX, outY, outZ)) return true;
+    return TryReadStructureObjPosSeh(bld, outX, outY, outZ);
 }

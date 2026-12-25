@@ -2,6 +2,7 @@
 // Two-States Economy, Territory, Loans, Stats, Singleplayer Isolation, Camera, Civic Stress & Research Desync Suites.
 
 #include "test_harness.h"
+#include "../lockstep/world_refs.h"
 #include "../session/smoke_world_probe.h"
 #include <crtdbg.h>
 #include <cmath>
@@ -2082,7 +2083,7 @@ static bool TestEconStats_VehicleSaleAbiAndRenameAndCarDealerSwitches()
 
     // 4. On-the-fly Rename_ApplyCommand for City (with shifted index + different terrain Y),
     //    Building, Vehicle (including >32-char Cyrillic name), and Line
-    std::vector<BYTE> cityObj(0x100, 0);
+    std::vector<BYTE> cityObj(CITY_STRUCT_BYTES, 0);
     *(float*)(cityObj.data() + 4)  = -500.0f;
     *(float*)(cityObj.data() + 8)  = 42.5f;   // Local terrain Y = 42.5f
     *(float*)(cityObj.data() + 12) = 200.0f;
@@ -4947,6 +4948,86 @@ static bool SubTest_VehOwn_CreateVehicleNonFactoryAndAutoReplaceIso()
     return true;
 }
 
+static bool SubTest_VehOwn_NullTypeSegmentConstructionPosAndCoAutoSearch()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    const double rub[2] = { 400000.0, 250000.0 };
+    const double usd[2] = { 50000.0, 20000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+
+    // West CO & East CO
+    std::vector<BYTE> westCo, eastCo;
+    InitMockBuilding(westCo, 10, -900.0f, 300.0f);
+    InitMockBuilding(eastCo, 11, 900.0f, 300.0f);
+    std::vector<BYTE> westType(0x400u, 0u), eastType(0x400u, 0u);
+    *(int32_t*)(westType.data() + BLD_TYPE_CAT_OFF) = 0x0C;
+    *(int32_t*)(eastType.data() + BLD_TYPE_CAT_OFF) = 0x0C;
+    *(BYTE**)(westCo.data() + BLD_TYPE_OFFSET) = westType.data();
+    *(BYTE**)(eastCo.data() + BLD_TYPE_OFFSET) = eastType.data();
+
+    // Null-type road/rail construction site: OBJ_POS_OFFSET (+0x350) is (0, 0, 0),
+    // real world position comes from midpoint of +0x5D0 (node0 + node1) on West side (-1200, 400).
+    std::vector<BYTE> roadSite(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> seg(0x80u, 0u), n0(0x20u, 0u), n1(0x20u, 0u);
+    *(float*)(n0.data() + 4u) = -1300.0f;
+    *(float*)(n0.data() + 8u) = 12.0f;
+    *(float*)(n0.data() + 12u) = 350.0f;
+    *(float*)(n1.data() + 4u) = -1100.0f;
+    *(float*)(n1.data() + 8u) = 16.0f;
+    *(float*)(n1.data() + 12u) = 450.0f;
+    *(BYTE**)(seg.data() + RAIL_SEG_NODE0_OFFSET) = n0.data();
+    *(BYTE**)(seg.data() + RAIL_SEG_NODE1_OFFSET) = n1.data();
+    *(BYTE**)(roadSite.data() + BLD_TYPE_OFFSET) = nullptr;
+    *(BYTE**)(roadSite.data() + BLD_CONSTR_SITE_PTR_OFFSET) = seg.data();
+
+    std::vector<BYTE*> bldVec = { westCo.data(), eastCo.data() };
+    std::vector<BYTE*> conVec = { roadSite.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVec);
+
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    TEST_CHECK(Ref_SafeReadEffectiveStructureWorldPos(roadSite.data(), &px, &py, &pz));
+    TEST_CHECK_NEAR(px, -1200.0f, 1e-3f);
+    TEST_CHECK_NEAR(py, 14.0f, 1e-3f);
+    TEST_CHECK_NEAR(pz, 400.0f, 1e-3f);
+
+    // Out-of-bounds midpoint (> 50000m) and unmapped canonical +0x5D0 fall back safely to OBJ_POS_OFFSET.
+    *(float*)(roadSite.data() + OBJ_POS_OFFSET) = -333.0f;
+    *(float*)(roadSite.data() + OBJ_POS_OFFSET + 4u) = 9.0f;
+    *(float*)(roadSite.data() + OBJ_POS_OFFSET + 8u) = 444.0f;
+    *(float*)(n0.data() + 4u) = 90000.0f;
+    *(float*)(n1.data() + 4u) = 90000.0f;
+    TEST_CHECK(Ref_SafeReadEffectiveStructureWorldPos(roadSite.data(), &px, &py, &pz));
+    TEST_CHECK_NEAR(px, -333.0f, 1e-3f);
+    TEST_CHECK_NEAR(pz, 444.0f, 1e-3f);
+
+    *(uintptr_t*)(roadSite.data() + BLD_CONSTR_SITE_PTR_OFFSET) = 0x3F800000ULL;
+    TEST_CHECK(Ref_SafeReadEffectiveStructureWorldPos(roadSite.data(), &px, &py, &pz));
+    TEST_CHECK_NEAR(px, -333.0f, 1e-3f);
+    TEST_CHECK_NEAR(pz, 444.0f, 1e-3f);
+    *(BYTE**)(roadSite.data() + BLD_CONSTR_SITE_PTR_OFFSET) = seg.data();
+    *(float*)(roadSite.data() + OBJ_POS_OFFSET) = 0.0f;
+    *(float*)(roadSite.data() + OBJ_POS_OFFSET + 4u) = 0.0f;
+    *(float*)(roadSite.data() + OBJ_POS_OFFSET + 8u) = 0.0f;
+    *(float*)(n0.data() + 4u) = -1300.0f;
+    *(float*)(n1.data() + 4u) = -1100.0f;
+
+    TEST_CHECK(TwoStates_GetBuildingOwnerSlot(roadSite.data()) == 1);
+    TEST_CHECK(TwoStates_LookupBuildingOwnerCachedForTest(roadSite.data()) == 1);
+
+    // Auto-search (checkFilters=1): West CO allowed, East CO blocked on West road site.
+    TEST_CHECK(TwoStates_AssignConstructionOfficeForTest(world, westCo.data(), roadSite.data(), 100.0f, 1u, 0u, 0u));
+    TEST_CHECK(!TwoStates_AssignConstructionOfficeForTest(world, eastCo.data(), roadSite.data(), 100.0f, 1u, 0u, 0u));
+
+    std::vector<BYTE*> empty;
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, empty);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, empty);
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
 } // namespace
 
 bool Test_TwoStatesVehicleOwnershipAndAutoReplace()
@@ -4966,6 +5047,10 @@ bool Test_TwoStatesVehicleOwnershipAndAutoReplace()
     printf("    [VehOwn-4: CreateVehicle a7==0 + Auto-Replace Rule Isolation & pf Candidate Filter] ...\n");
     fflush(stdout);
     if (!SubTest_VehOwn_CreateVehicleNonFactoryAndAutoReplaceIso()) return false;
+
+    printf("    [VehOwn-5: Null-Type Segment Construction Midpoint Position & CO Auto-Search Symmetry] ...\n");
+    fflush(stdout);
+    if (!SubTest_VehOwn_NullTypeSegmentConstructionPosAndCoAutoSearch()) return false;
 
     return true;
 }

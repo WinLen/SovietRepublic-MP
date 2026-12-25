@@ -313,8 +313,8 @@ static bool SubTest_M5_C1_R6_CityDeletionBoundsAndCompactionStress()
     if (Rename_ApplyDeleteCommand(&msg, sizeof(msg))) return false;
     msg.magic = M5_C1_MAGIC;
 
-    // 2. Populate 16 Mock Cities (allocating 256 bytes per city POD)
-    std::vector<std::vector<BYTE>> cities(16, std::vector<BYTE>(256, 0));
+    // 2. Populate 16 Mock Cities (allocating real CITY_STRUCT_BYTES = 0x1C0 per city POD)
+    std::vector<std::vector<BYTE>> cities(16, std::vector<BYTE>(CITY_STRUCT_BYTES, 0));
     std::vector<uint64_t> cityPtrs(16);
 
     for (size_t i = 0; i < 16; ++i) {

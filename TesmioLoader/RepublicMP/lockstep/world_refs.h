@@ -77,6 +77,10 @@ U64 Ref_FindBuildMenuRecord(U64 world, int place, const char* name, size_t nameB
 bool Ref_IsSpaceVehicleType(U64 vehTypePtr);
 bool Ref_IsSpaceLaunchPadBuilding(U64 building);
 
+// Resolves world position for buildings and null-type network construction sites (+0x5D0 midpoint).
+// Leaf-SEH isolated per call so a bad/unmapped +0x5D0 never unwinds an enclosing batch __try.
+bool Ref_SafeReadEffectiveStructureWorldPos(const unsigned char* bld, float* outX, float* outY, float* outZ);
+
 struct TsmRoutineSig;
 bool Ref_CheckRoutineTable(int* cache, const TsmRoutineSig* table, size_t count, const char* moduleTag);
 

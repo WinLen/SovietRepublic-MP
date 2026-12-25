@@ -9213,24 +9213,25 @@ static bool SubTest_V1824_WeatherResetHashAndLockstepMute()
     TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_WETNESS_OFFSET) == 1.0f);
     Determinism_SetActiveForTest(false);
 
-    // 3. StateHash_Compute hashes safe weather offsets (e.g. 0xEA4 precip) and [seg+0xE8..0xF0) snow bytes,
-    //    while remaining invariant to render/camera/UI offsets (0x5C0, 0xE64..0xE84, 0xE9C).
+    // 3. StateHash_Compute hashes safe weather offsets (e.g. 0xEA4 precip) and segment snow vector length
+    //    topology ([seg+0xE8..0xF0)), while remaining invariant to render/camera/UI offsets
+    //    (0x5C0, 0xE64..0xE84, 0xE9C) and per-subcell mutable tire-track/snowplow bytes.
     std::vector<BYTE> bld(BUILDING_STRUCT_BYTES, 0u);
     std::vector<BYTE*> blds = { bld.data() };
     WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, blds);
 
     std::vector<BYTE> netMgr(0x300u, 0u);
     std::vector<BYTE> seg(0x200u, 0u);
-    std::vector<uint8_t> snowBytes = { 12u, 34u };
+    std::vector<uint8_t> snowBytes = { 12u, 34u, 56u };
     *reinterpret_cast<int32_t*>(seg.data() + SEG_TYPE_OFFSET) = 1;
     *reinterpret_cast<int32_t*>(seg.data() + SEG_DIRECTION_OFFSET) = 0;
     *reinterpret_cast<uint8_t**>(seg.data() + SEG_SNOW_BEGIN_OFFSET) = snowBytes.data();
-    *reinterpret_cast<uint8_t**>(seg.data() + SEG_SNOW_END_OFFSET) = snowBytes.data() + snowBytes.size();
+    *reinterpret_cast<uint8_t**>(seg.data() + SEG_SNOW_END_OFFSET) = snowBytes.data() + 2u;
     std::vector<BYTE*> segs = { seg.data() };
     WriteMockVectorHeader(netMgr.data() + MGR_SEGMENTS_BEGIN_OFFSET, segs);
     *reinterpret_cast<BYTE**>(world + 0xF840u) = netMgr.data();
 
-    StateSummary sBase = {}, sUnsafeMut = {}, sPrecipMut = {}, sSnowMut = {};
+    StateSummary sBase = {}, sUnsafeMut = {}, sPrecipMut = {}, sSnowByteMut = {}, sSnowLenMut = {};
     TEST_CHECK(StateHash_Compute(&sBase));
 
     *reinterpret_cast<int32_t*>(world + WORLD_DAY_START_RESET_OFFSET) = 99;
@@ -9247,8 +9248,12 @@ static bool SubTest_V1824_WeatherResetHashAndLockstepMute()
 
     *reinterpret_cast<float*>(world + WORLD_WEATHER_PRECIP_OFFSET) = 0.0f;
     snowBytes[1] = 99u;
-    TEST_CHECK(StateHash_Compute(&sSnowMut));
-    TEST_CHECK(sSnowMut.hashNetworks != sBase.hashNetworks);
+    TEST_CHECK(StateHash_Compute(&sSnowByteMut));
+    TEST_CHECK(sSnowByteMut.hashNetworks == sBase.hashNetworks);
+
+    *reinterpret_cast<uint8_t**>(seg.data() + SEG_SNOW_END_OFFSET) = snowBytes.data() + 3u;
+    TEST_CHECK(StateHash_Compute(&sSnowLenMut));
+    TEST_CHECK(sSnowLenMut.hashNetworks != sBase.hashNetworks);
 
     ResetMockWorldMemory();
     return true;
@@ -9405,8 +9410,8 @@ static bool SubTest_Wave2Part1_CityDeleteReturnAndWindowClose()
     ResetMockWorldMemory();
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    std::vector<BYTE> cityA(0x100u, 0u);
-    std::vector<BYTE> cityB(0x100u, 0u);
+    std::vector<BYTE> cityA(CITY_STRUCT_BYTES, 0u);
+    std::vector<BYTE> cityB(CITY_STRUCT_BYTES, 0u);
     const float posA[3] = { 100.0f, 10.0f, 200.0f };
     const float posB[3] = { 300.0f, 10.0f, 400.0f };
     memcpy(cityA.data() + 4u, posA, sizeof(posA));
@@ -9445,7 +9450,63 @@ static bool SubTest_Wave2Part1_CityDeleteReturnAndWindowClose()
     TEST_CHECK(wndA[WND_SHOULD_CLOSE_OFFSET] == 1u);
     TEST_CHECK(wndB[WND_SHOULD_CLOSE_OFFSET] == 0u);
 
+    // 3. Post-CITY_DELETE scrub rebinds >1000m buildings and null-type road construction sites
+    //    pointing to deletedCity (or a non-surviving city) onto the nearest surviving city.
+    std::vector<BYTE> cityC(CITY_STRUCT_BYTES, 0u);
+    std::vector<BYTE> cityDying(CITY_STRUCT_BYTES, 0u);
+    std::vector<BYTE> cityNearEast(CITY_STRUCT_BYTES, 0u);
+    const float posC[3] = { 2000.0f, 10.0f, 0.0f };
+    const float posDying[3] = { 1800.0f, 10.0f, 0.0f };
+    const float posNearEast[3] = { 1700.0f, 10.0f, 0.0f };
+    memcpy(cityC.data() + 4u, posC, sizeof(posC));
+    memcpy(cityDying.data() + 4u, posDying, sizeof(posDying));
+    cityDying[CITY_MARKED_FOR_DELETE_OFFSET] = 1u; // marked for delete: must be ignored
+    memcpy(cityNearEast.data() + 4u, posNearEast, sizeof(posNearEast));
+    g_v1825CityListStorage = { cityB.data(), cityC.data(), cityDying.data(), cityNearEast.data() };
+    WriteMockVectorHeader(world + 0x103E8u, g_v1825CityListStorage);
+
+    std::vector<BYTE> farBld(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> farBldType(0x400u, 0u);
+    *reinterpret_cast<BYTE**>(farBld.data() + BLD_TYPE_OFFSET) = farBldType.data();
+    *reinterpret_cast<float*>(farBld.data() + OBJ_POS_OFFSET) = 1840.0f;
+    *reinterpret_cast<float*>(farBld.data() + OBJ_POS_OFFSET + 8u) = 0.0f;
+    *reinterpret_cast<uintptr_t*>(farBld.data() + BLD_AREA_PTR_OFF) = reinterpret_cast<uintptr_t>(cityA.data());
+    std::vector<BYTE*> farBlds = { farBld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, farBlds);
+
+    std::vector<BYTE> roadSite(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> seg(0x80u, 0u);
+    std::vector<BYTE> n0(0x20u, 0u), n1(0x20u, 0u);
+    *reinterpret_cast<float*>(n0.data() + 4u) = 250.0f;
+    *reinterpret_cast<float*>(n0.data() + 12u) = 380.0f;
+    *reinterpret_cast<float*>(n1.data() + 4u) = 350.0f;
+    *reinterpret_cast<float*>(n1.data() + 12u) = 420.0f;
+    *reinterpret_cast<BYTE**>(seg.data() + RAIL_SEG_NODE0_OFFSET) = n0.data();
+    *reinterpret_cast<BYTE**>(seg.data() + RAIL_SEG_NODE1_OFFSET) = n1.data();
+    *reinterpret_cast<BYTE**>(roadSite.data() + BLD_TYPE_OFFSET) = nullptr;
+    *reinterpret_cast<BYTE**>(roadSite.data() + BLD_CONSTR_SITE_PTR_OFFSET) = seg.data();
+    *reinterpret_cast<uintptr_t*>(roadSite.data() + BLD_AREA_PTR_OFF) = reinterpret_cast<uintptr_t>(cityA.data());
+    std::vector<BYTE*> conSites = { roadSite.data() };
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conSites);
+
+    TEST_CHECK(Rename_ScrubDeletedCityPtrsForTest(world, cityA.data()) == 2u);
+    TEST_CHECK(*reinterpret_cast<BYTE**>(farBld.data() + BLD_AREA_PTR_OFF) == cityNearEast.data());
+    TEST_CHECK(*reinterpret_cast<BYTE**>(roadSite.data() + BLD_AREA_PTR_OFF) == cityB.data());
+
+    // Calling again is idempotent (0 residual pointers).
+    TEST_CHECK(Rename_ScrubDeletedCityPtrsForTest(world, cityA.data()) == 0u);
+
+    // deletedCity == nullptr still detects removed pointers absent from CITY_LIST.
+    *reinterpret_cast<uintptr_t*>(farBld.data() + BLD_AREA_PTR_OFF) = reinterpret_cast<uintptr_t>(cityA.data());
+    TEST_CHECK(Rename_ScrubDeletedCityPtrsForTest(world, nullptr) == 1u);
+    TEST_CHECK(*reinterpret_cast<BYTE**>(farBld.data() + BLD_AREA_PTR_OFF) == cityNearEast.data());
+
+    // Deleting the last surviving city clears residual BLD_AREA_PTR_OFF pointers to nullptr.
     g_v1825CityListStorage.clear();
+    WriteMockVectorHeader(world + 0x103E8u, g_v1825CityListStorage);
+    TEST_CHECK(Rename_ScrubDeletedCityPtrsForTest(world, cityB.data()) == 2u);
+    TEST_CHECK(*reinterpret_cast<BYTE**>(farBld.data() + BLD_AREA_PTR_OFF) == nullptr);
+    TEST_CHECK(*reinterpret_cast<BYTE**>(roadSite.data() + BLD_AREA_PTR_OFF) == nullptr);
     ResetMockWorldMemory();
     return true;
 }

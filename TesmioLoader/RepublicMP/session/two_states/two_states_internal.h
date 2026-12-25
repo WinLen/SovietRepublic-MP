@@ -15,6 +15,7 @@
 #include "../../lockstep/building_switches.h"
 #include "../../lockstep/commands.h"
 #include "../../lockstep/lockstep_net.h"
+#include "../../lockstep/world_refs.h"
 #include "../../world_sync/buildings/build_sync.h"
 #include "../../world_sync/networks/road_sync.h"
 #include "../../determinism/determinism.h"
@@ -403,9 +404,8 @@ static inline int LookupBldPtrOwnerInSlotsRawOnly(const BldPtrOwnerSlot* slots, 
             idx = (idx + 1) & mask;
         }
     }
-    const float bx = *(const float*)(bld + OBJ_POS_OFFSET);
-    const float bz = *(const float*)(bld + OBJ_POS_OFFSET + 8);
-    if (!isfinite(bx) || !isfinite(bz)) return 1;
+    float bx = 0.0f, bz = 0.0f;
+    if (!Ref_SafeReadEffectiveStructureWorldPos(bld, &bx, nullptr, &bz)) return 1;
     return (TwoStates_BorderSignedDistance(bx, bz) < 0.0f) ? 1 : 2;
 }
 

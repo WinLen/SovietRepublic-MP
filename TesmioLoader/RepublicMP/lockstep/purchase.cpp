@@ -953,7 +953,7 @@ static void ResetConstructionOfficeDispatchCooldown(BYTE* depot, unsigned dkind)
     // Normalize +0xFC4 dispatch cooldown to 0 on purchase so Host and Client evaluate post-purchase
     // CO dispatch on the exact same simulation tick in Mode=0 and Mode=1.
     if (dkind == 0x0Cu || dkind == 0x0Eu) {
-        (void)SafeWritePod(depot + BLD_CO_DISPATCH_COOLDOWN_OFFSET, (int)0);
+        (void)SafeWritePod(depot + BLD_CO_DISPATCH_COOLDOWN_OFFSET, 0.0f);
     }
 }
 

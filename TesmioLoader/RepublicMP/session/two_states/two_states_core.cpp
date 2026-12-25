@@ -284,17 +284,9 @@ bool SwapWorldPtrVecForState(BYTE* world, size_t vecOff, int targetState,
 int ResolveBuildingOwnerFast(const BYTE* b)
 {
     if (!b || !IsPointerLikeX64((uintptr_t)b)) return 1;
-    int owner = 1;
-    DiagLog_BeginSafeSeh();
-    __try {
-        float x = *(const float*)(b + OBJ_POS_OFFSET);
-        float z = *(const float*)(b + OBJ_POS_OFFSET + 8);
-        owner = TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(x, z), x, z);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        owner = 1;
-    }
-    DiagLog_EndSafeSeh();
-    return owner;
+    float x = 0.0f, z = 0.0f;
+    if (!Ref_SafeReadEffectiveStructureWorldPos(b, &x, nullptr, &z)) return 1;
+    return TwoStates_GetBuildingOwner(TwoStates_BuildingPosKey(x, z), x, z);
 }
 
 static constexpr size_t kInlineBldCacheSlots = 512;    // 8 KB (L1-resident)
@@ -358,8 +350,8 @@ static void InsertStructureVecIntoCache(BldPtrOwnerSlot* slots, size_t mask,
     for (const BYTE* const* it = vecB; it < vecE; ++it) {
         const BYTE* bld = *it;
         if (!bld || !IsPointerLikeX64((uintptr_t)bld)) continue;
-        float x = *(const float*)(bld + OBJ_POS_OFFSET);
-        float z = *(const float*)(bld + OBJ_POS_OFFSET + 8);
+        float x = 0.0f, z = 0.0f;
+        if (!Ref_SafeReadEffectiveStructureWorldPos(bld, &x, nullptr, &z)) continue;
         int owner = (TwoStates_BorderSignedDistance(x, z) < 0.0f) ? 1 : 2;
         if (hasMap) {
             int posKey = TwoStates_BuildingPosKey(x, z);
@@ -710,9 +702,8 @@ static int GetStrictBuildingOwnerSafe(const BYTE* bld)
     if (!bld || !IsPointerLikeX64((uintptr_t)bld)) return 0;
     float bx = 0.0f, bz = 0.0f;
     int bldId = 0;
-    if (!SafeReadPod(bld + OBJ_POS_OFFSET, &bx) ||
-        !SafeReadPod(bld + OBJ_POS_OFFSET + 8, &bz) ||
-        !isfinite(bx) || !isfinite(bz) || fabsf(bx) >= 50000.0f || fabsf(bz) >= 50000.0f) {
+    if (!Ref_SafeReadEffectiveStructureWorldPos(bld, &bx, nullptr, &bz) ||
+        fabsf(bx) >= 50000.0f || fabsf(bz) >= 50000.0f) {
         return 0;
     }
     (void)SafeReadPod(bld, &bldId);
@@ -837,9 +828,9 @@ static int FindFirstZoneStopRaw(const BYTE* vecHdr)
     for (size_t i = 0; i < limit; ++i) {
         const BYTE* bld = stops[i];
         if (!bld || !IsPointerLikeX64((uintptr_t)bld)) continue;
-        const float bx = *(const float*)(bld + OBJ_POS_OFFSET);
-        const float bz = *(const float*)(bld + OBJ_POS_OFFSET + 8);
-        if (!isfinite(bx) || !isfinite(bz) || fabsf(bx) >= 50000.0f || fabsf(bz) >= 50000.0f) continue;
+        float bx = 0.0f, bz = 0.0f;
+        if (!Ref_SafeReadEffectiveStructureWorldPos(bld, &bx, nullptr, &bz) ||
+            fabsf(bx) >= 50000.0f || fabsf(bz) >= 50000.0f) continue;
         const int zone = TwoStates_GetZoneAt(bx, bz);
         if (zone == 1 || zone == 2) return zone;
     }

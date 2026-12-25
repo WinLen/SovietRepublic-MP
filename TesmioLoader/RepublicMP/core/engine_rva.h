@@ -3499,7 +3499,13 @@ static_assert(C3D_RVA_WAVE_READ_MMIO == 0x115020u &&
 #define SEG_SNOW_END_OFFSET                 0xF0u     // std::vector<uint8_t>::_Mylast on road segment (0x44F2D1)
 #endif
 #ifndef BLD_CO_DISPATCH_COOLDOWN_OFFSET
-#define BLD_CO_DISPATCH_COOLDOWN_OFFSET     0xFC4u    // int32/cooldown cleared on CO vehicle dispatch (0x16220D)
+#define BLD_CO_DISPATCH_COOLDOWN_OFFSET     0xFC4u    // float CO dispatch cooldown timer (0x1613B9..0x1613EA, reset to 0.0f at 0x16220D)
+#endif
+#ifndef CITY_STRUCT_BYTES
+#define CITY_STRUCT_BYTES                   0x1C0u    // operator_delete(city, 0x1C0) at 0x34E475
+#endif
+#ifndef CITY_MARKED_FOR_DELETE_OFFSET
+#define CITY_MARKED_FOR_DELETE_OFFSET       0x118u    // uint8_t isDeleting set to 1 at 0x34E1EA
 #endif
 #ifndef RVA_WND_CLEAR_CACHES
 #define RVA_WND_CLEAR_CACHES                0x723360u // void __fastcall(void* unused, void* wnd) called at 0x17BF73

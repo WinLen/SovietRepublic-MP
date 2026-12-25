@@ -453,7 +453,7 @@ static bool SubTest_T1_R6_CityNameSyncAndDeletion()
     TwoStates_OnSessionEnded();
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    std::vector<BYTE> city0(128, 0), city1(128, 0);
+    std::vector<BYTE> city0(CITY_STRUCT_BYTES, 0), city1(CITY_STRUCT_BYTES, 0);
     *(float*)(city0.data() + 4) = -500.0f;
     *(float*)(city0.data() + 12) = 100.0f;
     wcscpy_s((wchar_t*)(city0.data() + 0x10), 32, L"CityWest");
@@ -1479,7 +1479,7 @@ static bool SubTest_T2_R6_CityNameSyncAndDeletion_Boundaries()
     TwoStates_OnSessionEnded();
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    std::vector<BYTE> city(128, 0);
+    std::vector<BYTE> city(CITY_STRUCT_BYTES, 0);
     *(float*)(city.data() + 4) = 100.0f;
     *(float*)(city.data() + 12) = 100.0f;
     wcscpy_s((wchar_t*)(city.data() + 0x10), 32, L"Initial");
@@ -2272,7 +2272,7 @@ static bool SubTest_T3_Cross_3_CityOperationsWithResearch()
     TwoStates_OnSessionEnded();
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
 
-    std::vector<BYTE> city(128, 0);
+    std::vector<BYTE> city(CITY_STRUCT_BYTES, 0);
     *(float*)(city.data() + 4) = 100.0f;
     *(float*)(city.data() + 12) = 100.0f;
     wcscpy_s((wchar_t*)(city.data() + 0x10), 32, L"Universitetsk");
@@ -2654,7 +2654,7 @@ static bool SubTest_T4_Scenario_2_SaveReloadAndExpansion()
 
     // City rename
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
-    std::vector<BYTE> city(128, 0);
+    std::vector<BYTE> city(CITY_STRUCT_BYTES, 0);
     *(float*)(city.data() + 4) = 200.0f;
     *(float*)(city.data() + 12) = 200.0f;
     wcscpy_s((wchar_t*)(city.data() + 0x10), 32, L"Sovietsk");

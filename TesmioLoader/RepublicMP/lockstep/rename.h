@@ -47,4 +47,5 @@ void Rename_InvokeCityReassignForTest(void* world, float* pos,
                                       void (__fastcall* mockOrigReassign)(void* world, float* pos),
                                       bool simulateInCityDelete = false);
 long Rename_GetCityDeleteDepthForTest(void);
+unsigned Rename_ScrubDeletedCityPtrsForTest(void* world, void* deletedCity);
 

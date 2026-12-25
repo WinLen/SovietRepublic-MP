@@ -332,19 +332,28 @@ static void HashNetworkMgrNodes(BYTE* mgr, long long outNodes, unsigned long lon
     HashNetworkMgrNodeRange(nodeList, outNodes - 4096, outNodes, h);
 }
 
-static void MixSegmentSnowBytes(const BYTE* seg, unsigned long long& h)
+static bool TryGetSegmentSnowSliceRaw(const BYTE* seg, const uint8_t** outBytes, int* outLen)
 {
+    if (outBytes) *outBytes = nullptr;
+    if (outLen) *outLen = 0;
+    if (!IsCanonicalAlignedPtrX64(seg)) return false;
     const uintptr_t snowB = *reinterpret_cast<const uintptr_t*>(seg + SEG_SNOW_BEGIN_OFFSET);
     const uintptr_t snowE = *reinterpret_cast<const uintptr_t*>(seg + SEG_SNOW_END_OFFSET);
     if (!snowB || snowE <= snowB || (snowE - snowB) > 4096u ||
-        !IsPointerLikeX64(static_cast<uint64_t>(snowB)) ||
-        !IsPointerLikeX64(static_cast<uint64_t>((snowE - 1u) & ~uintptr_t(7)))) {
-        MixInt(h, 0);
-        return;
+        !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(snowB), 1u) ||
+        !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(snowE - 1u), 1u)) {
+        return false;
     }
-    const size_t len = static_cast<size_t>(snowE - snowB);
-    MixInt(h, static_cast<int>(len));
-    Mix(h, reinterpret_cast<const void*>(snowB), len);
+    if (outBytes) *outBytes = reinterpret_cast<const uint8_t*>(snowB);
+    if (outLen) *outLen = static_cast<int>(snowE - snowB);
+    return true;
+}
+
+static void MixSegmentSnowTopology(const BYTE* seg, unsigned long long& h)
+{
+    int snowLen = 0;
+    (void)TryGetSegmentSnowSliceRaw(seg, nullptr, &snowLen);
+    MixInt(h, snowLen);
 }
 
 static void HashSegSlice(BYTE** segList, long long start, long long end, unsigned long long& h)
@@ -354,7 +363,7 @@ static void HashSegSlice(BYTE** segList, long long start, long long end, unsigne
         if (!seg) { MixInt(h, -1); continue; }
         MixInt(h, *(int*)(seg + SEG_TYPE_OFFSET));
         MixInt(h, *(int*)(seg + SEG_DIRECTION_OFFSET));
-        MixSegmentSnowBytes(seg, h);
+        MixSegmentSnowTopology(seg, h);
     }
 }
 
@@ -904,6 +913,10 @@ struct DesyncVehInfo {
     int sched;
     int curBld;
     int bayBld;
+    int homeBld;
+    int depotBld;
+    int stopCount;
+    const BYTE* vehPtr;
     long long cargoCount;
     unsigned long long cargoHash;
     double cargoSum;
@@ -947,7 +960,7 @@ struct DesyncCitSnapshot {
 
 static int SafeReadBldIndexPtr(const BYTE* ptr)
 {
-    return IsPointerLikeX64((uint64_t)(uintptr_t)ptr) ? *(const int*)(ptr + BLD_INDEX_OFFSET) : -1;
+    return IsCanonicalAlignedPtrX64(ptr) ? *(const int*)(ptr + BLD_INDEX_OFFSET) : -1;
 }
 
 static void AppendStorageEntries(BYTE* vec, char* out, size_t outSize,
@@ -999,16 +1012,22 @@ static bool ReadDesyncVehRow(BYTE* w, long long idx, DesyncVehInfo* out)
     memset(out, 0, sizeof(*out));
     out->curBld = -1;
     out->bayBld = -1;
+    out->homeBld = -1;
+    out->depotBld = -1;
     bool ok = false;
     DiagLog_BeginSafeSeh();
     __try {
         BYTE** vl = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE* v = vl ? vl[idx] : nullptr;
-        if (v && IsPointerLikeX64((uint64_t)(uintptr_t)v)) {
+        if (v && IsCanonicalAlignedPtrX64(v)) {
+            out->vehPtr = v;
             out->id = *(const unsigned*)(v + VEH_INDEX_OFFSET);
             out->sched = *(const int*)(v + VEH_SCHED_IDX_OFFSET);
             out->curBld = SafeReadBldIndexPtr(*(const BYTE* const*)(v + VEH_CUR_BLD_OFFSET));
             out->bayBld = SafeReadBldIndexPtr(*(const BYTE* const*)(v + VEH_BAY_TARGET_BLD_OFFSET));
+            out->homeBld = SafeReadBldIndexPtr(*(const BYTE* const*)(v + VEH_HOME_OFFSET));
+            out->depotBld = SafeReadBldIndexPtr(*(const BYTE* const*)(v + VEH_DEPOT_OFFSET));
+            out->stopCount = static_cast<int>(Count(v + VEH_STOP_BLD_PTR_VEC_OFF, sizeof(BYTE*)));
             out->cargoCount = Count(v + VEH_CARGO_OFFSET, ENTRY_SIZE);
             out->cargoHash = 0xcbf29ce484222325ull;
             MixEntries(out->cargoHash, v + VEH_CARGO_OFFSET, out->cargoSum);
@@ -1104,8 +1123,12 @@ static void MixDesyncVehBucket(DesyncVehBucketAcc* acc, long long idx, bool vali
 
 static void LogDesyncVehRow(unsigned long long tick, long long idx, const DesyncVehInfo& info)
 {
-    Logf("republicmp  DESYNC_DUMP[veh] t=%llu i=%lld id=%u sched=%d bld=(%d,%d) cargoN=%lld cargoH=%016llX cargoSum=%.3f pos=(%.2f,%.2f,%.2f) cargo=[%s]",
-         tick, idx, info.id, info.sched, info.curBld, info.bayBld, info.cargoCount,
+    const int owner = (info.vehPtr && TwoStates_IsActive())
+        ? TwoStates_GetVehicleOwner(static_cast<int>(info.id), info.vehPtr)
+        : 0;
+    Logf("republicmp  DESYNC_DUMP[veh] t=%llu i=%lld id=%u own=%d sched=%d bld=(%d,%d) home=(%d,%d) stops=%d cargoN=%lld cargoH=%016llX cargoSum=%.3f pos=(%.2f,%.2f,%.2f) cargo=[%s]",
+         tick, idx, info.id, owner, info.sched, info.curBld, info.bayBld,
+         info.homeBld, info.depotBld, info.stopCount, info.cargoCount,
          info.cargoHash, info.cargoSum, info.pos[0], info.pos[1], info.pos[2], info.cargoDetail);
 }
 
@@ -1589,7 +1612,7 @@ static void HashNetworkMgrSegRange(BYTE** segList, long long start, long long en
         (void)SafeReadPod(seg + SEG_DIRECTION_OFFSET, &segDir);
         MixInt(h, segType);
         MixInt(h, segDir);
-        MixSegmentSnowBytes(seg, h);
+        MixSegmentSnowTopology(seg, h);
         MixNetworkEndpointPos(seg, 0x20u, h);
         MixNetworkEndpointPos(seg, 0x28u, h);
     }
@@ -1672,6 +1695,73 @@ static void LogDesyncWeather(BYTE* w, unsigned long long tick)
          tick, temp, tempTarget, tempTimer, snowing, snowTimer, season, sky, precip, wetness, wind, windTarget, windTimer);
 }
 
+struct RoadSegSnowInfo {
+    int type;
+    int dir;
+    int snowLen;
+    int snowNZ;
+    int snowMax;
+    unsigned long long snowH;
+};
+
+static void AccumulateSnowByteStatsRaw(const uint8_t* bytes, int len, RoadSegSnowInfo* out)
+{
+    out->snowLen = len;
+    for (int k = 0; k < len; ++k) {
+        const uint8_t v = bytes[k];
+        if (v != 0u) ++out->snowNZ;
+        if (static_cast<int>(v) > out->snowMax) out->snowMax = static_cast<int>(v);
+    }
+    Mix(out->snowH, bytes, static_cast<size_t>(len));
+}
+
+static bool ReadRoadSegSnowRowSeh(BYTE* mgr, long long idx, RoadSegSnowInfo* out)
+{
+    memset(out, 0, sizeof(*out));
+    out->type = -1;
+    out->dir = -1;
+    out->snowH = 0xcbf29ce484222325ull;
+    if (!IsCanonicalAlignedPtrX64(mgr) || idx < 0) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** listBeg = *reinterpret_cast<BYTE***>(mgr + MGR_SEGMENTS_BEGIN_OFFSET);
+        BYTE** listEnd = *reinterpret_cast<BYTE***>(mgr + MGR_SEGMENTS_BEGIN_OFFSET + 8u);
+        if (IsCanonicalAlignedPtrX64(listBeg) && listEnd > listBeg &&
+            static_cast<size_t>(idx) < static_cast<size_t>(listEnd - listBeg)) {
+            BYTE* seg = listBeg[idx];
+            if (IsCanonicalAlignedPtrX64(seg)) {
+                out->type = *reinterpret_cast<const int*>(seg + SEG_TYPE_OFFSET);
+                out->dir = *reinterpret_cast<const int*>(seg + SEG_DIRECTION_OFFSET);
+                const uint8_t* bytes = nullptr;
+                int len = 0;
+                if (TryGetSegmentSnowSliceRaw(seg, &bytes, &len)) {
+                    AccumulateSnowByteStatsRaw(bytes, len, out);
+                }
+                ok = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void EmitRoadSegmentSnowSummary(BYTE* mgr, const char* netName, long long segs,
+                                       unsigned long long tick)
+{
+    if (!mgr || segs <= 0) return;
+    const long long start = (segs > 16) ? (segs - 16) : 0;
+    for (long long s = start; s < segs; ++s) {
+        RoadSegSnowInfo info = {};
+        if (ReadRoadSegSnowRowSeh(mgr, s, &info)) {
+            Logf("republicmp  DESYNC_DUMP[net_seg] t=%llu net=%s s=%lld type=%d dir=%d snowLen=%d snowNZ=%d snowMax=%d snowH=%016llX",
+                 tick, netName, s, info.type, info.dir, info.snowLen, info.snowNZ, info.snowMax, info.snowH);
+        }
+    }
+}
+
 static void LogDesyncNetworks(BYTE* w, unsigned long long tick)
 {
     LogDesyncWeather(w, tick);
@@ -1699,6 +1789,9 @@ static void LogDesyncNetworks(BYTE* w, unsigned long long tick)
             if (mgr) {
                 EmitNetworkKindBuckets(mgr, desc.name, false, nodes, tick);
                 EmitNetworkKindBuckets(mgr, desc.name, true, segs, tick);
+                if ((desc.worldOff == 0xF840u || desc.worldOff == 0xF848u) && segs > 0) {
+                    EmitRoadSegmentSnowSummary(mgr, desc.name, segs, tick);
+                }
             }
         } else {
             Logf("republicmp  DESYNC_DUMP[net] t=%llu i=%d off=0x%X name=%s fault=1",

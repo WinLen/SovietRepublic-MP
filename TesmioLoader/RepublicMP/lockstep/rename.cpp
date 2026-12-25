@@ -13,6 +13,7 @@
 #include <intrin.h>
 #include <math.h>
 #include <string.h>
+#include <vector>
 
 typedef unsigned __int64 U64;
 
@@ -553,6 +554,172 @@ static int FindCityIndex(void* p)
     return -1;
 }
 
+struct SurvivingCitySnap {
+    U64 ptr;
+    float x;
+    float z;
+};
+
+static bool CollectSurvivingCitiesSeh(U64 world, U64 deletedCity,
+                                      SurvivingCitySnap* out, unsigned cap, unsigned* outCount)
+{
+    *outCount = 0;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const U64 begin = Q(world + CITY_LIST);
+        const U64 end = Q(world + CITY_LIST + 8u);
+        if (begin == end) {
+            ok = true;
+        } else if (end > begin && ((end - begin) & 7u) == 0u &&
+                   ((end - begin) >> 3) <= MAX_CITIES &&
+                   IsCanonicalAlignedPtrX64((const void*)begin)) {
+            const unsigned cityCount = static_cast<unsigned>((end - begin) >> 3);
+            unsigned written = 0;
+            for (unsigned i = 0; i < cityCount && written < cap; ++i) {
+                const U64 cand = Q(begin + (U64)i * 8u);
+                if (!cand || cand == deletedCity || !IsCanonicalAlignedPtrX64((const void*)cand)) continue;
+                if (*(const BYTE*)(cand + CITY_MARKED_FOR_DELETE_OFFSET) != 0u) continue;
+                const float cx = *(const float*)(cand + CITY_POSITION);
+                const float cz = *(const float*)(cand + CITY_POSITION + 8u);
+                out[written].ptr = cand;
+                out[written].x = isfinite(cx) ? cx : 0.0f;
+                out[written].z = isfinite(cz) ? cz : 0.0f;
+                ++written;
+            }
+            *outCount = written;
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outCount = 0;
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool IsSurvivingCitySnap(const SurvivingCitySnap* surv, unsigned survCount, U64 candidate, U64* ioMru)
+{
+    if (!candidate) return false;
+    if (ioMru && candidate == *ioMru) return true;
+    for (unsigned i = 0; i < survCount; ++i) {
+        if (surv[i].ptr == candidate) {
+            if (ioMru) *ioMru = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+static U64 FindNearestSurvivingCitySnap(const SurvivingCitySnap* surv, unsigned survCount, float bx, float bz)
+{
+    if (survCount == 0) return 0;
+    U64 bestCity = 0;
+    float bestDistSq = 0.0f;
+    for (unsigned i = 0; i < survCount; ++i) {
+        const float dx = surv[i].x - bx;
+        const float dz = surv[i].z - bz;
+        const float d2 = dx * dx + dz * dz;
+        if (bestCity == 0 || (isfinite(d2) && d2 < bestDistSq)) {
+            bestDistSq = d2;
+            bestCity = surv[i].ptr;
+        }
+    }
+    return bestCity;
+}
+
+static bool ReadStructureListBoundsSeh(U64 world, unsigned vecOff, U64* outBegin, unsigned* outCount)
+{
+    *outBegin = 0;
+    *outCount = 0;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        U64 begin = 0;
+        unsigned count = 0;
+        if (List(world + vecOff, 200000u, begin, count) && count > 0 &&
+            IsCanonicalAlignedPtrX64((const void*)begin)) {
+            *outBegin = begin;
+            *outCount = count;
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outBegin = 0;
+        *outCount = 0;
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool ScrubSingleStructureEntrySeh(U64 vecBegin, unsigned idx, U64 deletedCity,
+                                         const SurvivingCitySnap* surv, unsigned survCount, U64* ioMru)
+{
+    bool scrubbed = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const U64 bld = Q(vecBegin + (U64)idx * 8u);
+        if (IsCanonicalAlignedPtrX64((const void*)bld)) {
+            const U64 curCity = Q(bld + BLD_AREA_PTR_OFF);
+            if (curCity && (curCity == deletedCity || !IsSurvivingCitySnap(surv, survCount, curCity, ioMru))) {
+                if (survCount == 0) {
+                    *(U64*)(bld + BLD_AREA_PTR_OFF) = 0;
+                    scrubbed = true;
+                } else {
+                    float bx = 0.0f, bz = 0.0f;
+                    if (!Ref_SafeReadEffectiveStructureWorldPos((const BYTE*)bld, &bx, nullptr, &bz)) {
+                        bx = 0.0f;
+                        bz = 0.0f;
+                    }
+                    const U64 nearest = FindNearestSurvivingCitySnap(surv, survCount, bx, bz);
+                    if (nearest) {
+                        *(U64*)(bld + BLD_AREA_PTR_OFF) = nearest;
+                        scrubbed = true;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        scrubbed = false;
+    }
+    DiagLog_EndSafeSeh();
+    return scrubbed;
+}
+
+static unsigned ScrubCityListVector(U64 world, unsigned vecOff, U64 deletedCity,
+                                    const SurvivingCitySnap* surv, unsigned survCount, U64* ioMru)
+{
+    U64 begin = 0;
+    unsigned count = 0;
+    if (!ReadStructureListBoundsSeh(world, vecOff, &begin, &count)) return 0;
+    unsigned scrubbed = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (ScrubSingleStructureEntrySeh(begin, i, deletedCity, surv, survCount, ioMru)) {
+            ++scrubbed;
+        }
+    }
+    return scrubbed;
+}
+
+static unsigned ScrubDeletedCityFromWorldStructures(U64 world, U64 deletedCity)
+{
+    if (!world) return 0;
+    std::vector<SurvivingCitySnap> surv(MAX_CITIES);
+    unsigned survCount = 0;
+    if (!CollectSurvivingCitiesSeh(world, deletedCity, surv.data(), MAX_CITIES, &survCount)) {
+        return 0;
+    }
+    U64 mru = 0;
+    unsigned scrubbed = 0;
+    scrubbed += ScrubCityListVector(world, WORLD_BUILDINGS_OFFSET, deletedCity, surv.data(), survCount, &mru);
+    scrubbed += ScrubCityListVector(world, WORLD_CONSTRUCTIONS_OFFSET, deletedCity, surv.data(), survCount, &mru);
+    if (scrubbed > 0) {
+        Logf("republicmp  CITY: scrubbed %u residual building/site city pointer(s) after city delete (surviving=%u)",
+             scrubbed, survCount);
+    }
+    return scrubbed;
+}
+
 static __int64 InvokeOrigCityDeleteGuarded(void* rcx, void* rdx, void* r8, void* r9)
 {
     if (!o_cityDelete) return 0;
@@ -562,6 +729,17 @@ static __int64 InvokeOrigCityDeleteGuarded(void* rcx, void* rdx, void* r8, void*
         res = o_cityDelete(rcx, rdx, r8, r9);
     } __finally {
         InterlockedDecrement(&g_inCityDeleteDepth);
+    }
+    if ((res & 0xFF) != 0) {
+        const U64 world = (U64)World();
+        U64 delCand = (U64)rdx;
+        if (!IsCanonicalAlignedPtrX64((const void*)delCand) || delCand == world) {
+            delCand = (U64)rcx;
+        }
+        if (!IsCanonicalAlignedPtrX64((const void*)delCand) || delCand == world) {
+            delCand = 0;
+        }
+        (void)ScrubDeletedCityFromWorldStructures(world, delCand);
     }
     return res;
 }
@@ -655,6 +833,7 @@ static bool ApplyCityDelete(const RenameMsg& m)
         return false;
     }
 
+    (void)ScrubDeletedCityFromWorldStructures(world, city);
     Commands_MarkOpenWindowsShouldClose(static_cast<uintptr_t>(city));
 
     U64 curBegin = 0;
@@ -708,6 +887,11 @@ void Rename_InvokeCityReassignForTest(void* world, float* pos,
 long Rename_GetCityDeleteDepthForTest(void)
 {
     return InterlockedCompareExchange(&g_inCityDeleteDepth, 0, 0);
+}
+
+unsigned Rename_ScrubDeletedCityPtrsForTest(void* world, void* deletedCity)
+{
+    return ScrubDeletedCityFromWorldStructures((U64)world, (U64)deletedCity);
 }
 
 bool Rename_ApplyDeleteCommand(const void* data, size_t size)
