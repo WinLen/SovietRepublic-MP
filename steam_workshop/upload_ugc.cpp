@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed Ctrl suppression of building auto-connections & automatic port-to-port connections (bulk/dry conveyors, factory cargo connections, pipes, footpaths, fences); fixed SteamAPI_Shutdown exit crash, CityDelete OOB, cwc/ & symmetric DLC lock, short footpath demolition, and VehicleSoftSync scheduleIdx convergence.",
+                "v%s (Protocol %d) - Fixed Two-States vehicle ownership (pointer-keyed tracking, automatic legacy-save healing & per-state auto-replace isolation), road/rail construction site (+0x5D0) territory & SoftSync identity, winter road tire-track/snowplow false network desyncs, post-CityDelete [bld+0x108] crash scrub, and empty-schedule scheduleIdx convergence.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());
