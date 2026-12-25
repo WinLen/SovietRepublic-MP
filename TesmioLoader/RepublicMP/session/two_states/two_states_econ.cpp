@@ -1107,6 +1107,7 @@ static bool PrepareUiCitizensAndDemographicsFromHdr(BYTE* world, int localState,
         }
     } else {
         EnsureBldPtrOwnerCache(world);
+        TwoStates_PrimeVehOwnerCache();
         memcpy(g_uiSavedCitVecHdr, curHdr, sizeof(g_uiSavedCitVecHdr));
         g_uiLocalCitizens.resize((size_t)curCount);
         if (skipLifespanSave) {
@@ -1505,6 +1506,10 @@ static const BYTE kForeignLaborStepExpect[16] = { 0x40, 0x55, 0x57, 0x41, 0x57, 
 
 static const BYTE kCalcStoredResourcesExpect[16] = { 0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x40, 0x18, 0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08, 0x55 };
 static const BYTE kVehicleSaleExpect[19] = { 0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x44, 0x88, 0x40, 0x18, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x56, 0x57 };
+static const BYTE kReplaceVehDirectExpect[15] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x41, 0x54, 0x41, 0x56 };
+static const BYTE kReplaceVehAtBldExpect[15] = { 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10 };
+static const BYTE kAutoReplaceVehStepExpect[15] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08, 0x55, 0x53, 0x56, 0x57 };
+static const BYTE kPfRunExpect[18] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xE1 };
 static const BYTE kVehicleBorderExportExpect[17] = { 0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00 };
 static const BYTE kVehicleCargoTradeExpect[19] = { 0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x4C, 0x89, 0x40, 0x18, 0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08 };
 static const BYTE kVehicleRefuelExpect[16] = { 0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xB8 };
@@ -1522,6 +1527,10 @@ typedef void (__fastcall* ForeignLaborStepFn)(BYTE* world, BYTE* citizen, unsign
 typedef __int64 (__fastcall* ConstructStepFn)(BYTE* world, BYTE* building, float dt, unsigned char flag, uintptr_t a5, uintptr_t a6);
 typedef __int64 (__fastcall* VehicleSaleFn)(BYTE* world, BYTE* vehicle, unsigned char a3, unsigned char a4,
                                             uintptr_t a5, uintptr_t a6, float a7);
+typedef unsigned char (__fastcall* ReplaceVehDirectFn)(BYTE* world, BYTE* srcVeh, BYTE* dstVeh, unsigned char one);
+typedef unsigned char (__fastcall* ReplaceVehAtBldFn)(BYTE* world, BYTE* srcVeh, BYTE* dstBld);
+typedef unsigned char (__fastcall* AutoReplaceVehStepFn)(BYTE* mgr, BYTE* oldVeh);
+typedef void (__fastcall* PfRunFn)(BYTE* pf);
 typedef void (__fastcall* VehicleExportFn)(BYTE* world, BYTE* vehicle, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6);
 typedef unsigned char (__fastcall* VehicleCargoTradeFn)(BYTE* vehicle, uintptr_t a2, uintptr_t a3, unsigned char a4,
                                                         uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8,
@@ -1559,6 +1568,10 @@ static ForeignLaborStepFn o_foreignLaborStep = nullptr;
 
 static CalcStoredResourcesFn o_calcStoredResources = nullptr;
 static VehicleSaleFn o_vehicleSale = nullptr;
+static ReplaceVehDirectFn o_replaceVehDirect = nullptr;
+static ReplaceVehAtBldFn o_replaceVehAtBld = nullptr;
+static AutoReplaceVehStepFn o_autoReplaceVehStep = nullptr;
+static PfRunFn o_pfRun = nullptr;
 static VehicleExportFn o_vehicleBorderExport = nullptr;
 static VehicleCargoTradeFn o_vehicleCargoTrade = nullptr;
 static VehicleRefuelFn o_vehicleRefuel = nullptr;
@@ -2065,8 +2078,7 @@ static void RegisterNewlySpawnedVehicles(BYTE* building, int vehBefore)
         BYTE** v = *(BYTE***)(g_exeBase + VEC_VEHICLES_BEGIN_RVA);
         for (int i = vehBefore; v && i < vehAfter; ++i) {
             if (v[i]) {
-                int vehId = *(const int*)(v[i] + VEH_ID_OFFSET);
-                TwoStates_RegisterVehicleOwner(vehId, owner);
+                TwoStates_RegisterVehiclePtrOwner(v[i], owner);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -2246,7 +2258,13 @@ public:
 
     ~VehicleEconOverrideScope()
     {
+        Finish();
+    }
+
+    void Finish()
+    {
         if (!m_active) return;
+        m_active = false;
         if (m_nested) {
             const bool unlim = g_stepUnlimitedMoney;
             DiagLog_BeginSafeSeh();
@@ -2381,15 +2399,19 @@ static __int64 __fastcall H_VehicleSale(BYTE* world, BYTE* vehicle, unsigned cha
                                         uintptr_t a5, uintptr_t a6, float a7)
 {
     if (!isfinite(a7) || fabsf(a7) > 1.0e9f) a7 = 0.0f;
-    int vehId = vehicle ? *(const int*)(vehicle + VEH_ID_OFFSET) : -1;
+    int vehId = -1;
+    if (vehicle) (void)SafeReadPod(vehicle + VEH_ID_OFFSET, &vehId);
+    const int erasedSlot = vehicle ? FindVehicleSlotInWorldVec(world, vehicle) : -1;
+    const int countBefore = GetWorldVehicleCount();
     VehicleEconOverrideScope econ(world, vehicle);
     AchievementsVehicleSaleScope achTrabiScope(world, vehicle, TwoStates_GetEconOwner());
     __int64 r = o_vehicleSale ? o_vehicleSale(world, vehicle, a3, a4, a5, a6, a7) : 0;
     // Crash B: native 0x3E0670 can leave rax == 0 (it has no explicit `mov al, 1` in its epilogue)
     // while removing `vehicle` from VEC_VEHICLES, or leave a dangling pointer in VEC_FILLING_VEHICLES.
-    const bool sold = (r != 0) ||
-                      (vehicle != nullptr && g_exeBase != nullptr &&
-                       !TwoStates_PtrInStdVector(g_exeBase + VEC_VEHICLES_BEGIN_RVA, vehicle));
+    const int countAfter = GetWorldVehicleCount();
+    const bool stillInVec = (vehicle != nullptr && g_exeBase != nullptr &&
+                             TwoStates_PtrInStdVector(g_exeBase + VEC_VEHICLES_BEGIN_RVA, vehicle));
+    const bool sold = (r != 0) || (countAfter < countBefore) || (vehicle != nullptr && g_exeBase != nullptr && !stillInVec);
     if (sold) {
         if (vehicle != nullptr) {
             Commands_NotifyVehicleDestroyed(reinterpret_cast<uintptr_t>(vehicle));
@@ -2402,14 +2424,147 @@ static __int64 __fastcall H_VehicleSale(BYTE* world, BYTE* vehicle, unsigned cha
                      vehicle, vehId, purged);
             }
         }
-        if (vehId >= 0) {
-            EnsureOwnerLock();
-            EnterCriticalSection(&g_ownerLock);
-            if (g_vehicleOwners.erase(vehId) > 0) TwoStates_BumpVehOwnerMapGen();
-            LeaveCriticalSection(&g_ownerLock);
+        if (vehicle || erasedSlot >= 0) {
+            const bool multiRemoved = (countAfter < countBefore - 1);
+            TwoStates_ReconcileVehiclePtrsAfterSale(vehicle, erasedSlot, multiRemoved);
         }
     }
     return r;
+}
+
+enum class ReplaceHookKind : uint8_t { Direct = 0, AtBld = 1, AutoStep = 2 };
+
+struct ReplaceHookCall {
+    ReplaceHookKind           kind;
+    unsigned char             one;
+    int                       prevSpawn;
+    int                       prevFilter;
+    int                       restoreAutoState; // 1 or 2 for AutoStep, 0 otherwise
+    BYTE*                     world;
+    BYTE*                     p0;               // srcVeh (Direct/AtBld) or mgr (AutoStep)
+    BYTE*                     p1;               // dstVeh (Direct), dstBld (AtBld), or oldVeh (AutoStep)
+    void*                     fn;
+    VehicleEconOverrideScope* econ;
+};
+
+static unsigned char CallReplaceHookGuarded(ReplaceHookCall* c)
+{
+    unsigned char ok = 0;
+    __try {
+        if (c->kind == ReplaceHookKind::Direct) {
+            ok = reinterpret_cast<ReplaceVehDirectFn>(c->fn)(c->world, c->p0, c->p1, c->one);
+        } else if (c->kind == ReplaceHookKind::AtBld) {
+            ok = reinterpret_cast<ReplaceVehAtBldFn>(c->fn)(c->world, c->p0, c->p1);
+        } else {
+            ok = reinterpret_cast<AutoReplaceVehStepFn>(c->fn)(c->p0, c->p1);
+        }
+    } __finally {
+        if (c->econ) c->econ->Finish();
+        TwoStates_SetReplaceSpawnOwnerForScope(c->prevSpawn);
+        TwoStates_SetAutoReplaceFilterOwnerForScope(c->prevFilter);
+        if (c->restoreAutoState == 1 || c->restoreAutoState == 2) {
+            TwoStates_MountAutoReplaceRulesForState(c->world, c->restoreAutoState);
+        }
+    }
+    return ok;
+}
+
+static unsigned char InvokeReplaceVehHook(ReplaceHookKind kind, void* fn, BYTE* world,
+                                          BYTE* srcVeh, BYTE* p1, unsigned char one)
+{
+    if (!TwoStates_IsActive() || !srcVeh || !IsPointerLikeX64((uintptr_t)srcVeh)) {
+        return (kind == ReplaceHookKind::Direct)
+            ? reinterpret_cast<ReplaceVehDirectFn>(fn)(world, srcVeh, p1, one)
+            : reinterpret_cast<ReplaceVehAtBldFn>(fn)(world, srcVeh, p1);
+    }
+    const int oldOwner = ResolveVehicleOwnerFast(srcVeh);
+    if (oldOwner != 1 && oldOwner != 2) {
+        return (kind == ReplaceHookKind::Direct)
+            ? reinterpret_cast<ReplaceVehDirectFn>(fn)(world, srcVeh, p1, one)
+            : reinterpret_cast<ReplaceVehAtBldFn>(fn)(world, srcVeh, p1);
+    }
+    ReplaceHookCall call = {};
+    call.kind = kind;
+    call.one = one;
+    call.prevSpawn = TwoStates_GetReplaceSpawnOwner();
+    call.prevFilter = TwoStates_GetAutoReplaceFilterOwner();
+    call.world = world;
+    call.p0 = srcVeh;
+    call.p1 = p1;
+    call.fn = fn;
+    TwoStates_SetReplaceSpawnOwnerForScope(oldOwner);
+    unsigned char ok = 0;
+    {
+        VehicleEconOverrideScope econ(world, srcVeh);
+        call.econ = &econ;
+        ok = CallReplaceHookGuarded(&call);
+    }
+    if (kind == ReplaceHookKind::Direct && ok && p1 && IsPointerLikeX64((uintptr_t)p1)) {
+        TwoStates_RegisterVehiclePtrOwner(p1, oldOwner);
+    }
+    return ok;
+}
+
+static unsigned char __fastcall H_ReplaceVehDirect(BYTE* world, BYTE* srcVeh, BYTE* dstVeh, unsigned char one)
+{
+    return o_replaceVehDirect
+        ? InvokeReplaceVehHook(ReplaceHookKind::Direct, reinterpret_cast<void*>(o_replaceVehDirect),
+                               world, srcVeh, dstVeh, one)
+        : 0;
+}
+
+static unsigned char __fastcall H_ReplaceVehAtBld(BYTE* world, BYTE* srcVeh, BYTE* dstBld)
+{
+    return o_replaceVehAtBld
+        ? InvokeReplaceVehHook(ReplaceHookKind::AtBld, reinterpret_cast<void*>(o_replaceVehAtBld),
+                               world, srcVeh, dstBld, 0)
+        : 0;
+}
+
+static unsigned char __fastcall H_AutoReplaceVehicleStep(BYTE* mgr, BYTE* oldVeh)
+{
+    if (!o_autoReplaceVehStep) return 0;
+    if (!TwoStates_IsActive() || !mgr || !oldVeh || !IsPointerLikeX64((uintptr_t)oldVeh)) {
+        return o_autoReplaceVehStep(mgr, oldVeh);
+    }
+    const int oldOwner = ResolveVehicleOwnerFast(oldVeh);
+    if (oldOwner != 1 && oldOwner != 2) {
+        return o_autoReplaceVehStep(mgr, oldVeh);
+    }
+    BYTE* world = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
+    const int prevMounted = TwoStates_GetMountedAutoReplaceState();
+    const int restoreState = (prevMounted == 1 || prevMounted == 2)
+        ? prevMounted
+        : (g_inSimStep ? 1 : (Determinism_SessionRunning() ? 1 : TwoStates_LocalState()));
+    EnsureBldPtrOwnerCache(world);
+    TwoStates_MountAutoReplaceRulesForState(world, oldOwner);
+    ReplaceHookCall call = {};
+    call.kind = ReplaceHookKind::AutoStep;
+    call.prevSpawn = TwoStates_GetReplaceSpawnOwner();
+    call.prevFilter = TwoStates_GetAutoReplaceFilterOwner();
+    call.restoreAutoState = (restoreState == 2) ? 2 : 1;
+    call.world = world;
+    call.p0 = mgr;
+    call.p1 = oldVeh;
+    call.fn = reinterpret_cast<void*>(o_autoReplaceVehStep);
+    TwoStates_SetReplaceSpawnOwnerForScope(oldOwner);
+    TwoStates_SetAutoReplaceFilterOwnerForScope(oldOwner);
+    unsigned char ok = 0;
+    {
+        VehicleEconOverrideScope econ(world, oldVeh);
+        call.econ = &econ;
+        ok = CallReplaceHookGuarded(&call);
+    }
+    return ok;
+}
+
+static void __fastcall H_PfRun(BYTE* pf)
+{
+    if (o_pfRun) o_pfRun(pf);
+    const int filterOwner = TwoStates_GetAutoReplaceFilterOwner();
+    if (filterOwner == 1 || filterOwner == 2) {
+        TwoStates_FilterAutoReplacePfResultNodes(pf, filterOwner);
+    }
 }
 
 static float g_mockVehicleSaleDefaultPrice = 0.0f;
@@ -2495,6 +2650,7 @@ void ComputeBothStatesCitizenDemographics(const BYTE* world, StateEconScalars* o
     if (!world || (!outS0 && !outS1)) return;
 
     EnsureBldPtrOwnerCache(world);
+    TwoStates_PrimeVehOwnerCache();
     const BYTE* const* b = nullptr;
     const BYTE* const* e = nullptr;
     if (!SafeReadCitizenVectorRange(world, &b, &e)) return;
@@ -2522,6 +2678,7 @@ void TwoStates_ComputeStepDemographicsAndPrimeUiCache(const BYTE* world, StateEc
     const int sIdx = localState - 1;
 
     EnsureBldPtrOwnerCache(world);
+    TwoStates_PrimeVehOwnerCache();
     const BYTE* const* b = nullptr;
     const BYTE* const* e = nullptr;
     if (!SafeReadCitizenVectorRange(world, &b, &e)) return;
@@ -4482,6 +4639,9 @@ void TwoStates_UiBegin()
     const bool econSwapped = g_uiEconSwapped;
 
     LeaveCriticalSection(&g_moneySwapLock);
+    if (twoStates) {
+        TwoStates_MountAutoReplaceRulesForState(world, TwoStates_LocalState());
+    }
     Achievements_TickUiPhase(world, econSwapped);
     DiagPerf_Record(DIAG_PERF_TS_UI, DiagPerf_Now() - tsUiT0);
 }
@@ -4593,6 +4753,18 @@ int TwoStates_InstallEconHooks()
                                 sizeof(kCalcStoredResourcesExpect), "republicmp two_states calc_stored_resources");
     econOk += InstallInlineHook(g_exeBase + RVA_VEHICLE_SALE, (void*)&H_VehicleSale, (void**)&o_vehicleSale,
                                 kVehicleSaleExpect, sizeof(kVehicleSaleExpect), "republicmp two_states vehicle_sale");
+    econOk += InstallInlineHook(g_exeBase + RVA_REPLACE_VEH_DIRECT, (void*)&H_ReplaceVehDirect,
+                                (void**)&o_replaceVehDirect, kReplaceVehDirectExpect,
+                                sizeof(kReplaceVehDirectExpect), "republicmp two_states replace_veh_direct");
+    econOk += InstallInlineHook(g_exeBase + RVA_REPLACE_VEH_AT_BLD, (void*)&H_ReplaceVehAtBld,
+                                (void**)&o_replaceVehAtBld, kReplaceVehAtBldExpect,
+                                sizeof(kReplaceVehAtBldExpect), "republicmp two_states replace_veh_at_bld");
+    econOk += InstallInlineHook(g_exeBase + RVA_AUTO_REPLACE_VEH_STEP, (void*)&H_AutoReplaceVehicleStep,
+                                (void**)&o_autoReplaceVehStep, kAutoReplaceVehStepExpect,
+                                sizeof(kAutoReplaceVehStepExpect), "republicmp two_states auto_replace_veh_step");
+    econOk += InstallInlineHook(g_exeBase + FN_PF_RUN_RVA, (void*)&H_PfRun,
+                                (void**)&o_pfRun, kPfRunExpect,
+                                sizeof(kPfRunExpect), "republicmp two_states pf_run_filter");
     econOk += InstallInlineHook(g_exeBase + RVA_VEHICLE_BORDER_EXPORT, (void*)&H_VehicleBorderExport,
                                 (void**)&o_vehicleBorderExport, kVehicleBorderExportExpect,
                                 sizeof(kVehicleBorderExportExpect), "republicmp two_states vehicle_border_export");
@@ -4625,4 +4797,14 @@ int TwoStates_InstallEconHooks()
 bool TwoStates_AreEconHooksInstalled()
 {
     return o_statRecordClear != nullptr;
+}
+
+unsigned char TwoStates_InvokeAutoReplaceStepForTest(BYTE* mgr, BYTE* oldVeh,
+                                                     unsigned char (*origFn)(BYTE*, BYTE*))
+{
+    AutoReplaceVehStepFn saved = o_autoReplaceVehStep;
+    o_autoReplaceVehStep = origFn;
+    const unsigned char ok = H_AutoReplaceVehicleStep(mgr, oldVeh);
+    o_autoReplaceVehStep = saved;
+    return ok;
 }

@@ -2253,6 +2253,10 @@ def check_8_struct_offset_anchors(pe: PeFile, contracts: ExtractedContracts) -> 
         ("VEH_TARGET_STOP_BLD_OFF",           0x6CEAF7, "4d8b87",     4),
         ("VEH_STOPS_LIST_OFFSET",             0x6AF15B, "488d8b",     4),
         ("VEH_STOP_BLD_PTR_VEC_OFF",          0x6CEB20, "498b87",     4),
+        ("VEH_ASSIGNED_LINE_PTR_OFF",         0x1C37BC, "488b92",     4),
+        ("PF_RESULT_NODES_BEGIN_OFF",         0x1053D3, "488b8b",     4),
+        ("PF_RESULT_NODES_END_OFF",           0x105400, "4889bb",     4),
+        ("PF_NODE_BLD_PTR_OFF",               0x6338C6, "498b57",     1),
     ]
     errors: List[str] = []
     for macro, insn_rva, pfx_hex, disp_sz in anchors:

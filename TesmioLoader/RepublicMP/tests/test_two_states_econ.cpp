@@ -4587,3 +4587,385 @@ bool Test_V1828_ClientSteamAchievements()
 
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Two-States Vehicle Ownership (VEHICLE* Authoritative Map, v2 Save/Legacy Heal,
+// Border Crossing, CreateVehicle a7==0 & Per-State Auto-Replace Isolation)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+static BYTE* g_vehOwnAutoRepSpawnPtr = nullptr;
+static BYTE* g_vehOwnAutoRepOldVeh = nullptr;
+static BYTE* g_vehOwnAutoRepMgr = nullptr;
+static BYTE* g_vehOwnExpectedRuleSlot = nullptr;
+static BYTE* g_vehOwnObservedRuleInStep = nullptr;
+
+static BYTE* __fastcall MockVehOwnCreateVehicle(BYTE* world, BYTE* vt, BYTE* /*bld*/,
+                                                uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                                uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+    if (!g_vehOwnAutoRepSpawnPtr) return nullptr;
+    *(BYTE**)(g_vehOwnAutoRepSpawnPtr + VEH_TYPE_PTR_OFFSET) = vt;
+    *(int*)(g_vehOwnAutoRepSpawnPtr + VEH_ID_OFFSET) = 0;
+    (void)world;
+    return g_vehOwnAutoRepSpawnPtr;
+}
+
+static unsigned char __fastcall MockAutoReplaceStep(BYTE* mgr, BYTE* oldVeh)
+{
+    g_vehOwnAutoRepMgr = mgr;
+    g_vehOwnAutoRepOldVeh = oldVeh;
+    if (g_vehOwnExpectedRuleSlot) {
+        g_vehOwnObservedRuleInStep = *(BYTE**)(g_vehOwnExpectedRuleSlot);
+    }
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    *(double*)(world + WORLD_RUB_OFFSET) -= 12000.0;
+    *(double*)(world + WORLD_USD_OFFSET) -= 500.0;
+    if (g_vehOwnAutoRepSpawnPtr) {
+        // Spawn replacement inside H_AutoReplaceVehicleStep using H_CreateVehicle hook semantics
+        BYTE* vt = *(BYTE**)(oldVeh + VEH_TYPE_PTR_OFFSET);
+        TwoStates_InvokeCreateVehicleForTest(world, vt, nullptr, 0, &MockVehOwnCreateVehicle);
+    }
+    return 1;
+}
+
+static bool SubTest_VehOwn_ShiftReindexAndPostSaleSpawn()
+{
+    ResetMockWorldMemory();
+    const double rub[2] = { 500000.0, 500000.0 };
+    const double usd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+
+    // 6 alternating full-sized mock vehicles: [W0, E1, W2, E3, W4, E5]
+    std::vector<std::vector<BYTE>> pool(7, std::vector<BYTE>(0x2000, 0));
+    std::vector<BYTE*> vec;
+    const int initOwners[6] = { 1, 2, 1, 2, 1, 2 };
+    for (int i = 0; i < 6; ++i) {
+        *(int*)(pool[i].data() + VEH_ID_OFFSET) = i;
+        vec.push_back(pool[i].data());
+        TwoStates_RegisterVehiclePtrOwner(pool[i].data(), initOwners[i]);
+    }
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, vec);
+
+    // Sell slot #0 (W0) -> memmove left -> Unregister(pool[0], 0)
+    BYTE* sold0 = vec[0];
+    vec.erase(vec.begin() + 0);
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, vec);
+    TwoStates_UnregisterVehiclePtrOwner(sold0, 0);
+
+    // Sell original W2 (now at slot #1) -> memmove left -> Unregister(pool[2], 1)
+    BYTE* sold2 = vec[1];
+    vec.erase(vec.begin() + 1);
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, vec);
+    TwoStates_UnregisterVehiclePtrOwner(sold2, 1);
+
+    // Spawn a new West vehicle (pool[6]) BEFORE 0x41E054 tick re-indexing!
+    // Its raw CreateVehicle ID collides with pool[5]'s old *(veh+4)==5, proving ptr map avoids overwrite.
+    *(int*)(pool[6].data() + VEH_ID_OFFSET) = (int)vec.size();
+    vec.push_back(pool[6].data());
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, vec);
+    TwoStates_RegisterVehiclePtrOwner(pool[6].data(), 1);
+
+    // Simulate 0x41E054 tick rewrite: *(int*)(vehicles[i] + 0x04) = i
+    const int expected[5] = { 2, 2, 1, 2, 1 }; // surviving: E1, E3, W4, E5, new W6
+    for (size_t i = 0; i < vec.size(); ++i) {
+        *(int*)(vec[i] + VEH_ID_OFFSET) = (int)i;
+    }
+    for (size_t i = 0; i < vec.size(); ++i) {
+        TEST_CHECK(TwoStates_GetVehicleOwner((int)i, vec[i]) == expected[i]);
+        TEST_CHECK(TwoStates_GetVehicleOwner((int)i, nullptr) == expected[i]);
+    }
+    TEST_CHECK(TwoStates_GetVehicleOwner(5, pool[5].data()) == 2); // E5 did not get overwritten by W6!
+
+    std::vector<BYTE*> empty;
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, empty);
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static void InitMockBuilding(std::vector<BYTE>& bld, int id, float x, float z)
+{
+    bld.assign(BUILDING_STRUCT_BYTES, 0);
+    *(int*)(bld.data() + 0) = id;
+    *(float*)(bld.data() + OBJ_POS_OFFSET) = x;
+    *(float*)(bld.data() + OBJ_POS_OFFSET + 8) = z;
+}
+
+static bool SubTest_VehOwn_SaveLoadV2AndLegacyHealing()
+{
+    ResetMockWorldMemory();
+    const double rub[2] = { 500000.0, 500000.0 };
+    const double usd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+
+    std::vector<BYTE> westHome, eastStop, westStop;
+    InitMockBuilding(westHome, 101, -900.0f, 100.0f);
+    InitMockBuilding(eastStop, 202, 900.0f, 100.0f);
+    InitMockBuilding(westStop, 303, -800.0f, -100.0f);
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(-900.0f, 100.0f), 1);
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(900.0f, 100.0f), 2);
+    TwoStates_RegisterBuildingOwner(TwoStates_BuildingPosKey(-800.0f, -100.0f), 1);
+    std::vector<BYTE*> blds = { westHome.data(), eastStop.data(), westStop.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, blds);
+
+    std::vector<BYTE*> eastStopPtrs = { eastStop.data() };
+    std::vector<BYTE*> westStopPtrs = { westStop.data() };
+    std::vector<BYTE*> mixedStopPtrs = { westStop.data(), eastStop.data() };
+    std::vector<BYTE> mockLine(0x400, 0);
+    WriteMockVectorHeader(mockLine.data() + LINE_STOPS_BLD_VEC_BEGIN_OFF, westStopPtrs);
+
+    // Build 5 live vehicles on save
+    std::vector<std::vector<BYTE>> saveVehs(5, std::vector<BYTE>(0x2000, 0));
+    *(BYTE**)(saveVehs[0].data() + VEH_HOME_OFFSET) = westHome.data(); // CO truck owned by West
+    WriteMockVectorHeader(saveVehs[1].data() + VEH_STOP_BLD_PTR_VEC_OFF, eastStopPtrs); // East bus
+    *(BYTE**)(saveVehs[2].data() + VEH_ASSIGNED_LINE_PTR_OFF) = mockLine.data(); // West train via line
+    *(BYTE**)(saveVehs[3].data() + VEH_PARENT_PTR_OFFSET) = saveVehs[2].data(); // Coupled trailer of [2]
+    WriteMockVectorHeader(saveVehs[4].data() + VEH_STOP_BLD_PTR_VEC_OFF, mixedStopPtrs); // Cross-border truck
+
+    std::vector<BYTE*> saveVec;
+    const int savedOwners[5] = { 1, 2, 1, 1, 2 };
+    for (int i = 0; i < 5; ++i) {
+        *(int*)(saveVehs[i].data() + VEH_ID_OFFSET) = i;
+        saveVec.push_back(saveVehs[i].data());
+        TwoStates_RegisterVehiclePtrOwner(saveVehs[i].data(), savedOwners[i]);
+    }
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, saveVec);
+    TwoStates_RecordAutoReplaceRule(1, "vehicles/t813.ini", "vehicles/kamaz.ini");
+    TwoStates_RecordAutoReplaceRule(2, "vehicles/t813.ini", "vehicles/skoda.ini");
+
+    std::error_code ec;
+    std::filesystem::path metaDir = std::filesystem::path(g_mockBaseDir) / "media_soviet" / "save_veh_v2_test";
+    std::filesystem::remove_all(metaDir, ec);
+    std::filesystem::create_directories(metaDir, ec);
+    TEST_CHECK(TwoStates_WriteSaveMetaToDir(metaDir.string().c_str()));
+
+    char iniPath[MAX_PATH] = {};
+    _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%s\\republicmp_coop.ini", metaDir.string().c_str());
+    char v2Buf[32] = {};
+    GetPrivateProfileStringA("republicmp_coop", "vehicle_owners_v2", "", v2Buf, sizeof(v2Buf), iniPath);
+    TEST_CHECK(strcmp(v2Buf, "1") == 0);
+    char ar1Buf[256] = {}, ar2Buf[256] = {};
+    GetPrivateProfileStringA("republicmp_coop", "auto_replace_rules1", "", ar1Buf, sizeof(ar1Buf), iniPath);
+    GetPrivateProfileStringA("republicmp_coop", "auto_replace_rules2", "", ar2Buf, sizeof(ar2Buf), iniPath);
+    TEST_CHECK(strstr(ar1Buf, "kamaz") != nullptr && strstr(ar2Buf, "skoda") != nullptr);
+
+    // Load v2 save onto fresh heap VEHICLE* pointers with intentionally "opposite" East feeder route on slot 0
+    // (must remain untouched because vehicle_owners_v2=1 is present!).
+    std::vector<std::vector<BYTE>> loadVehs(5, std::vector<BYTE>(0x2000, 0));
+    *(BYTE**)(loadVehs[0].data() + VEH_HOME_OFFSET) = eastStop.data();
+    WriteMockVectorHeader(loadVehs[1].data() + VEH_STOP_BLD_PTR_VEC_OFF, eastStopPtrs);
+    *(BYTE**)(loadVehs[2].data() + VEH_ASSIGNED_LINE_PTR_OFF) = mockLine.data();
+    *(BYTE**)(loadVehs[3].data() + VEH_PARENT_PTR_OFFSET) = loadVehs[2].data();
+    WriteMockVectorHeader(loadVehs[4].data() + VEH_STOP_BLD_PTR_VEC_OFF, mixedStopPtrs);
+    std::vector<BYTE*> loadVec;
+    for (int i = 0; i < 5; ++i) {
+        *(int*)(loadVehs[i].data() + VEH_ID_OFFSET) = i;
+        loadVec.push_back(loadVehs[i].data());
+    }
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, loadVec);
+    TwoStates_OnSessionEnded();
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(metaDir.string().c_str(), true));
+    for (int i = 0; i < 5; ++i) {
+        TEST_CHECK(TwoStates_GetVehicleOwner(i, loadVehs[i].data()) == savedOwners[i]);
+    }
+
+    // Now simulate a LEGACY save (no vehicle_owners_v2) with every single slot shifted to the wrong owner!
+    WritePrivateProfileStringA("republicmp_coop", "vehicle_owners_v2", nullptr, iniPath);
+    WritePrivateProfileStringA("republicmp_coop", "vehicle_owners", "0:2,1:1,2:2,3:2,4:2", iniPath);
+    *(BYTE**)(loadVehs[0].data() + VEH_HOME_OFFSET) = westHome.data(); // unambiguous West -> heals 2 -> 1
+    // slot 1 has 100% East stop -> heals 1 -> 2
+    // slot 2 has 100% West line stop -> heals 2 -> 1
+    // slot 3 coupled to slot 2 -> inherits 1 -> heals 2 -> 1
+    // slot 4 mixed West+East stops -> MUST stay 2 (ambiguous international route!)
+    TwoStates_OnSessionEnded();
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+    TEST_CHECK(TwoStates_ReadSaveMetaFromDir(metaDir.string().c_str(), true));
+    TEST_CHECK(TwoStates_GetVehicleOwner(0, loadVehs[0].data()) == 1);
+    TEST_CHECK(TwoStates_GetVehicleOwner(1, loadVehs[1].data()) == 2);
+    TEST_CHECK(TwoStates_GetVehicleOwner(2, loadVehs[2].data()) == 1);
+    TEST_CHECK(TwoStates_GetVehicleOwner(3, loadVehs[3].data()) == 1);
+    TEST_CHECK(TwoStates_GetVehicleOwner(4, loadVehs[4].data()) == 2);
+
+    std::filesystem::remove_all(metaDir, ec);
+    std::vector<BYTE*> empty;
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, empty);
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_BUILDINGS_BEGIN_RVA, empty);
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_VehOwn_BorderCrossingNoFlip()
+{
+    ResetMockWorldMemory();
+    const double rub[2] = { 500000.0, 500000.0 };
+    const double usd[2] = { 100000.0, 100000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+
+    std::vector<BYTE> eastStation;
+    InitMockBuilding(eastStation, 501, 1400.0f, -1200.0f);
+    std::vector<BYTE> truck(0x2000, 0);
+    *(int*)(truck.data() + VEH_ID_OFFSET) = 0;
+    *(float*)(truck.data() + VEH_POS_OFFSET) = -1200.0f;
+    *(float*)(truck.data() + VEH_POS_OFFSET + 8) = 1200.0f;
+    std::vector<BYTE*> vec = { truck.data() };
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, vec);
+    TwoStates_RegisterVehiclePtrOwner(truck.data(), 1);
+
+    // Cross vertical border (X = 0) and park inside East station
+    *(float*)(truck.data() + VEH_POS_OFFSET) = 1600.0f;
+    *(float*)(truck.data() + VEH_POS_OFFSET + 8) = -1400.0f;
+    *(BYTE**)(truck.data() + VEH_CUR_BLD_OFFSET) = eastStation.data();
+    *(BYTE**)(truck.data() + VEH_STOPPED_BLD_OFFSET) = eastStation.data();
+    TEST_CHECK(TwoStates_GetVehicleOwner(0, truck.data()) == 1);
+    TEST_CHECK(TwoStates_CanControlVehicle(truck.data(), 1));
+    TEST_CHECK(!TwoStates_CanControlVehicle(truck.data(), 2));
+
+    // Switch to diagonal border (X = Z) — still West (State 1)!
+    TwoStates_SetBorderOrientation(COOP_BORDER_DIAGONAL);
+    TEST_CHECK(TwoStates_GetVehicleOwner(0, truck.data()) == 1);
+
+    // Even an unpinned truck with only transient CUR_BLD/STOPPED_BLD must NOT use foreign station as owner
+    std::vector<BYTE> unpinned(0x2000, 0);
+    *(int*)(unpinned.data() + VEH_ID_OFFSET) = 1;
+    *(float*)(unpinned.data() + VEH_POS_OFFSET) = -1000.0f;
+    *(float*)(unpinned.data() + VEH_POS_OFFSET + 8) = 500.0f;
+    *(BYTE**)(unpinned.data() + VEH_CUR_BLD_OFFSET) = eastStation.data();
+    *(BYTE**)(unpinned.data() + VEH_STOPPED_BLD_OFFSET) = eastStation.data();
+    TEST_CHECK(TwoStates_GetVehicleOwner(1, unpinned.data()) == 1);
+
+    std::vector<BYTE*> empty;
+    WriteMockVectorHeader(g_mockExeBuffer + VEC_VEHICLES_BEGIN_RVA, empty);
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_VehOwn_CreateVehicleNonFactoryAndAutoReplaceIso()
+{
+    ResetMockWorldMemory();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    const double rub[2] = { 400000.0, 250000.0 };
+    const double usd[2] = { 50000.0, 20000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 250.0f, false, rub, usd, COOP_BORDER_VERTICAL);
+
+    std::vector<BYTE> vtBuf(WORLD_VEHICLE_TYPE_STRIDE * 3, 0);
+    BYTE* vtOld = vtBuf.data();
+    BYTE* vtWestNew = vtBuf.data() + WORLD_VEHICLE_TYPE_STRIDE;
+    BYTE* vtEastNew = vtBuf.data() + WORLD_VEHICLE_TYPE_STRIDE * 2;
+    strcpy_s((char*)(vtOld + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "vehicles/old_truck.ini");
+    strcpy_s((char*)(vtWestNew + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "vehicles/west_new.ini");
+    strcpy_s((char*)(vtEastNew + VEH_TYPE_SCRIPT_NAME_OFFSET), 64, "vehicles/east_new.ini");
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET) = vtBuf.data();
+    *(BYTE**)(world + WORLD_VEHICLE_TYPES_OFFSET + 8) = vtBuf.data() + vtBuf.size();
+
+    // Setup mock AUTO_REPLACE_MGR with 1 category and 1 rule
+    std::vector<BYTE> ruleBuf(AUTO_REPLACE_RULE_STRIDE, 0);
+    *(BYTE**)(ruleBuf.data() + 0) = vtOld;
+    *(BYTE**)(ruleBuf.data() + 8) = nullptr;
+    std::vector<BYTE> catsBuf(AUTO_REPLACE_CAT_BASE_OFF + AUTO_REPLACE_CAT_STRIDE, 0);
+    BYTE* cat0 = catsBuf.data() + AUTO_REPLACE_CAT_BASE_OFF;
+    *(BYTE**)(cat0 + AUTO_REPLACE_CAT_RULES_BEGIN_OFF) = ruleBuf.data();
+    *(BYTE**)(cat0 + AUTO_REPLACE_CAT_RULES_END_OFF) = ruleBuf.data() + ruleBuf.size();
+    std::vector<BYTE> arMgr(0x120, 0);
+    *(BYTE**)(arMgr.data() + AUTO_REPLACE_MGR_CATS_PTR_OFF) = catsBuf.data();
+    *(int32_t*)(arMgr.data() + AUTO_REPLACE_MGR_CAT_COUNT_OFF) = 1;
+    *(BYTE**)(world + WORLD_AUTO_REPLACE_MGR_OFFSET) = arMgr.data();
+
+    TwoStates_RecordAutoReplaceRule(1, "vehicles/old_truck.ini", "vehicles/west_new.ini");
+    TwoStates_RecordAutoReplaceRule(2, "vehicles/old_truck.ini", "vehicles/east_new.ini");
+    TwoStates_MountAutoReplaceRulesForState(world, 1);
+    TEST_CHECK(*(BYTE**)(ruleBuf.data() + 8) == vtWestNew);
+    TwoStates_MountAutoReplaceRulesForState(world, 2);
+    TEST_CHECK(*(BYTE**)(ruleBuf.data() + 8) == vtEastNew);
+
+    // Filter pf candidate nodes: keep only State 2 buildings, preserve begin/capacity
+    std::vector<BYTE> bldWest, bldEast;
+    InitMockBuilding(bldWest, 10, -1000.0f, 0.0f);
+    InitMockBuilding(bldEast, 20, 1000.0f, 0.0f);
+    std::vector<BYTE> nodeW(0x80, 0), nodeE(0x80, 0);
+    *(BYTE**)(nodeW.data() + PF_NODE_BLD_PTR_OFF) = bldWest.data();
+    *(BYTE**)(nodeE.data() + PF_NODE_BLD_PTR_OFF) = bldEast.data();
+    BYTE* nodesArr[3] = { nodeW.data(), nodeE.data(), nodeW.data() };
+    std::vector<BYTE> pf(0x280, 0);
+    *(BYTE***)(pf.data() + PF_RESULT_NODES_BEGIN_OFF) = nodesArr;
+    *(BYTE***)(pf.data() + PF_RESULT_NODES_END_OFF) = nodesArr + 3;
+    *(BYTE***)(pf.data() + PF_RESULT_NODES_END_OFF + 8) = nodesArr + 3;
+    TwoStates_FilterAutoReplacePfResultNodesForTest(pf.data(), 2);
+    TEST_CHECK(*(BYTE***)(pf.data() + PF_RESULT_NODES_BEGIN_OFF) == nodesArr);
+    TEST_CHECK(*(BYTE***)(pf.data() + PF_RESULT_NODES_END_OFF) == nodesArr + 1);
+    TEST_CHECK(nodesArr[0] == nodeE.data());
+    TEST_CHECK(*(BYTE***)(pf.data() + PF_RESULT_NODES_END_OFF + 8) == nodesArr + 3);
+
+    // Auto-replace step for an East vehicle deducts strictly from East treasury and spawns East replacement
+    std::vector<BYTE> oldEastVeh(0x2000, 0), newEastVeh(0x2000, 0);
+    *(int*)(oldEastVeh.data() + VEH_ID_OFFSET) = 0;
+    *(BYTE**)(oldEastVeh.data() + VEH_TYPE_PTR_OFFSET) = vtOld;
+    TwoStates_RegisterVehiclePtrOwner(oldEastVeh.data(), 2);
+    g_vehOwnAutoRepSpawnPtr = newEastVeh.data();
+
+    // Test non-factory CreateVehicle attribution with replaceSpawnOwner=2 (0 space milestone increment)
+    int b = -1, o = -1, r = -1;
+    TwoStates_SetReplaceSpawnOwnerForTest(2);
+    BYTE* created = TwoStates_InvokeCreateVehicleForTest(world, vtOld, bldWest.data(), 0, &MockVehOwnCreateVehicle);
+    TwoStates_SetReplaceSpawnOwnerForTest(0);
+    TEST_CHECK(created == newEastVeh.data());
+    TEST_CHECK(TwoStates_GetVehicleOwner(0, newEastVeh.data()) == 2);
+    TEST_CHECK(!TwoStates_GetSpaceMilestoneForTest(2, "vehicles/old_truck.ini", &b, &o, &r));
+
+    // Verify auto-replace step charges East treasury only and mounts State 2 rule during step
+    std::vector<BYTE> newEastVeh2(0x2000, 0);
+    g_vehOwnAutoRepSpawnPtr = newEastVeh2.data();
+    TwoStates_MountAutoReplaceRulesForState(world, 1);
+    TEST_CHECK(*(BYTE**)(ruleBuf.data() + 8) == vtWestNew);
+    const double westRubBefore = TwoStates_GetRubles(1);
+    const double eastRubBefore = TwoStates_GetRubles(2);
+    const double westUsdBefore = TwoStates_GetDollars(1);
+    const double eastUsdBefore = TwoStates_GetDollars(2);
+    g_vehOwnExpectedRuleSlot = ruleBuf.data() + 8;
+    g_vehOwnObservedRuleInStep = nullptr;
+    TwoStates_BeforeStep(world);
+    TEST_CHECK(TwoStates_InvokeAutoReplaceStepForTest(arMgr.data(), oldEastVeh.data(), &MockAutoReplaceStep) == 1);
+    TwoStates_AfterStep(world);
+    TEST_CHECK(g_vehOwnAutoRepMgr == arMgr.data() && g_vehOwnAutoRepOldVeh == oldEastVeh.data());
+    TEST_CHECK(g_vehOwnObservedRuleInStep == vtEastNew);
+    TEST_CHECK(*(BYTE**)(ruleBuf.data() + 8) == vtWestNew);
+    g_vehOwnExpectedRuleSlot = nullptr;
+    TEST_CHECK(TwoStates_GetVehicleOwner(0, newEastVeh2.data()) == 2);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), westRubBefore, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(2), eastRubBefore - 12000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetDollars(1), westUsdBefore, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetDollars(2), eastUsdBefore - 500.0, 1e-2);
+
+    g_vehOwnAutoRepSpawnPtr = nullptr;
+    TwoStates_ResetAutoReplaceSlicesForTest();
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_TwoStatesVehicleOwnershipAndAutoReplace()
+{
+    printf("    [VehOwn-1: Alternating Purchases + Mid-Array Sales + 0x41E054 Re-index + Post-Sale Spawn] ...\n");
+    fflush(stdout);
+    if (!SubTest_VehOwn_ShiftReindexAndPostSaleSpawn()) return false;
+
+    printf("    [VehOwn-2: v2 Save/Load 0..N-1 Round-Trip & Automatic Legacy-Save Healing] ...\n");
+    fflush(stdout);
+    if (!SubTest_VehOwn_SaveLoadV2AndLegacyHealing()) return false;
+
+    printf("    [VehOwn-3: Vertical & Diagonal Border Crossing + Foreign Station Visit (0 Flips)] ...\n");
+    fflush(stdout);
+    if (!SubTest_VehOwn_BorderCrossingNoFlip()) return false;
+
+    printf("    [VehOwn-4: CreateVehicle a7==0 + Auto-Replace Rule Isolation & pf Candidate Filter] ...\n");
+    fflush(stdout);
+    if (!SubTest_VehOwn_CreateVehicleNonFactoryAndAutoReplaceIso()) return false;
+
+    return true;
+}

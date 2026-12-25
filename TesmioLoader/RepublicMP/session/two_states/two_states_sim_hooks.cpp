@@ -292,7 +292,7 @@ int ResolveCustomsTourismOwner(const BYTE* customsBld)
 int ResolveCustomsTourismOwnerRawUnsafe(const BYTE* customsBld, const BldPtrOwnerSlot* slots, size_t mask)
 {
     return ResolveCustomsTourismOwnerFromPos(
-        customsBld, LookupBldPtrOwnerInSlots(slots, mask, customsBld), ReadCustomsBorderVisaUnlockIdxRaw(customsBld));
+        customsBld, LookupBldPtrOwnerInSlotsRawOnly(slots, mask, customsBld), ReadCustomsBorderVisaUnlockIdxRaw(customsBld));
 }
 
 // ---------------------------------------------------------------------------

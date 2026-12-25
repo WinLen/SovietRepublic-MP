@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Core lifecycle, mode/treasury state, step/command boundaries, ownership, and entity pruning.
 #include "two_states_internal.h"
+#include "../../lockstep/world_refs.h"
 
 void TwoStates_Bind(const TsmHost* host)
 {
@@ -48,7 +49,24 @@ bool g_loadedFromCoopSave = false;
 static INIT_ONCE g_ownerLockOnce = INIT_ONCE_STATIC_INIT;
 CRITICAL_SECTION g_ownerLock;
 std::unordered_map<int, int> g_buildingOwners; // buildingId -> 1 (West) or 2 (East)
-std::unordered_map<int, int> g_vehicleOwners;  // vehicleId  -> 1 (West) or 2 (East)
+std::unordered_map<int, int> g_vehicleOwners;  // slot/vehicleId -> 1 (West) or 2 (East) (secondary mirror)
+std::unordered_map<const BYTE*, uint8_t> g_vehiclePtrOwners; // VEHICLE* -> 1 or 2 (primary authoritative map)
+bool g_loadedVehicleOwnersV2 = true;
+static std::map<std::string, std::string> g_stateAutoReplaceRules[2];
+static std::unordered_set<std::string> g_stateAutoReplaceCleared[2];
+static bool g_stateAutoReplaceSeeded = false;
+static bool g_stateAutoReplaceLoadedFromMeta = false;
+static INIT_ONCE g_autoReplaceLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_autoReplaceLock;
+static int g_mountedAutoReplaceState = 0;
+static const BYTE* g_mountedAutoReplaceMgr = nullptr;
+static bool g_autoReplaceUiRowsDirty = false;
+static uint64_t g_autoReplaceRuleGen = 1;
+static uint64_t g_autoReplaceMountSeq = 0;
+static std::atomic<bool> g_vehPtrOwnersNeedAudit{true};
+static std::atomic<size_t> g_lastSeededVehCount{0};
+static thread_local int t_replaceSpawnOwner = 0;
+static thread_local int t_autoReplaceFilterOwner = 0;
 std::atomic<uint64_t> g_ownerMapGen{1};
 std::atomic<uint64_t> g_vehOwnerMapGen{1};
 static std::atomic<uint64_t> g_bldCacheRebuildCount{0};
@@ -96,9 +114,87 @@ void TwoStates_ClearEntityOwners()
     EnterCriticalSection(&g_ownerLock);
     g_buildingOwners.clear();
     g_vehicleOwners.clear();
+    g_vehiclePtrOwners.clear();
+    g_lastSeededVehCount.store(0, std::memory_order_release);
+    g_vehPtrOwnersNeedAudit.store(true, std::memory_order_release);
     TwoStates_BumpOwnerMapGen();
     TwoStates_BumpVehOwnerMapGen();
     LeaveCriticalSection(&g_ownerLock);
+}
+
+void TwoStates_EnsureAutoReplaceLock()
+{
+    TsmEnsureCriticalSection(&g_autoReplaceLockOnce, &g_autoReplaceLock);
+}
+
+void TwoStates_InvalidateAutoReplaceMountCache()
+{
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    g_mountedAutoReplaceState = 0;
+    g_mountedAutoReplaceMgr = nullptr;
+    ++g_autoReplaceRuleGen;
+    LeaveCriticalSection(&g_autoReplaceLock);
+}
+
+int TwoStates_GetMountedAutoReplaceState()
+{
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    const int st = g_mountedAutoReplaceState;
+    LeaveCriticalSection(&g_autoReplaceLock);
+    return st;
+}
+
+bool TwoStates_IsAutoReplaceSeeded()
+{
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    const bool seeded = g_stateAutoReplaceSeeded;
+    LeaveCriticalSection(&g_autoReplaceLock);
+    return seeded;
+}
+
+void TwoStates_MarkVehiclePtrAuditNeeded()
+{
+    g_vehPtrOwnersNeedAudit.store(true, std::memory_order_release);
+}
+
+void TwoStates_ResetAutoReplaceSlices()
+{
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    g_stateAutoReplaceRules[0].clear();
+    g_stateAutoReplaceRules[1].clear();
+    g_stateAutoReplaceCleared[0].clear();
+    g_stateAutoReplaceCleared[1].clear();
+    g_stateAutoReplaceSeeded = false;
+    g_stateAutoReplaceLoadedFromMeta = false;
+    g_autoReplaceUiRowsDirty = false;
+    g_mountedAutoReplaceState = 0;
+    g_mountedAutoReplaceMgr = nullptr;
+    ++g_autoReplaceRuleGen;
+    LeaveCriticalSection(&g_autoReplaceLock);
+}
+
+int TwoStates_GetReplaceSpawnOwner()
+{
+    return t_replaceSpawnOwner;
+}
+
+int TwoStates_GetAutoReplaceFilterOwner()
+{
+    return t_autoReplaceFilterOwner;
+}
+
+void TwoStates_SetReplaceSpawnOwnerForScope(int owner)
+{
+    t_replaceSpawnOwner = owner;
+}
+
+void TwoStates_SetAutoReplaceFilterOwnerForScope(int owner)
+{
+    t_autoReplaceFilterOwner = owner;
 }
 
 uint64_t TwoStates_GetOwnerMapGenForTest()
@@ -417,30 +513,40 @@ struct VehIdOwnerSlot {
     uint8_t occupied;
     uint8_t pad[2];
 };
+struct VehPtrOwnerSlot {
+    const BYTE* ptr;
+    uint8_t     owner;
+    uint8_t     pad[7];
+};
+static_assert(sizeof(VehPtrOwnerSlot) == 16, "VehPtrOwnerSlot must be 16 bytes");
+
 struct VehIdOwnerCache {
     VehIdOwnerSlot inlineSlots[512] = {};
     std::vector<VehIdOwnerSlot> overflowSlots;
     VehIdOwnerSlot* slots = nullptr;
     size_t mask = 0;
-    uint64_t cachedGen = 0;
     bool empty = true;
+
+    VehPtrOwnerSlot inlinePtrSlots[512] = {};
+    std::vector<VehPtrOwnerSlot> overflowPtrSlots;
+    VehPtrOwnerSlot* ptrSlots = nullptr;
+    size_t ptrMask = 0;
+    bool ptrEmpty = true;
+
+    uint8_t orbitOwners[1024] = {};
+    uint16_t orbitCount = 0;
+
+    uint64_t cachedGen = 0;
 };
 static thread_local VehIdOwnerCache t_vehOwnerCache;
 
-static void EnsureVehIdOwnerCache()
+static void RebuildVehIdSlotsLocked()
 {
-    const uint64_t gen = g_vehOwnerMapGen.load(std::memory_order_acquire);
-    if (t_vehOwnerCache.slots != nullptr && t_vehOwnerCache.cachedGen == gen) return;
-    EnsureOwnerLock();
-    EnterCriticalSection(&g_ownerLock);
-    const uint64_t lockedGen = g_vehOwnerMapGen.load(std::memory_order_acquire);
     const size_t n = g_vehicleOwners.size();
     t_vehOwnerCache.empty = (n == 0);
     if (n == 0) {
         t_vehOwnerCache.slots = t_vehOwnerCache.inlineSlots;
         t_vehOwnerCache.mask = 0;
-        t_vehOwnerCache.cachedGen = lockedGen;
-        LeaveCriticalSection(&g_ownerLock);
         return;
     }
     size_t cap = 512;
@@ -469,8 +575,89 @@ static void EnsureVehIdOwnerCache()
     }
     t_vehOwnerCache.slots = slots;
     t_vehOwnerCache.mask = mask;
+}
+
+static void RebuildVehPtrSlotsLocked()
+{
+    const size_t n = g_vehiclePtrOwners.size();
+    t_vehOwnerCache.ptrEmpty = (n == 0);
+    if (n == 0) {
+        t_vehOwnerCache.ptrSlots = t_vehOwnerCache.inlinePtrSlots;
+        t_vehOwnerCache.ptrMask = 0;
+        return;
+    }
+    size_t cap = 512;
+    while (cap < 262144 && n * 2 > cap) cap <<= 1;
+    VehPtrOwnerSlot* slots = nullptr;
+    if (cap == 512) {
+        memset(t_vehOwnerCache.inlinePtrSlots, 0, sizeof(t_vehOwnerCache.inlinePtrSlots));
+        slots = t_vehOwnerCache.inlinePtrSlots;
+    } else {
+        t_vehOwnerCache.overflowPtrSlots.assign(cap, VehPtrOwnerSlot{});
+        slots = t_vehOwnerCache.overflowPtrSlots.data();
+    }
+    const size_t mask = cap - 1;
+    for (const auto& kv : g_vehiclePtrOwners) {
+        if (!kv.first || (kv.second != 1 && kv.second != 2)) continue;
+        size_t idx = HashBldPtr(kv.first) & mask;
+        for (size_t probe = 0; probe <= mask; ++probe) {
+            if (slots[idx].ptr == nullptr || slots[idx].ptr == kv.first) {
+                slots[idx].ptr = kv.first;
+                slots[idx].owner = kv.second;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    t_vehOwnerCache.ptrSlots = slots;
+    t_vehOwnerCache.ptrMask = mask;
+}
+
+static void EnsureVehIdOwnerCache()
+{
+    const uint64_t gen = g_vehOwnerMapGen.load(std::memory_order_acquire);
+    if (t_vehOwnerCache.slots != nullptr && t_vehOwnerCache.ptrSlots != nullptr &&
+        t_vehOwnerCache.cachedGen == gen) {
+        return;
+    }
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    const uint64_t lockedGen = g_vehOwnerMapGen.load(std::memory_order_acquire);
+    RebuildVehIdSlotsLocked();
+    RebuildVehPtrSlotsLocked();
+    const size_t orbN = g_orbitOwners.size() < 1024u ? g_orbitOwners.size() : 1024u;
+    if (orbN > 0) {
+        memcpy(t_vehOwnerCache.orbitOwners, g_orbitOwners.data(), orbN);
+    }
+    t_vehOwnerCache.orbitCount = static_cast<uint16_t>(orbN);
     t_vehOwnerCache.cachedGen = lockedGen;
     LeaveCriticalSection(&g_ownerLock);
+}
+
+static int LookupVehPtrOwnerInSlots(const VehPtrOwnerSlot* slots, size_t mask, const BYTE* vehPtr)
+{
+    if (!vehPtr || !slots || !IsPointerLikeX64((uintptr_t)vehPtr)) return 0;
+    size_t idx = HashBldPtr(vehPtr) & mask;
+    for (size_t probe = 0; probe <= mask; ++probe) {
+        const BYTE* p = slots[idx].ptr;
+        if (p == vehPtr) return static_cast<int>(slots[idx].owner);
+        if (p == nullptr) break;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+void TwoStates_PrimeVehOwnerCache()
+{
+    EnsureVehIdOwnerCache();
+}
+
+static int LookupVehPtrOwnerInCache(const BYTE* vehPtr)
+{
+    if (!vehPtr || !IsPointerLikeX64((uintptr_t)vehPtr)) return 0;
+    EnsureVehIdOwnerCache();
+    if (t_vehOwnerCache.ptrEmpty || !t_vehOwnerCache.ptrSlots) return 0;
+    return LookupVehPtrOwnerInSlots(t_vehOwnerCache.ptrSlots, t_vehOwnerCache.ptrMask, vehPtr);
 }
 
 static int LookupVehIdOwnerInCache(int vehicleId)
@@ -489,114 +676,265 @@ static int LookupVehIdOwnerInCache(int vehicleId)
     return 0;
 }
 
-static int ResolveVehPtrOwnerRawImpl(const BYTE* veh, const BldPtrOwnerSlot* slots, size_t mask, int depth)
+static bool ReadWorldVehiclesVec(const BYTE* world, BYTE** const** outArr, int* outCount)
+{
+    *outArr = nullptr;
+    *outCount = 0;
+    const BYTE* vecHdr = world ? (world + WORLD_VEHICLES_OFFSET)
+                               : (g_exeBase ? (g_exeBase + VEC_VEHICLES_BEGIN_RVA) : nullptr);
+    uintptr_t begin = 0;
+    size_t count = 0;
+    if (!SafeReadPtrVecBounds(vecHdr, &begin, &count, 200000u)) return false;
+    *outArr = reinterpret_cast<BYTE** const*>(begin);
+    *outCount = static_cast<int>(count);
+    return true;
+}
+
+int FindVehicleSlotInWorldVec(const BYTE* world, const BYTE* vehiclePtr)
+{
+    if (!vehiclePtr) return -1;
+    BYTE** const* arr = nullptr;
+    int count = 0;
+    if (!ReadWorldVehiclesVec(world, &arr, &count)) return -1;
+    for (int i = 0; i < count; ++i) {
+        const BYTE* cur = nullptr;
+        if (SafeReadPod(reinterpret_cast<const BYTE* const*>(arr) + i, &cur) && cur == vehiclePtr) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int GetStrictBuildingOwnerSafe(const BYTE* bld)
+{
+    if (!bld || !IsPointerLikeX64((uintptr_t)bld)) return 0;
+    float bx = 0.0f, bz = 0.0f;
+    int bldId = 0;
+    if (!SafeReadPod(bld + OBJ_POS_OFFSET, &bx) ||
+        !SafeReadPod(bld + OBJ_POS_OFFSET + 8, &bz) ||
+        !isfinite(bx) || !isfinite(bz) || fabsf(bx) >= 50000.0f || fabsf(bz) >= 50000.0f) {
+        return 0;
+    }
+    (void)SafeReadPod(bld, &bldId);
+    const int posKey = TwoStates_BuildingPosKey(bx, bz);
+    if (posKey > 0 || bldId > 2) {
+        EnsureOwnerLock();
+        EnterCriticalSection(&g_ownerLock);
+        int found = 0;
+        if (posKey > 0) {
+            auto itPos = g_buildingOwners.find(posKey);
+            if (itPos != g_buildingOwners.end()) found = itPos->second;
+        }
+        if (found != 1 && found != 2 && bldId > 2 && bldId != posKey) {
+            auto itId = g_buildingOwners.find(bldId);
+            if (itId != g_buildingOwners.end()) found = itId->second;
+        }
+        LeaveCriticalSection(&g_ownerLock);
+        if (found == 1 || found == 2) return found;
+    }
+    const int zone = TwoStates_GetZoneAt(bx, bz);
+    return (zone == 1 || zone == 2) ? zone : 0;
+}
+
+static void CountStopVecStrictOwners(const BYTE* vecHdr, int* ioC1, int* ioC2, int* ioFirst)
+{
+    uintptr_t begin = 0;
+    size_t rawCount = 0;
+    if (!SafeReadPtrVecBounds(vecHdr, &begin, &rawCount, 65536u)) return;
+    const size_t limit = rawCount < 2048u ? rawCount : 2048u;
+    const BYTE* const* stops = reinterpret_cast<const BYTE* const*>(begin);
+    for (size_t i = 0; i < limit; ++i) {
+        const BYTE* bld = nullptr;
+        if (!SafeReadPod(&stops[i], &bld) || !bld) continue;
+        const int owner = GetStrictBuildingOwnerSafe(bld);
+        if (owner == 1) {
+            (*ioC1)++;
+            if (*ioFirst == 0) *ioFirst = 1;
+        } else if (owner == 2) {
+            (*ioC2)++;
+            if (*ioFirst == 0) *ioFirst = 2;
+        }
+    }
+}
+
+static void CollectVehicleStopOwnerCounts(const BYTE* veh, int* outC1, int* outC2, int* outFirst)
+{
+    *outC1 = 0;
+    *outC2 = 0;
+    *outFirst = 0;
+    if (!veh || !IsPointerLikeX64((uintptr_t)veh)) return;
+    CountStopVecStrictOwners(veh + VEH_STOP_BLD_PTR_VEC_OFF, outC1, outC2, outFirst);
+    const BYTE* linePtr = nullptr;
+    if (SafeReadPod(veh + VEH_ASSIGNED_LINE_PTR_OFF, &linePtr) &&
+        linePtr && IsPointerLikeX64((uintptr_t)linePtr)) {
+        CountStopVecStrictOwners(linePtr + LINE_STOPS_BLD_VEC_BEGIN_OFF, outC1, outC2, outFirst);
+    }
+}
+
+static bool HasVisitedVeh(const BYTE* const* visited, int visitedCount, const BYTE* veh)
+{
+    for (int i = 0; i < visitedCount; ++i) {
+        if (visited[i] == veh) return true;
+    }
+    return false;
+}
+
+static int InferUnambiguousLegacyVehOwnerImpl(const BYTE* veh, const BYTE** visited, int* ioVisitedCount)
+{
+    if (!veh || !IsPointerLikeX64((uintptr_t)veh)) return 0;
+    if (*ioVisitedCount >= 16 || HasVisitedVeh(visited, *ioVisitedCount, veh)) return 0;
+    visited[(*ioVisitedCount)++] = veh;
+
+    const BYTE* home = nullptr;
+    if (SafeReadPod(veh + VEH_HOME_OFFSET, &home) && home && IsPointerLikeX64((uintptr_t)home)) {
+        const int homeOwner = GetStrictBuildingOwnerSafe(home);
+        if (homeOwner == 1 || homeOwner == 2) return homeOwner;
+        return 0; // Ambiguous border-zone home: never let a single customs stop flip it.
+    }
+    const BYTE* depot = nullptr;
+    if (SafeReadPod(veh + VEH_DEPOT_OFFSET, &depot) && depot && IsPointerLikeX64((uintptr_t)depot)) {
+        const int depotOwner = GetStrictBuildingOwnerSafe(depot);
+        if (depotOwner == 1 || depotOwner == 2) return depotOwner;
+        return 0;
+    }
+    int c1 = 0, c2 = 0, first = 0;
+    CollectVehicleStopOwnerCounts(veh, &c1, &c2, &first);
+    if (c1 > 0 && c2 == 0) return 1;
+    if (c2 > 0 && c1 == 0) return 2;
+    if (c1 > 0 && c2 > 0) return 0; // Cross-border route: leave ambiguous legacy entry untouched.
+
+    static const size_t kParentVehOffs[3] = {
+        VEH_PARENT_PTR_OFFSET, VEH_LINK_PTR_OFFSET, VEH_SPACE_DOCK_PARTNER_OFFSET
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        const BYTE* relVeh = nullptr;
+        if (SafeReadPod(veh + kParentVehOffs[i], &relVeh) &&
+            relVeh && IsPointerLikeX64((uintptr_t)relVeh) &&
+            !HasVisitedVeh(visited, *ioVisitedCount, relVeh)) {
+            const int relOwner = InferUnambiguousLegacyVehOwnerImpl(relVeh, visited, ioVisitedCount);
+            if (relOwner == 1 || relOwner == 2) return relOwner;
+        }
+    }
+    return 0;
+}
+
+int InferUnambiguousLegacyVehicleOwner(const BYTE* /*world*/, const BYTE* veh)
+{
+    const BYTE* visited[16] = {};
+    int visitedCount = 0;
+    return InferUnambiguousLegacyVehOwnerImpl(veh, visited, &visitedCount);
+}
+
+static int FindFirstZoneStopRaw(const BYTE* vecHdr)
+{
+    const uintptr_t beg = *(const uintptr_t*)vecHdr;
+    const uintptr_t end = *(const uintptr_t*)((const BYTE*)vecHdr + 8);
+    if (!beg || end <= beg || (beg & 7u) != 0 || (end & 7u) != 0 || !IsPointerLikeX64(beg)) return 0;
+    const size_t rawCount = static_cast<size_t>((end - beg) / sizeof(BYTE*));
+    if (rawCount == 0 || rawCount > 65536u) return 0;
+    const size_t limit = rawCount < 2048u ? rawCount : 2048u;
+    const BYTE* const* stops = reinterpret_cast<const BYTE* const*>(beg);
+    for (size_t i = 0; i < limit; ++i) {
+        const BYTE* bld = stops[i];
+        if (!bld || !IsPointerLikeX64((uintptr_t)bld)) continue;
+        const float bx = *(const float*)(bld + OBJ_POS_OFFSET);
+        const float bz = *(const float*)(bld + OBJ_POS_OFFSET + 8);
+        if (!isfinite(bx) || !isfinite(bz) || fabsf(bx) >= 50000.0f || fabsf(bz) >= 50000.0f) continue;
+        const int zone = TwoStates_GetZoneAt(bx, bz);
+        if (zone == 1 || zone == 2) return zone;
+    }
+    return 0;
+}
+
+static int ResolveVehPtrOwnerRawImpl(const BYTE* veh, const BldPtrOwnerSlot* bldSlots, size_t bldMask,
+                                     const VehPtrOwnerSlot* vehSlots, size_t vehMask,
+                                     const BYTE** visited, int* ioVisitedCount)
 {
     if (!veh || !IsPointerLikeX64((uintptr_t)veh)) return 1;
+    if (*ioVisitedCount >= 16 || HasVisitedVeh(visited, *ioVisitedCount, veh)) return 0;
+    visited[(*ioVisitedCount)++] = veh;
+
+    // Lock-free, raw-read-only: never acquires g_ownerLock or invokes SafeReadPod inside outer SEH.
+    // Never consult transient VEH_CUR_BLD_OFFSET / VEH_STOPPED_BLD_OFFSET.
     const BYTE* home = *(const BYTE* const*)(veh + VEH_HOME_OFFSET);
-    if (!home) home = *(const BYTE* const*)(veh + VEH_DEPOT_OFFSET);
-    if (!home) home = *(const BYTE* const*)(veh + VEH_CUR_BLD_OFFSET);
-    if (!home) home = *(const BYTE* const*)(veh + VEH_STOPPED_BLD_OFFSET);
-    if (home && IsPointerLikeX64((uintptr_t)home)) {
-        return LookupBldPtrOwnerInSlots(slots, mask, home);
+    if (!home || !IsPointerLikeX64((uintptr_t)home)) {
+        home = *(const BYTE* const*)(veh + VEH_DEPOT_OFFSET);
     }
-    if (depth < 4) {
-        static const size_t kParentVehOffs[3] = {
-            VEH_PARENT_PTR_OFFSET, VEH_LINK_PTR_OFFSET, VEH_SPACE_DOCK_PARTNER_OFFSET
-        };
-        for (size_t i = 0; i < 3; ++i) {
-            const BYTE* relVeh = *(const BYTE* const*)(veh + kParentVehOffs[i]);
-            if (relVeh && relVeh != veh && IsPointerLikeX64((uintptr_t)relVeh)) {
-                int relId = *(const int*)(relVeh + VEH_ID_OFFSET);
-                if (relId >= 0) {
-                    int found = LookupVehIdOwnerInCache(relId);
-                    if (found == 1 || found == 2) return found;
-                }
-                return ResolveVehPtrOwnerRawImpl(relVeh, slots, mask, depth + 1);
+    if (home && IsPointerLikeX64((uintptr_t)home)) {
+        return LookupBldPtrOwnerInSlotsRawOnly(bldSlots, bldMask, home);
+    }
+    static const size_t kParentVehOffs[3] = {
+        VEH_PARENT_PTR_OFFSET, VEH_LINK_PTR_OFFSET, VEH_SPACE_DOCK_PARTNER_OFFSET
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        const BYTE* relVeh = *(const BYTE* const*)(veh + kParentVehOffs[i]);
+        if (relVeh && IsPointerLikeX64((uintptr_t)relVeh) &&
+            !HasVisitedVeh(visited, *ioVisitedCount, relVeh)) {
+            if (vehSlots) {
+                const int ptrFound = LookupVehPtrOwnerInSlots(vehSlots, vehMask, relVeh);
+                if (ptrFound == 1 || ptrFound == 2) return ptrFound;
             }
+            const int relOwner = ResolveVehPtrOwnerRawImpl(relVeh, bldSlots, bldMask, vehSlots, vehMask,
+                                                          visited, ioVisitedCount);
+            if (relOwner == 1 || relOwner == 2) return relOwner;
         }
+    }
+    int stopOwner = FindFirstZoneStopRaw(veh + VEH_STOP_BLD_PTR_VEC_OFF);
+    if (stopOwner == 1 || stopOwner == 2) return stopOwner;
+    const BYTE* linePtr = *(const BYTE* const*)(veh + VEH_ASSIGNED_LINE_PTR_OFF);
+    if (linePtr && IsPointerLikeX64((uintptr_t)linePtr)) {
+        stopOwner = FindFirstZoneStopRaw(linePtr + LINE_STOPS_BLD_VEC_BEGIN_OFF);
+        if (stopOwner == 1 || stopOwner == 2) return stopOwner;
     }
     const int32_t orbitIdx = *(const int32_t*)(veh + VEH_ORBIT_INDEX_OFFSET);
     if (orbitIdx >= 0) {
         const BYTE* vt = *(const BYTE* const*)(veh + VEH_TYPE_PTR_OFFSET);
-        const bool maybeSpace = !vt || !IsPointerLikeX64((uintptr_t)vt) ||
-                                *(const uint8_t*)(vt + VEH_TYPE_ROCKET_FLAG_OFFSET) != 0 ||
-                                *(const uint8_t*)(vt + VEH_TYPE_SPACECRAFT_FLAG_OFFSET) != 0 ||
-                                *(const uint8_t*)(vt + VEH_TYPE_SPACE_REENTRY_FLAG_OFFSET) != 0 ||
-                                *(const int32_t*)(veh + VEH_ROCKET_FLIGHT_STATE_OFFSET) != 0;
-        int orbOwner = 1;
-        if (maybeSpace && TwoStates_TryGetOrbitOwner(orbitIdx, &orbOwner)) {
-            return orbOwner;
+        bool maybeSpace = !vt || !IsPointerLikeX64((uintptr_t)vt) ||
+                          *(const uint8_t*)(vt + VEH_TYPE_ROCKET_FLAG_OFFSET) != 0 ||
+                          *(const uint8_t*)(vt + VEH_TYPE_SPACECRAFT_FLAG_OFFSET) != 0 ||
+                          *(const uint8_t*)(vt + VEH_TYPE_SPACE_REENTRY_FLAG_OFFSET) != 0 ||
+                          *(const int32_t*)(veh + VEH_ROCKET_FLIGHT_STATE_OFFSET) != 0;
+        if (maybeSpace && (size_t)orbitIdx < t_vehOwnerCache.orbitCount) {
+            return (t_vehOwnerCache.orbitOwners[orbitIdx] == 2u) ? 2 : 1;
         }
     }
     const float vx = *(const float*)(veh + VEH_POS_OFFSET);
     const float vz = *(const float*)(veh + VEH_POS_OFFSET + 8);
+    if (!isfinite(vx) || !isfinite(vz)) return 1;
     return (TwoStates_BorderSignedDistance(vx, vz) < 0.0f) ? 1 : 2;
 }
 
-static int ResolveVehicleOwnerFallbackRaw(const BYTE* veh, const BldPtrOwnerSlot* slots, size_t mask)
+int InferInitialVehicleOwner(const BYTE* world, const BYTE* veh)
 {
-    return ResolveVehPtrOwnerRawImpl(veh, slots, mask, 0);
-}
+    if (!veh || !IsPointerLikeX64((uintptr_t)veh)) return 1;
+    const BYTE* w = world ? world : (g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr);
+    if (w) EnsureBldPtrOwnerCache(w);
+    // Outside outer SEH: prefer explicit building owners for schedule stops before lock-free raw fallback.
+    const BYTE* home = nullptr;
+    if (!SafeReadPod(veh + VEH_HOME_OFFSET, &home) || !home || !IsPointerLikeX64((uintptr_t)home)) {
+        home = nullptr;
+        (void)SafeReadPod(veh + VEH_DEPOT_OFFSET, &home);
+    }
+    if (home && IsPointerLikeX64((uintptr_t)home)) {
+        return LookupBuildingOwnerCached(home);
+    }
+    int c1 = 0, c2 = 0, firstStopOwner = 0;
+    CollectVehicleStopOwnerCounts(veh, &c1, &c2, &firstStopOwner);
+    if (firstStopOwner == 1 || firstStopOwner == 2) return firstStopOwner;
 
-static int ResolveUnhousedCitizenOwner(const BYTE* cit, const BldPtrOwnerSlot* slots, size_t mask,
-                                       int (*fallbackResolveBld)(const BYTE*))
-{
-    bool isTourist = (*(const int32_t*)(cit + CIT_INFANT_FLAG_OFFSET) != 0);
-    static const size_t kCitFallbackBldOffs[7] = { 0x58, 0x28, 0x40, 0x38, 0x78, 0x80, 0x88 };
-    for (size_t i = 0; i < 7; ++i) {
-        const BYTE* b = *(const BYTE* const*)(cit + kCitFallbackBldOffs[i]);
-        if (!IsPointerLikeX64((uintptr_t)b)) continue;
-        float bx = *(const float*)(b + OBJ_POS_OFFSET);
-        float bz = *(const float*)(b + OBJ_POS_OFFSET + 8);
-        if (isfinite(bx) && isfinite(bz) && fabsf(bx) < 50000.0f && fabsf(bz) < 50000.0f) {
-            if (isTourist) {
-                return slots ? ResolveCustomsTourismOwnerRawUnsafe(b, slots, mask)
-                             : ResolveCustomsTourismOwner(b);
-            }
-            return fallbackResolveBld ? fallbackResolveBld(b) : LookupBldPtrOwnerInSlots(slots, mask, b);
-        }
-    }
-    const BYTE* veh = *(const BYTE* const*)(cit + CIT_RIDING_VEHICLE_PTR_OFF);
-    if (IsPointerLikeX64((uintptr_t)veh)) {
-        int vehId = *(const int*)(veh + VEH_ID_OFFSET);
-        if (vehId >= 0) {
-            int found = LookupVehIdOwnerInCache(vehId);
-            if (found == 1 || found == 2) return found;
-            return ResolveVehicleOwnerFallbackRaw(veh, slots, mask);
-        }
-    }
-    if (g_simLoopCurrentBuilding) {
-        if (isTourist) {
-            return slots ? ResolveCustomsTourismOwnerRawUnsafe(g_simLoopCurrentBuilding, slots, mask)
-                         : ResolveCustomsTourismOwner(g_simLoopCurrentBuilding);
-        }
-        return fallbackResolveBld ? fallbackResolveBld(g_simLoopCurrentBuilding)
-                                  : LookupBldPtrOwnerInSlots(slots, mask, g_simLoopCurrentBuilding);
-    }
-    float x = *(const float*)(cit + CIT_POS_OFFSET);
-    float z = *(const float*)(cit + CIT_POS_OFFSET + 8);
-    return (isfinite(x) && isfinite(z) && TwoStates_BorderSignedDistance(x, z) > 0.0f) ? 2 : 1;
-}
-
-template <int (*ResolveBldFn)(const BYTE*)>
-static int ResolveCitizenOwnerImpl(const BYTE* cit)
-{
-    if (!cit || !IsPointerLikeX64((uintptr_t)cit)) return 1;
+    EnsureVehIdOwnerCache();
+    const BldPtrOwnerSlot* bldSlots = nullptr;
+    size_t bldMask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&bldSlots, &bldMask);
+    const VehPtrOwnerSlot* vehSlots = (!t_vehOwnerCache.ptrEmpty) ? t_vehOwnerCache.ptrSlots : nullptr;
+    const size_t vehMask = t_vehOwnerCache.ptrMask;
     int owner = 1;
     DiagLog_BeginSafeSeh();
     __try {
-        const BYTE* home = *(const BYTE* const*)(cit + CIT_HOME_BUILDING_OFFSET);
-        if (home && IsPointerLikeX64((uintptr_t)home)) {
-            owner = ResolveBldFn(home);
-        } else {
-            const BYTE* parent = *(const BYTE* const*)(cit + CIT_PARENT_OFFSET);
-            const BYTE* parentHome = (parent && IsPointerLikeX64((uintptr_t)parent))
-                ? *(const BYTE* const*)(parent + CIT_HOME_BUILDING_OFFSET)
-                : nullptr;
-            owner = (parentHome && IsPointerLikeX64((uintptr_t)parentHome))
-                ? ResolveBldFn(parentHome)
-                : ResolveUnhousedCitizenOwner(cit, nullptr, 0, ResolveBldFn);
-        }
+        const BYTE* visited[16] = {};
+        int visitedCount = 0;
+        const int r = ResolveVehPtrOwnerRawImpl(veh, bldSlots, bldMask, vehSlots, vehMask, visited, &visitedCount);
+        owner = (r == 2) ? 2 : 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         owner = 1;
     }
@@ -604,19 +942,110 @@ static int ResolveCitizenOwnerImpl(const BYTE* cit)
     return owner;
 }
 
+static int ResolveVehicleOwnerFallbackRaw(const BYTE* veh, const BldPtrOwnerSlot* bldSlots, size_t bldMask)
+{
+    const VehPtrOwnerSlot* vehSlots = (!t_vehOwnerCache.ptrEmpty) ? t_vehOwnerCache.ptrSlots : nullptr;
+    const size_t vehMask = t_vehOwnerCache.ptrMask;
+    const BYTE* visited[16] = {};
+    int visitedCount = 0;
+    const int r = ResolveVehPtrOwnerRawImpl(veh, bldSlots, bldMask, vehSlots, vehMask, visited, &visitedCount);
+    return (r == 2) ? 2 : 1;
+}
+
+enum class CitRawKind : uint8_t { PosOwner = 0, NormalBld = 1, TouristBld = 2, RidingVeh = 3 };
+
+struct CitRawTarget {
+    CitRawKind  kind;
+    int         posOwner;
+    const BYTE* ptr;
+};
+
+static CitRawTarget ExtractUnhousedCitizenTargetRaw(const BYTE* cit)
+{
+    const bool isTourist = (*(const int32_t*)(cit + CIT_INFANT_FLAG_OFFSET) != 0);
+    static const size_t kCitFallbackBldOffs[7] = { 0x58, 0x28, 0x40, 0x38, 0x78, 0x80, 0x88 };
+    for (size_t i = 0; i < 7; ++i) {
+        const BYTE* b = *(const BYTE* const*)(cit + kCitFallbackBldOffs[i]);
+        if (!IsPointerLikeX64((uintptr_t)b)) continue;
+        const float bx = *(const float*)(b + OBJ_POS_OFFSET);
+        const float bz = *(const float*)(b + OBJ_POS_OFFSET + 8);
+        if (isfinite(bx) && isfinite(bz) && fabsf(bx) < 50000.0f && fabsf(bz) < 50000.0f) {
+            return { isTourist ? CitRawKind::TouristBld : CitRawKind::NormalBld, 1, b };
+        }
+    }
+    const BYTE* veh = *(const BYTE* const*)(cit + CIT_RIDING_VEHICLE_PTR_OFF);
+    if (IsPointerLikeX64((uintptr_t)veh)) {
+        return { CitRawKind::RidingVeh, 1, veh };
+    }
+    if (g_simLoopCurrentBuilding) {
+        return { isTourist ? CitRawKind::TouristBld : CitRawKind::NormalBld, 1, g_simLoopCurrentBuilding };
+    }
+    const float x = *(const float*)(cit + CIT_POS_OFFSET);
+    const float z = *(const float*)(cit + CIT_POS_OFFSET + 8);
+    const int posOwner = (isfinite(x) && isfinite(z) && TwoStates_BorderSignedDistance(x, z) > 0.0f) ? 2 : 1;
+    return { CitRawKind::PosOwner, posOwner, nullptr };
+}
+
+static CitRawTarget ExtractCitizenOwnerTargetSeh(const BYTE* cit)
+{
+    CitRawTarget out = { CitRawKind::PosOwner, 1, nullptr };
+    DiagLog_BeginSafeSeh();
+    __try {
+        const BYTE* home = *(const BYTE* const*)(cit + CIT_HOME_BUILDING_OFFSET);
+        if (home && IsPointerLikeX64((uintptr_t)home)) {
+            out = { CitRawKind::NormalBld, 1, home };
+        } else {
+            const BYTE* parent = *(const BYTE* const*)(cit + CIT_PARENT_OFFSET);
+            const BYTE* parentHome = (parent && IsPointerLikeX64((uintptr_t)parent))
+                ? *(const BYTE* const*)(parent + CIT_HOME_BUILDING_OFFSET)
+                : nullptr;
+            if (parentHome && IsPointerLikeX64((uintptr_t)parentHome)) {
+                out = { CitRawKind::NormalBld, 1, parentHome };
+            } else {
+                out = ExtractUnhousedCitizenTargetRaw(cit);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = { CitRawKind::PosOwner, 1, nullptr };
+    }
+    DiagLog_EndSafeSeh();
+    return out;
+}
+
+template <int (*ResolveBldFn)(const BYTE*)>
+static int ResolveCitizenOwnerImpl(const BYTE* cit)
+{
+    if (!cit || !IsPointerLikeX64((uintptr_t)cit)) return 1;
+    const CitRawTarget t = ExtractCitizenOwnerTargetSeh(cit);
+    if (t.kind == CitRawKind::NormalBld)  return ResolveBldFn(t.ptr);
+    if (t.kind == CitRawKind::TouristBld) return ResolveCustomsTourismOwner(t.ptr);
+    if (t.kind == CitRawKind::RidingVeh)  return ResolveVehicleOwnerFast(t.ptr);
+    return t.posOwner;
+}
+
 int ResolveCitizenOwnerRawUnsafe(const BYTE* cit, const BYTE* home, const BYTE* parent,
                                  const BldPtrOwnerSlot* slots, size_t mask)
 {
     if (home && IsPointerLikeX64((uintptr_t)home)) {
-        return LookupBldPtrOwnerInSlots(slots, mask, home);
+        return LookupBldPtrOwnerInSlotsRawOnly(slots, mask, home);
     }
     const BYTE* parentHome = (parent && IsPointerLikeX64((uintptr_t)parent))
         ? *(const BYTE* const*)(parent + CIT_HOME_BUILDING_OFFSET)
         : nullptr;
     if (parentHome && IsPointerLikeX64((uintptr_t)parentHome)) {
-        return LookupBldPtrOwnerInSlots(slots, mask, parentHome);
+        return LookupBldPtrOwnerInSlotsRawOnly(slots, mask, parentHome);
     }
-    return ResolveUnhousedCitizenOwner(cit, slots, mask, nullptr);
+    const CitRawTarget t = ExtractUnhousedCitizenTargetRaw(cit);
+    if (t.kind == CitRawKind::NormalBld)  return LookupBldPtrOwnerInSlotsRawOnly(slots, mask, t.ptr);
+    if (t.kind == CitRawKind::TouristBld) return ResolveCustomsTourismOwnerRawUnsafe(t.ptr, slots, mask);
+    if (t.kind == CitRawKind::RidingVeh) {
+        if (!t_vehOwnerCache.ptrEmpty && t_vehOwnerCache.ptrSlots) {
+            const int found = LookupVehPtrOwnerInSlots(t_vehOwnerCache.ptrSlots, t_vehOwnerCache.ptrMask, t.ptr);
+            if (found == 1 || found == 2) return found;
+        }
+        return ResolveVehicleOwnerFallbackRaw(t.ptr, slots, mask);
+    }
+    return t.posOwner;
 }
 
 int ResolveCitizenOwnerFast(const BYTE* cit)
@@ -665,7 +1094,7 @@ bool TwoStates_Install()
     int ok = TwoStates_InstallTerrainIatHooks();
     int saveOk = TwoStates_InstallPersistenceHooks();
 
-    Logf("republicmp  TWO_STATES: startup hooks ready (terrain=%d/4, master_save=%d, 75 session hooks deferred for clean singleplayer, heightFn=%p)",
+    Logf("republicmp  TWO_STATES: startup hooks ready (terrain=%d/4, master_save=%d, 79 session hooks deferred for clean singleplayer, heightFn=%p)",
          ok, saveOk, (void*)g_collisionTerrainHeight);
     return ok == 4;
 }
@@ -759,7 +1188,7 @@ int TwoStates_InstallPendingSessionHooksOnMainThread()
         g_sessionHooksInstalledCount.store(econOk, std::memory_order_release);
         g_sessionHooksInstalled.store(true, std::memory_order_release);
         g_sessionHooksRequested.store(false, std::memory_order_release);
-        Logf("republicmp  TWO_STATES: lazy co-op session hooks installed (%d/75)", econOk);
+        Logf("republicmp  TWO_STATES: lazy co-op session hooks installed (%d/79)", econOk);
     }
     LeaveCriticalSection(&g_ownerLock);
     return econOk;
@@ -1115,6 +1544,7 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
             g_exeBase != nullptr, g_beforeLoadPrepared,
             Determinism_WorldLoading(), TwoStates_IsUnloadedRealGameWorld());
         if (worldReady) {
+            bool worldMoneyOk = false;
             DiagLog_BeginSafeSeh();
             __try {
                 if (IsUnlimitedMoney()) {
@@ -1126,15 +1556,21 @@ void TwoStates_OnSessionJoined(bool isHost, int mode, float borderHalfWidth, boo
                     *WorldRubles()  = g_stateRub[0] + g_stateRub[1];
                     *WorldDollars() = g_stateUsd[0] + g_stateUsd[1];
                 }
+                worldMoneyOk = true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                worldMoneyOk = false;
+            }
+            DiagLog_EndSafeSeh();
+            if (worldMoneyOk) {
                 EnsureStateEconInitialized(g_exeBase + WORLD_RVA);
                 EnsureSpaceMilestonesInitialized(g_exeBase + WORLD_RVA);
                 EnsureEngineResearchInitialized(g_exeBase + WORLD_RVA);
                 EnsureEngineVehLicensesInitialized(g_exeBase + WORLD_RVA);
+                TwoStates_BindLoadedVehiclesFromSlots(g_exeBase + WORLD_RVA);
                 TwoStates_ReconcileOrbitOwnersFromWorld(g_exeBase + WORLD_RVA);
+                EnsureAutoReplaceRulesSeeded(g_exeBase + WORLD_RVA);
                 Commands_RecordMoney();
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
             }
-            DiagLog_EndSafeSeh();
         }
         SaveStatus(Tr("[ДВА ГОСУДАРСТВА] Режим активен! Вы: %s | %s (общая зона ±%.0f м)",
                       "[TWO STATES] Mode active! You: %s | %s (shared zone ±%.0f m)"),
@@ -1168,6 +1604,7 @@ void TwoStates_OnWorldLoaded()
         TwoStates_ApplyExpandedTerrainBorders();
     }
     if (!TwoStates_IsActive()) return;
+    bool worldMoneyOk = false;
     DiagLog_BeginSafeSeh();
     __try {
         if (IsUnlimitedMoney()) {
@@ -1179,17 +1616,23 @@ void TwoStates_OnWorldLoaded()
             *WorldRubles()  = g_stateRub[0] + g_stateRub[1];
             *WorldDollars() = g_stateUsd[0] + g_stateUsd[1];
         }
+        worldMoneyOk = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        worldMoneyOk = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (worldMoneyOk) {
         if (g_exeBase) {
             EnsureStateEconInitialized(g_exeBase + WORLD_RVA);
             EnsureSpaceMilestonesInitialized(g_exeBase + WORLD_RVA);
             EnsureEngineResearchInitialized(g_exeBase + WORLD_RVA);
             EnsureEngineVehLicensesInitialized(g_exeBase + WORLD_RVA);
+            TwoStates_BindLoadedVehiclesFromSlots(g_exeBase + WORLD_RVA);
             TwoStates_ReconcileOrbitOwnersFromWorld(g_exeBase + WORLD_RVA);
+            EnsureAutoReplaceRulesSeeded(g_exeBase + WORLD_RVA);
         }
         Commands_RecordMoney();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    DiagLog_EndSafeSeh();
 }
 
 void TwoStates_OnSessionEnded()
@@ -1214,6 +1657,7 @@ void TwoStates_OnSessionEnded()
         g_loadedFromCoopSave = false;
         ResetAllSavedPlayerCameras();
         TwoStates_ClearEntityOwners();
+        TwoStates_ResetAutoReplaceSlices();
     } else if (!g_loadedFromCoopSave && g_haveLobbyBaseMoney && !SaveSync_HadPartnerInSession()) {
         // Server was stopped in the Waiting Lobby before any partner ever joined:
         // restore the exact pre-lobby Singleplayer world balance so 100%-each never doubles SP money.
@@ -1227,6 +1671,7 @@ void TwoStates_OnSessionEnded()
         g_loadedFromCoopSave = false;
         ResetAllSavedPlayerCameras();
         TwoStates_ClearEntityOwners();
+        TwoStates_ResetAutoReplaceSlices();
     } else if (g_treasuryInitialized && TwoStates_GetMode() == COOP_MODE_TWO_STATES && !IsUnlimitedMoney()) {
         SafeWriteWorldMoney(g_stateRub[0] + g_stateRub[1], g_stateUsd[0] + g_stateUsd[1]);
     }
@@ -1249,6 +1694,7 @@ void TwoStates_OnSessionEnded()
     TwoStates_CancelPendingSessionHooksInstall();
     NativeMenu_ClearHostOnNextLoad();
     TwoStates_ResetResearch();
+    TwoStates_ResetAutoReplaceSlices();
     Achievements_ResetSessionMeta();
     ModSync_EndSession();
 }
@@ -1332,6 +1778,7 @@ void TwoStates_BeginCommand(int ownerState)
         WriteSliceToWorldResearch(world, &g_engineResearch[g_cmdOwner - 1]);
         EnsureEngineVehLicensesInitialized(world);
         WriteSliceToWorldVehLicenses(world, &g_engineVehLicenses[g_cmdOwner - 1]);
+        TwoStates_MountAutoReplaceRulesForState(world, g_cmdOwner);
     }
     bool unlim = IsUnlimitedMoney();
     DiagLog_BeginSafeSeh();
@@ -1398,18 +1845,21 @@ void TwoStates_EndCommand(int ownerState)
         TwoStates_BumpOwnerMapGen();
     }
 
-    // Register any new vehicles bought/spawned during this command to `owner`.
+    // Register any new vehicles bought/spawned during this command to `owner` (unless already pinned by replace/prod).
     int vehAfter = GetWorldVehicleCount();
-    if (vehAfter > g_cmdVehiclesBefore) {
-        DiagLog_BeginSafeSeh();
-        __try {
-            BYTE** v = *(BYTE***)(g_exeBase + VEC_VEHICLES_BEGIN_RVA);
-            for (int i = g_cmdVehiclesBefore; v && i < vehAfter; i++) {
-                if (v[i]) TwoStates_RegisterVehicleOwner(*(int*)(v[i] + VEH_ID_OFFSET), owner);
+    if (vehAfter > g_cmdVehiclesBefore && g_exeBase) {
+        BYTE** const* vArr = nullptr;
+        int vCount = 0;
+        if (ReadWorldVehiclesVec(g_exeBase + WORLD_RVA, &vArr, &vCount)) {
+            const int hi = (vehAfter < vCount) ? vehAfter : vCount;
+            for (int i = g_cmdVehiclesBefore; i < hi; i++) {
+                BYTE* curVeh = nullptr;
+                if (SafeReadPod(reinterpret_cast<const BYTE* const*>(vArr) + i, &curVeh) &&
+                    curVeh && LookupVehPtrOwnerInCache(curVeh) == 0) {
+                    TwoStates_RegisterVehiclePtrOwner(curVeh, owner);
+                }
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
-        DiagLog_EndSafeSeh();
     }
     if (g_inCommand && TwoStates_IsActive() && g_exeBase) {
         BYTE* world = g_exeBase + WORLD_RVA;
@@ -1422,6 +1872,7 @@ void TwoStates_EndCommand(int ownerState)
         WriteSliceToWorldSpaceMilestones(world, &g_spaceMilestones[localSt - 1], localSt);
         WriteSliceToWorldResearch(world, &g_engineResearch[localSt - 1]);
         WriteSliceToWorldVehLicenses(world, &g_engineVehLicenses[localSt - 1]);
+        TwoStates_MountAutoReplaceRulesForState(world, localSt);
     }
     if (!g_inCommand || !TwoStates_IsActive()) {
         if (g_cmdResSnapshot.active && g_exeBase) {
@@ -1567,6 +2018,7 @@ void TwoStates_BeforeSubStep(BYTE* world, bool isEarly)
         g_stateUsd[0] = g_stateUsd[1] = 100000000.0;
     }
     TwoStates_BeginSubStepEconRead(world);
+    SeedUnownedVehiclesOnce(world);
     EnsureBldPtrOwnerCache(world);
     const BldPtrOwnerSlot* bldSlots = nullptr;
     size_t bldMask = 0;
@@ -1627,6 +2079,7 @@ void TwoStates_BeforeSubStep(BYTE* world, bool isEarly)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
+    TwoStates_MountAutoReplaceRulesForState(world, 1);
 }
 
 void TwoStates_BeforeStep(BYTE* world)
@@ -1692,14 +2145,21 @@ void TwoStates_AfterSubStep(BYTE* world, bool isEarly)
             *WorldRubles()  = g_stateRub[0] + g_stateRub[1];
             *WorldDollars() = g_stateUsd[0] + g_stateUsd[1];
         }
-        if (!isEarly && IsTwoStatesResearchOrLicenseActive()) {
+        if (!isEarly) {
             int localSt = TwoStates_LocalState();
             if (localSt != 1 && localSt != 2) localSt = 1;
-            WriteSliceToWorldSpaceMilestones(world, &g_spaceMilestones[localSt - 1], localSt);
-            WriteSliceToWorldResearch(world, &g_engineResearch[localSt - 1]);
-            WriteSliceToWorldVehLicenses(world, &g_engineVehLicenses[localSt - 1]);
+            if (IsTwoStatesResearchOrLicenseActive()) {
+                WriteSliceToWorldSpaceMilestones(world, &g_spaceMilestones[localSt - 1], localSt);
+                WriteSliceToWorldResearch(world, &g_engineResearch[localSt - 1]);
+                WriteSliceToWorldVehLicenses(world, &g_engineVehLicenses[localSt - 1]);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (!isEarly) {
+        int localSt = TwoStates_LocalState();
+        if (localSt != 1 && localSt != 2) localSt = 1;
+        TwoStates_MountAutoReplaceRulesForState(world, localSt);
     }
     TwoStates_FlushEconHookPerf();
 }
@@ -1789,18 +2249,164 @@ int TwoStates_GetBuildingOwner(int buildingId, float x, float z)
     return (TwoStates_BorderSignedDistance(x, z) < 0.0f) ? 1 : 2;
 }
 
+void TwoStates_RegisterVehiclePtrOwner(const BYTE* vehiclePtr, int ownerState)
+{
+    if (!vehiclePtr || !IsPointerLikeX64((uintptr_t)vehiclePtr) || (ownerState != 1 && ownerState != 2)) return;
+    int vehId = -1;
+    (void)SafeReadPod(vehiclePtr + VEH_ID_OFFSET, &vehId);
+    const int vecSlot = g_exeBase ? FindVehicleSlotInWorldVec(g_exeBase + WORLD_RVA, vehiclePtr) : -1;
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    g_vehiclePtrOwners[vehiclePtr] = static_cast<uint8_t>(ownerState);
+    if (vecSlot >= 0) {
+        g_vehicleOwners[vecSlot] = ownerState;
+    } else if (vehId >= 0) {
+        g_vehicleOwners[vehId] = ownerState;
+    }
+    TwoStates_BumpVehOwnerMapGen();
+    LeaveCriticalSection(&g_ownerLock);
+}
+
+static void CollectLiveVehiclePtrAndIds(const BYTE* world, std::vector<std::pair<const BYTE*, int>>& outLive,
+                                        bool* outConfirmedAllocatedEmpty = nullptr)
+{
+    outLive.clear();
+    if (outConfirmedAllocatedEmpty) *outConfirmedAllocatedEmpty = false;
+    BYTE** const* arr = nullptr;
+    int vecCount = 0;
+    if (!ReadWorldVehiclesVec(world, &arr, &vecCount)) {
+        if (outConfirmedAllocatedEmpty) {
+            const BYTE* vecHdr = world ? (world + WORLD_VEHICLES_OFFSET)
+                                       : (g_exeBase ? (g_exeBase + VEC_VEHICLES_BEGIN_RVA) : nullptr);
+            uintptr_t bounds[2] = {};
+            if (vecHdr && SafeMemcpyPod(bounds, vecHdr, sizeof(bounds))) {
+                *outConfirmedAllocatedEmpty = (bounds[0] != 0 && bounds[0] == bounds[1] &&
+                                               (bounds[0] & 7u) == 0 && IsPointerLikeX64(bounds[0]));
+            }
+        }
+        return;
+    }
+    outLive.reserve((size_t)vecCount);
+    for (int i = 0; i < vecCount; ++i) {
+        const BYTE* cur = nullptr;
+        int curId = -1;
+        if (SafeReadPod(reinterpret_cast<const BYTE* const*>(arr) + i, &cur) && cur) {
+            (void)SafeReadPod(cur + VEH_ID_OFFSET, &curId);
+        }
+        outLive.emplace_back(cur, curId);
+    }
+}
+
+void TwoStates_ReconcileVehiclePtrsAfterSale(const BYTE* vehiclePtr, int fallbackErasedSlot, bool multipleRemoved)
+{
+    std::vector<std::pair<const BYTE*, int>> liveVec;
+    bool confirmedEmpty = false;
+    if (g_exeBase) CollectLiveVehiclePtrAndIds(g_exeBase + WORLD_RVA, liveVec, &confirmedEmpty);
+    TwoStates_MarkVehiclePtrAuditNeeded();
+
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    if (vehiclePtr) g_vehiclePtrOwners.erase(vehiclePtr);
+    if (!liveVec.empty()) {
+        // Keep g_vehicleOwners strictly slot-indexed from live pointers (immune to recursive sale shift).
+        std::unordered_map<int, int> rebuilt;
+        rebuilt.reserve(liveVec.size());
+        std::unordered_set<const BYTE*> liveSet;
+        if (multipleRemoved) liveSet.reserve(liveVec.size());
+        for (size_t i = 0; i < liveVec.size(); ++i) {
+            const BYTE* cur = liveVec[i].first;
+            if (!cur) continue;
+            if (multipleRemoved) liveSet.insert(cur);
+            auto it = g_vehiclePtrOwners.find(cur);
+            if (it != g_vehiclePtrOwners.end() && (it->second == 1 || it->second == 2)) {
+                rebuilt[static_cast<int>(i)] = static_cast<int>(it->second);
+            }
+        }
+        if (multipleRemoved) {
+            for (auto it = g_vehiclePtrOwners.begin(); it != g_vehiclePtrOwners.end(); ) {
+                if (liveSet.find(it->first) == liveSet.end()) it = g_vehiclePtrOwners.erase(it);
+                else ++it;
+            }
+        }
+        g_vehicleOwners.swap(rebuilt);
+    } else if (confirmedEmpty && !g_vehiclePtrOwners.empty()) {
+        g_vehiclePtrOwners.clear();
+        g_vehicleOwners.clear();
+    } else if (fallbackErasedSlot >= 0) {
+        std::unordered_map<int, int> shifted;
+        shifted.reserve(g_vehicleOwners.size());
+        for (const auto& kv : g_vehicleOwners) {
+            if (kv.first == fallbackErasedSlot) continue;
+            const int newKey = (kv.first > fallbackErasedSlot) ? (kv.first - 1) : kv.first;
+            if (newKey >= 0) shifted[newKey] = kv.second;
+        }
+        g_vehicleOwners.swap(shifted);
+    }
+    TwoStates_BumpVehOwnerMapGen();
+    LeaveCriticalSection(&g_ownerLock);
+}
+
+void TwoStates_UnregisterVehiclePtrOwner(const BYTE* vehiclePtr, int erasedVecSlot)
+{
+    TwoStates_ReconcileVehiclePtrsAfterSale(vehiclePtr, erasedVecSlot, false);
+}
+
 void TwoStates_RegisterVehicleOwner(int vehicleId, int ownerState)
 {
-    RegisterEntityOwner(g_vehicleOwners, vehicleId, 0, ownerState, false);
+    if (vehicleId < 0 || (ownerState != 1 && ownerState != 2)) return;
+    const BYTE* matchPtr = nullptr;
+    BYTE** const* arr = nullptr;
+    int vecCount = 0;
+    if (g_exeBase && ReadWorldVehiclesVec(g_exeBase + WORLD_RVA, &arr, &vecCount)) {
+        if (vehicleId < vecCount) {
+            const BYTE* candidate = nullptr;
+            int candId = -1;
+            if (SafeReadPod(reinterpret_cast<const BYTE* const*>(arr) + vehicleId, &candidate) &&
+                candidate && IsPointerLikeX64((uintptr_t)candidate) &&
+                SafeReadPod(candidate + VEH_ID_OFFSET, &candId) && candId == vehicleId) {
+                matchPtr = candidate;
+            }
+        }
+        if (!matchPtr && vecCount <= 200000) {
+            for (int i = 0; i < vecCount; ++i) {
+                const BYTE* candidate = nullptr;
+                int candId = -1;
+                if (SafeReadPod(reinterpret_cast<const BYTE* const*>(arr) + i, &candidate) &&
+                    candidate && IsPointerLikeX64((uintptr_t)candidate) &&
+                    SafeReadPod(candidate + VEH_ID_OFFSET, &candId) && candId == vehicleId) {
+                    matchPtr = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    g_vehicleOwners[vehicleId] = ownerState;
+    if (matchPtr) g_vehiclePtrOwners[matchPtr] = static_cast<uint8_t>(ownerState);
+    TwoStates_BumpVehOwnerMapGen();
+    LeaveCriticalSection(&g_ownerLock);
 }
 
 int TwoStates_GetVehicleOwner(int vehicleId, const BYTE* vehiclePtr)
 {
-    if (vehicleId >= 0) {
-        int found = LookupVehIdOwnerInCache(vehicleId);
-        if (found == 1 || found == 2) return found;
-    }
     if (vehiclePtr) {
+        const int ptrFound = LookupVehPtrOwnerInCache(vehiclePtr);
+        if (ptrFound == 1 || ptrFound == 2) return ptrFound;
+        int liveCount = 0;
+        if (g_exeBase) {
+            BYTE** const* arr = nullptr;
+            (void)ReadWorldVehiclesVec(g_exeBase + WORLD_RVA, &arr, &liveCount);
+        }
+        // Only fall back to g_vehicleOwners when VEC_VEHICLES is empty (standalone mock vehicle tests)
+        // or for synthetic IDs outside the engine's 0..N slot-index range (SOVIET64.exe 0x41E054 rewrites *(veh+4) = i).
+        const bool isRealSlotId = (liveCount > 0) && (vehicleId <= liveCount + 64);
+        if (!isRealSlotId && vehicleId >= 0) {
+            const int idFound = LookupVehIdOwnerInCache(vehicleId);
+            if (idFound == 1 || idFound == 2) return idFound;
+        }
+        if (g_exeBase) EnsureBldPtrOwnerCache(g_exeBase + WORLD_RVA);
+        EnsureVehIdOwnerCache();
         int resolvedOwner = 0;
         DiagLog_BeginSafeSeh();
         __try {
@@ -1812,9 +2418,144 @@ int TwoStates_GetVehicleOwner(int vehicleId, const BYTE* vehiclePtr)
             resolvedOwner = 0;
         }
         DiagLog_EndSafeSeh();
-        if (resolvedOwner != 0) return resolvedOwner;
+        return resolvedOwner;
+    }
+    if (vehicleId >= 0) {
+        const int found = LookupVehIdOwnerInCache(vehicleId);
+        if (found == 1 || found == 2) return found;
     }
     return 0;
+}
+
+void TwoStates_BindLoadedVehiclesFromSlots(const BYTE* world)
+{
+    std::vector<std::pair<const BYTE*, int>> liveVec;
+    CollectLiveVehiclePtrAndIds(world, liveVec);
+    if (liveVec.empty()) return;
+    const int count = static_cast<int>(liveVec.size());
+
+    EnsureBldPtrOwnerCache(world);
+    std::unordered_map<int, int> loadedSlots;
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    loadedSlots = g_vehicleOwners;
+    const bool wasV2 = g_loadedVehicleOwnersV2;
+    LeaveCriticalSection(&g_ownerLock);
+
+    std::unordered_map<const BYTE*, uint8_t> boundPtrs;
+    std::unordered_map<int, int> boundIdx;
+    boundPtrs.reserve((size_t)count);
+    boundIdx.reserve((size_t)count);
+    int healedCount = 0;
+
+    for (int i = 0; i < count; ++i) {
+        const BYTE* veh = liveVec[i].first;
+        const int vehId = liveVec[i].second;
+        if (!veh || !IsPointerLikeX64((uintptr_t)veh)) continue;
+        int slotOwner = 0;
+        auto it = loadedSlots.find(i);
+        if (it == loadedSlots.end() && vehId >= 0 && vehId != i) {
+            it = loadedSlots.find(vehId);
+        }
+        if (it != loadedSlots.end() && (it->second == 1 || it->second == 2)) {
+            slotOwner = it->second;
+        }
+        if (!wasV2 && (slotOwner == 1 || slotOwner == 2)) {
+            const int strictOwner = InferUnambiguousLegacyVehicleOwner(world, veh);
+            if ((strictOwner == 1 || strictOwner == 2) && strictOwner != slotOwner) {
+                slotOwner = strictOwner;
+                healedCount++;
+            }
+        }
+        if (slotOwner != 1 && slotOwner != 2) {
+            slotOwner = InferInitialVehicleOwner(world, veh);
+            if (slotOwner != 1 && slotOwner != 2) slotOwner = 1;
+        }
+        boundPtrs[veh] = static_cast<uint8_t>(slotOwner);
+        boundIdx[i] = slotOwner;
+    }
+
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    g_vehiclePtrOwners.swap(boundPtrs);
+    g_vehicleOwners.swap(boundIdx);
+    g_loadedVehicleOwnersV2 = true;
+    g_lastSeededVehCount.store((size_t)count, std::memory_order_release);
+    g_vehPtrOwnersNeedAudit.store(false, std::memory_order_release);
+    TwoStates_BumpVehOwnerMapGen();
+    LeaveCriticalSection(&g_ownerLock);
+
+    if (healedCount > 0) {
+        DiagLog_Printf("INFO", "[TWO_STATES] healed_legacy_vehicle_owners count=%d total=%d",
+                       healedCount, count);
+    }
+}
+
+void SeedUnownedVehiclesOnce(const BYTE* world)
+{
+    std::vector<std::pair<const BYTE*, int>> liveVec;
+    bool confirmedEmpty = false;
+    CollectLiveVehiclePtrAndIds(world, liveVec, &confirmedEmpty);
+    const size_t count = liveVec.size();
+    if (count == 0) {
+        if (confirmedEmpty) {
+            if (g_vehPtrOwnersNeedAudit.load(std::memory_order_acquire) ||
+                g_lastSeededVehCount.load(std::memory_order_acquire) != 0) {
+                EnsureOwnerLock();
+                EnterCriticalSection(&g_ownerLock);
+                if (!g_vehiclePtrOwners.empty() || !g_vehicleOwners.empty()) {
+                    g_vehiclePtrOwners.clear();
+                    g_vehicleOwners.clear();
+                    TwoStates_BumpVehOwnerMapGen();
+                }
+                LeaveCriticalSection(&g_ownerLock);
+            }
+            g_lastSeededVehCount.store(0, std::memory_order_release);
+            g_vehPtrOwnersNeedAudit.store(false, std::memory_order_release);
+        }
+        return;
+    }
+    if (!g_vehPtrOwnersNeedAudit.load(std::memory_order_acquire) &&
+        g_lastSeededVehCount.load(std::memory_order_acquire) == count) {
+        return;
+    }
+
+    EnsureBldPtrOwnerCache(world);
+    std::unordered_set<const BYTE*> liveSet;
+    liveSet.reserve(count);
+    std::vector<std::pair<const BYTE*, std::pair<int, int>>> toPin;
+    for (size_t i = 0; i < count; ++i) {
+        const BYTE* veh = liveVec[i].first;
+        if (!veh || !IsPointerLikeX64((uintptr_t)veh)) continue;
+        liveSet.insert(veh);
+        if (LookupVehPtrOwnerInCache(veh) != 0) continue;
+        int owner = InferInitialVehicleOwner(world, veh);
+        if (owner != 1 && owner != 2) owner = 1;
+        toPin.emplace_back(veh, std::make_pair(static_cast<int>(i), owner));
+    }
+
+    EnsureOwnerLock();
+    EnterCriticalSection(&g_ownerLock);
+    bool changed = false;
+    for (auto it = g_vehiclePtrOwners.begin(); it != g_vehiclePtrOwners.end(); ) {
+        if (liveSet.find(it->first) == liveSet.end()) {
+            it = g_vehiclePtrOwners.erase(it);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& item : toPin) {
+        if (g_vehiclePtrOwners.find(item.first) == g_vehiclePtrOwners.end()) {
+            g_vehiclePtrOwners[item.first] = static_cast<uint8_t>(item.second.second);
+            g_vehicleOwners[item.second.first] = item.second.second;
+            changed = true;
+        }
+    }
+    if (changed) TwoStates_BumpVehOwnerMapGen();
+    g_lastSeededVehCount.store(count, std::memory_order_release);
+    g_vehPtrOwnersNeedAudit.store(false, std::memory_order_release);
+    LeaveCriticalSection(&g_ownerLock);
 }
 
 int TwoStates_GetZoneAt(float x, float z)
@@ -1980,22 +2721,16 @@ void TwoStates_PruneDeadEntities(bool checkWorldLoaded)
     if (!g_exeBase) return;
     if (checkWorldLoaded && !SafeIsWorldLoaded(g_exeBase)) return;
 
-    std::unordered_set<int> liveVehicles;
+    std::unordered_set<const BYTE*> liveVehPtrs;
+    std::vector<std::pair<const BYTE*, int>> liveVehOrder;
     std::unordered_set<int> liveBuildings;
 
-    // Collect live vehicles via SafeReadPod
-    int vehCount = GetWorldVehicleCount();
-    uintptr_t vehVecBegin = 0;
-    if (vehCount > 0 && SafeReadPod(g_exeBase + VEC_VEHICLES_BEGIN_RVA, &vehVecBegin) && vehVecBegin != 0) {
-        for (int i = 0; i < vehCount; ++i) {
-            uintptr_t vehPtr = 0;
-            if (SafeReadPod((const void*)(vehVecBegin + (size_t)i * sizeof(void*)), &vehPtr) && vehPtr != 0) {
-                int vehId = -1;
-                if (SafeReadPod((const void*)(vehPtr + VEH_ID_OFFSET), &vehId) && vehId >= 0) {
-                    liveVehicles.insert(vehId);
-                }
-            }
-        }
+    // Snapshot live vehicles and IDs outside g_ownerLock via SafeReadPod
+    CollectLiveVehiclePtrAndIds(g_exeBase + WORLD_RVA, liveVehOrder);
+    const int vehCount = static_cast<int>(liveVehOrder.size());
+    liveVehPtrs.reserve(liveVehOrder.size());
+    for (const auto& item : liveVehOrder) {
+        if (item.first != nullptr) liveVehPtrs.insert(item.first);
     }
 
     // Collect live buildings & constructions via SafeReadPod
@@ -2005,13 +2740,47 @@ void TwoStates_PruneDeadEntities(bool checkWorldLoaded)
     EnsureOwnerLock();
     EnterCriticalSection(&g_ownerLock);
     bool erasedVeh = false;
-    for (auto it = g_vehicleOwners.begin(); it != g_vehicleOwners.end(); ) {
-        if (liveVehicles.find(it->first) == liveVehicles.end()) {
-            it = g_vehicleOwners.erase(it);
+    for (auto it = g_vehiclePtrOwners.begin(); it != g_vehiclePtrOwners.end(); ) {
+        if (liveVehPtrs.find(it->first) == liveVehPtrs.end()) {
+            it = g_vehiclePtrOwners.erase(it);
             erasedVeh = true;
         } else {
             ++it;
         }
+    }
+    if (!liveVehOrder.empty()) {
+        std::unordered_map<int, int> rebuilt;
+        rebuilt.reserve(g_vehiclePtrOwners.size() + liveVehOrder.size());
+        for (size_t i = 0; i < liveVehOrder.size(); ++i) {
+            const BYTE* vp = liveVehOrder[i].first;
+            if (!vp) continue;
+            const int vehId = liveVehOrder[i].second;
+            int owner = 0;
+            auto it = g_vehiclePtrOwners.find(vp);
+            if (it != g_vehiclePtrOwners.end() && (it->second == 1 || it->second == 2)) {
+                owner = static_cast<int>(it->second);
+            } else if (vehId > vehCount + 64) {
+                auto itId = g_vehicleOwners.find(vehId);
+                if (itId != g_vehicleOwners.end() && (itId->second == 1 || itId->second == 2)) {
+                    owner = itId->second;
+                    g_vehiclePtrOwners[vp] = static_cast<uint8_t>(owner);
+                    erasedVeh = true;
+                }
+            }
+            if (owner == 1 || owner == 2) {
+                rebuilt[static_cast<int>(i)] = owner;
+                if (vehId > vehCount + 64 && g_vehicleOwners.find(vehId) != g_vehicleOwners.end()) {
+                    rebuilt[vehId] = owner;
+                }
+            }
+        }
+        if (rebuilt != g_vehicleOwners) {
+            g_vehicleOwners.swap(rebuilt);
+            erasedVeh = true;
+        }
+    } else if (!g_vehicleOwners.empty()) {
+        g_vehicleOwners.clear();
+        erasedVeh = true;
     }
     if (erasedVeh) TwoStates_BumpVehOwnerMapGen();
     bool erasedBld = false;
@@ -2025,4 +2794,341 @@ void TwoStates_PruneDeadEntities(bool checkWorldLoaded)
     }
     if (erasedBld) TwoStates_BumpOwnerMapGen();
     LeaveCriticalSection(&g_ownerLock);
+}
+
+// ---------------------------------------------------------------------------
+// Per-State Auto-Replace Rule Slices & Pathfinder Candidate Depot Filtering
+// ---------------------------------------------------------------------------
+
+struct RawAutoReplaceEntry {
+    BYTE* targetType;
+    BYTE* newType;
+    BYTE* slotAddr;
+};
+
+static thread_local std::vector<RawAutoReplaceEntry> t_autoReplaceRawScratch;
+
+static bool ReadAutoReplaceEntriesRawSeh(const BYTE* mgr, RawAutoReplaceEntry* outEntries,
+                                         int maxEntries, int* outCount, bool* outHasUiRows)
+{
+    if (!outEntries || maxEntries <= 0 || !outCount || !outHasUiRows) return false;
+    *outCount = 0;
+    *outHasUiRows = false;
+    if (!mgr || !IsPointerLikeX64((uintptr_t)mgr)) return false;
+    DiagLog_BeginSafeSeh();
+    bool ok = false;
+    __try {
+        const BYTE* catsBuf = *(const BYTE* const*)(mgr + AUTO_REPLACE_MGR_CATS_PTR_OFF);
+        int32_t catCount = *(const int32_t*)(mgr + AUTO_REPLACE_MGR_CAT_COUNT_OFF);
+        const BYTE* uiBeg = *(const BYTE* const*)(mgr + AUTO_REPLACE_MGR_UI_ROWS_BEGIN_OFF);
+        const BYTE* uiEnd = *(const BYTE* const*)(mgr + AUTO_REPLACE_MGR_UI_ROWS_END_OFF);
+        *outHasUiRows = (uiBeg && uiEnd > uiBeg);
+        if (catsBuf && IsPointerLikeX64((uintptr_t)catsBuf) && catCount > 0) {
+            if (catCount > (int32_t)AUTO_REPLACE_MAX_CATS) catCount = (int32_t)AUTO_REPLACE_MAX_CATS;
+            int n = 0;
+            for (int32_t c = 0; c < catCount && n < maxEntries; ++c) {
+                const BYTE* cat = catsBuf + AUTO_REPLACE_CAT_BASE_OFF + (size_t)c * AUTO_REPLACE_CAT_STRIDE;
+                if (!IsPointerLikeX64((uintptr_t)cat)) continue;
+                const BYTE* beg = *(const BYTE* const*)(cat + AUTO_REPLACE_CAT_RULES_BEGIN_OFF);
+                const BYTE* end = *(const BYTE* const*)(cat + AUTO_REPLACE_CAT_RULES_END_OFF);
+                if (!beg || !end || ((uintptr_t)beg & 7u) != 0 || ((uintptr_t)end & 7u) != 0 ||
+                    (uintptr_t)end <= (uintptr_t)beg || !IsPointerLikeX64((uintptr_t)beg)) {
+                    continue;
+                }
+                const size_t ruleBytes = static_cast<size_t>((uintptr_t)end - (uintptr_t)beg);
+                if (ruleBytes > 4096u * AUTO_REPLACE_RULE_STRIDE) continue;
+                const size_t ruleCount = ruleBytes / AUTO_REPLACE_RULE_STRIDE;
+                for (size_t r = 0; r < ruleCount && n < maxEntries; ++r) {
+                    const BYTE* entry = beg + r * AUTO_REPLACE_RULE_STRIDE;
+                    BYTE* tType = *(BYTE* const*)(entry + 0);
+                    BYTE* nType = *(BYTE* const*)(entry + 8);
+                    if (!tType || !IsPointerLikeX64((uintptr_t)tType)) continue;
+                    outEntries[n].targetType = tType;
+                    outEntries[n].newType = nType;
+                    outEntries[n].slotAddr = const_cast<BYTE*>(entry + 8);
+                    ++n;
+                }
+            }
+            *outCount = n;
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool ReadVehTypeNormScript(const BYTE* vt, char* outNorm, size_t outCap)
+{
+    outNorm[0] = '\0';
+    if (!vt || !IsPointerLikeX64((uintptr_t)vt)) return false;
+    char raw[160] = {};
+    if (!SafeMemcpyPod(raw, vt + VEH_TYPE_SCRIPT_NAME_OFFSET, sizeof(raw) - 1)) return false;
+    raw[sizeof(raw) - 1] = '\0';
+    if (!raw[0]) return false;
+    Ref_NormalizeVehicleScriptName(raw, outNorm, outCap);
+    return outNorm[0] != '\0';
+}
+
+static void EnsureAutoReplaceRulesSeededLocked(const BYTE* world)
+{
+    if (g_stateAutoReplaceSeeded || g_stateAutoReplaceLoadedFromMeta || !world) return;
+    BYTE* mgr = nullptr;
+    if (!SafeReadPod(world + WORLD_AUTO_REPLACE_MGR_OFFSET, &mgr) || !mgr) return;
+    if (t_autoReplaceRawScratch.size() < 4096u) t_autoReplaceRawScratch.resize(4096u);
+    int rawCount = 0;
+    bool hasUiRows = false;
+    if (!ReadAutoReplaceEntriesRawSeh(mgr, t_autoReplaceRawScratch.data(), (int)t_autoReplaceRawScratch.size(),
+                                      &rawCount, &hasUiRows)) {
+        return;
+    }
+    for (int i = 0; i < rawCount; ++i) {
+        if (!t_autoReplaceRawScratch[i].newType) continue;
+        char tNorm[160] = {}, nNorm[160] = {};
+        if (ReadVehTypeNormScript(t_autoReplaceRawScratch[i].targetType, tNorm, sizeof(tNorm)) &&
+            ReadVehTypeNormScript(t_autoReplaceRawScratch[i].newType, nNorm, sizeof(nNorm))) {
+            for (int s = 0; s < 2; ++s) {
+                if (g_stateAutoReplaceCleared[s].find(tNorm) == g_stateAutoReplaceCleared[s].end()) {
+                    g_stateAutoReplaceRules[s].emplace(tNorm, nNorm);
+                }
+            }
+        }
+    }
+    g_stateAutoReplaceSeeded = true;
+}
+
+void EnsureAutoReplaceRulesSeeded(const BYTE* world)
+{
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    EnsureAutoReplaceRulesSeededLocked(world);
+    LeaveCriticalSection(&g_autoReplaceLock);
+}
+
+void TwoStates_RecordAutoReplaceRule(int stateOwner, const char* targetScript, const char* newScript)
+{
+    if ((stateOwner != 1 && stateOwner != 2) || !targetScript || !targetScript[0]) return;
+    char tNorm[160] = {};
+    Ref_NormalizeVehicleScriptName(targetScript, tNorm, sizeof(tNorm));
+    if (!tNorm[0]) return;
+    char nNorm[160] = {};
+    if (newScript && newScript[0]) {
+        Ref_NormalizeVehicleScriptName(newScript, nNorm, sizeof(nNorm));
+    }
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    auto& slice = g_stateAutoReplaceRules[stateOwner - 1];
+    auto& cleared = g_stateAutoReplaceCleared[stateOwner - 1];
+    if (nNorm[0]) {
+        slice[tNorm] = nNorm;
+        cleared.erase(tNorm);
+    } else {
+        slice.erase(tNorm);
+        cleared.insert(tNorm);
+    }
+    g_mountedAutoReplaceState = 0;
+    g_mountedAutoReplaceMgr = nullptr;
+    ++g_autoReplaceRuleGen;
+    LeaveCriticalSection(&g_autoReplaceLock);
+}
+
+static bool ApplyAutoReplacePatchesSeh(BYTE* mgr, const RawAutoReplaceEntry* patches,
+                                       int count, bool useEngineSetter)
+{
+    if (!mgr || !patches || count <= 0) return true;
+    typedef void (__fastcall* SetAutoReplaceFn)(BYTE* mgr, BYTE* targetType, BYTE* newType);
+    BYTE firstByte = 0;
+    SetAutoReplaceFn setter = (useEngineSetter && g_exeBase &&
+                               SafeReadPod(g_exeBase + RVA_SET_AUTO_REPLACE, &firstByte) && firstByte != 0)
+        ? reinterpret_cast<SetAutoReplaceFn>(g_exeBase + RVA_SET_AUTO_REPLACE)
+        : nullptr;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (int i = 0; i < count; ++i) {
+            if (setter) {
+                setter(mgr, patches[i].targetType, patches[i].newType);
+            } else {
+                *(BYTE**)(patches[i].slotAddr) = patches[i].newType;
+            }
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+void TwoStates_MountAutoReplaceRulesForState(BYTE* world, int stateOwner)
+{
+    if (!TwoStates_IsActive() || !world || (stateOwner != 1 && stateOwner != 2)) return;
+    BYTE* mgr = nullptr;
+    if (!SafeReadPod(world + WORLD_AUTO_REPLACE_MGR_OFFSET, &mgr) || !mgr) return;
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    EnsureAutoReplaceRulesSeededLocked(world);
+    const bool isPureUi = !g_inSimStep && !g_inCommand;
+    if (g_mountedAutoReplaceState == stateOwner && g_mountedAutoReplaceMgr == mgr &&
+        !(isPureUi && g_autoReplaceUiRowsDirty)) {
+        LeaveCriticalSection(&g_autoReplaceLock);
+        return;
+    }
+
+    if (t_autoReplaceRawScratch.size() < 4096u) t_autoReplaceRawScratch.resize(4096u);
+    int rawCount = 0;
+    bool hasUiRows = false;
+    if (!ReadAutoReplaceEntriesRawSeh(mgr, t_autoReplaceRawScratch.data(), (int)t_autoReplaceRawScratch.size(),
+                                      &rawCount, &hasUiRows)) {
+        LeaveCriticalSection(&g_autoReplaceLock);
+        return;
+    }
+
+    const auto& slice = g_stateAutoReplaceRules[stateOwner - 1];
+    const uint64_t snapGen = g_autoReplaceRuleGen;
+    std::vector<RawAutoReplaceEntry> patches;
+    const bool forceUiRefresh = isPureUi && hasUiRows && g_autoReplaceUiRowsDirty;
+    for (int i = 0; i < rawCount; ++i) {
+        char tNorm[160] = {};
+        if (!ReadVehTypeNormScript(t_autoReplaceRawScratch[i].targetType, tNorm, sizeof(tNorm))) continue;
+        BYTE* desired = nullptr;
+        auto it = slice.find(tNorm);
+        if (it != slice.end() && !it->second.empty()) {
+            desired = Ref_FindVehicleTypeByScriptName(world, it->second.c_str());
+        }
+        if (t_autoReplaceRawScratch[i].newType != desired || forceUiRefresh) {
+            RawAutoReplaceEntry p = t_autoReplaceRawScratch[i];
+            p.newType = desired;
+            patches.push_back(p);
+        }
+    }
+    if (!patches.empty()) {
+        const bool useEngineSetter = hasUiRows && isPureUi;
+        const uint64_t myMountSeq = ++g_autoReplaceMountSeq;
+        LeaveCriticalSection(&g_autoReplaceLock);
+        const bool patchOk = ApplyAutoReplacePatchesSeh(mgr, patches.data(), (int)patches.size(), useEngineSetter);
+        EnterCriticalSection(&g_autoReplaceLock);
+        if (g_autoReplaceMountSeq == myMountSeq) {
+            if (patchOk && g_autoReplaceRuleGen == snapGen) {
+                if (hasUiRows && !isPureUi) {
+                    g_autoReplaceUiRowsDirty = true;
+                } else if (useEngineSetter) {
+                    g_autoReplaceUiRowsDirty = false;
+                }
+                g_mountedAutoReplaceState = stateOwner;
+                g_mountedAutoReplaceMgr = mgr;
+            } else if (!patchOk) {
+                g_mountedAutoReplaceState = 0;
+                g_mountedAutoReplaceMgr = nullptr;
+            }
+        }
+        LeaveCriticalSection(&g_autoReplaceLock);
+        return;
+    } else if (isPureUi) {
+        g_autoReplaceUiRowsDirty = false;
+    }
+    g_mountedAutoReplaceState = stateOwner;
+    g_mountedAutoReplaceMgr = mgr;
+    LeaveCriticalSection(&g_autoReplaceLock);
+}
+
+std::string SerializeAutoReplaceRulesForState(int stateOwner)
+{
+    if (stateOwner != 1 && stateOwner != 2) return "";
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    const auto& slice = g_stateAutoReplaceRules[stateOwner - 1];
+    std::string out;
+    for (const auto& kv : slice) {
+        if (kv.first.empty() || kv.second.empty()) continue;
+        if (!out.empty()) out.push_back(';');
+        out.append(kv.first);
+        out.push_back('=');
+        out.append(kv.second);
+    }
+    LeaveCriticalSection(&g_autoReplaceLock);
+    return out;
+}
+
+void ParseAutoReplaceRulesForState(int stateOwner, const std::string& val)
+{
+    if (stateOwner != 1 && stateOwner != 2) return;
+    TwoStates_EnsureAutoReplaceLock();
+    EnterCriticalSection(&g_autoReplaceLock);
+    auto& slice = g_stateAutoReplaceRules[stateOwner - 1];
+    slice.clear();
+    g_stateAutoReplaceCleared[stateOwner - 1].clear();
+    size_t pos = 0;
+    while (pos < val.size()) {
+        size_t semi = val.find(';', pos);
+        if (semi == std::string::npos) semi = val.size();
+        const std::string item = val.substr(pos, semi - pos);
+        const size_t eq = item.find('=');
+        if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+            char tNorm[160] = {}, nNorm[160] = {};
+            Ref_NormalizeVehicleScriptName(item.substr(0, eq).c_str(), tNorm, sizeof(tNorm));
+            Ref_NormalizeVehicleScriptName(item.substr(eq + 1).c_str(), nNorm, sizeof(nNorm));
+            if (tNorm[0] && nNorm[0]) slice[tNorm] = nNorm;
+        }
+        pos = semi + 1;
+    }
+    g_stateAutoReplaceLoadedFromMeta = true;
+    g_stateAutoReplaceSeeded = true;
+    g_mountedAutoReplaceState = 0;
+    g_mountedAutoReplaceMgr = nullptr;
+    ++g_autoReplaceRuleGen;
+    LeaveCriticalSection(&g_autoReplaceLock);
+}
+
+void TwoStates_FilterAutoReplacePfResultNodes(BYTE* pf, int owner)
+{
+    if (!pf || (owner != 1 && owner != 2) || !IsPointerLikeX64((uintptr_t)pf)) return;
+    const BldPtrOwnerSlot* slots = nullptr;
+    size_t mask = 0;
+    TwoStates_GetActiveBldPtrCacheView(&slots, &mask);
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** beg = *(BYTE***)(pf + PF_RESULT_NODES_BEGIN_OFF);
+        BYTE** end = *(BYTE***)(pf + PF_RESULT_NODES_END_OFF);
+        if (beg && end && ((uintptr_t)beg & 7u) == 0 && ((uintptr_t)end & 7u) == 0 &&
+            (uintptr_t)end > (uintptr_t)beg && IsPointerLikeX64((uintptr_t)beg)) {
+            const size_t count = static_cast<size_t>(end - beg);
+            if (count <= 65536u) {
+                size_t writeIdx = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    BYTE* node = beg[i];
+                    if (!node || !IsPointerLikeX64((uintptr_t)node)) continue;
+                    const BYTE* bld = *(const BYTE* const*)(node + PF_NODE_BLD_PTR_OFF);
+                    if (!bld || !IsPointerLikeX64((uintptr_t)bld)) continue;
+                    if (LookupBldPtrOwnerInSlots(slots, mask, bld) == owner) {
+                        beg[writeIdx++] = node;
+                    }
+                }
+                *(BYTE***)(pf + PF_RESULT_NODES_END_OFF) = beg + writeIdx;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
+void TwoStates_BindLoadedVehiclesForTest(const BYTE* world)
+{
+    TwoStates_BindLoadedVehiclesFromSlots(world);
+}
+
+void TwoStates_FilterAutoReplacePfResultNodesForTest(BYTE* pf, int owner)
+{
+    TwoStates_FilterAutoReplacePfResultNodes(pf, owner);
+}
+
+void TwoStates_SetReplaceSpawnOwnerForTest(int owner)
+{
+    TwoStates_SetReplaceSpawnOwnerForScope(owner);
+}
+
+void TwoStates_ResetAutoReplaceSlicesForTest()
+{
+    TwoStates_ResetAutoReplaceSlices();
 }

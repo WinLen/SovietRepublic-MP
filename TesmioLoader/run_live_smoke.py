@@ -3434,6 +3434,8 @@ def required_steps_for_profile(
                 ("STATE_TRANSFER_BOTH", "HOST"),
                 ("BANK_LOAN_HOST_RUB", "HOST"),
                 ("BANK_LOAN_CLIENT_USD", "CLIENT"),
+                ("TWO_STATES_VEH_OWNER_SHIFT_AND_CROSS_BORDER", "HOST"),
+                ("TWO_STATES_VEH_OWNER_SHIFT_AND_CROSS_BORDER", "CLIENT"),
             ])
     if resync:
         common.append(("LIVE_RESYNC", "HOST"))

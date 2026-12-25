@@ -54,6 +54,7 @@ void TwoStates_InvalidateMountCaches()
     g_mountedResearchState = 0;
     g_mountedVehLicenseState = 0;
     TwoStates_InvalidateSpaceMountCache();
+    TwoStates_InvalidateAutoReplaceMountCache();
 }
 
 uint64_t TwoStates_GetResearchMountGenForTest()        { return g_mountedResearchGen; }

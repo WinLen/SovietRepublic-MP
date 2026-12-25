@@ -938,10 +938,7 @@ static void RegisterPurchasedVehicleOwnerIfTwoStates(const BYTE* veh)
     int owner = TwoStates_GetCommandOwner();
     if (owner != 1 && owner != 2) owner = TwoStates_LocalState();
     if (owner != 1 && owner != 2) return;
-    int vehId = -1;
-    if (SafeReadPod(veh + VEH_ID_OFFSET, &vehId) && vehId >= 0) {
-        TwoStates_RegisterVehicleOwner(vehId, owner);
-    }
+    TwoStates_RegisterVehiclePtrOwner(veh, owner);
 }
 
 void Purchase_RegisterSpawnedVehicleOwnerForTest(const BYTE* veh)
@@ -1304,13 +1301,25 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
     if (m.used != 0 && m.used != 2) return "invalid auto-replace mode";
     BYTE* mgr = *(BYTE**)(world + WORLD_AUTO_REPLACE_MGR_OFFSET);
     if (!mgr) return "auto-replacement manager is null";
+    const int ruleOwner = (TwoStates_IsActive() && (TwoStates_GetCommandOwner() == 1 || TwoStates_GetCommandOwner() == 2))
+        ? TwoStates_GetCommandOwner()
+        : TwoStates_LocalState();
     typedef void (*SetAutoReplaceFn)(BYTE* mgr, BYTE* targetType, BYTE* newType);
     if (m.used == 2) {
         BYTE* targetType = TypeFor(world, m.typeIndex, m.typeCheck, m.scriptName);
         if (!targetType) return "the target vehicle type is not in this PC's list";
         if (!Purchase_CheckVehicleDlcAllowed(targetType)) return "refused (target DLC not allowed in session)";
         if (!Purchase_CheckVehicleModAllowed(targetType)) return "refused (target mod not allowed in session)";
+        char tScript[160] = {};
+        if (TwoStates_IsActive()) {
+            (void)Ref_ReadVehicleTypeScriptName((U64)targetType, tScript, sizeof(tScript));
+            TwoStates_MountAutoReplaceRulesForState(world, ruleOwner);
+        }
         ((SetAutoReplaceFn)(g_exeBase + RVA_SET_AUTO_REPLACE))(mgr, targetType, nullptr);
+        if (TwoStates_IsActive()) {
+            if (tScript[0]) TwoStates_RecordAutoReplaceRule(ruleOwner, tScript, nullptr);
+            TwoStates_MountAutoReplaceRulesForState(world, TwoStates_LocalState());
+        }
         DiagLog_Printf("VEH_REP", "Replay Auto-Replace Clear Success: Script='%s' | TargetIdx=%u",
                        m.scriptName, m.typeIndex);
         return nullptr;
@@ -1339,7 +1348,19 @@ static const char* ReplayAutoReplace(BYTE* world, const PurchaseMsg& m)
     if (targetType && !Purchase_CheckVehicleModAllowed(targetType)) {
         return "refused (target mod not allowed in session)";
     }
+    char tScript[160] = {};
+    char nScript[160] = {};
+    if (TwoStates_IsActive()) {
+        if (!targetType) return "target vehicle type is required for auto-replace";
+        (void)Ref_ReadVehicleTypeScriptName((U64)targetType, tScript, sizeof(tScript));
+        (void)Ref_ReadVehicleTypeScriptName((U64)newType, nScript, sizeof(nScript));
+        TwoStates_MountAutoReplaceRulesForState(world, ruleOwner);
+    }
     ((SetAutoReplaceFn)(g_exeBase + RVA_SET_AUTO_REPLACE))(mgr, targetType, newType);
+    if (TwoStates_IsActive()) {
+        if (tScript[0] && nScript[0]) TwoStates_RecordAutoReplaceRule(ruleOwner, tScript, nScript);
+        TwoStates_MountAutoReplaceRulesForState(world, TwoStates_LocalState());
+    }
     DiagLog_Printf("VEH_REP", "Replay Auto-Replace Success: Script='%s' | NewIdx=%u | Target='%s' (Idx=%d)",
                    m.scriptName, m.typeIndex, m.targetScriptName, m.resIndex);
     return nullptr;

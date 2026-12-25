@@ -249,6 +249,7 @@ struct SmokeAdversarialWaveState {
     char ctrlSupType[64];
     unsigned long long ctrlSupWaitTick;
     unsigned long long ctrlSupSubmitMs;
+    bool vehOwnerShiftDone;
 };
 
 static SmokeAdversarialWaveState s_adv = {};
@@ -6327,4 +6328,88 @@ void SmokeWorld_TickCtrlSuppressAutoConn(SmokeWorldScenarios* s, bool isHost, bo
                     dRoad, dPath, dPipe, dConv, dFc);
         LogWorldAct(s->generation, tick, "BLD_CTRL_SUPPRESS_AUTOCONN", role, ok ? "VERIFIED" : "FAILED", det);
     }
+}
+
+void SmokeWorld_TickTwoStatesVehOwnerShift(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                           unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !twoStates || !s_worldExeBase || startTick == 0ULL || tick < startTick || s_adv.vehOwnerShiftDone) {
+        return;
+    }
+    s_adv.vehOwnerShiftDone = true;
+    const char* role = isHost ? "HOST" : "CLIENT";
+    LogWorldAct(s->generation, tick, "TWO_STATES_VEH_OWNER_SHIFT_AND_CROSS_BORDER", role, "SUBMITTED", "check_live_vehicles");
+
+    unsigned char* world = const_cast<unsigned char*>(s_worldExeBase) + WORLD_RVA;
+    int vehs = 0;
+    int owner1 = 0;
+    int owner2 = 0;
+    int reindexed = 0;
+    int flips = 0;
+    int mismatches = 0;
+    int invalidOwner = 0;
+    int restoreFails = 0;
+
+    unsigned char* anyBld = nullptr;
+    uintptr_t bldBegin = 0;
+    size_t bldCount = 0;
+    if (SafeReadPtrVecBounds(world + WORLD_BUILDINGS_OFFSET, &bldBegin, &bldCount, 200000u)) {
+        (void)SafeReadPod(reinterpret_cast<unsigned char* const*>(bldBegin), &anyBld);
+    }
+
+    uintptr_t vehBegin = 0;
+    size_t vehCountRaw = 0;
+    if (SafeReadPtrVecBounds(world + WORLD_VEHICLES_OFFSET, &vehBegin, &vehCountRaw, 200000u)) {
+        vehs = static_cast<int>(vehCountRaw);
+        unsigned char* const* arr = reinterpret_cast<unsigned char* const*>(vehBegin);
+        for (int i = 0; i < vehs; ++i) {
+            unsigned char* veh = nullptr;
+            if (!SafeReadPod(&arr[i], &veh) || !veh || !IsPointerLikeX64(reinterpret_cast<uintptr_t>(veh))) {
+                ++invalidOwner;
+                continue;
+            }
+            int curId = -1;
+            if (SafeReadPod(veh + VEH_ID_OFFSET, &curId) && curId == i) ++reindexed;
+            const int baseOwner = TwoStates_GetVehicleOwner(i, veh);
+            const int idOwner = TwoStates_GetVehicleOwner(i, nullptr);
+            if (baseOwner == 1) ++owner1;
+            else if (baseOwner == 2) ++owner2;
+            else ++invalidOwner;
+            if (idOwner != baseOwner) ++mismatches;
+
+            float origPos[3] = {};
+            uintptr_t origCurBld = 0;
+            uintptr_t origStoppedBld = 0;
+            if (SafeMemcpyPod(origPos, veh + VEH_POS_OFFSET, sizeof(origPos)) &&
+                SafeReadPod(veh + VEH_CUR_BLD_OFFSET, &origCurBld) &&
+                SafeReadPod(veh + VEH_STOPPED_BLD_OFFSET, &origStoppedBld)) {
+                float probePos[3] = {
+                    (baseOwner == 1) ? 1500.0f : -1500.0f,
+                    origPos[1],
+                    (baseOwner == 1) ? -1500.0f : 1500.0f
+                };
+                const uintptr_t probeBld = reinterpret_cast<uintptr_t>(anyBld);
+                (void)SafeMemcpyPod(veh + VEH_POS_OFFSET, probePos, sizeof(probePos));
+                (void)SafeWritePod(veh + VEH_CUR_BLD_OFFSET, probeBld);
+                (void)SafeWritePod(veh + VEH_STOPPED_BLD_OFFSET, probeBld);
+                const int afterOwner = TwoStates_GetVehicleOwner(i, veh);
+                if (!SafeMemcpyPod(veh + VEH_POS_OFFSET, origPos, sizeof(origPos))) ++restoreFails;
+                if (!SafeWritePod(veh + VEH_CUR_BLD_OFFSET, origCurBld)) ++restoreFails;
+                if (!SafeWritePod(veh + VEH_STOPPED_BLD_OFFSET, origStoppedBld)) ++restoreFails;
+                if (afterOwner != baseOwner) ++flips;
+            } else {
+                ++restoreFails;
+            }
+        }
+    }
+
+    const bool ok = (vehs >= 1) && (invalidOwner == 0) && (flips == 0) && (mismatches == 0) && (restoreFails == 0);
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_TWO_STATES_VEH_OWNER] role=%s vehs=%d w=%d e=%d reindexed=%d flips=%d mismatch=%d invalid=%d rfails=%d ok=%d",
+                   role, vehs, owner1, owner2, reindexed, flips, mismatches, invalidOwner, restoreFails, ok ? 1 : 0);
+    char det[160] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "vehs=%d,w=%d,e=%d,reidx=%d,flips=%d,mis=%d,inv=%d,rf=%d",
+                vehs, owner1, owner2, reindexed, flips, mismatches, invalidOwner, restoreFails);
+    LogWorldAct(s->generation, tick, "TWO_STATES_VEH_OWNER_SHIFT_AND_CROSS_BORDER", role, ok ? "VERIFIED" : "FAILED", det);
 }

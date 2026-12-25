@@ -1580,9 +1580,8 @@ static void ExecuteSpaceLaunchNow(const GameCallSite& s, const U64* a)
     const int pinOwner = checkStateOwner
         ? cmdOwner
         : (TwoStates_IsActive() ? TwoStates_GetBuildingOwnerSlot((const BYTE*)curBld) : TwoStates_LocalState());
-    int32_t vehId = 0;
-    if (TwoStates_IsActive() && SafeReadPod((const int32_t*)(veh + VEH_ID_OFFSET), &vehId) && vehId >= 0) {
-        TwoStates_RegisterVehicleOwner(vehId, pinOwner);
+    if (TwoStates_IsActive()) {
+        TwoStates_RegisterVehiclePtrOwner((const BYTE*)veh, pinOwner);
     }
     size_t orbitCountBefore = 0;
     ReadWorldOrbitCount(orbitCountBefore);

@@ -1376,6 +1376,33 @@ static void WriteCoopMetaTwoStatesOwners(std::ostringstream& out)
 {
     TwoStates_PruneDeadEntities(true);
 
+    // MasterSave (0x452C43..0x452CEC) writes world->vehicles[0..N-1] in exact linear order.
+    // Collect live slot owners before taking g_ownerLock so building_owners & vehicle_owners
+    // are emitted from a single uninterrupted lock acquisition.
+    std::vector<std::pair<int, int>> liveSlotOwners;
+    const BYTE* world = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
+    uintptr_t vehBegin = 0;
+    size_t vehCountRaw = 0;
+    if (world && !TwoStates_IsUnloadedRealGameWorld() &&
+        SafeReadPtrVecBounds(world + WORLD_VEHICLES_OFFSET, &vehBegin, &vehCountRaw, 200000u)) {
+        liveSlotOwners.reserve(vehCountRaw);
+        const BYTE* const* arr = reinterpret_cast<const BYTE* const*>(vehBegin);
+        for (size_t i = 0; i < vehCountRaw; ++i) {
+            const BYTE* veh = nullptr;
+            int owner = 1;
+            int key = static_cast<int>(i);
+            if (SafeReadPod(&arr[i], &veh) && veh && IsPointerLikeX64((uintptr_t)veh)) {
+                owner = ResolveVehicleOwnerFast(veh);
+                if (owner != 1 && owner != 2) owner = 1;
+                int vehId = -1;
+                if (SafeReadPod(veh + VEH_ID_OFFSET, &vehId) && vehId > static_cast<int>(vehCountRaw) + 64) {
+                    key = vehId;
+                }
+            }
+            liveSlotOwners.emplace_back(key, owner);
+        }
+    }
+
     EnsureOwnerLock();
     EnterCriticalSection(&g_ownerLock);
     out << "building_owners=";
@@ -1389,12 +1416,21 @@ static void WriteCoopMetaTwoStatesOwners(std::ostringstream& out)
 
     out << "vehicle_owners=";
     first = true;
-    for (const auto& kv : g_vehicleOwners) {
-        if (!first) out << ",";
-        out << kv.first << ":" << kv.second;
-        first = false;
+    if (!liveSlotOwners.empty()) {
+        for (size_t i = 0; i < liveSlotOwners.size(); ++i) {
+            if (!first) out << ",";
+            out << liveSlotOwners[i].first << ":" << liveSlotOwners[i].second;
+            first = false;
+        }
+    } else {
+        for (const auto& kv : g_vehicleOwners) {
+            if (!first) out << ",";
+            out << kv.first << ":" << kv.second;
+            first = false;
+        }
     }
     out << "\r\n";
+    out << "vehicle_owners_v2=1\r\n";
     LeaveCriticalSection(&g_ownerLock);
 }
 
@@ -1447,6 +1483,14 @@ static void WriteCoopMetaTwoStatesResearchAndSpace(std::ostringstream& out, cons
     if (!orbitOwnersStr.empty()) {
         out << "orbit_owners=" << orbitOwnersStr << "\r\n";
     }
+    if (world) {
+        EnsureAutoReplaceRulesSeeded(world);
+    }
+    const std::string ar1 = SerializeAutoReplaceRulesForState(1);
+    const std::string ar2 = SerializeAutoReplaceRulesForState(2);
+    const bool arSeeded = TwoStates_IsAutoReplaceSeeded();
+    if (!ar1.empty() || arSeeded) out << "auto_replace_rules1=" << ar1 << "\r\n";
+    if (!ar2.empty() || arSeeded) out << "auto_replace_rules2=" << ar2 << "\r\n";
 }
 
 static void WriteCoopMetaBinaryResearchFiles(const char* fullSaveDir)
@@ -1944,6 +1988,8 @@ struct CoopCoreMetaParseState {
     bool      haveRub = false;
     bool      haveUsd = false;
     bool      hadPoisonedZero = false;
+    bool      haveAutoReplace[2] = { false, false };
+    std::string autoReplaceRaw[2];
 };
 
 static bool ParseCoopMetaCoreKey(const std::string& key, const std::string& val, CoopCoreMetaParseState& st)
@@ -1964,6 +2010,9 @@ static bool ParseCoopMetaCoreKey(const std::string& key, const std::string& val,
     if (key == "net_trade2_usd_cents")   { st.tradeUsdCents[1] = _strtoi64(val.c_str(), nullptr, 10); return true; }
     if (key == "building_owners")        { ParseOwnersList(val, g_buildingOwners, 1, &st.hadPoisonedZero); return true; }
     if (key == "vehicle_owners")         { ParseOwnersList(val, g_vehicleOwners, 0, nullptr); return true; }
+    if (key == "vehicle_owners_v2")      { g_loadedVehicleOwnersV2 = (atoi(val.c_str()) != 0); return true; }
+    if (key == "auto_replace_rules1")    { st.autoReplaceRaw[0] = val; st.haveAutoReplace[0] = true; return true; }
+    if (key == "auto_replace_rules2")    { st.autoReplaceRaw[1] = val; st.haveAutoReplace[1] = true; return true; }
     return false;
 }
 
@@ -2151,6 +2200,7 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
 {
     ResetAllSavedPlayerCameras();
     TwoStates_ResetResearch();
+    TwoStates_ResetAutoReplaceSlices();
     Achievements_ResetSessionMeta();
     if (!fullSaveDir || !fullSaveDir[0]) return false;
 
@@ -2201,6 +2251,8 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     EnterCriticalSection(&g_ownerLock);
     g_buildingOwners.clear();
     g_vehicleOwners.clear();
+    g_vehiclePtrOwners.clear();
+    g_loadedVehicleOwnersV2 = false;
 
     std::istringstream in(content);
     std::string line;
@@ -2228,6 +2280,9 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
     TwoStates_BumpOwnerMapGen();
     TwoStates_BumpVehOwnerMapGen();
     LeaveCriticalSection(&g_ownerLock);
+
+    if (coreState.haveAutoReplace[0]) ParseAutoReplaceRulesForState(1, coreState.autoReplaceRaw[0]);
+    if (coreState.haveAutoReplace[1]) ParseAutoReplaceRulesForState(2, coreState.autoReplaceRaw[1]);
 
     FinalizeSavedCameraMeta(camState);
 
@@ -2300,18 +2355,18 @@ static bool ReadCoopSaveMetaInternal(const char* fullSaveDir, bool updateBudgets
             EnsureEngineVehLicensesInitialized(const_cast<BYTE*>(world));
         }
         if (world) {
+            TwoStates_BindLoadedVehiclesFromSlots(world);
             TwoStates_ReconcileOrbitOwnersFromWorld(world);
+            EnsureAutoReplaceRulesSeeded(world);
         }
     } else {
         // In mode=0 (One State), stale Two-States research/license/milestone slices from a
         // converted save must NEVER mount onto world (would overwrite HOST vs CLIENT research).
         TwoStates_ResetResearch();
+        TwoStates_ResetAutoReplaceSlices();
         ResetEngineResearchSlices();
         ResetEngineVehLicenseSlices();
         ResetSpaceStateSlices();
-        EnterCriticalSection(&g_ownerLock);
-        g_orbitOwners.clear();
-        LeaveCriticalSection(&g_ownerLock);
     }
 
     Logf("republicmp  COOP_META: loaded [%s] (updateBudgets=%d, mode=%d, rub=[%.0f, %.0f], usd=[%.0f, %.0f], blds=%zu, vehs=%zu)",
@@ -2349,6 +2404,7 @@ void TwoStates_BeforeAnyWorldLoad()
     ResetEngineResearchSlices();
     ResetEngineVehLicenseSlices();
     ResetSpaceStateSlices();
+    TwoStates_ResetAutoReplaceSlices();
     Achievements_ResetSessionMeta();
     g_stateEconInitialized = false;
     ClearStateEconPeriod(&g_stateCurEcon[0], 0, 0);
@@ -2577,7 +2633,9 @@ void TwoStates_OnAnyWorldLoaded(bool isLockstepSessionLoad)
             EnsureSpaceMilestonesInitialized(g_exeBase + WORLD_RVA);
             EnsureEngineResearchInitialized(g_exeBase + WORLD_RVA);
             EnsureEngineVehLicensesInitialized(g_exeBase + WORLD_RVA);
+            TwoStates_BindLoadedVehiclesFromSlots(g_exeBase + WORLD_RVA);
             TwoStates_ReconcileOrbitOwnersFromWorld(g_exeBase + WORLD_RVA);
+            EnsureAutoReplaceRulesSeeded(g_exeBase + WORLD_RVA);
             char msg[240];
             _snprintf_s(msg, sizeof(msg), _TRUNCATE,
                         Tr("Загружен кооп-сейв «2 государства» (Запад: %.0f РУБ / %.0f $, Восток: %.0f РУБ / %.0f $)",

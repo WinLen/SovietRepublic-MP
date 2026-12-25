@@ -349,6 +349,7 @@ int main()
         { "V1833_ShutdownPresentAndVehBypass (WM_DESTROY PresentHook Bypass, External LdrShutdown VEH Guard)", &Test_V1833_ShutdownPresentAndVehBypass },
         { "TenPlayerOneStateHub_Wave3 (RPMPANN2, 64SlotP2P, 10PeerStarLockstep, HostOnlySpeed, SinglePeerDesync, TJoinHotJoin)", &Test_TenPlayerOneStateHub },
         { "V1837_AutoConnExitCrashDlcAndSoftSyncFixes (A1/A2/D2 AutoConn+Ctrl+400mScope, C1 SteamShutdown+LastCrash, C2 CityDelete, D1 cwc+LockedDlc, D3..D5)", &Test_V1837_AutoConnExitCrashDlcAndSoftSyncFixes },
+        { "TwoStatesVehicleOwnershipAndAutoReplace (PtrMap, Shift/0x41E054, v2Save/LegacyHeal, NoBorderFlip, CreateVeh a7=0, AutoReplaceIso+PfFilter)", &Test_TwoStatesVehicleOwnershipAndAutoReplace },
     };
 
     for (const auto& tc : kTests) {

@@ -410,6 +410,7 @@ bool Test_LargeMapSoftSyncHealAndMode1DepotPurchase();
 bool Test_V1828_Step7StartupAndHandoff();
 bool Test_V1828_TreePlantingAndFoliageSync();
 bool Test_V1828_ClientSteamAchievements();
+bool Test_TwoStatesVehicleOwnershipAndAutoReplace();
 inline std::vector<BYTE> MakeV1209WorkshopItem(uint64_t id, int itemType, bool isSubscribed,
                                                bool isDisabled, const wchar_t* titleW, int32_t visibility = 2)
 {

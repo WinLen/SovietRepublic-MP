@@ -235,6 +235,7 @@ struct SmokeSchedule {
     unsigned long long autoConnPort;
     unsigned long long postAutoConn;
     unsigned long long ctrlSuppressAutoConn;
+    unsigned long long vehOwnerShift;
     unsigned long long afterAutoConn;
 };
 
@@ -409,9 +410,10 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.autoConnPort = 1032ULL;
         sc.postAutoConn = 1048ULL;
         sc.ctrlSuppressAutoConn = 1064ULL;
-        sc.afterAutoConn = 1102ULL;
-        sc.preResync = 1118ULL;
-        sc.liveResync = 1145ULL;
+        sc.vehOwnerShift = twoStates ? 1096ULL : 0ULL;
+        sc.afterAutoConn = 1106ULL;
+        sc.preResync = 1122ULL;
+        sc.liveResync = 1150ULL;
         sc.utilHashCheck = 62ULL;
         sc.pedDragCliPath = 180ULL;
         sc.pedDragHostSetup = 205ULL;
@@ -2403,6 +2405,10 @@ static void TickWorldWaveScenariosLocked(const SmokeSchedule& sc, bool isHost, u
     if (sc.ctrlSuppressAutoConn > 0ULL) {
         SmokeWorld_TickCtrlSuppressAutoConn(&s_state.world, isHost, TwoStates_IsActive(),
                                             sc.ctrlSuppressAutoConn, tick);
+    }
+    if (sc.vehOwnerShift > 0ULL) {
+        SmokeWorld_TickTwoStatesVehOwnerShift(&s_state.world, isHost, TwoStates_IsActive(),
+                                              sc.vehOwnerShift, tick);
     }
 }
 

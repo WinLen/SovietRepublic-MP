@@ -4236,6 +4236,72 @@ static_assert(PLACE_SCOPE_MARGIN == 400.0f &&
               VEH_CLEAR_PATH_NODES_ALT_RVA == RVA_VEH_CLEAR_PATH_NODES,
               "Auto-connection placement scope, collision, vehicle heal, and Steam shutdown RVAs must match SOVIET64.exe v1.2.0.9");
 
+// ===========================================================================
+// Two-States Vehicle Ownership, Replace & Auto-Replace Isolation RVAs (v1.2.0.9)
+// ===========================================================================
+#ifndef RVA_REPLACE_VEH_DIRECT
+#define RVA_REPLACE_VEH_DIRECT              0x1C3780u // uint8_t __fastcall(void* world, void* srcVeh, void* dstVeh, uint8_t one)
+#endif
+#ifndef RVA_REPLACE_VEH_AT_BLD
+#define RVA_REPLACE_VEH_AT_BLD              0x1C3A50u // uint8_t __fastcall(void* world, void* srcVeh, void* dstBld)
+#endif
+#ifndef RVA_AUTO_REPLACE_VEH_STEP
+#define RVA_AUTO_REPLACE_VEH_STEP           0x6334B0u // uint8_t __fastcall(void* mgr, void* oldVeh)
+#endif
+#ifndef VEH_ASSIGNED_LINE_PTR_OFF
+#define VEH_ASSIGNED_LINE_PTR_OFF           0x650u    // LINE* assigned to VEHICLE (stops vec at LINE+0x210)
+#endif
+#ifndef AUTO_REPLACE_MGR_CATS_PTR_OFF
+#define AUTO_REPLACE_MGR_CATS_PTR_OFF       0x00u
+#endif
+#ifndef AUTO_REPLACE_MGR_CAT_COUNT_OFF
+#define AUTO_REPLACE_MGR_CAT_COUNT_OFF      0x08u
+#endif
+#ifndef AUTO_REPLACE_MGR_UI_ROWS_BEGIN_OFF
+#define AUTO_REPLACE_MGR_UI_ROWS_BEGIN_OFF  0xF0u
+#endif
+#ifndef AUTO_REPLACE_MGR_UI_ROWS_END_OFF
+#define AUTO_REPLACE_MGR_UI_ROWS_END_OFF    0xF8u
+#endif
+#ifndef AUTO_REPLACE_CAT_BASE_OFF
+#define AUTO_REPLACE_CAT_BASE_OFF           0x18u
+#endif
+#ifndef AUTO_REPLACE_CAT_STRIDE
+#define AUTO_REPLACE_CAT_STRIDE             0x48u
+#endif
+#ifndef AUTO_REPLACE_CAT_RULES_BEGIN_OFF
+#define AUTO_REPLACE_CAT_RULES_BEGIN_OFF    0x18u
+#endif
+#ifndef AUTO_REPLACE_CAT_RULES_END_OFF
+#define AUTO_REPLACE_CAT_RULES_END_OFF      0x20u
+#endif
+#ifndef AUTO_REPLACE_RULE_STRIDE
+#define AUTO_REPLACE_RULE_STRIDE            0x70u
+#endif
+#ifndef AUTO_REPLACE_MAX_CATS
+#define AUTO_REPLACE_MAX_CATS               8u
+#endif
+#ifndef PF_RESULT_NODES_BEGIN_OFF
+#define PF_RESULT_NODES_BEGIN_OFF           0x1E8u
+#endif
+#ifndef PF_RESULT_NODES_END_OFF
+#define PF_RESULT_NODES_END_OFF             0x1F0u
+#endif
+#ifndef PF_NODE_BLD_PTR_OFF
+#define PF_NODE_BLD_PTR_OFF                 0x40u
+#endif
+
+static_assert(RVA_REPLACE_VEH_DIRECT == 0x1C3780u &&
+              RVA_REPLACE_VEH_AT_BLD == 0x1C3A50u &&
+              RVA_AUTO_REPLACE_VEH_STEP == 0x6334B0u &&
+              VEH_ASSIGNED_LINE_PTR_OFF == 0x650u &&
+              AUTO_REPLACE_MGR_UI_ROWS_END_OFF == AUTO_REPLACE_MGR_UI_ROWS_BEGIN_OFF + 8u &&
+              AUTO_REPLACE_CAT_RULES_END_OFF == AUTO_REPLACE_CAT_RULES_BEGIN_OFF + 8u &&
+              AUTO_REPLACE_RULE_STRIDE == 0x70u &&
+              PF_RESULT_NODES_END_OFF == PF_RESULT_NODES_BEGIN_OFF + 8u &&
+              PF_NODE_BLD_PTR_OFF == 0x40u,
+              "Two-States vehicle ownership, replace, and auto-replace RVAs/offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

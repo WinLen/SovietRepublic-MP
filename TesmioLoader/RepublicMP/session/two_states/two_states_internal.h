@@ -35,6 +35,7 @@
 #include <atomic>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -214,6 +215,8 @@ extern bool g_loadedFromCoopSave;
 extern CRITICAL_SECTION g_ownerLock;
 extern std::unordered_map<int, int> g_buildingOwners;
 extern std::unordered_map<int, int> g_vehicleOwners;
+extern std::unordered_map<const BYTE*, uint8_t> g_vehiclePtrOwners;
+extern bool g_loadedVehicleOwnersV2;
 extern std::atomic<uint64_t> g_ownerMapGen;
 extern std::atomic<uint64_t> g_vehOwnerMapGen;
 extern bool g_stepUnlimitedMoney;
@@ -337,6 +340,25 @@ void EnsureOwnerLock();
 void TwoStates_BumpOwnerMapGen();
 void TwoStates_BumpVehOwnerMapGen();
 void TwoStates_ClearEntityOwners();
+void TwoStates_ResetAutoReplaceSlices();
+void TwoStates_InvalidateAutoReplaceMountCache();
+int  TwoStates_GetMountedAutoReplaceState();
+bool TwoStates_IsAutoReplaceSeeded();
+void TwoStates_EnsureAutoReplaceLock();
+void EnsureAutoReplaceRulesSeeded(const BYTE* world);
+std::string SerializeAutoReplaceRulesForState(int stateOwner);
+void ParseAutoReplaceRulesForState(int stateOwner, const std::string& val);
+void TwoStates_SetReplaceSpawnOwnerForScope(int owner);
+void TwoStates_SetAutoReplaceFilterOwnerForScope(int owner);
+void TwoStates_FilterAutoReplacePfResultNodes(BYTE* pf, int owner);
+void TwoStates_PrimeVehOwnerCache();
+void TwoStates_MarkVehiclePtrAuditNeeded();
+void TwoStates_ReconcileVehiclePtrsAfterSale(const BYTE* vehiclePtr, int fallbackErasedSlot, bool multipleRemoved);
+int  FindVehicleSlotInWorldVec(const BYTE* world, const BYTE* vehiclePtr);
+int  InferInitialVehicleOwner(const BYTE* world, const BYTE* veh);
+int  InferUnambiguousLegacyVehicleOwner(const BYTE* world, const BYTE* veh);
+void TwoStates_BindLoadedVehiclesFromSlots(const BYTE* world);
+void SeedUnownedVehiclesOnce(const BYTE* world);
 void EnsureBldPtrOwnerCache(const BYTE* world);
 void TwoStates_GetActiveBldPtrCacheView(const BldPtrOwnerSlot** outSlots, size_t* outMask);
 int  LookupBuildingOwnerCached(const BYTE* bld);
@@ -367,6 +389,24 @@ static inline int LookupBldPtrOwnerInSlots(const BldPtrOwnerSlot* slots, size_t 
         }
     }
     return ResolveBuildingOwnerFast(bld);
+}
+
+static inline int LookupBldPtrOwnerInSlotsRawOnly(const BldPtrOwnerSlot* slots, size_t mask, const BYTE* bld)
+{
+    if (!bld || !IsPointerLikeX64((uintptr_t)bld)) return 1;
+    if (slots) {
+        size_t idx = HashBldPtr(bld) & mask;
+        for (size_t probe = 0; probe <= mask; ++probe) {
+            const BYTE* p = slots[idx].ptr;
+            if (p == bld) return static_cast<int>(slots[idx].owner);
+            if (p == nullptr) break;
+            idx = (idx + 1) & mask;
+        }
+    }
+    const float bx = *(const float*)(bld + OBJ_POS_OFFSET);
+    const float bz = *(const float*)(bld + OBJ_POS_OFFSET + 8);
+    if (!isfinite(bx) || !isfinite(bz)) return 1;
+    return (TwoStates_BorderSignedDistance(bx, bz) < 0.0f) ? 1 : 2;
 }
 
 // Owned by two_states_econ.cpp

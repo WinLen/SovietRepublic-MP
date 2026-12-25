@@ -200,7 +200,13 @@ void TwoStates_RegisterBuildingOwner(int buildingId, int ownerState);
 int  TwoStates_GetBuildingOwner(int buildingId, float x, float z);
 int  TwoStates_GetBuildingOwnerSlot(const BYTE* buildingPtr);
 void TwoStates_RegisterVehicleOwner(int vehicleId, int ownerState);
+void TwoStates_RegisterVehiclePtrOwner(const BYTE* vehiclePtr, int ownerState);
+void TwoStates_UnregisterVehiclePtrOwner(const BYTE* vehiclePtr, int erasedVecSlot);
 int  TwoStates_GetVehicleOwner(int vehicleId, const BYTE* vehiclePtr);
+void TwoStates_RecordAutoReplaceRule(int stateOwner, const char* targetScript, const char* newScript);
+void TwoStates_MountAutoReplaceRulesForState(BYTE* world, int stateOwner);
+int  TwoStates_GetReplaceSpawnOwner();
+int  TwoStates_GetAutoReplaceFilterOwner();
 
 // Zone at world X: 1 = West territory, 0 = Shared Border Zone, 2 = East territory.
 int TwoStates_GetZoneAt(float x, float z);
@@ -444,4 +450,10 @@ void     TwoStates_InvokeRemoveOrbitForTest(BYTE* world, int orbitIdx, void (*or
 void     TwoStates_InvokeSpawnSpaceCargoForTest(BYTE* world, void (*origFn)(BYTE*));
 void     TwoStates_InvokeMissionControlWinForTest(BYTE* world, BYTE* window, void (*origFn)(BYTE*, BYTE*));
 void     TwoStates_InvokeTopBarHudDrawForTest(BYTE* world, void (*origFn)(BYTE*));
+void     TwoStates_BindLoadedVehiclesForTest(const BYTE* world);
+void     TwoStates_FilterAutoReplacePfResultNodesForTest(BYTE* pf, int owner);
+void     TwoStates_SetReplaceSpawnOwnerForTest(int owner);
+void     TwoStates_ResetAutoReplaceSlicesForTest();
+unsigned char TwoStates_InvokeAutoReplaceStepForTest(BYTE* mgr, BYTE* oldVeh,
+                                                     unsigned char (*origFn)(BYTE*, BYTE*));
 

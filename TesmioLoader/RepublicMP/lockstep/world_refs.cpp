@@ -191,7 +191,7 @@ bool Ref_ReadVehicleTypeScriptName(U64 vehTypePtr, char* outNorm, size_t outSize
     if (!outNorm || outSize == 0) return false;
     outNorm[0] = '\0';
     if (!IsPointerLikeX64(vehTypePtr)) return false;
-    char raw[128] = {};
+    char raw[160] = {};
     if (!SafeReadAsciiDirect((const char*)(vehTypePtr + VEH_TYPE_SCRIPT_NAME_OFFSET), raw, sizeof(raw)) || !raw[0]) {
         return false;
     }
@@ -202,11 +202,11 @@ bool Ref_ReadVehicleTypeScriptName(U64 vehTypePtr, char* outNorm, size_t outSize
 unsigned char* Ref_FindVehicleTypeByScriptName(unsigned char* world, const char* scriptName)
 {
     if (!world || !scriptName) return nullptr;
-    char targetName[128] = {};
+    char targetName[160] = {};
     if (!SafeReadAsciiDirect(scriptName, targetName, sizeof(targetName)) || !targetName[0]) {
         return nullptr;
     }
-    char normTarget[128] = {};
+    char normTarget[160] = {};
     Ref_NormalizeVehicleScriptName(targetName, normTarget, sizeof(normTarget));
     if (!normTarget[0]) return nullptr;
 
@@ -222,7 +222,7 @@ unsigned char* Ref_FindVehicleTypeByScriptName(unsigned char* world, const char*
     if (count > MAX_VEHICLE_TYPE_ENTRIES) count = MAX_VEHICLE_TYPE_ENTRIES;
     for (size_t i = 0; i < count; ++i) {
         BYTE* t = begin + i * WORLD_VEHICLE_TYPE_STRIDE;
-        char normCand[128] = {};
+        char normCand[160] = {};
         if (Ref_ReadVehicleTypeScriptName((U64)t, normCand, sizeof(normCand)) && _stricmp(normCand, normTarget) == 0) {
             return t;
         }

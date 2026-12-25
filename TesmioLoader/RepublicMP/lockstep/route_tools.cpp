@@ -1985,9 +1985,9 @@ static const char* ApplyVehicleReplace(const RouteMsg& m)
             typedef unsigned char (*CanReplaceVehFn)(U64 world, U64 src, U64 dst, U64 zero);
             typedef unsigned char (*DoReplaceVehFn)(U64 world, U64 src, U64 dst, unsigned char one);
             if (((CanReplaceVehFn)(g_exeBase + 0x1C33C0))(world, srcVeh, dstVeh, 0)) {
-                ((DoReplaceVehFn)(g_exeBase + 0x1C3780))(world, srcVeh, dstVeh, 1);
-                if (oldOwner == 1 || oldOwner == 2) {
-                    TwoStates_RegisterVehicleOwner(*(const int*)(dstVeh + VEH_ID_OFFSET), oldOwner);
+                const unsigned char repOk = ((DoReplaceVehFn)(g_exeBase + 0x1C3780))(world, srcVeh, dstVeh, 1);
+                if (repOk && (oldOwner == 1 || oldOwner == 2)) {
+                    TwoStates_RegisterVehiclePtrOwner((const BYTE*)dstVeh, oldOwner);
                 }
             }
         } else {
@@ -1998,12 +1998,12 @@ static const char* ApplyVehicleReplace(const RouteMsg& m)
             }
             typedef unsigned char (*DoReplaceBldFn)(U64 world, U64 src, U64 dst);
             int vehBefore = g_exeBase ? (int)SafeCountStdVector(g_exeBase + VEC_VEHICLES_BEGIN_RVA, sizeof(void*)) : 0;
-            ((DoReplaceBldFn)(g_exeBase + 0x1C3A50))(world, srcVeh, dstBld);
+            const unsigned char repOk = ((DoReplaceBldFn)(g_exeBase + 0x1C3A50))(world, srcVeh, dstBld);
             int vehAfter = g_exeBase ? (int)SafeCountStdVector(g_exeBase + VEC_VEHICLES_BEGIN_RVA, sizeof(void*)) : 0;
-            if (vehAfter > vehBefore && (oldOwner == 1 || oldOwner == 2) && g_exeBase) {
+            if (repOk && vehAfter > vehBefore && (oldOwner == 1 || oldOwner == 2) && g_exeBase) {
                 BYTE** v = *(BYTE***)(g_exeBase + VEC_VEHICLES_BEGIN_RVA);
                 for (int i = vehBefore; v && i < vehAfter; ++i) {
-                    if (v[i]) TwoStates_RegisterVehicleOwner(*(const int*)(v[i] + VEH_ID_OFFSET), oldOwner);
+                    if (v[i]) TwoStates_RegisterVehiclePtrOwner(v[i], oldOwner);
                 }
             }
         }

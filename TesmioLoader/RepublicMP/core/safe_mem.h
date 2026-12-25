@@ -315,3 +315,20 @@ inline size_t SafeErasePtrFromVector(void* vecHeader, uintptr_t targetPtr,
     DiagLog_EndSafeSeh();
     return erased;
 }
+
+inline bool SafeReadPtrVecBounds(const void* vecHdr, uintptr_t* outBegin, size_t* outCount,
+                                 size_t maxCount = 200000u)
+{
+    if (outBegin) *outBegin = 0;
+    if (outCount) *outCount = 0;
+    if (!vecHdr || !outBegin || !outCount) return false;
+    uintptr_t bounds[2] = {};
+    if (!SafeMemcpyPod(bounds, vecHdr, sizeof(bounds))) return false;
+    if (bounds[0] == 0 || bounds[1] <= bounds[0]) return false;
+    if ((bounds[0] & 7u) != 0 || (bounds[1] & 7u) != 0 || !IsPointerLikeX64(bounds[0])) return false;
+    const size_t count = static_cast<size_t>((bounds[1] - bounds[0]) / sizeof(void*));
+    if (count == 0 || count > maxCount) return false;
+    *outBegin = bounds[0];
+    *outCount = count;
+    return true;
+}
