@@ -5206,9 +5206,10 @@ static bool SubTest_V1837_A2_D2_PlacementScopeEdgesCollisionAndGhostCleanup()
         };
         void* freedFaultSeg = VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         TEST_CHECK(freedFaultSeg != nullptr);
+        const __int64 freedFaultSegAddr = reinterpret_cast<__int64>(freedFaultSeg);
         TEST_CHECK(VirtualFree(freedFaultSeg, 0, MEM_RELEASE) != FALSE);
         // Loop runs backwards (i = count - 1 down to 0): segs[1] triggers realloc push, segs[0] faults!
-        __int64 reallocFaultSegs[2] = { reinterpret_cast<__int64>(freedFaultSeg),
+        __int64 reallocFaultSegs[2] = { freedFaultSegAddr,
                                         reinterpret_cast<__int64>(segInBox.data()) };
         *reinterpret_cast<__int64**>(shortMgr.data() + 0x2B0u) = reallocFaultSegs;
         *reinterpret_cast<__int64**>(shortMgr.data() + 0x2B8u) = reallocFaultSegs + 2;
