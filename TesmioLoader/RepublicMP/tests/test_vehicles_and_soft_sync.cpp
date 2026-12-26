@@ -5799,6 +5799,22 @@ static bool SubTest_V1838_DockedCoSyncedPacketAtomicHeal()
     TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bldEntry.data() + 0x08u), 51.2f, 1e-4f);
     TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vehCargo.data() + kVehCargoAmountOff), 0.3f, 1e-4f);
 
+    // Approaching/departing bay on road (VEH_CUR_BLD_OFFSET == nullptr, VEH_BAY_TARGET_BLD_OFFSET == bld[10]):
+    // stoppedAtBld is false -> BOTH bld-storage and veh-cargo MUST sync immediately on tick 0!
+    VehicleSoftSync_Reset();
+    *reinterpret_cast<BYTE**>(veh.data() + VEH_CUR_BLD_OFFSET) = nullptr;
+    *reinterpret_cast<BYTE**>(veh.data() + VEH_BAY_TARGET_BLD_OFFSET) = blds[kTargetIdx].data();
+    *reinterpret_cast<float*>(bldEntry.data() + 0x08u) = 50.0f;
+    *reinterpret_cast<float*>(vehCargo.data() + kVehCargoAmountOff) = 1.5f;
+    pktSize = 0u;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSize, /*immediate=*/false));
+    *reinterpret_cast<float*>(bldEntry.data() + 0x08u) = 51.2f;
+    *reinterpret_cast<float*>(vehCargo.data() + kVehCargoAmountOff) = 0.3f;
+    Determinism_SetStepCountForTest(0ULL);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSize));
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bldEntry.data() + 0x08u), 50.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vehCargo.data() + kVehCargoAmountOff), 1.5f, 1e-4f);
+
     ResetMockWorldMemory();
     return true;
 }

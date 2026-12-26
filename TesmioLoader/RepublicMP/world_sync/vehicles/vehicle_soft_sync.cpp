@@ -2100,6 +2100,11 @@ static size_t FindVehicleCargoEntryByHash(const BYTE* cBegin, size_t cn, unsigne
     return kMaxLocalCargoEntries;
 }
 
+static bool ShouldDeferSubThresholdDockedCargo(bool stoppedAtBld, bool exactCargo, float hostAmt, float diff)
+{
+    return !exactCargo && stoppedAtBld && hostAmt > 1e-4f && diff > 1e-4f && diff < 2.0f;
+}
+
 static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
                              bool stoppedAtBld, bool forceExactCargo = false,
                              bool* outDeferredStoppedDiff = nullptr)
@@ -2134,12 +2139,14 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
             BYTE* entry = cBegin + foundIdx * CARGO_ENTRY_SIZE;
             float prevAmt = *(float*)(entry + CARGO_AMOUNT_OFFSET);
             float diff = fabsf(prevAmt - amt);
-            if (!exactCargo && stoppedAtBld && amt > 1e-4f && diff < 2.0f) {
-                if (diff > 1e-4f && outDeferredStoppedDiff) *outDeferredStoppedDiff = true;
+            if (ShouldDeferSubThresholdDockedCargo(stoppedAtBld, exactCargo, amt, diff)) {
+                if (outDeferredStoppedDiff) *outDeferredStoppedDiff = true;
                 continue;
             }
-            if (diff > 1e-4f) g_vssDiag.cargoUpdated++;
-            *(float*)(entry + CARGO_AMOUNT_OFFSET) = amt;
+            if (diff > 1e-4f) {
+                g_vssDiag.cargoUpdated++;
+                *(float*)(entry + CARGO_AMOUNT_OFFSET) = amt;
+            }
         } else if (amt > 1e-4f && cn < kMaxLocalCargoEntries) {
             bool added = false;
             size_t beforeCn = cn;
@@ -2790,10 +2797,11 @@ static void AppendUniqueDeferredBldRes(DeferredBldResource* list, unsigned* coun
 }
 
 static void CollectSubThresholdDockedCargoResRaw(const BYTE* v, const VehicleSoftSyncEntry& e,
-                                                 BYTE* atomicRefBld,
+                                                 bool stoppedAtBld, BYTE* atomicRefBld,
                                                  DeferredBldResource* outList, unsigned* outCount, unsigned cap)
 {
-    if (!v || !atomicRefBld || (e.flags & VSS_ENTRY_FLAG_EXACT_CARGO) != 0u || e.cargoCount == 0u) return;
+    const bool exactCargo = (e.flags & VSS_ENTRY_FLAG_EXACT_CARGO) != 0u;
+    if (!v || !stoppedAtBld || !atomicRefBld || exactCargo || e.cargoCount == 0u) return;
     const BYTE* slotVec = v + VEH_CARGO_OFFSET;
     BYTE* cBegin = *reinterpret_cast<BYTE* const*>(slotVec);
     BYTE* cEnd = *reinterpret_cast<BYTE* const*>(slotVec + 8);
@@ -2809,7 +2817,7 @@ static void CollectSubThresholdDockedCargoResRaw(const BYTE* v, const VehicleSof
         if (foundIdx < kMaxLocalCargoEntries) {
             const float prevAmt = *reinterpret_cast<const float*>(cBegin + foundIdx * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
             const float diff = fabsf(prevAmt - amt);
-            if (diff > 1e-4f && diff < 2.0f) {
+            if (ShouldDeferSubThresholdDockedCargo(stoppedAtBld, exactCargo, amt, diff)) {
                 AppendUniqueDeferredBldRes(outList, outCount, cap, atomicRefBld, resHash);
             }
         }
@@ -2846,15 +2854,16 @@ static void CollectDeferredDockedStorageResourcesRaw(const BYTE* w, const Vehicl
         BYTE* effBld = nullptr;
         bool localHasBld = false, hostHasBld = false, sameParkedBld = false;
         ComputeParkedBldMatchRaw(v, e, &effBld, &localHasBld, &hostHasBld, &sameParkedBld);
+        const bool stoppedAtBld = (localHasBld || hostHasBld);
         BYTE* bayTargetBld = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
         BYTE* atomicRefBld = effBld ? effBld : bayTargetBld;
         if (!sameParkedBld || !atomicRefBld) continue;
-        if (!localHasBld && !hostHasBld && !bayTargetBld) continue;
+        if (!stoppedAtBld && !bayTargetBld) continue;
 
         if (PeekDockedMismatchStreakTicks(e.vehicleId) > kDockedMismatchForceTicks) {
             AppendUniqueBuildingPtr(outForceReadyBlds, outForceReadyCount, SOFT_SYNC_BATCH_MAX, atomicRefBld);
-        } else {
-            CollectSubThresholdDockedCargoResRaw(v, e, atomicRefBld,
+        } else if (stoppedAtBld) {
+            CollectSubThresholdDockedCargoResRaw(v, e, stoppedAtBld, atomicRefBld,
                                                  candDeferred, &candCount, kMaxDeferredBldResources);
         }
     }
