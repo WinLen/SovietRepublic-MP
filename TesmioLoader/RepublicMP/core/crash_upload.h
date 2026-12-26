@@ -59,6 +59,7 @@ bool CrashUpload_FindFreshRemoteDesyncDir(const char* gameDir, uint64_t minWrite
 bool CrashUpload_WaitForFreshRemoteDesyncDir(const char* gameDir, uint64_t minWriteTime100ns,
                                              unsigned long maxWaitMs, unsigned long pollIntervalMs,
                                              char* outDirPath, size_t outDirCap);
+bool CrashUpload_ShouldAwaitRemoteDesyncForTest();
 std::string CrashUpload_BuildReportInfoJson(const CrashUploadMeta& meta);
 bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
                                 const CrashUploadMeta& meta, std::vector<unsigned char>& outZip,

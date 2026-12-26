@@ -4,6 +4,7 @@
 #include "diag_log.h"
 #include "plugin_conflict.h"
 #include "version.h"
+#include "../lockstep/lockstep_net.h"
 #include "../session/save_sync.h"
 #include "../session/two_states.h"
 #include "../third_party/miniz/miniz.h"
@@ -1056,10 +1057,10 @@ std::string FormatFaultModuleForLog(const CrashUploadMeta& meta)
 
 bool IsHostWithConnectedPeersForDesync()
 {
-    if (!SaveSync_IsHostRole()) return false;
+    if (!SaveSync_IsHostRole() && !LockstepNet_IsHost()) return false;
     int curPlayers = 0;
     SaveSync_GetPlayerCounts(&curPlayers, nullptr);
-    return curPlayers > 1 || SaveSync_GetState() == SESSION_HOST_IN_GAME;
+    return curPlayers > 1 || LockstepNet_HasAnyConnectedOrReapingHostPeer();
 }
 
 struct UploadWorkerJob {
@@ -1284,6 +1285,11 @@ bool CrashUpload_FindFreshRemoteDesyncDir(const char* gameDir, uint64_t minWrite
     return FindFreshRemoteDesyncDirEx(gameDir, minWriteTime100ns, outDirPath, outDirCap, nullptr);
 }
 
+bool CrashUpload_ShouldAwaitRemoteDesyncForTest()
+{
+    return IsHostWithConnectedPeersForDesync();
+}
+
 bool CrashUpload_WaitForFreshRemoteDesyncDir(const char* gameDir, uint64_t minWriteTime100ns,
                                              unsigned long maxWaitMs, unsigned long pollIntervalMs,
                                              char* outDirPath, size_t outDirCap)
@@ -1293,19 +1299,21 @@ bool CrashUpload_WaitForFreshRemoteDesyncDir(const char* gameDir, uint64_t minWr
 
     const ULONGLONG stepMs = (pollIntervalMs > 0UL) ? static_cast<ULONGLONG>(pollIntervalMs) : 100ULL;
     const ULONGLONG startMs = GetTickCount64();
-    bool sawInfoOnlyOnce = false;
+    int infoOnlyPolls = 0;
 
     for (;;) {
         bool hasNonInfo = false;
         if (FindFreshRemoteDesyncDirEx(gameDir, minWriteTime100ns, outDirPath, outDirCap, &hasNonInfo)) {
-            if (hasNonInfo || sawInfoOnlyOnce || maxWaitMs == 0UL) {
+            if (!hasNonInfo) ++infoOnlyPolls;
+            if (hasNonInfo || infoOnlyPolls >= 3 || maxWaitMs == 0UL) {
                 if (hasNonInfo && maxWaitMs >= 25UL && !DiagLog_IsProcessShuttingDown()) {
                     Sleep(20);
                     (void)FindFreshRemoteDesyncDirEx(gameDir, minWriteTime100ns, outDirPath, outDirCap, nullptr);
                 }
                 return true;
             }
-            sawInfoOnlyOnce = true;
+        } else {
+            infoOnlyPolls = 0;
         }
         if (DiagLog_IsProcessShuttingDown()) return false;
         const ULONGLONG elapsed = GetTickCount64() - startMs;

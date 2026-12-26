@@ -5193,6 +5193,42 @@ static bool SubTest_V1837_A2_D2_PlacementScopeEdgesCollisionAndGhostCleanup()
         const __int64* slBeg = *reinterpret_cast<__int64* const*>(shortMgr.data() + NET_SHORTLIST_BEGIN_OFFSET);
         const __int64* slEnd = *reinterpret_cast<__int64* const*>(shortMgr.data() + NET_SHORTLIST_END_OFFSET);
         TEST_CHECK((slEnd - slBeg) == 1 && slBeg[0] == reinterpret_cast<__int64>(segInBox.data()));
+
+        // Reallocation + SEH fault rollback safety: pushFn reallocates +0xB00 on seg 0, then seg 1 faults ->
+        // rollback MUST write the NEW _Myfirst into +0xB08 (not stale old sb), with 0 VEH crash logs!
+        static __int64 s_reallocShortlistBuf[4] = {};
+        auto mockReallocPush = +[](void* vecHdr, const __int64* val) {
+            auto* hdr = static_cast<__int64*>(vecHdr);
+            s_reallocShortlistBuf[0] = *val;
+            hdr[0] = reinterpret_cast<__int64>(s_reallocShortlistBuf);
+            hdr[1] = reinterpret_cast<__int64>(s_reallocShortlistBuf + 1);
+            hdr[2] = reinterpret_cast<__int64>(s_reallocShortlistBuf + 4);
+        };
+        void* freedFaultSeg = VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        TEST_CHECK(freedFaultSeg != nullptr);
+        TEST_CHECK(VirtualFree(freedFaultSeg, 0, MEM_RELEASE) != FALSE);
+        // Loop runs backwards (i = count - 1 down to 0): segs[1] triggers realloc push, segs[0] faults!
+        __int64 reallocFaultSegs[2] = { reinterpret_cast<__int64>(freedFaultSeg),
+                                        reinterpret_cast<__int64>(segInBox.data()) };
+        *reinterpret_cast<__int64**>(shortMgr.data() + 0x2B0u) = reallocFaultSegs;
+        *reinterpret_cast<__int64**>(shortMgr.data() + 0x2B8u) = reallocFaultSegs + 2;
+        *reinterpret_cast<__int64**>(shortMgr.data() + NET_SHORTLIST_BEGIN_OFFSET) = shortlistBuf;
+        *reinterpret_cast<__int64**>(shortMgr.data() + NET_SHORTLIST_END_OFFSET) = shortlistBuf;
+        *reinterpret_cast<__int64**>(shortMgr.data() + 0xB10u) = shortlistBuf; // zero cap -> forces pushFn!
+        const long vehBefore = DiagLog_GetVehLogCountForTest();
+        TEST_CHECK(!PlacementCollision_TestBuildShortlistWholeNetwork(
+            reinterpret_cast<__int64>(shortMgr.data()), minPt, maxPt, 2.0f, nullptr, mockReallocPush));
+        TEST_CHECK(DiagLog_GetVehLogCountForTest() == vehBefore);
+        const __int64 afterBeg = *reinterpret_cast<const __int64*>(shortMgr.data() + NET_SHORTLIST_BEGIN_OFFSET);
+        const __int64 afterEnd = *reinterpret_cast<const __int64*>(shortMgr.data() + NET_SHORTLIST_END_OFFSET);
+        TEST_CHECK(afterBeg == reinterpret_cast<__int64>(s_reallocShortlistBuf));
+        TEST_CHECK(afterEnd == afterBeg); // rolled back to NEW _Myfirst, never stale shortlistBuf!
+
+        // Null begin with non-zero end rejected cleanly without corrupting header
+        *reinterpret_cast<__int64*>(shortMgr.data() + NET_SHORTLIST_BEGIN_OFFSET) = 0;
+        *reinterpret_cast<__int64*>(shortMgr.data() + NET_SHORTLIST_END_OFFSET) = 8;
+        TEST_CHECK(!PlacementCollision_TestBuildShortlistWholeNetwork(
+            reinterpret_cast<__int64>(shortMgr.data()), minPt, maxPt, 2.0f, nullptr));
     }
 
     SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
@@ -5729,15 +5765,14 @@ static bool SubTest_V1838_DockedCoSyncedPacketAtomicHeal()
         ~StepResetGuard() { Determinism_SetStepCountForTest(0ULL); VehicleSoftSync_Reset(); }
     } stepGuard;
 
-    // Tick 0: bld-storage updates to 50.0f, while <2.0t docked veh-cargo mismatch starts streak (deferred)
+    // Tick 0: BOTH bld-storage (51.2f) and <2.0t docked veh-cargo (0.3f) defer together (51.5t conserved!)
     Determinism_SetStepCountForTest(0ULL);
     TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSize));
-    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bldEntry.data() + 0x08u), 50.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bldEntry.data() + 0x08u), 51.2f, 1e-4f);
     TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vehCargo.data() + kVehCargoAmountOff), 0.3f, 1e-4f);
 
-    // Re-diverge bld-storage slightly on tick 95 (streak = 95 > 90) and apply co-synced packet:
-    // both bld-storage and veh-cargo converge atomically to Host's 50.0t + 1.5t (51.5t conserved)!
-    *reinterpret_cast<float*>(bldEntry.data() + 0x08u) = 51.2f;
+    // Tick 95 (streak = 95 > 90, NO manual re-poke of bldEntry): both bld-storage and veh-cargo
+    // converge atomically to Host's 50.0t + 1.5t (51.5t conserved across the entire 0..95 window)!
     Determinism_SetStepCountForTest(95ULL);
     TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSize));
     const float finalBld = *reinterpret_cast<const float*>(bldEntry.data() + 0x08u);
@@ -5745,6 +5780,24 @@ static bool SubTest_V1838_DockedCoSyncedPacketAtomicHeal()
     TEST_CHECK_NEAR(finalBld, 50.0f, 1e-4f);
     TEST_CHECK_NEAR(finalVeh, 1.5f, 1e-4f);
     TEST_CHECK_NEAR(finalBld + finalVeh, 51.5f, 1e-4f);
+
+    // Unloading-lag symmetry: Host (51.2t bld, 0.3t veh) vs Client (50.0t bld, 1.5t veh) ->
+    // Tick 0 defers both (50.0 + 1.5 = 51.5t, zero +1.2t duplication), Tick 95 heals both atomically!
+    VehicleSoftSync_Reset();
+    *reinterpret_cast<float*>(bldEntry.data() + 0x08u) = 51.2f;
+    *reinterpret_cast<float*>(vehCargo.data() + kVehCargoAmountOff) = 0.3f;
+    pktSize = 0u;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(pkt.data(), pkt.size(), &pktSize, /*immediate=*/false));
+    *reinterpret_cast<float*>(bldEntry.data() + 0x08u) = 50.0f;
+    *reinterpret_cast<float*>(vehCargo.data() + kVehCargoAmountOff) = 1.5f;
+    Determinism_SetStepCountForTest(0ULL);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSize));
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bldEntry.data() + 0x08u), 50.0f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vehCargo.data() + kVehCargoAmountOff), 1.5f, 1e-4f);
+    Determinism_SetStepCountForTest(95ULL);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pktSize));
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(bldEntry.data() + 0x08u), 51.2f, 1e-4f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vehCargo.data() + kVehCargoAmountOff), 0.3f, 1e-4f);
 
     ResetMockWorldMemory();
     return true;

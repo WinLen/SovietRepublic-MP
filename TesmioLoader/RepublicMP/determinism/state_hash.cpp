@@ -1772,6 +1772,7 @@ static void ReadEngineBlendSkyIniNameSeh(const BYTE* exeBase, char* outBuf, size
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         haveStr = false;
+        hasSkyPtr = false;
     }
     DiagLog_EndSafeSeh();
     if (haveStr) {

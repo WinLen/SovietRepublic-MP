@@ -2324,7 +2324,17 @@ static void SanitizeRemoteLogReasonToken(const char* rawReason, size_t rawCap,
     }
 }
 
-static int UnpackRemoteLogEntriesToDir(const std::vector<unsigned char>& rawBuf, const char* sessionDir)
+static bool IsDisallowedDesyncRemoteFile(const char* fileName)
+{
+    if (!fileName || !fileName[0]) return true;
+    if (_stricmp(fileName, "RepublicMP_LastCrash.log") == 0) return true;
+    const size_t len = strlen(fileName);
+    constexpr size_t kPrevSuffixLen = 9u; // ".prev.log"
+    return len >= kPrevSuffixLen && _stricmp(fileName + (len - kPrevSuffixLen), ".prev.log") == 0;
+}
+
+static int UnpackRemoteLogEntriesToDir(const std::vector<unsigned char>& rawBuf,
+                                       const char* sessionDir, bool skipPrevAndCrash)
 {
     size_t pos = 0;
     int filesSaved = 0;
@@ -2335,7 +2345,8 @@ static int UnpackRemoteLogEntriesToDir(const std::vector<unsigned char>& rawBuf,
         pos += sizeof(RemoteLogFileEntry);
         if (pos + entry.size > rawBuf.size()) break;
 
-        if (DiagLog_IsSafeRemoteLogFileName(entry.fileName)) {
+        if (DiagLog_IsSafeRemoteLogFileName(entry.fileName) &&
+            (!skipPrevAndCrash || !IsDisallowedDesyncRemoteFile(entry.fileName))) {
             char outPath[MAX_PATH] = {};
             _snprintf_s(outPath, sizeof(outPath), _TRUNCATE, "%s\\%s", sessionDir, entry.fileName);
             FILE* fOut = nullptr;
@@ -2400,7 +2411,8 @@ bool DiagLog_SaveRemoteClientLogBundleToDir(const char* gameDir, const void* dat
         fclose(fInfo);
     }
 
-    const int filesSaved = UnpackRemoteLogEntriesToDir(rawBuf, sessionDir);
+    const bool skipPrevAndCrash = (_stricmp(reasonClean, "DESYNC") == 0);
+    const int filesSaved = UnpackRemoteLogEntriesToDir(rawBuf, sessionDir, skipPrevAndCrash);
     if (filesSaved == 0) {
         DeleteFileA(infoPath);
         RemoveDirectoryA(sessionDir);

@@ -1857,8 +1857,36 @@ static void SyncSingleSlotResource(const BYTE* w, BYTE* slot, BYTE*& sBeg, size_
     changed = true;
 }
 
-static bool SyncBuildingStorageSlot(const BYTE* w, BYTE* slot, unsigned char hostCount,
-                                    const unsigned* resHashes, const float* amounts)
+struct DeferredBldResource {
+    BYTE* bld;
+    unsigned resHash;
+};
+static constexpr unsigned kMaxDeferredBldResources = SOFT_SYNC_BATCH_MAX * 2u;
+
+static bool IsDeferredBldResource(const DeferredBldResource* list, unsigned count,
+                                  const BYTE* bld, unsigned resHash, bool matchAnyRes = false)
+{
+    if (!list || count == 0u || !bld || (!matchAnyRes && !resHash)) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (list[i].bld == bld && (matchAnyRes || list[i].resHash == resHash)) return true;
+    }
+    return false;
+}
+
+static size_t FindSlotEntryByHashRaw(BYTE* sBeg, size_t localCount, unsigned resHash)
+{
+    if (!sBeg || !resHash) return kMaxLocalCargoEntries;
+    for (size_t j = 0; j < localCount && j < kMaxLocalCargoEntries; ++j) {
+        BYTE* entry = sBeg + j * CARGO_ENTRY_SIZE;
+        if (HashResourceName(*(const char**)entry) == resHash) return j;
+    }
+    return kMaxLocalCargoEntries;
+}
+
+static bool SyncBuildingStorageSlot(const BYTE* w, const BYTE* bld, BYTE* slot, unsigned char hostCount,
+                                    const unsigned* resHashes, const float* amounts,
+                                    const DeferredBldResource* deferredRes = nullptr,
+                                    unsigned deferredResCount = 0u)
 {
     BYTE* sBeg = *(BYTE**)slot;
     BYTE* sEnd = *(BYTE**)(slot + 8);
@@ -1867,7 +1895,23 @@ static bool SyncBuildingStorageSlot(const BYTE* w, BYTE* slot, unsigned char hos
     size_t localCount = sBeg ? (size_t)((sEnd - sBeg) / CARGO_ENTRY_SIZE) : 0;
     if (hostCount == 0) {
         if (localCount > 0 && sBeg) {
-            if (ClearBuildingSlotAmounts(sBeg, localCount)) {
+            bool anyCleared = false;
+            if (deferredResCount == 0u) {
+                anyCleared = ClearBuildingSlotAmounts(sBeg, localCount);
+            } else {
+                const size_t n = localCount < kMaxLocalCargoEntries ? localCount : kMaxLocalCargoEntries;
+                for (size_t j = 0; j < n; ++j) {
+                    BYTE* entry = sBeg + j * CARGO_ENTRY_SIZE;
+                    if (IsDeferredBldResource(deferredRes, deferredResCount, bld,
+                                              HashResourceName(*(const char**)entry))) {
+                        continue;
+                    }
+                    float* pAmt = (float*)(entry + CARGO_AMOUNT_OFFSET);
+                    if (fabsf(*pAmt) > 1e-4f) anyCleared = true;
+                    *pAmt = 0.0f;
+                }
+            }
+            if (anyCleared) {
                 g_vssDiag.bldStorageUpdated++;
                 return true;
             }
@@ -1879,6 +1923,11 @@ static bool SyncBuildingStorageSlot(const BYTE* w, BYTE* slot, unsigned char hos
     bool changed = false;
     bool matched[kMaxLocalCargoEntries] = {};
     for (unsigned char k = 0; k < hostCount; k++) {
+        if (IsDeferredBldResource(deferredRes, deferredResCount, bld, resHashes[k])) {
+            const size_t idx = FindSlotEntryByHashRaw(sBeg, localCount, resHashes[k]);
+            if (idx < kMaxLocalCargoEntries) matched[idx] = true;
+            continue;
+        }
         size_t matchedIdx = kMaxLocalCargoEntries;
         SyncSingleSlotResource(w, slot, sBeg, localCount, capCount, resHashes[k], amounts[k], changed, &matchedIdx);
         if (matchedIdx < kMaxLocalCargoEntries) matched[matchedIdx] = true;
@@ -1886,7 +1935,12 @@ static bool SyncBuildingStorageSlot(const BYTE* w, BYTE* slot, unsigned char hos
     if (hostCount < SOFT_SYNC_BLD_SLOT_ENTRIES_MAX && sBeg && localCount <= kMaxLocalCargoEntries) {
         for (size_t j = 0; j < localCount; j++) {
             if (!matched[j]) {
-                float* pAmt = (float*)(sBeg + j * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+                BYTE* entry = sBeg + j * CARGO_ENTRY_SIZE;
+                if (IsDeferredBldResource(deferredRes, deferredResCount, bld,
+                                          HashResourceName(*(const char**)entry))) {
+                    continue;
+                }
+                float* pAmt = (float*)(entry + CARGO_AMOUNT_OFFSET);
                 if (fabsf(*pAmt) > 1e-4f) changed = true;
                 *pAmt = 0.0f;
             }
@@ -1933,7 +1987,9 @@ static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
 
 static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t totalBld,
                                              const VehicleSoftSyncBldEntry& e,
-                                             const VehicleSoftSyncBldRolloverEntry* rollEntry)
+                                             const VehicleSoftSyncBldRolloverEntry* rollEntry,
+                                             const DeferredBldResource* deferredRes = nullptr,
+                                             unsigned deferredResCount = 0u)
 {
     const float prevProg = *(const float*)(b + BLD_PROGRESS_OFFSET);
     if (!isfinite(prevProg) || !isfinite(e.progress)) return false;
@@ -1966,8 +2022,9 @@ static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t tota
         size_t syncSlots = e.slotCount < ns ? e.slotCount : ns;
         if (syncSlots > SOFT_SYNC_BLD_SLOTS_MAX) syncSlots = SOFT_SYNC_BLD_SLOTS_MAX;
         for (size_t s = 0; s < syncSlots; s++) {
-            if (SyncBuildingStorageSlot(w, sBeg + s * BLD_STORAGE_SLOT_SIZE,
-                                        e.slotEntryCount[s], e.resHash[s], e.amount[s])) {
+            if (SyncBuildingStorageSlot(w, b, sBeg + s * BLD_STORAGE_SLOT_SIZE,
+                                        e.slotEntryCount[s], e.resHash[s], e.amount[s],
+                                        deferredRes, deferredResCount)) {
                 storChanged = true;
             }
         }
@@ -1979,8 +2036,19 @@ static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t tota
     return true;
 }
 
+static bool ContainsBuildingPtr(BYTE* const* list, unsigned count, const BYTE* target)
+{
+    if (!list || count == 0u || !target) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (list[i] == target) return true;
+    }
+    return false;
+}
+
 static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCount,
                                    const VehicleSoftSyncBldRolloverBatch* rollBatch,
+                                   const DeferredBldResource* deferredRes = nullptr,
+                                   unsigned deferredResCount = 0u,
                                    BYTE** outSyncedBlds = nullptr,
                                    unsigned* outSyncedCount = nullptr)
 {
@@ -2003,9 +2071,11 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
         if (e.bldId < 0) continue;
         BYTE* b = ResolveBuildingByIdentity(beginBld, totalBld, beginCon, totalCon, e);
         if (!b) continue;
+        const bool hadDeferred = IsDeferredBldResource(deferredRes, deferredResCount, b, 0u, true);
         const VehicleSoftSyncBldRolloverEntry* rollEntry =
             (rollBatch && i < rollBatch->count) ? &rollBatch->entries[i] : nullptr;
-        if (ApplySingleSoftSyncBuildingEntry(w, b, totalBld, e, rollEntry) &&
+        if (ApplySingleSoftSyncBuildingEntry(w, b, totalBld, e, rollEntry, deferredRes, deferredResCount) &&
+            !hadDeferred &&
             outSyncedBlds && outSyncedCount && *outSyncedCount < SOFT_SYNC_BLD_BATCH_MAX) {
             outSyncedBlds[(*outSyncedCount)++] = b;
         }
@@ -2686,11 +2756,114 @@ static bool TryHealVehicleScheduleIdx(BYTE* v, int hostSchedIdx, bool allowRoadC
 
 static bool ContainsSyncedBuildingPtr(BYTE* const* syncedBlds, unsigned syncedBldCount, const BYTE* target)
 {
-    if (!syncedBlds || !target) return false;
-    for (unsigned i = 0; i < syncedBldCount; ++i) {
-        if (syncedBlds[i] == target) return true;
+    return ContainsBuildingPtr(syncedBlds, syncedBldCount, target);
+}
+
+static void ComputeParkedBldMatchRaw(const BYTE* v, const VehicleSoftSyncEntry& e,
+                                     BYTE** outEffBld, bool* outLocalHasBld,
+                                     bool* outHostHasBld, bool* outSameParkedBld)
+{
+    BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
+    float localBldX = 0.0f;
+    float localBldZ = 0.0f;
+    const bool localHasBld = TryReadParkedBuildingPosRaw(effBld, localBldX, localBldZ);
+    const bool hostHasBld = (e.currentBldId >= 0) &&
+                            isfinite(e.currentBldPosX) && isfinite(e.currentBldPosZ);
+    const bool sameParkedBld = (localHasBld == hostHasBld) &&
+                               (!hostHasBld || (fabsf(localBldX - e.currentBldPosX) <= 0.5f &&
+                                                fabsf(localBldZ - e.currentBldPosZ) <= 0.5f));
+    *outEffBld = effBld;
+    *outLocalHasBld = localHasBld;
+    *outHostHasBld = hostHasBld;
+    *outSameParkedBld = sameParkedBld;
+}
+
+static void AppendUniqueDeferredBldRes(DeferredBldResource* list, unsigned* count, unsigned cap,
+                                       BYTE* bld, unsigned resHash)
+{
+    if (!list || !count || !bld || !resHash || *count >= cap) return;
+    if (!IsDeferredBldResource(list, *count, bld, resHash)) {
+        list[*count].bld = bld;
+        list[*count].resHash = resHash;
+        (*count)++;
     }
-    return false;
+}
+
+static void CollectSubThresholdDockedCargoResRaw(const BYTE* v, const VehicleSoftSyncEntry& e,
+                                                 BYTE* atomicRefBld,
+                                                 DeferredBldResource* outList, unsigned* outCount, unsigned cap)
+{
+    if (!v || !atomicRefBld || (e.flags & VSS_ENTRY_FLAG_EXACT_CARGO) != 0u || e.cargoCount == 0u) return;
+    const BYTE* slotVec = v + VEH_CARGO_OFFSET;
+    BYTE* cBegin = *reinterpret_cast<BYTE* const*>(slotVec);
+    BYTE* cEnd = *reinterpret_cast<BYTE* const*>(slotVec + 8);
+    if (!cBegin || cEnd < cBegin || ((cEnd - cBegin) % CARGO_ENTRY_SIZE) != 0) return;
+    const size_t cn = static_cast<size_t>((cEnd - cBegin) / CARGO_ENTRY_SIZE);
+    const size_t hostCount = (e.cargoCount <= SOFT_SYNC_VEH_CARGO_MAX) ? static_cast<size_t>(e.cargoCount)
+                                                                       : SOFT_SYNC_VEH_CARGO_MAX;
+    for (size_t k = 0; k < hostCount; ++k) {
+        const unsigned resHash = e.cargoResHash[k];
+        const float amt = e.cargoAmount[k];
+        if (!resHash || !isfinite(amt) || amt <= 1e-4f) continue;
+        const size_t foundIdx = FindVehicleCargoEntryByHash(cBegin, cn, resHash);
+        if (foundIdx < kMaxLocalCargoEntries) {
+            const float prevAmt = *reinterpret_cast<const float*>(cBegin + foundIdx * CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET);
+            const float diff = fabsf(prevAmt - amt);
+            if (diff > 1e-4f && diff < 2.0f) {
+                AppendUniqueDeferredBldRes(outList, outCount, cap, atomicRefBld, resHash);
+            }
+        }
+    }
+}
+
+static void AppendUniqueBuildingPtr(BYTE** list, unsigned* count, unsigned cap, BYTE* b)
+{
+    if (!list || !count || !b || *count >= cap) return;
+    if (!ContainsBuildingPtr(list, *count, b)) {
+        list[(*count)++] = b;
+    }
+}
+
+static void CollectDeferredDockedStorageResourcesRaw(const BYTE* w, const VehicleSoftSyncMsg* msg,
+                                                     BYTE* const* beginVeh, size_t totalVeh,
+                                                     bool& missVehBuilt,
+                                                     DeferredBldResource* outDeferredRes, unsigned* outDeferredCount,
+                                                     BYTE** outForceReadyBlds, unsigned* outForceReadyCount)
+{
+    *outDeferredCount = 0u;
+    *outForceReadyCount = 0u;
+    if (!w || !msg || msg->count == 0u || !beginVeh || totalVeh == 0u) return;
+
+    DeferredBldResource candDeferred[kMaxDeferredBldResources] = {};
+    unsigned candCount = 0u;
+    for (unsigned i = 0; i < msg->count; ++i) {
+        const VehicleSoftSyncEntry& e = msg->entries[i];
+        if (e.vehicleId == 0xFFFFFFFFu) continue;
+        BYTE* v = FindIdWithHint(const_cast<BYTE**>(beginVeh), totalVeh, e.place, e.vehicleId,
+                                 VEH_ID_OFFSET, g_vehMissTable, missVehBuilt);
+        if (!v || IsVehicleInSpaceFlightRaw(w, v)) continue;
+
+        BYTE* effBld = nullptr;
+        bool localHasBld = false, hostHasBld = false, sameParkedBld = false;
+        ComputeParkedBldMatchRaw(v, e, &effBld, &localHasBld, &hostHasBld, &sameParkedBld);
+        BYTE* bayTargetBld = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+        BYTE* atomicRefBld = effBld ? effBld : bayTargetBld;
+        if (!sameParkedBld || !atomicRefBld) continue;
+        if (!localHasBld && !hostHasBld && !bayTargetBld) continue;
+
+        if (PeekDockedMismatchStreakTicks(e.vehicleId) > kDockedMismatchForceTicks) {
+            AppendUniqueBuildingPtr(outForceReadyBlds, outForceReadyCount, SOFT_SYNC_BATCH_MAX, atomicRefBld);
+        } else {
+            CollectSubThresholdDockedCargoResRaw(v, e, atomicRefBld,
+                                                 candDeferred, &candCount, kMaxDeferredBldResources);
+        }
+    }
+    for (unsigned i = 0; i < candCount; ++i) {
+        if (!ContainsBuildingPtr(outForceReadyBlds, *outForceReadyCount, candDeferred[i].bld)) {
+            AppendUniqueDeferredBldRes(outDeferredRes, outDeferredCount, kMaxDeferredBldResources,
+                                       candDeferred[i].bld, candDeferred[i].resHash);
+        }
+    }
 }
 
 static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
@@ -2758,7 +2931,8 @@ static bool TryHealVehicleScheduleAfterStreak(BYTE* v, int localSched, int hostS
 
 static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
                                    float& batchMaxDriftSq, float& batchMaxPostDriftSq,
-                                   BYTE* const* syncedBlds = nullptr, unsigned syncedBldCount = 0u)
+                                   BYTE* const* syncedBlds = nullptr, unsigned syncedBldCount = 0u,
+                                   BYTE* const* forceReadyBlds = nullptr, unsigned forceReadyCount = 0u)
 {
     if (IsVehicleInSpaceFlightRaw(w, v)) return;
     g_vssDiag.vehiclesSynced++;
@@ -2769,15 +2943,9 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
     if (AssignFloatIfChanged(v, VEH_WEAR1_OFFSET, e.wear[1], false)) vehChanged = true;
     if (AssignFloatIfChanged(v, VEH_WEAR2_OFFSET, e.wear[2], false)) vehChanged = true;
 
-    BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
-    float localBldX = 0.0f;
-    float localBldZ = 0.0f;
-    const bool localHasBld = TryReadParkedBuildingPosRaw(effBld, localBldX, localBldZ);
-    const bool hostHasBld = (e.currentBldId >= 0) &&
-                            isfinite(e.currentBldPosX) && isfinite(e.currentBldPosZ);
-    const bool sameParkedBld = (localHasBld == hostHasBld) &&
-                               (!hostHasBld || (fabsf(localBldX - e.currentBldPosX) <= 0.5f &&
-                                                fabsf(localBldZ - e.currentBldPosZ) <= 0.5f));
+    BYTE* effBld = nullptr;
+    bool localHasBld = false, hostHasBld = false, sameParkedBld = false;
+    ComputeParkedBldMatchRaw(v, e, &effBld, &localHasBld, &hostHasBld, &sameParkedBld);
     const bool stoppedAtBld = (localHasBld || hostHasBld);
     const bool isChild = (*(const void* const*)(v + VEH_PARENT_PTR_OFFSET) != nullptr ||
                           *(const void* const*)(v + VEH_LINK_PTR_OFFSET) != nullptr);
@@ -2786,9 +2954,12 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
 
     const unsigned long long priorMismatchTicks = PeekDockedMismatchStreakTicks(e.vehicleId);
     const BYTE* atomicRefBld = effBld ? effBld : bayTargetBld;
+    const bool bldSyncedAtomically =
+        sameParkedBld && ContainsSyncedBuildingPtr(syncedBlds, syncedBldCount, atomicRefBld);
     const bool forceExactDockedCargo =
-        (priorMismatchTicks > kDockedMismatchForceTicks) && sameParkedBld &&
-        ContainsSyncedBuildingPtr(syncedBlds, syncedBldCount, atomicRefBld);
+        bldSyncedAtomically &&
+        ((priorMismatchTicks > kDockedMismatchForceTicks) ||
+         ContainsSyncedBuildingPtr(forceReadyBlds, forceReadyCount, atomicRefBld));
 
     bool deferredCargoDiff = false;
     const unsigned long long cargoBefore = g_vssDiag.cargoUpdated;
@@ -2843,39 +3014,51 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
     bool ok = false;
     BYTE* syncedBlds[SOFT_SYNC_BLD_BATCH_MAX] = {};
     unsigned syncedBldCount = 0u;
+    DeferredBldResource deferredStorageRes[kMaxDeferredBldResources] = {};
+    unsigned deferredStorageResCount = 0u;
+    BYTE* forceReadyBlds[SOFT_SYNC_BATCH_MAX] = {};
+    unsigned forceReadyCount = 0u;
     DiagLog_BeginSafeSeh();
     __try {
         BYTE* w = g_exeBase + WORLD_RVA;
-        if (trPtr && ApplySoftSyncTreasury(w, trPtr))
-            ok = true;
-        if (bldPtr && ApplySoftSyncBuildings(w, bldPtr, bldCount, parsed.rollBatch,
-                                             syncedBlds, &syncedBldCount))
-            ok = true;
         BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
-        if (msg && msg->count > 0 && begin && end > begin) {
-            size_t total = (size_t)(end - begin);
-            if (total <= MAX_VEHICLES_SCAN) {
-                float batchMaxDriftSq = 0.0f;
-                float batchMaxPostDriftSq = 0.0f;
-                bool missVehBuilt = false;
-                for (unsigned i = 0; i < msg->count; i++) {
-                    const VehicleSoftSyncEntry& e = msg->entries[i];
-                    if (e.vehicleId == 0xFFFFFFFFu) continue;
-                    BYTE* v = FindIdWithHint(begin, total, e.place, e.vehicleId, VEH_ID_OFFSET,
-                                             g_vehMissTable, missVehBuilt);
-                    if (v) {
-                        SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq, batchMaxPostDriftSq,
-                                               syncedBlds, syncedBldCount);
-                    }
+        size_t total = (begin && end > begin) ? static_cast<size_t>(end - begin) : 0u;
+        if (total > MAX_VEHICLES_SCAN) total = 0u;
+        bool missVehBuilt = false;
+
+        if (trPtr && ApplySoftSyncTreasury(w, trPtr))
+            ok = true;
+        if (bldPtr && msg && msg->count > 0 && total > 0) {
+            CollectDeferredDockedStorageResourcesRaw(
+                w, msg, begin, total, missVehBuilt,
+                deferredStorageRes, &deferredStorageResCount,
+                forceReadyBlds, &forceReadyCount);
+        }
+        if (bldPtr && ApplySoftSyncBuildings(w, bldPtr, bldCount, parsed.rollBatch,
+                                             deferredStorageRes, deferredStorageResCount,
+                                             syncedBlds, &syncedBldCount))
+            ok = true;
+        if (msg && msg->count > 0 && begin && total > 0) {
+            float batchMaxDriftSq = 0.0f;
+            float batchMaxPostDriftSq = 0.0f;
+            for (unsigned i = 0; i < msg->count; i++) {
+                const VehicleSoftSyncEntry& e = msg->entries[i];
+                if (e.vehicleId == 0xFFFFFFFFu) continue;
+                BYTE* v = FindIdWithHint(begin, total, e.place, e.vehicleId, VEH_ID_OFFSET,
+                                         g_vehMissTable, missVehBuilt);
+                if (v) {
+                    SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq, batchMaxPostDriftSq,
+                                           syncedBlds, syncedBldCount,
+                                           forceReadyBlds, forceReadyCount);
                 }
-                float maxDriftM = sqrtf(batchMaxDriftSq);
-                g_vssDiag.lastMaxDriftM = maxDriftM;
-                g_vssDiag.lastPostSyncMaxDriftM = sqrtf(batchMaxPostDriftSq);
-                if (maxDriftM > g_vssDiag.allTimeMaxDriftM) g_vssDiag.allTimeMaxDriftM = maxDriftM;
-                g_vssDiag.batchesApplied++;
-                ok = true;
             }
+            float maxDriftM = sqrtf(batchMaxDriftSq);
+            g_vssDiag.lastMaxDriftM = maxDriftM;
+            g_vssDiag.lastPostSyncMaxDriftM = sqrtf(batchMaxPostDriftSq);
+            if (maxDriftM > g_vssDiag.allTimeMaxDriftM) g_vssDiag.allTimeMaxDriftM = maxDriftM;
+            g_vssDiag.batchesApplied++;
+            ok = true;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;

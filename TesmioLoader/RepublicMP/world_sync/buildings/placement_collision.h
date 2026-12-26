@@ -60,4 +60,5 @@ bool PlacementCollision_GetLastHitDiag(PlacementCollisionHitDiag* out);
 // using the same AABB test as 0x5942B0 (falls back to mockOrigFn if segment memory is partial).
 bool PlacementCollision_TestBuildShortlistWholeNetwork(
     __int64 network, float minPt[3], float maxPt[3], float margin,
-    void (*mockOrigFn)(__int64, float*, float*, float));
+    void (*mockOrigFn)(__int64, float*, float*, float),
+    void (*mockPushBackFn)(void*, const __int64*) = nullptr);

@@ -81,6 +81,9 @@ bool LockstepNet_FormatTransportDiag(char* out, size_t outCap);
 // 1 on Host, 2..10 on Client, 0 when offline.
 int LockstepNet_LocalPlayerId();
 int LockstepNet_ActivePeerCount();
+// True on Host when any peer slot is PEER_ACTIVE (including peer.desynced == true awaiting delayed reap).
+bool LockstepNet_HasAnyConnectedOrReapingHostPeer();
+void LockstepNet_SetPeerDesyncedForTest(int playerSlot, bool desynced);
 uint32_t LockstepNet_GetPeerAdmissionGen();
 int LockstepNet_SlowestPeerSlot(char* outName = nullptr, size_t cap = 0);
 

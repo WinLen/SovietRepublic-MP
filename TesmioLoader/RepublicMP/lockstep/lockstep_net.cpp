@@ -1629,6 +1629,28 @@ int LockstepNet_ActivePeerCount()
                : 0;
 }
 
+bool LockstepNet_HasAnyConnectedOrReapingHostPeer()
+{
+    if (!g_isHost.load(std::memory_order_acquire)) return false;
+    for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
+        if (g_peers[i].state.load(std::memory_order_acquire) == PEER_ACTIVE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void LockstepNet_SetPeerDesyncedForTest(int playerSlot, bool desynced)
+{
+    for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
+        if (g_peers[i].playerSlot == playerSlot &&
+            g_peers[i].state.load(std::memory_order_acquire) == PEER_ACTIVE) {
+            g_peers[i].desynced.store(desynced, std::memory_order_release);
+            return;
+        }
+    }
+}
+
 bool LockstepNet_IsConnected()
 {
     return LockstepNet_ActivePeerCount() > 0;

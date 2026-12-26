@@ -781,7 +781,9 @@ static bool ViewListScope_BeginImpl(float minX, float minZ, float maxX, float ma
     if (!g_exeBase) return false;
     __int64 world = (__int64)(g_exeBase + WORLD_THIS_RVA);
     if (!TakeLock()) {
-        if (includePlacementBlds) (void)ViewListScope_SanitizeWorldVisibleBuildings(world);
+        if (includePlacementBlds && RendererLock() == nullptr) {
+            (void)ViewListScope_SanitizeWorldVisibleBuildings(world);
+        }
         return false;
     }
     AllocateFn allocate = (AllocateFn)(g_exeBase + GAME_ALLOCATE_RVA);

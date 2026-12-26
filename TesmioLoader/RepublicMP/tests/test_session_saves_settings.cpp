@@ -3598,6 +3598,101 @@ static bool SubTest_CrashUpload_V1838PrevCrashAttributionAndDesyncRemoteBundle()
     TEST_CHECK(!ZipContainsEntryName(zipDesync, "tesmioloader.prev.log"));
     TEST_CHECK(!ZipContainsEntryName(zipDesync, "RepublicMP_LastCrash.log"));
     TEST_CHECK(!ZipContainsEntryName(zipDesync, "remote/.dotfile.log"));
+
+    // 3. Unpatched-peer DESYNC bundle containing .prev.log / LastCrash.log is filtered by UnpackRemoteLogEntriesToDir
+    {
+        #pragma pack(push, 1)
+        struct RawBundleHdr {
+            char magic[8];
+            char reason[32];
+            char peerName[64];
+            unsigned int rawSize;
+            unsigned int compressedSize;
+        };
+        struct RawEntryHdr {
+            char fileName[64];
+            unsigned int size;
+        };
+        #pragma pack(pop)
+        auto appendEntry = [](std::vector<unsigned char>& dst, const char* name, const char* body) {
+            RawEntryHdr eh = {};
+            strncpy_s(eh.fileName, name, _TRUNCATE);
+            eh.size = static_cast<unsigned int>(strlen(body));
+            const auto* eb = reinterpret_cast<const unsigned char*>(&eh);
+            dst.insert(dst.end(), eb, eb + sizeof(eh));
+            dst.insert(dst.end(), reinterpret_cast<const unsigned char*>(body),
+                       reinterpret_cast<const unsigned char*>(body) + eh.size);
+        };
+        std::vector<unsigned char> rawBody;
+        appendEntry(rawBody, "RepublicMP_Diagnostics.log", "live peer diag\r\n");
+        appendEntry(rawBody, "RepublicMP_Diagnostics.prev.log", "stale peer prev\r\n");
+        appendEntry(rawBody, "RepublicMP_LastCrash.log", "stale peer crash\r\n");
+
+        RawBundleHdr bh = {};
+        memcpy(bh.magic, "RPMPLOG1", 8);
+        strcpy_s(bh.reason, "DESYNC");
+        strcpy_s(bh.peerName, "LegacyPeer");
+        bh.rawSize = static_cast<unsigned int>(rawBody.size());
+        bh.compressedSize = 0u; // uncompressed fallback path
+        std::vector<unsigned char> legacyBundle(sizeof(bh) + rawBody.size(), 0u);
+        memcpy(legacyBundle.data(), &bh, sizeof(bh));
+        memcpy(legacyBundle.data() + sizeof(bh), rawBody.data(), rawBody.size());
+
+        char filteredDir[MAX_PATH] = {};
+        TEST_CHECK(DiagLog_SaveRemoteClientLogBundleToDir(
+            dgStr.c_str(), legacyBundle.data(), legacyBundle.size(), 3,
+            filteredDir, sizeof(filteredDir)));
+        TEST_CHECK(fs::exists(fs::path(filteredDir) / "RepublicMP_Diagnostics.log", ec));
+        TEST_CHECK(!fs::exists(fs::path(filteredDir) / "RepublicMP_Diagnostics.prev.log", ec));
+        TEST_CHECK(!fs::exists(fs::path(filteredDir) / "RepublicMP_LastCrash.log", ec));
+    }
+
+    // 4. Host DESYNC remote-log await predicate: false on 0-peer SESSION_HOST_IN_GAME,
+    //    true on SESSION_IDLE direct-lockstep Host with 1 desynced peer awaiting delayed reap!
+    {
+        struct HostAwaitCleanup {
+            SOCKET sHost = INVALID_SOCKET;
+            SOCKET sCli  = INVALID_SOCKET;
+            ~HostAwaitCleanup()
+            {
+                if (sCli != INVALID_SOCKET) NetworkCloseSocket(sCli);
+                LockstepNet_Close();
+                if (sHost != INVALID_SOCKET) NetworkCloseSocket(sHost);
+                SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+            }
+        } cleanupGuard;
+
+        LockstepNet_Close();
+        LockstepNet_HostInitSession();
+        SaveSync_SetTestSessionState(SESSION_HOST_IN_GAME, true, "");
+        TEST_CHECK(!LockstepNet_HasAnyConnectedOrReapingHostPeer());
+        TEST_CHECK(!CrashUpload_ShouldAwaitRemoteDesyncForTest());
+
+        SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        TEST_CHECK(listenSock != INVALID_SOCKET);
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t addrLen = static_cast<socklen_t>(sizeof(addr));
+        TEST_CHECK(bind(listenSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+        TEST_CHECK(getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+        TEST_CHECK(listen(listenSock, 2) == 0);
+        cleanupGuard.sCli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        TEST_CHECK(cleanupGuard.sCli != INVALID_SOCKET);
+        TEST_CHECK(connect(cleanupGuard.sCli, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+        cleanupGuard.sHost = accept(listenSock, nullptr, nullptr);
+        NetworkCloseSocket(listenSock);
+        TEST_CHECK(cleanupGuard.sHost != INVALID_SOCKET);
+
+        SaveSync_SetTestSessionState(SESSION_IDLE, false, "");
+        TEST_CHECK(LockstepNet_HostAddPeer(2, static_cast<uintptr_t>(cleanupGuard.sHost), 0ULL, "DesyncPeer", 1u));
+        cleanupGuard.sHost = INVALID_SOCKET; // owned by LockstepNet now
+        LockstepNet_SetPeerDesyncedForTest(2, true);
+        TEST_CHECK(LockstepNet_ActivePeerCount() == 0);
+        TEST_CHECK(LockstepNet_HasAnyConnectedOrReapingHostPeer());
+        TEST_CHECK(CrashUpload_ShouldAwaitRemoteDesyncForTest());
+    }
     return true;
 }
 

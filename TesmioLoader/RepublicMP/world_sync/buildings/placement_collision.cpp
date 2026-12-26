@@ -2,6 +2,7 @@
 // See placement_collision.h.
 #include "placement_collision.h"
 #include "build_sync.h"
+#include "../../core/diag_log.h"
 #include "../../core/engine_rva.h"
 #include "../../core/safe_mem.h"
 #include "../../determinism/determinism.h"
@@ -169,28 +170,32 @@ static void ResolveNetworkManagerLeaf(__int64 network, int* outCategory, unsigne
 {
     *outCategory = -1;
     *outMgrOffset = 0u;
-    if (!g_exeBase || !network) return;
+    if (!g_exeBase || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(network))) return;
+    DiagLog_BeginSafeSeh();
     __try {
         const __int64 world = reinterpret_cast<__int64>(g_exeBase + WORLD_THIS_RVA);
+        bool resolved = false;
         for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
             const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(c);
             if (info && *reinterpret_cast<const __int64*>(world + info->managerOffset) == network) {
                 *outCategory = c;
                 *outMgrOffset = static_cast<unsigned int>(info->managerOffset);
-                return;
+                resolved = true;
+                break;
             }
         }
-        if (*reinterpret_cast<const __int64*>(world + SECOND_RAIL_NETWORK_OFFSET) == network) {
+        if (!resolved && *reinterpret_cast<const __int64*>(world + SECOND_RAIL_NETWORK_OFFSET) == network) {
             *outCategory = ROAD_SYNC_CATEGORY_RAIL;
             *outMgrOffset = static_cast<unsigned int>(SECOND_RAIL_NETWORK_OFFSET);
-            return;
+            resolved = true;
         }
-        if (*reinterpret_cast<const __int64*>(world + WORLD_AIRTAXI_MGR_OFFSET) == network) {
+        if (!resolved && *reinterpret_cast<const __int64*>(world + WORLD_AIRTAXI_MGR_OFFSET) == network) {
             *outCategory = -2;
             *outMgrOffset = static_cast<unsigned int>(WORLD_AIRTAXI_MGR_OFFSET);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    DiagLog_EndSafeSeh();
 }
 
 static float ClampToRange(float v, float lo, float hi)
@@ -200,47 +205,53 @@ static float ClampToRange(float v, float lo, float hi)
 
 static int FindMatchingSegmentIndexLeaf(__int64 network, const float pos[3], float clearH, float clearV)
 {
-    if (!network) return -1;
+    if (!IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(network))) return -1;
     int bestYIdx = -1;
     int bestXZIdx = -1;
     float bestYD2 = 1e30f;
     float bestXZD2 = 1e30f;
     const float padH = (clearH > 0.0f ? clearH : 0.0f) + 0.5f;
     const float padV = (clearV > 0.0f ? clearV : 0.0f) + 0.5f;
+    bool faulted = false;
+    DiagLog_BeginSafeSeh();
     __try {
         const __int64 wb = *reinterpret_cast<const __int64*>(network + MGR_SEGMENTS_BEGIN_OFFSET);
         const __int64 we = *reinterpret_cast<const __int64*>(network + MGR_SEGMENTS_END_OFFSET);
-        if (we <= wb || ((we - wb) & 7)) return -1;
-        const long long count = (we - wb) / 8;
-        const __int64* segs = reinterpret_cast<const __int64*>(wb);
-        for (long long i = 0; i < count && i < 65536; ++i) {
-            const __int64 seg = segs[i];
-            if (!seg) continue;
-            const float minX = *reinterpret_cast<const float*>(seg + kSegAabbMinXOff);
-            const float minY = *reinterpret_cast<const float*>(seg + kSegAabbMinYOff);
-            const float minZ = *reinterpret_cast<const float*>(seg + kSegAabbMinZOff);
-            const float maxX = *reinterpret_cast<const float*>(seg + kSegAabbMaxXOff);
-            const float maxY = *reinterpret_cast<const float*>(seg + kSegAabbMaxYOff);
-            const float maxZ = *reinterpret_cast<const float*>(seg + kSegAabbMaxZOff);
-            if (pos[0] < minX - padH || pos[0] > maxX + padH ||
-                pos[2] < minZ - padH || pos[2] > maxZ + padH) {
-                continue;
-            }
-            const float dx = pos[0] - ClampToRange(pos[0], minX, maxX);
-            const float dz = pos[2] - ClampToRange(pos[2], minZ, maxZ);
-            const float d2 = dx * dx + dz * dz;
-            if (d2 < bestXZD2) {
-                bestXZD2 = d2;
-                bestXZIdx = static_cast<int>(i);
-            }
-            if (pos[1] >= minY - padV && pos[1] <= maxY + padV && d2 < bestYD2) {
-                bestYD2 = d2;
-                bestYIdx = static_cast<int>(i);
+        if (wb != 0 && IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(wb)) &&
+            we > wb && ((we - wb) & 7) == 0) {
+            const long long count = (we - wb) / 8;
+            const __int64* segs = reinterpret_cast<const __int64*>(wb);
+            for (long long i = 0; i < count && i < 65536; ++i) {
+                const __int64 seg = segs[i];
+                if (!IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(seg))) continue;
+                const float minX = *reinterpret_cast<const float*>(seg + kSegAabbMinXOff);
+                const float minY = *reinterpret_cast<const float*>(seg + kSegAabbMinYOff);
+                const float minZ = *reinterpret_cast<const float*>(seg + kSegAabbMinZOff);
+                const float maxX = *reinterpret_cast<const float*>(seg + kSegAabbMaxXOff);
+                const float maxY = *reinterpret_cast<const float*>(seg + kSegAabbMaxYOff);
+                const float maxZ = *reinterpret_cast<const float*>(seg + kSegAabbMaxZOff);
+                if (pos[0] < minX - padH || pos[0] > maxX + padH ||
+                    pos[2] < minZ - padH || pos[2] > maxZ + padH) {
+                    continue;
+                }
+                const float dx = pos[0] - ClampToRange(pos[0], minX, maxX);
+                const float dz = pos[2] - ClampToRange(pos[2], minZ, maxZ);
+                const float d2 = dx * dx + dz * dz;
+                if (d2 < bestXZD2) {
+                    bestXZD2 = d2;
+                    bestXZIdx = static_cast<int>(i);
+                }
+                if (pos[1] >= minY - padV && pos[1] <= maxY + padV && d2 < bestYD2) {
+                    bestYD2 = d2;
+                    bestYIdx = static_cast<int>(i);
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
+        faulted = true;
     }
+    DiagLog_EndSafeSeh();
+    if (faulted) return -1;
     return bestYIdx >= 0 ? bestYIdx : bestXZIdx;
 }
 
@@ -250,7 +261,8 @@ static void ExtractHitQueryGeomLeaf(__int64 posOrAabbPtr, bool isAabb, float inC
     outPos[0] = outPos[1] = outPos[2] = 0.0f;
     *outClearH = inClearH;
     *outClearV = inClearV;
-    if (!posOrAabbPtr) return;
+    if (!IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(posOrAabbPtr), 4u)) return;
+    DiagLog_BeginSafeSeh();
     __try {
         const float* p = reinterpret_cast<const float*>(posOrAabbPtr);
         if (isAabb) {
@@ -268,6 +280,7 @@ static void ExtractHitQueryGeomLeaf(__int64 posOrAabbPtr, bool isAabb, float inC
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    DiagLog_EndSafeSeh();
 }
 
 static void RecordCollisionHitLeaf(void* retAddr, unsigned int hookRva, __int64 network,
@@ -328,6 +341,15 @@ static bool AppendShortlistItemLeaf(__int64 network, __int64 seg, ShortlistPushB
     return true;
 }
 
+static void ResetShortlistEndToCurrentBeginLeaf(__int64 network)
+{
+    __try {
+        const __int64 curBegin = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_BEGIN_OFFSET);
+        *reinterpret_cast<__int64*>(network + NET_SHORTLIST_END_OFFSET) = curBegin;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 // Rebuilds [network + 0xB00..+0xB08] from the committed whole-network vector
 // [network + 0x2B0..+0x2B8] instead of the camera view list [network + 0xAA0],
 // so UniversalPlacement's 21 empty-+0xB00 checks (0x2E61FC..0x2E73D5) never skip
@@ -335,50 +357,70 @@ static bool AppendShortlistItemLeaf(__int64 network, __int64 seg, ShortlistPushB
 static bool BuildShortlistFromWholeNetworkLeaf(__int64 network, float* minPt, float* maxPt,
                                                float margin, ShortlistPushBackFn pushFn)
 {
-    if (!network || !minPt || !maxPt) return false;
-    __int64 sb = 0;
-    bool haveSb = false;
+    if (!IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(network)) ||
+        !IsCanonicalAlignedPtrX64(minPt, 4u) ||
+        !IsCanonicalAlignedPtrX64(maxPt, 4u)) {
+        return false;
+    }
+    bool ok = false;
+    bool clearedShortlist = false;
+    DiagLog_BeginSafeSeh();
     __try {
-        sb = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_BEGIN_OFFSET);
+        const __int64 sb = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_BEGIN_OFFSET);
         const __int64 se = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_END_OFFSET);
         const __int64 wb = *reinterpret_cast<const __int64*>(network + MGR_SEGMENTS_BEGIN_OFFSET);
         const __int64 we = *reinterpret_cast<const __int64*>(network + MGR_SEGMENTS_END_OFFSET);
-        if (se < sb || ((se - sb) & 7) || we < wb || ((we - wb) & 7)) return false;
-        haveSb = true;
+        const bool badShort = (sb == 0 && se != 0) || se < sb || ((se - sb) & 7) != 0 ||
+                              (sb != 0 && !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(sb)));
+        const bool badWhole = (wb == 0 && we != 0) || we < wb || ((we - wb) & 7) != 0 ||
+                              (wb != 0 && !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(wb)));
+        const long long count = badWhole ? 0 : ((we - wb) / 8);
+        if (!badShort && !badWhole && count <= 500000) {
+            if (minPt[0] > maxPt[0]) { const float t = minPt[0]; minPt[0] = maxPt[0]; maxPt[0] = t; }
+            if (minPt[2] > maxPt[2]) { const float t = minPt[2]; minPt[2] = maxPt[2]; maxPt[2] = t; }
+            *reinterpret_cast<__int64*>(network + NET_SHORTLIST_END_OFFSET) = sb;
+            clearedShortlist = true;
 
-        if (minPt[0] > maxPt[0]) { const float t = minPt[0]; minPt[0] = maxPt[0]; maxPt[0] = t; }
-        if (minPt[2] > maxPt[2]) { const float t = minPt[2]; minPt[2] = maxPt[2]; maxPt[2] = t; }
-        *reinterpret_cast<__int64*>(network + NET_SHORTLIST_END_OFFSET) = sb;
-
-        const long long count = (we - wb) / 8;
-        const __int64* segs = reinterpret_cast<const __int64*>(wb);
-        for (long long i = count - 1; i >= 0; --i) {
-            const __int64 seg = segs[i];
-            if (!seg) continue;
-            if ((maxPt[0] + margin) > *reinterpret_cast<const float*>(seg + kSegAabbMinXOff) &&
-                (maxPt[2] + margin) > *reinterpret_cast<const float*>(seg + kSegAabbMinZOff) &&
-                *reinterpret_cast<const float*>(seg + kSegAabbMaxXOff) > (minPt[0] - margin) &&
-                *reinterpret_cast<const float*>(seg + kSegAabbMaxZOff) > (minPt[2] - margin)) {
-                if (!AppendShortlistItemLeaf(network, seg, pushFn)) {
-                    *reinterpret_cast<__int64*>(network + NET_SHORTLIST_END_OFFSET) = sb;
-                    return false;
+            ok = true;
+            const __int64* segs = reinterpret_cast<const __int64*>(wb);
+            for (long long i = count - 1; i >= 0; --i) {
+                const __int64 seg = segs[i];
+                if (!seg) continue;
+                if (!IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(seg))) {
+                    ok = false;
+                    break;
+                }
+                if ((maxPt[0] + margin) > *reinterpret_cast<const float*>(seg + kSegAabbMinXOff) &&
+                    (maxPt[2] + margin) > *reinterpret_cast<const float*>(seg + kSegAabbMinZOff) &&
+                    *reinterpret_cast<const float*>(seg + kSegAabbMaxXOff) > (minPt[0] - margin) &&
+                    *reinterpret_cast<const float*>(seg + kSegAabbMaxZOff) > (minPt[2] - margin)) {
+                    if (!AppendShortlistItemLeaf(network, seg, pushFn)) {
+                        ok = false;
+                        break;
+                    }
                 }
             }
+            if (!ok) {
+                // Re-read current _Myfirst in case pushFn reallocated [network + 0xB00..+0xB10].
+                ResetShortlistEndToCurrentBeginLeaf(network);
+            }
         }
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (haveSb) {
-            __try { *reinterpret_cast<__int64*>(network + NET_SHORTLIST_END_OFFSET) = sb; }
-            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        ok = false;
+        if (clearedShortlist) {
+            ResetShortlistEndToCurrentBeginLeaf(network);
         }
-        return false;
     }
+    DiagLog_EndSafeSeh();
+    return ok;
 }
 
 static bool RunBuildShortlistWithWholeNetwork(BuildShortlistFn origFn, __int64 network,
-                                              float* minPt, float* maxPt, float margin, bool suppress)
+                                              float* minPt, float* maxPt, float margin, bool suppress,
+                                              ShortlistPushBackFn pushFnOverride = nullptr)
 {
-    if (suppress && BuildShortlistFromWholeNetworkLeaf(network, minPt, maxPt, margin, GetEngineShortlistPushBack())) {
+    ShortlistPushBackFn pushFn = pushFnOverride ? pushFnOverride : GetEngineShortlistPushBack();
+    if (suppress && BuildShortlistFromWholeNetworkLeaf(network, minPt, maxPt, margin, pushFn)) {
         return true;
     }
     if (origFn) {
@@ -544,9 +586,10 @@ bool PlacementCollision_TestCollisionPowerSuppress(__int64 network,
 
 bool PlacementCollision_TestBuildShortlistWholeNetwork(
     __int64 network, float minPt[3], float maxPt[3], float margin,
-    void (*mockOrigFn)(__int64, float*, float*, float))
+    void (*mockOrigFn)(__int64, float*, float*, float),
+    void (*mockPushBackFn)(void*, const __int64*))
 {
-    return RunBuildShortlistWithWholeNetwork(mockOrigFn, network, minPt, maxPt, margin, true);
+    return RunBuildShortlistWithWholeNetwork(mockOrigFn, network, minPt, maxPt, margin, true, mockPushBackFn);
 }
 
 bool InstallPlacementCollisionHook()
