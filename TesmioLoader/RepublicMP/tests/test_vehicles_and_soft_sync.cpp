@@ -5049,7 +5049,7 @@ static bool SubTest_V1837_A2_D2_PlacementScopeEdgesCollisionAndGhostCleanup()
     *reinterpret_cast<float*>(nodeA.data() + 4) = 10.0f;
     *reinterpret_cast<float*>(nodeB.data() + 4) = 50.0f;
     *reinterpret_cast<float*>(nodeC.data() + 4) = 90.0f;
-    std::vector<BYTE> edgeLo(0x180, 0), edgeHi(0x180, 0);
+    std::vector<BYTE> edgeLo(0x320, 0), edgeHi(0x320, 0);
     *reinterpret_cast<BYTE**>(edgeLo.data() + 0x20) = nodeA.data();
     *reinterpret_cast<BYTE**>(edgeLo.data() + 0x28) = nodeB.data();
     *reinterpret_cast<BYTE**>(edgeHi.data() + 0x20) = nodeB.data();
@@ -5114,7 +5114,7 @@ static bool SubTest_V1837_A2_D2_PlacementScopeEdgesCollisionAndGhostCleanup()
         TEST_CHECK(ViewListScope_SanitizeWorldVisibleBuildings(reinterpret_cast<__int64>(world)) == 0u);
 
         // Straight >400m crossing edge: n0=(-600,0,0), n1=(+600,0,0), 0 interior points
-        std::vector<BYTE> crossN0(32, 0), crossN1(32, 0), crossEdge(0x180, 0);
+        std::vector<BYTE> crossN0(32, 0), crossN1(32, 0), crossEdge(0x320, 0);
         *reinterpret_cast<float*>(crossN0.data() + 4) = -600.0f;
         *reinterpret_cast<float*>(crossN1.data() + 4) = +600.0f;
         *reinterpret_cast<BYTE**>(crossEdge.data() + 0x20) = crossN0.data();
