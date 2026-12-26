@@ -4,6 +4,7 @@
 #include "../../lockstep/commands.h"
 #include "../../lockstep/lockstep_net.h"
 #include "../../lockstep/world_refs.h"
+#include "../../determinism/determinism.h"
 #include "../../determinism/held_frame.h"
 #include "../../session/two_states.h"
 #include "../../core/engine_rva.h"
@@ -194,6 +195,92 @@ static const BYTE* g_resCacheEnd = nullptr;
 static const char* const* g_resCacheWasteBegin = nullptr;
 static const char* const* g_resCacheWasteEnd = nullptr;
 
+static constexpr unsigned kVehSelfRefPtrOffset         = 0x390u;
+static constexpr unsigned kVehPrevStopBldOffset        = 0x5E8u;
+static constexpr unsigned kVehRepathFlagOffset         = 0x668u;
+static constexpr unsigned kVehRepathTimerOffset        = 0x66Cu;
+static constexpr unsigned kVehTaskNodesBeginOffset     = 0x6A0u;
+static constexpr unsigned kVehTaskNodesEndOffset       = 0x6A8u;
+static constexpr unsigned kVehPathSegsBeginOffset      = 0x6B8u;
+static constexpr unsigned kVehPathSegsEndOffset        = 0x6C0u;
+static constexpr unsigned kVehPathNodeIdxOffset        = 0x700u;
+static constexpr unsigned kVehWaypointsAuxBeginOffset  = 0x750u;
+static constexpr unsigned kVehWaypointsAuxEndOffset    = 0x758u;
+static constexpr unsigned kVehOccNodesBeginOffset      = 0x7B8u;
+static constexpr unsigned kVehOccNodesEndOffset        = 0x7C0u;
+static constexpr unsigned long long kDockedMismatchForceTicks = 90ULL;
+static constexpr unsigned long long kDockedMismatchStaleGapTicks = 600ULL;
+
+struct DockedMismatchStreakSlot {
+    unsigned vehicleId;
+    unsigned long long firstStep;
+    unsigned long long lastStep;
+    uint32_t stamp;
+};
+static constexpr size_t kDockedMismatchTableSize = 256u;
+static DockedMismatchStreakSlot g_dockedMismatchSlots[kDockedMismatchTableSize] = {};
+static uint32_t g_dockedMismatchStamp = 1u;
+
+static DockedMismatchStreakSlot* FindDockedMismatchSlot(unsigned vehicleId)
+{
+    const size_t base = (static_cast<size_t>(vehicleId) * 2654435761u) & (kDockedMismatchTableSize - 1u);
+    for (size_t probe = 0; probe < 4u; ++probe) {
+        DockedMismatchStreakSlot& slot = g_dockedMismatchSlots[(base + probe) & (kDockedMismatchTableSize - 1u)];
+        if (slot.stamp == g_dockedMismatchStamp && slot.vehicleId == vehicleId) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+static unsigned long long PeekDockedMismatchStreakTicks(unsigned vehicleId)
+{
+    const DockedMismatchStreakSlot* slot = FindDockedMismatchSlot(vehicleId);
+    if (!slot) return 0ULL;
+    const unsigned long long curStep = Determinism_StepCount();
+    if (curStep < slot->lastStep || (curStep - slot->lastStep) > kDockedMismatchStaleGapTicks ||
+        curStep < slot->firstStep) {
+        return 0ULL;
+    }
+    return curStep - slot->firstStep;
+}
+
+static void UpdateDockedMismatchStreakTicks(unsigned vehicleId, bool hasMismatch)
+{
+    DockedMismatchStreakSlot* existing = FindDockedMismatchSlot(vehicleId);
+    if (!hasMismatch) {
+        if (existing) existing->stamp = 0u;
+        return;
+    }
+    const unsigned long long curStep = Determinism_StepCount();
+    if (existing) {
+        if (curStep >= existing->lastStep && (curStep - existing->lastStep) <= kDockedMismatchStaleGapTicks &&
+            curStep >= existing->firstStep) {
+            existing->lastStep = curStep;
+            return;
+        }
+        existing->firstStep = curStep;
+        existing->lastStep = curStep;
+        return;
+    }
+    const size_t base = (static_cast<size_t>(vehicleId) * 2654435761u) & (kDockedMismatchTableSize - 1u);
+    DockedMismatchStreakSlot* target = &g_dockedMismatchSlots[base];
+    for (size_t probe = 0; probe < 4u; ++probe) {
+        DockedMismatchStreakSlot& slot = g_dockedMismatchSlots[(base + probe) & (kDockedMismatchTableSize - 1u)];
+        if (slot.stamp != g_dockedMismatchStamp) {
+            target = &slot;
+            break;
+        }
+        if (slot.lastStep < target->lastStep) {
+            target = &slot;
+        }
+    }
+    target->vehicleId = vehicleId;
+    target->firstStep = curStep;
+    target->lastStep = curStep;
+    target->stamp = g_dockedMismatchStamp;
+}
+
 void VehicleSoftSync_Bind(const TsmHost* host)
 {
     TsmBind(host);
@@ -227,6 +314,8 @@ void VehicleSoftSync_Reset()
     g_resCacheEnd = nullptr;
     g_resCacheWasteBegin = nullptr;
     g_resCacheWasteEnd = nullptr;
+    memset(g_dockedMismatchSlots, 0, sizeof(g_dockedMismatchSlots));
+    g_dockedMismatchStamp = 1u;
 }
 
 unsigned VehicleSoftSync_LastSweepBldSentForTest()
@@ -899,6 +988,71 @@ static bool IsActiveConstructionOrWorkerVehicle(const BYTE* v, const BYTE* effBl
     return bldProg < 1.0f || workerSim != 0;
 }
 
+static bool TryLocateBuildingInWorldListRaw(BYTE* const* listBegin, size_t listTotal,
+                                            const BYTE* targetBld, int* outPlace)
+{
+    if (!listBegin || listTotal == 0 || !targetBld || !outPlace) return false;
+    const int hint = *reinterpret_cast<const int*>(targetBld);
+    if (hint >= 0 && static_cast<size_t>(hint) < listTotal && listBegin[hint] == targetBld) {
+        *outPlace = hint;
+        return true;
+    }
+    for (size_t i = 0; i < listTotal; ++i) {
+        if (listBegin[i] == targetBld) {
+            *outPlace = static_cast<int>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void CoPackParkedVehicleBuildingsRaw(const BYTE* w, BYTE* const* beginVeh, size_t totalVeh,
+                                            const VehicleSoftSyncMsg& msg,
+                                            VehicleSoftSyncBldBatch& bldBatch,
+                                            VehicleSoftSyncBldRolloverBatch* rollBatch)
+{
+    if (!w || !beginVeh || msg.count == 0 || bldBatch.count >= SOFT_SYNC_BLD_BATCH_MAX) return;
+    BYTE* const* beginBld = *reinterpret_cast<BYTE* const* const*>(w + WORLD_BUILDINGS_OFFSET);
+    BYTE* const* endBld = *reinterpret_cast<BYTE* const* const*>(w + WORLD_BUILDINGS_OFFSET + 8);
+    size_t totalBld = (beginBld && endBld > beginBld) ? static_cast<size_t>(endBld - beginBld) : 0u;
+    if (totalBld > MAX_BUILDINGS_SCAN) totalBld = 0u;
+
+    BYTE* const* beginCon = *reinterpret_cast<BYTE* const* const*>(w + WORLD_CONSTRUCTIONS_OFFSET);
+    BYTE* const* endCon = *reinterpret_cast<BYTE* const* const*>(w + WORLD_CONSTRUCTIONS_OFFSET + 8);
+    size_t totalCon = (beginCon && endCon > beginCon) ? static_cast<size_t>(endCon - beginCon) : 0u;
+    if (totalCon > MAX_BUILDINGS_SCAN) totalCon = 0u;
+    if (totalBld == 0u && totalCon == 0u) return;
+
+    for (unsigned i = 0; i < msg.count && bldBatch.count < SOFT_SYNC_BLD_BATCH_MAX; ++i) {
+        const int vPlace = msg.entries[i].place;
+        if (vPlace < 0 || static_cast<size_t>(vPlace) >= totalVeh) continue;
+        const BYTE* v = beginVeh[vPlace];
+        if (!v) continue;
+        BYTE* b = VehicleSoftSync_ResolveEffectiveBld(v);
+        if (!b) b = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+        if (!b || !IsCanonicalAlignedPtrX64(b)) continue;
+
+        int bPlace = -1;
+        unsigned char listKind = 0u;
+        if (!TryLocateBuildingInWorldListRaw(beginBld, totalBld, b, &bPlace)) {
+            listKind = 1u;
+            if (!TryLocateBuildingInWorldListRaw(beginCon, totalCon, b, &bPlace)) continue;
+        }
+        if (BatchContainsBuildingPlace(bldBatch, listKind, bPlace)) continue;
+        VehicleSoftSyncBldRolloverEntry* rollPtr = rollBatch ? &rollBatch->entries[bldBatch.count] : nullptr;
+        if (FillBldEntrySafe(b, bPlace, listKind, bldBatch.entries[bldBatch.count], rollPtr, false)) {
+            bldBatch.count++;
+        }
+    }
+    if (bldBatch.count > 0) {
+        bldBatch.magic = VSS_BLD_STORAGE_MAGIC;
+        if (rollBatch) {
+            rollBatch->magic = VSS_BLD_ROLLOVER_MAGIC;
+            rollBatch->count = bldBatch.count;
+        }
+    }
+}
+
 static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
                        VehicleSoftSyncBldBatch& bldBatch, VehicleSoftSyncBldRolloverBatch* rollBatch,
                        bool immediate, bool exactCargo)
@@ -973,6 +1127,9 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
                     if (boundedSweep) {
                         g_hostSweep.vehPass2Remaining = (p2Limit > p2Scanned) ? (p2Limit - p2Scanned) : 0u;
                     }
+                }
+                if (!g_hostSweep.active && msg.count > 0 && bldBatch.count < SOFT_SYNC_BLD_BATCH_MAX) {
+                    CoPackParkedVehicleBuildingsRaw(w, begin, total, msg, bldBatch, rollBatch);
                 }
             }
         }
@@ -1774,17 +1931,17 @@ static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
     }
 }
 
-static void ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t totalBld,
+static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t totalBld,
                                              const VehicleSoftSyncBldEntry& e,
                                              const VehicleSoftSyncBldRolloverEntry* rollEntry)
 {
     const float prevProg = *(const float*)(b + BLD_PROGRESS_OFFSET);
-    if (!isfinite(prevProg) || !isfinite(e.progress)) return;
+    if (!isfinite(prevProg) || !isfinite(e.progress)) return false;
     // Never mix construction-phase staged materials (< 1.0f) with operational storage (>= 1.0f),
     // nor force-complete or revert a completed building across the 1.0f completion transition.
     const bool localUnderConstruction = (prevProg < 1.0f);
     const bool hostUnderConstruction = (e.progress < 1.0f);
-    if (localUnderConstruction != hostUnderConstruction) return;
+    if (localUnderConstruction != hostUnderConstruction) return false;
 
     const float prevProd = *(const float*)(b + BLD_PRODUCED_OFFSET);
     const bool progChanged = localUnderConstruction && fabsf(prevProg - e.progress) > 1e-4f;
@@ -1819,11 +1976,15 @@ static void ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t tota
         g_vssDiag.bldUpdated++;
         MaybeLogSoftSyncBldHealSample(e, totalBld, prevProg, progChanged, prevProd, prodChanged, storChanged);
     }
+    return true;
 }
 
 static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCount,
-                                   const VehicleSoftSyncBldRolloverBatch* rollBatch)
+                                   const VehicleSoftSyncBldRolloverBatch* rollBatch,
+                                   BYTE** outSyncedBlds = nullptr,
+                                   unsigned* outSyncedCount = nullptr)
 {
+    if (outSyncedCount) *outSyncedCount = 0u;
     BYTE** beginBld = *(BYTE***)(w + WORLD_BUILDINGS_OFFSET);
     BYTE** endBld   = *(BYTE***)(w + WORLD_BUILDINGS_OFFSET + 8);
     size_t totalBld = (beginBld && endBld > beginBld) ? (size_t)(endBld - beginBld) : 0;
@@ -1844,7 +2005,10 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
         if (!b) continue;
         const VehicleSoftSyncBldRolloverEntry* rollEntry =
             (rollBatch && i < rollBatch->count) ? &rollBatch->entries[i] : nullptr;
-        ApplySingleSoftSyncBuildingEntry(w, b, totalBld, e, rollEntry);
+        if (ApplySingleSoftSyncBuildingEntry(w, b, totalBld, e, rollEntry) &&
+            outSyncedBlds && outSyncedCount && *outSyncedCount < SOFT_SYNC_BLD_BATCH_MAX) {
+            outSyncedBlds[(*outSyncedCount)++] = b;
+        }
     }
     return true;
 }
@@ -1856,9 +2020,22 @@ static void ZeroVehicleCargoEntryIfNonZero(BYTE* entry)
     *pAmt = 0.0f;
 }
 
-static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e, bool stoppedAtBld)
+static size_t FindVehicleCargoEntryByHash(const BYTE* cBegin, size_t cn, unsigned resHash)
 {
-    const bool exactCargo = (e.flags & VSS_ENTRY_FLAG_EXACT_CARGO) != 0;
+    if (!cBegin || !resHash || cn > kMaxLocalCargoEntries) return kMaxLocalCargoEntries;
+    for (size_t j = 0; j < cn; ++j) {
+        const char* resName = *reinterpret_cast<const char* const*>(cBegin + j * CARGO_ENTRY_SIZE);
+        if (HashResourceName(resName) == resHash) return j;
+    }
+    return kMaxLocalCargoEntries;
+}
+
+static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
+                             bool stoppedAtBld, bool forceExactCargo = false,
+                             bool* outDeferredStoppedDiff = nullptr)
+{
+    if (outDeferredStoppedDiff) *outDeferredStoppedDiff = false;
+    const bool exactCargo = ((e.flags & VSS_ENTRY_FLAG_EXACT_CARGO) != 0) || forceExactCargo;
     BYTE* slotVec = v + VEH_CARGO_OFFSET;
     BYTE* cBegin = *(BYTE**)slotVec;
     BYTE* cEnd = *(BYTE**)(slotVec + 8);
@@ -1881,23 +2058,16 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
         float amt = e.cargoAmount[k];
         if (!resHash || !isfinite(amt) || amt < 0.0f) continue;
 
-        size_t foundIdx = kMaxLocalCargoEntries;
-        if (cBegin && cn <= kMaxLocalCargoEntries) {
-            for (size_t j = 0; j < cn; j++) {
-                const char* resName = *(const char**)(cBegin + j * CARGO_ENTRY_SIZE);
-                if (HashResourceName(resName) == resHash) {
-                    foundIdx = j;
-                    break;
-                }
-            }
-        }
-
-        if (foundIdx < kMaxLocalCargoEntries) {
+        const size_t foundIdx = FindVehicleCargoEntryByHash(cBegin, cn, resHash);
+        if (foundIdx < kMaxLocalCargoEntries && cBegin != nullptr) {
             matched[foundIdx] = true;
             BYTE* entry = cBegin + foundIdx * CARGO_ENTRY_SIZE;
             float prevAmt = *(float*)(entry + CARGO_AMOUNT_OFFSET);
             float diff = fabsf(prevAmt - amt);
-            if (!exactCargo && stoppedAtBld && amt > 1e-4f && diff < 2.0f) continue;
+            if (!exactCargo && stoppedAtBld && amt > 1e-4f && diff < 2.0f) {
+                if (diff > 1e-4f && outDeferredStoppedDiff) *outDeferredStoppedDiff = true;
+                continue;
+            }
             if (diff > 1e-4f) g_vssDiag.cargoUpdated++;
             *(float*)(entry + CARGO_AMOUNT_OFFSET) = amt;
         } else if (amt > 1e-4f && cn < kMaxLocalCargoEntries) {
@@ -1924,29 +2094,56 @@ static bool HasActiveEnginePath(const BYTE* v)
     if (!v) return false;
     if (*(const void* const*)(v + VEH_PARENT_PTR_OFFSET) != nullptr) return true;
     if (*(const void* const*)(v + VEH_LINK_PTR_OFFSET) != nullptr) return true;
-    if (*(const void* const*)(v + 0x528) != nullptr) return true;
-    if (*(const void* const*)(v + 0x650) != nullptr) return true;
-    if (*(const uintptr_t*)(v + 0x6A0) != *(const uintptr_t*)(v + 0x6A8)) return true;
-    if (*(const uintptr_t*)(v + 0x738) != *(const uintptr_t*)(v + 0x740)) return true;
+    if (*(const void* const*)(v + VEH_BAY_TARGET_BLD_OFFSET) != nullptr) return true;
+    if (*(const void* const*)(v + VEH_ASSIGNED_LINE_PTR_OFF) != nullptr) return true;
+    if (*(const uintptr_t*)(v + kVehTaskNodesBeginOffset) != *(const uintptr_t*)(v + kVehTaskNodesEndOffset)) return true;
+    if (*(const uintptr_t*)(v + VEH_WAYPOINTS_BEGIN_OFFSET) != *(const uintptr_t*)(v + VEH_WAYPOINTS_END_OFFSET)) return true;
     if (*(const void* const*)(v + VEH_RAIL_CUR_SEG_OFFSET) != nullptr) return true;
     return false;
 }
 
+static bool TryReadVehTypeCategoryLeafSeh(const BYTE* vehType, int32_t* outCat)
+{
+    if (!IsCanonicalAlignedPtrX64(vehType) || !outCat) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        *outCat = *reinterpret_cast<const int32_t*>(vehType + VEH_TYPE_CATEGORY_OFFSET);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool IsRailSplinePositionManagedRaw(const BYTE* v)
+{
+    if (!v) return false;
+    const void* curSeg = *reinterpret_cast<const void* const*>(v + VEH_RAIL_CUR_SEG_OFFSET);
+    if (curSeg == nullptr) return false;
+    const uint8_t roadMode = *reinterpret_cast<const uint8_t*>(v + VEH_IS_RAIL_FLAG_OFFSET);
+    if (roadMode != 0u) return false;
+    const BYTE* vehType = *reinterpret_cast<const BYTE* const*>(v + VEH_TYPE_PTR_OFFSET);
+    int32_t cat = -1;
+    if (!TryReadVehTypeCategoryLeafSeh(vehType, &cat)) return false;
+    return (cat == 3 || cat == 4 || cat == 5);
+}
+
 bool VehicleSoftSync_IsRailSplinePositionManaged(const BYTE* v)
 {
-    if (!v || !IsPointerLikeX64((uint64_t)(uintptr_t)v)) return false;
-    const BYTE* vehType = nullptr;
-    if (!SafeReadPod(v + VEH_TYPE_PTR_OFFSET, &vehType)) return false;
-    if (!vehType || !IsPointerLikeX64((uint64_t)(uintptr_t)vehType)) return false;
-
-    int32_t cat = -1;
-    uint8_t roadMode = 0;
-    const void* curSeg = nullptr;
-    if (!SafeReadPod(vehType + VEH_TYPE_CATEGORY_OFFSET, &cat)) return false;
-    if (!SafeReadPod(v + VEH_IS_RAIL_FLAG_OFFSET, &roadMode)) return false;
-    if (!SafeReadPod(v + VEH_RAIL_CUR_SEG_OFFSET, &curSeg)) return false;
-
-    return (cat == 3 || cat == 4 || cat == 5) && roadMode == 0 && curSeg != nullptr;
+    if (!IsCanonicalAlignedPtrX64(v)) return false;
+    bool res = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        res = IsRailSplinePositionManagedRaw(v);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        res = false;
+    }
+    DiagLog_EndSafeSeh();
+    return res;
 }
 
 bool VehicleSoftSync_HasActiveEnginePathForTest(const BYTE* v)
@@ -2001,27 +2198,29 @@ struct RailSplineLeadGeom {
 
 static bool ReadRailSplineLeadGeom(const BYTE* v, RailSplineLeadGeom& out)
 {
-    const BYTE* curSeg = nullptr;
-    if (!SafeReadPod(v + VEH_RAIL_CUR_SEG_OFFSET, &curSeg) ||
-        !curSeg || !IsPointerLikeX64((uint64_t)(uintptr_t)curSeg)) {
-        return false;
+    if (!v) return false;
+    const BYTE* curSeg = *reinterpret_cast<const BYTE* const*>(v + VEH_RAIL_CUR_SEG_OFFSET);
+    if (!IsCanonicalAlignedPtrX64(curSeg)) return false;
+    out.revDir = *reinterpret_cast<const uint8_t*>(v + VEH_RAIL_SEG_DIR_OFFSET);
+    out.curSpline = *reinterpret_cast<const float*>(v + VEH_RAIL_SPLINE_POS_OFFSET);
+
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        out.segLen = *reinterpret_cast<const float*>(curSeg + RAIL_SEG_LENGTH_OFFSET);
+        const BYTE* node0 = *reinterpret_cast<const BYTE* const*>(curSeg + RAIL_SEG_NODE0_OFFSET);
+        const BYTE* node1 = *reinterpret_cast<const BYTE* const*>(curSeg + RAIL_SEG_NODE1_OFFSET);
+        if (IsCanonicalAlignedPtrX64(node0) && IsCanonicalAlignedPtrX64(node1)) {
+            memcpy(out.p0, node0 + 4, sizeof(out.p0));
+            memcpy(out.p1, node1 + 4, sizeof(out.p1));
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        ok = false;
     }
-    if (!SafeReadPod(v + VEH_RAIL_SEG_DIR_OFFSET, &out.revDir) ||
-        !SafeReadPod(v + VEH_RAIL_SPLINE_POS_OFFSET, &out.curSpline) ||
-        !SafeReadPod(curSeg + RAIL_SEG_LENGTH_OFFSET, &out.segLen)) {
-        return false;
-    }
-    const BYTE* node0 = nullptr;
-    const BYTE* node1 = nullptr;
-    if (!SafeReadPod(curSeg + RAIL_SEG_NODE0_OFFSET, &node0) ||
-        !SafeReadPod(curSeg + RAIL_SEG_NODE1_OFFSET, &node1) ||
-        !node0 || !node1 ||
-        !IsPointerLikeX64((uint64_t)(uintptr_t)node0) ||
-        !IsPointerLikeX64((uint64_t)(uintptr_t)node1)) {
-        return false;
-    }
-    return SafeMemcpyPod(out.p0, node0 + 4, sizeof(out.p0)) &&
-           SafeMemcpyPod(out.p1, node1 + 4, sizeof(out.p1));
+    DiagLog_EndSafeSeh();
+    return ok;
 }
 
 static bool ComputeRailSplineBlendStep(const RailSplineLeadGeom& g, const float targetPos[3],
@@ -2139,29 +2338,44 @@ static bool AssignFloatIfChanged(BYTE* base, unsigned off, float nextVal, bool r
     return changed;
 }
 
-static const BYTE* FindWorldBuildingByIdSafe(const BYTE* w, int bldId)
+static const BYTE* FindWorldBuildingByIdLeafSeh(const BYTE* w, int bldId)
 {
     if (!w || bldId < 0) return nullptr;
-    uintptr_t beginAddr = 0, endAddr = 0;
-    if (!SafeReadPod(w + WORLD_BUILDINGS_OFFSET, &beginAddr) ||
-        !SafeReadPod(w + WORLD_BUILDINGS_OFFSET + sizeof(uintptr_t), &endAddr)) {
-        return nullptr;
-    }
-    if (!beginAddr || endAddr <= beginAddr || !IsPointerLikeX64(static_cast<uint64_t>(beginAddr))) {
-        return nullptr;
-    }
-    size_t count = static_cast<size_t>((endAddr - beginAddr) / sizeof(uintptr_t));
-    if (count > MAX_BUILDINGS_SCAN) count = MAX_BUILDINGS_SCAN;
-    for (size_t i = 0; i < count; ++i) {
-        uintptr_t bAddr = 0;
-        if (!SafeReadPod(reinterpret_cast<const void*>(beginAddr + i * sizeof(uintptr_t)), &bAddr)) break;
-        if (!bAddr || !IsPointerLikeX64(static_cast<uint64_t>(bAddr))) continue;
-        int id = -1;
-        if (SafeReadPod(reinterpret_cast<const void*>(bAddr), &id) && id == bldId) {
-            return reinterpret_cast<const BYTE*>(bAddr);
+    const BYTE* found = nullptr;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const BYTE* const* beginBld = *reinterpret_cast<const BYTE* const* const*>(w + WORLD_BUILDINGS_OFFSET);
+        const BYTE* const* endBld = *reinterpret_cast<const BYTE* const* const*>(w + WORLD_BUILDINGS_OFFSET + sizeof(uintptr_t));
+        if (IsCanonicalAlignedPtrX64(beginBld) && endBld > beginBld) {
+            size_t count = static_cast<size_t>(endBld - beginBld);
+            if (count > MAX_BUILDINGS_SCAN) count = MAX_BUILDINGS_SCAN;
+            for (size_t i = 0; i < count; ++i) {
+                const BYTE* cand = beginBld[i];
+                if (IsCanonicalAlignedPtrX64(cand) && *reinterpret_cast<const int*>(cand) == bldId) {
+                    found = cand;
+                    break;
+                }
+            }
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        found = nullptr;
     }
-    return nullptr;
+    DiagLog_EndSafeSeh();
+    return found;
+}
+
+static void TryReadBuildingCoTimersLeafSeh(const BYTE* targetBld, float* outTimer, float* outCooldown)
+{
+    if (!IsCanonicalAlignedPtrX64(targetBld)) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        *outTimer = *reinterpret_cast<const float*>(targetBld + BLD_CUSTOMS_TOURIST_TIMER_OFFSET);
+        *outCooldown = *reinterpret_cast<const float*>(targetBld + BLD_CO_DISPATCH_COOLDOWN_OFFSET);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
 }
 
 static void LogSchedIdxMismatchWithWeatherAndCo(const BYTE* w, const BYTE* effBld,
@@ -2173,16 +2387,13 @@ static void LogSchedIdxMismatchWithWeatherAndCo(const BYTE* w, const BYTE* effBl
     float precip = 0.0f, temp = 0.0f, coTimer = -1.0f, coCooldown = -1.0f;
     int snowing = 0, sky = 0;
     if (w) {
-        (void)SafeReadPod(w + WORLD_WEATHER_PRECIP_OFFSET, &precip);
-        (void)SafeReadPod(w + WORLD_WEATHER_TEMP_OFFSET, &temp);
-        (void)SafeReadPod(w + WORLD_WEATHER_SNOWING_OFFSET, &snowing);
-        (void)SafeReadPod(w + WORLD_WEATHER_SKY_OFFSET, &sky);
+        precip = *reinterpret_cast<const float*>(w + WORLD_WEATHER_PRECIP_OFFSET);
+        temp = *reinterpret_cast<const float*>(w + WORLD_WEATHER_TEMP_OFFSET);
+        snowing = *reinterpret_cast<const int*>(w + WORLD_WEATHER_SNOWING_OFFSET);
+        sky = *reinterpret_cast<const int*>(w + WORLD_WEATHER_SKY_OFFSET);
     }
-    const BYTE* targetBld = effBld ? effBld : FindWorldBuildingByIdSafe(w, e.currentBldId);
-    if (targetBld && IsPointerLikeX64(reinterpret_cast<uint64_t>(targetBld))) {
-        (void)SafeReadPod(targetBld + BLD_CUSTOMS_TOURIST_TIMER_OFFSET, &coTimer);
-        (void)SafeReadPod(targetBld + BLD_CO_DISPATCH_COOLDOWN_OFFSET, &coCooldown);
-    }
+    const BYTE* targetBld = effBld ? effBld : FindWorldBuildingByIdLeafSeh(w, e.currentBldId);
+    TryReadBuildingCoTimersLeafSeh(targetBld, &coTimer, &coCooldown);
     Logf("republicmp  SOFT_SYNC: schedIdx mismatch on veh=%u place=%d localSched=%d hostSched=%d localBld=%d hostBld=%d weather=(precip=%.3f temp=%.2f snow=%d sky=%d) co=(%.2f,%.2f)",
          e.vehicleId, e.place, localSched, e.scheduleIdx, localBldId, e.currentBldId,
          precip, temp, snowing, sky, coTimer, coCooldown);
@@ -2205,15 +2416,19 @@ static bool ReadValidatedVecCount(const BYTE* obj, unsigned beginOff, size_t str
                                   int maxElems, int* outCount)
 {
     *outCount = 0;
-    uintptr_t beg = 0, end = 0;
-    if (!SafeReadPod(obj + beginOff, &beg) || !SafeReadPod(obj + beginOff + 8, &end)) return false;
+    const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(obj + beginOff);
+    const uintptr_t end = *reinterpret_cast<const uintptr_t*>(obj + beginOff + sizeof(uintptr_t));
     if (beg == 0 && end == 0) return true;
-    if (!IsPointerLikeX64((uint64_t)beg) || !IsPointerLikeX64((uint64_t)end) || end < beg) return false;
-    const size_t bytes = (size_t)(end - beg);
+    if (!IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(beg)) ||
+        !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(end)) ||
+        end < beg) {
+        return false;
+    }
+    const size_t bytes = static_cast<size_t>(end - beg);
     if (stride == 0 || (bytes % stride) != 0) return false;
     const size_t count = bytes / stride;
-    if (count > (size_t)maxElems) return false;
-    *outCount = (int)count;
+    if (count > static_cast<size_t>(maxElems)) return false;
+    *outCount = static_cast<int>(count);
     return true;
 }
 
@@ -2228,8 +2443,8 @@ static int ReadValidatedVehicleStops(const BYTE* v, BYTE* const** outStopBlds, i
     if (!ReadValidatedVecCount(v, VEH_STOPS_LIST_OFFSET, VEH_STOP_RECORD_STRIDE, 1024, &recCount)) return 0;
     if (!ReadValidatedVecCount(v, VEH_STOP_BLD_PTR_VEC_OFF, sizeof(BYTE*), 1024, &bldCount)) return 0;
     if (bldCount > 0) {
-        BYTE* const* bldVec = nullptr;
-        if (SafeReadPod(v + VEH_STOP_BLD_PTR_VEC_OFF, &bldVec) && bldVec) {
+        BYTE* const* bldVec = *reinterpret_cast<BYTE* const* const*>(v + VEH_STOP_BLD_PTR_VEC_OFF);
+        if (IsCanonicalAlignedPtrX64(bldVec)) {
             if (outStopBlds) *outStopBlds = bldVec;
             if (outStopBldCount) *outStopBldCount = bldCount;
         }
@@ -2240,44 +2455,60 @@ static int ReadValidatedVehicleStops(const BYTE* v, BYTE* const** outStopBlds, i
 
 static BYTE* ResolveTargetStopBldForHeal(BYTE* const* stopBlds, int stopBldCount, int schedIdx)
 {
-    if (!stopBlds || schedIdx < 0 || schedIdx >= stopBldCount) return nullptr;
-    BYTE* target = nullptr;
-    if (!SafeReadPod(stopBlds + schedIdx, &target) || !target) return nullptr;
-    if (!IsPointerLikeX64((uint64_t)(uintptr_t)target)) return nullptr;
-    // RoadVehicleStep (0x6CEB20) maps *(v+0x610) to its first match in stopBlds (+0x680);
-    // only write *(v+0x610) when schedIdx is that building's first occurrence.
-    for (int k = 0; k < schedIdx; ++k) {
-        BYTE* earlier = nullptr;
-        if (SafeReadPod(stopBlds + k, &earlier) && earlier == target) return nullptr;
+    if (!IsCanonicalAlignedPtrX64(stopBlds) || schedIdx < 0 || schedIdx >= stopBldCount) return nullptr;
+    BYTE* resolved = nullptr;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE* cand = stopBlds[schedIdx];
+        if (IsCanonicalAlignedPtrX64(cand)) {
+            // RoadVehicleStep (0x1406CEB20) maps *(v+0x610) to its first match in stopBlds (+0x680);
+            // only write *(v+0x610) when schedIdx is that building's first occurrence.
+            bool seenEarlier = false;
+            for (int k = 0; k < schedIdx; ++k) {
+                if (stopBlds[k] == cand) {
+                    seenEarlier = true;
+                    break;
+                }
+            }
+            if (!seenEarlier) resolved = cand;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        resolved = nullptr;
     }
-    return target;
+    DiagLog_EndSafeSeh();
+    return resolved;
 }
 
-static bool IsCallableClearPathNodesTarget(const BYTE* fn)
+static bool MatchesClearPathNodesPrologueOrStubRaw(const BYTE* fn)
 {
     static const unsigned char kClearPathPrologue[8] = {
         0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C
     };
-    if (!fn) return false;
-    if (SafeOriginalBytesMatch(fn, kClearPathPrologue, sizeof(kClearPathPrologue))) return true;
-    unsigned char stub[12] = {};
-    if (!SafeMemcpyPod(stub, fn, sizeof(stub))) return false;
-    return stub[0] == 0xE9u ||
-           (stub[0] == 0x48u && stub[1] == 0xB8u && stub[10] == 0xFFu && stub[11] == 0xE0u);
+    const TsmOriginalCodeApi* origApi = SafeMem_OriginalCodeApiSlot().load(std::memory_order_acquire);
+    if (origApi && origApi->matchOriginalBytes &&
+        origApi->matchOriginalBytes(fn, kClearPathPrologue, sizeof(kClearPathPrologue)) != 0) {
+        return true;
+    }
+    if (memcmp(fn, kClearPathPrologue, sizeof(kClearPathPrologue)) == 0) return true;
+    return fn[0] == 0xE9u ||
+           (fn[0] == 0x48u && fn[1] == 0xB8u && fn[10] == 0xFFu && fn[11] == 0xE0u);
 }
 
 static bool TryCallEngineClearPathNodes(BYTE* v)
 {
     if (!g_exeBase || !v) return false;
     const BYTE* fn = g_exeBase + RVA_VEH_CLEAR_PATH_NODES;
-    if (!IsCallableClearPathNodesTarget(fn)) return false;
     bool ok = false;
     DiagLog_BeginSafeSeh();
     __try {
-        typedef void (__fastcall *VehClearPathNodesFn)(void*);
-        reinterpret_cast<VehClearPathNodesFn>(const_cast<BYTE*>(fn))(v);
-        ok = true;
+        if (MatchesClearPathNodesPrologueOrStubRaw(fn)) {
+            typedef void (__fastcall *VehClearPathNodesFn)(void*);
+            reinterpret_cast<VehClearPathNodesFn>(const_cast<BYTE*>(fn))(v);
+            ok = true;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
         ok = false;
     }
     DiagLog_EndSafeSeh();
@@ -2286,64 +2517,107 @@ static bool TryCallEngineClearPathNodes(BYTE* v)
 
 static void ResetNonEmptyVecEnd(BYTE* v, unsigned beginOff, unsigned endOff)
 {
-    uintptr_t beg = 0, end = 0;
-    if (!SafeReadPod(v + beginOff, &beg) || !SafeReadPod(v + endOff, &end)) return;
-    if (end > beg && IsPointerLikeX64((uint64_t)beg)) {
-        *(uintptr_t*)(v + endOff) = beg;
+    const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(v + beginOff);
+    const uintptr_t end = *reinterpret_cast<const uintptr_t*>(v + endOff);
+    if (beg != 0u && end > beg) {
+        *reinterpret_cast<uintptr_t*>(v + endOff) = beg;
     }
 }
 
 static void ClearVehiclePathStateAfterSchedHeal(BYTE* v)
 {
-    uintptr_t v7B8 = 0, v7C0 = 0;
-    if (SafeReadPod(v + 0x7B8u, &v7B8) && SafeReadPod(v + 0x7C0u, &v7C0) &&
-        v7C0 > v7B8 && IsPointerLikeX64((uint64_t)v7B8)) {
-        if (!TryCallEngineClearPathNodes(v)) {
-            *(uintptr_t*)(v + 0x7C0u) = v7B8;
+    const uintptr_t v7B8 = *reinterpret_cast<const uintptr_t*>(v + kVehOccNodesBeginOffset);
+    const uintptr_t v7C0 = *reinterpret_cast<const uintptr_t*>(v + kVehOccNodesEndOffset);
+    if (v7B8 != 0u && v7C0 > v7B8) {
+        if (!IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(v7B8)) ||
+            !TryCallEngineClearPathNodes(v)) {
+            *reinterpret_cast<uintptr_t*>(v + kVehOccNodesEndOffset) = v7B8;
         }
     }
-    ResetNonEmptyVecEnd(v, 0x6A0u, 0x6A8u);
-    ResetNonEmptyVecEnd(v, 0x6B8u, 0x6C0u);
+    ResetNonEmptyVecEnd(v, kVehTaskNodesBeginOffset, kVehTaskNodesEndOffset);
+    ResetNonEmptyVecEnd(v, kVehPathSegsBeginOffset, kVehPathSegsEndOffset);
     ResetNonEmptyVecEnd(v, VEH_WAYPOINTS_BEGIN_OFFSET, VEH_WAYPOINTS_END_OFFSET);
-    ResetNonEmptyVecEnd(v, 0x750u, 0x758u);
-    *(int32_t*)(v + VEH_WAYPOINT_INDEX_OFFSET) = 0;
-    *(uint8_t*)(v + VEH_REVERSE_NEEDED_FLAG_OFFSET) = 1u;
-    *(float*)(v + 0x66Cu) = -1.0f;
-    *(uint8_t*)(v + 0x668u) = 1u;
+    ResetNonEmptyVecEnd(v, kVehWaypointsAuxBeginOffset, kVehWaypointsAuxEndOffset);
+    // Zero +0x700 (pathNodeIdx) alongside +0x768 so RoadVehicleStep (0x1406D0A64..0x1406D0A79)
+    // does not see stale pathNodeIdx >= -1 on empty +0x6A0 and immediately increment +0x698.
+    *reinterpret_cast<int32_t*>(v + kVehPathNodeIdxOffset) = 0;
+    *reinterpret_cast<int32_t*>(v + VEH_WAYPOINT_INDEX_OFFSET) = 0;
+    *reinterpret_cast<uint8_t*>(v + VEH_CORNER_CUT_APPLIED_OFFSET) = 0u;
+    *reinterpret_cast<float*>(v + VEH_CORNER_TURN_ANGLE_OFFSET) = 0.0f;
+    *reinterpret_cast<uint8_t*>(v + VEH_REVERSE_NEEDED_FLAG_OFFSET) = 1u;
+    *reinterpret_cast<float*>(v + kVehRepathTimerOffset) = -1.0f;
+    *reinterpret_cast<uint8_t*>(v + kVehRepathFlagOffset) = 1u;
 }
 
-static constexpr unsigned kVehPrevStopBldOffset = 0x5E8u;
+static void TryClearCorridorBldOwnerLeafSeh(BYTE* corridorBld, const void* vehPtr, const void* selfRef)
+{
+    if (!IsCanonicalAlignedPtrX64(corridorBld)) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        // Match native RoadVehicleStep release (0x1406CEECD..0x1406CEEE4, 0x1406CF186..0x1406CF196):
+        // clear *(corridorBld + 0xBB0) ONLY when owned by v or *(v + 0x390).
+        void** lockSlot = reinterpret_cast<void**>(corridorBld + BLD_CORRIDOR_LOCK_VEH_OFFSET);
+        const void* owner = *lockSlot;
+        if (owner == vehPtr || (selfRef != nullptr && owner == selfRef)) {
+            *lockSlot = nullptr;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
+}
 
-static bool IsVehicleSafeAndRoadModeForSchedHeal(const BYTE* v, bool* outIsRoadDispatch)
+static bool ReleaseVehicleCorridorLockRaw(BYTE* v)
+{
+    BYTE* corridorBld = *reinterpret_cast<BYTE* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET);
+    if (!corridorBld) return true;
+    if (!IsCanonicalAlignedPtrX64(corridorBld)) return false;
+    const void* selfRef = *reinterpret_cast<const void* const*>(v + kVehSelfRefPtrOffset);
+    TryClearCorridorBldOwnerLeafSeh(corridorBld, v, selfRef);
+    *reinterpret_cast<void**>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET) = nullptr;
+    return true;
+}
+
+static bool IsVehicleSafeAndRoadModeForSchedHeal(const BYTE* v, bool allowRoadCorridorRelease,
+                                                 bool* outIsRoadDispatch)
 {
     *outIsRoadDispatch = true;
-    const void* corridorBld = nullptr;
-    const void* railCurSeg = nullptr;
-    int32_t heliFlightState = 0;
-    if (!SafeReadPod(v + VEH_CORRIDOR_LOCK_BLD_OFFSET, &corridorBld) || corridorBld != nullptr) return false;
-    if (!SafeReadPod(v + VEH_RAIL_CUR_SEG_OFFSET, &railCurSeg) || railCurSeg != nullptr) return false;
-    if (!SafeReadPod(v + VEH_HELI_FLIGHT_STATE_OFF, &heliFlightState) || heliFlightState != 0) return false;
+    if (*reinterpret_cast<const void* const*>(v + VEH_RAIL_CUR_SEG_OFFSET) != nullptr) return false;
+    if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) return false;
 
-    const BYTE* vehType = nullptr;
-    if (!SafeReadPod(v + VEH_TYPE_PTR_OFFSET, &vehType)) return false;
+    bool isRoad = true;
+    const BYTE* vehType = *reinterpret_cast<const BYTE* const*>(v + VEH_TYPE_PTR_OFFSET);
     if (vehType != nullptr) {
-        if (!IsPointerLikeX64((uint64_t)(uintptr_t)vehType)) return false;
         int32_t cat = -1;
-        uint8_t roadMode = 0;
-        if (!SafeReadPod(vehType + VEH_TYPE_CATEGORY_OFFSET, &cat) ||
-            !SafeReadPod(v + VEH_IS_RAIL_FLAG_OFFSET, &roadMode)) {
-            return false;
-        }
-        *outIsRoadDispatch = (cat == 1 || cat == 2 || roadMode != 0u);
+        if (!TryReadVehTypeCategoryLeafSeh(vehType, &cat)) return false;
+        const uint8_t roadMode = *reinterpret_cast<const uint8_t*>(v + VEH_IS_RAIL_FLAG_OFFSET);
+        isRoad = (cat == 1 || cat == 2 || roadMode != 0u);
     }
+
+    const void* corridorBld = *reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET);
+    if (corridorBld != nullptr &&
+        (!allowRoadCorridorRelease || !isRoad || !IsCanonicalAlignedPtrX64(corridorBld))) {
+        return false;
+    }
+    *outIsRoadDispatch = isRoad;
     return true;
+}
+
+static bool IsRoadVehicleEligibleForActivePathReset(const BYTE* v)
+{
+    bool isRoad = false;
+    if (!IsVehicleSafeAndRoadModeForSchedHeal(v, true, &isRoad) || !isRoad) return false;
+    const void* vehType = *reinterpret_cast<const void* const*>(v + VEH_TYPE_PTR_OFFSET);
+    const uint8_t roadMode = *reinterpret_cast<const uint8_t*>(v + VEH_IS_RAIL_FLAG_OFFSET);
+    const uintptr_t wpBeg = *reinterpret_cast<const uintptr_t*>(v + VEH_WAYPOINTS_BEGIN_OFFSET);
+    const uintptr_t wpEnd = *reinterpret_cast<const uintptr_t*>(v + VEH_WAYPOINTS_END_OFFSET);
+    return vehType != nullptr || roadMode != 0u || wpBeg != wpEnd;
 }
 
 static bool TryHealEmptyScheduleIdx(BYTE* v, int localSched, int hostSchedIdx,
                                     bool isChild, bool isDocked, bool stoppedAtBld)
 {
-    if (!v || (hostSchedIdx != -1 && hostSchedIdx != 0)) return false;
-    if (localSched != -1 && localSched != 0) return false;
+    if (!v || localSched < -1 || localSched > 2 || hostSchedIdx < -1 || hostSchedIdx > 2) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_ASSIGNED_LINE_PTR_OFF) != nullptr) return false;
 
     const uintptr_t recB = *reinterpret_cast<const uintptr_t*>(v + VEH_STOPS_LIST_OFFSET);
@@ -2353,25 +2627,39 @@ static bool TryHealEmptyScheduleIdx(BYTE* v, int localSched, int hostSchedIdx,
     if (recB != recE || bldB != bldE) return false;
 
     if (isChild) {
+        if ((localSched != -1 && localSched != 0) || (hostSchedIdx != -1 && hostSchedIdx != 0)) {
+            return false;
+        }
         *(int*)(v + VEH_SCHED_IDX_OFFSET) = hostSchedIdx;
         return true;
     }
     if (isDocked || stoppedAtBld) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_TARGET_STOP_BLD_OFF) != nullptr) return false;
-    if (HasActiveEnginePath(v)) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET) != nullptr) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_RAIL_CUR_SEG_OFFSET) != nullptr) return false;
     if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) return false;
+
+    const bool taskVecEmpty =
+        (*reinterpret_cast<const uintptr_t*>(v + kVehTaskNodesBeginOffset) ==
+         *reinterpret_cast<const uintptr_t*>(v + kVehTaskNodesEndOffset));
+    // Office/task vehicles (0x1401CDD64) use schedIdx 0..2 with empty stops (+0x680 == +0x688);
+    // when +0x6A0 is empty, 0..2 <-> 0..2 converges safely even if off-road +0x738 has a tree target,
+    // whereas transitions involving -1 require full !HasActiveEnginePath(v) (0x1406F4DCA cmp > -1).
+    if (localSched >= 0 && hostSchedIdx >= 0) {
+        if (!taskVecEmpty) return false;
+    } else if (HasActiveEnginePath(v)) {
+        return false;
+    }
 
     *(int*)(v + VEH_SCHED_IDX_OFFSET) = hostSchedIdx;
     return true;
 }
 
-static bool TryHealVehicleScheduleIdx(BYTE* v, int hostSchedIdx)
+static bool TryHealVehicleScheduleIdx(BYTE* v, int hostSchedIdx, bool allowRoadCorridorRelease)
 {
     if (!v || hostSchedIdx < 0) return false;
     bool isRoadDispatch = true;
-    if (!IsVehicleSafeAndRoadModeForSchedHeal(v, &isRoadDispatch)) return false;
+    if (!IsVehicleSafeAndRoadModeForSchedHeal(v, allowRoadCorridorRelease, &isRoadDispatch)) return false;
 
     BYTE* const* stopBlds = nullptr;
     int stopBldCount = 0;
@@ -2380,21 +2668,29 @@ static bool TryHealVehicleScheduleIdx(BYTE* v, int hostSchedIdx)
 
     BYTE* target = ResolveTargetStopBldForHeal(stopBlds, stopBldCount, hostSchedIdx);
     if (!isRoadDispatch && target == nullptr) return false;
+    if (isRoadDispatch && !ReleaseVehicleCorridorLockRaw(v)) return false;
 
     *(int*)(v + VEH_SCHED_IDX_OFFSET) = hostSchedIdx;
     *(BYTE**)(v + VEH_TARGET_STOP_BLD_OFF) = target;
     if (isRoadDispatch) {
-        if (target == nullptr) {
-            // Clear latched previous-stop building (+0x5E8) so RoadVehicleStep (0x6CEB6B -> 0x6AFFF0)
-            // does not double-increment +0x698 when +0x610 is nullptr on duplicate-stop routes.
-            *(BYTE**)(v + kVehPrevStopBldOffset) = nullptr;
-        }
+        // Unconditionally clear latched previous-stop building (+0x5E8): at 0x1406D15C8..0x1406D15EF,
+        // non-null +0x5E8 overrides bayTargetBld (+0x528) regardless of whether target == nullptr.
+        *(BYTE**)(v + kVehPrevStopBldOffset) = nullptr;
         ClearVehiclePathStateAfterSchedHeal(v);
     } else {
-        *(float*)(v + 0x66Cu) = -1.0f;
-        *(uint8_t*)(v + 0x668u) = 1u;
+        *(float*)(v + kVehRepathTimerOffset) = -1.0f;
+        *(uint8_t*)(v + kVehRepathFlagOffset) = 1u;
     }
     return true;
+}
+
+static bool ContainsSyncedBuildingPtr(BYTE* const* syncedBlds, unsigned syncedBldCount, const BYTE* target)
+{
+    if (!syncedBlds || !target) return false;
+    for (unsigned i = 0; i < syncedBldCount; ++i) {
+        if (syncedBlds[i] == target) return true;
+    }
+    return false;
 }
 
 static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
@@ -2421,7 +2717,7 @@ static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
         return changed;
     }
     if (!hostHasBld && !localHasBld && !isChild && !isDocked) {
-        if (VehicleSoftSync_IsRailSplinePositionManaged(v)) {
+        if (IsRailSplinePositionManagedRaw(v)) {
             changed = TryBlendRailSplineLeadVehicle(v, e, dx, dy, dz, distSq);
         } else if (distSq > 1e-4f && distSq < 2500.0f) {
             ApplyVehicleTranslationWithChildren(v, dx, dy, dz, true);
@@ -2429,6 +2725,12 @@ static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
             changed = true;
         } else if (distSq >= 2500.0f) {
             if (!HasActiveEnginePath(v)) {
+                ApplyVehicleTranslationWithChildren(v, dx, dy, dz, false);
+                g_vssDiag.posSnapped++;
+                changed = true;
+            } else if (IsRoadVehicleEligibleForActivePathReset(v)) {
+                (void)ReleaseVehicleCorridorLockRaw(v);
+                ClearVehiclePathStateAfterSchedHeal(v);
                 ApplyVehicleTranslationWithChildren(v, dx, dy, dz, false);
                 g_vssDiag.posSnapped++;
                 changed = true;
@@ -2442,8 +2744,21 @@ static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
     return changed;
 }
 
+static bool TryHealVehicleScheduleAfterStreak(BYTE* v, int localSched, int hostSchedIdx,
+                                              bool isChild, bool isDocked, bool localHasBld,
+                                              bool sameParkedBld)
+{
+    if (sameParkedBld && !isDocked &&
+        TryHealEmptyScheduleIdx(v, localSched, hostSchedIdx, isChild, false, false)) {
+        return true;
+    }
+    return !isChild && !isDocked && !localHasBld &&
+           TryHealVehicleScheduleIdx(v, hostSchedIdx, true);
+}
+
 static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
-                                   float& batchMaxDriftSq, float& batchMaxPostDriftSq)
+                                   float& batchMaxDriftSq, float& batchMaxPostDriftSq,
+                                   BYTE* const* syncedBlds = nullptr, unsigned syncedBldCount = 0u)
 {
     if (IsVehicleInSpaceFlightRaw(w, v)) return;
     g_vssDiag.vehiclesSynced++;
@@ -2463,31 +2778,48 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
     const bool sameParkedBld = (localHasBld == hostHasBld) &&
                                (!hostHasBld || (fabsf(localBldX - e.currentBldPosX) <= 0.5f &&
                                                 fabsf(localBldZ - e.currentBldPosZ) <= 0.5f));
-    bool stoppedAtBld = (localHasBld || hostHasBld);
+    const bool stoppedAtBld = (localHasBld || hostHasBld);
+    const bool isChild = (*(const void* const*)(v + VEH_PARENT_PTR_OFFSET) != nullptr ||
+                          *(const void* const*)(v + VEH_LINK_PTR_OFFSET) != nullptr);
+    BYTE* const bayTargetBld = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+    const bool isDocked = (bayTargetBld != nullptr);
+
+    const unsigned long long priorMismatchTicks = PeekDockedMismatchStreakTicks(e.vehicleId);
+    const BYTE* atomicRefBld = effBld ? effBld : bayTargetBld;
+    const bool forceExactDockedCargo =
+        (priorMismatchTicks > kDockedMismatchForceTicks) && sameParkedBld &&
+        ContainsSyncedBuildingPtr(syncedBlds, syncedBldCount, atomicRefBld);
+
+    bool deferredCargoDiff = false;
     const unsigned long long cargoBefore = g_vssDiag.cargoUpdated;
-    SyncVehicleCargo(w, v, e, stoppedAtBld);
+    SyncVehicleCargo(w, v, e, stoppedAtBld, forceExactDockedCargo, &deferredCargoDiff);
     if (g_vssDiag.cargoUpdated != cargoBefore) vehChanged = true;
 
     if (WriteVehiclePassengers(v, e.passengers, e.workers, e.students, e.tourists)) {
         vehChanged = true;
     }
 
-    const bool isChild = (*(const void* const*)(v + VEH_PARENT_PTR_OFFSET) != nullptr ||
-                          *(const void* const*)(v + VEH_LINK_PTR_OFFSET) != nullptr);
-    const bool isDocked = (*(const void* const*)(v + VEH_BAY_TARGET_BLD_OFFSET) != nullptr);
-
     int localSched = *(int*)(v + VEH_SCHED_IDX_OFFSET);
     if (localSched != e.scheduleIdx) {
-        const int localBldId = localHasBld ? *(const int*)effBld : -1;
+        const int localBldId = (localHasBld && effBld) ? *(const int*)effBld : -1;
         LogSchedIdxMismatchWithWeatherAndCo(w, effBld, e, localSched, localBldId);
-        if (!TryHealEmptyScheduleIdx(v, localSched, e.scheduleIdx, isChild, isDocked, stoppedAtBld) &&
-            (isChild || isDocked || stoppedAtBld || !TryHealVehicleScheduleIdx(v, e.scheduleIdx))) {
+        const bool allowCorridorRelease = (!stoppedAtBld && e.currentBldId < 0);
+        bool healed = TryHealEmptyScheduleIdx(v, localSched, e.scheduleIdx, isChild, isDocked, stoppedAtBld) ||
+                      (!isChild && !isDocked && !stoppedAtBld &&
+                       TryHealVehicleScheduleIdx(v, e.scheduleIdx, allowCorridorRelease));
+        if (!healed && priorMismatchTicks > kDockedMismatchForceTicks) {
+            healed = TryHealVehicleScheduleAfterStreak(v, localSched, e.scheduleIdx,
+                                                       isChild, isDocked, localHasBld, sameParkedBld);
+        }
+        if (!healed) {
+            UpdateDockedMismatchStreakTicks(e.vehicleId, (stoppedAtBld || isDocked) || deferredCargoDiff);
             if (vehChanged) g_vssDiag.vehUpdated++;
             return;
         }
         vehChanged = true;
     }
 
+    UpdateDockedMismatchStreakTicks(e.vehicleId, (stoppedAtBld || isDocked) && deferredCargoDiff);
     if (SyncSingleVehiclePosition(v, e, localHasBld, hostHasBld, sameParkedBld,
                                   isChild, isDocked, batchMaxDriftSq, batchMaxPostDriftSq)) {
         vehChanged = true;
@@ -2509,12 +2841,15 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
     if (LockstepNet_IsHost()) return true;
 
     bool ok = false;
+    BYTE* syncedBlds[SOFT_SYNC_BLD_BATCH_MAX] = {};
+    unsigned syncedBldCount = 0u;
     DiagLog_BeginSafeSeh();
     __try {
         BYTE* w = g_exeBase + WORLD_RVA;
         if (trPtr && ApplySoftSyncTreasury(w, trPtr))
             ok = true;
-        if (bldPtr && ApplySoftSyncBuildings(w, bldPtr, bldCount, parsed.rollBatch))
+        if (bldPtr && ApplySoftSyncBuildings(w, bldPtr, bldCount, parsed.rollBatch,
+                                             syncedBlds, &syncedBldCount))
             ok = true;
         BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
@@ -2529,7 +2864,10 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
                     if (e.vehicleId == 0xFFFFFFFFu) continue;
                     BYTE* v = FindIdWithHint(begin, total, e.place, e.vehicleId, VEH_ID_OFFSET,
                                              g_vehMissTable, missVehBuilt);
-                    if (v) SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq, batchMaxPostDriftSq);
+                    if (v) {
+                        SyncSingleVehicleEntry(w, v, e, batchMaxDriftSq, batchMaxPostDriftSq,
+                                               syncedBlds, syncedBldCount);
+                    }
                 }
                 float maxDriftM = sqrtf(batchMaxDriftSq);
                 g_vssDiag.lastMaxDriftM = maxDriftM;
@@ -2804,41 +3142,48 @@ static bool VerifyDuplicateStopAndNonRoadSchedHeal(const BYTE* mockWorld, BYTE* 
     float driftSq = 0.0f;
     float postDriftSq = 0.0f;
 
-    // 1. Duplicate-stop route {bld0, bld1, bld0} at idx=2: target==nullptr AND +0x5E8 cleared to nullptr
+    // 1. Duplicate-stop route {bld0, bld1, bld0} at idx=2: target==nullptr AND +0x5E8/+0x700 cleared
     BYTE* dupBldVec[3] = { stopBld0, stopBld1, stopBld0 };
     *(BYTE***)(veh + VEH_STOP_BLD_PTR_VEC_OFF) = dupBldVec;
     *(BYTE***)(veh + VEH_STOP_BLD_PTR_VEC_OFF + 8) = dupBldVec + 3;
     *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 1;
+    *(int32_t*)(veh + kVehPathNodeIdxOffset) = 5;
     *(BYTE**)(veh + VEH_TARGET_STOP_BLD_OFF) = stopBld1;
     *(BYTE**)(veh + kVehPrevStopBldOffset) = stopBld1;
     SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
     if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 2 ||
+        *(const int32_t*)(veh + kVehPathNodeIdxOffset) != 0 ||
         *(const BYTE* const*)(veh + VEH_TARGET_STOP_BLD_OFF) != nullptr ||
         *(const BYTE* const*)(veh + kVehPrevStopBldOffset) != nullptr) {
         return false;
     }
 
-    // 2. Non-road category (cat=7 ship, roadMode=0): retargets +0x698/+0x610/+0x66C/+0x668 without
-    //    wiping +0x6A0/+0x738 or forcing +0xD78=1, and refuses heal when target==nullptr!
+    // 2. Non-road category (cat=7 ship, roadMode=0): refuses corridor lock (+0xC80 != nullptr) and
+    //    duplicate target==nullptr, and retargets +0x698/+0x610/+0x66C/+0x668 without wiping +0x6A0!
     std::vector<BYTE> shipTypeBuf(0x400u, 0);
     *(int32_t*)(shipTypeBuf.data() + VEH_TYPE_CATEGORY_OFFSET) = 7;
     *(BYTE**)(veh + VEH_TYPE_PTR_OFFSET) = shipTypeBuf.data();
     *(uint8_t*)(veh + VEH_IS_RAIL_FLAG_OFFSET) = 0u;
     *(uint8_t*)(veh + VEH_REVERSE_NEEDED_FLAG_OFFSET) = 0u;
-    *(BYTE**)(veh + 0x6A0u) = dummyPathBuf;
-    *(BYTE**)(veh + 0x6A8u) = dummyPathBuf + 32u;
+    *(BYTE**)(veh + kVehTaskNodesBeginOffset) = dummyPathBuf;
+    *(BYTE**)(veh + kVehTaskNodesEndOffset) = dummyPathBuf + 32u;
     *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 0;
     SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) return false; // duplicate target==nullptr refused for non-road
+    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) return false;
 
     BYTE* uniqBldVec[3] = { stopBld0, stopBld1, stopBld2 };
     *(BYTE***)(veh + VEH_STOP_BLD_PTR_VEC_OFF) = uniqBldVec;
     *(BYTE***)(veh + VEH_STOP_BLD_PTR_VEC_OFF + 8) = uniqBldVec + 3;
+    *(BYTE**)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) = stopBld1;
+    SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
+    *(BYTE**)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) = nullptr;
+    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) return false;
+
     SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
     *(BYTE**)(veh + VEH_TYPE_PTR_OFFSET) = nullptr;
     return *(const int*)(veh + VEH_SCHED_IDX_OFFSET) == 2 &&
            *(const BYTE* const*)(veh + VEH_TARGET_STOP_BLD_OFF) == stopBld2 &&
-           *(const uintptr_t*)(veh + 0x6A8u) == (uintptr_t)(dummyPathBuf + 32u) &&
+           *(const uintptr_t*)(veh + kVehTaskNodesEndOffset) == (uintptr_t)(dummyPathBuf + 32u) &&
            *(const uint8_t*)(veh + VEH_REVERSE_NEEDED_FLAG_OFFSET) == 0u;
 }
 
@@ -2850,19 +3195,24 @@ static bool VerifyBlockedScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh,
     float driftSq = 0.0f;
     float postDriftSq = 0.0f;
 
-    // 1. Out-of-bounds scheduleIdx (3 >= stopCount 3) must NOT mutate scheduleIdx
+    // 1. Out-of-bounds scheduleIdx (3 >= stopCount 3) must NOT mutate scheduleIdx or corridor lock
     *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 0;
     *(BYTE**)(veh + VEH_TARGET_STOP_BLD_OFF) = stopBld0;
+    *(BYTE**)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) = stopBld2;
+    *(void**)(stopBld2 + BLD_CORRIDOR_LOCK_VEH_OFFSET) = veh;
     VehicleSoftSyncEntry oob = hostEntry;
     oob.scheduleIdx = 3;
     SyncSingleVehicleEntry(mockWorld, veh, oob, driftSq, postDriftSq);
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0 ||
-        *(const BYTE* const*)(veh + VEH_TARGET_STOP_BLD_OFF) != stopBld0) {
-        return false;
-    }
+    const bool oobPreserved = (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) == 0 &&
+                               *(const BYTE* const*)(veh + VEH_TARGET_STOP_BLD_OFF) == stopBld0 &&
+                               *(const BYTE* const*)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) == stopBld2 &&
+                               *(const void* const*)(stopBld2 + BLD_CORRIDOR_LOCK_VEH_OFFSET) == veh);
+    *(BYTE**)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) = nullptr;
+    *(void**)(stopBld2 + BLD_CORRIDOR_LOCK_VEH_OFFSET) = nullptr;
+    if (!oobPreserved) return false;
 
     // 2. Docked (+0x528), parent/coupled (+0x398/+0x4A0), cur/stoppedAtBld (+0x4F0/+0x530),
-    //    corridorLock (+0xC80), railCurSeg (+0x798), and airborne heli (+0x1A9C) must ALL refuse scheduleIdx heal.
+    //    non-canonical +0xC80, railCurSeg (+0x798), and airborne heli (+0x1A9C) must refuse heal.
     struct PtrGuardCase {
         unsigned offset;
         BYTE* target;
@@ -2871,7 +3221,7 @@ static bool VerifyBlockedScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh,
         { VEH_BAY_TARGET_BLD_OFFSET, stopBld2 },
         { VEH_CUR_BLD_OFFSET, stopBld2 },
         { VEH_STOPPED_BLD_OFFSET, stopBld2 },
-        { VEH_CORRIDOR_LOCK_BLD_OFFSET, stopBld2 },
+        { VEH_CORRIDOR_LOCK_BLD_OFFSET, reinterpret_cast<BYTE*>(static_cast<uintptr_t>(0x3000u)) },
         { VEH_PARENT_PTR_OFFSET, linkVeh },
         { VEH_LINK_PTR_OFFSET, linkVeh },
         { VEH_RAIL_CUR_SEG_OFFSET, railSeg },
@@ -2889,14 +3239,93 @@ static bool VerifyBlockedScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh,
     return *(const int*)(veh + VEH_SCHED_IDX_OFFSET) == 0;
 }
 
-static bool VerifyEmptyScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh, BYTE* linkVeh)
+static bool VerifyCorridorReleaseAndActivePathSnapCases(const BYTE* mockWorld, BYTE* veh,
+                                                        const VehicleSoftSyncEntry& hostEntry,
+                                                        BYTE* stopBld1, BYTE* stopBld2,
+                                                        BYTE* linkVeh, BYTE* dummyPathBuf)
+{
+    std::vector<BYTE> roadTypeBuf(0x400u, 0);
+    *(int32_t*)(roadTypeBuf.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+    *(BYTE**)(veh + VEH_TYPE_PTR_OFFSET) = roadTypeBuf.data();
+
+    struct CorridorCase {
+        void* selfRef;
+        void* initialBldOwner;
+        void* expectedBldOwner;
+    };
+    BYTE selfToken = 0;
+    const CorridorCase corridorCases[3] = {
+        { nullptr, veh, nullptr },         // owned directly by v
+        { &selfToken, &selfToken, nullptr }, // owned by *(v + 0x390) self-ref token
+        { &selfToken, linkVeh, linkVeh },  // owned by another vehicle -> must NOT clobber!
+    };
+    for (const CorridorCase& cc : corridorCases) {
+        float driftSq = 0.0f, postDriftSq = 0.0f;
+        InitMockSoftSyncVehicleNodes(veh, 100.0f, 10.0f, 200.0f);
+        *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 0;
+        *(int32_t*)(veh + kVehPathNodeIdxOffset) = 3;
+        *(BYTE**)(veh + kVehPrevStopBldOffset) = stopBld1;
+        *(void**)(veh + kVehSelfRefPtrOffset) = cc.selfRef;
+        *(BYTE**)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) = stopBld1;
+        *(void**)(stopBld1 + BLD_CORRIDOR_LOCK_VEH_OFFSET) = cc.initialBldOwner;
+        SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
+        if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 2 ||
+            *(const BYTE* const*)(veh + VEH_TARGET_STOP_BLD_OFF) != stopBld2 ||
+            *(const BYTE* const*)(veh + kVehPrevStopBldOffset) != nullptr ||
+            *(const int32_t*)(veh + kVehPathNodeIdxOffset) != 0 ||
+            *(const void* const*)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) != nullptr ||
+            *(const void* const*)(stopBld1 + BLD_CORRIDOR_LOCK_VEH_OFFSET) != cc.expectedBldOwner ||
+            fabsf(*(const float*)(veh + VEH_POS_OFFSET) - 180.0f) > 1e-3f) {
+            *(void**)(veh + kVehSelfRefPtrOffset) = nullptr;
+            *(BYTE**)(veh + VEH_TYPE_PTR_OFFSET) = nullptr;
+            return false;
+        }
+    }
+    *(void**)(veh + kVehSelfRefPtrOffset) = nullptr;
+    *(void**)(stopBld1 + BLD_CORRIDOR_LOCK_VEH_OFFSET) = nullptr;
+
+    // Bug B1: matching scheduleIdx == 2 with active road path & dist=80m >= 50m clears path + snaps cleanly!
+    InitMockSoftSyncVehicleNodes(veh, 100.0f, 10.0f, 200.0f);
+    *(BYTE**)(veh + kVehTaskNodesBeginOffset) = dummyPathBuf;
+    *(BYTE**)(veh + kVehTaskNodesEndOffset) = dummyPathBuf + 32u;
+    *(BYTE**)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) = dummyPathBuf + 32u;
+    *(BYTE**)(veh + VEH_WAYPOINTS_END_OFFSET) = dummyPathBuf + 64u;
+    *(int32_t*)(veh + kVehPathNodeIdxOffset) = 2;
+    *(int32_t*)(veh + VEH_WAYPOINT_INDEX_OFFSET) = 3;
+    *(uint8_t*)(veh + kVehRepathFlagOffset) = 0u;
+    *(float*)(veh + kVehRepathTimerOffset) = 5.0f;
+    *(BYTE**)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) = stopBld1;
+    *(void**)(stopBld1 + BLD_CORRIDOR_LOCK_VEH_OFFSET) = veh;
+    const unsigned long long snapBefore = g_vssDiag.posSnapped;
+    const unsigned long long catchupBefore = g_vssDiag.activePathCatchups;
+    float driftSq = 0.0f, postDriftSq = 0.0f;
+    SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
+    *(BYTE**)(veh + VEH_TYPE_PTR_OFFSET) = nullptr;
+    return g_vssDiag.posSnapped == snapBefore + 1ULL &&
+           g_vssDiag.activePathCatchups == catchupBefore &&
+           *(const uintptr_t*)(veh + kVehTaskNodesBeginOffset) == *(const uintptr_t*)(veh + kVehTaskNodesEndOffset) &&
+           *(const uintptr_t*)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) == *(const uintptr_t*)(veh + VEH_WAYPOINTS_END_OFFSET) &&
+           *(const int32_t*)(veh + kVehPathNodeIdxOffset) == 0 &&
+           *(const int32_t*)(veh + VEH_WAYPOINT_INDEX_OFFSET) == 0 &&
+           *(const uint8_t*)(veh + kVehRepathFlagOffset) == 1u &&
+           fabsf(*(const float*)(veh + kVehRepathTimerOffset) - (-1.0f)) <= 1e-4f &&
+           *(const void* const*)(veh + VEH_CORRIDOR_LOCK_BLD_OFFSET) == nullptr &&
+           *(const void* const*)(stopBld1 + BLD_CORRIDOR_LOCK_VEH_OFFSET) == nullptr &&
+           fabsf(*(const float*)(veh + VEH_POS_OFFSET) - 180.0f) <= 1e-3f &&
+           postDriftSq <= 1e-4f;
+}
+
+static bool VerifyEmptyScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh,
+                                            BYTE* linkVeh, BYTE* dummyPathBuf)
 {
     const uintptr_t savedRecB = *(const uintptr_t*)(veh + VEH_STOPS_LIST_OFFSET);
     const uintptr_t savedRecE = *(const uintptr_t*)(veh + VEH_STOPS_LIST_OFFSET + 8u);
     const uintptr_t savedBldB = *(const uintptr_t*)(veh + VEH_STOP_BLD_PTR_VEC_OFF);
     const uintptr_t savedBldE = *(const uintptr_t*)(veh + VEH_STOP_BLD_PTR_VEC_OFF + 8u);
-    const uintptr_t savedPathB = *(const uintptr_t*)(veh + 0x6A0u);
-    const uintptr_t savedPathE = *(const uintptr_t*)(veh + 0x6A8u);
+    const uintptr_t savedPathB = *(const uintptr_t*)(veh + kVehTaskNodesBeginOffset);
+    const uintptr_t savedPathE = *(const uintptr_t*)(veh + kVehTaskNodesEndOffset);
+    const uintptr_t savedWpB = *(const uintptr_t*)(veh + VEH_WAYPOINTS_BEGIN_OFFSET);
+    const uintptr_t savedWpE = *(const uintptr_t*)(veh + VEH_WAYPOINTS_END_OFFSET);
     BYTE* const savedLine = *(BYTE* const*)(veh + VEH_ASSIGNED_LINE_PTR_OFF);
     BYTE* const savedTarget = *(BYTE* const*)(veh + VEH_TARGET_STOP_BLD_OFF);
     BYTE* const savedParent = *(BYTE* const*)(veh + VEH_PARENT_PTR_OFFSET);
@@ -2907,24 +3336,24 @@ static bool VerifyEmptyScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh, BY
         *(uintptr_t*)(veh + VEH_STOPS_LIST_OFFSET + 8u) = savedRecE;
         *(uintptr_t*)(veh + VEH_STOP_BLD_PTR_VEC_OFF) = savedBldB;
         *(uintptr_t*)(veh + VEH_STOP_BLD_PTR_VEC_OFF + 8u) = savedBldE;
-        *(uintptr_t*)(veh + 0x6A0u) = savedPathB;
-        *(uintptr_t*)(veh + 0x6A8u) = savedPathE;
+        *(uintptr_t*)(veh + kVehTaskNodesBeginOffset) = savedPathB;
+        *(uintptr_t*)(veh + kVehTaskNodesEndOffset) = savedPathE;
+        *(uintptr_t*)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) = savedWpB;
+        *(uintptr_t*)(veh + VEH_WAYPOINTS_END_OFFSET) = savedWpE;
         *(BYTE**)(veh + VEH_ASSIGNED_LINE_PTR_OFF) = savedLine;
         *(BYTE**)(veh + VEH_TARGET_STOP_BLD_OFF) = savedTarget;
         *(BYTE**)(veh + VEH_PARENT_PTR_OFFSET) = savedParent;
         *(int*)(veh + VEH_SCHED_IDX_OFFSET) = savedSched;
     };
 
-    float driftSq = 0.0f;
-    float postDriftSq = 0.0f;
-
-    // Empty stop vectors: standalone -1 <-> 0 and child mechanism -1 <-> 0 must heal.
     *(BYTE**)(veh + VEH_STOPS_LIST_OFFSET) = nullptr;
     *(BYTE**)(veh + VEH_STOPS_LIST_OFFSET + 8) = nullptr;
     *(BYTE**)(veh + VEH_STOP_BLD_PTR_VEC_OFF) = nullptr;
     *(BYTE**)(veh + VEH_STOP_BLD_PTR_VEC_OFF + 8) = nullptr;
-    *(BYTE**)(veh + 0x6A0u) = nullptr;
-    *(BYTE**)(veh + 0x6A8u) = nullptr;
+    *(BYTE**)(veh + kVehTaskNodesBeginOffset) = nullptr;
+    *(BYTE**)(veh + kVehTaskNodesEndOffset) = nullptr;
+    *(BYTE**)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) = nullptr;
+    *(BYTE**)(veh + VEH_WAYPOINTS_END_OFFSET) = nullptr;
     *(BYTE**)(veh + VEH_ASSIGNED_LINE_PTR_OFF) = nullptr;
     *(BYTE**)(veh + VEH_TARGET_STOP_BLD_OFF) = nullptr;
 
@@ -2936,50 +3365,119 @@ static bool VerifyEmptyScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh, BY
     emptyEntry.pos[1] = 10.0f;
     emptyEntry.pos[2] = 200.0f;
 
-    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = -1;
-    emptyEntry.scheduleIdx = 0;
-    SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) { restoreVeh(); return false; }
+    struct EmptyCase {
+        int localS;
+        int hostS;
+        bool taskNonEmpty;
+        bool wpNonEmpty;
+        bool isChild;
+        int expectedS;
+    };
+    const EmptyCase cases[] = {
+        { -1, 0, false, false, false, 0 }, // standalone -1 -> 0
+        { 0, -1, false, false, false, -1 }, // standalone 0 -> -1
+        { 0,  2, false, false, false, 2 }, // Bug V1: office/task 0 -> 2
+        { 2,  1, false, false, false, 1 }, // Bug V1: office/task 2 -> 1
+        { 1,  0, false, true,  false, 0 }, // Bug V1: off-road Woodcutting (+0x6A0 empty, +0x738 active) 1 -> 0
+        { 2, -1, false, true,  false, 2 }, // off-road active +0x738 refuses transition to -1
+        { 0,  2, true,  false, false, 0 }, // active +0x6A0 task vector refuses overwrite
+        { 3,  0, false, false, false, 3 }, // out-of-range localSched == 3 refused
+        { 0,  3, false, false, false, 0 }, // out-of-range hostSched == 3 refused
+        { -1, 0, false, false, true,  0 }, // child mechanism -1 -> 0
+        { 0, -1, false, false, true, -1 }, // child mechanism 0 -> -1
+        { 2,  0, false, false, true,  2 }, // child mechanism localSched == 2 preserved
+    };
+    for (const EmptyCase& tc : cases) {
+        float driftSq = 0.0f, postDriftSq = 0.0f;
+        *(BYTE**)(veh + kVehTaskNodesBeginOffset) = tc.taskNonEmpty ? dummyPathBuf : nullptr;
+        *(BYTE**)(veh + kVehTaskNodesEndOffset) = tc.taskNonEmpty ? (dummyPathBuf + 16u) : nullptr;
+        *(BYTE**)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) = tc.wpNonEmpty ? (dummyPathBuf + 32u) : nullptr;
+        *(BYTE**)(veh + VEH_WAYPOINTS_END_OFFSET) = tc.wpNonEmpty ? (dummyPathBuf + 64u) : nullptr;
+        *(BYTE**)(veh + VEH_PARENT_PTR_OFFSET) = tc.isChild ? linkVeh : nullptr;
+        *(int*)(veh + VEH_SCHED_IDX_OFFSET) = tc.localS;
+        emptyEntry.scheduleIdx = tc.hostS;
+        SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
+        if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != tc.expectedS) {
+            restoreVeh();
+            return false;
+        }
+    }
 
+    // Assigned line or active target stop must still block empty-schedule heal.
+    float driftSq = 0.0f, postDriftSq = 0.0f;
+    *(BYTE**)(veh + VEH_PARENT_PTR_OFFSET) = nullptr;
+    *(BYTE**)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) = nullptr;
+    *(BYTE**)(veh + VEH_WAYPOINTS_END_OFFSET) = nullptr;
     *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 0;
-    emptyEntry.scheduleIdx = -1;
-    SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != -1) { restoreVeh(); return false; }
-
-    // Negative guards: localSched == 2, assigned line, or active target stop must NOT be overwritten.
-    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 2;
-    emptyEntry.scheduleIdx = 0;
-    SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 2) { restoreVeh(); return false; }
-
-    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = -1;
+    emptyEntry.scheduleIdx = 1;
     *(BYTE**)(veh + VEH_ASSIGNED_LINE_PTR_OFF) = linkVeh;
     SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
     *(BYTE**)(veh + VEH_ASSIGNED_LINE_PTR_OFF) = nullptr;
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != -1) { restoreVeh(); return false; }
+    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) { restoreVeh(); return false; }
 
     *(BYTE**)(veh + VEH_TARGET_STOP_BLD_OFF) = linkVeh;
     SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
-    *(BYTE**)(veh + VEH_TARGET_STOP_BLD_OFF) = nullptr;
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != -1) { restoreVeh(); return false; }
-
-    // Child mechanism: -1 <-> 0 heals, while localSched == 2 is preserved.
-    *(BYTE**)(veh + VEH_PARENT_PTR_OFFSET) = linkVeh;
-    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = -1;
-    emptyEntry.scheduleIdx = 0;
-    SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) { restoreVeh(); return false; }
-
-    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 0;
-    emptyEntry.scheduleIdx = -1;
-    SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
-    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != -1) { restoreVeh(); return false; }
-
-    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 2;
-    emptyEntry.scheduleIdx = 0;
-    SyncSingleVehicleEntry(mockWorld, veh, emptyEntry, driftSq, postDriftSq);
-    const bool ok = (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) == 2);
+    const bool ok = (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) == 0);
     restoreVeh();
+    return ok;
+}
+
+static bool VerifyDockedMismatchStreakAtomicCargoCase(const BYTE* mockWorld, BYTE* veh,
+                                                      BYTE* parkedBld, BYTE* cargoSlot,
+                                                      unsigned fuelHash)
+{
+    const unsigned long long savedStep = Determinism_StepCount();
+    BYTE* const savedCurBld = *(BYTE* const*)(veh + VEH_CUR_BLD_OFFSET);
+    const int savedSched = *(const int*)(veh + VEH_SCHED_IDX_OFFSET);
+
+    *(int*)parkedBld = 5;
+    *(float*)(parkedBld + OBJ_POS_OFFSET) = 150.0f;
+    *(float*)(parkedBld + OBJ_POS_OFFSET + 8) = 250.0f;
+    *(BYTE**)(veh + VEH_CUR_BLD_OFFSET) = parkedBld;
+    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 2;
+    *(float*)(cargoSlot + CARGO_AMOUNT_OFFSET) = 9.8f; // 0.3t (< 2.0f) above Host 9.5f
+
+    VehicleSoftSyncEntry parkedEntry = {};
+    parkedEntry.place = 0;
+    parkedEntry.vehicleId = 77u;
+    parkedEntry.currentBldId = 5;
+    parkedEntry.currentBldPosX = 150.0f;
+    parkedEntry.currentBldPosZ = 250.0f;
+    parkedEntry.scheduleIdx = 2;
+    parkedEntry.pos[0] = 150.0f;
+    parkedEntry.pos[1] = 10.0f;
+    parkedEntry.pos[2] = 250.0f;
+    parkedEntry.cargoCount = 1u;
+    parkedEntry.cargoResHash[0] = fuelHash;
+    parkedEntry.cargoAmount[0] = 9.5f;
+
+    BYTE* syncedList[1] = { parkedBld };
+    float driftSq = 0.0f, postDriftSq = 0.0f;
+    UpdateDockedMismatchStreakTicks(77u, false);
+
+    // Step 100 (0 ticks elapsed <= 90): sub-2.0t difference is deferred even with co-synced building.
+    Determinism_SetStepCountForTest(100ULL);
+    SyncSingleVehicleEntry(mockWorld, veh, parkedEntry, driftSq, postDriftSq, syncedList, 1u);
+    bool ok = fabsf(*(const float*)(cargoSlot + CARGO_AMOUNT_OFFSET) - 9.8f) <= 1e-4f;
+
+    // Step 195 (95 ticks > 90) WITHOUT co-synced building: still deferred to prevent cargo duplication!
+    if (ok) {
+        Determinism_SetStepCountForTest(195ULL);
+        SyncSingleVehicleEntry(mockWorld, veh, parkedEntry, driftSq, postDriftSq, nullptr, 0u);
+        ok = fabsf(*(const float*)(cargoSlot + CARGO_AMOUNT_OFFSET) - 9.8f) <= 1e-4f;
+    }
+
+    // Step 196 (96 ticks > 90) WITH co-synced building: heals atomically to 9.5f and clears streak!
+    if (ok) {
+        Determinism_SetStepCountForTest(196ULL);
+        SyncSingleVehicleEntry(mockWorld, veh, parkedEntry, driftSq, postDriftSq, syncedList, 1u);
+        ok = fabsf(*(const float*)(cargoSlot + CARGO_AMOUNT_OFFSET) - 9.5f) <= 1e-4f &&
+             PeekDockedMismatchStreakTicks(77u) == 0ULL;
+    }
+
+    *(BYTE**)(veh + VEH_CUR_BLD_OFFSET) = savedCurBld;
+    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = savedSched;
+    Determinism_SetStepCountForTest(savedStep);
     return ok;
 }
 
@@ -3025,15 +3523,17 @@ bool VehicleSoftSync_TestScheduleIdxHeal()
     *(BYTE***)(veh + VEH_STOP_BLD_PTR_VEC_OFF) = stopBldVec;
     *(BYTE***)(veh + VEH_STOP_BLD_PTR_VEC_OFF + 8) = stopBldVec + 3;
 
-    // Populate stale active path / waypoint vectors & wrong local scheduleIdx = 0
+    // Populate stale active path / waypoint vectors, latched +0x5E8, non-zero +0x700 & wrong scheduleIdx = 0
     *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 0;
     *(BYTE**)(veh + VEH_TARGET_STOP_BLD_OFF) = bld0;
-    *(BYTE**)(veh + 0x6A0u) = dummyPathBuf.data();
-    *(BYTE**)(veh + 0x6A8u) = dummyPathBuf.data() + 32u;
+    *(BYTE**)(veh + kVehPrevStopBldOffset) = bld0;
+    *(BYTE**)(veh + kVehTaskNodesBeginOffset) = dummyPathBuf.data();
+    *(BYTE**)(veh + kVehTaskNodesEndOffset) = dummyPathBuf.data() + 32u;
     *(BYTE**)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) = dummyPathBuf.data() + 32u;
     *(BYTE**)(veh + VEH_WAYPOINTS_END_OFFSET) = dummyPathBuf.data() + 64u;
-    *(BYTE**)(veh + 0x7B8u) = dummyPathBuf.data() + 64u;
-    *(BYTE**)(veh + 0x7C0u) = dummyPathBuf.data() + 96u;
+    *(BYTE**)(veh + kVehOccNodesBeginOffset) = dummyPathBuf.data() + 64u;
+    *(BYTE**)(veh + kVehOccNodesEndOffset) = dummyPathBuf.data() + 96u;
+    *(int32_t*)(veh + kVehPathNodeIdxOffset) = 7;
     *(int32_t*)(veh + VEH_WAYPOINT_INDEX_OFFSET) = 4;
 
     *(const char**)cargoSlot.data() = resFuel;
@@ -3080,13 +3580,15 @@ bool VehicleSoftSync_TestScheduleIdxHeal()
     if (hasMockExe && g_mockClearPathCalls != 1) return false;
     if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 2) return false;
     if (*(const BYTE* const*)(veh + VEH_TARGET_STOP_BLD_OFF) != bld2) return false;
-    if (*(const uintptr_t*)(veh + 0x6A0u) != *(const uintptr_t*)(veh + 0x6A8u)) return false;
+    if (*(const BYTE* const*)(veh + kVehPrevStopBldOffset) != nullptr) return false;
+    if (*(const uintptr_t*)(veh + kVehTaskNodesBeginOffset) != *(const uintptr_t*)(veh + kVehTaskNodesEndOffset)) return false;
     if (*(const uintptr_t*)(veh + VEH_WAYPOINTS_BEGIN_OFFSET) != *(const uintptr_t*)(veh + VEH_WAYPOINTS_END_OFFSET)) return false;
-    if (*(const uintptr_t*)(veh + 0x7B8u) != *(const uintptr_t*)(veh + 0x7C0u)) return false;
+    if (*(const uintptr_t*)(veh + kVehOccNodesBeginOffset) != *(const uintptr_t*)(veh + kVehOccNodesEndOffset)) return false;
+    if (*(const int32_t*)(veh + kVehPathNodeIdxOffset) != 0) return false;
     if (*(const int32_t*)(veh + VEH_WAYPOINT_INDEX_OFFSET) != 0) return false;
     if (*(const uint8_t*)(veh + VEH_REVERSE_NEEDED_FLAG_OFFSET) != 1u) return false;
-    if (fabsf(*(const float*)(veh + 0x66Cu) - (-1.0f)) > 1e-4f) return false;
-    if (*(const uint8_t*)(veh + 0x668u) != 1u) return false;
+    if (fabsf(*(const float*)(veh + kVehRepathTimerOffset) - (-1.0f)) > 1e-4f) return false;
+    if (*(const uint8_t*)(veh + kVehRepathFlagOffset) != 1u) return false;
     if (fabsf(*(const float*)(cargoSlot.data() + CARGO_AMOUNT_OFFSET) - 9.5f) > 1e-4f) return false;
     if (fabsf(healedPos[0] - 180.0f) > 1e-3f) return false;
 
@@ -3095,8 +3597,16 @@ bool VehicleSoftSync_TestScheduleIdxHeal()
         return false;
     }
     if (!VerifyDuplicateStopAndNonRoadSchedHeal(mockWorld.data(), veh, hostEntry,
-                                                  bld0, bld1, bld2, dummyPathBuf.data())) {
+                                                bld0, bld1, bld2, dummyPathBuf.data())) {
         return false;
     }
-    return VerifyEmptyScheduleIdxHealCases(mockWorld.data(), veh, linkVeh);
+    if (!VerifyCorridorReleaseAndActivePathSnapCases(mockWorld.data(), veh, hostEntry,
+                                                     bld1, bld2, linkVeh, dummyPathBuf.data())) {
+        return false;
+    }
+    if (!VerifyEmptyScheduleIdxHealCases(mockWorld.data(), veh, linkVeh, dummyPathBuf.data())) {
+        return false;
+    }
+    return VerifyDockedMismatchStreakAtomicCargoCase(mockWorld.data(), veh, bld0,
+                                                     cargoSlot.data(), hostEntry.cargoResHash[0]);
 }
