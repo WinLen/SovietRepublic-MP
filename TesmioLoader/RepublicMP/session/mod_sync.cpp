@@ -521,12 +521,14 @@ static void SetOfflineWarningLocked(const char* msg)
     }
 }
 
-bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clientMask, bool sessionActive)
+static bool ApplyEngineDlcCommonMaskImpl(BYTE* exeBase,
+                                         const char* labelA, uint32_t maskA,
+                                         const char* labelB, uint32_t maskB,
+                                         uint32_t commonMask, bool shouldMask)
 {
     if (!exeBase) return false;
 
     LockMods();
-    const bool shouldMask = sessionActive && (hostMask != clientMask);
     if (!shouldMask) {
         if (g_sessionDlcMaskApplied && g_origDlcOwnedCaptured) {
             if (SafeMemcpyPod(exeBase + kEngineDlcOwnedFlagsRva, g_origDlcOwned, sizeof(g_origDlcOwned))) {
@@ -549,7 +551,6 @@ bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clie
         g_origDlcOwnedCaptured = true;
     }
 
-    const uint32_t commonMask = hostMask & clientMask;
     BYTE masked[kEngineDlcCount] = {};
     for (unsigned i = 0; i < kEngineDlcCount; ++i) {
         masked[i] = (g_origDlcOwned[i] != 0 && ((commonMask >> i) & 1u) != 0) ? 1u : 0u;
@@ -557,11 +558,11 @@ bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clie
     const bool wrote = SafeMemcpyPod(exeBase + kEngineDlcOwnedFlagsRva, masked, sizeof(masked));
     if (wrote) {
         if (!g_sessionDlcMaskApplied || g_lastAppliedDlcCommonMask != commonMask) {
-            Logf("republicmp  DLC_SYNC: masked engine owned-DLC flags for co-op (host=0x%04X client=0x%04X common=0x%04X -> [%u,%u,%u,%u,%u])",
-                 hostMask, clientMask, commonMask,
+            Logf("republicmp  DLC_SYNC: masked engine owned-DLC flags for co-op (%s=0x%04X %s=0x%04X common=0x%04X -> [%u,%u,%u,%u,%u])",
+                 labelA, maskA, labelB, maskB, commonMask,
                  masked[0], masked[1], masked[2], masked[3], masked[4]);
-            DiagLog_Printf("DLC", "Engine DLC ownership masked to common=0x%04X (orig=[%u,%u,%u,%u,%u] -> active=[%u,%u,%u,%u,%u])",
-                           commonMask,
+            DiagLog_Printf("DLC", "Engine DLC ownership masked to common=0x%04X (%s=0x%04X %s=0x%04X orig=[%u,%u,%u,%u,%u] -> active=[%u,%u,%u,%u,%u])",
+                           commonMask, labelA, maskA, labelB, maskB,
                            g_origDlcOwned[0], g_origDlcOwned[1], g_origDlcOwned[2], g_origDlcOwned[3], g_origDlcOwned[4],
                            masked[0], masked[1], masked[2], masked[3], masked[4]);
         }
@@ -572,9 +573,16 @@ bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clie
     return wrote;
 }
 
+bool ModSync_ApplySessionDlcMask(BYTE* exeBase, uint32_t hostMask, uint32_t clientMask, bool sessionActive)
+{
+    const bool shouldMask = sessionActive && (hostMask != clientMask);
+    return ApplyEngineDlcCommonMaskImpl(
+        exeBase, "host", hostMask, "client", clientMask, hostMask & clientMask, shouldMask);
+}
+
 void ModSync_RestoreSessionDlcMask(BYTE* exeBase)
 {
-    (void)ModSync_ApplySessionDlcMask(exeBase, 0, 0, false);
+    (void)ApplyEngineDlcCommonMaskImpl(exeBase, "host", 0u, "client", 0u, 0u, false);
 }
 
 bool ModSync_ApplyLockedCommonDlcMask(BYTE* exeBase, uint32_t localOwnedMask, uint32_t lockedCommonMask,
@@ -584,7 +592,10 @@ bool ModSync_ApplyLockedCommonDlcMask(BYTE* exeBase, uint32_t localOwnedMask, ui
         ModSync_RestoreSessionDlcMask(exeBase);
         return false;
     }
-    return ModSync_ApplySessionDlcMask(exeBase, lockedCommonMask, localOwnedMask | lockedCommonMask, true);
+    const uint32_t effectiveCommon = localOwnedMask & lockedCommonMask;
+    const bool shouldMask = ((localOwnedMask | lockedCommonMask) != lockedCommonMask);
+    return ApplyEngineDlcCommonMaskImpl(
+        exeBase, "local", localOwnedMask, "locked", lockedCommonMask, effectiveCommon, shouldMask);
 }
 
 uint32_t ModSync_ComputeLobbyCommonDlcMask(uint32_t hostMask, const uint32_t* readyPeerMasks,
@@ -739,8 +750,14 @@ static void SyncEngineDlcMaskFromSession()
     uint32_t hostMask = 0, clientMask = 0, commonMask = 0;
     SaveSync_GetDlcMasks(&hostMask, &clientMask, &commonMask);
     if (ModSync_IsSessionDlcMaskLocked()) {
+        const bool isHost = (st == SESSION_HOST_JOINING || st == SESSION_HOST_IN_GAME);
+        const uint32_t localMask = isHost ? hostMask : clientMask;
         const uint32_t lockedMask = ModSync_GetLockedCommonDlcMask();
-        (void)ModSync_ApplyLockedCommonDlcMask(g_exeBase, hostMask | clientMask, lockedMask, inPeerSession);
+        if (inPeerSession && hostMask != clientMask && ((localMask | lockedMask) == lockedMask)) {
+            (void)ModSync_ApplySessionDlcMask(g_exeBase, hostMask, clientMask, true);
+        } else {
+            (void)ModSync_ApplyLockedCommonDlcMask(g_exeBase, localMask, lockedMask, inPeerSession);
+        }
         return;
     }
     (void)ModSync_ApplySessionDlcMask(g_exeBase, hostMask, clientMask, inPeerSession);

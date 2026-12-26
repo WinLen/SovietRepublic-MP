@@ -3489,6 +3489,21 @@ static_assert(C3D_RVA_WAVE_READ_MMIO == 0x115020u &&
 #ifndef WORLD_WEATHER_WETNESS_OFFSET
 #define WORLD_WEATHER_WETNESS_OFFSET        0xEA8u    // float road wetness 0.25..1.0 (0x2B0716 -> WORLD+0xEA8)
 #endif
+#ifndef RVA_SET_SKY
+#define RVA_SET_SKY                         0x352C50u // void __fastcall(void* unused, int targetSky, int fromSky, float blend)
+#endif
+#ifndef C3D_ENGINE_ACTIVE_LIGHTING_OFF
+#define C3D_ENGINE_ACTIVE_LIGHTING_OFF      0x1C0u    // C3D_LIGHTING* active lighting on [ENGINE_RVA] (0x352C82)
+#endif
+#ifndef C3D_ENGINE_BLEND_FROM_SKY_OFF
+#define C3D_ENGINE_BLEND_FROM_SKY_OFF       0xF60u    // C3D_LIGHTING* blend-from sky preset on [ENGINE_RVA] (0x352E7F, 0x5F7C9C)
+#endif
+#ifndef C3D_ENGINE_BLEND_TO_SKY_OFF
+#define C3D_ENGINE_BLEND_TO_SKY_OFF         0xF68u    // C3D_LIGHTING* blend-to sky preset on [ENGINE_RVA] (0x352ED2)
+#endif
+#ifndef C3D_LIGHTING_INI_NAME_OFF
+#define C3D_LIGHTING_INI_NAME_OFF           0x1F0u    // char iniPath[...] on C3D_LIGHTING (0x352C89, 0x5F7CAC)
+#endif
 #ifndef WORLD_DAY_START_RESET_OFFSET
 #define WORLD_DAY_START_RESET_OFFSET        0x5C0u    // int32 render-owned day-start reset flag (0x352B49) - DO NOT HASH
 #endif
@@ -3534,6 +3549,11 @@ static_assert(WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET == 0xE44u &&
               WORLD_WEATHER_SKY_OFFSET == 0xEA0u &&
               WORLD_WEATHER_PRECIP_OFFSET == 0xEA4u &&
               WORLD_WEATHER_WETNESS_OFFSET == 0xEA8u &&
+              RVA_SET_SKY == 0x352C50u &&
+              C3D_ENGINE_ACTIVE_LIGHTING_OFF == 0x1C0u &&
+              C3D_ENGINE_BLEND_FROM_SKY_OFF == 0xF60u &&
+              C3D_ENGINE_BLEND_TO_SKY_OFF == 0xF68u &&
+              C3D_LIGHTING_INI_NAME_OFF == 0x1F0u &&
               WORLD_DAY_START_RESET_OFFSET == 0x5C0u &&
               SEG_SNOW_BEGIN_OFFSET == 0xE8u &&
               SEG_SNOW_END_OFFSET == 0xF0u &&
@@ -4053,8 +4073,11 @@ static_assert(RVA_ACH_CTRL_TICK_TIMERS == 0x053760u &&
 #ifndef CIT_VARIANT_ID_OFFSET
 #define CIT_VARIANT_ID_OFFSET           0x0Cu     // int32_t saved variant ID (CITIZEN::Load 0x87FA9E)
 #endif
+#ifndef CIT_POST_SHIFT_REST_TIMER_OFF
+#define CIT_POST_SHIFT_REST_TIMER_OFF   0x10u     // float mutable post-shift rest countdown timer (loaded 0x87FAA1, decremented 0x874D5E, rerolled 0x8750D4/0x8750EA) — NOT static identity!
+#endif
 #ifndef CIT_PERSONAL_RAND_OFFSET
-#define CIT_PERSONAL_RAND_OFFSET        0x10u     // uint32_t saved personal float/seed bits (CITIZEN::Load 0x87FAA1)
+#define CIT_PERSONAL_RAND_OFFSET        CIT_POST_SHIFT_REST_TIMER_OFF // legacy alias retained for binary contract anchor @0x87FAA1
 #endif
 #ifndef CIT_SHIFT_PROGRESS_OFFSET
 #define CIT_SHIFT_PROGRESS_OFFSET       0x90u     // float shift timer [0..60] checked by 0x878166 / 0x172C26
@@ -4073,7 +4096,8 @@ static_assert(RVA_CITIZEN_SET_3D_MODEL_ANIM == 0x864570u &&
               CIT_FIRST_NAME_ID_OFFSET == 0x04u &&
               CIT_SURNAME_ID_OFFSET == 0x08u &&
               CIT_VARIANT_ID_OFFSET == 0x0Cu &&
-              CIT_PERSONAL_RAND_OFFSET == 0x10u &&
+              CIT_POST_SHIFT_REST_TIMER_OFF == 0x10u &&
+              CIT_PERSONAL_RAND_OFFSET == CIT_POST_SHIFT_REST_TIMER_OFF &&
               CIT_SHIFT_PROGRESS_OFFSET == 0x90u &&
               CIT_WORK_SPEED_MUL_OFFSET == 0x670u &&
               CIT_FOREIGN_NATION_OFFSET == 0x748u,

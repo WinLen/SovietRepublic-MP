@@ -75,8 +75,9 @@ void SimPatches_ReleaseBuildingVisSimLock(void);
 
 // Post-LoadWorld deterministic world normalization before tick 1:
 // resets building (+0x115A/+0x115C) and vehicle (+0x1418/+0x141C) visibility
-// flags/distances to off-camera invariants (0 / 100000.0f) and recounts
-// world+0xC7C0 (Population) immediately after LoadWorld completes.
+// flags/distances to off-camera invariants (0 / 100000.0f), normalizes citizen
+// work-shift speed multipliers ([cit + 0x670]) across all loaded citizens, and
+// recounts world+0xC7C0 (Population) immediately after LoadWorld completes.
 void SimPatches_NormalizeWorldAfterLoad(unsigned char* exeBase = nullptr);
 size_t SimPatches_SanitizeZombieOpenWindows(unsigned char* exeBase = nullptr);
 
@@ -169,12 +170,20 @@ void SimPatches_SetFoliageAndForestOverridesForTest(
     bool (*forestAddFn)(void* forest, const float* pos, char* name));
 
 // Citizen visual mesh placement & work-shift speed determinism ([cit + 0x670]):
-// Computes [0.8f, 1.2f] shift speed multiplier solely from saved citizen identity (+0x04..+0x10, +0x748)
-// and sessionSeed, isolating visual 3D mesh/anim calls (0x864570/0x86F850/0x86FCB0) into PrivateRng
-// and normalizing [cit + 0x670] at both visual placement and GetCitizenWorkShiftSpeed (0x878090).
+// Computes [0.8f, 1.2f] shift speed multiplier strictly from immutable citizen identity
+// (+0x04, +0x08, +0x0C, +0x748) and sessionSeed (never mutable +0x10 post-shift rest timer),
+// isolating visual 3D mesh/anim calls (0x864570/0x86F850/0x86FCB0) into PrivateRng
+// and normalizing [cit + 0x670] on world load, visual placement, and GetCitizenWorkShiftSpeed (0x878090).
 float SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
     int32_t firstNameId, int32_t surnameId, int32_t variantId,
-    uint32_t personalRandBits, int32_t foreignNationId, uint64_t sessionSeed);
+    int32_t foreignNationId, uint64_t sessionSeed);
+inline float SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+    int32_t firstNameId, int32_t surnameId, int32_t variantId,
+    uint32_t /*deprecatedMutableRestTimerBits*/, int32_t foreignNationId, uint64_t sessionSeed)
+{
+    return SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+        firstNameId, surnameId, variantId, foreignNationId, sessionSeed);
+}
 bool SimPatches_ApplyDeterministicCitizenShiftSpeedMul(unsigned char* cit, uint64_t sessionSeed);
 void SimPatches_RunCitizenVisualPlacementForTest(
     unsigned char* cit, void (*mockVisualBody)(unsigned char* cit, void* ctx), void* ctx);

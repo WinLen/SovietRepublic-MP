@@ -305,7 +305,7 @@ static void HashNetworkMgrNodeRange(BYTE** nodeList, long long start, long long 
 {
     for (long long i = start; i < end; ++i) {
         BYTE* node = nodeList[i];
-        if (!node || !IsPointerLikeX64((uint64_t)(uintptr_t)node)) {
+        if (!IsCanonicalAlignedPtrX64(node, 4u)) {
             MixInt(h, -1);
             continue;
         }
@@ -319,9 +319,8 @@ static void HashNetworkMgrNodeRange(BYTE** nodeList, long long start, long long 
 static void HashNetworkMgrNodes(BYTE* mgr, long long outNodes, unsigned long long& h)
 {
     if (outNodes <= 0) return;
-    BYTE** nodeList = nullptr;
-    if (!SafeReadPod(mgr + NET_NODES_OFFSET, &nodeList) || !nodeList ||
-        !IsPointerLikeX64((uint64_t)(uintptr_t)nodeList)) {
+    BYTE** nodeList = *reinterpret_cast<BYTE***>(mgr + NET_NODES_OFFSET);
+    if (!IsCanonicalAlignedPtrX64(nodeList)) {
         return;
     }
     if (outNodes <= 8192) {
@@ -426,14 +425,23 @@ static void MixDeterministicWeather(const BYTE* w, unsigned long long& h)
     }
 }
 
-static void HashNetworks(BYTE* w, StateSummary* out)
+static void HashAllNetworkManagers(BYTE* w, unsigned long long& h)
 {
     long long nNodes = 0, nSegs = 0;
     int lastType = 0, lastDir = 0;
     for (const NetworkHashDesc& desc : kNetworkDescs) {
         BYTE* mgr = *(BYTE**)(w + desc.worldOff);
-        HashSingleNetworkMgr(mgr, out->hashNetworks, nNodes, nSegs, lastType, lastDir);
+        if (mgr != nullptr && !IsCanonicalAlignedPtrX64(mgr)) {
+            MixInt(h, -1);
+            continue;
+        }
+        HashSingleNetworkMgr(mgr, h, nNodes, nSegs, lastType, lastDir);
     }
+}
+
+static void HashNetworks(BYTE* w, StateSummary* out)
+{
+    HashAllNetworkManagers(w, out->hashNetworks);
     MixDeterministicWeather(w, out->hashNetworks);
 }
 
@@ -1673,26 +1681,117 @@ static void EmitNetworkKindBuckets(BYTE* mgr, const char* netName, bool isSeg, l
     }
 }
 
+struct DesyncWeatherSnapshot {
+    float temp;
+    float tempTarget;
+    float tempTimer;
+    float snowTimer;
+    float precip;
+    float wetness;
+    float wind;
+    float windTarget;
+    float windTimer;
+    int   snowing;
+    int   season;
+    int   sky;
+    unsigned long long weatherH;
+};
+
+static void ReadDesyncWeatherSnapshotSeh(const BYTE* w, DesyncWeatherSnapshot* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!IsCanonicalAlignedPtrX64(w, 1u)) return;
+    unsigned long long wh = 0xcbf29ce484222325ull;
+    DiagLog_BeginSafeSeh();
+    __try {
+        out->temp = *reinterpret_cast<const float*>(w + WORLD_WEATHER_TEMP_OFFSET);
+        out->tempTarget = *reinterpret_cast<const float*>(w + WORLD_WEATHER_TEMP_TARGET_OFFSET);
+        out->tempTimer = *reinterpret_cast<const float*>(w + WORLD_WEATHER_TEMP_TIMER_OFFSET);
+        out->snowing = *reinterpret_cast<const int*>(w + WORLD_WEATHER_SNOWING_OFFSET);
+        out->snowTimer = *reinterpret_cast<const float*>(w + WORLD_WEATHER_SNOW_TIMER_OFFSET);
+        out->season = *reinterpret_cast<const int*>(w + WORLD_WEATHER_SEASON_OFFSET);
+        out->sky = *reinterpret_cast<const int*>(w + WORLD_WEATHER_SKY_OFFSET);
+        out->precip = *reinterpret_cast<const float*>(w + WORLD_WEATHER_PRECIP_OFFSET);
+        out->wetness = *reinterpret_cast<const float*>(w + WORLD_WEATHER_WETNESS_OFFSET);
+        out->wind = *reinterpret_cast<const float*>(w + WORLD_WEATHER_WIND_OFFSET);
+        out->windTarget = *reinterpret_cast<const float*>(w + WORLD_WEATHER_WIND_TARGET_OFFSET);
+        out->windTimer = *reinterpret_cast<const float*>(w + WORLD_WEATHER_WIND_TIMER_OFFSET);
+        MixDeterministicWeather(w, wh);
+        out->weatherH = wh;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out->weatherH = 0ULL;
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static unsigned long long ComputeNetSegSubHashSeh(BYTE* w)
+{
+    if (!IsCanonicalAlignedPtrX64(w, 1u)) return 0ULL;
+    unsigned long long h = 0xcbf29ce484222325ull;
+    DiagLog_BeginSafeSeh();
+    __try {
+        HashAllNetworkManagers(w, h);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        h = 0ULL;
+    }
+    DiagLog_EndSafeSeh();
+    return h;
+}
+
+static void ReadEngineBlendSkyIniNameSeh(const BYTE* exeBase, char* outBuf, size_t outCap)
+{
+    if (!outBuf || outCap == 0u) return;
+    strncpy_s(outBuf, outCap, "<none>", _TRUNCATE);
+    if (!IsCanonicalAlignedPtrX64(exeBase, 1u)) return;
+    char localBuf[64] = {};
+    bool haveStr = false;
+    bool hasSkyPtr = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const BYTE* engine = *reinterpret_cast<const BYTE* const*>(exeBase + ENGINE_RVA);
+        if (IsCanonicalAlignedPtrX64(engine)) {
+            const BYTE* skyLight = *reinterpret_cast<const BYTE* const*>(
+                engine + C3D_ENGINE_BLEND_FROM_SKY_OFF);
+            if (IsCanonicalAlignedPtrX64(skyLight)) {
+                hasSkyPtr = true;
+                const char* iniStr = reinterpret_cast<const char*>(
+                    skyLight + C3D_LIGHTING_INI_NAME_OFF);
+                size_t len = 0u;
+                while (len + 1u < sizeof(localBuf)) {
+                    const unsigned char ch = static_cast<unsigned char>(iniStr[len]);
+                    if (ch == 0u) break;
+                    if (ch < 0x20u || ch >= 0x7Fu) {
+                        len = 0u;
+                        break;
+                    }
+                    localBuf[len++] = static_cast<char>(ch);
+                }
+                localBuf[len] = '\0';
+                haveStr = (len > 0u);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        haveStr = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (haveStr) {
+        strncpy_s(outBuf, outCap, localBuf, _TRUNCATE);
+    } else if (hasSkyPtr) {
+        strncpy_s(outBuf, outCap, "<empty>", _TRUNCATE);
+    }
+}
+
 static void LogDesyncWeather(BYTE* w, unsigned long long tick)
 {
-    float temp = 0.0f, tempTarget = 0.0f, tempTimer = 0.0f;
-    float snowTimer = 0.0f, precip = 0.0f, wetness = 0.0f;
-    float wind = 0.0f, windTarget = 0.0f, windTimer = 0.0f;
-    int snowing = 0, season = 0, sky = 0;
-    (void)SafeReadPod(w + WORLD_WEATHER_TEMP_OFFSET, &temp);
-    (void)SafeReadPod(w + WORLD_WEATHER_TEMP_TARGET_OFFSET, &tempTarget);
-    (void)SafeReadPod(w + WORLD_WEATHER_TEMP_TIMER_OFFSET, &tempTimer);
-    (void)SafeReadPod(w + WORLD_WEATHER_SNOWING_OFFSET, &snowing);
-    (void)SafeReadPod(w + WORLD_WEATHER_SNOW_TIMER_OFFSET, &snowTimer);
-    (void)SafeReadPod(w + WORLD_WEATHER_SEASON_OFFSET, &season);
-    (void)SafeReadPod(w + WORLD_WEATHER_SKY_OFFSET, &sky);
-    (void)SafeReadPod(w + WORLD_WEATHER_PRECIP_OFFSET, &precip);
-    (void)SafeReadPod(w + WORLD_WEATHER_WETNESS_OFFSET, &wetness);
-    (void)SafeReadPod(w + WORLD_WEATHER_WIND_OFFSET, &wind);
-    (void)SafeReadPod(w + WORLD_WEATHER_WIND_TARGET_OFFSET, &windTarget);
-    (void)SafeReadPod(w + WORLD_WEATHER_WIND_TIMER_OFFSET, &windTimer);
-    Logf("republicmp  DESYNC_DUMP[weather] t=%llu temp=%.2f target=%.2f tempT=%.2f snow=%d snowT=%.2f season=%d sky=%d precip=%.4f wet=%.3f wind=(%.2f,%.2f,%.2f)",
-         tick, temp, tempTarget, tempTimer, snowing, snowTimer, season, sky, precip, wetness, wind, windTarget, windTimer);
+    DesyncWeatherSnapshot snap = {};
+    ReadDesyncWeatherSnapshotSeh(w, &snap);
+    const unsigned long long netSegH = ComputeNetSegSubHashSeh(w);
+    char skyIni[64] = {};
+    ReadEngineBlendSkyIniNameSeh(g_exeBase, skyIni, sizeof(skyIni));
+    Logf("republicmp  DESYNC_DUMP[weather] t=%llu temp=%.2f target=%.2f tempT=%.2f snow=%d snowT=%.2f season=%d sky=%d precip=%.4f wet=%.3f wind=(%.2f,%.2f,%.2f) weatherH=%016llX netSegH=%016llX skyIni=%s",
+         tick, snap.temp, snap.tempTarget, snap.tempTimer, snap.snowing, snap.snowTimer, snap.season,
+         snap.sky, snap.precip, snap.wetness, snap.wind, snap.windTarget, snap.windTimer,
+         snap.weatherH, netSegH, skyIni);
 }
 
 struct RoadSegSnowInfo {

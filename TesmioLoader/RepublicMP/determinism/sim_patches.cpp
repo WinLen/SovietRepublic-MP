@@ -82,6 +82,9 @@ static const DetPatch kPatches[] = {
     { 0x165195, 2, { 0x74, 0x6f }, { 0xeb, 0x6f }, "car building: Ctrl+I list cleanup" },
     { 0x1d63fb, 2, { 0x74, 0x21 }, { 0xeb, 0x21 }, "depot: E+L+C slot word" },
     { 0x32b3bb, 2, { 0x74, 0x41 }, { 0xeb, 0x41 }, "Early: K (the agents' debug branch)" },
+    // 0x8742F3 sits right after camera-independent indoor ([rbx+0x2C]!=0 -> 0x874341) and post-shift rest
+    // ([rbx+0x10]>0.0f -> 0x874341) checks, bypassing all +0x38/+0x40/+0x598 camera-visibility gates while
+    // keeping ~85% indoor/resting citizens on the deterministic 3*dt staggered lists (0x9E0400 zeroed on load).
     { 0x8742f3, 7, { 0x48, 0x8b, 0x53, 0x38, 0x48, 0x85, 0xd2 }, { 0xe9, 0xe2, 0x00, 0x00, 0x00, NOP2 }, "agents: every one on the every-frame list" },
     { 0x12411, 2, { 0x74, 0x5a }, { 0xeb, 0x5a }, "render: debug calendar keys" },
     { 0x1b1e03, 2, { 0x74, 0x13 }, { 0xeb, 0x13 }, "building consume: LCtrl+Numpad5 debug 5x" },
@@ -1072,12 +1075,15 @@ size_t SimPatches_SanitizeZombieOpenWindows(unsigned char* exeBase)
     return closed;
 }
 
+static void NormalizeAllCitizenShiftSpeedOnBase(BYTE* base);
+
 void SimPatches_NormalizeWorldAfterLoad(unsigned char* exeBase)
 {
     BYTE* base = exeBase ? exeBase : g_exeBase;
     if (!base) return;
     NormalizeAllBuildingVisibilityOnBase(base, base == g_exeBase);
     NormalizeAllVehicleVisibilityOnBase(base);
+    NormalizeAllCitizenShiftSpeedOnBase(base);
     SafeRecountPopulationOnBase(base);
     (void)SimPatches_SanitizeZombieOpenWindows(base);
 }
@@ -3379,21 +3385,35 @@ static inline uint64_t CitizenShiftSplitMix64(uint64_t x)
 
 float SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
     int32_t firstNameId, int32_t surnameId, int32_t variantId,
-    uint32_t personalRandBits, int32_t foreignNationId, uint64_t sessionSeed)
+    int32_t foreignNationId, uint64_t sessionSeed)
 {
     const uint64_t packedIds = static_cast<uint64_t>(static_cast<uint32_t>(firstNameId)) |
                                (static_cast<uint64_t>(static_cast<uint32_t>(surnameId)) << 32);
     const uint64_t packedVar = static_cast<uint64_t>(static_cast<uint32_t>(variantId)) |
-                               (static_cast<uint64_t>(personalRandBits) << 32);
+                               (static_cast<uint64_t>(static_cast<uint32_t>(foreignNationId)) << 32);
     uint64_t h = CitizenShiftSplitMix64(sessionSeed ^ 0x517CC1B727220A95ULL);
     h = CitizenShiftSplitMix64(h ^ packedIds);
     h = CitizenShiftSplitMix64(h ^ packedVar);
-    h = CitizenShiftSplitMix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(foreignNationId)));
     const uint32_t frac24 = static_cast<uint32_t>(h >> 40);
     float mul = 0.8f + (static_cast<float>(frac24) * (0.4f / 16777216.0f));
     if (!(mul >= 0.8f)) mul = 0.8f;
     if (mul > 1.2f) mul = 1.2f;
     return mul;
+}
+
+static void ApplyCitizenShiftSpeedMulRaw(BYTE* cit, uint64_t sessionSeed)
+{
+    int32_t firstId = 0;
+    int32_t surnameId = 0;
+    int32_t variantId = 0;
+    int32_t foreignId = 0;
+    memcpy(&firstId, cit + CIT_FIRST_NAME_ID_OFFSET, sizeof(firstId));
+    memcpy(&surnameId, cit + CIT_SURNAME_ID_OFFSET, sizeof(surnameId));
+    memcpy(&variantId, cit + CIT_VARIANT_ID_OFFSET, sizeof(variantId));
+    memcpy(&foreignId, cit + CIT_FOREIGN_NATION_OFFSET, sizeof(foreignId));
+    const float mul = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
+        firstId, surnameId, variantId, foreignId, sessionSeed);
+    memcpy(cit + CIT_WORK_SPEED_MUL_OFFSET, &mul, sizeof(mul));
 }
 
 bool SimPatches_ApplyDeterministicCitizenShiftSpeedMul(unsigned char* cit, uint64_t sessionSeed)
@@ -3402,25 +3422,35 @@ bool SimPatches_ApplyDeterministicCitizenShiftSpeedMul(unsigned char* cit, uint6
     bool ok = false;
     DiagLog_BeginSafeSeh();
     __try {
-        int32_t firstId = 0;
-        int32_t surnameId = 0;
-        int32_t variantId = 0;
-        uint32_t personalRandBits = 0u;
-        int32_t foreignId = 0;
-        memcpy(&firstId, cit + CIT_FIRST_NAME_ID_OFFSET, sizeof(firstId));
-        memcpy(&surnameId, cit + CIT_SURNAME_ID_OFFSET, sizeof(surnameId));
-        memcpy(&variantId, cit + CIT_VARIANT_ID_OFFSET, sizeof(variantId));
-        memcpy(&personalRandBits, cit + CIT_PERSONAL_RAND_OFFSET, sizeof(personalRandBits));
-        memcpy(&foreignId, cit + CIT_FOREIGN_NATION_OFFSET, sizeof(foreignId));
-        const float mul = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
-            firstId, surnameId, variantId, personalRandBits, foreignId, sessionSeed);
-        memcpy(cit + CIT_WORK_SPEED_MUL_OFFSET, &mul, sizeof(mul));
+        ApplyCitizenShiftSpeedMulRaw(cit, sessionSeed);
         ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
     DiagLog_EndSafeSeh();
     return ok;
+}
+
+static void NormalizeAllCitizenShiftSpeedOnBase(BYTE* base)
+{
+    uintptr_t vecBegin = 0;
+    size_t count = 0;
+    if (!base || !SafeReadPtrVecBounds(base + WORLD_RVA + WORLD_CITIZENS_OFFSET, &vecBegin, &count, 500000u)) {
+        return;
+    }
+    const uint64_t seed = Determinism_GetSeed();
+    BYTE** begin = reinterpret_cast<BYTE**>(vecBegin);
+    BYTE** end = begin + count;
+    DiagLog_BeginSafeSeh();
+    __try {
+        for (BYTE** it = begin; it < end; ++it) {
+            BYTE* cit = *it;
+            if (!IsCanonicalAlignedPtrX64(cit)) continue;
+            ApplyCitizenShiftSpeedMulRaw(cit, seed);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
 }
 
 template <typename Fn>

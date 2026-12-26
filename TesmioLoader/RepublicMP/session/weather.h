@@ -55,9 +55,12 @@ void Weather_OnRemote(const WeatherWire& w);
 // Clears cached P2P weather state on session transition/end.
 void Weather_ClearSessionState();
 
-// Resets non-saved weather carry-over fields after LoadWorld and before
-// DetWeather(world, 1) / DetRoadWeather(world, 1) initialize deterministic weather.
+// Resets non-saved weather carry-over fields (and C3D_ENGINE+0xF60 sky preset via SetSky)
+// after LoadWorld and before DetWeather(world, 1) / DetRoadWeather(world, 1) step tick 1.
 void Weather_ResetForDeterministicLoad(unsigned char* exeBase);
+
+typedef void (*Weather_SetSkyTestOverrideFn)(void* world, int targetSky, int fromSky, float blend);
+void Weather_SetSetSkyOverrideForTest(Weather_SetSkyTestOverrideFn fn);
 
 // Unit-test helpers for lockstep weather muting.
 void Weather_RunStepForTest();

@@ -9,8 +9,23 @@
 #include <math.h>
 #include <mutex>
 
-#define SET_SKY_RVA 0x352C50         // FUN_140334020(_, type, -1, blend)
-#define SKY_BLEND 0.001f             // DAT_140909afc, the blend FUN_140333bd0 uses
+#define SET_SKY_RVA RVA_SET_SKY      // SetSky(unusedWorld, targetSky, fromSky, blend) @ 0x352C50
+#define SKY_BLEND 0.001f             // DAT_140951068, runtime sky switch blend timer
+static constexpr float kDeterministicLoadSkyBlend = 14.999f; // DAT_140951EB0, DetWeather(init=1) blend timer
+
+// 0x140352C50: push rbp; lea rbp,[rsp-140h]; sub rsp,240h
+static const unsigned char kSetSkyPrologue[17] = {
+    0x40, 0x55,
+    0x48, 0x8D, 0xAC, 0x24, 0xC0, 0xFE, 0xFF, 0xFF,
+    0x48, 0x81, 0xEC, 0x40, 0x02, 0x00, 0x00
+};
+
+static Weather_SetSkyTestOverrideFn g_testSetSkyOverride = nullptr;
+
+void Weather_SetSetSkyOverrideForTest(Weather_SetSkyTestOverrideFn fn)
+{
+    g_testSetSkyOverride = fn;
+}
 
 void Weather_Bind(const TsmHost* host)
 {
@@ -158,6 +173,57 @@ void Weather_ClearSessionState()
     g_skyBackoffUntil = 0;
 }
 
+static bool CanInvokeNativeSetSky(const unsigned char* base)
+{
+    if (!base || base != g_exeBase) return false;
+    if (!SafeOriginalBytesMatch(g_exeBase + SET_SKY_RVA, kSetSkyPrologue, sizeof(kSetSkyPrologue))) {
+        return false;
+    }
+    uintptr_t engine = 0;
+    if (!SafeReadPod(base + ENGINE_RVA, &engine) || !IsPointerLikeX64(engine)) return false;
+    uintptr_t activeLight = 0;
+    uintptr_t terrain = 0;
+    if (!SafeReadPod(reinterpret_cast<const void*>(engine + C3D_ENGINE_ACTIVE_LIGHTING_OFF), &activeLight) ||
+        !IsPointerLikeX64(activeLight) ||
+        !SafeReadPod(reinterpret_cast<const void*>(engine + ENGINE_TERRAIN_OFFSET), &terrain) ||
+        !IsPointerLikeX64(terrain)) {
+        return false;
+    }
+    uint8_t iniProbe = 0u;
+    int32_t biomeProbe = 0;
+    return SafeReadPod(reinterpret_cast<const void*>(activeLight + C3D_LIGHTING_INI_NAME_OFF), &iniProbe) &&
+           SafeReadPod(reinterpret_cast<const void*>(terrain + C3D_TERRAIN_BIOME_INDEX_OFFSET), &biomeProbe);
+}
+
+static bool InvokeSetSkySeh(unsigned char* base, __int64 world, int targetSky, int fromSky, float blend)
+{
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        reinterpret_cast<SetSkyFn>(base + SET_SKY_RVA)(world, targetSky, fromSky, blend);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void ResetEngineSkyForDeterministicLoad(unsigned char* base, unsigned char* world)
+{
+    if (g_testSetSkyOverride != nullptr) {
+        g_testSetSkyOverride(world, 0, 0, kDeterministicLoadSkyBlend);
+        return;
+    }
+    if (!CanInvokeNativeSetSky(base)) return;
+    // Pass targetSky=0 AND fromSky=0 (r8d=0) so SetSky (0x352CAF..0x352EFE) populates BOTH
+    // [C3D_ENGINE+0xF60] (checked by DetRoadWeather 0x5F7C95..0x5F7CC1 against overcast1.ini)
+    // and [C3D_ENGINE+0xF68] with the biome's clear-sky day1*.ini preset rather than copying
+    // stale pre-load [C3D_ENGINE+0x1C0]+0x1F0 when fromSky == -1.
+    Determinism_PrivateScope privateRng;
+    (void)InvokeSetSkySeh(base, reinterpret_cast<__int64>(world), 0, 0, kDeterministicLoadSkyBlend);
+}
+
 void Weather_ResetForDeterministicLoad(unsigned char* exeBase)
 {
     Weather_ClearSessionState();
@@ -193,6 +259,7 @@ void Weather_ResetForDeterministicLoad(unsigned char* exeBase)
     for (const IntInit& item : kIntResets) {
         (void)SafeWritePod(world + item.off, item.val);
     }
+    ResetEngineSkyForDeterministicLoad(base, world);
 }
 
 static void OnStep()
