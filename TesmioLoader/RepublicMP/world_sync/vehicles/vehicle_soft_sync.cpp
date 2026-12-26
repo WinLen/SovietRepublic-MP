@@ -3331,6 +3331,21 @@ static bool VerifyDuplicateStopAndNonRoadSchedHeal(const BYTE* mockWorld, BYTE* 
                                                    BYTE* stopBld0, BYTE* stopBld1, BYTE* stopBld2,
                                                    BYTE* dummyPathBuf)
 {
+    struct ScopedStopBldVecRestore {
+        BYTE* v;
+        uintptr_t savedB;
+        uintptr_t savedE;
+        explicit ScopedStopBldVecRestore(BYTE* vehPtr)
+            : v(vehPtr),
+              savedB(*(const uintptr_t*)(vehPtr + VEH_STOP_BLD_PTR_VEC_OFF)),
+              savedE(*(const uintptr_t*)(vehPtr + VEH_STOP_BLD_PTR_VEC_OFF + 8u)) {}
+        ~ScopedStopBldVecRestore()
+        {
+            *(uintptr_t*)(v + VEH_STOP_BLD_PTR_VEC_OFF) = savedB;
+            *(uintptr_t*)(v + VEH_STOP_BLD_PTR_VEC_OFF + 8u) = savedE;
+        }
+    } restoreStopBlds(veh);
+
     float driftSq = 0.0f;
     float postDriftSq = 0.0f;
 
@@ -3445,7 +3460,7 @@ static bool VerifyCorridorReleaseAndActivePathSnapCases(const BYTE* mockWorld, B
         void* initialBldOwner;
         void* expectedBldOwner;
     };
-    BYTE selfToken = 0;
+    alignas(8) uint64_t selfToken = 0u;
     const CorridorCase corridorCases[3] = {
         { nullptr, veh, nullptr },         // owned directly by v
         { &selfToken, &selfToken, nullptr }, // owned by *(v + 0x390) self-ref token
