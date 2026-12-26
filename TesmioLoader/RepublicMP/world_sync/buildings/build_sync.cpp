@@ -5,6 +5,7 @@
 #include "../local_builds.h" // g_origUniversal, LocalBuilds_Begin/EndBuildingPlacement
 #include "../terrain/terrain_sync.h"            // TerrainSync_Begin/EndForeignReplay, fence
 #include "demolish_hook.h" // DemolishHook_CallOriginal
+#include "placement_collision.h"
 #include "../../session/game_speed.h"    // GameSpeed_OnRemote
 #include "../../session/save_sync.h"               // SaveSync_OnResyncAnnounced
 #include "../../session/mod_sync.h"                // ModSync_CheckBuildingTypeAllowed
@@ -921,6 +922,7 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
     *yaw = msg.cursorRot;
     *mirror = msg.mirrored ? 1 : 0;
     *mirrorEff = msg.mirrored ? 1 : 0;
+    *(int*)(thisPtr + WORLD_PRESET_CURVE_MODE_OFFSET) = -1;
     *(long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET) = 0;
     *(unsigned char*)(thisPtr + SNAP_MODE_A_OFFSET) = 0;
     *(unsigned char*)(thisPtr + SNAP_MODE_B_OFFSET) = 0;
@@ -990,7 +992,7 @@ void BuildSync_TestPlacementReplayContextNormalizeEx(uintptr_t exeBase, __int64 
 {
     PlacementReplayContext ctx = {};
     BeginPlacementReplayContext(exeBase, thisPtr, msg, typeName ? typeName : "", true, true, &ctx);
-    if (outDuringCampaign) *outDuringCampaign = *(const int*)(exeBase + PRESET_CURVE_MODE_RVA);
+    if (outDuringCampaign) *outDuringCampaign = *(const int*)(thisPtr + WORLD_PRESET_CURVE_MODE_OFFSET);
     if (outDuringMirrorEff) *outDuringMirrorEff = *(const unsigned char*)(thisPtr + MIRROR_EFFECTIVE_OFFSET);
     if (outDuringSnapTarget) *outDuringSnapTarget = *(const long long*)(thisPtr + SNAP_TARGET_PTR_OFFSET);
     if (outDuringHoverBld) *outDuringHoverBld = *(const __int64*)(exeBase + HOVER_PORT_BUILDING_RVA);
@@ -1011,6 +1013,60 @@ void BuildSync_TestPlacementReplayContextNormalize(uintptr_t exeBase, __int64 th
                                                     nullptr, nullptr, nullptr, nullptr);
 }
 
+static const char* FormatCollisionHitManagerName(const PlacementCollisionHitDiag& hit)
+{
+    if (hit.managerOffset == SECOND_RAIL_NETWORK_OFFSET) return "SECOND_RAIL";
+    if (hit.managerOffset == WORLD_AIRTAXI_MGR_OFFSET || hit.category == -2) return "AIRTAXI";
+    if (hit.category >= 0 && hit.category < ROAD_SYNC_CATEGORY_COUNT) {
+        const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(hit.category);
+        if (info && info->name) return info->name;
+    }
+    return "UNKNOWN";
+}
+
+static bool SampleLocalTerrainHeightForDiag(float x, float yHint, float z, float* outTerrainY)
+{
+    if (!outTerrainY) return false;
+    if (TwoStates_SampleTerrainHeight(x, z, outTerrainY)) return true;
+    const float probe[3] = { x, yHint, z };
+    return TerrainHook_HeightAt(probe, outTerrainY);
+}
+
+static void FormatPlacementCollisionHitDiag(char* outBuf, size_t outSize)
+{
+    PlacementCollisionHitDiag hit = {};
+    if (!PlacementCollision_GetLastHitDiag(&hit)) {
+        snprintf(outBuf, outSize, "lastHit=none");
+        return;
+    }
+    snprintf(outBuf, outSize,
+             "lastHit=[mgr=%s off=0x%X segIdx=%d hits=%d direct=%d hookRva=0x%X callerRva=0x%X pos=(%.2f,%.2f,%.2f) clear=(%.2f,%.2f)]",
+             FormatCollisionHitManagerName(hit), hit.managerOffset, hit.segIndex, hit.hitCount,
+             hit.isDirectToolHit ? 1 : 0, hit.hookRva, hit.callerRva,
+             hit.queryPos[0], hit.queryPos[1], hit.queryPos[2],
+             hit.clearanceH, hit.clearanceV);
+}
+
+static void LogPlacementRefusalDiag(const char* contextTag, const char* typeName,
+                                    const BuildSyncMsg& msg, const int result[3])
+{
+    float localTerrainY = 0.0f;
+    char terrainBuf[80] = {};
+    if (SampleLocalTerrainHeightForDiag(msg.cursorX, msg.cursorY, msg.cursorZ, &localTerrainY)) {
+        snprintf(terrainBuf, sizeof(terrainBuf), "localTerrainY=%.3f dY=%+.3f",
+                 localTerrainY, localTerrainY - msg.cursorY);
+    } else {
+        snprintf(terrainBuf, sizeof(terrainBuf), "localTerrainY=n/a");
+    }
+    char hitBuf[256] = {};
+    FormatPlacementCollisionHitDiag(hitBuf, sizeof(hitBuf));
+    const bool fenceReached = TerrainSync_FenceReached(msg.terrainFence);
+    Logf("republicmp  BUILD_SYNC: %s refusal diag type=[%s] result=(%d,%d,%d) cursor=(%.2f,%.2f,%.2f) %s terrainFence=%d(reached=%d) %s",
+         contextTag, typeName, result[0], result[1], result[2],
+         msg.cursorX, msg.cursorY, msg.cursorZ,
+         terrainBuf, msg.terrainFence, fenceReached ? 1 : 0, hitBuf);
+}
+
 static bool FinalizeRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, const char* typeName,
                                     int roadsBefore, int pathsBefore)
 {
@@ -1021,6 +1077,7 @@ static bool FinalizeRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, co
         const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
         Logf("republicmp  BUILD_SYNC: placement refused by the engine type=[%s] result=(%d,%d,%d)",
              typeName, result[0], result[1], result[2]);
+        LogPlacementRefusalDiag("remote replay", typeName, msg, result);
         return false;
     }
     if (delta > MAIN_OBJECT_MAX_DELTA) {
@@ -1091,9 +1148,12 @@ static bool ApplyOneRemotePlacement(__int64 thisPtr, const BuildSyncMsg& msg, in
             bool scoped = ViewListScope_BeginPlacement(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
                                                        msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN,
                                                        effOwner);
+            PlacementCollision_ResetLastHitDiag();
+            PlacementCollision_BeginScope(true);
             __try {
                 g_origUniversal(thisPtr, typeName, 0, 1, msg.param5, 0xffffffff, 0, 1);
             } __finally {
+                PlacementCollision_EndScope(true);
                 if (scoped) ViewListScope_End();
                 (void)RoadSync_EndPlacementPlannedOwnerScope(effOwner);
                 InputBlock_EndNeutralSlowRotate(ctrlHeld);
@@ -1687,6 +1747,9 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
              msg.typeName, msg.cursorX, msg.cursorY, msg.cursorZ, cmdOwner);
         return false;
     }
+    if (msg.terrainFence > 0 && TerrainSync_IsConnected() && !TerrainSync_FenceReached(msg.terrainFence)) {
+        TerrainSync_Tick();
+    }
     __int64 thisPtr = GetPlacementManagerThisPtr();
     bool placed = false;
     __try {
@@ -1712,6 +1775,8 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
             }
             LocalBuilds_BeginBuildingPlacement();
             InterlockedIncrement(&g_applyingRemote);
+            PlacementCollision_ResetLastHitDiag();
+            PlacementCollision_BeginScope(true);
             unsigned char* pressed = (unsigned char*)((uintptr_t)g_exe + LMB_JUST_PRESSED_RVA);
             const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
             int clickResult[3] = { 0, 0, 0 };
@@ -1748,6 +1813,7 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
                 }
             } __finally {
                 *pressed = 0;
+                PlacementCollision_EndScope(true);
                 InterlockedDecrement(&g_applyingRemote);
                 LocalBuilds_EndBuildingPlacement();
                 if (scoped) ViewListScope_End();
@@ -1760,6 +1826,9 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
                 if (Determinism_IsActive()) {
                     BuildSync_DrainPendingLevellingQueue(thisPtr);
                 }
+            } else {
+                LogPlacementRefusalDiag("command placement", typeName, msg,
+                                        clickResult[0] != 0 ? clickResult : result);
             }
             char modeText[96];
             char made[320];

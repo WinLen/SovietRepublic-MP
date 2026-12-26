@@ -134,6 +134,34 @@ static bool InBox(const float* p, const float box[4])
     return p[0] >= box[0] && p[0] <= box[2] && p[2] >= box[1] && p[2] <= box[3];
 }
 
+static bool SegmentAabbOverlapsBox(const float* a, const float* b, const float box[4])
+{
+    const float minX = a[0] < b[0] ? a[0] : b[0];
+    const float maxX = a[0] > b[0] ? a[0] : b[0];
+    const float minZ = a[2] < b[2] ? a[2] : b[2];
+    const float maxZ = a[2] > b[2] ? a[2] : b[2];
+    return maxX >= box[0] && minX <= box[2] && maxZ >= box[1] && minZ <= box[3];
+}
+
+static bool EdgeIntersectsBox(__int64 edge, const float box[4])
+{
+    const __int64 n0 = *(__int64*)(edge + EDGE_NODE0_OFFSET);
+    const __int64 n1 = *(__int64*)(edge + EDGE_NODE1_OFFSET);
+    const float* p0 = n0 ? (const float*)(n0 + NODE_POS_OFFSET) : nullptr;
+    const float* p1 = n1 ? (const float*)(n1 + NODE_POS_OFFSET) : nullptr;
+    if ((p0 && InBox(p0, box)) || (p1 && InBox(p1, box))) return true;
+
+    const float* prev = p0;
+    const unsigned char* p = *(const unsigned char**)(edge + EDGE_POINTS_OFFSET);
+    const unsigned char* pe = *(const unsigned char**)(edge + EDGE_POINTS_OFFSET + 8);
+    for (; p && p < pe; p += POINT_STRIDE) {
+        const float* cur = (const float*)p;
+        if (InBox(cur, box) || (prev && SegmentAabbOverlapsBox(prev, cur, box))) return true;
+        prev = cur;
+    }
+    return prev && p1 && SegmentAabbOverlapsBox(prev, p1, box);
+}
+
 // Element count of a pointer std::vector (begin, end), or -1 if unreadable/malformed.
 static long long VectorCountAt(__int64 vecHeader)
 {
@@ -156,7 +184,7 @@ static bool CopyVectorAt(__int64 vecHeader, __int64* out, long long count)
     }
 }
 
-// Writes the edges inside the box into out (room for max); count or -1.
+// Writes the edges inside/crossing the box into out (room for max); count or -1.
 static long long SelectEdges(__int64 network, const float box[4], __int64* out, long long max)
 {
     long long n = 0;
@@ -165,15 +193,7 @@ static long long SelectEdges(__int64 network, const float box[4], __int64* out, 
         __int64* end = *(__int64**)(network + NET_WHOLE_OFFSET + 8);
         for (; it && it < end && n < max; ++it) {
             __int64 edge = *it;
-            if (!edge) continue;
-            __int64 n0 = *(__int64*)(edge + EDGE_NODE0_OFFSET);
-            __int64 n1 = *(__int64*)(edge + EDGE_NODE1_OFFSET);
-            bool inside = (n0 && InBox((const float*)(n0 + NODE_POS_OFFSET), box)) ||
-                          (n1 && InBox((const float*)(n1 + NODE_POS_OFFSET), box));
-            const unsigned char* p = *(const unsigned char**)(edge + EDGE_POINTS_OFFSET);
-            const unsigned char* pe = *(const unsigned char**)(edge + EDGE_POINTS_OFFSET + 8);
-            for (; !inside && p && p < pe; p += POINT_STRIDE) inside = InBox((const float*)p, box);
-            if (inside) out[n++] = edge;
+            if (edge && EdgeIntersectsBox(edge, box)) out[n++] = edge;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
@@ -270,13 +290,47 @@ void ViewListScope_SortEdgesCanonical(__int64* edges, size_t count)
     }
 }
 
-static bool ReadBuildingXZAndDemolish(const void* bld, float* outX, float* outZ, uint8_t* outDemol)
+static constexpr uintptr_t kBldTypeOffset = 0x318u;
+static constexpr uintptr_t kBldConnsOffset = 0xA10u;
+static constexpr uintptr_t kBldConnStride = 96u;
+static constexpr uintptr_t kBldMaxConns = 4096u;
+
+static bool HasValidBuildingConnections(uintptr_t addr)
+{
+    if (!CanAccessRegion(addr + kBldConnsOffset, 16u)) return true;
+    uintptr_t connBegin = 0, connEnd = 0;
+    if (!SafeReadPod(reinterpret_cast<const void*>(addr + kBldConnsOffset), &connBegin) ||
+        !SafeReadPod(reinterpret_cast<const void*>(addr + kBldConnsOffset + 8u), &connEnd)) {
+        return false;
+    }
+    if (connBegin == 0 && connEnd == 0) return true;
+    return IsPointerLikeX64(static_cast<uint64_t>(connBegin)) &&
+           connEnd >= connBegin &&
+           ((connEnd - connBegin) % kBldConnStride) == 0 &&
+           ((connEnd - connBegin) / kBldConnStride) <= kBldMaxConns;
+}
+
+bool ViewListScope_IsValidVisibleBuilding(const void* bld)
 {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(bld);
+    if (!IsPointerLikeX64(static_cast<uint64_t>(addr))) return false;
     if (!CanAccessRegion(addr + OBJ_POS_OFFSET, 12u) ||
         !CanAccessRegion(addr + BLD_IS_DEMOLITION_SITE_OFFSET, 1u)) {
         return false;
     }
+    uint64_t typePtr = 0;
+    if (CanAccessRegion(addr + kBldTypeOffset, 8u) &&
+        SafeReadPod(reinterpret_cast<const void*>(addr + kBldTypeOffset), &typePtr) &&
+        typePtr != 0 && !IsPointerLikeX64(typePtr)) {
+        return false;
+    }
+    return HasValidBuildingConnections(addr);
+}
+
+static bool ReadBuildingXZAndDemolish(const void* bld, float* outX, float* outZ, uint8_t* outDemol)
+{
+    if (!ViewListScope_IsValidVisibleBuilding(bld)) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(bld);
     float pos[3] = {};
     uint8_t demol = 0;
     if (!SafeMemcpyPod(pos, reinterpret_cast<const void*>(addr + OBJ_POS_OFFSET), sizeof(pos)) ||
@@ -288,6 +342,21 @@ static bool ReadBuildingXZAndDemolish(const void* bld, float* outX, float* outZ,
     *outZ = pos[2];
     *outDemol = demol;
     return true;
+}
+
+static bool IsLiveNonDemolitionBuilding(const void* bld)
+{
+    float bx = 0.0f, bz = 0.0f;
+    uint8_t demol = 0;
+    return ReadBuildingXZAndDemolish(bld, &bx, &bz, &demol) && demol == 0;
+}
+
+static bool ContainsBuildingPtr(const __int64* list, size_t count, __int64 target)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (list[i] == target) return true;
+    }
+    return false;
 }
 
 bool ViewListScope_ShouldIncludePlacementBuilding(
@@ -319,9 +388,11 @@ size_t ViewListScope_FilterPlacementBuildings(
     if (!buildings || !outSelected || count == 0 || maxOut == 0) return 0;
     size_t written = 0;
     for (size_t i = 0; i < count && written < maxOut; ++i) {
-        const void* bld = reinterpret_cast<const void*>(buildings[i]);
+        const __int64 ptr = buildings[i];
+        if (ContainsBuildingPtr(outSelected, written, ptr)) continue;
+        const void* bld = reinterpret_cast<const void*>(ptr);
         if (ViewListScope_ShouldIncludePlacementBuilding(bld, minX, minZ, maxX, maxZ, twoStatesOwner, canBuildAtFn)) {
-            outSelected[written++] = buildings[i];
+            outSelected[written++] = ptr;
         }
     }
     return written;
@@ -470,16 +541,58 @@ static void RestoreCablewayBuildingList(bool haveBldsNow, AllocateFn allocate, R
     g_cabScope.before.clear();
 }
 
+static long long FilterOwnVisibleBuildings(__int64 begin, __int64 end)
+{
+    if (!begin || end <= begin || !CanAccessRegion((uintptr_t)begin, (size_t)(end - begin))) return 0;
+    __int64* p = (__int64*)begin;
+    const size_t n = (size_t)((end - begin) / 8);
+    size_t kept = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const __int64 cur = p[i];
+        if (!WasInWhole(cur) || !IsLiveNonDemolitionBuilding((const void*)cur)) continue;
+        if (!ContainsBuildingPtr(p, kept, cur)) p[kept++] = cur;
+    }
+    return (long long)kept;
+}
+
+size_t ViewListScope_SanitizeWorldVisibleBuildings(__int64 worldPtr)
+{
+    if (!worldPtr || !CanAccessRegion((uintptr_t)(worldPtr + WORLD_VISIBLE_BLDS_OFFSET), 24u)) return 0;
+    const __int64 header = worldPtr + WORLD_VISIBLE_BLDS_OFFSET;
+    __int64 b = 0, e = 0, c = 0;
+    if (!ReadHeader(header, &b, &e, &c) || !b || e <= b) return 0;
+    const size_t n = (size_t)((e - b) / 8);
+    if (n > 65536u || !CanAccessRegion((uintptr_t)b, n * 8u)) return 0;
+
+    __int64* items = (__int64*)b;
+    size_t kept = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const __int64 ptr = items[i];
+        if (!IsLiveNonDemolitionBuilding((const void*)ptr)) continue;
+        if (!ContainsBuildingPtr(items, kept, ptr)) items[kept++] = ptr;
+    }
+    if (kept < n) {
+        *(volatile __int64*)(header + 8) = b + (__int64)(kept * 8u);
+    }
+    return n - kept;
+}
+
 static void RestoreVisibleBuildingList(const std::vector<__int64>& rawBldsNow, bool haveBldsNow,
                                        AllocateFn allocate, ReleaseFn release)
 {
     if (!g_visScope.active) return;
     __int64 cb = 0, ce = 0, cc = 0;
     const bool current = ReadHeader(g_visScope.swap.header, &cb, &ce, &cc);
-    const long long kept = haveBldsNow ? FilterOwn(g_visScope.swap.begin, g_visScope.swap.end) : 0;
+    const long long kept = haveBldsNow ? FilterOwnVisibleBuildings(g_visScope.swap.begin, g_visScope.swap.end) : 0;
     std::vector<__int64> addedVis;
     if (haveBldsNow && !rawBldsNow.empty()) {
-        AppendUniqueNewPointers(rawBldsNow.data(), rawBldsNow.data() + rawBldsNow.size(), g_bldsBefore, addedVis);
+        for (__int64 p : rawBldsNow) {
+            if (!p || SortedHas(g_bldsBefore, p) || !IsLiveNonDemolitionBuilding((const void*)p)) continue;
+            if (!ContainsBuildingPtr((const __int64*)g_visScope.swap.begin, (size_t)kept, p) &&
+                std::find(addedVis.begin(), addedVis.end(), p) == addedVis.end()) {
+                addedVis.push_back(p);
+            }
+        }
     }
     RestoreSingleListSwap(g_visScope.swap, (const __int64*)g_visScope.swap.begin, kept,
                           addedVis, current, cb, cc, allocate, release);
@@ -644,18 +757,35 @@ static bool SwapPlacementBuildingLists(__int64 world, const float box[4], int tw
     return true;
 }
 
+static void ApplyNestedPlacementBuildingsIfNeeded(const float box[4], int twoStatesOwner)
+{
+    if (g_visScope.active || !g_exeBase) return;
+    const __int64 world = (__int64)(g_exeBase + WORLD_THIS_RVA);
+    AllocateFn allocate = (AllocateFn)(g_exeBase + GAME_ALLOCATE_RVA);
+    ReleaseFn release = (ReleaseFn)(g_exeBase + GAME_RELEASE_RVA);
+    if (!SwapPlacementBuildingLists(world, box, twoStatesOwner, allocate)) {
+        RestorePlacementBuildingLists(allocate, release);
+        (void)ViewListScope_SanitizeWorldVisibleBuildings(world);
+    }
+}
+
 static bool ViewListScope_BeginImpl(float minX, float minZ, float maxX, float maxZ,
                                     bool includePlacementBlds, int twoStatesOwner)
 {
+    float box[4] = { minX, minZ, maxX, maxZ };
     if (g_depth > 0) {
+        if (includePlacementBlds) ApplyNestedPlacementBuildingsIfNeeded(box, twoStatesOwner);
         g_depth++;
         return true;
     }
-    if (!g_exeBase || !TakeLock()) return false;
-    float box[4] = { minX, minZ, maxX, maxZ };
+    if (!g_exeBase) return false;
+    __int64 world = (__int64)(g_exeBase + WORLD_THIS_RVA);
+    if (!TakeLock()) {
+        if (includePlacementBlds) (void)ViewListScope_SanitizeWorldVisibleBuildings(world);
+        return false;
+    }
     AllocateFn allocate = (AllocateFn)(g_exeBase + GAME_ALLOCATE_RVA);
     ReleaseFn release = (ReleaseFn)(g_exeBase + GAME_RELEASE_RVA);
-    __int64 world = (__int64)(g_exeBase + WORLD_THIS_RVA);
     g_netCount = 0;
     g_visScope.active = false;
     g_cabScope.active = false;
@@ -688,6 +818,7 @@ static bool ViewListScope_BeginImpl(float minX, float minZ, float maxX, float ma
     }
     if (!ok) {
         RestoreAll();
+        if (includePlacementBlds) (void)ViewListScope_SanitizeWorldVisibleBuildings(world);
         LeaveCriticalSection(g_rendererLock);
         g_rendererLock = nullptr;
         return false;

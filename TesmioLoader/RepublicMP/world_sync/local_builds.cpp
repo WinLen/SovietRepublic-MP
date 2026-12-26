@@ -5,8 +5,10 @@
 #include "../game/present_hook.h"
 #include "../session/game_speed.h"
 #include "buildings/build_sync.h"
+#include "buildings/placement_collision.h"
 #include "networks/road_sync.h"
 #include "terrain/terrain_hook.h"
+#include "terrain/terrain_sync.h"
 #include "view_list_scope.h"
 #include "buildings/demolish_hook.h" // DemolishHook_InDemolish
 #include "../ui/sync_block.h"
@@ -1394,6 +1396,8 @@ static void PlacementAsCommand(__int64 param_1, char* param_2, char param_3, cha
                         ViewListScope_BeginPlacement(cx - PLACE_SCOPE_MARGIN, cz - PLACE_SCOPE_MARGIN,
                                                      cx + PLACE_SCOPE_MARGIN, cz + PLACE_SCOPE_MARGIN,
                                                      activeOwner);
+    PlacementCollision_BeginScope(lmbDown);
+    if (lmbDown) PlacementCollision_ResetLastHitDiag();
     g_placeWorld = param_1;
     g_placeType = param_2;
     g_placeParam5 = param_5;
@@ -1404,14 +1408,57 @@ static void PlacementAsCommand(__int64 param_1, char* param_2, char param_3, cha
     } __finally {
         LocalBuilds_EndBuildingPlacement();
         g_placeOpen = false;
+        PlacementCollision_EndScope(lmbDown);
         if (scoped) ViewListScope_End();
     }
     if (BuildingCount(*vecBeginPtr, *vecEndPtr) != before)
         Logf("republicmp  LOCKSTEP: the building tool placed a building here by itself - not covered, the PCs will differ");
 }
 
+static bool s_inPressValidation = false;
+
+static bool ValidateLocalPressInCollisionScope(__int64 world, char* typePtr, unsigned __int64 param5,
+                                               float cx, float cz)
+{
+    if (PlacementCollision_InScope() || !g_origUniversal || !g_exeBase) return true;
+    if (!SafeOriginalBytesMatch(reinterpret_cast<const unsigned char*>(g_origUniversal),
+                                kUniversalExpect, sizeof(kUniversalExpect))) {
+        return true;
+    }
+    const int activeOwner = TwoStates_IsActive() ? TwoStates_LocalState() : 0;
+    const bool scoped = ViewListScope_BeginPlacement(cx - PLACE_SCOPE_MARGIN, cz - PLACE_SCOPE_MARGIN,
+                                                     cx + PLACE_SCOPE_MARGIN, cz + PLACE_SCOPE_MARGIN,
+                                                     activeOwner);
+    PlacementCollision_BeginScope(true);
+    PlacementCollision_ResetLastHitDiag();
+    s_inPressValidation = true;
+    unsigned char savedHeld = 0;
+    unsigned char savedPressed = 0;
+    bool valid = false;
+    __try {
+        savedHeld = *(g_exeBase + PLACE_LMB_HELD_RVA);
+        savedPressed = *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA);
+        *(g_exeBase + PLACE_LMB_HELD_RVA) = 0;
+        *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA) = 0;
+        g_origUniversal(world, typePtr, 0, 0, param5, 0xffffffff, 0, 0);
+        valid = *(const int*)(world + PLACEMENT_RESULT_OFFSET) == -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        valid = false;
+    }
+    __try {
+        *(g_exeBase + PLACE_LMB_HELD_RVA) = savedHeld;
+        *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA) = savedPressed;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    s_inPressValidation = false;
+    PlacementCollision_EndScope(true);
+    if (scoped) ViewListScope_End();
+    return valid;
+}
+
 bool LocalBuilds_PlacementPress()
 {
+    if (s_inPressValidation) return false;
     if (SaveSync_GetState() == SESSION_IDLE && !Determinism_SessionRunning() && !IsDualTestbed())
         return false;
     if (SyncBlock_IsActive() || SaveSync_IsWaitingLobbyActive() || (NativeMenu_IsHostOnNextLoad() && SaveSync_GetState() != SESSION_IDLE)) {
@@ -1442,6 +1489,8 @@ bool LocalBuilds_PlacementPress()
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+    if (!ValidateLocalPressInCollisionScope(world, g_placeType, g_placeParam5, msg.cursorX, msg.cursorZ))
+        return false;
     if (!ModSync_CheckBuildingTypeAllowed(msg.typeName))
         return true; // swallow click so unshared Workshop building is not placed
     if (!BuildSync_CheckUserBuildingAllowed(msg.typeName))
@@ -1451,6 +1500,7 @@ bool LocalBuilds_PlacementPress()
     if (!TwoStates_CheckBuildAllowed(msg.x, msg.z, Tr("строительство здания", "building construction")))
         return true; // swallow click so building is not placed on foreign territory
     TerrainHook_LockstepFlush();
+    msg.terrainFence = TerrainSync_GetFenceSeq();
     Commands_Submit(LS_CMD_PLACE, &msg, sizeof(msg));
     return true;
 }
@@ -1525,16 +1575,20 @@ void HookedUniversal(__int64 param_1, char* param_2, char param_3, char param_4,
     }
     const bool noAutoConn = InputBlock_IsButtonDownRaw(INPUT_BIND_BUILDING_SLOW_ROTATE);
     const int activeOwner = TwoStates_IsActive() ? TwoStates_LocalState() : 0;
-    bool scoped = BuildSync_IsConnected() && (lmbDown || s_lmbWasDown) &&
+    const bool clickActive = BuildSync_IsConnected() && (lmbDown || s_lmbWasDown);
+    bool scoped = clickActive &&
                   ViewListScope_BeginPlacement(cursorX - PLACE_SCOPE_MARGIN, cursorZ - PLACE_SCOPE_MARGIN,
                                                cursorX + PLACE_SCOPE_MARGIN, cursorZ + PLACE_SCOPE_MARGIN,
                                                activeOwner);
+    PlacementCollision_BeginScope(clickActive);
+    if (clickActive) PlacementCollision_ResetLastHitDiag();
     s_lmbWasDown = lmbDown;
     LocalBuilds_BeginBuildingPlacement();
     __try {
         g_origUniversal(param_1, param_2, param_3, param_4, param_5, param_6, param_7, param_8);
     } __finally {
         LocalBuilds_EndBuildingPlacement();
+        PlacementCollision_EndScope(clickActive);
         if (scoped) ViewListScope_End();
     }
 

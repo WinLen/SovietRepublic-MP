@@ -24,6 +24,40 @@
 #include "tesmio_plugin.h"
 
 #define HOOK_COLLISION_QUERY_RVA 0x590250
+#define HOOK_BUILD_SHORTLIST_RVA 0x5942B0
+
+struct PlacementCollisionHitDiag {
+    bool valid;
+    bool isDirectToolHit;
+    int hitCount;
+    unsigned int callerRva;
+    unsigned int hookRva;
+    __int64 networkPtr;
+    int category;               // ROAD_SYNC_CATEGORY_* (0..12), -2 for AIRTAXI, -1 if unknown
+    unsigned int managerOffset; // WORLD + managerOffset (0 if unknown)
+    int segIndex;               // index in [network + 0x2B0..+0x2B8], or -1 if unresolved
+    float queryPos[3];          // probe world XYZ (or AABB center for 0x58FF30)
+    float clearanceH;
+    float clearanceV;
+};
 
 void PlacementCollision_Bind(const TsmHost* host);
 bool InstallPlacementCollisionHook();
+
+// Explicit placement/validation scope: while active, all direct and nested
+// network shortlist builders and collision queries evaluate against the whole
+// committed network (+0x2B0..+0x2B8) rather than camera view lists (+0xAA0).
+void PlacementCollision_BeginScope(bool active);
+void PlacementCollision_EndScope(bool active);
+bool PlacementCollision_InScope();
+
+// Lightweight diagnostic capture of the colliding manager/segment inside an
+// active placement or remote replay scope.
+void PlacementCollision_ResetLastHitDiag();
+bool PlacementCollision_GetLastHitDiag(PlacementCollisionHitDiag* out);
+
+// Unit-test helper: populates [network + 0xB00..+0xB08] from [network + 0x2B0..+0x2B8]
+// using the same AABB test as 0x5942B0 (falls back to mockOrigFn if segment memory is partial).
+bool PlacementCollision_TestBuildShortlistWholeNetwork(
+    __int64 network, float minPt[3], float maxPt[3], float margin,
+    void (*mockOrigFn)(__int64, float*, float*, float));

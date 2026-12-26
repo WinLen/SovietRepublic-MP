@@ -45,6 +45,10 @@ bool ViewListScope_BeginPlacement(float minX, float minZ, float maxX, float maxZ
 void ViewListScope_End();
 
 // Pure unit-testable helpers for placement building filtering & canonical edge sorting.
+bool ViewListScope_IsValidVisibleBuilding(const void* bld);
+
+size_t ViewListScope_SanitizeWorldVisibleBuildings(__int64 worldPtr);
+
 bool ViewListScope_ShouldIncludePlacementBuilding(
     const void* bld, float minX, float minZ, float maxX, float maxZ,
     int twoStatesOwner, bool (*canBuildAtFn)(float, float, int) = nullptr);
