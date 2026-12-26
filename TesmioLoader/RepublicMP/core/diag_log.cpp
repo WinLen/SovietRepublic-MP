@@ -2128,75 +2128,101 @@ bool DiagLog_HasPrevCrashOrDesyncLog(void)
     return false;
 }
 
-bool DiagLog_BuildClientLogBundle(std::vector<unsigned char>& outPayload, const char* reason)
+struct ClientLogBundleSpec {
+    const char* fileName;
+    bool allowBaseFallback;
+    bool excludeOnDesync;
+};
+
+static constexpr ClientLogBundleSpec kClientBundleSpecs[5] = {
+    { "tesmioloader.log",                true,  false },
+    { "tesmioloader.prev.log",           true,  true  },
+    { "RepublicMP_Diagnostics.log",      false, false },
+    { "RepublicMP_Diagnostics.prev.log", false, true  },
+    { "RepublicMP_LastCrash.log",        false, true  }
+};
+
+static void CollectClientLogBundleEntries(const char* gameDir, const char* baseDir,
+                                          bool isDesync, std::vector<unsigned char>& outRawEntries)
 {
-    outPayload.clear();
-    if (!TwoStates_GetSendClientLogs() || !g_gameDir[0]) return false;
+    static constexpr size_t kMaxTailPerFile = 256u * 1024u;
+    outRawEntries.clear();
+    outRawEntries.reserve(512u * 1024u);
 
-    DiagLog_Flush();
-    DumpLiveSnapshot("LOGSEND");
-
-    const char* kFiles[5] = {
-        "tesmioloader.log",
-        "tesmioloader.prev.log",
-        "RepublicMP_Diagnostics.log",
-        "RepublicMP_Diagnostics.prev.log",
-        "RepublicMP_LastCrash.log"
-    };
-    const size_t kMaxTailPerFile = 256 * 1024;
-
-    std::vector<unsigned char> rawEntries;
-    rawEntries.reserve(512 * 1024);
-
-    for (int i = 0; i < 5; ++i) {
+    for (const ClientLogBundleSpec& spec : kClientBundleSpecs) {
+        if (isDesync && spec.excludeOnDesync) {
+            continue;
+        }
         char path[MAX_PATH] = {};
-        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", g_gameDir, kFiles[i]);
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", gameDir, spec.fileName);
         std::vector<unsigned char> content;
         DiagLog_ReadFileTail(path, kMaxTailPerFile, content);
-        if (content.empty() && i <= 1 && g_origHost && g_origHost->baseDir && g_origHost->baseDir[0]) {
-            _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", g_origHost->baseDir, kFiles[i]);
+        if (content.empty() && spec.allowBaseFallback && baseDir && baseDir[0]) {
+            _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", baseDir, spec.fileName);
             DiagLog_ReadFileTail(path, kMaxTailPerFile, content);
         }
-        if (content.empty()) continue;
+        if (content.empty()) {
+            continue;
+        }
 
         RemoteLogFileEntry entry = {};
-        strncpy_s(entry.fileName, kFiles[i], _TRUNCATE);
-        entry.size = (unsigned int)content.size();
-        size_t off = rawEntries.size();
-        rawEntries.resize(off + sizeof(entry) + content.size());
-        memcpy(rawEntries.data() + off, &entry, sizeof(entry));
-        memcpy(rawEntries.data() + off + sizeof(entry), content.data(), content.size());
+        strncpy_s(entry.fileName, spec.fileName, _TRUNCATE);
+        entry.size = static_cast<unsigned int>(content.size());
+        const size_t off = outRawEntries.size();
+        outRawEntries.resize(off + sizeof(entry) + content.size());
+        memcpy(outRawEntries.data() + off, &entry, sizeof(entry));
+        memcpy(outRawEntries.data() + off + sizeof(entry), content.data(), content.size());
     }
+}
 
+void DiagLog_FormatLocalPeerIdentity(char* outTag, size_t outCap, const char* fallbackTag,
+                                     bool ignoreDefaultHostLanName)
+{
+    if (!outTag || outCap == 0) return;
+    const std::string stmName = SteamP2P_GetLocalPersonaNameCopy();
+    const uint64_t stmId = SteamP2P_GetLocalSteamId();
+    if (!stmName.empty() && stmId != 0) {
+        _snprintf_s(outTag, outCap, _TRUNCATE, "%s (%llu)",
+                    stmName.c_str(), static_cast<unsigned long long>(stmId));
+        return;
+    }
+    const std::string localName = LanDiscovery_GetLocalDisplayName();
+    if (!localName.empty() && (!ignoreDefaultHostLanName || localName != "Host")) {
+        _snprintf_s(outTag, outCap, _TRUNCATE, "%s (LAN)", localName.c_str());
+        return;
+    }
+    strncpy_s(outTag, outCap, (fallbackTag && fallbackTag[0]) ? fallbackTag : "Player", _TRUNCATE);
+}
+
+bool DiagLog_BuildClientLogBundleForDir(const char* gameDir, const char* baseDir,
+                                        std::vector<unsigned char>& outPayload, const char* reason)
+{
+    outPayload.clear();
+    if (!gameDir || !gameDir[0]) return false;
+
+    const bool isDesync = (reason != nullptr && _stricmp(reason, "DESYNC") == 0);
+    std::vector<unsigned char> rawEntries;
+    CollectClientLogBundleEntries(gameDir, baseDir, isDesync, rawEntries);
     if (rawEntries.empty()) return false;
 
     RemoteLogBundleHeader hdr = {};
     memcpy(hdr.magic, "RPMPLOG1", 8);
-    strncpy_s(hdr.reason, reason && reason[0] ? reason : "SESSION", _TRUNCATE);
-    std::string stmName = SteamP2P_GetLocalPersonaNameCopy();
-    uint64_t stmId = SteamP2P_GetLocalSteamId();
-    if (!stmName.empty() && stmId != 0) {
-        _snprintf_s(hdr.peerName, sizeof(hdr.peerName), _TRUNCATE, "%s (%llu)", stmName.c_str(), (unsigned long long)stmId);
-    } else {
-        std::string localName = LanDiscovery_GetLocalDisplayName();
-        if (!localName.empty() && localName != "Host") {
-            _snprintf_s(hdr.peerName, sizeof(hdr.peerName), _TRUNCATE, "%s (LAN)", localName.c_str());
-        } else {
-            strncpy_s(hdr.peerName, "Client", _TRUNCATE);
-        }
-    }
-    hdr.rawSize = (unsigned int)rawEntries.size();
+    strncpy_s(hdr.reason, (reason && reason[0]) ? reason : "SESSION", _TRUNCATE);
+    DiagLog_FormatLocalPeerIdentity(hdr.peerName, sizeof(hdr.peerName), "Client", true);
+    hdr.rawSize = static_cast<unsigned int>(rawEntries.size());
 
-    mz_ulong compBound = mz_compressBound((mz_ulong)rawEntries.size());
+    static constexpr size_t kMaxWireBytes = 900u * 1024u;
+    const mz_ulong rawLen = static_cast<mz_ulong>(rawEntries.size());
+    const mz_ulong compBound = mz_compressBound(rawLen);
     std::vector<unsigned char> compBuf(compBound);
     mz_ulong compLen = compBound;
-    if (mz_compress2(compBuf.data(), &compLen, rawEntries.data(), (mz_ulong)rawEntries.size(), MZ_DEFAULT_COMPRESSION) == MZ_OK &&
-        compLen < (mz_ulong)rawEntries.size() && sizeof(hdr) + compLen <= (900 * 1024)) {
-        hdr.compSize = (unsigned int)compLen;
+    if (mz_compress2(compBuf.data(), &compLen, rawEntries.data(), rawLen, MZ_DEFAULT_COMPRESSION) == MZ_OK &&
+        compLen < rawLen && sizeof(hdr) + compLen <= kMaxWireBytes) {
+        hdr.compSize = static_cast<unsigned int>(compLen);
         outPayload.resize(sizeof(hdr) + compLen);
         memcpy(outPayload.data(), &hdr, sizeof(hdr));
         memcpy(outPayload.data() + sizeof(hdr), compBuf.data(), compLen);
-    } else if (sizeof(hdr) + rawEntries.size() <= (900 * 1024)) {
+    } else if (sizeof(hdr) + rawEntries.size() <= kMaxWireBytes) {
         hdr.compSize = 0;
         outPayload.resize(sizeof(hdr) + rawEntries.size());
         memcpy(outPayload.data(), &hdr, sizeof(hdr));
@@ -2206,8 +2232,18 @@ bool DiagLog_BuildClientLogBundle(std::vector<unsigned char>& outPayload, const 
     }
 
     DiagLog_Printf("REMLOG", "Packaged client log bundle (reason='%s', raw=%u B, wire=%u B)",
-                   hdr.reason, hdr.rawSize, (unsigned int)outPayload.size());
+                   hdr.reason, hdr.rawSize, static_cast<unsigned int>(outPayload.size()));
     return true;
+}
+
+bool DiagLog_BuildClientLogBundle(std::vector<unsigned char>& outPayload, const char* reason)
+{
+    outPayload.clear();
+    if (!TwoStates_GetSendClientLogs() || !g_gameDir[0]) return false;
+
+    DiagLog_Flush();
+    DumpLiveSnapshot("LOGSEND");
+    return DiagLog_BuildClientLogBundleForDir(g_gameDir, DiagLog_GetLoaderBaseDir(), outPayload, reason);
 }
 
 bool DiagLog_IsSafeRemoteLogFileName(const char* name)
@@ -2248,43 +2284,95 @@ bool DiagLog_IsSafeRemoteLogFileName(const char* name)
     return true;
 }
 
-bool DiagLog_SaveRemoteClientLogBundleEx(const void* data, size_t size, int playerSlot)
+static bool DecompressRemoteLogBundlePayload(const RemoteLogBundleHeader& hdr,
+                                             const unsigned char* body, size_t bodySize,
+                                             std::vector<unsigned char>& outRawBuf)
 {
-    if (!data || size < sizeof(RemoteLogBundleHeader) || !g_gameDir[0]) return false;
-    const RemoteLogBundleHeader* hdr = (const RemoteLogBundleHeader*)data;
+    outRawBuf.clear();
+    if (hdr.compSize > 0) {
+        if (bodySize < hdr.compSize) return false;
+        outRawBuf.resize(hdr.rawSize);
+        mz_ulong destLen = static_cast<mz_ulong>(hdr.rawSize);
+        if (mz_uncompress(outRawBuf.data(), &destLen, body, static_cast<mz_ulong>(hdr.compSize)) != MZ_OK ||
+            destLen != hdr.rawSize) {
+            DiagLog_Printf("REMLOG", "Failed to decompress remote client log bundle");
+            outRawBuf.clear();
+            return false;
+        }
+        return true;
+    }
+    if (bodySize < hdr.rawSize) return false;
+    outRawBuf.assign(body, body + hdr.rawSize);
+    return true;
+}
+
+static void SanitizeRemoteLogReasonToken(const char* rawReason, size_t rawCap,
+                                         char* outClean, size_t outCap)
+{
+    if (!outClean || outCap == 0) return;
+    memset(outClean, 0, outCap);
+    const size_t copyCap = (rawCap < outCap - 1) ? rawCap : (outCap - 1);
+    memcpy(outClean, rawReason, copyCap);
+    for (char* p = outClean; *p; ++p) {
+        const char c = *p;
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || (c == '_');
+        if (!ok) *p = '_';
+    }
+    if (!outClean[0]) {
+        strncpy_s(outClean, outCap, "CLIENT", _TRUNCATE);
+    }
+}
+
+static int UnpackRemoteLogEntriesToDir(const std::vector<unsigned char>& rawBuf, const char* sessionDir)
+{
+    size_t pos = 0;
+    int filesSaved = 0;
+    while (pos + sizeof(RemoteLogFileEntry) <= rawBuf.size()) {
+        RemoteLogFileEntry entry = {};
+        memcpy(&entry, rawBuf.data() + pos, sizeof(entry));
+        entry.fileName[sizeof(entry.fileName) - 1] = '\0';
+        pos += sizeof(RemoteLogFileEntry);
+        if (pos + entry.size > rawBuf.size()) break;
+
+        if (DiagLog_IsSafeRemoteLogFileName(entry.fileName)) {
+            char outPath[MAX_PATH] = {};
+            _snprintf_s(outPath, sizeof(outPath), _TRUNCATE, "%s\\%s", sessionDir, entry.fileName);
+            FILE* fOut = nullptr;
+            if (fopen_s(&fOut, outPath, "wb") == 0 && fOut) {
+                fwrite(rawBuf.data() + pos, 1, entry.size, fOut);
+                fclose(fOut);
+                ++filesSaved;
+            }
+        }
+        pos += entry.size;
+    }
+    return filesSaved;
+}
+
+bool DiagLog_SaveRemoteClientLogBundleToDir(const char* gameDir, const void* data, size_t size,
+                                            int playerSlot, char* outSessionDir, size_t outSessionDirCap)
+{
+    if (outSessionDir && outSessionDirCap > 0) outSessionDir[0] = '\0';
+    if (!data || size < sizeof(RemoteLogBundleHeader) || !gameDir || !gameDir[0]) return false;
+    const auto* hdr = static_cast<const RemoteLogBundleHeader*>(data);
     if (memcmp(hdr->magic, "RPMPLOG1", 8) != 0) return false;
     if (hdr->rawSize == 0 || hdr->rawSize > (4u << 20)) return false;
 
-    const unsigned char* body = (const unsigned char*)data + sizeof(RemoteLogBundleHeader);
-    size_t bodySize = size - sizeof(RemoteLogBundleHeader);
-
+    const auto* body = static_cast<const unsigned char*>(data) + sizeof(RemoteLogBundleHeader);
+    const size_t bodySize = size - sizeof(RemoteLogBundleHeader);
     std::vector<unsigned char> rawBuf;
-    if (hdr->compSize > 0) {
-        if (bodySize < hdr->compSize) return false;
-        rawBuf.resize(hdr->rawSize);
-        mz_ulong destLen = (mz_ulong)hdr->rawSize;
-        if (mz_uncompress(rawBuf.data(), &destLen, body, (mz_ulong)hdr->compSize) != MZ_OK || destLen != hdr->rawSize) {
-            DiagLog_Printf("REMLOG", "Failed to decompress remote client log bundle");
-            return false;
-        }
-    } else {
-        if (bodySize < hdr->rawSize) return false;
-        rawBuf.assign(body, body + hdr->rawSize);
+    if (!DecompressRemoteLogBundlePayload(*hdr, body, bodySize, rawBuf)) {
+        return false;
     }
 
     char reasonClean[32] = {};
+    SanitizeRemoteLogReasonToken(hdr->reason, sizeof(hdr->reason) - 1, reasonClean, sizeof(reasonClean));
     char peerSafe[64] = {};
-    memcpy(reasonClean, hdr->reason, sizeof(reasonClean) - 1);
     memcpy(peerSafe, hdr->peerName, sizeof(peerSafe) - 1);
-    for (char* p = reasonClean; *p; ++p) {
-        char c = *p;
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
-            *p = '_';
-    }
-    if (!reasonClean[0]) strncpy_s(reasonClean, "CLIENT", _TRUNCATE);
 
     char baseRemoteDir[MAX_PATH] = {};
-    _snprintf_s(baseRemoteDir, sizeof(baseRemoteDir), _TRUNCATE, "%s\\RemoteLogs", g_gameDir);
+    _snprintf_s(baseRemoteDir, sizeof(baseRemoteDir), _TRUNCATE, "%s\\RemoteLogs", gameDir);
     CreateDirectoryA(baseRemoteDir, nullptr);
 
     const int cleanSlot = (playerSlot > 0) ? playerSlot : 0;
@@ -2302,7 +2390,6 @@ bool DiagLog_SaveRemoteClientLogBundleEx(const void* data, size_t size, int play
                 st.wMilliseconds, seq);
     CreateDirectoryA(sessionDir, nullptr);
 
-    // Write summary info.txt
     char infoPath[MAX_PATH] = {};
     _snprintf_s(infoPath, sizeof(infoPath), _TRUNCATE, "%s\\info.txt", sessionDir);
     FILE* fInfo = nullptr;
@@ -2313,38 +2400,25 @@ bool DiagLog_SaveRemoteClientLogBundleEx(const void* data, size_t size, int play
         fclose(fInfo);
     }
 
-    size_t pos = 0;
-    int filesSaved = 0;
-    while (pos + sizeof(RemoteLogFileEntry) <= rawBuf.size()) {
-        RemoteLogFileEntry entry = {};
-        memcpy(&entry, rawBuf.data() + pos, sizeof(entry));
-        entry.fileName[sizeof(entry.fileName) - 1] = '\0';
-        pos += sizeof(RemoteLogFileEntry);
-        if (pos + entry.size > rawBuf.size()) break;
-
-        if (DiagLog_IsSafeRemoteLogFileName(entry.fileName)) {
-            char outPath[MAX_PATH] = {};
-            _snprintf_s(outPath, sizeof(outPath), _TRUNCATE, "%s\\%s", sessionDir, entry.fileName);
-            FILE* fOut = nullptr;
-            if (fopen_s(&fOut, outPath, "wb") == 0 && fOut) {
-                fwrite(rawBuf.data() + pos, 1, entry.size, fOut);
-                fclose(fOut);
-                filesSaved++;
-            }
-        }
-        pos += entry.size;
-    }
-
+    const int filesSaved = UnpackRemoteLogEntriesToDir(rawBuf, sessionDir);
     if (filesSaved == 0) {
         DeleteFileA(infoPath);
         RemoveDirectoryA(sessionDir);
         return false;
     }
 
+    if (outSessionDir && outSessionDirCap > 0) {
+        strncpy_s(outSessionDir, outSessionDirCap, sessionDir, _TRUNCATE);
+    }
     DiagLog_Printf("REMLOG", "Saved %d remote client log file(s) from '%s' (slot=%d, reason=%s) to %s",
                    filesSaved, peerSafe, cleanSlot, reasonClean, sessionDir);
     QueueOrEmitRemoteLogToast(cleanSlot, reasonClean);
     return true;
+}
+
+bool DiagLog_SaveRemoteClientLogBundleEx(const void* data, size_t size, int playerSlot)
+{
+    return DiagLog_SaveRemoteClientLogBundleToDir(g_gameDir, data, size, playerSlot, nullptr, 0);
 }
 
 bool DiagLog_SaveRemoteClientLogBundle(const void* data, size_t size)

@@ -45,10 +45,25 @@ struct CrashUploadMeta {
 static constexpr unsigned int CRASH_UPLOAD_AUTO_PREV_FLAGS = 0xFFFFFFFFu;
 
 bool CrashUpload_ExtractFaultModuleFromText(const char* text, char* outModule, size_t outCap);
+bool CrashUpload_ExtractCrashVersionAndCrcFromText(const char* text, char* outVersion, size_t versionCap,
+                                                   unsigned int* outDllCrc, bool* outHasCrc = nullptr);
+bool CrashUpload_DoesPrevLogMatchLastCrash(const char* gameDir, const char* baseDir,
+                                           const char* prevFileName, bool allowBaseFallback);
+void CrashUpload_PopulatePrevCrashMetaForDir(const char* gameDir, const char* baseDir,
+                                             unsigned int freshFlags, CrashUploadMeta& ioMeta);
+void CrashUpload_CompletePrevCrashUpload(const char* gameDir, const char* baseDir,
+                                         uint64_t prevFingerprint, uint64_t lastCrashOnlyFingerprint,
+                                         bool httpOk);
+bool CrashUpload_FindFreshRemoteDesyncDir(const char* gameDir, uint64_t minWriteTime100ns,
+                                          char* outDirPath, size_t outDirCap);
+bool CrashUpload_WaitForFreshRemoteDesyncDir(const char* gameDir, uint64_t minWriteTime100ns,
+                                             unsigned long maxWaitMs, unsigned long pollIntervalMs,
+                                             char* outDirPath, size_t outDirCap);
 std::string CrashUpload_BuildReportInfoJson(const CrashUploadMeta& meta);
 bool CrashUpload_BuildReportZip(const char* gameDir, const char* baseDir,
                                 const CrashUploadMeta& meta, std::vector<unsigned char>& outZip,
-                                unsigned int freshFlags = CRASH_UPLOAD_AUTO_PREV_FLAGS);
+                                unsigned int freshFlags = CRASH_UPLOAD_AUTO_PREV_FLAGS,
+                                uint64_t minRemoteDesyncFileTime = 0ULL);
 uint64_t CrashUpload_ComputeFingerprintForFlags(const char* gameDir, const char* baseDir, unsigned int flags);
 uint64_t CrashUpload_ComputePrevCrashFingerprint(const char* gameDir, const char* baseDir);
 bool CrashUpload_HasUploadedFingerprint(const char* gameDir, uint64_t fp);

@@ -349,6 +349,7 @@ typedef VOID (WINAPI* FnWinExitProcess)(UINT uExitCode);
 typedef void (__cdecl* FnSteamApiShutdown)(void);
 
 static INIT_ONCE s_exitTeardownOnce = INIT_ONCE_STATIC_INIT;
+static char s_lastExitTeardownTrigger[32] = "";
 static volatile LONG s_exitHooksInstalled = 0;
 static FnCrtExit g_origCrtExit = nullptr;
 static FnCrtExit g_origCrtQuickExit = nullptr;
@@ -369,6 +370,7 @@ static BOOL CALLBACK ExecuteCleanExitTeardownOnce(PINIT_ONCE, PVOID param, PVOID
         ctx->executedBody = true;
     }
     const char* cleanTrigger = (ctx && ctx->trigger && ctx->trigger[0]) ? ctx->trigger : "unknown";
+    strncpy_s(s_lastExitTeardownTrigger, sizeof(s_lastExitTeardownTrigger), cleanTrigger, _TRUNCATE);
     if (!ctx || ctx->invokeSubsystems) {
         PresentHook_BeginProcessShutdown();
         LanDiscovery_BeginProcessShutdown();
@@ -415,6 +417,12 @@ bool ImGuiHook_RunExitTeardownForTest(const char* trigger, bool* outExecutedBody
 void ImGuiHook_ResetExitTeardownForTest()
 {
     s_exitTeardownOnce = INIT_ONCE_STATIC_INIT;
+    s_lastExitTeardownTrigger[0] = '\0';
+}
+
+const char* ImGuiHook_GetLastExitTeardownTriggerForTest()
+{
+    return s_lastExitTeardownTrigger;
 }
 
 static void TeardownAndChainCrtExit(const char* trigger, FnCrtExit origFn, int status)
@@ -455,8 +463,13 @@ static VOID WINAPI HookedExeExitProcess(UINT uExitCode)
     TeardownAndChainWinExit("exe_ExitProcess", g_origExeExitProcess, uExitCode);
 }
 
-static void RunBeforeSteamApiShutdownHooks(FnSteamApiShutdown origFn)
+static void RunBeforeSteamApiShutdownHooks(FnSteamApiShutdown origFn, bool invokeSubsystems)
 {
+    if (invokeSubsystems) {
+        RepublicMP_BeginCleanExitTeardown("SteamAPI_Shutdown");
+    } else {
+        (void)RunCleanExitTeardownInternal("SteamAPI_Shutdown", false, nullptr);
+    }
     DiagLog_Printf("SHUTDOWN", "Pre-SteamAPI_Shutdown hook: releasing GNS, callbacks, and UGC interfaces");
     SteamP2P_OnBeforeSteamApiShutdown();
     ModSync_OnSteamApiShutdown();
@@ -467,12 +480,12 @@ static void RunBeforeSteamApiShutdownHooks(FnSteamApiShutdown origFn)
 
 static void __cdecl HookedSteamApiShutdown(void)
 {
-    RunBeforeSteamApiShutdownHooks(g_origSteamApiShutdown);
+    RunBeforeSteamApiShutdownHooks(g_origSteamApiShutdown, true);
 }
 
 void ImGuiHook_InvokeSteamApiShutdownForTest(void (__cdecl* mockOrigShutdown)(void))
 {
-    RunBeforeSteamApiShutdownHooks(mockOrigShutdown);
+    RunBeforeSteamApiShutdownHooks(mockOrigShutdown, false);
 }
 
 void ImGuiHook_InstallExitProcessHooks()
