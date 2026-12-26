@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed Two-States vehicle ownership (pointer-keyed tracking, automatic legacy-save healing & per-state auto-replace isolation), road/rail construction site (+0x5D0) territory & SoftSync identity, winter road tire-track/snowplow false network desyncs, post-CityDelete [bld+0x108] crash scrub, and empty-schedule scheduleIdx convergence.",
+                "v%s (Protocol %d) - Fixed citizen shift-speed (+0x670) & post-load sky/road-wetness (SetSky) desyncs, building placement collision parity for underground pipes & off-camera roads (0x5942B0 shortlist), road vehicle SoftSync (>=50m snap, corridor/pathNodeIdx, 0..2 office schedules, atomic docked storage), and SteamAPI_Shutdown exit teardown.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

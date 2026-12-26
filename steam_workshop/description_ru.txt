@@ -1,7 +1,7 @@
-[h1]☭ RepublicMP v1.8.38 — Кооперативный мультиплеер (RU / EN)[/h1]
+[h1]☭ RepublicMP v1.8.39 — Кооперативный мультиплеер (RU / EN)[/h1]
 
-[b]Новое в v1.8.38 (Protocol 77):[/b] Точное владение транспортом по [i]VEHICLE*[/i] в «2 гос-вах» + авто-лечение старых сейвов ([i]vehicle_owners_v2[/i]) и раздельная автозамена; координаты дорожных/ЖД-строек ([i]+0x5D0[/i]); фикс зимнего [i]DESYNC: networks[/i] от следов шин и снегоочистителей; зачистка [i][bld+0x108][/i] после [i]CityDelete[/i] и [i]scheduleIdx[/i] ([i]-1 <-> 0[/i]).
-[b]В v1.8.34–1.8.37:[/b] [b]Ctrl[/b]-подавление и авто-подключение портов, [i]SteamAPI_Shutdown[/i], DLC ([i]cwc/[/i]), до 10 игроков, лобби ГОСПЛАН, дозаход, 4 режима скорости/паузы, проезд на красный, фикс [i]0x3383C7[/i] и [i]30x30 км[/i].
+[b]Новое в v1.8.39 (Protocol 77):[/b] Фиксы рассинхронов скорости смены граждан ([i]+0x670[/i]), неба и влажности дорог после загрузки ([i]SetSky[/i]), постановки зданий у подземных труб и вне камеры ([i]0x5942B0[/i] + [i]presetCurveMode[/i]), мягкой синхронизации транспорта и складов ([i]>=50 м[/i] road-snap, [i]+0x700/+0xC80[/i], [i]0..2[/i] маршруты СК/лесопилок, атомарный груз) и чистого выхода ([i]SteamAPI_Shutdown[/i]).
+[b]В v1.8.34–1.8.38:[/b] Владение ТС по [i]VEHICLE*[/i] в «2 гос-вах» + лечение старых сейвов, стройки дорог/ЖД ([i]+0x5D0[/i]), зимний снег, [b]Ctrl[/b]/авто-соединения, до 10 игроков, лобби ГОСПЛАН, дозаход, 4 режима скорости/паузы.
 [b]В v1.8.28–1.8.33:[/b] Граница «2 гос-в» (`X=0`/`X=Z`), семафоры/знаки/поезда (`65536`), синк DLL-модов, `C3D_FOREST`, терраформинг.
 
 Кооператив [b]Lockstep[/b]: [b]Steam P2P в 1 клик[/b] и [b]автопоиск LAN / Radmin VPN / Hamachi / ZeroTier (без Steam)[/b], [b]нативное меню[/b] ([b]v1.2.0.9[/b]), режим [b]«Два государства»[/b], [b]синхронизация модов Workshop[/b] и [b]60–144+ FPS интерполяция[/b]!
@@ -23,7 +23,7 @@
 [/list]
 
 [h2]🚀 Установка и запуск (RU):[/h2]
-1. Подпишитесь на мод в Steam Workshop (все игроки, [b]v1.8.38[/b]).
+1. Подпишитесь на мод в Steam Workshop (все игроки, [b]v1.8.39[/b]).
 2. Откройте папку мода (`Steam\steamapps\workshop\content\784150\3823543010\`) и [b]один раз[/b] запустите [b]START-COOP.bat[/b] (скопирует `dinput8.dll` и иконки в `SovietRepublic\`).
 3. Далее запускайте игру кнопкой [b]«Играть»[/b] в Steam — обновления подхватываются автоматически!
 4. [b]Хост:[/b] `КООПЕРАТИВ` -> `Создать сервер` -> настройте число игроков (`2..10`) и дозаход -> выберите сохранение и жмите [i]«Начать игру»[/i] в лобби.
@@ -31,9 +31,9 @@
 
 [hr][/hr]
 
-[h1]🇬🇧 RepublicMP v1.8.38 — Co-op Multiplayer for Workers & Resources[/h1]
+[h1]🇬🇧 RepublicMP v1.8.39 — Co-op Multiplayer for Workers & Resources[/h1]
 
-[b]New in v1.8.38 (Protocol 77):[/b] Two-States pointer-keyed vehicle ownership + automatic legacy-save healing & separate auto-replace rules, road/rail site ([i]+0x5D0[/i]) ownership & SoftSync identity, winter tire-track/snowplow [i]StateHash[/i] fix, post-[i]CityDelete[/i] [i][bld+0x108][/i] scrub, and empty-schedule [i]scheduleIdx[/i] heal. Includes v1.8.34–1.8.37 Ctrl/auto-connections, 10-player co-op, hot-join & 4 speed modes.
+[b]New in v1.8.39 (Protocol 77):[/b] Fixed citizen shift-speed ([i]+0x670[/i]) & post-load sky/road-wetness ([i]SetSky[/i]) desyncs, building placement collision parity for underground pipes & off-frustum roads ([i]0x5942B0[/i]), road vehicle SoftSync ([i]>=50 m[/i] snap, corridor/[i]pathNodeIdx[/i], [i]0..2[/i] office schedules, atomic docked storage), and [i]SteamAPI_Shutdown[/i] exit teardown. Includes v1.8.34–1.8.38 Two-States pointer vehicle ownership, Ctrl/auto-connections, 10-player co-op & hot-join.
 
 [h2]🔥 Key Features (EN):[/h2]
 [list]
@@ -47,7 +47,7 @@
 [/list]
 
 [h2]🚀 Installation & Launch (EN):[/h2]
-1. Subscribe on Steam Workshop (all players, [b]v1.8.38[/b]).
+1. Subscribe on Steam Workshop (all players, [b]v1.8.39[/b]).
 2. Run [b]START-COOP.bat[/b] [b]once[/b] from `Steam\steamapps\workshop\content\784150\3823543010\`. Launch via Steam [b]"Play"[/b]!
 3. [b]Host:[/b] `CO-OP -> Host Server` -> configure max players (`2..10`) / hot-join -> launch & start in Gosplan lobby.
 4. [b]Client:[/b] `CO-OP -> Join Server` -> click [b]LAN / Radmin / Hamachi / ZeroTier[/b] or [b]"Host: <Friend> [X/N]"[/b] (works Steam-free too).
