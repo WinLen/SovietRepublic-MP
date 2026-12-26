@@ -9166,7 +9166,41 @@ static bool SubTest_V1824_WeatherResetHashAndLockstepMute()
     *reinterpret_cast<float*>(world + 0xE84u) = 88.0f;
     *reinterpret_cast<int32_t*>(world + 0xE9Cu) = 13;
 
+    struct SetSkyOverrideCapture {
+        int calls = 0;
+        void* world = nullptr;
+        int targetSky = -99;
+        int fromSky = -99;
+        float blend = -1.0f;
+        int32_t skyAtCall = -99;
+    };
+    static SetSkyOverrideCapture s_setSkyCap;
+    s_setSkyCap = {};
+    struct ScopedSetSkyOverride {
+        ScopedSetSkyOverride()
+        {
+            Weather_SetSetSkyOverrideForTest([](void* wPtr, int targetSky, int fromSky, float blend) {
+                ++s_setSkyCap.calls;
+                s_setSkyCap.world = wPtr;
+                s_setSkyCap.targetSky = targetSky;
+                s_setSkyCap.fromSky = fromSky;
+                s_setSkyCap.blend = blend;
+                if (wPtr) {
+                    s_setSkyCap.skyAtCall = *reinterpret_cast<const int32_t*>(
+                        static_cast<const BYTE*>(wPtr) + WORLD_WEATHER_SKY_OFFSET);
+                }
+            });
+        }
+        ~ScopedSetSkyOverride() { Weather_SetSetSkyOverrideForTest(nullptr); }
+    } setSkyGuard;
+
+    *reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SKY_OFFSET) = 2;
     Weather_ResetForDeterministicLoad(g_mockExeBuffer);
+    TEST_CHECK(s_setSkyCap.calls == 1);
+    TEST_CHECK(s_setSkyCap.world == world);
+    TEST_CHECK(s_setSkyCap.targetSky == 0 && s_setSkyCap.fromSky == 0);
+    TEST_CHECK_NEAR(s_setSkyCap.blend, 14.999f, 1e-4f);
+    TEST_CHECK(s_setSkyCap.skyAtCall == 0);
 
     TEST_CHECK(*reinterpret_cast<float*>(world + WORLD_WEATHER_SNOW_DAY_TIMER_OFFSET) == 0.0f);
     TEST_CHECK(*reinterpret_cast<int32_t*>(world + WORLD_WEATHER_SNOW_ACCUM_FLAG_OFFSET) == 0);
@@ -9254,6 +9288,62 @@ static bool SubTest_V1824_WeatherResetHashAndLockstepMute()
     *reinterpret_cast<uint8_t**>(seg.data() + SEG_SNOW_END_OFFSET) = snowBytes.data() + 3u;
     TEST_CHECK(StateHash_Compute(&sSnowLenMut));
     TEST_CHECK(sSnowLenMut.hashNetworks != sBase.hashNetworks);
+
+    // 4. DESYNC_DUMP[weather] logs distinct 16-hex weatherH= & netSegH= sub-hashes and skyIni=
+    {
+        std::vector<BYTE> fakeEngine(0x1000u, 0u);
+        std::vector<BYTE> fakeLight(0x300u, 0u);
+        strcpy_s(reinterpret_cast<char*>(fakeLight.data() + C3D_LIGHTING_INI_NAME_OFF), 64, "weathers/overcast1.ini");
+        *reinterpret_cast<BYTE**>(fakeEngine.data() + C3D_ENGINE_BLEND_FROM_SKY_OFF) = fakeLight.data();
+        *reinterpret_cast<BYTE**>(g_mockExeBuffer + ENGINE_RVA) = fakeEngine.data();
+
+        auto captureWeatherDump = [](unsigned long long tick) -> std::string {
+            static std::string s_buf;
+            s_buf.clear();
+            struct HostLogGuard {
+                void (*orig)(const char*, ...);
+                explicit HostLogGuard(void (*fn)(const char*, ...)) : orig(g_mockHost.log) { g_mockHost.log = fn; }
+                ~HostLogGuard() { g_mockHost.log = orig; }
+            } guard([](const char* fmt, ...) {
+                if (!fmt) return;
+                char line[512] = {};
+                va_list ap;
+                va_start(ap, fmt);
+                vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+                va_end(ap);
+                s_buf.append(line);
+                s_buf.push_back('\n');
+            });
+            StateHash_LogDesyncBreakdown("networks", tick);
+            return s_buf;
+        };
+
+        const std::string dumpOvercast = captureWeatherDump(42ULL);
+        const size_t wPos = dumpOvercast.find("DESYNC_DUMP[weather] t=42 ");
+        TEST_CHECK(wPos != std::string::npos);
+        const size_t whPos = dumpOvercast.find("weatherH=", wPos);
+        const size_t nhPos = dumpOvercast.find("netSegH=", wPos);
+        TEST_CHECK(whPos != std::string::npos && nhPos != std::string::npos);
+        const std::string weatherHex = dumpOvercast.substr(whPos + 9u, 16u);
+        const std::string netSegHex = dumpOvercast.substr(nhPos + 8u, 16u);
+        auto isHex16 = [](const std::string& s) {
+            if (s.size() != 16u) return false;
+            for (char c : s) {
+                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
+            }
+            return true;
+        };
+        TEST_CHECK(isHex16(weatherHex) && isHex16(netSegHex));
+        TEST_CHECK(weatherHex != netSegHex);
+        TEST_CHECK(dumpOvercast.find("skyIni=weathers/overcast1.ini", wPos) != std::string::npos);
+
+        *reinterpret_cast<BYTE**>(fakeEngine.data() + C3D_ENGINE_BLEND_FROM_SKY_OFF) = nullptr;
+        const std::string dumpNone = captureWeatherDump(43ULL);
+        const size_t wPos2 = dumpNone.find("DESYNC_DUMP[weather] t=43 ");
+        TEST_CHECK(wPos2 != std::string::npos);
+        TEST_CHECK(dumpNone.find("skyIni=<none>", wPos2) != std::string::npos);
+        *reinterpret_cast<BYTE**>(g_mockExeBuffer + ENGINE_RVA) = nullptr;
+    }
 
     ResetMockWorldMemory();
     return true;
@@ -10494,14 +10584,14 @@ static bool SubTest_V1829_CitizenShiftMulDeterminismAndVisualIsolation()
     int lowHalf = 0;
     int highHalf = 0;
     int seedChangedCount = 0;
+    TEST_CHECK(CIT_POST_SHIFT_REST_TIMER_OFF == 0x10u);
     for (int i = 0; i < 64; ++i) {
-        const uint32_t personalBits = static_cast<uint32_t>(0x3F000000u + (i * 0x00123457u));
         const float mA = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
-            30000 + i, 31000 + (i * 3), 32000 + (i * 7), personalBits, (i & 1) ? 1 : 0, seedA);
+            30000 + i, 31000 + (i * 3), 32000 + (i * 7), (i & 1) ? 1 : 0, seedA);
         const float mAgain = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
-            30000 + i, 31000 + (i * 3), 32000 + (i * 7), personalBits, (i & 1) ? 1 : 0, seedA);
+            30000 + i, 31000 + (i * 3), 32000 + (i * 7), (i & 1) ? 1 : 0, seedA);
         const float mB = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(
-            30000 + i, 31000 + (i * 3), 32000 + (i * 7), personalBits, (i & 1) ? 1 : 0, seedB);
+            30000 + i, 31000 + (i * 3), 32000 + (i * 7), (i & 1) ? 1 : 0, seedB);
         TEST_CHECK(mA == mAgain);
         TEST_CHECK(mA >= 0.8f && mA <= 1.2f);
         TEST_CHECK(mB >= 0.8f && mB <= 1.2f);
@@ -10579,6 +10669,43 @@ static bool SubTest_V1829_CitizenShiftMulDeterminismAndVisualIsolation()
     TEST_CHECK(hostShiftSpeed == clientShiftSpeed);
     TEST_CHECK(memcmp(hostCit.data() + CIT_WORK_SPEED_MUL_OFFSET,
                       clientCit.data() + CIT_WORK_SPEED_MUL_OFFSET, sizeof(float)) == 0);
+
+    // 4. [cit + 0x10] (post-shift rest timer) mutation invariance across 45.0f / 12.3f / -0.0143f
+    std::vector<BYTE> restCit = makeForeignWorker(11);
+    const float restTimers[3] = { 45.0f, 12.3f, -0.0143f };
+    float mulByTimer[3] = {};
+    for (int k = 0; k < 3; ++k) {
+        memcpy(restCit.data() + CIT_POST_SHIFT_REST_TIMER_OFF, &restTimers[k], sizeof(float));
+        TEST_CHECK(SimPatches_ApplyDeterministicCitizenShiftSpeedMul(restCit.data(), seedA));
+        memcpy(&mulByTimer[k], restCit.data() + CIT_WORK_SPEED_MUL_OFFSET, sizeof(float));
+    }
+    TEST_CHECK(memcmp(&mulByTimer[0], &mulByTimer[1], sizeof(float)) == 0);
+    TEST_CHECK(memcmp(&mulByTimer[0], &mulByTimer[2], sizeof(float)) == 0);
+
+    // 5. SimPatches_NormalizeWorldAfterLoad normalizes [cit + 0x670] across all loaded citizens,
+    //    including citizens with non-null [cit + 0x598] (which skip 0x864570 in CITIZEN::Load).
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> loadedCit0 = makeForeignWorker(21);
+    std::vector<BYTE> loadedCit1 = makeForeignWorker(22);
+    std::vector<BYTE> fakeWorkBld(0x100u, 0u);
+    *reinterpret_cast<BYTE**>(loadedCit0.data() + 0x598u) = fakeWorkBld.data();
+    *reinterpret_cast<BYTE**>(loadedCit1.data() + 0x598u) = nullptr;
+    const float badMul0 = 1.19f;
+    const float badMul1 = 0.81f;
+    memcpy(loadedCit0.data() + CIT_WORK_SPEED_MUL_OFFSET, &badMul0, sizeof(float));
+    memcpy(loadedCit1.data() + CIT_WORK_SPEED_MUL_OFFSET, &badMul1, sizeof(float));
+    std::vector<BYTE*> worldCits = { loadedCit0.data(), loadedCit1.data() };
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, worldCits);
+
+    Determinism_SetSeedForTest(seedA);
+    SimPatches_NormalizeWorldAfterLoad(g_mockExeBuffer);
+    const float expectCit0 = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(30012 + 21, 31045 + 21, 32003 + 21, 2, seedA);
+    const float expectCit1 = SimPatches_ComputeDeterministicCitizenShiftSpeedMul(30012 + 22, 31045 + 22, 32003 + 22, 2, seedA);
+    float actualCit0 = 0.0f, actualCit1 = 0.0f;
+    memcpy(&actualCit0, loadedCit0.data() + CIT_WORK_SPEED_MUL_OFFSET, sizeof(float));
+    memcpy(&actualCit1, loadedCit1.data() + CIT_WORK_SPEED_MUL_OFFSET, sizeof(float));
+    TEST_CHECK(memcmp(&actualCit0, &expectCit0, sizeof(float)) == 0);
+    TEST_CHECK(memcmp(&actualCit1, &expectCit1, sizeof(float)) == 0);
 
     Determinism_SetSimRngWindowForTest(0UL, false, false, false, 0UL);
     Determinism_SetActiveForTest(false);

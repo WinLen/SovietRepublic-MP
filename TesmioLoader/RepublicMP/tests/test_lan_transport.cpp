@@ -6236,6 +6236,41 @@ bool VerifySubTestE_MaxPlayersHandshakeAndLockedDlc()
     TEST_CHECK(memcmp(g_mockExeBuffer + 0x9E0838u, expectedMasked, sizeof(expectedMasked)) == 0);
     ModSync_RestoreSessionDlcMask(g_mockExeBuffer);
     TEST_CHECK(memcmp(g_mockExeBuffer + 0x9E0838u, allFiveOwned, sizeof(allFiveOwned)) == 0);
+
+    // Locked DLC log labels must say (local=0x0002 locked=0x0000 common=0x0000, never swapped host=/client=
+    {
+        ModSync_ResetDlcMaskCacheForTest();
+        const BYTE onlyDlc2Owned[5] = { 0u, 1u, 0u, 0u, 0u };
+        memcpy(g_mockExeBuffer + 0x9E0838u, onlyDlc2Owned, sizeof(onlyDlc2Owned));
+
+        static std::string s_dlcLogBuf;
+        s_dlcLogBuf.clear();
+        struct DlcHostLogGuard {
+            void (*orig)(const char*, ...);
+            explicit DlcHostLogGuard(void (*fn)(const char*, ...)) : orig(g_mockHost.log) { g_mockHost.log = fn; }
+            ~DlcHostLogGuard() { g_mockHost.log = orig; }
+        } hostLogGuard([](const char* fmt, ...) {
+            if (!fmt) return;
+            char line[512] = {};
+            va_list ap;
+            va_start(ap, fmt);
+            vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+            va_end(ap);
+            s_dlcLogBuf.append(line);
+            s_dlcLogBuf.push_back('\n');
+        });
+        LogCaptureGuard diagCap;
+
+        TEST_CHECK(ModSync_ApplyLockedCommonDlcMask(g_mockExeBuffer, 0x0002u, 0x0000u, true));
+        TEST_CHECK(s_dlcLogBuf.find("(local=0x0002 locked=0x0000 common=0x0000") != std::string::npos);
+        TEST_CHECK(s_dlcLogBuf.find("host=0x0000 client=0x0002") == std::string::npos);
+        TEST_CHECK(diagCap.HasRegex("local=0x0002 locked=0x0000"));
+        TEST_CHECK(!diagCap.HasRegex("host=0x0000 client=0x0002"));
+
+        ModSync_RestoreSessionDlcMask(g_mockExeBuffer);
+        TEST_CHECK(memcmp(g_mockExeBuffer + 0x9E0838u, onlyDlc2Owned, sizeof(onlyDlc2Owned)) == 0);
+        ModSync_ResetDlcMaskCacheForTest();
+    }
     return true;
 }
 

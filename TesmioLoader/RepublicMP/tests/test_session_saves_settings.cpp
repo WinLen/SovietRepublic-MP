@@ -3426,11 +3426,187 @@ static bool SubTest_CrashUpload_PrevCrashDedupAndNewestFaultModule()
     return true;
 }
 
+static bool ZipContainsEntryName(const std::vector<unsigned char>& zip, const char* name)
+{
+    const size_t n = name ? strlen(name) : 0u;
+    if (n == 0u || zip.size() < n) return false;
+    return std::search(zip.begin(), zip.end(),
+                       reinterpret_cast<const unsigned char*>(name),
+                       reinterpret_cast<const unsigned char*>(name) + n) != zip.end();
+}
+
+static bool SubTest_CrashUpload_V1838PrevCrashAttributionAndDesyncRemoteBundle()
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(g_mockBaseDir) / "v1838_crash_remote_suite";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path gameDir = root / "game";
+    const fs::path baseDir = root / "base";
+    fs::create_directories(gameDir, ec);
+    fs::create_directories(baseDir, ec);
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{ root };
+
+    auto writeTextFile = [](const fs::path& p, const std::string& data, uint64_t mtime100ns = 0ULL) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+        ofs.close();
+        if (mtime100ns != 0ULL) {
+            HANDLE h = CreateFileA(p.string().c_str(), FILE_WRITE_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                FILETIME ft = {};
+                ft.dwLowDateTime = static_cast<DWORD>(mtime100ns & 0xFFFFFFFFULL);
+                ft.dwHighDateTime = static_cast<DWORD>(mtime100ns >> 32);
+                SetFileTime(h, nullptr, nullptr, &ft);
+                CloseHandle(h);
+            }
+        }
+    };
+
+    const std::string gStr = gameDir.string();
+    const std::string bStr = baseDir.string();
+
+    // 1. PREV_CRASH version/CRC/unloaded-RIP attribution + disagreeing .prev.log exclusion + HTTP-200 unlink
+    constexpr uint64_t kCrashFt = 134100000000000000ULL;
+    constexpr uint64_t kOtherFt = kCrashFt + 48ULL * 3600ULL * 10000000ULL; // +48h later session
+    const fs::path lastCrash = gameDir / "RepublicMP_LastCrash.log";
+    const fs::path diagPrev  = gameDir / "RepublicMP_Diagnostics.prev.log";
+    const fs::path ldrPrev   = baseDir / "tesmioloader.prev.log";
+    writeTextFile(lastCrash,
+                  "[2026-12-23 19:31:51.100] [TID:23060] [CRASH  ] [UEF] EXCEPTION 0xC0000005 at 0x00007FFDCD1028D7\r\n"
+                  "[CRASH] version=1.8.36 crc32=1435DC7C fault_mod=unknown fault_rva=0x0\r\n",
+                  kCrashFt);
+    writeTextFile(diagPrev,
+                  "[2026-12-25 20:31:45.000] [TID:1001] [INIT   ] Version: v1.8.38\r\n"
+                  "[2026-12-25 20:32:00.000] [TID:1001] [INFO   ] Unrelated newer session\r\n",
+                  kOtherFt);
+    writeTextFile(ldrPrev,
+                  "[20:31:45.000] tesmioloader started\r\n",
+                  kOtherFt);
+
+    const unsigned int flags = DIAG_PREV_CRASH_LAST_FILE;
+    CrashUploadMeta meta = {};
+    strcpy_s(meta.reason, "PREV_CRASH");
+    strcpy_s(meta.role, "CLIENT");
+    strcpy_s(meta.version, REPUBLICMP_VERSION);
+    meta.dllCrc = 0xDEADBEEFu;
+
+    CrashUpload_PopulatePrevCrashMetaForDir(gStr.c_str(), bStr.c_str(), flags, meta);
+    const std::string json = CrashUpload_BuildReportInfoJson(meta);
+    TEST_CHECK(json.find("\"version\": \"1.8.36\"") != std::string::npos);
+    TEST_CHECK(json.find("\"dll_crc\": \"1435DC7C\"") != std::string::npos);
+    TEST_CHECK(json.find("\"fault_module\": \"unknown@0x7FFDCD1028D7\"") != std::string::npos);
+
+    std::vector<unsigned char> zipMismatch;
+    TEST_CHECK(CrashUpload_BuildReportZip(gStr.c_str(), bStr.c_str(), meta, zipMismatch, flags));
+    TEST_CHECK(ZipContainsEntryName(zipMismatch, "RepublicMP_LastCrash.log"));
+    TEST_CHECK(!ZipContainsEntryName(zipMismatch, "RepublicMP_Diagnostics.prev.log"));
+    TEST_CHECK(!ZipContainsEntryName(zipMismatch, "tesmioloader.prev.log"));
+
+    // Matching same-session .prev.log files MUST be included on PREV_CRASH
+    writeTextFile(diagPrev,
+                  "[2026-12-23 19:20:00.000] [TID:23060] [INIT   ] Version: v1.8.36\r\n"
+                  "[2026-12-23 19:31:50.900] [TID:23060] [CRASH  ] pre-crash line\r\n",
+                  kCrashFt);
+    writeTextFile(ldrPrev,
+                  "[19:20:00.000] tesmioloader started\r\n",
+                  kCrashFt);
+    std::vector<unsigned char> zipMatch;
+    TEST_CHECK(CrashUpload_BuildReportZip(gStr.c_str(), bStr.c_str(), meta, zipMatch, flags));
+    TEST_CHECK(ZipContainsEntryName(zipMatch, "RepublicMP_LastCrash.log"));
+    TEST_CHECK(ZipContainsEntryName(zipMatch, "RepublicMP_Diagnostics.prev.log"));
+    TEST_CHECK(ZipContainsEntryName(zipMatch, "tesmioloader.prev.log"));
+
+    // Post-HTTP-200 unlink: httpOk=false keeps LastCrash.log; httpOk=true unlinks it and marks fingerprint
+    const uint64_t prevFp = CrashUpload_ComputeFingerprintForFlags(gStr.c_str(), bStr.c_str(), flags);
+    const uint64_t lastFp = CrashUpload_ComputeFingerprintForFlags(gStr.c_str(), bStr.c_str(), DIAG_PREV_CRASH_LAST_FILE);
+    TEST_CHECK(prevFp != 0ULL && lastFp != 0ULL);
+    CrashUpload_CompletePrevCrashUpload(gStr.c_str(), bStr.c_str(), prevFp, lastFp, /*httpOk=*/false);
+    TEST_CHECK(fs::exists(lastCrash, ec));
+    TEST_CHECK(!CrashUpload_HasUploadedFingerprint(gStr.c_str(), prevFp));
+
+    CrashUpload_CompletePrevCrashUpload(gStr.c_str(), bStr.c_str(), prevFp, lastFp, /*httpOk=*/true);
+    TEST_CHECK(!fs::exists(lastCrash, ec));
+    TEST_CHECK(CrashUpload_HasUploadedFingerprint(gStr.c_str(), prevFp));
+
+    // 2. DESYNC .prev.log exclusion + async 1800ms/100ms RemoteLogs\DESYNC_* -> remote/* ZIP bundling
+    const fs::path desyncGame = root / "desync_game";
+    const fs::path desyncBase = root / "desync_base";
+    fs::create_directories(desyncGame, ec);
+    fs::create_directories(desyncBase, ec);
+    const std::string dgStr = desyncGame.string();
+    const std::string dbStr = desyncBase.string();
+
+    writeTextFile(desyncGame / "RepublicMP_Diagnostics.log", "[2026-12-26 10:00:00.000] live diag\r\n");
+    writeTextFile(desyncBase / "tesmioloader.log", "[10:00:00.000] live loader\r\n");
+    writeTextFile(desyncGame / "RepublicMP_Diagnostics.prev.log", "[2026-12-25 09:00:00.000] stale prev diag\r\n");
+    writeTextFile(desyncBase / "tesmioloader.prev.log", "[09:00:00.000] stale prev loader\r\n");
+    writeTextFile(desyncGame / "RepublicMP_LastCrash.log", "[CRASH] stale crash\r\n");
+
+    std::vector<unsigned char> clientBundle;
+    TEST_CHECK(DiagLog_BuildClientLogBundleForDir(dgStr.c_str(), dbStr.c_str(), clientBundle, "DESYNC"));
+    TEST_CHECK(!clientBundle.empty());
+
+    FILETIME ftNow = {};
+    GetSystemTimeAsFileTime(&ftNow);
+    const uint64_t minFt = (static_cast<uint64_t>(ftNow.dwHighDateTime) << 32) | ftNow.dwLowDateTime;
+
+    char savedSessionDir[MAX_PATH] = {};
+    std::atomic<bool> saveOk{ false };
+    std::thread writerThread([&]() {
+        Sleep(200);
+        const bool ok = DiagLog_SaveRemoteClientLogBundleToDir(
+            dgStr.c_str(), clientBundle.data(), clientBundle.size(), 2,
+            savedSessionDir, sizeof(savedSessionDir));
+        if (ok && savedSessionDir[0]) {
+            writeTextFile(fs::path(savedSessionDir) / ".dotfile.log", "unsafe dotfile\r\n");
+        }
+        saveOk.store(ok, std::memory_order_release);
+    });
+
+    char foundDir[MAX_PATH] = {};
+    const ULONGLONG t0 = GetTickCount64();
+    const bool waitedOk = CrashUpload_WaitForFreshRemoteDesyncDir(
+        dgStr.c_str(), minFt, 1800UL, 100UL, foundDir, sizeof(foundDir));
+    const ULONGLONG elapsedMs = GetTickCount64() - t0;
+    writerThread.join();
+
+    TEST_CHECK(saveOk.load(std::memory_order_acquire));
+    TEST_CHECK(waitedOk);
+    TEST_CHECK(elapsedMs < 1500ULL);
+    TEST_CHECK(savedSessionDir[0] != '\0');
+    TEST_CHECK(!fs::exists(fs::path(savedSessionDir) / "RepublicMP_Diagnostics.prev.log", ec));
+    TEST_CHECK(!fs::exists(fs::path(savedSessionDir) / "tesmioloader.prev.log", ec));
+    TEST_CHECK(!fs::exists(fs::path(savedSessionDir) / "RepublicMP_LastCrash.log", ec));
+
+    CrashUploadMeta metaHostDesync = {};
+    strcpy_s(metaHostDesync.reason, "DESYNC");
+    strcpy_s(metaHostDesync.role, "HOST");
+    strcpy_s(metaHostDesync.version, REPUBLICMP_VERSION);
+    std::vector<unsigned char> zipDesync;
+    TEST_CHECK(CrashUpload_BuildReportZip(dgStr.c_str(), dbStr.c_str(), metaHostDesync, zipDesync,
+                                          CRASH_UPLOAD_AUTO_PREV_FLAGS, minFt));
+    TEST_CHECK(ZipContainsEntryName(zipDesync, "remote/info.txt"));
+    TEST_CHECK(ZipContainsEntryName(zipDesync, "remote/RepublicMP_Diagnostics.log"));
+    TEST_CHECK(ZipContainsEntryName(zipDesync, "remote/tesmioloader.log"));
+    TEST_CHECK(!ZipContainsEntryName(zipDesync, "RepublicMP_Diagnostics.prev.log"));
+    TEST_CHECK(!ZipContainsEntryName(zipDesync, "tesmioloader.prev.log"));
+    TEST_CHECK(!ZipContainsEntryName(zipDesync, "RepublicMP_LastCrash.log"));
+    TEST_CHECK(!ZipContainsEntryName(zipDesync, "remote/.dotfile.log"));
+    return true;
+}
+
 bool Test_CrashUpload_ZipBundleDedupAndHttpPost()
 {
     return SubTest_CrashUpload_BuildZipAndCap() &&
            SubTest_CrashUpload_SettingsAndHttpPost() &&
-           SubTest_CrashUpload_PrevCrashDedupAndNewestFaultModule();
+           SubTest_CrashUpload_PrevCrashDedupAndNewestFaultModule() &&
+           SubTest_CrashUpload_V1838PrevCrashAttributionAndDesyncRemoteBundle();
 }
 
 // ---------------------------------------------------------------------------

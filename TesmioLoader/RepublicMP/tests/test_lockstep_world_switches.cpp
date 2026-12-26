@@ -3610,7 +3610,7 @@ static bool SubTest_PlacementGuard_ActivePedDragDoesNotTeleportCommittedNode()
     *(pedMgr.data() + 0x312u) = 1u;
     const float initStartDir[6] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
     memcpy(pedMgr.data() + 0x328u, initStartDir, sizeof(initStartDir));
-    *reinterpret_cast<int*>(g_mockExeBuffer + 0xA32150u) = 2; // CAMPAIGN_RVA: must NEVER be mutated
+    *reinterpret_cast<int*>(g_mockExeBuffer + 0xA32150u) = 2; // WORLD_PRESET_CURVE_MODE_OFFSET: normalized to -1 during replay, restored to 2 on exit
     *reinterpret_cast<float*>(world + 0xFC0u) = 3.5f;
     *reinterpret_cast<__int64*>(world + 0xF778u) = 0x12340000ll;
     *(world + 0xF6F8u) = 1u;
@@ -3622,7 +3622,7 @@ static bool SubTest_PlacementGuard_ActivePedDragDoesNotTeleportCommittedNode()
     }
 
     g_v1818Mock = {};
-    g_v1818Mock.expectedCampaign = 2;
+    g_v1818Mock.expectedCampaign = -1;
     g_v1818Mock.addPedLiveNodes = true;
     g_v1818Mock.dirtyHoverGlobals = true;
     g_v1818Mock.pedMgr = pedMgr.data();
@@ -6730,10 +6730,11 @@ static bool SubTest_V1827_SecondRoadPlacementAfterDemolishParity()
     TEST_CHECK(PlacementCollision_ShouldSuppressShortlistForTest(nestedDragStepRet, false, true));
     TEST_CHECK(PlacementCollision_ShouldSuppressShortlistForTest(directToolRet, false, false));
 
-    // 3) BuildSync_TestPlacementReplayContextNormalize: CAMPAIGN_RVA (0xA32150 = WORLD+0x13230) is preserved
-    //    untouched (e.g. campaign=2), while asymmetric MIRROR_EFFECTIVE_OFFSET and SNAP_TARGET_PTR_OFFSET are
-    //    normalized identically during placement replay and hover/snap globals stay cleared on exit!
-    *reinterpret_cast<int*>(g_mockExeBuffer + PRESET_CURVE_MODE_RVA) = 2; // CAMPAIGN_RVA must stay 2!
+    // 3) BuildSync_TestPlacementReplayContextNormalize: WORLD_PRESET_CURVE_MODE_OFFSET (0x13230 = 0xA32150) is
+    //    explicitly normalized to -1 during placement replay (so preset curve mode never disables MIRRORZ or
+    //    BUILDING_SLOW_ROTATE) and restored to its pre-replay value (2) on exit, while asymmetric
+    //    MIRROR_EFFECTIVE_OFFSET and SNAP_TARGET_PTR_OFFSET are normalized identically during replay.
+    *reinterpret_cast<int*>(g_mockExeBuffer + PRESET_CURVE_MODE_RVA) = 2; // saved & restored to 2 on exit
     world[MIRROR_TOGGLE_OFFSET] = 0u;
     world[MIRROR_EFFECTIVE_OFFSET] = 0u;
     *reinterpret_cast<long long*>(world + SNAP_TARGET_PTR_OFFSET) = 0x77778888LL;
@@ -6758,7 +6759,7 @@ static bool SubTest_V1827_SecondRoadPlacementAfterDemolishParity()
     TEST_CHECK(world[MIRROR_EFFECTIVE_OFFSET] == 0u);
     TEST_CHECK(*reinterpret_cast<const long long*>(world + SNAP_TARGET_PTR_OFFSET) == 0LL);
 
-    // Simulate Client with same save campaign (2) and opposite local mirrorEff=1, snap=0
+    // Simulate Client with same preset curve mode (2) and opposite local mirrorEff=1, snap=0
     world[MIRROR_EFFECTIVE_OFFSET] = 1u;
     *reinterpret_cast<long long*>(world + SNAP_TARGET_PTR_OFFSET) = 0LL;
 
@@ -6766,7 +6767,7 @@ static bool SubTest_V1827_SecondRoadPlacementAfterDemolishParity()
         reinterpret_cast<uintptr_t>(g_mockExeBuffer), reinterpret_cast<__int64>(world),
         msg, "substation", &cliDuringCampaign, &cliDuringMirrorEff, &cliDuringSnap);
 
-    TEST_CHECK(hostDuringCampaign == 2 && cliDuringCampaign == 2);
+    TEST_CHECK(hostDuringCampaign == -1 && cliDuringCampaign == -1);
     TEST_CHECK(hostDuringMirrorEff == 1u && cliDuringMirrorEff == 1u);
     TEST_CHECK(hostDuringSnap == 0LL && cliDuringSnap == 0LL);
 
