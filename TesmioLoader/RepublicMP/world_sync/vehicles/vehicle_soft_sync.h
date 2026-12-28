@@ -10,10 +10,36 @@
 #pragma once
 
 #include "tesmio_plugin.h"
+#include <stdint.h>
 
 #ifndef SOFT_SYNC_VEH_CARGO_MAX
 #define SOFT_SYNC_VEH_CARGO_MAX 10
 #endif
+
+#define VSS_RESEARCH_PROGRESS_MAGIC 0x52534831u
+#define SOFT_SYNC_RESEARCH_ITEMS_MAX 256u
+
+#pragma pack(push, 1)
+struct VehicleSoftSyncResearchEntry {
+    uint8_t  stateSlot; // 0 = Mode=0 WORLD_RESEARCH_VEC, 1..2 = Mode=1 g_engineResearch[0..1]
+    uint8_t  available; // authoritative RESEARCH_ITEM_AVAILABLE_OFFSET
+    uint16_t techIdx;   // index in research vector (0..255)
+    float    progress;  // authoritative RESEARCH_ITEM_PROGRESS_OFFSET
+};
+#pragma pack(pop)
+static_assert(sizeof(VehicleSoftSyncResearchEntry) == 8u,
+              "VehicleSoftSyncResearchEntry wire size must be 8 bytes");
+
+unsigned TwoStates_CaptureSoftSyncResearch(const BYTE* world,
+                                           VehicleSoftSyncResearchEntry* outEntries,
+                                           unsigned maxEntries);
+void TwoStates_RefreshSoftSyncResearchEntries(const BYTE* world,
+                                              VehicleSoftSyncResearchEntry* entries,
+                                              unsigned count);
+bool TwoStates_ApplySoftSyncResearch(BYTE* world,
+                                     const VehicleSoftSyncResearchEntry* entries,
+                                     unsigned count,
+                                     bool* outAnyUpdated = nullptr);
 
 void VehicleSoftSync_Bind(const TsmHost* host);
 void VehicleSoftSync_Reset();
@@ -45,8 +71,14 @@ bool VehicleSoftSync_BuildPacketForTest(void* outBuf, size_t maxBytes, size_t* o
 bool VehicleSoftSync_BuildExactPacketForTest(void* outBuf, size_t maxBytes, size_t* outSize);
 bool VehicleSoftSync_TestShiftedBldApply();
 bool VehicleSoftSync_TestScheduleIdxHeal();
+bool VehicleSoftSync_TestV39ResearchCoStopsAndContainers();
 unsigned VehicleSoftSync_LastSweepBldSentForTest();
 unsigned VehicleSoftSync_LastSweepVehSentForTest();
+bool VehicleSoftSync_IsUrgentSweepPendingOrActiveForTest();
+int VehicleSoftSync_ComputeUrgentImmediateBatchesPerTickForTest(unsigned totalBld, unsigned totalCon, unsigned totalVeh);
+bool VehicleSoftSync_IsVehicleActivelyBayDockedForTest(const BYTE* v, bool stoppedAtBld);
+unsigned VehicleSoftSync_GetCoIdleHomeStreakForTest(unsigned vehicleId);
+unsigned long long VehicleSoftSync_GetResearchUpdatedForTest();
 
 struct VehicleSoftSyncDiagStats {
     unsigned long long batchesSent;

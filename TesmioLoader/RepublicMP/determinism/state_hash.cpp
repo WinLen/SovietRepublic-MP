@@ -503,7 +503,9 @@ static void HashResearch(BYTE* w, StateSummary* out)
             for (long long i = 0; i < limit; i++) {
                 BYTE* it = items + i * RESEARCH_ITEM_STRIDE;
                 Mix(out->hashResearch, it + RESEARCH_ITEM_AVAILABLE_OFFSET, 1);
-                MixFloat(out->hashResearch, *(float*)(it + RESEARCH_ITEM_PROGRESS_OFFSET));
+                const float prog = *(const float*)(it + RESEARCH_ITEM_PROGRESS_OFFSET);
+                const int32_t qProg = isfinite(prog) ? static_cast<int32_t>(floorf(prog * 10.0f + 0.5f)) : 0;
+                MixInt(out->hashResearch, qProg);
             }
         }
     }

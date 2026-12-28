@@ -110,23 +110,35 @@ struct VehicleSoftSyncMsg {
     unsigned count;
     VehicleSoftSyncEntry entries[SOFT_SYNC_BATCH_MAX];
 };
+
+struct VehicleSoftSyncResearchBatch {
+    unsigned magic; // VSS_RESEARCH_PROGRESS_MAGIC (0x52534831u)
+    unsigned count;
+    VehicleSoftSyncResearchEntry entries[SOFT_SYNC_RESEARCH_ITEMS_MAX];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(VehicleSoftSyncEntry) == 156,
               "VehicleSoftSyncEntry wire size must be 156 bytes");
-static_assert(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch) <= LS_MAX_PAYLOAD,
+static_assert(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch) +
+                  sizeof(VehicleSoftSyncBldRolloverBatch) + sizeof(VehicleSoftSyncResearchBatch) <= LS_MAX_PAYLOAD,
               "SoftSync wire packet must fit in LS_MAX_PAYLOAD");
 
 #define VSS_TREASURY_MAGIC 0x54525359u
 #define VSS_BLD_STORAGE_MAGIC 0x42535447u
 #define VSS_BLD_ROLLOVER_MAGIC 0x42524C56u
 #define VSS_ENTRY_FLAG_EXACT_CARGO 1u
+#define VSS_ENTRY_FLAG_HAS_STOP_COUNT 2u
+#define VSS_ENTRY_FLAG_EMPTY_STOPS 4u
 #define BLD_PRODUCED_TIMER_OFFSET (BLD_PRODUCED_OFFSET + 4)
 
 static const unsigned kVehicleNodeOffsets[6] = { 0xD98, 0xE54, 0xF10, 0xFCC, 0x10B8, VEH_SIXTH_NODE_OFFSET };
 
 struct SoftSyncHostSweepState {
     bool active;
+    bool urgent;
+    bool needsUrgentTopUp;
+    bool researchSent;
     unsigned blds;
     unsigned vehs;
     int sentBatches;
@@ -142,6 +154,7 @@ struct SoftSyncHostSweepState {
 };
 
 static volatile LONG g_immediateRequested = 0;
+static volatile LONG g_urgentSweepRequested = 0;
 static int g_immediateSweepLeft = 0;
 static size_t g_rollingCursor = 0;
 static size_t g_parkedRollingCursor = 0;
@@ -159,14 +172,17 @@ static SoftSyncHostSweepState g_hostSweep = {};
 static VehicleSoftSyncDiagStats g_vssDiag = {};
 static unsigned g_lastSweepBldSent = 0;
 static unsigned g_lastSweepVehSent = 0;
+static unsigned long long g_researchUpdatedCount = 0;
 
 struct SoftSyncHostScratch {
     VehicleSoftSyncMsg msg;
     VehicleSoftSyncTreasury tr;
     VehicleSoftSyncBldBatch bldBatch;
     VehicleSoftSyncBldRolloverBatch rollBatch;
+    VehicleSoftSyncResearchBatch researchBatch;
     BYTE wireBuf[sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) +
-                 sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch)];
+                 sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch) +
+                 sizeof(VehicleSoftSyncResearchBatch)];
 };
 static SoftSyncHostScratch g_hostTickScratch = {};
 
@@ -195,21 +211,67 @@ static const BYTE* g_resCacheEnd = nullptr;
 static const char* const* g_resCacheWasteBegin = nullptr;
 static const char* const* g_resCacheWasteEnd = nullptr;
 
-static constexpr unsigned kVehSelfRefPtrOffset         = 0x390u;
-static constexpr unsigned kVehPrevStopBldOffset        = 0x5E8u;
-static constexpr unsigned kVehRepathFlagOffset         = 0x668u;
-static constexpr unsigned kVehRepathTimerOffset        = 0x66Cu;
-static constexpr unsigned kVehTaskNodesBeginOffset     = 0x6A0u;
-static constexpr unsigned kVehTaskNodesEndOffset       = 0x6A8u;
-static constexpr unsigned kVehPathSegsBeginOffset      = 0x6B8u;
-static constexpr unsigned kVehPathSegsEndOffset        = 0x6C0u;
-static constexpr unsigned kVehPathNodeIdxOffset        = 0x700u;
-static constexpr unsigned kVehWaypointsAuxBeginOffset  = 0x750u;
-static constexpr unsigned kVehWaypointsAuxEndOffset    = 0x758u;
-static constexpr unsigned kVehOccNodesBeginOffset      = 0x7B8u;
-static constexpr unsigned kVehOccNodesEndOffset        = 0x7C0u;
+static constexpr int16_t  kBldCatFarmField               = 8;
+static constexpr unsigned kParkedBatchReserveMax         = 4u;
+static constexpr unsigned kCoIdleHomeReconcileMinStreak  = 3u;
+static constexpr unsigned kVehSelfRefPtrOffset           = 0x390u;
+static constexpr unsigned kVehApproachAuxBldOffset       = 0x538u;
+static constexpr unsigned kVehPrevStopBldOffset          = 0x5E8u;
+static constexpr unsigned kVehRepathFlagOffset           = 0x668u;
+static constexpr unsigned kVehRepathTimerOffset          = 0x66Cu;
+static constexpr unsigned kVehTaskNodesBeginOffset       = 0x6A0u;
+static constexpr unsigned kVehTaskNodesEndOffset         = 0x6A8u;
+static constexpr unsigned kVehPathSegsBeginOffset        = 0x6B8u;
+static constexpr unsigned kVehPathSegsEndOffset          = 0x6C0u;
+static constexpr unsigned kVehPathNodeIdxOffset          = 0x700u;
+static constexpr unsigned kVehWaypointsAuxBeginOffset    = 0x750u;
+static constexpr unsigned kVehWaypointsAuxEndOffset      = 0x758u;
+static constexpr unsigned kVehOccNodesBeginOffset        = 0x7B8u;
+static constexpr unsigned kVehOccNodesEndOffset          = 0x7C0u;
+static constexpr unsigned kBldParkingVecBeginOffset      = 0xB78u;
+static constexpr unsigned kBldParkingVecEndOffset        = 0xB80u;
+static constexpr unsigned kBldParkingOccBeginOffset      = 0xB90u;
+static constexpr unsigned kBldParkedVehiclesBeginOffset  = 0xC70u;
+static constexpr unsigned kBldParkedVehiclesEndOffset    = 0xC78u;
+static constexpr unsigned kBldParkedVehiclesCapOffset    = 0xC80u;
 static constexpr unsigned long long kDockedMismatchForceTicks = 90ULL;
 static constexpr unsigned long long kDockedMismatchStaleGapTicks = 600ULL;
+
+struct CoIdleHomeStreakEntry {
+    unsigned vehicleId;
+    uint16_t count;
+    uint16_t active;
+};
+static constexpr size_t kCoIdleStreakBuckets = 256u;
+static CoIdleHomeStreakEntry g_coIdleHomeStreaks[kCoIdleStreakBuckets] = {};
+
+static unsigned AdvanceOrClearCoIdleHomeStreak(unsigned vehicleId, bool isMatchingIdle)
+{
+    const size_t idx = (static_cast<size_t>(vehicleId) * 2166136261u) & (kCoIdleStreakBuckets - 1u);
+    CoIdleHomeStreakEntry& bucket = g_coIdleHomeStreaks[idx];
+    if (!isMatchingIdle) {
+        if (bucket.active != 0u && bucket.vehicleId == vehicleId) {
+            bucket.count = 0u;
+            bucket.active = 0u;
+        }
+        return 0u;
+    }
+    if (bucket.active != 0u && bucket.vehicleId == vehicleId) {
+        if (bucket.count < 0xFFFEu) ++bucket.count;
+        return bucket.count;
+    }
+    bucket.vehicleId = vehicleId;
+    bucket.count = 1u;
+    bucket.active = 1u;
+    return 1u;
+}
+
+unsigned VehicleSoftSync_GetCoIdleHomeStreakForTest(unsigned vehicleId)
+{
+    const size_t idx = (static_cast<size_t>(vehicleId) * 2166136261u) & (kCoIdleStreakBuckets - 1u);
+    const CoIdleHomeStreakEntry& bucket = g_coIdleHomeStreaks[idx];
+    return (bucket.active != 0u && bucket.vehicleId == vehicleId) ? bucket.count : 0u;
+}
 
 struct DockedMismatchStreakSlot {
     unsigned vehicleId;
@@ -289,6 +351,7 @@ void VehicleSoftSync_Bind(const TsmHost* host)
 void VehicleSoftSync_Reset()
 {
     InterlockedExchange(&g_immediateRequested, 0);
+    InterlockedExchange(&g_urgentSweepRequested, 0);
     g_immediateSweepLeft = 0;
     g_rollingCursor = 0;
     g_parkedRollingCursor = 0;
@@ -306,6 +369,7 @@ void VehicleSoftSync_Reset()
     memset(&g_vssDiag, 0, sizeof(g_vssDiag));
     g_lastSweepBldSent = 0;
     g_lastSweepVehSent = 0;
+    g_researchUpdatedCount = 0;
     g_vehMissTable.slots.clear();
     g_vehMissTable.stamp = 0;
     memset(g_resHashCache, 0, sizeof(g_resHashCache));
@@ -316,6 +380,7 @@ void VehicleSoftSync_Reset()
     g_resCacheWasteEnd = nullptr;
     memset(g_dockedMismatchSlots, 0, sizeof(g_dockedMismatchSlots));
     g_dockedMismatchStamp = 1u;
+    memset(g_coIdleHomeStreaks, 0, sizeof(g_coIdleHomeStreaks));
 }
 
 unsigned VehicleSoftSync_LastSweepBldSentForTest()
@@ -341,13 +406,34 @@ void VehicleSoftSync_RequestImmediate()
 
 void VehicleSoftSync_RequestImmediateSweep()
 {
+    if (g_hostSweep.active && g_immediateSweepLeft > 0) {
+        if (!g_hostSweep.urgent) {
+            g_hostSweep.urgent = true;
+            g_hostSweep.needsUrgentTopUp = true;
+            g_hostSweep.researchSent = false;
+        }
+        return;
+    }
+    InterlockedExchange(&g_urgentSweepRequested, 1);
     g_lastImmediateTick = 0;
     VehicleSoftSync_RequestImmediate();
 }
 
 bool VehicleSoftSync_ConsumeImmediateRequestedForTest()
 {
+    (void)InterlockedExchange(&g_urgentSweepRequested, 0);
     return InterlockedCompareExchange(&g_immediateRequested, 0, 1) == 1;
+}
+
+bool VehicleSoftSync_IsUrgentSweepPendingOrActiveForTest()
+{
+    if (InterlockedCompareExchange(&g_urgentSweepRequested, 0, 0) != 0) return true;
+    return g_hostSweep.active && g_hostSweep.urgent && g_immediateSweepLeft > 0;
+}
+
+unsigned long long VehicleSoftSync_GetResearchUpdatedForTest()
+{
+    return g_researchUpdatedCount;
 }
 
 static BYTE* ResolveVehicleDirectBld(const BYTE* v)
@@ -694,6 +780,10 @@ static bool TryReadValidSoftSyncBuildingIdentity(const BYTE* b,
     return Ref_SafeReadEffectiveStructureWorldPos(b, &outX, &outY, &outZ);
 }
 
+static int ReadValidatedVehicleStops(const BYTE* v, BYTE* const** outStopBlds = nullptr,
+                                     int* outStopBldCount = nullptr);
+static bool TryReadVehTypeCategoryLeafSeh(const BYTE* vehType, int32_t* outCat);
+
 static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEntry& out)
 {
     bool ok = false;
@@ -723,6 +813,10 @@ static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEn
         memcpy(out.pos, v + VEH_POS_OFFSET, 12);
         ReadVehiclePassengers(v, out.passengers, out.workers, out.students, out.tourists);
         if (exactCargo) out.flags |= VSS_ENTRY_FLAG_EXACT_CARGO;
+        out.flags |= VSS_ENTRY_FLAG_HAS_STOP_COUNT;
+        if (ReadValidatedVehicleStops(v) == 0) {
+            out.flags |= VSS_ENTRY_FLAG_EMPTY_STOPS;
+        }
 
         BYTE* cBegin = *(BYTE**)(v + VEH_CARGO_OFFSET);
         BYTE* cEnd = *(BYTE**)(v + VEH_CARGO_OFFSET + 8);
@@ -777,7 +871,8 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
         if (sBeg && sEnd >= sBeg && (sEnd - sBeg) % BLD_STORAGE_SLOT_SIZE == 0) {
             ns = (size_t)((sEnd - sBeg) / BLD_STORAGE_SLOT_SIZE);
         }
-        if (skipEmpty && ns == 0 && produced == 0.0f && progress >= 1.0f) return false;
+        const bool isConFarmField = (list == 1u && category == kBldCatFarmField);
+        if (skipEmpty && !isConFarmField && ns == 0 && produced == 0.0f && progress >= 1.0f) return false;
         if (ns > SOFT_SYNC_BLD_SLOTS_MAX) ns = SOFT_SYNC_BLD_SLOTS_MAX;
 
         memset(&out, 0, sizeof(out));
@@ -896,6 +991,19 @@ static unsigned ComputeImmediateConCap(size_t totalCon)
     return scaled;
 }
 
+static unsigned ComputeEffectiveConCap(size_t totalCon, bool immediate, bool urgentSweep)
+{
+    if (totalCon == 0u) return 0u;
+    if (immediate) {
+        unsigned cap = ComputeImmediateConCap(totalCon);
+        if (urgentSweep && totalCon > 160u && cap < 8u) cap = 8u;
+        return cap;
+    }
+    if (totalCon <= 32u) return 1u;
+    const unsigned scaled = static_cast<unsigned>((totalCon + 31u) / 32u);
+    return (scaled > 4u) ? 4u : scaled;
+}
+
 static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bldBatch,
                                      VehicleSoftSyncBldRolloverBatch* rollBatch, bool immediate)
 {
@@ -914,8 +1022,8 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
     if (totalBld > MAX_BUILDINGS_SCAN) totalBld = 0;
 
     const unsigned maxTotal = immediate ? SOFT_SYNC_BLD_BATCH_MAX : SOFT_SYNC_BLD_NORMAL_MAX;
-    const unsigned conCap = (totalCon == 0) ? 0u : (immediate ? ComputeImmediateConCap(totalCon) : 1u);
     const bool boundedSweep = immediate && g_hostSweep.active;
+    const unsigned conCap = ComputeEffectiveConCap(totalCon, immediate, boundedSweep && g_hostSweep.urgent);
     size_t conLimit = boundedSweep ? (g_hostSweep.conRemaining < totalCon ? g_hostSweep.conRemaining : totalCon) : MAX_BUILDINGS_SCAN;
     size_t bldLimit = boundedSweep ? (g_hostSweep.bldRemaining < totalBld ? g_hostSweep.bldRemaining : totalBld) : MAX_BUILDINGS_SCAN;
 
@@ -988,6 +1096,33 @@ static bool IsActiveConstructionOrWorkerVehicle(const BYTE* v, const BYTE* effBl
     return bldProg < 1.0f || workerSim != 0;
 }
 
+static bool IsVehicleCategoryRaw(const BYTE* v, int32_t targetCat)
+{
+    if (!v) return false;
+    const BYTE* vehType = *reinterpret_cast<const BYTE* const*>(v + VEH_TYPE_PTR_OFFSET);
+    int32_t cat = -1;
+    return TryReadVehTypeCategoryLeafSeh(vehType, &cat) && cat == targetCat;
+}
+
+static bool IsStationaryWorldContainerRaw(const BYTE* v, const BYTE* effBld, float speed)
+{
+    return effBld == nullptr && fabsf(speed) <= 1e-4f && IsVehicleCategoryRaw(v, 9);
+}
+
+static bool IsParkedOrStationaryContainerRaw(const BYTE* v, const BYTE* effBld, float speed)
+{
+    if (fabsf(speed) > 1e-4f) return false;
+    if (IsVehicleCategoryRaw(v, 9)) return true; // stationary VEHICLETYPE_CONTAINER
+    return effBld != nullptr && !IsActiveConstructionOrWorkerVehicle(v, effBld);
+}
+
+static bool ShouldIncludeInPass2BatchRaw(const BYTE* v, const BYTE* effBld, float speed, bool immediate)
+{
+    return immediate
+        ? IsParkedOrStationaryContainerRaw(v, effBld, speed)
+        : IsStationaryWorldContainerRaw(v, effBld, speed);
+}
+
 static bool TryLocateBuildingInWorldListRaw(BYTE* const* listBegin, size_t listTotal,
                                             const BYTE* targetBld, int* outPlace)
 {
@@ -1053,84 +1188,129 @@ static void CoPackParkedVehicleBuildingsRaw(const BYTE* w, BYTE* const* beginVeh
     }
 }
 
+static void PackPass1VehiclesRangeRaw(const BYTE* w, BYTE* const* begin, size_t total,
+                                      size_t startCursor, size_t& ioScanned, size_t p1Limit,
+                                      unsigned maxBatchCount, bool exactCargo,
+                                      VehicleSoftSyncMsg& msg, size_t& ioPacked)
+{
+    while (ioScanned < p1Limit && msg.count < maxBatchCount) {
+        const size_t idx = (startCursor + ioScanned) % total;
+        ioScanned++;
+        g_rollingCursor = (idx + 1) % total;
+        BYTE* v = begin[idx];
+        if (!v || IsVehicleInSpaceFlightRaw(w, v)) continue;
+        const float speed = *(const float*)(v + VEH_SPEED_OFFSET);
+        BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
+        if (IsParkedOrStationaryContainerRaw(v, effBld, speed)) continue;
+        if (FillEntrySafe(v, (int)idx, exactCargo, msg.entries[msg.count])) {
+            msg.count++;
+            ioPacked++;
+        }
+    }
+}
+
+static void ScanSoftSyncVehiclesForBatchRaw(const BYTE* w, BYTE* const* begin, size_t total,
+                                            bool immediate, bool exactCargo,
+                                            VehicleSoftSyncMsg& msg,
+                                            VehicleSoftSyncBldBatch& bldBatch,
+                                            VehicleSoftSyncBldRolloverBatch* rollBatch)
+{
+    const bool boundedSweep = immediate && g_hostSweep.active;
+    if (g_rollingCursor >= total) g_rollingCursor = 0;
+    if (g_parkedRollingCursor >= total) g_parkedRollingCursor = 0;
+    const size_t startCursor = g_rollingCursor;
+    const size_t p1Limit = boundedSweep
+        ? (g_hostSweep.vehPass1Remaining < total ? g_hostSweep.vehPass1Remaining : total)
+        : total;
+
+    // Pass 1: reserve up to kParkedBatchReserveMax (4) slots for Pass-2 parked/container vehicles.
+    const unsigned p1InitialCap = SOFT_SYNC_BATCH_MAX - kParkedBatchReserveMax;
+    size_t scanned = 0;
+    size_t p1Packed = 0;
+    PackPass1VehiclesRangeRaw(w, begin, total, startCursor, scanned, p1Limit,
+                              p1InitialCap, exactCargo, msg, p1Packed);
+
+    // Pass 2: advance g_parkedRollingCursor across stationary parked & cat==9 container vehicles.
+    if (msg.count < SOFT_SYNC_BATCH_MAX) {
+        const size_t parkStart = g_parkedRollingCursor;
+        const size_t p2Limit = boundedSweep
+            ? (g_hostSweep.vehPass2Remaining < total ? g_hostSweep.vehPass2Remaining : total)
+            : total;
+        size_t p2Scanned = 0;
+        size_t p2Packed = 0;
+        while (p2Scanned < p2Limit && msg.count < SOFT_SYNC_BATCH_MAX) {
+            const size_t idx = (parkStart + p2Scanned) % total;
+            p2Scanned++;
+            g_parkedRollingCursor = (idx + 1) % total;
+            BYTE* v = begin[idx];
+            if (!v || IsVehicleInSpaceFlightRaw(w, v)) continue;
+            const float speed = *(const float*)(v + VEH_SPEED_OFFSET);
+            BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
+            if (!ShouldIncludeInPass2BatchRaw(v, effBld, speed, immediate)) continue;
+            if (FillEntrySafe(v, (int)idx, exactCargo, msg.entries[msg.count])) {
+                msg.count++;
+                p2Packed++;
+            }
+        }
+        if (boundedSweep) {
+            if (p2Scanned == total && p2Packed == 0u) {
+                g_hostSweep.vehPass2Remaining = 0u;
+            } else {
+                g_hostSweep.vehPass2Remaining = (p2Limit > p2Scanned) ? (p2Limit - p2Scanned) : 0u;
+            }
+        }
+    }
+
+    // Reclaim any unused Pass-2 reservation slots when fewer than 4 parked/container vehicles exist.
+    if (msg.count < SOFT_SYNC_BATCH_MAX && scanned < p1Limit) {
+        PackPass1VehiclesRangeRaw(w, begin, total, startCursor, scanned, p1Limit,
+                                  SOFT_SYNC_BATCH_MAX, exactCargo, msg, p1Packed);
+    }
+    if (boundedSweep) {
+        if (scanned == total && p1Packed == 0u) {
+            g_hostSweep.vehPass1Remaining = 0u;
+        } else {
+            g_hostSweep.vehPass1Remaining = (g_hostSweep.vehPass1Remaining > scanned)
+                ? (g_hostSweep.vehPass1Remaining - scanned)
+                : 0u;
+        }
+    }
+    if (!g_hostSweep.active && msg.count > 0 && bldBatch.count < SOFT_SYNC_BLD_BATCH_MAX) {
+        CoPackParkedVehicleBuildingsRaw(w, begin, total, msg, bldBatch, rollBatch);
+    }
+}
+
 static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
                        VehicleSoftSyncBldBatch& bldBatch, VehicleSoftSyncBldRolloverBatch* rollBatch,
-                       bool immediate, bool exactCargo)
+                       bool immediate, bool exactCargo,
+                       VehicleSoftSyncResearchBatch* researchBatch = nullptr,
+                       bool captureResearch = true)
 {
     msg.count = 0;
     memset(&tr, 0, sizeof(tr));
     memset(&bldBatch, 0, sizeof(bldBatch));
     if (rollBatch) memset(rollBatch, 0, sizeof(*rollBatch));
+    if (researchBatch) memset(researchBatch, 0, sizeof(*researchBatch));
     DiagLog_BeginSafeSeh();
     __try {
         BYTE* w = g_exeBase + WORLD_RVA;
         CaptureSoftSyncTreasury(w, tr);
         CaptureSoftSyncBuildings(w, bldBatch, rollBatch, immediate);
+        if (researchBatch && captureResearch) {
+            const unsigned resCnt = TwoStates_CaptureSoftSyncResearch(
+                w, researchBatch->entries, SOFT_SYNC_RESEARCH_ITEMS_MAX);
+            if (resCnt > 0u) {
+                researchBatch->magic = VSS_RESEARCH_PROGRESS_MAGIC;
+                researchBatch->count = resCnt;
+            }
+        }
         BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
         if (begin && end > begin) {
-            size_t total = (size_t)(end - begin);
+            const size_t total = (size_t)(end - begin);
             if (total <= MAX_VEHICLES_SCAN) {
-                const bool boundedSweep = immediate && g_hostSweep.active;
-                if (g_rollingCursor >= total) g_rollingCursor = 0;
-                if (g_parkedRollingCursor >= total) g_parkedRollingCursor = 0;
-                const size_t startCursor = g_rollingCursor;
-                const size_t p1Limit = boundedSweep
-                    ? (g_hostSweep.vehPass1Remaining < total ? g_hostSweep.vehPass1Remaining : total)
-                    : total;
-
-                // Pass 1: prioritize moving or out-of-building vehicles starting from g_rollingCursor.
-                size_t scanned = 0;
-                size_t p1Packed = 0;
-                while (scanned < p1Limit && msg.count < SOFT_SYNC_BATCH_MAX) {
-                    size_t idx = (startCursor + scanned) % total;
-                    scanned++;
-                    g_rollingCursor = (idx + 1) % total;
-                    BYTE* v = begin[idx];
-                    if (!v || IsVehicleInSpaceFlightRaw(w, v)) continue;
-                    float speed = *(float*)(v + VEH_SPEED_OFFSET);
-                    BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
-                    if (speed == 0.0f && !IsActiveConstructionOrWorkerVehicle(v, effBld)) continue;
-                    if (FillEntrySafe(v, (int)idx, exactCargo, msg.entries[msg.count])) {
-                        msg.count++;
-                        p1Packed++;
-                    }
-                }
-                if (boundedSweep) {
-                    if (scanned == total && p1Packed == 0u) {
-                        g_hostSweep.vehPass1Remaining = 0u;
-                    } else {
-                        g_hostSweep.vehPass1Remaining = (g_hostSweep.vehPass1Remaining > scanned) ? (g_hostSweep.vehPass1Remaining - scanned) : 0u;
-                    }
-                }
-
-                // Pass 2: during immediate sweeps, advance g_parkedRollingCursor across stationary parked vehicles.
-                if (immediate && msg.count < SOFT_SYNC_BATCH_MAX) {
-                    const size_t parkStart = g_parkedRollingCursor;
-                    const size_t p2Limit = boundedSweep
-                        ? (g_hostSweep.vehPass2Remaining < total ? g_hostSweep.vehPass2Remaining : total)
-                        : total;
-                    size_t p2Scanned = 0;
-                    while (p2Scanned < p2Limit && msg.count < SOFT_SYNC_BATCH_MAX) {
-                        size_t idx = (parkStart + p2Scanned) % total;
-                        p2Scanned++;
-                        g_parkedRollingCursor = (idx + 1) % total;
-                        BYTE* v = begin[idx];
-                        if (!v || IsVehicleInSpaceFlightRaw(w, v)) continue;
-                        float speed = *(float*)(v + VEH_SPEED_OFFSET);
-                        BYTE* effBld = VehicleSoftSync_ResolveEffectiveBld(v);
-                        if (speed != 0.0f || IsActiveConstructionOrWorkerVehicle(v, effBld)) continue;
-                        if (FillEntrySafe(v, (int)idx, exactCargo, msg.entries[msg.count])) {
-                            msg.count++;
-                        }
-                    }
-                    if (boundedSweep) {
-                        g_hostSweep.vehPass2Remaining = (p2Limit > p2Scanned) ? (p2Limit - p2Scanned) : 0u;
-                    }
-                }
-                if (!g_hostSweep.active && msg.count > 0 && bldBatch.count < SOFT_SYNC_BLD_BATCH_MAX) {
-                    CoPackParkedVehicleBuildingsRaw(w, begin, total, msg, bldBatch, rollBatch);
-                }
+                ScanSoftSyncVehiclesForBatchRaw(w, begin, total, immediate, exactCargo,
+                                                msg, bldBatch, rollBatch);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1138,14 +1318,21 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
         tr.magic = 0;
         bldBatch.magic = 0;
         bldBatch.count = 0;
+        if (researchBatch) {
+            researchBatch->magic = 0;
+            researchBatch->count = 0;
+        }
     }
     DiagLog_EndSafeSeh();
-    return msg.count > 0 || tr.magic == VSS_TREASURY_MAGIC || bldBatch.magic == VSS_BLD_STORAGE_MAGIC;
+    return msg.count > 0 || tr.magic == VSS_TREASURY_MAGIC ||
+           bldBatch.magic == VSS_BLD_STORAGE_MAGIC ||
+           (researchBatch && researchBatch->magic == VSS_RESEARCH_PROGRESS_MAGIC);
 }
 
 static size_t PackSoftSyncWire(const VehicleSoftSyncMsg& msg, const VehicleSoftSyncTreasury& tr,
                                const VehicleSoftSyncBldBatch& bldBatch,
-                               const VehicleSoftSyncBldRolloverBatch* rollBatch, BYTE* wireBuf)
+                               const VehicleSoftSyncBldRolloverBatch* rollBatch, BYTE* wireBuf,
+                               const VehicleSoftSyncResearchBatch* researchBatch = nullptr)
 {
     size_t wireBytes = sizeof(unsigned) + msg.count * sizeof(VehicleSoftSyncEntry);
     memcpy(wireBuf, &msg, wireBytes);
@@ -1163,6 +1350,13 @@ static size_t PackSoftSyncWire(const VehicleSoftSyncMsg& msg, const VehicleSoftS
             wireBytes += rollBytes;
         }
     }
+    if (researchBatch && researchBatch->magic == VSS_RESEARCH_PROGRESS_MAGIC &&
+        researchBatch->count > 0u && researchBatch->count <= SOFT_SYNC_RESEARCH_ITEMS_MAX) {
+        const size_t resBytes = sizeof(unsigned) * 2 +
+                                researchBatch->count * sizeof(VehicleSoftSyncResearchEntry);
+        memcpy(wireBuf + wireBytes, researchBatch, resBytes);
+        wireBytes += resBytes;
+    }
     return wireBytes;
 }
 
@@ -1174,10 +1368,16 @@ static bool BuildWirePacketForTest(void* outBuf, size_t maxBytes, size_t* outSiz
     VehicleSoftSyncTreasury tr = {};
     std::unique_ptr<VehicleSoftSyncBldBatch> bldBatch(new VehicleSoftSyncBldBatch());
     std::unique_ptr<VehicleSoftSyncBldRolloverBatch> rollBatch(new VehicleSoftSyncBldRolloverBatch());
-    if (!BuildBatch(msg, tr, *bldBatch, rollBatch.get(), immediate, exactCargo)) return false;
+    std::unique_ptr<VehicleSoftSyncResearchBatch> researchBatch(new VehicleSoftSyncResearchBatch());
+    if (!BuildBatch(msg, tr, *bldBatch, rollBatch.get(), immediate, exactCargo,
+                    researchBatch.get(), true)) {
+        return false;
+    }
     std::vector<BYTE> wireBuf(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) +
-                              sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch));
-    size_t wireBytes = PackSoftSyncWire(msg, tr, *bldBatch, rollBatch.get(), wireBuf.data());
+                              sizeof(VehicleSoftSyncBldBatch) + sizeof(VehicleSoftSyncBldRolloverBatch) +
+                              sizeof(VehicleSoftSyncResearchBatch));
+    size_t wireBytes = PackSoftSyncWire(msg, tr, *bldBatch, rollBatch.get(), wireBuf.data(),
+                                        researchBatch.get());
     if (wireBytes == 0 || wireBytes > maxBytes) return false;
     memcpy(outBuf, wireBuf.data(), wireBytes);
     if (outSize) *outSize = wireBytes;
@@ -1263,6 +1463,16 @@ static int ComputeImmediateBatchesPerTick(bool fastSweep, int sweepBatches)
     return ScaleImmediatePerTickByActivePeers(perTick);
 }
 
+static int ComputeUrgentImmediateBatchesPerTick(bool fastSweep, int sweepBatches)
+{
+    const int base = ComputeImmediateBatchesPerTick(fastSweep, sweepBatches);
+    int urgent = (sweepBatches + 24) / 25;
+    if (urgent < 2) urgent = 2;
+    if (urgent > 14) urgent = 14;
+    urgent = ScaleImmediatePerTickByActivePeers(urgent);
+    return (urgent > base) ? urgent : base;
+}
+
 unsigned VehicleSoftSync_ComputePeriodicIntervalTicksForTest(unsigned totalBld)
 {
     return ComputePeriodicIntervalTicks(totalBld);
@@ -1273,6 +1483,13 @@ int VehicleSoftSync_ComputeImmediateBatchesPerTickForTest(unsigned totalBld, uns
     const bool fastSweep = (totalBld > 256u || totalVeh > 320u);
     const int sweepBatches = ComputeImmediateSweepBatchesForCounts(totalBld, totalCon, totalVeh, nullptr);
     return ComputeImmediateBatchesPerTick(fastSweep, sweepBatches);
+}
+
+int VehicleSoftSync_ComputeUrgentImmediateBatchesPerTickForTest(unsigned totalBld, unsigned totalCon, unsigned totalVeh)
+{
+    const bool fastSweep = (totalBld > 256u || totalVeh > 320u);
+    const int sweepBatches = ComputeImmediateSweepBatchesForCounts(totalBld, totalCon, totalVeh, nullptr);
+    return ComputeUrgentImmediateBatchesPerTick(fastSweep, sweepBatches);
 }
 
 static void EmitHostSweepDoneIfFinished(unsigned long long tick)
@@ -1297,111 +1514,133 @@ static void EmitHostSweepDoneIfFinished(unsigned long long tick)
     memset(&g_hostSweep, 0, sizeof(g_hostSweep));
 }
 
-void VehicleSoftSync_HostTick(unsigned long long tick)
+static void RefreshHostSweepBudgets(const BYTE* w, unsigned totalBld, unsigned totalVeh,
+                                    int sweepBatches, bool hitCap)
 {
-    if (!LockstepNet_IsConnected() || !LockstepNet_IsHost() || !Commands_Capturing()) return;
-
-    bool immediateTriggered = false;
-    if (tick >= g_lastImmediateTick + 12) {
-        if (InterlockedCompareExchange(&g_immediateRequested, 0, 1) == 1) {
-            immediateTriggered = true;
-            g_lastImmediateTick = tick;
-            g_vssDiag.immediateSweeps++;
+    int targetBatches = sweepBatches;
+    if (g_hostSweep.urgent && totalVeh > 0u) {
+        const int urgentVehBatches =
+            static_cast<int>((totalVeh + kParkedBatchReserveMax - 1u) / kParkedBatchReserveMax);
+        if (urgentVehBatches > targetBatches) {
+            targetBatches = (urgentVehBatches > 2048) ? 2048 : urgentVehBatches;
         }
     }
+    if (targetBatches > g_immediateSweepLeft) {
+        g_immediateSweepLeft = targetBatches;
+    }
+    const size_t totalCon = w
+        ? (size_t)SafeCountStdVector(w + WORLD_CONSTRUCTIONS_OFFSET, sizeof(BYTE*), MAX_BUILDINGS_SCAN)
+        : 0u;
+    g_hostSweep.blds = totalBld;
+    g_hostSweep.vehs = totalVeh;
+    g_hostSweep.hitCap = g_hostSweep.hitCap || hitCap;
+    if (totalBld > g_hostSweep.bldRemaining) g_hostSweep.bldRemaining = totalBld;
+    if (totalCon > g_hostSweep.conRemaining) g_hostSweep.conRemaining = totalCon;
+    const size_t desiredPass1Budget = static_cast<size_t>(totalVeh) * 6u;
+    if (desiredPass1Budget > g_hostSweep.vehPass1Remaining) {
+        g_hostSweep.vehPass1Remaining = desiredPass1Budget;
+    }
+    if (totalVeh > g_hostSweep.vehPass2Remaining) g_hostSweep.vehPass2Remaining = totalVeh;
+}
 
+static bool TryConsumeImmediateSweepRequest(unsigned long long tick, bool* outUrgentPending)
+{
+    const bool urgentPending = (InterlockedCompareExchange(&g_urgentSweepRequested, 0, 1) == 1);
+    *outUrgentPending = urgentPending;
+    if (!urgentPending && tick < g_lastImmediateTick + 12) return false;
+
+    const bool immPending = (InterlockedCompareExchange(&g_immediateRequested, 0, 1) == 1);
+    if (!urgentPending && !immPending) return false;
+
+    if (g_hostSweep.active && g_immediateSweepLeft > 0) {
+        if (urgentPending) {
+            g_hostSweep.urgent = true;
+            g_hostSweep.needsUrgentTopUp = true;
+            g_hostSweep.researchSent = false;
+        }
+        return false;
+    }
+    g_lastImmediateTick = tick;
+    g_vssDiag.immediateSweeps++;
+    return true;
+}
+
+static int PrepareAndComputeHostTickBatchBudget(unsigned long long tick, bool immediateTriggered,
+                                                bool urgentPending, bool* outImmediate)
+{
+    *outImmediate = false;
     unsigned totalBld = 0u;
     unsigned totalVeh = 0u;
     bool fastSweep = false;
     bool hitCap = false;
     int sweepBatches = 0;
+    const BYTE* w = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
     if (immediateTriggered || g_immediateSweepLeft > 0) {
-        const BYTE* w = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
         sweepBatches = ComputeImmediateSweepBatches(w, &totalBld, &totalVeh, &hitCap);
         fastSweep = (totalBld > 256u || totalVeh > 320u);
         if (immediateTriggered) {
-            if (sweepBatches > g_immediateSweepLeft)
-                g_immediateSweepLeft = sweepBatches;
-            const size_t totalCon = w ? (size_t)SafeCountStdVector(w + WORLD_CONSTRUCTIONS_OFFSET, sizeof(BYTE*), MAX_BUILDINGS_SCAN) : 0u;
-            if (!g_hostSweep.active) {
-                memset(&g_hostSweep, 0, sizeof(g_hostSweep));
-                g_hostSweep.active = true;
-            }
-            g_hostSweep.blds = totalBld;
-            g_hostSweep.vehs = totalVeh;
-            g_hostSweep.hitCap = g_hostSweep.hitCap || hitCap;
-            if (totalBld > g_hostSweep.bldRemaining) g_hostSweep.bldRemaining = totalBld;
-            if (totalCon > g_hostSweep.conRemaining) g_hostSweep.conRemaining = totalCon;
-            // Allow up to 6 Pass-1 rounds so active-path catch-up (capped at 30m/step) converges
-            // within one immediate sweep even when most vehicles are parked.
-            const size_t desiredPass1Budget = static_cast<size_t>(totalVeh) * 6u;
-            if (desiredPass1Budget > g_hostSweep.vehPass1Remaining) g_hostSweep.vehPass1Remaining = desiredPass1Budget;
-            if (totalVeh > g_hostSweep.vehPass2Remaining) g_hostSweep.vehPass2Remaining = totalVeh;
+            memset(&g_hostSweep, 0, sizeof(g_hostSweep));
+            g_hostSweep.active = true;
+            g_hostSweep.urgent = urgentPending;
+            RefreshHostSweepBudgets(w, totalBld, totalVeh, sweepBatches, hitCap);
             if (H && H->log) {
                 Logf("republicmp  SOFT_SYNC: immediate sweep start (blds=%u, vehs=%u, batches=%d, fast=%d)",
                      totalBld, totalVeh, sweepBatches, fastSweep ? 1 : 0);
             }
+        } else if (g_hostSweep.active && g_hostSweep.needsUrgentTopUp) {
+            g_hostSweep.needsUrgentTopUp = false;
+            RefreshHostSweepBudgets(w, totalBld, totalVeh, sweepBatches, hitCap);
         }
     }
 
-    int batchesThisTick = 0;
-    bool immediate = false;
-    if (g_immediateSweepLeft > 0 && (fastSweep || (tick % 2) == 0)) {
-        immediate = true;
-        batchesThisTick = ComputeImmediateBatchesPerTick(fastSweep, sweepBatches);
-        if (batchesThisTick > g_immediateSweepLeft)
-            batchesThisTick = g_immediateSweepLeft;
-    } else if (g_immediateSweepLeft <= 0 &&
-               (tick == 0ULL || g_lastSweepDoneTick == 0ULL ||
-                tick >= g_lastSweepDoneTick + SOFT_SYNC_POST_SWEEP_QUIET_TICKS)) {
-        const BYTE* w = g_exeBase ? (g_exeBase + WORLD_RVA) : nullptr;
+    if (g_immediateSweepLeft > 0 && (g_hostSweep.urgent || fastSweep || (tick % 2) == 0)) {
+        *outImmediate = true;
+        int perTick = g_hostSweep.urgent
+            ? ComputeUrgentImmediateBatchesPerTick(fastSweep, sweepBatches)
+            : ComputeImmediateBatchesPerTick(fastSweep, sweepBatches);
+        return (perTick > g_immediateSweepLeft) ? g_immediateSweepLeft : perTick;
+    }
+    if (g_immediateSweepLeft <= 0 &&
+        (tick == 0ULL || g_lastSweepDoneTick == 0ULL ||
+         tick >= g_lastSweepDoneTick + SOFT_SYNC_POST_SWEEP_QUIET_TICKS)) {
         const unsigned mapBlds = w
             ? (unsigned)SafeCountStdVector(w + WORLD_BUILDINGS_OFFSET, sizeof(BYTE*), MAX_BUILDINGS_SCAN)
             : 0u;
-        const unsigned intervalTicks = ComputePeriodicIntervalTicks(mapBlds);
-        if ((tick % intervalTicks) == 0ULL) {
-            batchesThisTick = 1;
-        }
+        if ((tick % ComputePeriodicIntervalTicks(mapBlds)) == 0ULL) return 1;
     }
+    return 0;
+}
 
-    if (batchesThisTick <= 0) {
-        EmitHostSweepDoneIfFinished(tick);
-        return;
-    }
-
-    if (immediate && g_hostSweep.active) {
-        ++g_hostSweep.ticks;
-        if (batchesThisTick > g_hostSweep.maxPerTick) {
-            g_hostSweep.maxPerTick = batchesThisTick;
-        }
-    }
-
+static void SubmitHostTickSoftSyncBatches(int batchesThisTick, bool immediate)
+{
     VehicleSoftSyncMsg& msg = g_hostTickScratch.msg;
     VehicleSoftSyncTreasury& tr = g_hostTickScratch.tr;
     VehicleSoftSyncBldBatch& bldBatch = g_hostTickScratch.bldBatch;
     VehicleSoftSyncBldRolloverBatch& rollBatch = g_hostTickScratch.rollBatch;
+    VehicleSoftSyncResearchBatch& researchBatch = g_hostTickScratch.researchBatch;
     BYTE* wireBuf = g_hostTickScratch.wireBuf;
+
     for (int bi = 0; bi < batchesThisTick; ++bi) {
         if (immediate) {
             if (g_immediateSweepLeft <= 0) break;
             --g_immediateSweepLeft;
         }
-        memset(&msg, 0, sizeof(msg));
-        memset(&tr, 0, sizeof(tr));
-        memset(&bldBatch, 0, sizeof(bldBatch));
-        memset(&rollBatch, 0, sizeof(rollBatch));
-        if (!BuildBatch(msg, tr, bldBatch, &rollBatch, immediate, immediate)) {
+        const bool captureResearch = !immediate || !g_hostSweep.active || !g_hostSweep.researchSent;
+        if (!BuildBatch(msg, tr, bldBatch, &rollBatch, immediate, immediate,
+                        &researchBatch, captureResearch)) {
             if (immediate) g_immediateSweepLeft = 0;
             break;
         }
-
+        if (immediate && g_hostSweep.active && captureResearch) {
+            g_hostSweep.researchSent = true;
+        }
         g_vssDiag.batchesSent++;
         if (immediate && g_hostSweep.active) {
             ++g_hostSweep.sentBatches;
             g_hostSweep.bldSent += bldBatch.count;
             g_hostSweep.vehSent += msg.count;
         }
-        size_t wireBytes = PackSoftSyncWire(msg, tr, bldBatch, &rollBatch, wireBuf);
+        const size_t wireBytes = PackSoftSyncWire(msg, tr, bldBatch, &rollBatch, wireBuf, &researchBatch);
         Commands_Submit(LS_CMD_VEHICLE_SOFT_SYNC, wireBuf, wireBytes);
         if (immediate && g_hostSweep.active &&
             g_hostSweep.bldRemaining == 0 && g_hostSweep.conRemaining == 0 &&
@@ -1410,6 +1649,28 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
             break;
         }
     }
+}
+
+void VehicleSoftSync_HostTick(unsigned long long tick)
+{
+    if (!LockstepNet_IsConnected() || !LockstepNet_IsHost() || !Commands_Capturing()) return;
+
+    bool urgentPending = false;
+    const bool immediateTriggered = TryConsumeImmediateSweepRequest(tick, &urgentPending);
+    bool immediate = false;
+    const int batchesThisTick =
+        PrepareAndComputeHostTickBatchBudget(tick, immediateTriggered, urgentPending, &immediate);
+    if (batchesThisTick <= 0) {
+        EmitHostSweepDoneIfFinished(tick);
+        return;
+    }
+    if (immediate && g_hostSweep.active) {
+        ++g_hostSweep.ticks;
+        if (batchesThisTick > g_hostSweep.maxPerTick) {
+            g_hostSweep.maxPerTick = batchesThisTick;
+        }
+    }
+    SubmitHostTickSoftSyncBatches(batchesThisTick, immediate);
     EmitHostSweepDoneIfFinished(tick);
 }
 
@@ -1418,6 +1679,7 @@ struct ParsedSoftSyncPacket {
     VehicleSoftSyncTreasury* treasury;
     VehicleSoftSyncBldBatch* bldBatch;
     VehicleSoftSyncBldRolloverBatch* rollBatch;
+    VehicleSoftSyncResearchBatch* researchBatch;
 };
 
 static bool ParseSoftSyncPacketMutable(BYTE* data, size_t size, ParsedSoftSyncPacket* out)
@@ -1448,13 +1710,24 @@ static bool ParseSoftSyncPacketMutable(BYTE* data, size_t size, ParsedSoftSyncPa
             VehicleSoftSyncBldRolloverBatch* rb = (VehicleSoftSyncBldRolloverBatch*)(data + offset);
             if (rb->count != bb->count || rb->count > SOFT_SYNC_BLD_BATCH_MAX) return false;
             size_t rollBytes = sizeof(unsigned) * 2 + rb->count * sizeof(VehicleSoftSyncBldRolloverEntry);
-            if (offset + rollBytes != size) return false;
+            if (offset + rollBytes > size) return false;
             out->rollBatch = rb;
             offset += rollBytes;
         }
     }
+    if (offset + sizeof(unsigned) * 2 <= size &&
+        *(const unsigned*)(data + offset) == VSS_RESEARCH_PROGRESS_MAGIC) {
+        VehicleSoftSyncResearchBatch* resb = (VehicleSoftSyncResearchBatch*)(data + offset);
+        if (resb->count == 0u || resb->count > SOFT_SYNC_RESEARCH_ITEMS_MAX) return false;
+        const size_t resBytes = sizeof(unsigned) * 2 +
+                                resb->count * sizeof(VehicleSoftSyncResearchEntry);
+        if (offset + resBytes > size) return false;
+        out->researchBatch = resb;
+        offset += resBytes;
+    }
     if (offset != size) return false;
-    return msg->count > 0 || out->treasury != nullptr || out->bldBatch != nullptr;
+    return msg->count > 0 || out->treasury != nullptr ||
+           out->bldBatch != nullptr || out->researchBatch != nullptr;
 }
 
 static size_t MissIdHashIdx(uint32_t id, size_t mask)
@@ -1779,6 +2052,10 @@ void VehicleSoftSync_RefreshCommandTreasury(void* data, size_t size)
         }
         RefreshVehicleBatchAtBoundary(w, parsed.msg);
         RefreshBuildingBatchAtBoundary(w, parsed.bldBatch, parsed.rollBatch);
+        if (parsed.researchBatch) {
+            TwoStates_RefreshSoftSyncResearchEntries(
+                w, parsed.researchBatch->entries, parsed.researchBatch->count);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
@@ -1985,22 +2262,37 @@ static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
     }
 }
 
+static bool IsVerifiedConstructionFarmFieldRaw(const BYTE* b, const VehicleSoftSyncBldEntry& e,
+                                               unsigned char resolvedListKind)
+{
+    if (resolvedListKind != 1u || e.reserved != 1u || e.category != kBldCatFarmField) return false;
+    if (!isfinite(e.progress) || e.progress < 0.0f || e.progress > 1.05f) return false;
+    float bx = 0.0f, by = 0.0f, bz = 0.0f;
+    int16_t localCat = -2;
+    return TryReadValidSoftSyncBuildingIdentity(b, bx, by, bz, localCat) &&
+           localCat == kBldCatFarmField;
+}
+
 static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t totalBld,
                                              const VehicleSoftSyncBldEntry& e,
+                                             unsigned char resolvedListKind,
                                              const VehicleSoftSyncBldRolloverEntry* rollEntry,
                                              const DeferredBldResource* deferredRes = nullptr,
                                              unsigned deferredResCount = 0u)
 {
     const float prevProg = *(const float*)(b + BLD_PROGRESS_OFFSET);
     if (!isfinite(prevProg) || !isfinite(e.progress)) return false;
-    // Never mix construction-phase staged materials (< 1.0f) with operational storage (>= 1.0f),
-    // nor force-complete or revert a completed building across the 1.0f completion transition.
+    // Never mix construction-phase staged materials (< 1.0f) with operational storage (>= 1.0f)
+    // on ordinary buildings; WORLD_CONSTRUCTIONS Farm Fields (cat == 8) have no construction
+    // phase and cycle +0x604 between 0.0f and 1.0f for crop growth while storing plants in +0x970.
+    const bool isConFarmField = IsVerifiedConstructionFarmFieldRaw(b, e, resolvedListKind);
     const bool localUnderConstruction = (prevProg < 1.0f);
     const bool hostUnderConstruction = (e.progress < 1.0f);
-    if (localUnderConstruction != hostUnderConstruction) return false;
+    if (!isConFarmField && (localUnderConstruction != hostUnderConstruction)) return false;
 
     const float prevProd = *(const float*)(b + BLD_PRODUCED_OFFSET);
-    const bool progChanged = localUnderConstruction && fabsf(prevProg - e.progress) > 1e-4f;
+    const bool progChanged = (localUnderConstruction || isConFarmField) &&
+                             fabsf(prevProg - e.progress) > 1e-4f;
     const bool prodChanged = isfinite(e.produced) &&
                              (!isfinite(prevProd) || fabsf(prevProd - e.produced) > 1e-4f);
     if (progChanged) *(float*)(b + BLD_PROGRESS_OFFSET) = e.progress;
@@ -2069,12 +2361,15 @@ static bool ApplySoftSyncBuildings(BYTE* w, const BYTE* bldPtr, unsigned bldCoun
     for (unsigned i = 0; i < bldCount; i++) {
         const VehicleSoftSyncBldEntry& e = entries[i];
         if (e.bldId < 0) continue;
-        BYTE* b = ResolveBuildingByIdentity(beginBld, totalBld, beginCon, totalCon, e);
+        unsigned char resolvedListKind = e.reserved;
+        BYTE* b = ResolveBuildingByIdentity(beginBld, totalBld, beginCon, totalCon, e,
+                                            nullptr, &resolvedListKind);
         if (!b) continue;
         const bool hadDeferred = IsDeferredBldResource(deferredRes, deferredResCount, b, 0u, true);
         const VehicleSoftSyncBldRolloverEntry* rollEntry =
             (rollBatch && i < rollBatch->count) ? &rollBatch->entries[i] : nullptr;
-        if (ApplySingleSoftSyncBuildingEntry(w, b, totalBld, e, rollEntry, deferredRes, deferredResCount) &&
+        if (ApplySingleSoftSyncBuildingEntry(w, b, totalBld, e, resolvedListKind, rollEntry,
+                                             deferredRes, deferredResCount) &&
             !hadDeferred &&
             outSyncedBlds && outSyncedCount && *outSyncedCount < SOFT_SYNC_BLD_BATCH_MAX) {
             outSyncedBlds[(*outSyncedCount)++] = b;
@@ -2158,7 +2453,9 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
         }
     }
 
-    if ((stoppedAtBld || exactCargo) && cBegin && e.cargoCount <= SOFT_SYNC_VEH_CARGO_MAX &&
+    const bool zeroUnmatched = stoppedAtBld || exactCargo ||
+                               (fabsf(e.speed) <= 1e-4f && IsVehicleCategoryRaw(v, 9));
+    if (zeroUnmatched && cBegin && e.cargoCount <= SOFT_SYNC_VEH_CARGO_MAX &&
         cn <= kMaxLocalCargoEntries) {
         for (size_t j = 0; j < cn; j++) {
             if (!matched[j]) ZeroVehicleCargoEntryIfNonZero(cBegin + j * CARGO_ENTRY_SIZE);
@@ -2557,17 +2854,15 @@ static BYTE* ResolveTargetStopBldForHeal(BYTE* const* stopBlds, int stopBldCount
     return resolved;
 }
 
-static bool MatchesClearPathNodesPrologueOrStubRaw(const BYTE* fn)
+static bool MatchesEngineRoutineSigOrStubRaw(const BYTE* fn, size_t sigOff,
+                                             const unsigned char* sig, size_t sigLen)
 {
-    static const unsigned char kClearPathPrologue[8] = {
-        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C
-    };
     const TsmOriginalCodeApi* origApi = SafeMem_OriginalCodeApiSlot().load(std::memory_order_acquire);
     if (origApi && origApi->matchOriginalBytes &&
-        origApi->matchOriginalBytes(fn, kClearPathPrologue, sizeof(kClearPathPrologue)) != 0) {
+        origApi->matchOriginalBytes(fn + sigOff, sig, sigLen) != 0) {
         return true;
     }
-    if (memcmp(fn, kClearPathPrologue, sizeof(kClearPathPrologue)) == 0) return true;
+    if (memcmp(fn + sigOff, sig, sigLen) == 0) return true;
     return fn[0] == 0xE9u ||
            (fn[0] == 0x48u && fn[1] == 0xB8u && fn[10] == 0xFFu && fn[11] == 0xE0u);
 }
@@ -2575,11 +2870,14 @@ static bool MatchesClearPathNodesPrologueOrStubRaw(const BYTE* fn)
 static bool TryCallEngineClearPathNodes(BYTE* v)
 {
     if (!g_exeBase || !v) return false;
+    static const unsigned char kClearPathPrologue[8] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C
+    };
     const BYTE* fn = g_exeBase + RVA_VEH_CLEAR_PATH_NODES;
     bool ok = false;
     DiagLog_BeginSafeSeh();
     __try {
-        if (MatchesClearPathNodesPrologueOrStubRaw(fn)) {
+        if (MatchesEngineRoutineSigOrStubRaw(fn, 0u, kClearPathPrologue, sizeof(kClearPathPrologue))) {
             typedef void (__fastcall *VehClearPathNodesFn)(void*);
             reinterpret_cast<VehClearPathNodesFn>(const_cast<BYTE*>(fn))(v);
             ok = true;
@@ -2655,6 +2953,178 @@ static bool ReleaseVehicleCorridorLockRaw(BYTE* v)
     return true;
 }
 
+static void ScrubVehicleFromSingleBldBaysRaw(BYTE* bld, const BYTE* v, int32_t baySlotHint)
+{
+    for (size_t s = 0; s < 32u; ++s) {
+        BYTE** slotVeh = reinterpret_cast<BYTE**>(bld + BLD_BAY_VEH_BEGIN_OFFSET + s * sizeof(BYTE*));
+        if (*slotVeh == v) {
+            *slotVeh = nullptr;
+            bld[BLD_BAY_STATE_BEGIN_OFFSET + s] = 0u;
+        }
+    }
+    if (baySlotHint >= 0 && baySlotHint < 32) {
+        const uintptr_t bBeg = *reinterpret_cast<const uintptr_t*>(bld + BLD_BAY_POINTS_BEGIN_OFFSET);
+        const uintptr_t bEnd = *reinterpret_cast<const uintptr_t*>(bld + BLD_BAY_POINTS_END_OFFSET);
+        if (bBeg != 0u && bEnd > bBeg && ((bEnd - bBeg) % BLD_BAY_POINT_STRIDE) == 0u) {
+            const size_t bayCount = static_cast<size_t>((bEnd - bBeg) / BLD_BAY_POINT_STRIDE);
+            if (static_cast<size_t>(baySlotHint) < bayCount && bayCount <= 32u) {
+                BYTE* const* slotVeh = reinterpret_cast<BYTE* const*>(
+                    bld + BLD_BAY_VEH_BEGIN_OFFSET + static_cast<size_t>(baySlotHint) * sizeof(BYTE*));
+                if (*slotVeh == nullptr) {
+                    bld[BLD_BAY_STATE_BEGIN_OFFSET + static_cast<size_t>(baySlotHint)] = 0u;
+                }
+            }
+        }
+    }
+}
+
+static void ScrubVehicleFromBldAndAttachedBaysLeafSeh(BYTE* bld, const BYTE* v, int32_t baySlotHint)
+{
+    if (!IsCanonicalAlignedPtrX64(bld) || !v) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        ScrubVehicleFromSingleBldBaysRaw(bld, v, baySlotHint);
+        BYTE* const* attBeg = *reinterpret_cast<BYTE* const* const*>(bld + BLD_ATTACHED_BEGIN_OFFSET);
+        BYTE* const* attEnd = *reinterpret_cast<BYTE* const* const*>(bld + BLD_ATTACHED_END_OFFSET);
+        if (IsCanonicalAlignedPtrX64(attBeg) && attEnd > attBeg && (attEnd - attBeg) <= 32) {
+            for (BYTE* const* it = attBeg; it < attEnd; ++it) {
+                BYTE* att = *it;
+                if (IsCanonicalAlignedPtrX64(att)) {
+                    ScrubVehicleFromSingleBldBaysRaw(att, v, -1);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static void TryReleaseVehicleParkingSlotOnBldLeafSeh(BYTE* bld, BYTE* v)
+{
+    if (!IsCanonicalAlignedPtrX64(bld) || !v) return;
+    const int32_t lineSlot = *reinterpret_cast<const int32_t*>(v + VEH_LINE_SLOT_IDX_OFFSET);
+    if (lineSlot < 0 || lineSlot >= 32) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const uintptr_t pBeg = *reinterpret_cast<const uintptr_t*>(bld + kBldParkingVecBeginOffset);
+        const uintptr_t pEnd = *reinterpret_cast<const uintptr_t*>(bld + kBldParkingVecEndOffset);
+        if (pBeg != 0u && pEnd > pBeg && ((pEnd - pBeg) % 0x20u) == 0u) {
+            const size_t parkCount = static_cast<size_t>((pEnd - pBeg) / 0x20u);
+            if (static_cast<size_t>(lineSlot) < parkCount && parkCount <= 32u) {
+                bld[kBldParkingOccBeginOffset + static_cast<size_t>(lineSlot)] = 0u;
+                *reinterpret_cast<int32_t*>(v + VEH_LINE_SLOT_IDX_OFFSET) = -1;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static void ScrubParkedVehiclePtrFromBldVecLeafSeh(BYTE* bld, const BYTE* v)
+{
+    if (!IsCanonicalAlignedPtrX64(bld) || !v) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** pBeg = *reinterpret_cast<BYTE***>(bld + kBldParkedVehiclesBeginOffset);
+        BYTE** pEnd = *reinterpret_cast<BYTE***>(bld + kBldParkedVehiclesEndOffset);
+        if (IsCanonicalAlignedPtrX64(pBeg) && pEnd > pBeg && (pEnd - pBeg) <= 4096) {
+            BYTE** dst = pBeg;
+            for (BYTE** src = pBeg; src < pEnd; ++src) {
+                if (*src != v) *dst++ = *src;
+            }
+            if (dst != pEnd) {
+                *reinterpret_cast<BYTE***>(bld + kBldParkedVehiclesEndOffset) = dst;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static void TryRegisterParkedVehicleOnBldIfCapacityLeafSeh(BYTE* bld, BYTE* v)
+{
+    if (!IsCanonicalAlignedPtrX64(bld) || !v) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** pBeg = *reinterpret_cast<BYTE***>(bld + kBldParkedVehiclesBeginOffset);
+        BYTE** pEnd = *reinterpret_cast<BYTE***>(bld + kBldParkedVehiclesEndOffset);
+        BYTE** pCap = *reinterpret_cast<BYTE***>(bld + kBldParkedVehiclesCapOffset);
+        if (IsCanonicalAlignedPtrX64(pBeg) && pEnd >= pBeg && pCap > pEnd && (pCap - pBeg) <= 4096) {
+            bool exists = false;
+            for (BYTE** it = pBeg; it < pEnd; ++it) {
+                if (*it == v) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                *pEnd = v;
+                *reinterpret_cast<BYTE***>(bld + kBldParkedVehiclesEndOffset) = pEnd + 1;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static bool ReleaseVehicleBayAndCorridorReservationRaw(BYTE* v, bool clearCurStoppedBld)
+{
+    if (!v || !ReleaseVehicleCorridorLockRaw(v)) return false;
+    BYTE* bayBld = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+    BYTE* curBld = *reinterpret_cast<BYTE* const*>(v + VEH_CUR_BLD_OFFSET);
+    BYTE* stopBld = *reinterpret_cast<BYTE* const*>(v + VEH_STOPPED_BLD_OFFSET);
+    if (bayBld != nullptr && !IsCanonicalAlignedPtrX64(bayBld)) return false;
+    if (clearCurStoppedBld &&
+        ((curBld != nullptr && !IsCanonicalAlignedPtrX64(curBld)) ||
+         (stopBld != nullptr && !IsCanonicalAlignedPtrX64(stopBld)))) {
+        return false;
+    }
+
+    const void* selfRef = *reinterpret_cast<const void* const*>(v + kVehSelfRefPtrOffset);
+    const int32_t baySlotHint = *reinterpret_cast<const int32_t*>(v + VEH_BAY_SLOT_IDX_OFFSET);
+    if (bayBld) {
+        TryClearCorridorBldOwnerLeafSeh(bayBld, v, selfRef);
+        ScrubVehicleFromBldAndAttachedBaysLeafSeh(bayBld, v, baySlotHint);
+        TryReleaseVehicleParkingSlotOnBldLeafSeh(bayBld, v);
+    }
+    if (clearCurStoppedBld) {
+        if (curBld) {
+            if (curBld != bayBld) {
+                TryClearCorridorBldOwnerLeafSeh(curBld, v, selfRef);
+                ScrubVehicleFromBldAndAttachedBaysLeafSeh(curBld, v, -1);
+                TryReleaseVehicleParkingSlotOnBldLeafSeh(curBld, v);
+            }
+            ScrubParkedVehiclePtrFromBldVecLeafSeh(curBld, v);
+        }
+        if (stopBld && stopBld != curBld) {
+            ScrubParkedVehiclePtrFromBldVecLeafSeh(stopBld, v);
+        }
+        *reinterpret_cast<BYTE**>(v + VEH_CUR_BLD_OFFSET) = nullptr;
+        *reinterpret_cast<BYTE**>(v + VEH_STOPPED_BLD_OFFSET) = nullptr;
+    }
+    *reinterpret_cast<BYTE**>(v + VEH_BAY_TARGET_BLD_OFFSET) = nullptr;
+    *reinterpret_cast<BYTE**>(v + kVehApproachAuxBldOffset) = nullptr;
+    *reinterpret_cast<int32_t*>(v + VEH_BAY_SLOT_IDX_OFFSET) = -1;
+    *reinterpret_cast<uint8_t*>(v + VEH_BAY_WAITING_FLAG_OFFSET) = 0u;
+    *reinterpret_cast<uint8_t*>(v + VEH_BAY_ARRIVED_FLAG_OFFSET) = 0u;
+    *reinterpret_cast<float*>(v + VEH_WAIT_TIMER_OFFSET) = 0.0f;
+    return true;
+}
+
+static bool IsReadableBayBuildingPtr(const void* ptr)
+{
+    if (!IsCanonicalAlignedPtrX64(ptr)) return false;
+    const BYTE* b = reinterpret_cast<const BYTE*>(ptr);
+    int headId = 0;
+    uint8_t collapseFlag = 0u;
+    return SafeReadPod(reinterpret_cast<const int*>(b), &headId) &&
+           SafeReadPod(b + BLD_COLLAPSE_ACTIVE_OFFSET, &collapseFlag);
+}
+
 static bool IsVehicleSafeAndRoadModeForSchedHeal(const BYTE* v, bool allowRoadCorridorRelease,
                                                  bool* outIsRoadDispatch)
 {
@@ -2673,11 +3143,51 @@ static bool IsVehicleSafeAndRoadModeForSchedHeal(const BYTE* v, bool allowRoadCo
 
     const void* corridorBld = *reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET);
     if (corridorBld != nullptr &&
-        (!allowRoadCorridorRelease || !isRoad || !IsCanonicalAlignedPtrX64(corridorBld))) {
+        (!allowRoadCorridorRelease || !isRoad || !IsReadableBayBuildingPtr(corridorBld))) {
+        return false;
+    }
+    const void* bayBld = *reinterpret_cast<const void* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+    if (bayBld != nullptr &&
+        (!allowRoadCorridorRelease || !isRoad || !IsReadableBayBuildingPtr(bayBld))) {
         return false;
     }
     *outIsRoadDispatch = isRoad;
     return true;
+}
+
+static bool IsVehicleActivelyBayDockedRaw(const BYTE* v, bool stoppedAtBld)
+{
+    if (!v) return false;
+    const void* bayBld = *reinterpret_cast<const void* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+    if (bayBld == nullptr) return false;
+    if (stoppedAtBld || !IsReadableBayBuildingPtr(bayBld)) return true;
+    bool isRoad = false;
+    if (!IsVehicleSafeAndRoadModeForSchedHeal(v, true, &isRoad) || !isRoad) return true;
+    const void* vehType = *reinterpret_cast<const void* const*>(v + VEH_TYPE_PTR_OFFSET);
+    const uint8_t roadMode = *reinterpret_cast<const uint8_t*>(v + VEH_IS_RAIL_FLAG_OFFSET);
+    if (vehType == nullptr && roadMode == 0u && ReadValidatedVehicleStops(v) <= 0) {
+        return true;
+    }
+    // RoadVehicleStep (0x1406D166C) reserves +0x528 (bayTargetBld) as soon as a truck starts driving
+    // hundreds of meters away; while in transit (!stoppedAtBld), treat it as bay-docked ONLY once
+    // arrived (+0xD59) or waiting (+0xD58) at the building bay.
+    return *reinterpret_cast<const uint8_t*>(v + VEH_BAY_WAITING_FLAG_OFFSET) != 0u ||
+           *reinterpret_cast<const uint8_t*>(v + VEH_BAY_ARRIVED_FLAG_OFFSET) != 0u;
+}
+
+bool VehicleSoftSync_IsVehicleActivelyBayDockedForTest(const BYTE* v, bool stoppedAtBld)
+{
+    if (!IsCanonicalAlignedPtrX64(v)) return false;
+    bool res = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        res = IsVehicleActivelyBayDockedRaw(v, stoppedAtBld);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        res = false;
+    }
+    DiagLog_EndSafeSeh();
+    return res;
 }
 
 static bool IsRoadVehicleEligibleForActivePathReset(const BYTE* v)
@@ -2688,7 +3198,8 @@ static bool IsRoadVehicleEligibleForActivePathReset(const BYTE* v)
     const uint8_t roadMode = *reinterpret_cast<const uint8_t*>(v + VEH_IS_RAIL_FLAG_OFFSET);
     const uintptr_t wpBeg = *reinterpret_cast<const uintptr_t*>(v + VEH_WAYPOINTS_BEGIN_OFFSET);
     const uintptr_t wpEnd = *reinterpret_cast<const uintptr_t*>(v + VEH_WAYPOINTS_END_OFFSET);
-    return vehType != nullptr || roadMode != 0u || wpBeg != wpEnd;
+    const void* bayBld = *reinterpret_cast<const void* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+    return vehType != nullptr || roadMode != 0u || wpBeg != wpEnd || bayBld != nullptr;
 }
 
 static bool TryHealEmptyScheduleIdx(BYTE* v, int localSched, int hostSchedIdx,
@@ -2745,7 +3256,12 @@ static bool TryHealVehicleScheduleIdx(BYTE* v, int hostSchedIdx, bool allowRoadC
 
     BYTE* target = ResolveTargetStopBldForHeal(stopBlds, stopBldCount, hostSchedIdx);
     if (!isRoadDispatch && target == nullptr) return false;
-    if (isRoadDispatch && !ReleaseVehicleCorridorLockRaw(v)) return false;
+    if (isRoadDispatch) {
+        const bool released = allowRoadCorridorRelease
+            ? ReleaseVehicleBayAndCorridorReservationRaw(v, false)
+            : ReleaseVehicleCorridorLockRaw(v);
+        if (!released) return false;
+    }
 
     *(int*)(v + VEH_SCHED_IDX_OFFSET) = hostSchedIdx;
     *(BYTE**)(v + VEH_TARGET_STOP_BLD_OFF) = target;
@@ -2855,10 +3371,11 @@ static void CollectDeferredDockedStorageResourcesRaw(const BYTE* w, const Vehicl
         bool localHasBld = false, hostHasBld = false, sameParkedBld = false;
         ComputeParkedBldMatchRaw(v, e, &effBld, &localHasBld, &hostHasBld, &sameParkedBld);
         const bool stoppedAtBld = (localHasBld || hostHasBld);
+        const bool isDocked = IsVehicleActivelyBayDockedRaw(v, stoppedAtBld);
         BYTE* bayTargetBld = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
-        BYTE* atomicRefBld = effBld ? effBld : bayTargetBld;
+        BYTE* atomicRefBld = effBld ? effBld : (isDocked ? bayTargetBld : nullptr);
         if (!sameParkedBld || !atomicRefBld) continue;
-        if (!stoppedAtBld && !bayTargetBld) continue;
+        if (!stoppedAtBld && !isDocked) continue;
 
         if (PeekDockedMismatchStreakTicks(e.vehicleId) > kDockedMismatchForceTicks) {
             AppendUniqueBuildingPtr(outForceReadyBlds, outForceReadyCount, SOFT_SYNC_BATCH_MAX, atomicRefBld);
@@ -2911,7 +3428,7 @@ static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
                 g_vssDiag.posSnapped++;
                 changed = true;
             } else if (IsRoadVehicleEligibleForActivePathReset(v)) {
-                (void)ReleaseVehicleCorridorLockRaw(v);
+                (void)ReleaseVehicleBayAndCorridorReservationRaw(v, false);
                 ClearVehiclePathStateAfterSchedHeal(v);
                 ApplyVehicleTranslationWithChildren(v, dx, dy, dz, false);
                 g_vssDiag.posSnapped++;
@@ -2926,16 +3443,229 @@ static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
     return changed;
 }
 
-static bool TryHealVehicleScheduleAfterStreak(BYTE* v, int localSched, int hostSchedIdx,
-                                              bool isChild, bool isDocked, bool localHasBld,
-                                              bool sameParkedBld)
+static bool HasZeroCargoHalfSubVectorsRaw(const BYTE* half)
 {
-    if (sameParkedBld && !isDocked &&
+    static const unsigned kHalfSubVecOffsets[7] = { 0x08u, 0x38u, 0x50u, 0x68u, 0x80u, 0x98u, 0xB0u };
+    for (unsigned off : kHalfSubVecOffsets) {
+        if (*reinterpret_cast<const uintptr_t*>(half + off) != 0u) return false;
+    }
+    return true;
+}
+
+static bool TryClearVehicleDynamicStopsLeakFreeRaw(BYTE* v)
+{
+    if (!v) return false;
+    int recCount = 0;
+    int bldCount = 0;
+    if (!ReadValidatedVecCount(v, VEH_STOPS_LIST_OFFSET, VEH_STOP_RECORD_STRIDE, 1024, &recCount) ||
+        !ReadValidatedVecCount(v, VEH_STOP_BLD_PTR_VEC_OFF, sizeof(BYTE*), 1024, &bldCount)) {
+        return false;
+    }
+    if (recCount > 0) {
+        static const unsigned char kCargoHalfDtorBody[12] = {
+            0x48, 0x8B, 0x89, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x2C
+        };
+        BYTE* recBeg = *reinterpret_cast<BYTE* const*>(v + VEH_STOPS_LIST_OFFSET);
+        typedef void (__fastcall *CargoHalfDtorFn)(void*);
+        CargoHalfDtorFn dtorFn = nullptr;
+        if (g_exeBase != nullptr &&
+            MatchesEngineRoutineSigOrStubRaw(g_exeBase + CARGO_HALF_DTOR_RVA, 0x0Fu,
+                                             kCargoHalfDtorBody, sizeof(kCargoHalfDtorBody))) {
+            dtorFn = reinterpret_cast<CargoHalfDtorFn>(g_exeBase + CARGO_HALF_DTOR_RVA);
+        }
+        if (dtorFn != nullptr) {
+            for (int i = 0; i < recCount; ++i) {
+                BYTE* rec = recBeg + static_cast<size_t>(i) * VEH_STOP_RECORD_STRIDE;
+                dtorFn(rec + 0xC8u);
+                dtorFn(rec);
+            }
+        } else {
+            for (int i = 0; i < recCount; ++i) {
+                const BYTE* rec = recBeg + static_cast<size_t>(i) * VEH_STOP_RECORD_STRIDE;
+                if (!HasZeroCargoHalfSubVectorsRaw(rec) ||
+                    !HasZeroCargoHalfSubVectorsRaw(rec + 0xC8u)) {
+                    return false;
+                }
+            }
+        }
+        *reinterpret_cast<BYTE**>(v + VEH_STOPS_LIST_OFFSET + sizeof(uintptr_t)) = recBeg;
+    }
+    if (bldCount > 0) {
+        BYTE* bldBeg = *reinterpret_cast<BYTE* const*>(v + VEH_STOP_BLD_PTR_VEC_OFF);
+        *reinterpret_cast<BYTE**>(v + VEH_STOP_BLD_PTR_VEC_OFF + sizeof(uintptr_t)) = bldBeg;
+    }
+    return true;
+}
+
+static bool IsCoVehicleIdleAtHomeMismatchRaw(const BYTE* v, const VehicleSoftSyncEntry& e,
+                                             bool isChild, bool hostHasBld, BYTE** outHomeCo)
+{
+    *outHomeCo = nullptr;
+    if (isChild || !hostHasBld || fabsf(e.speed) > 1e-4f) return false;
+    if (*reinterpret_cast<const void* const*>(v + VEH_ASSIGNED_LINE_PTR_OFF) != nullptr) return false;
+    if (*reinterpret_cast<const uint8_t*>(v + VEH_CUSTOM_LINE_FLAG_OFF) != 0u) return false;
+    if (ReadValidatedVehicleStops(v) <= 0) return false;
+
+    const bool hostStopsEmpty = ((e.flags & VSS_ENTRY_FLAG_HAS_STOP_COUNT) != 0u)
+        ? ((e.flags & VSS_ENTRY_FLAG_EMPTY_STOPS) != 0u)
+        : (e.scheduleIdx < 0);
+    if (!hostStopsEmpty) return false;
+
+    bool isRoad = false;
+    if (!IsVehicleSafeAndRoadModeForSchedHeal(v, true, &isRoad) || !isRoad) return false;
+
+    BYTE* homeCo = *reinterpret_cast<BYTE* const*>(v + VEH_HOME_OFFSET);
+    float homeX = 0.0f, homeZ = 0.0f;
+    if (!IsCanonicalAlignedPtrX64(homeCo) || !TryReadParkedBuildingPosRaw(homeCo, homeX, homeZ)) {
+        return false;
+    }
+    if (fabsf(homeX - e.currentBldPosX) > 0.5f || fabsf(homeZ - e.currentBldPosZ) > 0.5f) {
+        return false;
+    }
+    *outHomeCo = homeCo;
+    return true;
+}
+
+static bool TryReconcileCoDynamicStopsAtHomeRaw(BYTE* v, const VehicleSoftSyncEntry& e,
+                                                bool isChild, bool hostHasBld,
+                                                BYTE*& ioEffBld, bool& ioLocalHasBld,
+                                                bool& ioSameParkedBld, bool& ioStoppedAtBld,
+                                                bool& ioIsDocked, int& ioLocalSched)
+{
+    BYTE* homeCo = nullptr;
+    if (!IsCoVehicleIdleAtHomeMismatchRaw(v, e, isChild, hostHasBld, &homeCo)) {
+        AdvanceOrClearCoIdleHomeStreak(e.vehicleId, false);
+        return false;
+    }
+    if (AdvanceOrClearCoIdleHomeStreak(e.vehicleId, true) < kCoIdleHomeReconcileMinStreak) {
+        return false;
+    }
+    if (!ReleaseVehicleBayAndCorridorReservationRaw(v, true) ||
+        !TryClearVehicleDynamicStopsLeakFreeRaw(v)) {
+        return false;
+    }
+    *reinterpret_cast<BYTE**>(v + VEH_TARGET_STOP_BLD_OFF) = nullptr;
+    *reinterpret_cast<BYTE**>(v + kVehPrevStopBldOffset) = nullptr;
+    ClearVehiclePathStateAfterSchedHeal(v);
+    *reinterpret_cast<uint8_t*>(v + VEH_REVERSE_NEEDED_FLAG_OFFSET) = 0u;
+    *reinterpret_cast<float*>(v + kVehRepathTimerOffset) = 0.0f;
+    *reinterpret_cast<uint8_t*>(v + kVehRepathFlagOffset) = 0u;
+    *reinterpret_cast<BYTE**>(v + VEH_CUR_BLD_OFFSET) = homeCo;
+    TryRegisterParkedVehicleOnBldIfCapacityLeafSeh(homeCo, v);
+    const int convergedSched = (e.scheduleIdx >= -1 && e.scheduleIdx <= 2) ? e.scheduleIdx : -1;
+    *reinterpret_cast<int*>(v + VEH_SCHED_IDX_OFFSET) = convergedSched;
+    *reinterpret_cast<float*>(v + VEH_SPEED_OFFSET) = 0.0f;
+
+    const float* curPos = reinterpret_cast<const float*>(v + VEH_POS_OFFSET);
+    const float dx = e.pos[0] - curPos[0];
+    const float dy = e.pos[1] - curPos[1];
+    const float dz = e.pos[2] - curPos[2];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    if (isfinite(distSq) && distSq > 1e-4f && distSq < 1e8f) {
+        ApplyVehicleTranslationWithChildren(v, dx, dy, dz, false);
+        g_vssDiag.posSnapped++;
+    }
+
+    AdvanceOrClearCoIdleHomeStreak(e.vehicleId, false);
+    UpdateDockedMismatchStreakTicks(e.vehicleId, false);
+    ioEffBld = homeCo;
+    ioLocalHasBld = true;
+    ioSameParkedBld = true;
+    ioStoppedAtBld = true;
+    ioIsDocked = false;
+    ioLocalSched = convergedSched;
+    return true;
+}
+
+static bool TryHealVehicleScheduleAfterStreak(BYTE* v, int localSched, int hostSchedIdx,
+                                              bool isChild, bool hostHasBld,
+                                              bool& ioLocalHasBld, bool& ioSameParkedBld,
+                                              bool& ioStoppedAtBld, bool& ioIsDocked)
+{
+    if (ioSameParkedBld && !ioIsDocked &&
         TryHealEmptyScheduleIdx(v, localSched, hostSchedIdx, isChild, false, false)) {
         return true;
     }
-    return !isChild && !isDocked && !localHasBld &&
-           TryHealVehicleScheduleIdx(v, hostSchedIdx, true);
+    if (isChild || hostHasBld) return false;
+
+    // Host has already departed (e.currentBldId < 0) across > kDockedMismatchForceTicks while
+    // Client remained latched on a stale parked building or bay/corridor reservation.
+    bool isRoad = false;
+    if (!IsVehicleSafeAndRoadModeForSchedHeal(v, true, &isRoad) || !isRoad) return false;
+    const int stopCount = ReadValidatedVehicleStops(v);
+    const bool validNonEmptyTarget = (stopCount > 0 && hostSchedIdx >= 0 && hostSchedIdx < stopCount);
+    const bool validEmptyTarget =
+        (stopCount == 0 && hostSchedIdx >= -1 && hostSchedIdx <= 2 &&
+         *reinterpret_cast<const void* const*>(v + VEH_ASSIGNED_LINE_PTR_OFF) == nullptr);
+    if (!validNonEmptyTarget && !validEmptyTarget) return false;
+    if (!ReleaseVehicleBayAndCorridorReservationRaw(v, true)) return false;
+
+    bool healed = false;
+    if (validNonEmptyTarget) {
+        healed = TryHealVehicleScheduleIdx(v, hostSchedIdx, true);
+    } else {
+        *reinterpret_cast<BYTE**>(v + VEH_TARGET_STOP_BLD_OFF) = nullptr;
+        *reinterpret_cast<BYTE**>(v + kVehPrevStopBldOffset) = nullptr;
+        ClearVehiclePathStateAfterSchedHeal(v);
+        *reinterpret_cast<int*>(v + VEH_SCHED_IDX_OFFSET) = hostSchedIdx;
+        healed = true;
+    }
+    if (healed) {
+        ioLocalHasBld = false;
+        ioSameParkedBld = true;
+        ioStoppedAtBld = false;
+        ioIsDocked = false;
+    }
+    return healed;
+}
+
+static bool TrySyncVehicleScheduleAndDepartureRaw(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
+                                                  unsigned long long priorMismatchTicks,
+                                                  bool isChild, bool hostHasBld,
+                                                  BYTE*& ioEffBld, bool& ioLocalHasBld,
+                                                  bool& ioSameParkedBld, bool& ioStoppedAtBld,
+                                                  bool& ioIsDocked, bool& ioVehChanged)
+{
+    int localSched = *(int*)(v + VEH_SCHED_IDX_OFFSET);
+    if (TryReconcileCoDynamicStopsAtHomeRaw(v, e, isChild, hostHasBld, ioEffBld,
+                                            ioLocalHasBld, ioSameParkedBld, ioStoppedAtBld,
+                                            ioIsDocked, localSched)) {
+        ioVehChanged = true;
+    }
+
+    if (localSched != e.scheduleIdx) {
+        const int localBldId = (ioLocalHasBld && ioEffBld) ? *(const int*)ioEffBld : -1;
+        LogSchedIdxMismatchWithWeatherAndCo(w, ioEffBld, e, localSched, localBldId);
+        const bool allowCorridorRelease = (!ioStoppedAtBld && e.currentBldId < 0);
+        bool healed = TryHealEmptyScheduleIdx(v, localSched, e.scheduleIdx, isChild, ioIsDocked, ioStoppedAtBld) ||
+                      (!isChild && !ioIsDocked && !ioStoppedAtBld &&
+                       TryHealVehicleScheduleIdx(v, e.scheduleIdx, allowCorridorRelease));
+        if (!healed && priorMismatchTicks > kDockedMismatchForceTicks) {
+            healed = TryHealVehicleScheduleAfterStreak(v, localSched, e.scheduleIdx,
+                                                       isChild, hostHasBld,
+                                                       ioLocalHasBld, ioSameParkedBld,
+                                                       ioStoppedAtBld, ioIsDocked);
+        }
+        if (!healed) {
+            UpdateDockedMismatchStreakTicks(e.vehicleId, true);
+            return false;
+        }
+        ioVehChanged = true;
+        return true;
+    }
+
+    if (!isChild && !hostHasBld && (ioLocalHasBld || ioIsDocked) &&
+        priorMismatchTicks > kDockedMismatchForceTicks &&
+        IsRoadVehicleEligibleForActivePathReset(v) &&
+        ReleaseVehicleBayAndCorridorReservationRaw(v, true)) {
+        ClearVehiclePathStateAfterSchedHeal(v);
+        ioLocalHasBld = false;
+        ioSameParkedBld = true;
+        ioStoppedAtBld = false;
+        ioIsDocked = false;
+        ioVehChanged = true;
+    }
+    return true;
 }
 
 static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
@@ -2955,14 +3685,14 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
     BYTE* effBld = nullptr;
     bool localHasBld = false, hostHasBld = false, sameParkedBld = false;
     ComputeParkedBldMatchRaw(v, e, &effBld, &localHasBld, &hostHasBld, &sameParkedBld);
-    const bool stoppedAtBld = (localHasBld || hostHasBld);
+    bool stoppedAtBld = (localHasBld || hostHasBld);
     const bool isChild = (*(const void* const*)(v + VEH_PARENT_PTR_OFFSET) != nullptr ||
                           *(const void* const*)(v + VEH_LINK_PTR_OFFSET) != nullptr);
     BYTE* const bayTargetBld = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
-    const bool isDocked = (bayTargetBld != nullptr);
+    bool isDocked = IsVehicleActivelyBayDockedRaw(v, stoppedAtBld);
 
     const unsigned long long priorMismatchTicks = PeekDockedMismatchStreakTicks(e.vehicleId);
-    const BYTE* atomicRefBld = effBld ? effBld : bayTargetBld;
+    const BYTE* atomicRefBld = effBld ? effBld : (isDocked ? bayTargetBld : nullptr);
     const bool bldSyncedAtomically =
         sameParkedBld && ContainsSyncedBuildingPtr(syncedBlds, syncedBldCount, atomicRefBld);
     const bool forceExactDockedCargo =
@@ -2979,27 +3709,17 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
         vehChanged = true;
     }
 
-    int localSched = *(int*)(v + VEH_SCHED_IDX_OFFSET);
-    if (localSched != e.scheduleIdx) {
-        const int localBldId = (localHasBld && effBld) ? *(const int*)effBld : -1;
-        LogSchedIdxMismatchWithWeatherAndCo(w, effBld, e, localSched, localBldId);
-        const bool allowCorridorRelease = (!stoppedAtBld && e.currentBldId < 0);
-        bool healed = TryHealEmptyScheduleIdx(v, localSched, e.scheduleIdx, isChild, isDocked, stoppedAtBld) ||
-                      (!isChild && !isDocked && !stoppedAtBld &&
-                       TryHealVehicleScheduleIdx(v, e.scheduleIdx, allowCorridorRelease));
-        if (!healed && priorMismatchTicks > kDockedMismatchForceTicks) {
-            healed = TryHealVehicleScheduleAfterStreak(v, localSched, e.scheduleIdx,
-                                                       isChild, isDocked, localHasBld, sameParkedBld);
-        }
-        if (!healed) {
-            UpdateDockedMismatchStreakTicks(e.vehicleId, (stoppedAtBld || isDocked) || deferredCargoDiff);
-            if (vehChanged) g_vssDiag.vehUpdated++;
-            return;
-        }
-        vehChanged = true;
+    if (!TrySyncVehicleScheduleAndDepartureRaw(w, v, e, priorMismatchTicks, isChild, hostHasBld,
+                                               effBld, localHasBld, sameParkedBld,
+                                               stoppedAtBld, isDocked, vehChanged)) {
+        if (vehChanged) g_vssDiag.vehUpdated++;
+        return;
     }
 
-    UpdateDockedMismatchStreakTicks(e.vehicleId, (stoppedAtBld || isDocked) && deferredCargoDiff);
+    const bool parkedStateMismatch = (localHasBld != hostHasBld) || (isDocked && !hostHasBld);
+    UpdateDockedMismatchStreakTicks(e.vehicleId,
+                                    ((stoppedAtBld || isDocked) && deferredCargoDiff) ||
+                                    parkedStateMismatch);
     if (SyncSingleVehiclePosition(v, e, localHasBld, hostHasBld, sameParkedBld,
                                   isChild, isDocked, batchMaxDriftSq, batchMaxPostDriftSq)) {
         vehChanged = true;
@@ -3038,6 +3758,16 @@ bool VehicleSoftSync_ApplyCommand(const void* data, size_t size)
 
         if (trPtr && ApplySoftSyncTreasury(w, trPtr))
             ok = true;
+        if (parsed.researchBatch) {
+            bool resUpdated = false;
+            if (TwoStates_ApplySoftSyncResearch(w, parsed.researchBatch->entries,
+                                                parsed.researchBatch->count, &resUpdated)) {
+                ok = true;
+            }
+            if (resUpdated) {
+                g_researchUpdatedCount++;
+            }
+        }
         if (bldPtr && msg && msg->count > 0 && total > 0) {
             CollectDeferredDockedStorageResourcesRaw(
                 w, msg, begin, total, missVehBuilt,
@@ -3300,8 +4030,36 @@ bool VehicleSoftSync_TestShiftedBldApply()
                                 batch->count, nullptr)) {
         return false;
     }
-    return fabsf(*(const float*)(conA + BLD_PROGRESS_OFFSET) - 0.72f) <= 1e-4f &&
-           fabsf(*(const float*)(conB + BLD_PROGRESS_OFFSET) - 0.88f) <= 1e-4f;
+    if (fabsf(*(const float*)(conA + BLD_PROGRESS_OFFSET) - 0.72f) > 1e-4f ||
+        fabsf(*(const float*)(conB + BLD_PROGRESS_OFFSET) - 0.88f) > 1e-4f) {
+        return false;
+    }
+
+    // Verify WORLD_CONSTRUCTIONS Farm Field (list == 1, cat == 8) syncs crop growth progress
+    // and harvested storage even across the 1.0f <-> < 1.0f crop harvest cycle boundary (E#24).
+    std::vector<BYTE> fieldType(0x400u, 0);
+    std::vector<BYTE> fieldCon(0x1000u, 0);
+    std::vector<BYTE> fieldSlot(BLD_STORAGE_SLOT_SIZE, 0);
+    std::vector<BYTE> fieldEntry(CARGO_ENTRY_SIZE, 0);
+    InitMockSoftSyncBldForTest(fieldCon.data(), fieldType.data(), 239, kBldCatFarmField,
+                               1400.0f, 1500.0f, 1.0f, 0.0f,
+                               fieldSlot.data(), fieldEntry.data(), resCoal, 22.01f);
+    BYTE* fieldConVec[1] = { fieldCon.data() };
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET) = fieldConVec;
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET + 8) = fieldConVec + 1;
+
+    memset(batch.get(), 0, sizeof(*batch));
+    batch->magic = VSS_BLD_STORAGE_MAGIC;
+    if (!FillBldEntrySafe(fieldCon.data(), 0, 1, batch->entries[0], nullptr, true)) return false;
+    batch->entries[0].progress = 0.8081f;
+    batch->entries[0].amount[0][0] = 22.02f;
+    batch->count = 1u;
+    if (!ApplySoftSyncBuildings(mockWorld.data(), reinterpret_cast<const BYTE*>(batch.get()),
+                                batch->count, nullptr)) {
+        return false;
+    }
+    return fabsf(*(const float*)(fieldCon.data() + BLD_PROGRESS_OFFSET) - 0.8081f) <= 1e-4f &&
+           fabsf(*(const float*)(fieldEntry.data() + CARGO_AMOUNT_OFFSET) - 22.02f) <= 1e-4f;
 }
 
 static void InitMockSoftSyncVehicleNodes(BYTE* veh, float x, float y, float z)
@@ -3315,6 +4073,269 @@ static void InitMockSoftSyncVehicleNodes(BYTE* veh, float x, float y, float z)
         n[33] = y;
         n[34] = z;
     }
+}
+
+static long g_mockCargoHalfDtorCalls = 0;
+
+static void __fastcall MockCargoHalfDtorForTest(void* halfPtr)
+{
+    (void)halfPtr;
+    ++g_mockCargoHalfDtorCalls;
+}
+
+static bool VerifyV39ResearchWireAndUrgentPacing()
+{
+    if (VehicleSoftSync_ComputeUrgentImmediateBatchesPerTickForTest(2500u, 300u, 400u) < 7) {
+        return false;
+    }
+    if (!g_exeBase || LockstepNet_IsHost()) return true;
+
+    const int savedTsMode = TwoStates_GetMode();
+    TwoStates_SetMode(COOP_MODE_ONE_STATE);
+    if (TwoStates_IsActive()) {
+        TwoStates_SetMode(savedTsMode);
+        return true;
+    }
+
+    BYTE* w = g_exeBase + WORLD_RVA;
+    uintptr_t savedResVec[3] = {};
+    memcpy(savedResVec, w + WORLD_RESEARCH_VEC_BEGIN_OFFSET, sizeof(savedResVec));
+    const int savedUnlim = *(const int*)(w + WORLD_UNLIMITED_MONEY_OFFSET);
+    *(int*)(w + WORLD_UNLIMITED_MONEY_OFFSET) = 1;
+
+    std::vector<BYTE> resItems(4u * RESEARCH_ITEM_STRIDE, 0u);
+    BYTE* it3 = resItems.data() + 3u * RESEARCH_ITEM_STRIDE;
+    it3[RESEARCH_ITEM_AVAILABLE_OFFSET] = 1u;
+    *(float*)(it3 + RESEARCH_ITEM_PROGRESS_OFFSET) = 0.742f;
+    *(BYTE**)(w + WORLD_RESEARCH_VEC_BEGIN_OFFSET) = resItems.data();
+    *(BYTE**)(w + WORLD_RESEARCH_VEC_BEGIN_OFFSET + 8u) = resItems.data() + resItems.size();
+    *(BYTE**)(w + WORLD_RESEARCH_VEC_BEGIN_OFFSET + 16u) = resItems.data() + resItems.size();
+
+    std::vector<BYTE> wire(16384u, 0u);
+    size_t wireSize = 0u;
+    const bool built = VehicleSoftSync_BuildPacketForTest(wire.data(), wire.size(), &wireSize, false);
+    *(float*)(it3 + RESEARCH_ITEM_PROGRESS_OFFSET) = 0.791f;
+    if (built) VehicleSoftSync_RefreshCommandTreasury(wire.data(), wireSize);
+    *(float*)(it3 + RESEARCH_ITEM_PROGRESS_OFFSET) = 0.610f;
+    const unsigned long long beforeResUpd = VehicleSoftSync_GetResearchUpdatedForTest();
+    const bool applied = built && VehicleSoftSync_ApplyCommand(wire.data(), wireSize);
+    const float syncedProg = *(const float*)(it3 + RESEARCH_ITEM_PROGRESS_OFFSET);
+
+    memcpy(w + WORLD_RESEARCH_VEC_BEGIN_OFFSET, savedResVec, sizeof(savedResVec));
+    *(int*)(w + WORLD_UNLIMITED_MONEY_OFFSET) = savedUnlim;
+    TwoStates_SetMode(savedTsMode);
+    return applied &&
+           fabsf(syncedProg - 0.791f) <= 1e-4f &&
+           VehicleSoftSync_GetResearchUpdatedForTest() == beforeResUpd + 1ULL;
+}
+
+static bool VerifyV39Pass2ReservationAndContainerCargoZero(const BYTE* mockWorld, unsigned fuelHash)
+{
+    std::vector<BYTE> containerType(0x400u, 0u);
+    *(int32_t*)(containerType.data() + VEH_TYPE_CATEGORY_OFFSET) = 9;
+    std::vector<BYTE> contVeh(0x2000u, 0u);
+    *(uint32_t*)(contVeh.data() + VEH_ID_OFFSET) = 901u;
+    *(int32_t*)(contVeh.data() + VEH_ORBIT_INDEX_OFFSET) = -1;
+    *(int32_t*)(contVeh.data() + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+    *(float*)(contVeh.data() + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+    *(BYTE**)(contVeh.data() + VEH_TYPE_PTR_OFFSET) = containerType.data();
+
+    const char* kAshName = "ash_waste_test";
+    std::vector<BYTE> cargoEntries(2u * CARGO_ENTRY_SIZE, 0u);
+    *(const char**)(cargoEntries.data()) = "fuel";
+    *(float*)(cargoEntries.data() + CARGO_AMOUNT_OFFSET) = 2.0f;
+    *(const char**)(cargoEntries.data() + CARGO_ENTRY_SIZE) = kAshName;
+    *(float*)(cargoEntries.data() + CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET) = 4.25f;
+    *(BYTE**)(contVeh.data() + VEH_CARGO_OFFSET) = cargoEntries.data();
+    *(BYTE**)(contVeh.data() + VEH_CARGO_OFFSET + 8u) = cargoEntries.data() + cargoEntries.size();
+    *(BYTE**)(contVeh.data() + VEH_CARGO_OFFSET + 16u) = cargoEntries.data() + cargoEntries.size();
+
+    VehicleSoftSyncEntry hostCont = {};
+    hostCont.vehicleId = 901u;
+    hostCont.currentBldId = -1;
+    hostCont.speed = 0.0f;
+    hostCont.cargoCount = 1u;
+    hostCont.cargoResHash[0] = fuelHash;
+    hostCont.cargoAmount[0] = 2.5f;
+    float driftSq = 0.0f, postDriftSq = 0.0f;
+    SyncSingleVehicleEntry(mockWorld, contVeh.data(), hostCont, driftSq, postDriftSq);
+    if (fabsf(*(const float*)(cargoEntries.data() + CARGO_AMOUNT_OFFSET) - 2.5f) > 1e-4f ||
+        fabsf(*(const float*)(cargoEntries.data() + CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET)) > 1e-4f) {
+        return false;
+    }
+
+    if (!g_exeBase) return true;
+    BYTE* w = g_exeBase + WORLD_RVA;
+    uintptr_t savedVehVec[3] = {};
+    memcpy(savedVehVec, w + WORLD_VEHICLES_OFFSET, sizeof(savedVehVec));
+    std::vector<BYTE> pool(24u * 0x2000u, 0u);
+    std::vector<BYTE> depotBld(BUILDING_STRUCT_BYTES, 0u);
+    *(float*)(depotBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    std::vector<BYTE*> ptrs(24u, nullptr);
+    for (size_t i = 0; i < 24u; ++i) {
+        BYTE* v = pool.data() + i * 0x2000u;
+        *(uint32_t*)(v + VEH_ID_OFFSET) = static_cast<uint32_t>(1200u + i);
+        *(int32_t*)(v + VEH_ORBIT_INDEX_OFFSET) = -1;
+        *(int32_t*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+        *(float*)(v + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+        if (i < 20u) {
+            *(float*)(v + VEH_SPEED_OFFSET) = 18.0f;
+        } else if (i < 22u) {
+            *(BYTE**)(v + VEH_STOPPED_BLD_OFFSET) = depotBld.data();
+        } else {
+            *(BYTE**)(v + VEH_TYPE_PTR_OFFSET) = containerType.data();
+        }
+        ptrs[i] = v;
+    }
+    *(BYTE***)(w + WORLD_VEHICLES_OFFSET) = ptrs.data();
+    *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8u) = ptrs.data() + ptrs.size();
+    g_rollingCursor = 0u;
+    g_parkedRollingCursor = 0u;
+
+    std::vector<BYTE> wire(16384u, 0u);
+    size_t wireSize = 0u;
+    const bool ok = VehicleSoftSync_BuildPacketForTest(wire.data(), wire.size(), &wireSize, true);
+    memcpy(w + WORLD_VEHICLES_OFFSET, savedVehVec, sizeof(savedVehVec));
+    if (!ok) return false;
+    const VehicleSoftSyncMsg* msg = reinterpret_cast<const VehicleSoftSyncMsg*>(wire.data());
+    unsigned pass2Count = 0u;
+    for (unsigned i = 0; i < msg->count; ++i) {
+        if (msg->entries[i].vehicleId >= 1220u) ++pass2Count;
+    }
+    return msg->count == SOFT_SYNC_BATCH_MAX && pass2Count == kParkedBatchReserveMax;
+}
+
+static bool VerifyV39CoStopsStreakAndDepartedBayHeal(const BYTE* mockWorld)
+{
+    std::vector<BYTE> roadType(0x400u, 0u);
+    *(int32_t*)(roadType.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+    std::vector<BYTE> homeCo(BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> siteBld(BUILDING_STRUCT_BYTES, 0u);
+    *(int*)homeCo.data() = 82;
+    *(float*)(homeCo.data() + OBJ_POS_OFFSET) = 420.0f;
+    *(float*)(homeCo.data() + OBJ_POS_OFFSET + 8u) = 520.0f;
+    *(int*)siteBld.data() = 1486;
+    *(float*)(siteBld.data() + OBJ_POS_OFFSET) = 720.0f;
+    *(float*)(siteBld.data() + OBJ_POS_OFFSET + 8u) = 820.0f;
+
+    std::vector<BYTE> coVeh(0x2000u, 0u);
+    std::vector<BYTE> stopRecs(3u * VEH_STOP_RECORD_STRIDE, 0u);
+    BYTE* stopPtrs[3] = { homeCo.data(), siteBld.data(), homeCo.data() };
+    BYTE* v = coVeh.data();
+    *(uint32_t*)(v + VEH_ID_OFFSET) = 31u;
+    *(int32_t*)(v + VEH_ORBIT_INDEX_OFFSET) = -1;
+    *(int32_t*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+    *(float*)(v + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+    *(BYTE**)(v + VEH_TYPE_PTR_OFFSET) = roadType.data();
+    *(BYTE**)(v + VEH_HOME_OFFSET) = homeCo.data();
+    *(BYTE**)(v + VEH_STOPS_LIST_OFFSET) = stopRecs.data();
+    *(BYTE**)(v + VEH_STOPS_LIST_OFFSET + 8u) = stopRecs.data() + stopRecs.size();
+    *(BYTE***)(v + VEH_STOP_BLD_PTR_VEC_OFF) = stopPtrs;
+    *(BYTE***)(v + VEH_STOP_BLD_PTR_VEC_OFF + 8u) = stopPtrs + 3;
+    *(int*)(v + VEH_SCHED_IDX_OFFSET) = 1;
+    *(BYTE**)(v + VEH_BAY_TARGET_BLD_OFFSET) = siteBld.data();
+    *(uint8_t*)(v + VEH_BAY_ARRIVED_FLAG_OFFSET) = 1u;
+    siteBld[BLD_BAY_STATE_BEGIN_OFFSET + 2u] = 1u;
+    *(BYTE**)(siteBld.data() + BLD_BAY_VEH_BEGIN_OFFSET + 2u * sizeof(BYTE*)) = v;
+    InitMockSoftSyncVehicleNodes(v, 700.0f, 10.0f, 800.0f);
+
+    unsigned char savedDtorStub[12] = {};
+    const bool hasMockExe = (g_exeBase != nullptr);
+    g_mockCargoHalfDtorCalls = 0;
+    if (hasMockExe) {
+        memcpy(savedDtorStub, g_exeBase + CARGO_HALF_DTOR_RVA, sizeof(savedDtorStub));
+        void* fn = reinterpret_cast<void*>(&MockCargoHalfDtorForTest);
+        g_exeBase[CARGO_HALF_DTOR_RVA + 0] = 0x48u;
+        g_exeBase[CARGO_HALF_DTOR_RVA + 1] = 0xB8u;
+        memcpy(g_exeBase + CARGO_HALF_DTOR_RVA + 2, &fn, 8);
+        g_exeBase[CARGO_HALF_DTOR_RVA + 10] = 0xFFu;
+        g_exeBase[CARGO_HALF_DTOR_RVA + 11] = 0xE0u;
+    }
+
+    VehicleSoftSyncEntry hostIdle = {};
+    hostIdle.vehicleId = 31u;
+    hostIdle.currentBldId = 82;
+    hostIdle.currentBldPosX = 420.0f;
+    hostIdle.currentBldPosZ = 520.0f;
+    hostIdle.scheduleIdx = -1;
+    hostIdle.speed = 0.0f;
+    hostIdle.flags = VSS_ENTRY_FLAG_HAS_STOP_COUNT | VSS_ENTRY_FLAG_EMPTY_STOPS;
+    hostIdle.pos[0] = 420.0f;
+    hostIdle.pos[1] = 10.0f;
+    hostIdle.pos[2] = 520.0f;
+
+    float dSq = 0.0f, pSq = 0.0f;
+    AdvanceOrClearCoIdleHomeStreak(31u, false);
+    SyncSingleVehicleEntry(mockWorld, v, hostIdle, dSq, pSq);
+    SyncSingleVehicleEntry(mockWorld, v, hostIdle, dSq, pSq);
+    const bool heldBefore3 = (VehicleSoftSync_GetCoIdleHomeStreakForTest(31u) == 2u &&
+                              ReadValidatedVehicleStops(v) == 3);
+    SyncSingleVehicleEntry(mockWorld, v, hostIdle, dSq, pSq);
+    if (hasMockExe) {
+        memcpy(g_exeBase + CARGO_HALF_DTOR_RVA, savedDtorStub, sizeof(savedDtorStub));
+    }
+    if (!heldBefore3 ||
+        (hasMockExe && g_mockCargoHalfDtorCalls != 6) ||
+        ReadValidatedVehicleStops(v) != 0 ||
+        *(const BYTE* const*)(v + VEH_CUR_BLD_OFFSET) != homeCo.data() ||
+        *(const int*)(v + VEH_SCHED_IDX_OFFSET) != -1 ||
+        siteBld[BLD_BAY_STATE_BEGIN_OFFSET + 2u] != 0u ||
+        *(const BYTE* const*)(siteBld.data() + BLD_BAY_VEH_BEGIN_OFFSET + 2u * sizeof(BYTE*)) != nullptr ||
+        fabsf(*(const float*)(v + VEH_POS_OFFSET) - 420.0f) > 1e-3f) {
+        return false;
+    }
+
+    // Departed-Host (> 90 ticks) streak heal when Client remained latched on siteBld + bay slot 0.
+    const unsigned long long savedStep = Determinism_StepCount();
+    *(BYTE**)(v + VEH_STOPS_LIST_OFFSET + 8u) = stopRecs.data() + stopRecs.size();
+    *(BYTE***)(v + VEH_STOP_BLD_PTR_VEC_OFF + 8u) = stopPtrs + 3;
+    *(BYTE**)(v + VEH_CUR_BLD_OFFSET) = siteBld.data();
+    *(BYTE**)(v + VEH_BAY_TARGET_BLD_OFFSET) = siteBld.data();
+    *(uint8_t*)(v + VEH_BAY_ARRIVED_FLAG_OFFSET) = 1u;
+    siteBld[BLD_BAY_STATE_BEGIN_OFFSET] = 1u;
+    *(BYTE**)(siteBld.data() + BLD_BAY_VEH_BEGIN_OFFSET) = v;
+    *(int*)(v + VEH_SCHED_IDX_OFFSET) = 1;
+    InitMockSoftSyncVehicleNodes(v, 720.0f, 10.0f, 820.0f);
+
+    VehicleSoftSyncEntry departed = {};
+    departed.vehicleId = 182u;
+    *(uint32_t*)(v + VEH_ID_OFFSET) = 182u;
+    departed.currentBldId = -1;
+    departed.scheduleIdx = 2;
+    departed.speed = 14.0f;
+    departed.flags = VSS_ENTRY_FLAG_HAS_STOP_COUNT;
+    departed.pos[0] = 600.0f;
+    departed.pos[1] = 10.0f;
+    departed.pos[2] = 650.0f;
+
+    UpdateDockedMismatchStreakTicks(182u, false);
+    Determinism_SetStepCountForTest(200ULL);
+    SyncSingleVehicleEntry(mockWorld, v, departed, dSq, pSq);
+    const bool blockedPreStreak = (*(const int*)(v + VEH_SCHED_IDX_OFFSET) == 1);
+    Determinism_SetStepCountForTest(295ULL);
+    SyncSingleVehicleEntry(mockWorld, v, departed, dSq, pSq);
+    Determinism_SetStepCountForTest(savedStep);
+    return blockedPreStreak &&
+           *(const int*)(v + VEH_SCHED_IDX_OFFSET) == 2 &&
+           *(const BYTE* const*)(v + VEH_CUR_BLD_OFFSET) == nullptr &&
+           *(const BYTE* const*)(v + VEH_BAY_TARGET_BLD_OFFSET) == nullptr &&
+           siteBld[BLD_BAY_STATE_BEGIN_OFFSET] == 0u &&
+           *(const BYTE* const*)(siteBld.data() + BLD_BAY_VEH_BEGIN_OFFSET) == nullptr &&
+           fabsf(*(const float*)(v + VEH_POS_OFFSET) - 600.0f) <= 1e-3f;
+}
+
+bool VehicleSoftSync_TestV39ResearchCoStopsAndContainers()
+{
+    std::vector<BYTE> mockWorld(0x20000u, 0u);
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0u);
+    char* resFuel = reinterpret_cast<char*>(resTable.data());
+    strcpy_s(resFuel, 32, "fuel");
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET + 8u) = resTable.data() + resTable.size();
+
+    return VerifyV39ResearchWireAndUrgentPacing() &&
+           VerifyV39Pass2ReservationAndContainerCargoZero(mockWorld.data(), HashResourceName(resFuel)) &&
+           VerifyV39CoStopsStreakAndDepartedBayHeal(mockWorld.data());
 }
 
 static long g_mockClearPathCalls = 0;
@@ -3418,14 +4439,22 @@ static bool VerifyBlockedScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh,
     *(void**)(stopBld2 + BLD_CORRIDOR_LOCK_VEH_OFFSET) = nullptr;
     if (!oobPreserved) return false;
 
-    // 2. Docked (+0x528), parent/coupled (+0x398/+0x4A0), cur/stoppedAtBld (+0x4F0/+0x530),
-    //    non-canonical +0xC80, railCurSeg (+0x798), and airborne heli (+0x1A9C) must refuse heal.
+    // 2. Arrived/waiting bay-docked (+0x528 with +0xD59/+0xD58), parent/coupled (+0x398/+0x4A0),
+    //    cur/stoppedAtBld (+0x4F0/+0x530), non-canonical +0x528/+0xC80, railCurSeg (+0x798),
+    //    and airborne heli (+0x1A9C) must refuse immediate pre-streak heal.
+    *(BYTE**)(veh + VEH_BAY_TARGET_BLD_OFFSET) = stopBld2;
+    *(uint8_t*)(veh + VEH_BAY_ARRIVED_FLAG_OFFSET) = 1u;
+    SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
+    *(uint8_t*)(veh + VEH_BAY_ARRIVED_FLAG_OFFSET) = 0u;
+    *(BYTE**)(veh + VEH_BAY_TARGET_BLD_OFFSET) = nullptr;
+    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) return false;
+
     struct PtrGuardCase {
         unsigned offset;
         BYTE* target;
     };
     const PtrGuardCase ptrGuards[] = {
-        { VEH_BAY_TARGET_BLD_OFFSET, stopBld2 },
+        { VEH_BAY_TARGET_BLD_OFFSET, reinterpret_cast<BYTE*>(static_cast<uintptr_t>(0x3000u)) },
         { VEH_CUR_BLD_OFFSET, stopBld2 },
         { VEH_STOPPED_BLD_OFFSET, stopBld2 },
         { VEH_CORRIDOR_LOCK_BLD_OFFSET, reinterpret_cast<BYTE*>(static_cast<uintptr_t>(0x3000u)) },
@@ -3443,7 +4472,25 @@ static bool VerifyBlockedScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh,
     *(int32_t*)(veh + VEH_HELI_FLIGHT_STATE_OFF) = 3;
     SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
     *(int32_t*)(veh + VEH_HELI_FLIGHT_STATE_OFF) = 0;
-    return *(const int*)(veh + VEH_SCHED_IDX_OFFSET) == 0;
+    if (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) != 0) return false;
+
+    // 3. Approaching road vehicle (+0x528 != nullptr, +0xD58 == 0, +0xD59 == 0) is NOT bay-docked:
+    //    heals scheduleIdx immediately, cleans building bay back-pointer, and snaps position!
+    InitMockSoftSyncVehicleNodes(veh, 100.0f, 10.0f, 200.0f);
+    *(BYTE**)(veh + VEH_BAY_TARGET_BLD_OFFSET) = stopBld0;
+    *(int32_t*)(veh + VEH_BAY_SLOT_IDX_OFFSET) = 1;
+    stopBld0[BLD_BAY_STATE_BEGIN_OFFSET + 1u] = 1u;
+    *(BYTE**)(stopBld0 + BLD_BAY_VEH_BEGIN_OFFSET + 1u * sizeof(BYTE*)) = veh;
+    SyncSingleVehicleEntry(mockWorld, veh, hostEntry, driftSq, postDriftSq);
+    const bool approachHealed =
+        (*(const int*)(veh + VEH_SCHED_IDX_OFFSET) == 2 &&
+         *(const BYTE* const*)(veh + VEH_BAY_TARGET_BLD_OFFSET) == nullptr &&
+         *(const int32_t*)(veh + VEH_BAY_SLOT_IDX_OFFSET) == -1 &&
+         stopBld0[BLD_BAY_STATE_BEGIN_OFFSET + 1u] == 0u &&
+         *(const BYTE* const*)(stopBld0 + BLD_BAY_VEH_BEGIN_OFFSET + 1u * sizeof(BYTE*)) == nullptr &&
+         fabsf(*(const float*)(veh + VEH_POS_OFFSET) - 180.0f) <= 1e-3f);
+    *(int*)(veh + VEH_SCHED_IDX_OFFSET) = 0;
+    return approachHealed;
 }
 
 static bool VerifyCorridorReleaseAndActivePathSnapCases(const BYTE* mockWorld, BYTE* veh,
@@ -3814,6 +4861,9 @@ bool VehicleSoftSync_TestScheduleIdxHeal()
     if (!VerifyEmptyScheduleIdxHealCases(mockWorld.data(), veh, linkVeh, dummyPathBuf.data())) {
         return false;
     }
-    return VerifyDockedMismatchStreakAtomicCargoCase(mockWorld.data(), veh, bld0,
-                                                     cargoSlot.data(), hostEntry.cargoResHash[0]);
+    if (!VerifyDockedMismatchStreakAtomicCargoCase(mockWorld.data(), veh, bld0,
+                                                   cargoSlot.data(), hostEntry.cargoResHash[0])) {
+        return false;
+    }
+    return VehicleSoftSync_TestV39ResearchCoStopsAndContainers();
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "two_states_internal.h"
+#include "../../world_sync/vehicles/vehicle_soft_sync.h"
 
 void TwoStates_BindResearch(const TsmHost* host) { if (host) TsmBind(host); }
 
@@ -926,11 +927,239 @@ bool TwoStates_HashEngineResearch(unsigned long long* inOutHash)
         for (int i = 0; i < limit; ++i) {
             const EngineResearchItemSlice& it = slice.items[(size_t)i];
             Fnv1aMixBytes(h, &it.available, sizeof(it.available));
-            Fnv1aMixBytes(h, &it.progress, sizeof(it.progress));
+            const int32_t qProg = isfinite(it.progress)
+                ? static_cast<int32_t>(floorf(it.progress * 10.0f + 0.5f))
+                : 0;
+            Fnv1aMixBytes(h, &qProg, sizeof(qProg));
         }
     }
     *inOutHash = h;
     return true;
+}
+
+static bool ShouldPackResearchItemForSoftSync(float progress, const void* researchingBld,
+                                              int bldPosKey, bool activeOnly)
+{
+    const bool hasPosProg = isfinite(progress) && progress > 0.0f;
+    const bool isActive = (hasPosProg && progress < 1.0f) || researchingBld != nullptr || bldPosKey > 0;
+    return activeOnly ? isActive : (!isActive && hasPosProg);
+}
+
+static unsigned PackMode1SoftSyncResearchPass(VehicleSoftSyncResearchEntry* outEntries,
+                                              unsigned written, unsigned maxEntries, bool activeOnly)
+{
+    for (int s = 0; s < 2 && written < maxEntries; ++s) {
+        const StateEngineResearch& slice = g_engineResearch[s];
+        if (!slice.initialized) continue;
+        const size_t limit = std::min<size_t>(slice.items.size(), 256u);
+        for (size_t i = 0; i < limit && written < maxEntries; ++i) {
+            const EngineResearchItemSlice& it = slice.items[i];
+            if (!ShouldPackResearchItemForSoftSync(it.progress, it.researchingBld, it.bldPosKey, activeOnly)) {
+                continue;
+            }
+            VehicleSoftSyncResearchEntry& dst = outEntries[written++];
+            dst.stateSlot = static_cast<uint8_t>(s + 1);
+            dst.available = it.available;
+            dst.techIdx   = static_cast<uint16_t>(i);
+            dst.progress  = isfinite(it.progress) ? it.progress : 0.0f;
+        }
+    }
+    return written;
+}
+
+static unsigned PackMode0SoftSyncResearch(const BYTE* world, VehicleSoftSyncResearchEntry* outEntries,
+                                          unsigned maxEntries)
+{
+    BYTE* begin = nullptr;
+    int count = 0;
+    if (!SafeReadResearchVecHeader(world, &begin, &count)) return 0u;
+    const int limit = (count > 256) ? 256 : count;
+    uint8_t dummyUnlocks[WORLD_RESEARCH_UNLOCKS_BYTES] = {};
+    std::vector<RawWorldResearchItem> raw((size_t)limit);
+    if (!ReadWorldResearchRawSeh(world, dummyUnlocks, begin, limit, raw.data())) return 0u;
+
+    unsigned written = 0u;
+    for (int pass = 0; pass < 2 && written < maxEntries; ++pass) {
+        const bool activeOnly = (pass == 0);
+        for (int i = 0; i < limit && written < maxEntries; ++i) {
+            const RawWorldResearchItem& it = raw[(size_t)i];
+            if (!ShouldPackResearchItemForSoftSync(it.progress, it.researchingBld, 0, activeOnly)) {
+                continue;
+            }
+            VehicleSoftSyncResearchEntry& dst = outEntries[written++];
+            dst.stateSlot = 0u;
+            dst.available = it.available;
+            dst.techIdx   = static_cast<uint16_t>(i);
+            dst.progress  = isfinite(it.progress) ? it.progress : 0.0f;
+        }
+    }
+    return written;
+}
+
+unsigned TwoStates_CaptureSoftSyncResearch(const BYTE* world,
+                                           VehicleSoftSyncResearchEntry* outEntries,
+                                           unsigned maxEntries)
+{
+    if (!outEntries || maxEntries == 0u) return 0u;
+    if (IsTwoStatesResearchOrLicenseActive() &&
+        (g_engineResearch[0].initialized || g_engineResearch[1].initialized)) {
+        unsigned written = PackMode1SoftSyncResearchPass(outEntries, 0u, maxEntries, true);
+        return PackMode1SoftSyncResearchPass(outEntries, written, maxEntries, false);
+    }
+    return PackMode0SoftSyncResearch(world, outEntries, maxEntries);
+}
+
+void TwoStates_RefreshSoftSyncResearchEntries(const BYTE* world,
+                                              VehicleSoftSyncResearchEntry* entries,
+                                              unsigned count)
+{
+    if (!entries || count == 0u) return;
+    const bool twoStates = IsTwoStatesResearchOrLicenseActive();
+    BYTE* mode0Begin = nullptr;
+    int mode0Count = 0;
+    const bool haveMode0Vec = (!twoStates && world)
+        ? SafeReadResearchVecHeader(world, &mode0Begin, &mode0Count)
+        : false;
+
+    for (unsigned k = 0; k < count; ++k) {
+        VehicleSoftSyncResearchEntry& e = entries[k];
+        if (twoStates && (e.stateSlot == 1u || e.stateSlot == 2u)) {
+            const StateEngineResearch& slice = g_engineResearch[e.stateSlot - 1u];
+            if (!slice.initialized || e.techIdx >= slice.items.size()) continue;
+            const EngineResearchItemSlice& it = slice.items[e.techIdx];
+            e.available = it.available;
+            e.progress = isfinite(it.progress) ? it.progress : 0.0f;
+        } else if (!twoStates && e.stateSlot == 0u && haveMode0Vec && e.techIdx < (unsigned)mode0Count) {
+            const BYTE* item = mode0Begin + (size_t)e.techIdx * RESEARCH_ITEM_STRIDE;
+            SafeReadPod(item + RESEARCH_ITEM_AVAILABLE_OFFSET, &e.available);
+            float p = 0.0f;
+            if (SafeReadPod((const float*)(item + RESEARCH_ITEM_PROGRESS_OFFSET), &p) && isfinite(p)) {
+                e.progress = p;
+            }
+        }
+    }
+}
+
+static bool ApplySingleSliceResearchEntry(EngineResearchItemSlice& it, float hostProgress,
+                                          bool& ioCompletedNew)
+{
+    if (hostProgress >= 1.0f) {
+        if (isfinite(it.progress) && it.progress >= 1.0f) return false;
+        it.progress = 1.0f;
+        it.available = 0u;
+        it.researchingBld = nullptr;
+        it.bldPosKey = 0;
+        ioCompletedNew = true;
+        return true;
+    }
+    if (isfinite(it.progress) && (it.progress >= 1.0f || fabsf(it.progress - hostProgress) <= 1e-5f)) {
+        return false;
+    }
+    it.progress = hostProgress;
+    return true;
+}
+
+static bool ApplyMode1SoftSyncResearch(BYTE* world, const VehicleSoftSyncResearchEntry* entries,
+                                       unsigned count, bool* outAnyUpdated)
+{
+    if (world && (!g_engineResearch[0].initialized || !g_engineResearch[1].initialized)) {
+        EnsureEngineResearchInitialized(world);
+    }
+    if (!g_engineResearch[0].initialized && !g_engineResearch[1].initialized) return false;
+
+    bool changed[2] = { false, false };
+    bool completedNew[2] = { false, false };
+    bool matchedAnySlot = false;
+    for (unsigned k = 0; k < count; ++k) {
+        const VehicleSoftSyncResearchEntry& e = entries[k];
+        if ((e.stateSlot != 1u && e.stateSlot != 2u) || !isfinite(e.progress) || e.progress < 0.0f) {
+            continue;
+        }
+        const unsigned s = e.stateSlot - 1u;
+        StateEngineResearch& slice = g_engineResearch[s];
+        if (!slice.initialized || e.techIdx >= slice.items.size()) continue;
+        matchedAnySlot = true;
+        if (ApplySingleSliceResearchEntry(slice.items[e.techIdx], e.progress, completedNew[s])) {
+            changed[s] = true;
+        }
+    }
+    for (int s = 0; s < 2; ++s) {
+        const int stateOwner = s + 1;
+        if (completedNew[s] && world) {
+            g_mountedResearchState = 0;
+            WriteSliceToWorldResearch(world, &g_engineResearch[s]);
+            TwoStates_RecomputeAndCaptureResearchForState(world, stateOwner);
+        } else if (changed[s]) {
+            g_engineResearch[s].gen++;
+            SyncSummaryResearchFromSlice(stateOwner, g_engineResearch[s]);
+        }
+    }
+    const bool anyUpdated = changed[0] || changed[1];
+    if (anyUpdated && world) {
+        g_mountedResearchState = 0;
+        const int activeState = ResolveActiveResearchWorldState();
+        if (g_engineResearch[activeState - 1].initialized) {
+            WriteSliceToWorldResearch(world, &g_engineResearch[activeState - 1]);
+            TwoStates_MountSpaceMilestonesForState(world, activeState);
+        }
+    }
+    if (outAnyUpdated && anyUpdated) *outAnyUpdated = true;
+    return matchedAnySlot;
+}
+
+static bool ApplyMode0SoftSyncResearch(BYTE* world, const VehicleSoftSyncResearchEntry* entries,
+                                       unsigned count, bool* outAnyUpdated)
+{
+    BYTE* begin = nullptr;
+    int vecCount = 0;
+    if (!world || !SafeReadResearchVecHeader(world, &begin, &vecCount)) return false;
+
+    bool anyUpdated = false;
+    bool anyCompletedNew = false;
+    bool matchedAnySlot = false;
+    for (unsigned k = 0; k < count; ++k) {
+        const VehicleSoftSyncResearchEntry& e = entries[k];
+        if (e.stateSlot != 0u || e.techIdx >= (unsigned)vecCount ||
+            !isfinite(e.progress) || e.progress < 0.0f) {
+            continue;
+        }
+        matchedAnySlot = true;
+        BYTE* item = begin + (size_t)e.techIdx * RESEARCH_ITEM_STRIDE;
+        float localProg = 0.0f;
+        if (!SafeReadPod((const float*)(item + RESEARCH_ITEM_PROGRESS_OFFSET), &localProg)) continue;
+        if (e.progress >= 1.0f) {
+            if (isfinite(localProg) && localProg >= 1.0f) continue;
+            SafeWritePod((float*)(item + RESEARCH_ITEM_PROGRESS_OFFSET), 1.0f);
+            uint8_t zeroAvail = 0u;
+            SafeWritePod(item + RESEARCH_ITEM_AVAILABLE_OFFSET, zeroAvail);
+            BYTE* nullBld = nullptr;
+            SafeWritePod((BYTE**)(item + RESEARCH_ITEM_BUILDING_PTR_OFFSET), nullBld);
+            anyUpdated = true;
+            anyCompletedNew = true;
+        } else if (!isfinite(localProg) || (localProg < 1.0f && fabsf(localProg - e.progress) > 1e-5f)) {
+            SafeWritePod((float*)(item + RESEARCH_ITEM_PROGRESS_OFFSET), e.progress);
+            anyUpdated = true;
+        }
+    }
+    if (anyCompletedNew) {
+        RecomputeEngineResearch(world);
+    }
+    if (anyUpdated) {
+        g_mountedResearchState = 0;
+        if (outAnyUpdated) *outAnyUpdated = true;
+    }
+    return matchedAnySlot;
+}
+
+bool TwoStates_ApplySoftSyncResearch(BYTE* world, const VehicleSoftSyncResearchEntry* entries,
+                                     unsigned count, bool* outAnyUpdated)
+{
+    if (outAnyUpdated) *outAnyUpdated = false;
+    if (!entries || count == 0u) return false;
+    if (IsTwoStatesResearchOrLicenseActive()) {
+        return ApplyMode1SoftSyncResearch(world, entries, count, outAnyUpdated);
+    }
+    return ApplyMode0SoftSyncResearch(world, entries, count, outAnyUpdated);
 }
 
 void TwoStates_UnivResearchPanelForTest(BYTE* world, BYTE* building, int clickTechIdx, float clickRatio)

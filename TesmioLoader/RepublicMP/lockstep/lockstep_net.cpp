@@ -2175,9 +2175,14 @@ static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long lo
     EvaluateStateSummaryDiff(a, b, bldSoftDiff, conSoftDiff, vehLogicalDiff,
                              vehPosDiff, citSoftDiff, moneyDiff, what, sizeof(what));
 
-    const bool nonPosSoftDiff = bldSoftDiff || conSoftDiff || vehLogicalDiff || citSoftDiff || moneyDiff;
+    const bool researchDiff = (a.hashResearch != b.hashResearch);
+    const bool urgentSoftHealableDiff =
+        bldSoftDiff || conSoftDiff || vehLogicalDiff || moneyDiff || researchDiff;
+    const bool nonPosSoftDiff = urgentSoftHealableDiff || citSoftDiff;
     if (nonPosSoftDiff || vehPosDiff) {
-        if (nonPosSoftDiff) {
+        if (urgentSoftHealableDiff) {
+            VehicleSoftSync_RequestImmediateSweep();
+        } else if (citSoftDiff) {
             VehicleSoftSync_RequestImmediate();
         } else if (g_lastVehPosOnlyImmediateTick == 0 || tick >= g_lastVehPosOnlyImmediateTick + 180) {
             g_lastVehPosOnlyImmediateTick = tick;
@@ -2189,7 +2194,8 @@ static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long lo
             (vehLogicalDiff ? 4u : 0u) |
             (vehPosDiff ? 8u : 0u) |
             (citSoftDiff ? 16u : 0u) |
-            (moneyDiff ? 32u : 0u);
+            (moneyDiff ? 32u : 0u) |
+            (researchDiff ? 64u : 0u);
         const bool timerElapsed = (tick >= g_lastSoftDriftLogTick + 300);
         const bool newFlagActivated = ((curMask & ~g_lastSoftDriftLogMask) != 0u);
         if (timerElapsed || newFlagActivated) {
@@ -2200,8 +2206,8 @@ static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long lo
                 g_lastSoftDriftLogMask |= curMask;
             }
             if (H && H->log) {
-                Logf("republicmp  SOFT_SYNC: tick %llu in-transit drift (bldSoft=%d conSoft=%d vehLogic=%d vehPos=%d citSoft=%d money=%d, buildings %d/%d con %d/%d vehicles %d/%d cargo %.2f/%.2f citizens %d/%d age %.1f/%.1f rub %.2f/%.2f) - healing via LS_CMD_VEHICLE_SOFT_SYNC",
-                     tick, (int)bldSoftDiff, (int)conSoftDiff, (int)vehLogicalDiff, (int)vehPosDiff, (int)citSoftDiff, (int)moneyDiff,
+                Logf("republicmp  SOFT_SYNC: tick %llu in-transit drift (bldSoft=%d conSoft=%d vehLogic=%d vehPos=%d citSoft=%d money=%d res=%d, buildings %d/%d con %d/%d vehicles %d/%d cargo %.2f/%.2f citizens %d/%d age %.1f/%.1f rub %.2f/%.2f) - healing via LS_CMD_VEHICLE_SOFT_SYNC",
+                     tick, (int)bldSoftDiff, (int)conSoftDiff, (int)vehLogicalDiff, (int)vehPosDiff, (int)citSoftDiff, (int)moneyDiff, (int)researchDiff,
                      a.buildings, b.buildings, a.constructions, b.constructions, a.vehicles, b.vehicles, a.cargoTotal, b.cargoTotal,
                      a.citizens, b.citizens, a.ageTotal, b.ageTotal, a.rub, b.rub);
             }
@@ -2214,7 +2220,11 @@ static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long lo
         return;
     }
 
-    VehicleSoftSync_RequestImmediate();
+    if (urgentSoftHealableDiff) {
+        VehicleSoftSync_RequestImmediateSweep();
+    } else {
+        VehicleSoftSync_RequestImmediate();
+    }
     if (++peer.hardMismatchCount < 3) {
         if (H && H->log) {
             Logf("republicmp  LOCKSTEP: transient %sdifference after tick %llu (%d/3) - awaiting soft sync convergence (prod %.2f/%.2f storage %.2f/%.2f cargo %.2f/%.2f rub %.2f/%.2f usd %.2f/%.2f)",
