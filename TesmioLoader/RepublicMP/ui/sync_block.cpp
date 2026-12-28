@@ -948,24 +948,73 @@ static void DrawLobbyMode0HostPolicyRow(SessionState st)
     DrawLobbySpeedGovernanceControl(st, 335.0f);
 }
 
+static bool HasJoiningOrConnectedLobbyPeers(SessionState st)
+{
+    if (st != SESSION_HOST_LISTENING || SyncBlock_IsActive()) return true;
+    if (SaveSync_IsResyncing() || SaveSync_IsWaitingForReconnect() || SaveSync_HadPartnerInSession()) return true;
+    if (LockstepNet_IsConnected() || LockstepNet_ActivePeerCount() > 0 ||
+        LockstepNet_HasAnyConnectedOrReapingHostPeer()) {
+        return true;
+    }
+    SaveSyncHotJoinStatus hj = {};
+    if (SaveSync_GetHotJoinStatus(&hj) && (hj.active || hj.inBarrier || hj.joiningCount > 0)) {
+        return true;
+    }
+    int curP = 1, maxP = 2;
+    SaveSync_GetPlayerCounts(&curP, &maxP);
+    if (curP > 1) return true;
+
+    SaveSyncLobbyPeerRow rows[LOCKSTEP_MAX_PLAYERS] = {};
+    const int rowCount = SaveSync_GetLobbyRoster(rows, LOCKSTEP_MAX_PLAYERS);
+    for (int i = 0; i < rowCount; ++i) {
+        if (!rows[i].isHost) return true;
+    }
+    return false;
+}
+
+bool SyncBlock_AreLobbyModeAndCapitalLockedForTest(int sessionState)
+{
+    return HasJoiningOrConnectedLobbyPeers(static_cast<SessionState>(sessionState));
+}
+
+static void DrawLobbyLockedRuleHintIfHovered(bool locked, const char* lockedWhy)
+{
+    if (locked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", lockedWhy);
+    }
+}
+
 static void DrawLobbyEditableHostControls(SessionState st, bool twoStates, bool isDiag, bool fullCap, float borderW)
 {
+    const bool lockModeAndCap = HasJoiningOrConnectedLobbyPeers(st);
+    const char* lockedWhy = Tr(
+        "Режим и стартовый капитал заблокированы, пока игроки подключаются или находятся в лобби.",
+        "Mode and starting capital are locked while players are connecting or in the lobby.");
+
     char modeBtn[128];
     _snprintf_s(modeBtn, sizeof(modeBtn), _TRUNCATE,
                 Tr("Режим: %s", "Mode: %s"),
                 twoStates ? (isDiag ? Tr("Два государства (СЗ и ЮВ)", "Two States (NW & SE)")
                                     : Tr("Два государства (Запад и Восток)", "Two States (West & East)"))
                           : Tr("Одно государство (Общая ССР)", "One State (Shared SSR)"));
-    if (ImGui::Button(modeBtn, ImVec2(315.0f, 26.0f))) {
+    ImGui::BeginDisabled(lockModeAndCap);
+    if (ImGui::Button(modeBtn, ImVec2(315.0f, 26.0f)) && !lockModeAndCap) {
         const int nextMode = twoStates ? COOP_MODE_ONE_STATE : COOP_MODE_TWO_STATES;
         TwoStates_SetMode(nextMode);
         TwoStates_ReapplyWaitingLobbySettings();
         TwoStates_SaveSettings();
         SyncHostLobbyPresenceAfterSettingEdit();
     }
+    ImGui::EndDisabled();
+    DrawLobbyLockedRuleHintIfHovered(lockModeAndCap, lockedWhy);
 
     if (!twoStates) {
         DrawLobbyMode0HostPolicyRow(st);
+        if (lockModeAndCap) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.76f, 0.38f, 1.0f));
+            ImGui::TextWrapped("%s", lockedWhy);
+            ImGui::PopStyleColor();
+        }
         return;
     }
 
@@ -974,13 +1023,21 @@ static void DrawLobbyEditableHostControls(SessionState st, bool twoStates, bool 
     _snprintf_s(capBtn, sizeof(capBtn), _TRUNCATE,
                 Tr("Капитал: %s", "Capital: %s"),
                 fullCap ? Tr("100% каждому", "100% Each") : Tr("50% / 50% пополам", "50% / 50% Split"));
-    if (ImGui::Button(capBtn, ImVec2(315.0f, 26.0f))) {
+    ImGui::BeginDisabled(lockModeAndCap);
+    if (ImGui::Button(capBtn, ImVec2(315.0f, 26.0f)) && !lockModeAndCap) {
         TwoStates_SetFullStartingCapital(!fullCap);
         TwoStates_ReapplyWaitingLobbySettings();
         TwoStates_SaveSettings();
     }
+    ImGui::EndDisabled();
+    DrawLobbyLockedRuleHintIfHovered(lockModeAndCap, lockedWhy);
 
     DrawLobbyEditableBorderRow(st, isDiag, borderW);
+    if (lockModeAndCap) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.76f, 0.38f, 1.0f));
+        ImGui::TextWrapped("%s", lockedWhy);
+        ImGui::PopStyleColor();
+    }
 }
 
 static void DrawLobbyHostSettingsBox(SessionState st, bool isReconnect, float winW)

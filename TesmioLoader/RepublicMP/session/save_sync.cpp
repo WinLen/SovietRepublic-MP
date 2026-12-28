@@ -68,11 +68,26 @@ static constexpr int HOST_SEND_SEMAPHORE_PERMITS = 3;
 static const char* const kResyncReason = "re-sync";
 static const char* const kHotJoinBarrierReason = "hotjoin-barrier";
 
+static std::atomic<DWORD> g_mainSimThreadId{0};
+static std::atomic<DWORD> g_renderPresentThreadId{0};
+static std::atomic<bool>  g_preSaveCitizenScrubPending{false};
+static std::atomic<bool>  g_preSaveCitizenScrubDone{false};
+
+static void OnSaveSyncSimStep()
+{
+    g_mainSimThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+}
+
 bool SaveSync_InstallHooks();
 
 void SaveSync_Bind(const TsmHost* host)
 {
     TsmBind(host);
+    static bool s_stepObserverRegistered = false;
+    if (!s_stepObserverRegistered) {
+        Determinism_AddStepObserver(&OnSaveSyncSimStep);
+        s_stepObserverRegistered = true;
+    }
     SaveSync_InstallHooks();
 }
 
@@ -3351,6 +3366,13 @@ static bool AssignHostPeerSlotForIncomingHello(SOCKET sock, const SessionHelloV7
     outWelcome->hotJoinTick = 0ULL;
     LeaveCriticalSection(&g_peersLock);
 
+    outWelcome->twoStatesMode = TwoStates_GetMode();
+    outWelcome->assignedStateOwner = (outWelcome->twoStatesMode == COOP_MODE_TWO_STATES) ? 2u : 1u;
+    outWelcome->expandBorders = TwoStates_GetExpandBorders() ? 1 : 0;
+    outWelcome->borderHalfWidth = TwoStates_GetBorderHalfWidth();
+    outWelcome->borderOrientation = TwoStates_GetBorderOrientation();
+    TwoStates_PrepareHostSave(g_resyncing || inGamePhase, outWelcome->stateRub, outWelcome->stateUsd);
+
     if (outPeerIdx) *outPeerIdx = assignedIdx;
     return true;
 }
@@ -3750,6 +3772,254 @@ static void WaitHostDeferredModSidecars(const char* saveDir, const char* activeS
          rejoin ? 1 : 0);
 }
 
+static BOOL CALLBACK DetectMainThreadWindowCb(HWND hwnd, LPARAM lParam)
+{
+    if (!hwnd || GetParent(hwnd) != nullptr || GetWindow(hwnd, GW_OWNER) != nullptr) {
+        return TRUE;
+    }
+    char clsName[64] = {};
+    if (GetClassNameA(hwnd, clsName, sizeof(clsName)) <= 0) {
+        return TRUE;
+    }
+    if (_stricmp(clsName, "IME") == 0 ||
+        _stricmp(clsName, "MSCTFIME UI") == 0 ||
+        _stricmp(clsName, "republicmp_dummy_wnd") == 0) {
+        return TRUE;
+    }
+    *reinterpret_cast<BOOL*>(lParam) = TRUE;
+    return FALSE;
+}
+
+static bool IsCurrentThreadMainSimThread()
+{
+    const DWORD curTid = GetCurrentThreadId();
+    if (curTid == 0 || curTid == g_renderPresentThreadId.load(std::memory_order_acquire)) {
+        return false;
+    }
+    bool isSessionWorker = false;
+    TsmEnsureCriticalSection(&g_sessionThreadLockOnce, &g_sessionThreadLock);
+    EnterCriticalSection(&g_sessionThreadLock);
+    if (g_sessionThread && GetThreadId(g_sessionThread) == curTid) {
+        isSessionWorker = true;
+    }
+    LeaveCriticalSection(&g_sessionThreadLock);
+    if (isSessionWorker) {
+        return false;
+    }
+
+    const DWORD knownSimTid = g_mainSimThreadId.load(std::memory_order_acquire);
+    if (knownSimTid != 0) {
+        return curTid == knownSimTid;
+    }
+    BOOL foundMainWnd = FALSE;
+    EnumThreadWindows(curTid, &DetectMainThreadWindowCb, reinterpret_cast<LPARAM>(&foundMainWnd));
+    if (foundMainWnd) {
+        g_mainSimThreadId.store(curTid, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+using MockCitizenDeleteFn = void (*)(void* world, void* cit);
+using EngineDeleteCitizenFn = void (__fastcall*)(void* world, void* cit,
+                                                 uint8_t countEscaped, uint8_t countDead,
+                                                 int32_t touristExitMode, uintptr_t a6);
+
+static constexpr float kLoadWorldTouristMaxStayTimer = 60.0f;
+static constexpr ptrdiff_t kMaxWorldCitizensForScrub = 500000;
+
+static bool CanInvokeEngineDeleteCitizen(const unsigned char* exeBase)
+{
+    if (!exeBase || exeBase != g_exeBase || !IsCanonicalAlignedPtrX64(exeBase, 1u)) {
+        return false;
+    }
+    static const uint8_t kDeleteCitPrologue[18] = {
+        0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56,
+        0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+    };
+    static const uint8_t kDeleteCitPostHookBody[15] = {
+        0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00,
+        0x0F, 0x29, 0x70, 0xB8, 0x0F, 0x29, 0x78, 0xA8
+    };
+    static const uint8_t kInlineHookJmpRip[6] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+
+    if (!SafeOriginalBytesMatch(g_exeBase + (RVA_CITIZEN_REMOVE + 18u),
+                                kDeleteCitPostHookBody, sizeof(kDeleteCitPostHookBody))) {
+        return false;
+    }
+    const uint8_t* fnAddr = exeBase + RVA_CITIZEN_REMOVE;
+    return SafeOriginalBytesMatch(fnAddr, kDeleteCitPrologue, sizeof(kDeleteCitPrologue)) ||
+           SafeBytesMatch(fnAddr, kInlineHookJmpRip, sizeof(kInlineHookJmpRip));
+}
+
+static bool ReadWorldCitizensCountSeh(const unsigned char* world, ptrdiff_t* outCount)
+{
+    if (!outCount) return false;
+    *outCount = 0;
+    if (!IsCanonicalAlignedPtrX64(world, 1u)) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        unsigned char* const* b = *reinterpret_cast<unsigned char* const* const*>(world + WORLD_CITIZENS_OFFSET);
+        unsigned char* const* e = *reinterpret_cast<unsigned char* const* const*>(world + WORLD_CITIZENS_OFFSET + sizeof(void*));
+        if (!b && !e) {
+            *outCount = 0;
+            ok = true;
+        } else if (IsCanonicalAlignedPtrX64(b) && IsCanonicalAlignedPtrX64(e) && e >= b) {
+            const uintptr_t byteSpan = reinterpret_cast<uintptr_t>(e) - reinterpret_cast<uintptr_t>(b);
+            if ((byteSpan % sizeof(void*)) == 0 && (e - b) <= kMaxWorldCitizensForScrub) {
+                *outCount = (e - b);
+                ok = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void InspectCitizenAtIndexForLoadWorldScrubSeh(const unsigned char* world, ptrdiff_t idx,
+                                                      unsigned char** outCit, bool* outShouldErase,
+                                                      bool* outVecValid)
+{
+    *outCit = nullptr;
+    *outShouldErase = false;
+    *outVecValid = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        unsigned char* const* b = *reinterpret_cast<unsigned char* const* const*>(world + WORLD_CITIZENS_OFFSET);
+        unsigned char* const* e = *reinterpret_cast<unsigned char* const* const*>(world + WORLD_CITIZENS_OFFSET + sizeof(void*));
+        if (IsCanonicalAlignedPtrX64(b) && IsCanonicalAlignedPtrX64(e) && e > b) {
+            const uintptr_t byteSpan = reinterpret_cast<uintptr_t>(e) - reinterpret_cast<uintptr_t>(b);
+            const ptrdiff_t curCount = e - b;
+            if ((byteSpan % sizeof(void*)) == 0 && curCount <= kMaxWorldCitizensForScrub) {
+                *outVecValid = true;
+                if (idx >= 0 && idx < curCount) {
+                    unsigned char* cit = b[idx];
+                    if (IsCanonicalAlignedPtrX64(cit)) {
+                        const void* home = *reinterpret_cast<const void* const*>(cit + CIT_HOME_BUILDING_OFFSET);
+                        if (home == nullptr) {
+                            const int32_t touristFlag = *reinterpret_cast<const int32_t*>(cit + CIT_INFANT_FLAG_OFFSET);
+                            bool erase = false;
+                            if (touristFlag != 0) {
+                                const float stayTimer = *reinterpret_cast<const float*>(cit + CIT_SHIFT_PROGRESS_OFFSET);
+                                erase = (stayTimer > kLoadWorldTouristMaxStayTimer);
+                            } else {
+                                const int32_t foreignNation = *reinterpret_cast<const int32_t*>(cit + CIT_FOREIGN_NATION_OFFSET);
+                                erase = (foreignNation == 0);
+                            }
+                            if (erase) {
+                                *outCit = cit;
+                                *outShouldErase = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outCit = nullptr;
+        *outShouldErase = false;
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static bool InvokeCitizenDeleteForScrubSeh(void* world, void* cit,
+                                           MockCitizenDeleteFn mockDeleteFn,
+                                           EngineDeleteCitizenFn engineDeleteFn)
+{
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (mockDeleteFn) {
+            mockDeleteFn(world, cit);
+            ok = true;
+        } else if (engineDeleteFn) {
+            engineDeleteFn(world, cit, 0u, 0u, 0, 0u);
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static size_t SaveSync_ScrubLoadWorldErasedCitizens(unsigned char* exeBase, MockCitizenDeleteFn mockDeleteFn)
+{
+    if (!IsCanonicalAlignedPtrX64(exeBase, 1u)) return 0;
+    EngineDeleteCitizenFn engineDeleteFn = nullptr;
+    if (!mockDeleteFn) {
+        if (!CanInvokeEngineDeleteCitizen(exeBase)) return 0;
+        engineDeleteFn = reinterpret_cast<EngineDeleteCitizenFn>(exeBase + RVA_CITIZEN_REMOVE);
+    }
+
+    unsigned char* world = exeBase + WORLD_RVA;
+    ptrdiff_t initCount = 0;
+    if (!ReadWorldCitizensCountSeh(world, &initCount) || initCount <= 0) {
+        return 0;
+    }
+
+    Determinism_PrivateScope privateRng;
+    size_t erasedCount = 0;
+    for (ptrdiff_t idx = initCount - 1; idx >= 0; --idx) {
+        unsigned char* cit = nullptr;
+        bool shouldErase = false;
+        bool vecValid = false;
+        InspectCitizenAtIndexForLoadWorldScrubSeh(world, idx, &cit, &shouldErase, &vecValid);
+        if (!vecValid) break;
+        if (!shouldErase || !cit) continue;
+        if (InvokeCitizenDeleteForScrubSeh(world, cit, mockDeleteFn, engineDeleteFn)) {
+            ++erasedCount;
+        }
+    }
+    return erasedCount;
+}
+
+void SaveSync_ScrubLoadWorldErasedCitizensForTest(unsigned char* exeBase,
+                                                  void (*mockDeleteFn)(void* world, void* cit))
+{
+    (void)SaveSync_ScrubLoadWorldErasedCitizens(exeBase, mockDeleteFn);
+}
+
+static void TryDrainPendingPreSaveCitizenScrubOnMainThread()
+{
+    if (!g_preSaveCitizenScrubPending.load(std::memory_order_acquire)) return;
+    if (!IsCurrentThreadMainSimThread()) return;
+    if (!g_preSaveCitizenScrubPending.exchange(false, std::memory_order_acq_rel)) return;
+
+    const size_t erased = SaveSync_ScrubLoadWorldErasedCitizens(g_exeBase, nullptr);
+    if (erased > 0u) {
+        Logf("republicmp  [SAVE_SYNC] pre_save_citizen_scrub erased=%zu", erased);
+    }
+    g_preSaveCitizenScrubDone.store(true, std::memory_order_release);
+}
+
+static void RunPreSaveCitizenScrubOnMainSimThread()
+{
+    if (!g_exeBase || !CanInvokeEngineDeleteCitizen(g_exeBase)) return;
+    if (IsCurrentThreadMainSimThread()) {
+        const size_t erased = SaveSync_ScrubLoadWorldErasedCitizens(g_exeBase, nullptr);
+        if (erased > 0u) {
+            Logf("republicmp  [SAVE_SYNC] pre_save_citizen_scrub erased=%zu", erased);
+        }
+        return;
+    }
+
+    g_preSaveCitizenScrubDone.store(false, std::memory_order_release);
+    g_preSaveCitizenScrubPending.store(true, std::memory_order_release);
+    const ULONGLONG waitStart = GetTickCount64();
+    while (!g_preSaveCitizenScrubDone.load(std::memory_order_acquire)) {
+        if (g_disconnectRequested || g_processShuttingDown.load() ||
+            (GetTickCount64() - waitStart) >= 3000ULL) {
+            (void)g_preSaveCitizenScrubPending.exchange(false, std::memory_order_acq_rel);
+            break;
+        }
+        Sleep(5);
+    }
+}
+
 static void BroadcastStepToBatchPeers(const std::vector<int>& peerIndices, int code, int step, int pct, const char* text)
 {
     EnsurePeersLock();
@@ -3782,6 +4052,7 @@ static bool HostSaveImmutableBatchWorld(HostStagingBatch* batch, const std::vect
         return false;
     }
 
+    RunPreSaveCitizenScrubOnMainSimThread();
     TriggerSaveGame(batch->liveSaveName);
     if (!WaitForSaveToFinish(0, &g_disconnectRequested)) {
         BroadcastStepToBatchPeers(peerIndices, MSG_ABORT, 0, -1, "host stopped hosting");
@@ -6787,6 +7058,7 @@ void SaveSync_Tick()
         return;
     }
     if (g_processShuttingDown.load()) return;
+    g_renderPresentThreadId.store(GetCurrentThreadId(), std::memory_order_release);
     SteamP2P_FrameTick();
     DiagLog_FrameTick();
     const bool worldLoaded = SaveSync_IsWorldLoaded();
@@ -6865,6 +7137,9 @@ bool SaveSync_ShouldBlockWorldEdits(int sessionState, bool inGameplay, bool sync
 
 bool SaveSync_IsWaitingLobbyActive()
 {
+    if (g_preSaveCitizenScrubPending.load(std::memory_order_acquire)) {
+        TryDrainPendingPreSaveCitizenScrubOnMainThread();
+    }
     return SaveSync_ShouldBlockWorldEdits(static_cast<int>(g_state), SaveSync_IsWorldLoaded(), SyncBlock_IsActive());
 }
 
@@ -6887,6 +7162,10 @@ const char* SaveSync_GetLastPartnerPeer()
 
 void SaveSync_EnforceWaitingLobbyHold(unsigned char* exeBase)
 {
+    if ((!exeBase || exeBase == reinterpret_cast<unsigned char*>(g_exe)) &&
+        g_preSaveCitizenScrubPending.load(std::memory_order_acquire)) {
+        TryDrainPendingPreSaveCitizenScrubOnMainThread();
+    }
     unsigned char* base = exeBase ? exeBase : reinterpret_cast<unsigned char*>(g_exe);
     if (!base) return;
 

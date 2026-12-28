@@ -1039,124 +1039,31 @@ void TwoStates_BldHotelStepForTest(BYTE* world, BYTE* building, int tourismIdx, 
     o_bldHotelStep = prev;
 }
 
-static constexpr size_t kScalarImmBlockBytes =
-    sizeof(StateEconScalars::immigrantSpend) +
-    sizeof(StateEconScalars::citizenCounts) +
-    sizeof(StateEconScalars::satisfaction);
-static constexpr size_t kScalarAvgBlockBytes =
-    sizeof(StateEconScalars::citizenAverages) +
-    sizeof(StateEconScalars::demographics) +
-    sizeof(StateEconScalars::citizenBrackets) +
-    sizeof(StateEconScalars::extraCounts) +
-    sizeof(StateEconScalars::tourism) +
-    sizeof(StateEconScalars::loans);
-
-#ifdef __clang__
-#define RMP_SIM_OFFSETOF(s, m) __builtin_offsetof(s, m)
-#else
-#define RMP_SIM_OFFSETOF(s, m) offsetof(s, m)
-#endif
-
-static_assert(RMP_SIM_OFFSETOF(StateEconScalars, satisfaction) ==
-                  RMP_SIM_OFFSETOF(StateEconScalars, immigrantSpend) + sizeof(StateEconScalars::immigrantSpend) + sizeof(StateEconScalars::citizenCounts),
-              "StateEconScalars immigrantSpend..satisfaction block must be contiguous");
-static_assert(RMP_SIM_OFFSETOF(StateEconScalars, loans) + sizeof(StateEconScalars::loans) ==
-                  RMP_SIM_OFFSETOF(StateEconScalars, citizenAverages) + kScalarAvgBlockBytes,
-              "StateEconScalars citizenAverages..loans block must be contiguous");
-#undef RMP_SIM_OFFSETOF
-
-static inline void ReadStatScalarsRaw(const BYTE* rec, StateEconScalars* out)
+static bool CustomsSwapEnterSeh(BYTE* world, const uint8_t* stateUnlocks, uint8_t* outSavedUnlocks)
 {
-    memcpy(&out->vehicles, rec + STAT_VEHICLES_OFF, sizeof(out->vehicles));
-    memcpy(&out->immigrantSpend, rec + STAT_IMMIGRANT_SPEND_OFF, kScalarImmBlockBytes);
-    memcpy(&out->citizenAverages, rec + STAT_CITIZEN_AVERAGES_OFF, kScalarAvgBlockBytes);
-}
-
-static inline void WriteStatScalarsRaw(BYTE* rec, const StateEconScalars& src)
-{
-    memcpy(rec + STAT_VEHICLES_OFF, &src.vehicles, sizeof(src.vehicles));
-    memcpy(rec + STAT_IMMIGRANT_SPEND_OFF, &src.immigrantSpend, kScalarImmBlockBytes);
-    memcpy(rec + STAT_CITIZEN_AVERAGES_OFF, &src.citizenAverages, kScalarAvgBlockBytes);
-}
-
-struct CustomsHistScratchPool {
-    std::vector<StateEconScalars> buf;
-    bool inUse = false;
-};
-static thread_local CustomsHistScratchPool t_customsHistScratch;
-
-static void CustomsSwapRestorePartialSeh(BYTE* world, bool restoreUnlocks, const uint8_t* savedUnlocks,
-                                         bool restoreCur, const StateEconScalars* savedCurScalars,
-                                         BYTE* histBegin, int histStartIdx, size_t restoreHistN,
-                                         const StateEconScalars* savedHist)
-{
-    DiagLog_BeginSafeSeh();
-    __try {
-        if (histBegin && savedHist && restoreHistN > 0) {
-            for (size_t i = 0; i < restoreHistN; ++i) {
-                const int hIdx = histStartIdx + (int)i;
-                WriteStatScalarsRaw(histBegin + (size_t)hIdx * STAT_RECORD_SIZE, savedHist[i]);
-            }
-        }
-        if (restoreCur && savedCurScalars) {
-            WriteStatScalarsRaw(world + WORLD_STAT_CURRENT_OFFSET, *savedCurScalars);
-        }
-        if (restoreUnlocks && savedUnlocks) {
-            memcpy(world + WORLD_RESEARCH_UNLOCKS_OFFSET, savedUnlocks, WORLD_RESEARCH_UNLOCKS_BYTES);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-    DiagLog_EndSafeSeh();
-}
-
-static bool CustomsSwapEnterSeh(BYTE* world, const uint8_t* stateUnlocks,
-                                const StateEconScalars& stateCurScalars,
-                                BYTE* histBegin, int histStartIdx, size_t swapN,
-                                const StateEconPeriodStats* stateHistData,
-                                uint8_t* outSavedUnlocks, StateEconScalars* outSavedCur,
-                                StateEconScalars* outSavedHist)
-{
+    if (!IsCanonicalAlignedPtrX64(world, 1u) || !stateUnlocks || !outSavedUnlocks) return false;
     bool ok = false;
-    volatile bool unlocksWritten = false;
-    volatile bool curWritten = false;
-    volatile size_t histWritten = 0;
     DiagLog_BeginSafeSeh();
     __try {
         memcpy(outSavedUnlocks, world + WORLD_RESEARCH_UNLOCKS_OFFSET, WORLD_RESEARCH_UNLOCKS_BYTES);
         memcpy(world + WORLD_RESEARCH_UNLOCKS_OFFSET, stateUnlocks, WORLD_RESEARCH_UNLOCKS_BYTES);
-        unlocksWritten = true;
-        ReadStatScalarsRaw(world + WORLD_STAT_CURRENT_OFFSET, outSavedCur);
-        WriteStatScalarsRaw(world + WORLD_STAT_CURRENT_OFFSET, stateCurScalars);
-        curWritten = true;
-        if (histBegin && swapN > 0 && stateHistData && outSavedHist) {
-            for (size_t i = 0; i < swapN; ++i) {
-                const int hIdx = histStartIdx + (int)i;
-                BYTE* rec = histBegin + (size_t)hIdx * STAT_RECORD_SIZE;
-                ReadStatScalarsRaw(rec, &outSavedHist[i]);
-                WriteStatScalarsRaw(rec, stateHistData[(size_t)hIdx].scalars);
-                histWritten = i + 1u;
-            }
-        }
         ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
     DiagLog_EndSafeSeh();
-    if (!ok && (unlocksWritten || curWritten || histWritten > 0)) {
-        CustomsSwapRestorePartialSeh(world, unlocksWritten, outSavedUnlocks,
-                                     curWritten, outSavedCur,
-                                     histBegin, histStartIdx, histWritten, outSavedHist);
-    }
     return ok;
 }
 
-static void CustomsSwapExitSeh(BYTE* world, const uint8_t* savedUnlocks,
-                               const StateEconScalars& savedCurScalars,
-                               BYTE* histBegin, int histStartIdx, size_t swapN,
-                               const StateEconScalars* savedHist)
+static void CustomsSwapExitSeh(BYTE* world, const uint8_t* savedUnlocks)
 {
-    CustomsSwapRestorePartialSeh(world, true, savedUnlocks, true, &savedCurScalars,
-                                 histBegin, histStartIdx, swapN, savedHist);
+    if (!IsCanonicalAlignedPtrX64(world, 1u) || !savedUnlocks) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        memcpy(world + WORLD_RESEARCH_UNLOCKS_OFFSET, savedUnlocks, WORLD_RESEARCH_UNLOCKS_BYTES);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
 }
 
 class CustomsTourismWorldSwapScope {
@@ -1165,51 +1072,21 @@ public:
     {
         if (!world || !customsBld || !IsTwoStatesResearchOrLicenseActive()) return;
         EnsureEngineResearchInitialized(world);
-        EnsureStateEconInitialized(world);
         int owner = ResolveCustomsTourismOwner(customsBld);
         if (owner != 1 && owner != 2) return;
         int sIdx = owner - 1;
         m_world = world;
         TwoStates_InvalidateResearchMountCache();
-
-        if (SafeReadStatHistHeader(world, &m_histBegin, &m_histCount) &&
-            m_histBegin && m_histCount > 0 && g_stateHistEcon[sIdx].size() == (size_t)m_histCount) {
-            m_histStartIdx = (m_histCount > 365) ? (m_histCount - 365) : 0;
-            m_histSwapN = (size_t)(m_histCount - m_histStartIdx);
-            const bool useScratch = !t_customsHistScratch.inUse;
-            m_histBuf = useScratch ? &t_customsHistScratch.buf : &m_fallbackHistScalars;
-            m_histBuf->resize(m_histSwapN);
-            if (useScratch) {
-                t_customsHistScratch.inUse = true;
-                m_usedScratch = true;
-            }
-        }
-
-        const StateEconPeriodStats* histData = (m_histSwapN > 0) ? g_stateHistEcon[sIdx].data() : nullptr;
-        StateEconScalars* savedHistPtr = (m_histBuf && m_histSwapN > 0) ? m_histBuf->data() : nullptr;
-        if (CustomsSwapEnterSeh(world, g_engineResearch[sIdx].unlocks, g_stateCurEcon[sIdx].scalars,
-                                m_histBegin, m_histStartIdx, m_histSwapN, histData,
-                                m_savedUnlocks, &m_savedCurScalars, savedHistPtr)) {
+        if (CustomsSwapEnterSeh(world, g_engineResearch[sIdx].unlocks, m_savedUnlocks)) {
             m_active = true;
-        } else {
-            m_histSwapN = 0;
-            if (m_usedScratch) {
-                t_customsHistScratch.inUse = false;
-                m_usedScratch = false;
-            }
         }
     }
 
     ~CustomsTourismWorldSwapScope()
     {
         if (m_active && m_world) {
-            const StateEconScalars* savedHistPtr = (m_histBuf && m_histSwapN > 0) ? m_histBuf->data() : nullptr;
-            CustomsSwapExitSeh(m_world, m_savedUnlocks, m_savedCurScalars,
-                               m_histBegin, m_histStartIdx, m_histSwapN, savedHistPtr);
+            CustomsSwapExitSeh(m_world, m_savedUnlocks);
             TwoStates_InvalidateResearchMountCache();
-        }
-        if (m_usedScratch) {
-            t_customsHistScratch.inUse = false;
         }
     }
 
@@ -1219,15 +1096,7 @@ public:
 private:
     BYTE* m_world = nullptr;
     bool m_active = false;
-    bool m_usedScratch = false;
     uint8_t m_savedUnlocks[WORLD_RESEARCH_UNLOCKS_BYTES] = {};
-    StateEconScalars m_savedCurScalars = {};
-    BYTE* m_histBegin = nullptr;
-    int m_histCount = 0;
-    int m_histStartIdx = 0;
-    size_t m_histSwapN = 0;
-    std::vector<StateEconScalars>* m_histBuf = nullptr;
-    std::vector<StateEconScalars> m_fallbackHistScalars;
 };
 
 static __int64 CalcCustomsTouristSpawnFallback(BYTE* world, BYTE* customsBld, float* outAvgRating, int32_t* outSpawnCount)
@@ -1265,21 +1134,147 @@ static __int64 __fastcall H_CalcCustomsTouristSpawn(BYTE* world, BYTE* customsBl
     return CalcCustomsTouristSpawnFallback(world, customsBld, outAvgRating, outSpawnCount);
 }
 
+struct CustomsTouristPrimeTracker {
+    static constexpr size_t kInlineCap = 64u;
+    const BYTE* world = nullptr;
+    uint64_t loadStarted = 0;
+    uint64_t loadCompleted = 0;
+    long detEpoch = -1;
+    size_t inlineCount = 0;
+    const BYTE* inlineBlds[kInlineCap] = {};
+    std::vector<const BYTE*> overflowBlds;
+};
+
+static SRWLOCK g_customsPrimeLock = SRWLOCK_INIT;
+static CustomsTouristPrimeTracker g_customsPrimeTracker;
+
+static void ClearCustomsPrimeTrackerLocked()
+{
+    g_customsPrimeTracker.inlineCount = 0;
+    g_customsPrimeTracker.overflowBlds.clear();
+}
+
+void TwoStates_ResetCustomsTouristPrimingForTest()
+{
+    AcquireSRWLockExclusive(&g_customsPrimeLock);
+    g_customsPrimeTracker.world = nullptr;
+    g_customsPrimeTracker.loadStarted = 0;
+    g_customsPrimeTracker.loadCompleted = 0;
+    g_customsPrimeTracker.detEpoch = -1;
+    ClearCustomsPrimeTrackerLocked();
+    ReleaseSRWLockExclusive(&g_customsPrimeLock);
+}
+
+static bool ContainsPrimedCustomsBldLocked(const BYTE* customsBld)
+{
+    for (size_t i = 0; i < g_customsPrimeTracker.inlineCount; ++i) {
+        if (g_customsPrimeTracker.inlineBlds[i] == customsBld) return true;
+    }
+    for (const BYTE* p : g_customsPrimeTracker.overflowBlds) {
+        if (p == customsBld) return true;
+    }
+    return false;
+}
+
+bool TwoStates_IsCustomsTouristPrimedForTest(const unsigned char* customsBld)
+{
+    if (!customsBld) return false;
+    AcquireSRWLockShared(&g_customsPrimeLock);
+    const bool found = ContainsPrimedCustomsBldLocked(customsBld);
+    ReleaseSRWLockShared(&g_customsPrimeLock);
+    return found;
+}
+
+static bool TryClaimCustomsInitialPrimeSlot(const BYTE* world, const BYTE* customsBld, bool researchFresh)
+{
+    const uint64_t loadStarted = Determinism_GetLoadStartedCount();
+    const uint64_t loadCompleted = Determinism_GetLoadCompletedCount();
+    const long detEpoch = Determinism_GetEpochForTest();
+
+    AcquireSRWLockExclusive(&g_customsPrimeLock);
+    if (researchFresh ||
+        g_customsPrimeTracker.world != world ||
+        g_customsPrimeTracker.loadStarted != loadStarted ||
+        g_customsPrimeTracker.loadCompleted != loadCompleted ||
+        g_customsPrimeTracker.detEpoch != detEpoch) {
+        g_customsPrimeTracker.world = world;
+        g_customsPrimeTracker.loadStarted = loadStarted;
+        g_customsPrimeTracker.loadCompleted = loadCompleted;
+        g_customsPrimeTracker.detEpoch = detEpoch;
+        ClearCustomsPrimeTrackerLocked();
+    }
+    bool claimed = false;
+    if (!ContainsPrimedCustomsBldLocked(customsBld)) {
+        if (g_customsPrimeTracker.inlineCount < CustomsTouristPrimeTracker::kInlineCap) {
+            g_customsPrimeTracker.inlineBlds[g_customsPrimeTracker.inlineCount++] = customsBld;
+        } else {
+            g_customsPrimeTracker.overflowBlds.push_back(customsBld);
+        }
+        claimed = true;
+    }
+    ReleaseSRWLockExclusive(&g_customsPrimeLock);
+    return claimed;
+}
+
+static void RollbackClaimedCustomsPrimeSlot(const BYTE* customsBld)
+{
+    AcquireSRWLockExclusive(&g_customsPrimeLock);
+    for (size_t i = 0; i < g_customsPrimeTracker.inlineCount; ++i) {
+        if (g_customsPrimeTracker.inlineBlds[i] == customsBld) {
+            g_customsPrimeTracker.inlineBlds[i] =
+                g_customsPrimeTracker.inlineBlds[--g_customsPrimeTracker.inlineCount];
+            ReleaseSRWLockExclusive(&g_customsPrimeLock);
+            return;
+        }
+    }
+    auto& ov = g_customsPrimeTracker.overflowBlds;
+    for (size_t i = 0; i < ov.size(); ++i) {
+        if (ov[i] == customsBld) {
+            ov[i] = ov.back();
+            ov.pop_back();
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_customsPrimeLock);
+}
+
+static bool TryPrimeCustomsTimerOnceSeh(BYTE* customsBld)
+{
+    if (!IsCanonicalAlignedPtrX64(customsBld)) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const uintptr_t waitBegin = *reinterpret_cast<const uintptr_t*>(customsBld + BLD_CUSTOMS_WAITING_TOURISTS_OFF);
+        const uintptr_t waitEnd = *reinterpret_cast<const uintptr_t*>(customsBld + BLD_CUSTOMS_WAITING_TOURISTS_OFF + sizeof(uintptr_t));
+        if (waitBegin == waitEnd) {
+            const float curTimer = *reinterpret_cast<const float*>(customsBld + BLD_CUSTOMS_TOURIST_TIMER_OFFSET);
+            if (!isfinite(curTimer) || curTimer < 55.1f) {
+                *reinterpret_cast<float*>(customsBld + BLD_CUSTOMS_TOURIST_TIMER_OFFSET) = 55.1f;
+            }
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
 static void PrimeCustomsFirstTouristSpawn(BYTE* world, BYTE* customsBld, int owner)
 {
-    if (!world || !customsBld || (owner != 1 && owner != 2) || !IsTwoStatesResearchOrLicenseActive()) return;
-    EnsureEngineResearchInitialized(world);
-    int visaIdx = ReadCustomsBorderVisaUnlockIdx(customsBld);
-    if (visaIdx < 0 || visaIdx >= (int)WORLD_RESEARCH_UNLOCKS_BYTES) return;
-    if (g_engineResearch[owner - 1].unlocks[visaIdx] == 0) return;
-    int32_t totalSpawned = 0;
-    if (!SafeReadPod((const int32_t*)(customsBld + BLD_CUSTOMS_TOURISTS_SPAWNED_OFF), &totalSpawned) ||
-        totalSpawned != 0) {
+    if (!IsCanonicalAlignedPtrX64(world, 1u) || !IsCanonicalAlignedPtrX64(customsBld) ||
+        (owner != 1 && owner != 2) || !IsTwoStatesResearchOrLicenseActive()) {
         return;
     }
-    if (SafeCountStdVector(customsBld + BLD_CUSTOMS_WAITING_TOURISTS_OFF, sizeof(void*)) != 0) return;
-    SafeWritePod((int32_t*)(customsBld + BLD_CUSTOMS_TOURISTS_SPAWNED_OFF), (int32_t)1);
-    SafeWritePod((float*)(customsBld + BLD_CUSTOMS_TOURIST_TIMER_OFFSET), 55.1f);
+    const bool researchFresh = (!g_engineResearch[0].initialized && !g_engineResearch[1].initialized);
+    EnsureEngineResearchInitialized(world);
+    const int visaIdx = ReadCustomsBorderVisaUnlockIdx(customsBld);
+    if (visaIdx < 0 || visaIdx >= (int)WORLD_RESEARCH_UNLOCKS_BYTES) return;
+    if (g_engineResearch[owner - 1].unlocks[visaIdx] == 0) return;
+    if (!TryClaimCustomsInitialPrimeSlot(world, customsBld, researchFresh)) return;
+    if (!TryPrimeCustomsTimerOnceSeh(customsBld)) {
+        RollbackClaimedCustomsPrimeSlot(customsBld);
+    }
 }
 
 static __int64 BldCustomsTouristStepFallback(BYTE* world, BYTE* customsBld)
