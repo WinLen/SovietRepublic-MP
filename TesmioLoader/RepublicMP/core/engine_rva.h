@@ -4332,6 +4332,116 @@ static_assert(RVA_REPLACE_VEH_DIRECT == 0x1C3780u &&
               PF_NODE_BLD_PTR_OFF == 0x40u,
               "Two-States vehicle ownership, replace, and auto-replace RVAs/offsets must match SOVIET64.exe v1.2.0.9");
 
+// ===========================================================================
+// Vehicle Type Joint Bounding-Box Sanitizer, Save Header Resolution,
+// Traffic-Light Hub Phase Clamp & C3D_QUADTREE::GetNode Guard RVAs (v1.2.0.9)
+// ===========================================================================
+#ifndef VEH_TYPE_PATH_OFFSET
+#define VEH_TYPE_PATH_OFFSET                0x0000u   // char[256] relative asset folder on VEHICLE_TYPE (0x40B241)
+#endif
+#ifndef VEH_TYPE_MAIN_MESH_PTR_OFFSET
+#define VEH_TYPE_MAIN_MESH_PTR_OFFSET       0x02C0u   // C3D_MESH* primary body mesh on VEHICLE_TYPE (0x409ED7, 0x409F1F)
+#endif
+#ifndef VEH_TYPE_JOINT_MESH_PTR_OFFSET
+#define VEH_TYPE_JOINT_MESH_PTR_OFFSET      0x02C8u   // C3D_MESH* $JOINT mesh on VEHICLE_TYPE (0x40A42E, 0x40A43B, 0x410552)
+#endif
+#ifndef VEH_TYPE_AUX_MESH_PTR_OFFSET
+#define VEH_TYPE_AUX_MESH_PTR_OFFSET        0x02D0u   // C3D_MESH* secondary mesh (+0x7178) on VEHICLE_TYPE (0x409F70)
+#endif
+#ifndef VEH_TYPE_JOINT_MESH_PATH_OFFSET
+#define VEH_TYPE_JOINT_MESH_PATH_OFFSET     0x6B78u   // char[256] $JOINT .nmf path on VEHICLE_TYPE (0x404EF7, 0x40A3F3)
+#endif
+#ifndef VEH_TYPE_JOINT_OFFSET_Z_OFFSET
+#define VEH_TYPE_JOINT_OFFSET_Z_OFFSET      0x7A9Cu   // float $JOINT Z-offset on VEHICLE_TYPE (0x40A47B, 0x41065C)
+#endif
+#ifndef VEH_TYPE_JOINT_LENGTH_OFFSET
+#define VEH_TYPE_JOINT_LENGTH_OFFSET        0x7AB0u   // float jointBbox.maxZ - jointBbox.minZ (0x40A463, 0x41068B, 0x404F0D)
+#endif
+#ifndef VEH_TYPE_JOINT_FRONT_Z_OFFSET
+#define VEH_TYPE_JOINT_FRONT_Z_OFFSET       0x7AB4u   // float jointOffsetZ + jointBbox.maxZ (0x40A483, 0x41066B)
+#endif
+#ifndef VEH_TYPE_JOINT_BACK_Z_OFFSET
+#define VEH_TYPE_JOINT_BACK_Z_OFFSET        0x7AB8u   // float -jointBbox.minZ (0x40A49F, 0x41067E)
+#endif
+#ifndef RVA_LOAD_VEHICLE_TYPE_MESHES
+#define RVA_LOAD_VEHICLE_TYPE_MESHES        0x409EB0u // void __fastcall(BYTE* world, BYTE* vehType) (0x409EB0)
+#endif
+#ifndef IMPORT_GET_MESH_BBOX_RVA
+#define IMPORT_GET_MESH_BBOX_RVA            0x8B18C8u // IAT slot: C3DDLL64.dll!?GetEntireMeshBoudingBox@C3D_MESH@@QEAA?AVC3DBBOX@@XZ (0x410562)
+#endif
+#ifndef IMPORT_C3D_GET_FULL_PATH_RVA
+#define IMPORT_C3D_GET_FULL_PATH_RVA        0x8B13D0u // IAT slot: C3DDLL64.dll!?C3DPath_GetFullPath@@YAXPEADPEBD@Z (0x454AAA)
+#endif
+#ifndef IMPORT_QUADTREE_GET_NODE_RVA
+#define IMPORT_QUADTREE_GET_NODE_RVA        0x8B15D0u // IAT slot: C3DDLL64.dll!?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z (0xFE57B)
+#endif
+#ifndef C3D_QUADTREE_NODES_PTR_OFF
+#define C3D_QUADTREE_NODES_PTR_OFF          0x0048u   // C3D_QUADTREE_NODE* m_nodes on C3D_QUADTREE (C3DDLL64.dll+0xDD3A7)
+#endif
+#ifndef C3D_QUADTREE_NUM_NODES_OFF
+#define C3D_QUADTREE_NUM_NODES_OFF          0x005Cu   // int32_t m_numNodes on C3D_QUADTREE
+#endif
+#ifndef C3D_QUADTREE_NODE_STRIDE
+#define C3D_QUADTREE_NODE_STRIDE            0x0048u   // sizeof(C3D_QUADTREE_NODE) == 72 bytes (C3DDLL64.dll+0xDD3A3)
+#endif
+#ifndef C3D_QUADTREE_NODE_DATA0_OFF
+#define C3D_QUADTREE_NODE_DATA0_OFF         0x0008u   // void* leaf/bounds block #0 on C3D_QUADTREE_NODE (0x594C34)
+#endif
+#ifndef C3D_QUADTREE_NODE_LEAF_OFF
+#define C3D_QUADTREE_NODE_LEAF_OFF          0x0018u   // void* leaf data block on C3D_QUADTREE_NODE (0xFE5E8, 0x0120A6, 0x012273)
+#endif
+#ifndef C3D_QUADTREE_NODE_VIS_OFF
+#define C3D_QUADTREE_NODE_VIS_OFF           0x0025u   // uint8_t visibility state on C3D_QUADTREE_NODE (0x155796, 0x594C2A)
+#endif
+#ifndef C3D_QUADTREE_DUMMY_LEAF_BYTES
+#define C3D_QUADTREE_DUMMY_LEAF_BYTES       0x0040u   // 64-byte zeroed leaf block backing dummy C3D_QUADTREE_NODE
+#endif
+#ifndef RVA_TRAFFIC_HUB_UPDATE
+#define RVA_TRAFFIC_HUB_UPDATE              0x23DBB0u // uint8_t __fastcall(void* hub, uint64_t zero) rebuilds [hub+0xB8..+0xC0)
+#endif
+#ifndef TRAFFIC_HUB_PHASES_BEGIN_OFF
+#define TRAFFIC_HUB_PHASES_BEGIN_OFF        0x00B8u   // TrafficPhase* _Myfirst (12B stride) on junction hub (0x240C8C, 0x240CA9)
+#endif
+#ifndef TRAFFIC_HUB_PHASES_END_OFF
+#define TRAFFIC_HUB_PHASES_END_OFF          0x00C0u   // TrafficPhase* _Mylast on junction hub (0x240C82)
+#endif
+#ifndef TRAFFIC_HUB_PHASE_STRIDE
+#define TRAFFIC_HUB_PHASE_STRIDE            12u       // sizeof(TrafficPhase) == 12 bytes (0x240C74: 0x2AAAAAAAAB magic div)
+#endif
+#ifndef TRAFFIC_HUB_CUR_PHASE_IDX_OFF
+#define TRAFFIC_HUB_CUR_PHASE_IDX_OFF       0x00D8u   // int32_t active traffic-light phase index on junction hub (0x240C62)
+#endif
+#ifndef TRAFFIC_HUB_PHASE_TIMER_OFF
+#define TRAFFIC_HUB_PHASE_TIMER_OFF         0x00DCu   // float active phase elapsed timer on junction hub (0x240C34)
+#endif
+
+static_assert(WORLD_VEHICLE_TYPE_STRIDE == 0xA0C8u &&
+              VEH_TYPE_MAIN_MESH_PTR_OFFSET == 0x02C0u &&
+              VEH_TYPE_JOINT_MESH_PTR_OFFSET == 0x02C8u &&
+              VEH_TYPE_AUX_MESH_PTR_OFFSET == 0x02D0u &&
+              VEH_TYPE_JOINT_MESH_PATH_OFFSET == 0x6B78u &&
+              VEH_TYPE_JOINT_OFFSET_Z_OFFSET == 0x7A9Cu &&
+              VEH_TYPE_JOINT_LENGTH_OFFSET == 0x7AB0u &&
+              VEH_TYPE_JOINT_FRONT_Z_OFFSET == VEH_TYPE_JOINT_LENGTH_OFFSET + 4u &&
+              VEH_TYPE_JOINT_BACK_Z_OFFSET == VEH_TYPE_JOINT_FRONT_Z_OFFSET + 4u &&
+              RVA_LOAD_VEHICLE_TYPE_MESHES == 0x409EB0u &&
+              IMPORT_GET_MESH_BBOX_RVA == 0x8B18C8u,
+              "VEH_TYPE joint bbox offsets and RVAs must match SOVIET64.exe v1.2.0.9");
+static_assert(IMPORT_C3D_GET_FULL_PATH_RVA == 0x8B13D0u &&
+              IMPORT_QUADTREE_GET_NODE_RVA == 0x8B15D0u &&
+              SAVE_NAME_FIELD_OFFSET == 0x0A20u &&
+              C3D_QUADTREE_NODES_PTR_OFF == 0x0048u &&
+              C3D_QUADTREE_NUM_NODES_OFF == 0x005Cu &&
+              C3D_QUADTREE_DUMMY_LEAF_BYTES == 0x0040u,
+              "C3DPath_GetFullPath and C3D_QUADTREE layout constants must match SOVIET64.exe v1.2.0.9");
+static_assert(C3D_QUADTREE_NODE_STRIDE == 0x0048u &&
+              RVA_TRAFFIC_HUB_UPDATE == 0x23DBB0u &&
+              TRAFFIC_HUB_PHASES_END_OFF == TRAFFIC_HUB_PHASES_BEGIN_OFF + 8u &&
+              TRAFFIC_HUB_PHASE_STRIDE == 12u &&
+              TRAFFIC_HUB_PHASE_TIMER_OFF == TRAFFIC_HUB_CUR_PHASE_IDX_OFF + 4u,
+              "C3D_QUADTREE_NODE stride and traffic-hub phase constants must match SOVIET64.exe v1.2.0.9");
+
+
 
 
 

@@ -1456,6 +1456,32 @@ bool RouteTools_SubmitSmokeGoThere(unsigned long long veh, const float targetPos
     return true;
 }
 
+void RouteTools_ClampTrafficHubActivePhase(void* hub)
+{
+    if (!hub || !IsCanonicalAlignedPtrX64(hub, alignof(void*))) {
+        return;
+    }
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE* const h = static_cast<BYTE*>(hub);
+        const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(h + TRAFFIC_HUB_PHASES_BEGIN_OFF);
+        const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(h + TRAFFIC_HUB_PHASES_END_OFF);
+        int32_t phaseCount = 0;
+        if (begin != 0 && end >= begin &&
+            (end - begin) <= static_cast<uintptr_t>(TRAFFIC_HUB_PHASE_STRIDE) * 65536u) {
+            phaseCount = static_cast<int32_t>((end - begin) / TRAFFIC_HUB_PHASE_STRIDE);
+        }
+        const int32_t curIdx = *reinterpret_cast<const int32_t*>(h + TRAFFIC_HUB_CUR_PHASE_IDX_OFF);
+        if (curIdx < 0 || curIdx >= phaseCount) {
+            *reinterpret_cast<int32_t*>(h + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = 0;
+            *reinterpret_cast<float*>(h + TRAFFIC_HUB_PHASE_TIMER_OFF) = 0.0f;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
+}
+
 static void SyncJunctionCopyIfOpen(U64 world, U64 liveHub, U64 stopNode, bool remove)
 {
     U64 copy = Q(world + TARGET_OFFSET);
@@ -1467,12 +1493,14 @@ static void SyncJunctionCopyIfOpen(U64 world, U64 liveHub, U64 stopNode, bool re
     if (remove) {
         if (((cEnd - cBeg) >> 3) >= 2 && NodeInHubVector(stopNode, cBeg, cEnd)) {
             ((void (*)(U64, U64))(g_exeBase + 0x111350))(stopNode, copy + 0x88);
-            unsigned char ok = ((unsigned char (*)(U64, U64))(g_exeBase + 0x23DBB0))(copy, 0);
+            unsigned char ok = ((unsigned char (*)(U64, U64))(g_exeBase + RVA_TRAFFIC_HUB_UPDATE))(copy, 0);
+            RouteTools_ClampTrafficHubActivePhase(reinterpret_cast<void*>(copy));
             *(int*)(win + 0x264) = ok ? 0 : 1;
         }
     } else if (!NodeInHubVector(stopNode, cBeg, cEnd)) {
         ((void (*)(U64, U64, unsigned char))(g_exeBase + 0x23E400))(copy, stopNode, 0);
-        unsigned char ok = ((unsigned char (*)(U64, U64))(g_exeBase + 0x23DBB0))(copy, 0);
+        unsigned char ok = ((unsigned char (*)(U64, U64))(g_exeBase + RVA_TRAFFIC_HUB_UPDATE))(copy, 0);
+        RouteTools_ClampTrafficHubActivePhase(reinterpret_cast<void*>(copy));
         *(int*)(win + 0x264) = ok ? 0 : 1;
     }
 }
@@ -1514,7 +1542,8 @@ static const char* ApplyJoinHubStop(const RouteMsg& m)
             if (((end - beg) >> 3) >= 2) {
                 ((RemoveFromHubFn)(g_exeBase + 0x111350))(stopNode, hub + 0x88);
                 if (Q(stopNode + 0xC0) == hub) *(U64*)(stopNode + 0xC0) = 0;
-                unsigned char ok = ((UpdateHubFn)(g_exeBase + 0x23DBB0))(hub, 0);
+                unsigned char ok = ((UpdateHubFn)(g_exeBase + RVA_TRAFFIC_HUB_UPDATE))(hub, 0);
+                RouteTools_ClampTrafficHubActivePhase(reinterpret_cast<void*>(hub));
                 if (m.origin == g_origin) UpdateMatchingHubWindowStatus(world, hub, stopNode, true, ok);
             }
         } else {
@@ -1530,7 +1559,8 @@ static const char* ApplyJoinHubStop(const RouteMsg& m)
                 }
                 ((AddToHubFn)(g_exeBase + 0x23E400))(hub, stopNode, 1);
                 *(U64*)(stopNode + 0xC0) = hub;
-                unsigned char ok = ((UpdateHubFn)(g_exeBase + 0x23DBB0))(hub, 0);
+                unsigned char ok = ((UpdateHubFn)(g_exeBase + RVA_TRAFFIC_HUB_UPDATE))(hub, 0);
+                RouteTools_ClampTrafficHubActivePhase(reinterpret_cast<void*>(hub));
                 if (m.origin == g_origin) UpdateMatchingHubWindowStatus(world, hub, stopNode, false, ok);
                 *(U64*)(stopNode + 0xC0) = hub;
             }

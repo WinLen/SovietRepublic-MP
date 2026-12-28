@@ -441,9 +441,16 @@ bool ResolveExistingLogPathAndWriteTime(const char* gameDir, const char* baseDir
     if (outWriteTime) *outWriteTime = 0;
     if (!gameDir || !gameDir[0] || !fileName || !fileName[0]) return false;
 
-    const char* dirs[2] = { gameDir, (allowBaseFallback && baseDir && baseDir[0]) ? baseDir : nullptr };
+    const bool preferBaseFirst = allowBaseFallback && baseDir && baseDir[0] &&
+                                 (_stricmp(fileName, "tesmioloader.prev.log") == 0 ||
+                                  _stricmp(fileName, "tesmioloader.log") == 0);
+    const char* dirs[2] = {
+        preferBaseFirst ? baseDir : gameDir,
+        preferBaseFirst ? gameDir : ((allowBaseFallback && baseDir && baseDir[0]) ? baseDir : nullptr)
+    };
     for (int i = 0; i < 2; ++i) {
         if (!dirs[i]) continue;
+        if (i == 1 && dirs[0] && _stricmp(dirs[0], dirs[1]) == 0) continue;
         char candidate[MAX_PATH] = {};
         _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s", dirs[i], fileName);
         WIN32_FILE_ATTRIBUTE_DATA fad = {};
@@ -735,17 +742,41 @@ bool TryExtractPrevCrashIdentityForFlags(const char* gameDir, const char* baseDi
             return true;
         }
     }
+
+    if (activeFlags == DIAG_PREV_CRASH_LOADER_PREV) {
+        LogSessionInfo loaderInfo = {};
+        const bool loaded = LoadLogSessionInfo(gameDir, baseDir, "tesmioloader.prev.log", true, loaderInfo);
+        if (outVer && verCap > 0) {
+            strncpy_s(outVer, verCap,
+                      (loaded && loaderInfo.version[0]) ? loaderInfo.version : "unknown_prev_loader",
+                      _TRUNCATE);
+        }
+        if (loaded && loaderInfo.hasCrc) {
+            if (outCrc) *outCrc = loaderInfo.dllCrc;
+            if (outHasCrc) *outHasCrc = true;
+        }
+        return true;
+    }
     return false;
 }
 
 bool TryReadSpecTail(const char* gameDir, const char* baseDir, const LogSpec& spec,
                      size_t maxBytes, std::vector<unsigned char>& outBuf)
 {
+    outBuf.clear();
+    const bool preferBaseFirst = spec.allowBaseFallback && baseDir && baseDir[0] &&
+                                 (_stricmp(spec.fileName, "tesmioloader.prev.log") == 0 ||
+                                  _stricmp(spec.fileName, "tesmioloader.log") == 0);
+    const char* firstDir = preferBaseFirst ? baseDir : gameDir;
+    const char* secondDir = preferBaseFirst
+        ? gameDir
+        : ((spec.allowBaseFallback && baseDir && baseDir[0]) ? baseDir : nullptr);
+
     char path[MAX_PATH] = {};
-    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", gameDir, spec.fileName);
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", firstDir, spec.fileName);
     DiagLog_ReadFileTail(path, maxBytes, outBuf);
-    if (outBuf.empty() && spec.allowBaseFallback && baseDir && baseDir[0]) {
-        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", baseDir, spec.fileName);
+    if (outBuf.empty() && secondDir && _stricmp(firstDir, secondDir) != 0) {
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", secondDir, spec.fileName);
         DiagLog_ReadFileTail(path, maxBytes, outBuf);
     }
     return !outBuf.empty();
@@ -1197,11 +1228,15 @@ bool CrashUpload_ExtractCrashVersionAndCrcFromText(const char* text, char* outVe
 
     if (!hasVer) {
         hasVer = TryExtractVersionAfterMarker(text, "Version: v", parsedVer, sizeof(parsedVer)) ||
-                 TryExtractVersionAfterMarker(text, "LocalVersion=", parsedVer, sizeof(parsedVer));
+                 TryExtractVersionAfterMarker(text, "LocalVersion=", parsedVer, sizeof(parsedVer)) ||
+                 TryExtractVersionAfterMarker(text, "this build: version ", parsedVer, sizeof(parsedVer)) ||
+                 TryExtractVersionAfterMarker(text, "republicmp  version=", parsedVer, sizeof(parsedVer)) ||
+                 TryExtractVersionAfterMarker(text, "RepublicMP.dll v", parsedVer, sizeof(parsedVer));
     }
     if (!hasCrc) {
         hasCrc = TryExtractCrcAfterMarker(text, "RepublicMP CRC32=", &parsedCrc) ||
-                 TryExtractCrcAfterMarker(text, "crc32=", &parsedCrc);
+                 TryExtractCrcAfterMarker(text, "crc32=", &parsedCrc) ||
+                 TryExtractCrcAfterMarker(text, "dll crc ", &parsedCrc);
     }
 
     if (hasVer && outVersion && versionCap > 0) {
@@ -1243,11 +1278,13 @@ void CrashUpload_PopulatePrevCrashMetaForDir(const char* gameDir, const char* ba
     (void)TryExtractPrevCrashIdentityForFlags(
         gameDir, baseDir, matchingFlags, crashVer, sizeof(crashVer), &crashCrc, &hasCrashCrc);
 
+    const bool loaderPrevOnly = (matchingFlags == DIAG_PREV_CRASH_LOADER_PREV);
     strncpy_s(ioMeta.version, sizeof(ioMeta.version),
-              crashVer[0] ? crashVer : REPUBLICMP_VERSION, _TRUNCATE);
+              crashVer[0] ? crashVer : (loaderPrevOnly ? "unknown_prev_loader" : REPUBLICMP_VERSION),
+              _TRUNCATE);
     if (hasCrashCrc) {
         ioMeta.dllCrc = crashCrc;
-    } else if (_stricmp(ioMeta.version, REPUBLICMP_VERSION) == 0) {
+    } else if (!loaderPrevOnly && _stricmp(ioMeta.version, REPUBLICMP_VERSION) == 0) {
         ioMeta.dllCrc = SaveSync_GetLocalDllCrc();
     } else {
         ioMeta.dllCrc = 0u;

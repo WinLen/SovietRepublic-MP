@@ -57,7 +57,6 @@ static const char* VehicleCategoryName(unsigned cat)
     return (cat < sizeof(kCats)/sizeof(kCats[0])) ? kCats[cat] : "UNKNOWN";
 }
 
-static constexpr unsigned VEH_TYPE_PATH_OFFSET         = 0x000u; // "dlc5/vehicles/<dir>" (0x40B241)
 static constexpr unsigned VEH_TYPE_TRAILERS_OFFSET     = 0x7C58u; // vector of 0x110-byte trailer entries (+0x100 = type*)
 static constexpr unsigned VEH_TYPE_DLC_INDEX_OFFSET    = 0x9CF4u; // int32_t 1..5 for dlc1..dlc5 (0x410C79 / 0x8552D7)
 static constexpr unsigned VEH_TYPE_ROCKET_PARTS_OFFSET = 0x9F60u; // vector of 0x2A8-byte rocket part entries (+0x100 = type*)
@@ -350,6 +349,471 @@ static int g_routinesOk = -1; // -1 not checked yet
 static bool RoutinesOk()
 {
     return Ref_CheckRoutineTable(&g_routinesOk, kRoutines, sizeof(kRoutines) / sizeof(kRoutines[0]), "PURCHASE");
+}
+
+static bool IsValidVehicleJointLength(float len)
+{
+    return isfinite(len) && len > 0.0f && len <= 200.0f;
+}
+
+static bool ComputeJointDimsFromBboxFloats(const float jb[6], float jointOffsetZ,
+                                           float* outLength, float* outFrontZ, float* outBackZ)
+{
+    for (int i = 0; i < 6; ++i) {
+        if (!isfinite(jb[i])) return false;
+    }
+    if (jb[3] < jb[0] || jb[4] < jb[1] || jb[5] <= jb[2]) {
+        return false;
+    }
+    if (fabsf(jb[2]) > 200.0f || fabsf(jb[5]) > 200.0f) {
+        return false;
+    }
+    const float len = jb[5] - jb[2];
+    if (!IsValidVehicleJointLength(len)) {
+        return false;
+    }
+    const float offZ = isfinite(jointOffsetZ) ? jointOffsetZ : 0.0f;
+    const float frontZ = offZ + jb[5];
+    const float backZ = -jb[2];
+    if (!isfinite(frontZ) || !isfinite(backZ)) {
+        return false;
+    }
+    *outLength = len;
+    *outFrontZ = frontZ;
+    *outBackZ = backZ;
+    return true;
+}
+
+bool Purchase_TryRepairJointBboxBuffer(const BYTE* rawBytes, size_t rawSize, float jointOffsetZ,
+                                       float* outLength, float* outFrontZ, float* outBackZ)
+{
+    if (!rawBytes || !outLength || !outFrontZ || !outBackZ) {
+        return false;
+    }
+    if (rawSize == 48u) {
+        float floats12[12] = {};
+        memcpy(floats12, rawBytes, 48u);
+        return ComputeJointDimsFromBboxFloats(floats12 + 6, jointOffsetZ, outLength, outFrontZ, outBackZ);
+    }
+    if (rawSize != 49u) {
+        return false;
+    }
+
+    int totalCrlf = 0;
+    size_t uniqueIdx = 0;
+    for (size_t i = 0; i < 48u; ++i) {
+        if (rawBytes[i] == 0x0Du && rawBytes[i + 1u] == 0x0Au) {
+            ++totalCrlf;
+            uniqueIdx = i;
+        }
+    }
+
+    auto tryStripAt = [&](size_t stripPos, float* lenOut, float* frontOut, float* backOut) -> bool {
+        if (stripPos >= 48u) return false;
+        BYTE clean48[48] = {};
+        for (size_t k = 0; k < 48u; ++k) {
+            clean48[k] = rawBytes[(k < stripPos) ? k : (k + 1u)];
+        }
+        float floats12[12] = {};
+        memcpy(floats12, clean48, 48u);
+        return ComputeJointDimsFromBboxFloats(floats12 + 6, jointOffsetZ, lenOut, frontOut, backOut);
+    };
+
+    if (totalCrlf == 1) {
+        return tryStripAt(uniqueIdx, outLength, outFrontZ, outBackZ);
+    }
+    if (totalCrlf > 1) {
+        int validMatches = 0;
+        float bestL = 0.0f, bestF = 0.0f, bestB = 0.0f;
+        for (size_t i = 24u; i < 48u; ++i) {
+            if (rawBytes[i] == 0x0Du && rawBytes[i + 1u] == 0x0Au) {
+                float candL = 0.0f, candF = 0.0f, candB = 0.0f;
+                if (tryStripAt(i, &candL, &candF, &candB)) {
+                    ++validMatches;
+                    bestL = candL;
+                    bestF = candF;
+                    bestB = candB;
+                }
+            }
+        }
+        if (validMatches == 1) {
+            *outLength = bestL;
+            *outFrontZ = bestF;
+            *outBackZ = bestB;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ReadSmallBboxFileAndRepair(const char* fullPath, float jointOffsetZ,
+                                       float* outLength, float* outFrontZ, float* outBackZ)
+{
+    if (!fullPath || !fullPath[0]) return false;
+    HANDLE hFile = CreateFileA(fullPath, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER fileSz = {};
+    BYTE buf[64] = {};
+    DWORD got = 0;
+    const bool readOk = GetFileSizeEx(hFile, &fileSz) != FALSE &&
+                        fileSz.QuadPart >= 48 && fileSz.QuadPart <= 64 &&
+                        ReadFile(hFile, buf, static_cast<DWORD>(fileSz.QuadPart), &got, nullptr) != FALSE &&
+                        got == static_cast<DWORD>(fileSz.QuadPart);
+    CloseHandle(hFile);
+    if (!readOk) {
+        return false;
+    }
+    return Purchase_TryRepairJointBboxBuffer(buf, static_cast<size_t>(got), jointOffsetZ,
+                                             outLength, outFrontZ, outBackZ);
+}
+
+static void NormalizeAssetDirSlashes(const char* src, char* outDir, size_t outCap)
+{
+    if (!outDir || outCap == 0) return;
+    outDir[0] = '\0';
+    if (!src || !src[0]) return;
+    strncpy_s(outDir, outCap, src, _TRUNCATE);
+    for (size_t i = 0; outDir[i] != '\0'; ++i) {
+        if (outDir[i] == '/') outDir[i] = '\\';
+    }
+    size_t len = strlen(outDir);
+    if (len >= 11u && _stricmp(outDir + len - 11u, "\\script.ini") == 0) {
+        outDir[len - 11u] = '\0';
+        len -= 11u;
+    }
+    while (len > 0u && outDir[len - 1u] == '\\') {
+        outDir[--len] = '\0';
+    }
+}
+
+static bool TryProbeBboxUnderRoot(const char* rootDir, const char* relAssetDir, float jointOffsetZ,
+                                  float* outLength, float* outFrontZ, float* outBackZ)
+{
+    if (!rootDir || !rootDir[0] || !relAssetDir || !relAssetDir[0]) return false;
+    char candidate[MAX_PATH * 2] = {};
+    _snprintf_s(candidate, sizeof(candidate), _TRUNCATE,
+                "%s\\media_soviet\\%s\\bbox.bin", rootDir, relAssetDir);
+    if (ReadSmallBboxFileAndRepair(candidate, jointOffsetZ, outLength, outFrontZ, outBackZ)) {
+        return true;
+    }
+    _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s\\bbox.bin", rootDir, relAssetDir);
+    return ReadSmallBboxFileAndRepair(candidate, jointOffsetZ, outLength, outFrontZ, outBackZ);
+}
+
+static bool TryProbeBboxInWorkshopFolder(const char* gameDir, const char* rawPathOrScript,
+                                         float jointOffsetZ,
+                                         float* outLength, float* outFrontZ, float* outBackZ)
+{
+    const uint64_t wsId = ModSync_ParseWorkshopIdFromTypeName(rawPathOrScript);
+    if (wsId == 0) return false;
+
+    char wsFolder[MAX_PATH] = {};
+    bool foundFolder = false;
+    if (gameDir && gameDir[0]) {
+        foundFolder = ModSync_FindLocalModFolderAtRoot(
+            wsId, gameDir, ModSync_IsSteamUgcOnline(), wsFolder, sizeof(wsFolder));
+    }
+    if (!foundFolder) {
+        foundFolder = ModSync_FindLocalModFolder(wsId, wsFolder, sizeof(wsFolder));
+    }
+    if (!foundFolder || !wsFolder[0]) return false;
+
+    char idDec[32] = {};
+    _snprintf_s(idDec, sizeof(idDec), _TRUNCATE, "%llu", static_cast<unsigned long long>(wsId));
+    const size_t idLen = strlen(idDec);
+
+    char norm[MAX_PATH] = {};
+    NormalizeAssetDirSlashes(rawPathOrScript, norm, sizeof(norm));
+    const char* idHit = strstr(norm, idDec);
+    const char* subRel = nullptr;
+    if (idHit && (idHit[idLen] == '\\' || idHit[idLen] == '\0')) {
+        subRel = (idHit[idLen] == '\\') ? (idHit + idLen + 1u) : "";
+    }
+
+    char candidate[MAX_PATH * 2] = {};
+    if (subRel && subRel[0]) {
+        _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s\\bbox.bin", wsFolder, subRel);
+        if (ReadSmallBboxFileAndRepair(candidate, jointOffsetZ, outLength, outFrontZ, outBackZ)) {
+            return true;
+        }
+    }
+    _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\bbox.bin", wsFolder);
+    return ReadSmallBboxFileAndRepair(candidate, jointOffsetZ, outLength, outFrontZ, outBackZ);
+}
+
+static bool TryRepairVehicleJointFromBboxFiles(BYTE* exeBase, const char* gameDirOverride,
+                                               const char* typePath, const char* scriptName,
+                                               float jointOffsetZ,
+                                               float* outLength, float* outFrontZ, float* outBackZ)
+{
+    const char* primaryRel = (typePath && typePath[0]) ? typePath : scriptName;
+    if (!primaryRel || !primaryRel[0]) return false;
+
+    char relBbox[MAX_PATH] = {};
+    _snprintf_s(relBbox, sizeof(relBbox), _TRUNCATE, "%s/bbox.bin", primaryRel);
+    char engineFull[MAX_PATH * 2] = {};
+    if (ModSync_TryResolveEngineFullPath(exeBase, relBbox, engineFull, sizeof(engineFull)) &&
+        ReadSmallBboxFileAndRepair(engineFull, jointOffsetZ, outLength, outFrontZ, outBackZ)) {
+        return true;
+    }
+
+    char normDir[MAX_PATH] = {};
+    NormalizeAssetDirSlashes(primaryRel, normDir, sizeof(normDir));
+    if (!normDir[0]) return false;
+
+    char directPath[MAX_PATH * 2] = {};
+    _snprintf_s(directPath, sizeof(directPath), _TRUNCATE, "%s\\bbox.bin", normDir);
+    if (ReadSmallBboxFileAndRepair(directPath, jointOffsetZ, outLength, outFrontZ, outBackZ)) {
+        return true;
+    }
+
+    const char* roots[2] = {
+        (gameDirOverride && gameDirOverride[0]) ? gameDirOverride : DiagLog_GetGameDir(),
+        (gameDirOverride && gameDirOverride[0]) ? DiagLog_GetGameDir() : nullptr
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (!roots[i] || !roots[i][0]) continue;
+        if (i == 1 && roots[0] && _stricmp(roots[0], roots[1]) == 0) continue;
+        if (TryProbeBboxUnderRoot(roots[i], normDir, jointOffsetZ, outLength, outFrontZ, outBackZ)) {
+            return true;
+        }
+    }
+
+    const char* effRoot = (roots[0] && roots[0][0]) ? roots[0] : DiagLog_GetGameDir();
+    if (TryProbeBboxInWorkshopFolder(effRoot, primaryRel, jointOffsetZ, outLength, outFrontZ, outBackZ)) {
+        return true;
+    }
+    if (scriptName && scriptName[0] && primaryRel != scriptName) {
+        return TryProbeBboxInWorkshopFolder(effRoot, scriptName, jointOffsetZ, outLength, outFrontZ, outBackZ);
+    }
+    return false;
+}
+
+static bool IsMockCallableStubAtRva(const BYTE* code)
+{
+    if (!code) return false;
+    if (code[0] == 0xC3u) return true; // ret
+    // WriteAbsJmp12: mov rax, imm64 (48 B8 ...); jmp rax (FF E0)
+    return code[0] == 0x48u && code[1] == 0xB8u && code[10] == 0xFFu && code[11] == 0xE0u;
+}
+
+static bool TryRepairVehicleJointViaLiveEngineMesh(BYTE* exeBase, BYTE* world, BYTE* vehType,
+                                                   float jointOffsetZ,
+                                                   float* outLength, float* outFrontZ, float* outBackZ)
+{
+    if (!exeBase || !world || !vehType) {
+        return false;
+    }
+    const bool isLiveExe = ModSync_IsRealProcessExeImage(exeBase);
+    if (isLiveExe && !RoutinesOk()) {
+        return false;
+    }
+    uintptr_t bboxFnAddr = 0;
+    const bool hasBboxFn = SafeReadPod(exeBase + IMPORT_GET_MESH_BBOX_RVA, &bboxFnAddr) &&
+                           ModSync_IsExecutableCodeAddress(bboxFnAddr);
+    const bool canCallLoadType = isLiveExe ||
+                                 (ModSync_IsExecutableCodeAddress(
+                                      reinterpret_cast<uintptr_t>(exeBase + RVA_LOAD_VEHICLE_TYPE_MESHES)) &&
+                                  IsMockCallableStubAtRva(exeBase + RVA_LOAD_VEHICLE_TYPE_MESHES));
+    if (!hasBboxFn && !canCallLoadType) {
+        return false;
+    }
+
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (canCallLoadType) {
+            reinterpret_cast<LoadTypeFn>(exeBase + RVA_LOAD_VEHICLE_TYPE_MESHES)(world, vehType);
+        }
+        const float loadedLen = *reinterpret_cast<const float*>(vehType + VEH_TYPE_JOINT_LENGTH_OFFSET);
+        const float loadedFront = *reinterpret_cast<const float*>(vehType + VEH_TYPE_JOINT_FRONT_Z_OFFSET);
+        const float loadedBack = *reinterpret_cast<const float*>(vehType + VEH_TYPE_JOINT_BACK_Z_OFFSET);
+        if (IsValidVehicleJointLength(loadedLen) && isfinite(loadedFront) && isfinite(loadedBack)) {
+            *outLength = loadedLen;
+            *outFrontZ = loadedFront;
+            *outBackZ = loadedBack;
+            ok = true;
+        } else if (hasBboxFn) {
+            void* jointMesh = *reinterpret_cast<void* const*>(vehType + VEH_TYPE_JOINT_MESH_PTR_OFFSET);
+            if (!jointMesh && !isLiveExe && vehType[0x7178u] == '\0') {
+                jointMesh = *reinterpret_cast<void* const*>(vehType + VEH_TYPE_AUX_MESH_PTR_OFFSET);
+            }
+            if (jointMesh != nullptr && IsCanonicalAlignedPtrX64(jointMesh, alignof(void*))) {
+                typedef float* (__fastcall* FnGetEntireMeshBoudingBox)(void* mesh, float* outBbox6);
+                float jb[6] = {};
+                reinterpret_cast<FnGetEntireMeshBoudingBox>(bboxFnAddr)(jointMesh, jb);
+                ok = ComputeJointDimsFromBboxFloats(jb, jointOffsetZ, outLength, outFrontZ, outBackZ);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool InspectVehicleTypeNeedingJointRepairSeh(const BYTE* vehType,
+                                                    float* outCurLen,
+                                                    float* outJointOffZ,
+                                                    char* outTypePath, size_t pathCap,
+                                                    char* outScriptName, size_t scriptCap)
+{
+    *outCurLen = 0.0f;
+    *outJointOffZ = 0.0f;
+    outTypePath[0] = '\0';
+    outScriptName[0] = '\0';
+    bool needsRepair = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (vehType[VEH_TYPE_JOINT_MESH_PATH_OFFSET] != '\0') {
+            const float curLen = *reinterpret_cast<const float*>(vehType + VEH_TYPE_JOINT_LENGTH_OFFSET);
+            if (!IsValidVehicleJointLength(curLen)) {
+                *outCurLen = curLen;
+                *outJointOffZ = *reinterpret_cast<const float*>(vehType + VEH_TYPE_JOINT_OFFSET_Z_OFFSET);
+                for (size_t i = 0; i + 1u < pathCap; ++i) {
+                    const char c = static_cast<char>(vehType[VEH_TYPE_PATH_OFFSET + i]);
+                    outTypePath[i] = c;
+                    if (c == '\0') break;
+                }
+                outTypePath[pathCap - 1u] = '\0';
+                for (size_t i = 0; i + 1u < scriptCap; ++i) {
+                    const char c = static_cast<char>(vehType[VEH_TYPE_SCRIPT_NAME_OFFSET + i]);
+                    outScriptName[i] = c;
+                    if (c == '\0') break;
+                }
+                outScriptName[scriptCap - 1u] = '\0';
+                needsRepair = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        needsRepair = false;
+    }
+    DiagLog_EndSafeSeh();
+    return needsRepair;
+}
+
+static bool WriteRepairedVehicleJointDimsSeh(BYTE* vehType, float len, float frontZ, float backZ)
+{
+    bool wrote = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        *reinterpret_cast<float*>(vehType + VEH_TYPE_JOINT_LENGTH_OFFSET) = len;
+        *reinterpret_cast<float*>(vehType + VEH_TYPE_JOINT_FRONT_Z_OFFSET) = frontZ;
+        *reinterpret_cast<float*>(vehType + VEH_TYPE_JOINT_BACK_Z_OFFSET) = backZ;
+        wrote = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        wrote = false;
+    }
+    DiagLog_EndSafeSeh();
+    return wrote;
+}
+
+int Purchase_SanitizeVehicleTypeJointBboxesForDir(BYTE* exeBase, const char* gameDirOverride)
+{
+    if (!exeBase) return 0;
+    BYTE* const world = exeBase + WORLD_RVA;
+    BYTE* tBeg = nullptr;
+    BYTE* tEnd = nullptr;
+    if (!SafeReadPod(world + WORLD_VEHICLE_TYPES_OFFSET, &tBeg) ||
+        !SafeReadPod(world + WORLD_VEHICLE_TYPES_OFFSET + 8, &tEnd) ||
+        !tBeg || tEnd <= tBeg || !IsCanonicalAlignedPtrX64(tBeg, alignof(void*))) {
+        return 0;
+    }
+
+    const size_t totalBytes = static_cast<size_t>(tEnd - tBeg);
+    size_t count = totalBytes / WORLD_VEHICLE_TYPE_STRIDE;
+    if (count > TYPE_MAX) count = TYPE_MAX;
+
+    int repairedCount = 0;
+    for (size_t idx = 0; idx < count; ++idx) {
+        BYTE* const vehType = tBeg + idx * WORLD_VEHICLE_TYPE_STRIDE;
+        float prevLen = 0.0f;
+        float jointOffZ = 0.0f;
+        char typePath[256] = {};
+        char scriptName[128] = {};
+        if (!InspectVehicleTypeNeedingJointRepairSeh(vehType, &prevLen, &jointOffZ,
+                                                     typePath, sizeof(typePath),
+                                                     scriptName, sizeof(scriptName))) {
+            continue;
+        }
+
+        float newLen = 0.0f, newFrontZ = 0.0f, newBackZ = 0.0f;
+        const char* method = "bbox.bin";
+        bool repaired = TryRepairVehicleJointFromBboxFiles(
+            exeBase, gameDirOverride, typePath, scriptName, jointOffZ, &newLen, &newFrontZ, &newBackZ);
+        if (!repaired) {
+            method = "live_mesh";
+            repaired = TryRepairVehicleJointViaLiveEngineMesh(
+                exeBase, world, vehType, jointOffZ, &newLen, &newFrontZ, &newBackZ);
+        }
+        if (repaired && WriteRepairedVehicleJointDimsSeh(vehType, newLen, newFrontZ, newBackZ)) {
+            ++repairedCount;
+            DiagLog_Printf("VEH_BUY",
+                           "Sanitized joint bbox [%s] #%zu '%s' (path='%s'): len=%.4f->%.4f frontZ=%.4f backZ=%.4f",
+                           method, idx,
+                           scriptName[0] ? scriptName : "<unnamed>",
+                           typePath[0] ? typePath : "<empty>",
+                           prevLen, newLen, newFrontZ, newBackZ);
+        }
+    }
+    return repairedCount;
+}
+
+int Purchase_SanitizeVehicleTypeJointBboxes(BYTE* exeBase)
+{
+    return Purchase_SanitizeVehicleTypeJointBboxesForDir(exeBase, nullptr);
+}
+
+const char* Purchase_FormatWindowCurrency(unsigned kind, double rubles, double dollars, double* outAmount)
+{
+    const bool isUsd = (kind == 1u) || (kind != 2u && dollars > 0.0 && rubles <= 0.0);
+    if (outAmount) {
+        *outAmount = isUsd ? dollars : rubles;
+    }
+    return isUsd ? "USD" : "RUB";
+}
+
+static void NotifyLocalPurchaseRefusedToast(const char* why)
+{
+    if (!why || !why[0]) return;
+    static ULONGLONG s_lastRefuseToastMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - s_lastRefuseToastMs < 1200ULL) {
+        return;
+    }
+    s_lastRefuseToastMs = now;
+
+    const char* msg = nullptr;
+    if (strstr(why, "customs house full") != nullptr) {
+        msg = Tr("Покупка отклонена: таможня заполнена или не подходит по габаритам",
+                 "Purchase refused: customs house is full or cannot fit vehicle");
+    } else if (strstr(why, "no customs house") != nullptr) {
+        msg = Tr("Покупка отклонена: не выбрана доступная таможня",
+                 "Purchase refused: no reachable customs house available");
+    } else if (strstr(why, "depot full") != nullptr || strstr(why, "no slot") != nullptr) {
+        msg = Tr("Покупка отклонена: в депо/здании нет свободных мест",
+                 "Purchase refused: depot/building has no free slots");
+    } else if (strstr(why, "money") != nullptr) {
+        msg = Tr("Покупка отклонена: недостаточно средств",
+                 "Purchase refused: insufficient funds");
+    } else if (strstr(why, "not available") != nullptr || strstr(why, "banned") != nullptr) {
+        msg = Tr("Покупка отклонена: техника сейчас недоступна для покупки",
+                 "Purchase refused: vehicle is not available for purchase");
+    } else if (strstr(why, "licence") != nullptr) {
+        msg = Tr("Покупка отклонена: условие лицензии не выполнено",
+                 "Purchase refused: licence requirement not met");
+    } else {
+        msg = Tr("Покупка техники отклонена проверкой синхронизации",
+                 "Vehicle purchase was refused by co-op validation");
+    }
+    TwoStates_AddToast(msg, 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -683,7 +1147,11 @@ static void NotifyVehicleDlcBlocked()
 
 bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
 {
-    if (!pressed || !Commands_TakeUi()) return pressed;
+    if (!pressed) return pressed;
+    if (caller && g_exeBase && caller->Rip == (DWORD64)(g_exeBase + PRESS_RETURN_RVA)) {
+        (void)Purchase_SanitizeVehicleTypeJointBboxes(g_exeBase);
+    }
+    if (!Commands_TakeUi()) return pressed;
     if (!caller || caller->Rip != (DWORD64)(g_exeBase + PRESS_RETURN_RVA)) return pressed;
     PurchaseMsg m;
     const char* why = "";
@@ -730,10 +1198,12 @@ bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
                 unsigned cat = vehType ? *(const unsigned*)((const char*)vehType + 0x2B8) : 0;
                 char originBuf[32] = {};
                 int stateOwner = TwoStates_GetBuildingOwner(m.depot.id, x, z);
+                double loggedCost = 0.0;
+                const char* loggedCurr = Purchase_FormatWindowCurrency(m.kind, m.rubles, m.dollars, &loggedCost);
                 DiagLog_Printf("VEH_BUY", "Purchase Submitted: Category=%s | Script='%s' | Origin=%s | LocalIdx=%u (Check=0x%08X) | Depot=#%d(id=%d, x=%.1f, z=%.1f) | Cost=%.0f %s | Owner=State%d | Status=ALLOWED",
                                VehicleCategoryName(cat), m.scriptName, DetectVehicleOrigin(m.scriptName, vehType, originBuf, sizeof(originBuf)),
                                m.typeIndex, m.typeCheck, m.depot.place, m.depot.id, x, z,
-                               (m.kind == 2) ? m.dollars : m.rubles, (m.kind == 2) ? "USD" : "RUB",
+                               loggedCost, loggedCurr,
                                stateOwner);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -741,6 +1211,7 @@ bool Purchase_OnPress(bool pressed, const CONTEXT* caller)
     }
     if (o == PRESS_REFUSE) {
         Logf("republicmp  PURCHASE: a purchase was refused in lockstep (%s)", why);
+        NotifyLocalPurchaseRefusedToast(why);
         return false;
     }
     Commands_Submit(LS_CMD_PURCHASE, &m, sizeof(m));
@@ -1384,6 +1855,7 @@ const char* Purchase_ValidateAutoReplaceForTest(unsigned char* world, unsigned t
 
 static const char* Replay(const PurchaseMsg& m)
 {
+    (void)Purchase_SanitizeVehicleTypeJointBboxes(g_exeBase);
     BYTE* world = g_exeBase + WORLD_RVA;
     __try {
         const char* res = nullptr;
@@ -1469,6 +1941,9 @@ bool Purchase_ApplyCommand(const void* data, size_t size)
     Logf("republicmp  PURCHASE: %s%s (window kind %u), type #%u, depot #%d, %.0f rubles %.0f dollars: %s",
          kindLabel, usedLabel, m.kind, m.typeIndex, m.depot.place, m.rubles, m.dollars,
          why ? why : "made");
+    if (why && !Commands_IsApplyingRemote()) {
+        NotifyLocalPurchaseRefusedToast(why);
+    }
     return why == nullptr;
 }
 
@@ -1734,6 +2209,7 @@ bool Purchase_SubmitSmokeVehicleForOwner(int stateOwner, unsigned* outTypeIdx, c
     }
     if (stateOwner != 1 && stateOwner != 2) return false;
 
+    (void)Purchase_SanitizeVehicleTypeJointBboxes(g_exeBase);
     BYTE* world = g_exeBase + WORLD_RVA;
     unsigned char allowRubRoad = 0;
     if (!SafeReadPod(world + 0x1375E, &allowRubRoad) || allowRubRoad == 0) {
@@ -1819,6 +2295,7 @@ bool Purchase_SubmitSmokeAutoReplace(int stateOwner, bool clear, unsigned* outTy
     if (!g_exeBase || !SaveSync_IsWorldLoaded() || !RoutinesOk() || !Commands_Capturing()) return false;
     if (stateOwner != 1 && stateOwner != 2) return false;
 
+    (void)Purchase_SanitizeVehicleTypeJointBboxes(g_exeBase);
     BYTE* world = g_exeBase + WORLD_RVA;
     BYTE* eligibleTypes[64] = {};
     BYTE* tBeg = nullptr;

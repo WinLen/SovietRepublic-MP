@@ -161,6 +161,7 @@ static std::string g_activeSessionIniDir;
 static std::string g_activeSessionPluginsCsv;
 static std::string g_pendingClearSessionIniDir;
 static std::atomic<bool> g_hasPendingMainThreadWork{false};
+static std::atomic<bool> g_pendingJointBboxSanitizePostLoad{false};
 
 static void UpdatePendingMainThreadWorkLocked()
 {
@@ -763,12 +764,236 @@ static void SyncEngineDlcMaskFromSession()
     (void)ModSync_ApplySessionDlcMask(g_exeBase, hostMask, clientMask, inPeerSession);
 }
 
-bool ModSync_SanitizeEarlyStartYearOnSaveLoad(BYTE* exeBase)
+static bool ReadBoundedPrintableFolderPath(const BYTE* srcAddr, char* outFolder, size_t outCap)
+{
+    if (!outFolder || outCap == 0) return false;
+    outFolder[0] = '\0';
+    if (!srcAddr) return false;
+
+    char raw[128] = {};
+    const size_t maxBytes = (outCap - 1u < SAVE_NAME_FIELD_MAX_LEN)
+        ? (outCap - 1u)
+        : static_cast<size_t>(SAVE_NAME_FIELD_MAX_LEN);
+    if (!SafeMemcpyPod(raw, srcAddr, maxBytes)) {
+        return false;
+    }
+    raw[maxBytes] = '\0';
+
+    size_t len = 0;
+    while (len < maxBytes && raw[len] != '\0') {
+        const unsigned char uch = static_cast<unsigned char>(raw[len]);
+        if (uch < 0x20u || uch == 0x7Fu) {
+            return false;
+        }
+        ++len;
+    }
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' ||
+                       raw[len - 1] == '/' || raw[len - 1] == '\\')) {
+        --len;
+    }
+    size_t start = 0;
+    while (start < len && (raw[start] == ' ' || raw[start] == '\t')) {
+        ++start;
+    }
+    if (start >= len) {
+        return false;
+    }
+    const size_t cleanLen = len - start;
+    memcpy(outFolder, raw + start, cleanLen);
+    outFolder[cleanLen] = '\0';
+    return true;
+}
+
+static bool IsEmptyOrDefaultLoadFolder(const char* folder)
+{
+    return !folder || !folder[0] || _stricmp(folder, "default") == 0;
+}
+
+static void ResolveActiveEngineLoadFolder(BYTE* exeBase, char* outFolder, size_t outCap)
+{
+    if (!outFolder || outCap == 0) return;
+    outFolder[0] = '\0';
+    if (!exeBase) return;
+
+    BYTE loadTrigger = 0;
+    (void)SafeReadPod(exeBase + LOAD_TRIGGER_DAT_RVA, &loadTrigger);
+
+    // Disassembly of WorldInitLoad (0x1402A8479: lea rbx, [0x140A1F940] = WORLD + 0xA20 =
+    // SAVE_NAME_FIELD_OFFSET; 0x1402A8497: lea r14, [0x1409DECA0] = SAVE_NAME_DAT_RVA) and
+    // LoadHeader (0x140454A82: lea r8, [0x140A1F940]): before WorldInitLoad copies 0x9DECA0 ->
+    // WORLD+0xA20 at 0x2A8E40, LOAD_TRIGGER_DAT_RVA is 1 and SAVE_NAME_DAT_RVA holds the target.
+    char worldField[128] = {};
+    char datField[128] = {};
+    (void)ReadBoundedPrintableFolderPath(
+        exeBase + WORLD_RVA + SAVE_NAME_FIELD_OFFSET, worldField, sizeof(worldField));
+    (void)ReadBoundedPrintableFolderPath(
+        exeBase + SAVE_NAME_DAT_RVA, datField, sizeof(datField));
+
+    if (loadTrigger != 0u && !IsEmptyOrDefaultLoadFolder(datField)) {
+        strncpy_s(outFolder, outCap, datField, _TRUNCATE);
+        return;
+    }
+    if (!IsEmptyOrDefaultLoadFolder(worldField)) {
+        strncpy_s(outFolder, outCap, worldField, _TRUNCATE);
+        return;
+    }
+    if (!IsEmptyOrDefaultLoadFolder(datField)) {
+        strncpy_s(outFolder, outCap, datField, _TRUNCATE);
+        return;
+    }
+    if (!ModSync_IsRealProcessExeImage(exeBase)) {
+        char mockAltField[128] = {};
+        if (ReadBoundedPrintableFolderPath(exeBase + WORLD_RVA + 0xF720u,
+                                           mockAltField, sizeof(mockAltField)) &&
+            !IsEmptyOrDefaultLoadFolder(mockAltField)) {
+            strncpy_s(outFolder, outCap, mockAltField, _TRUNCATE);
+        }
+    }
+}
+
+bool ModSync_IsRealProcessExeImage(const BYTE* exeBase)
+{
+    if (!exeBase || exeBase != g_exeBase) {
+        return false;
+    }
+    const BYTE* procModule = reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
+    return procModule != nullptr && exeBase == procModule;
+}
+
+bool ModSync_IsExecutableCodeAddress(uintptr_t addr)
+{
+    if (addr == 0u || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(addr), 1u)) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0u) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    const DWORD prot = mbi.Protect;
+    if ((prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        return false;
+    }
+    constexpr DWORD kExecMask =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (prot & kExecMask) != 0u;
+}
+
+static bool IsExistingRegularFilePathA(const char* path)
+{
+    if (!path || !path[0]) return false;
+    const DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+}
+
+bool ModSync_TryResolveEngineFullPath(BYTE* exeBase, const char* relPath,
+                                      char* outFullPath, size_t outFullPathCap)
+{
+    if (!outFullPath || outFullPathCap == 0) return false;
+    outFullPath[0] = '\0';
+    if (!exeBase || !relPath || !relPath[0]) {
+        return false;
+    }
+    uintptr_t fnAddr = 0;
+    if (!SafeReadPod(exeBase + IMPORT_C3D_GET_FULL_PATH_RVA, &fnAddr) ||
+        !ModSync_IsExecutableCodeAddress(fnAddr)) {
+        return false;
+    }
+
+    char resolved[MAX_PATH * 2] = {};
+    bool okCall = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        typedef void (__fastcall* FnC3dPathGetFullPath)(char* outFull, const char* rel);
+        reinterpret_cast<FnC3dPathGetFullPath>(fnAddr)(resolved, relPath);
+        resolved[sizeof(resolved) - 1u] = '\0';
+        okCall = (resolved[0] != '\0');
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        okCall = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (!okCall) {
+        return false;
+    }
+    strncpy_s(outFullPath, outFullPathCap, resolved, _TRUNCATE);
+    return outFullPath[0] != '\0';
+}
+
+static bool ProbeHeaderBinUnderGameRoot(const char* rootDir, const char* normFolder)
+{
+    if (!rootDir || !rootDir[0] || !normFolder || !normFolder[0]) {
+        return false;
+    }
+    char candidate[MAX_PATH * 2] = {};
+    _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s\\%s\\header.bin", rootDir, normFolder);
+    if (IsExistingRegularFilePathA(candidate)) {
+        return true;
+    }
+    _snprintf_s(candidate, sizeof(candidate), _TRUNCATE,
+                "%s\\media_soviet\\%s\\header.bin", rootDir, normFolder);
+    return IsExistingRegularFilePathA(candidate);
+}
+
+static bool DoesLoadFolderContainSavedHeaderBin(BYTE* exeBase, const char* folder)
+{
+    if (!folder || !folder[0] || _stricmp(folder, "terrain_reload") == 0) {
+        return false;
+    }
+    char relHeader[MAX_PATH] = {};
+    _snprintf_s(relHeader, sizeof(relHeader), _TRUNCATE, "%s/header.bin", folder);
+    char engineFull[MAX_PATH * 2] = {};
+    if (ModSync_TryResolveEngineFullPath(exeBase, relHeader, engineFull, sizeof(engineFull)) &&
+        IsExistingRegularFilePathA(engineFull)) {
+        return true;
+    }
+
+    char normFolder[MAX_PATH] = {};
+    strncpy_s(normFolder, sizeof(normFolder), folder, _TRUNCATE);
+    for (size_t i = 0; normFolder[i] != '\0'; ++i) {
+        if (normFolder[i] == '/') normFolder[i] = '\\';
+    }
+
+    char directPath[MAX_PATH * 2] = {};
+    _snprintf_s(directPath, sizeof(directPath), _TRUNCATE, "%s\\header.bin", normFolder);
+    if (IsExistingRegularFilePathA(directPath)) {
+        return true;
+    }
+
+    const char* diagGameDir = DiagLog_GetGameDir();
+    if (ProbeHeaderBinUnderGameRoot(diagGameDir, normFolder)) {
+        return true;
+    }
+    char exeRootDir[MAX_PATH] = {};
+    if (GetExeRootDir(exeRootDir, sizeof(exeRootDir)) &&
+        (!diagGameDir || _stricmp(exeRootDir, diagGameDir) != 0) &&
+        ProbeHeaderBinUnderGameRoot(exeRootDir, normFolder)) {
+        return true;
+    }
+    return false;
+}
+
+bool ModSync_IsLoadingExistingSavedGame(BYTE* exeBase)
 {
     if (!exeBase) return false;
     BYTE terrainFlag = 0;
-    if (!SafeReadPod(exeBase + TERRAIN_FLAG_DAT_RVA, &terrainFlag) || terrainFlag != 0) {
-        return false; // New game: preserve chosen Early Start year mode
+    if (!SafeReadPod(exeBase + TERRAIN_FLAG_DAT_RVA, &terrainFlag) || terrainFlag != 0u) {
+        return false; // Procedural random terrain New Game
+    }
+    char folder[128] = {};
+    ResolveActiveEngineLoadFolder(exeBase, folder, sizeof(folder));
+    if (folder[0] != '\0') {
+        return DoesLoadFolderContainSavedHeaderBin(exeBase, folder);
+    }
+    return !ModSync_IsRealProcessExeImage(exeBase);
+}
+
+bool ModSync_SanitizeEarlyStartYearOnSaveLoad(BYTE* exeBase)
+{
+    if (!ModSync_IsLoadingExistingSavedGame(exeBase)) {
+        return false; // New game (procedural or pre-made map): preserve chosen Early Start year mode
     }
     int32_t startYearMode = 0;
     BYTE* modeAddr = exeBase + WORLD_RVA + kWorldStartYearModeOffset;
@@ -779,7 +1004,7 @@ bool ModSync_SanitizeEarlyStartYearOnSaveLoad(BYTE* exeBase)
         if (SafeWritePod(modeAddr, kDefaultStartYearMode)) {
             Logf("republicmp  LOAD_SYNC: sanitized stale Early Start yearMode=%d -> %d before save load (prevents 0.40/0.60/0.85/0.35 price re-scaling)",
                  startYearMode, kDefaultStartYearMode);
-            DiagLog_Printf("ECONOMY", "Sanitized stale WORLD+0xD98 startYearMode=%d -> %d before save load (TERRAIN_FLAG=0)",
+            DiagLog_Printf("ECONOMY", "Sanitized stale WORLD+0xD98 startYearMode=%d -> %d before save load (existing save header.bin verified)",
                            startYearMode, kDefaultStartYearMode);
             return true;
         }
@@ -1995,6 +2220,7 @@ static void __fastcall Hook_WorkshopRefresh(void* thisPtr, bool a2, bool skipWip
         // Arm Co-op config.ini Workshop override BEFORE o_workshopRefresh (0x88258E/0x8829BF)
         // and InitGameWorld (0x2AA161..0x2AAAD8), both of which read those keys before HookedLoadWorld.
         Determinism_BeginCoopWorkshopConfigOverrideForLoad(g_exeBase, Determinism_IsCoopWorldLoadPending());
+        g_pendingJointBboxSanitizePostLoad.store(true, std::memory_order_release);
         ModSync_SanitizeEarlyStartYearOnSaveLoad(g_exeBase);
         SyncEngineDlcMaskFromSession();
         TwoStates_BeforeAnyWorldLoad();
@@ -5043,13 +5269,18 @@ int ModSync_QuarantineNonSdkSessionPlugins(void)
 bool ModSync_HasPendingMainThreadWork()
 {
     return g_hasPendingMainThreadWork.load(std::memory_order_acquire) ||
-           Determinism_IsCoopWorkshopConfigOverrideArmed();
+           Determinism_IsCoopWorkshopConfigOverrideArmed() ||
+           (g_pendingJointBboxSanitizePostLoad.load(std::memory_order_acquire) && !IsWorldLoadPending());
 }
 
 void ModSync_TickMainThread()
 {
     if (!IsWorldLoadPending()) {
         Determinism_EndCoopWorkshopConfigOverrideForLoad(g_exeBase);
+        (void)g_pendingJointBboxSanitizePostLoad.exchange(false, std::memory_order_acq_rel);
+        if (g_exeBase) {
+            (void)Purchase_SanitizeVehicleTypeJointBboxes(g_exeBase);
+        }
     }
     if (Determinism_WorldLoading()) return;
     LockMods();
@@ -5123,6 +5354,12 @@ static void RecordOfflineMissingModsWarning(const std::vector<WireModEntry>& mis
 void ModSync_BeforeWorldLoad(bool isHostStart, const char* saveDir)
 {
     ModSync_SanitizeEarlyStartYearOnSaveLoad(g_exeBase);
+    if (IsWorldLoadPending()) {
+        g_pendingJointBboxSanitizePostLoad.store(true, std::memory_order_release);
+    }
+    if (g_exeBase) {
+        (void)Purchase_SanitizeVehicleTypeJointBboxes(g_exeBase);
+    }
     SyncEngineDlcMaskFromSession();
     ApplyPendingPluginOverrideOnMainThread();
     if (isHostStart) {

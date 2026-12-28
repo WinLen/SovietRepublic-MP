@@ -291,10 +291,29 @@ uint32_t    ModSync_EncodeWirePackMode(ModPackMode mode, uint32_t hostDlcMask);
 ModPackMode ModSync_DecodeWirePackMode(uint32_t wirePackMode, uint32_t* outHostDlcMask = nullptr,
                                        bool* outHasHostDlcMask = nullptr);
 
+// Returns true iff exeBase is the real host process PE image (SOVIET64.exe == GetModuleHandleW(nullptr)),
+// distinguishing live game memory from mock VirtualAlloc/heap buffers (e.g. g_mockExeBuffer in tests).
+bool ModSync_IsRealProcessExeImage(const BYTE* exeBase);
+
+// Returns true iff addr lies in a committed executable page without PAGE_GUARD/PAGE_NOACCESS.
+bool ModSync_IsExecutableCodeAddress(uintptr_t addr);
+
+// Resolves a relative game/Workshop asset path via C3DPath_GetFullPath (IAT 0x8B13D0) under leaf-SEH
+// when the IAT slot holds a valid executable code pointer. Returns false on unmapped IAT slots.
+bool ModSync_TryResolveEngineFullPath(BYTE* exeBase, const char* relPath,
+                                      char* outFullPath, size_t outFullPathCap);
+
+// Returns true iff the pending/active world load targets an existing saved game
+// (<folder>/header.bin exists on disk and TERRAIN_FLAG_DAT_RVA == 0), distinguishing
+// saved games from procedural New Games (TERRAIN_FLAG_DAT_RVA != 0) and pre-made
+// New Game landscapes (which ship headerE.bin without header.bin).
+bool ModSync_IsLoadingExistingSavedGame(BYTE* exeBase);
+
 // Clears stale New-Game Early Start year mode (WORLD + 0xD98, modes 3..6 = 1930/1940/1950/1920
-// or custom > 1000) to the engine's fresh-launch default (1) before loading a save
-// (TERRAIN_FLAG_DAT_RVA == 0), preventing DailyPriceUpdate (0x31A275) from re-multiplying
-// saved rubPrices/usdPrices/money by 0.40/0.60/0.85/0.35 on reload.
+// or custom > 1000) to the engine's fresh-launch default (1) before loading an existing save
+// (ModSync_IsLoadingExistingSavedGame(exeBase) == true), preventing DailyPriceUpdate (0x31A275)
+// from re-multiplying saved rubPrices/usdPrices/money by 0.40/0.60/0.85/0.35 on reload while
+// preserving 1920-1950 start years on procedural and pre-made New Game maps.
 bool ModSync_SanitizeEarlyStartYearOnSaveLoad(BYTE* exeBase);
 
 // Validates a canonical ASCII plugin/folder identifier (1..47 chars, no path traversal,

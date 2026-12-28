@@ -89,6 +89,22 @@ bool Purchase_CheckVehicleModAllowed(const void* vehicleTypePtr);
 const char* Purchase_SelectSoundKey(unsigned kind, unsigned cat, bool isElectricRail,
                                     bool isPropPlane, bool isTramTagged);
 
+// Pure currency selector matching SOVIET64.exe purchase window kinds (kind 1 = USD, kind 2 = RUB).
+const char* Purchase_FormatWindowCurrency(unsigned kind, double rubles, double dollars, double* outAmount);
+
+// Decodes a 48-byte vehicle+joint bbox.bin (or repairs a 49-byte CRLF-corrupted bbox.bin such as
+// vanilla vehicles/covered_mck/bbox.bin by stripping the spurious 0x0D before 0x0A in memory)
+// into exact joint dimensions (+0x7AB0 jointLength, +0x7AB4 jointFrontZ, +0x7AB8 jointBackZ).
+bool Purchase_TryRepairJointBboxBuffer(const BYTE* rawBytes, size_t rawSize, float jointOffsetZ,
+                                       float* outLength, float* outFrontZ, float* outBackZ);
+
+// Idempotent boundary sanitizer for VEHICLE_TYPE joint bounding boxes (+0x7AB0..+0x7AB8):
+// repairs any type with jointMeshPath[0] != '\0' (+0x6B78) whose jointLength (+0x7AB0) is
+// <= 0.0f, non-finite, or > 200.0f from <typePath>/bbox.bin (with 49-byte CRLF recovery)
+// or live LoadTypeFn (0x409EB0) + GetEntireMeshBoudingBox (0x8B18C8).
+int Purchase_SanitizeVehicleTypeJointBboxes(BYTE* exeBase);
+int Purchase_SanitizeVehicleTypeJointBboxesForDir(BYTE* exeBase, const char* gameDirOverride);
+
 // Test helpers: invoke PlayPurchaseSoundSafe / Replay directly in unit tests.
 void Purchase_PlaySoundForTest(BYTE* world, unsigned kind, BYTE* type);
 bool Purchase_ReplayForTest(const PurchaseMsg& m);

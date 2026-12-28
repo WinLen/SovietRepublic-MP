@@ -5,10 +5,12 @@
 #include "safe_mem.h"
 #include "tesmio_plugin.h"
 
+#include <math.h>
 #include <mmsystem.h>
 #include <mmreg.h>
 #include <string.h>
 
+typedef void*   (__fastcall* QuadtreeGetNodeFn)(void* qt, int idx);
 typedef HRESULT (__fastcall* WaveReadMmioFn)(BYTE* waveFile);
 typedef void*   (__fastcall* C3dAllocFn)(size_t bytes);
 typedef void    (__fastcall* RenderBmfVertexBufferFn)(BYTE* mgr, BYTE* font);
@@ -39,6 +41,7 @@ typedef HRESULT (__fastcall* XAudio2StopFn)(void* voice, uint32_t flags, uint32_
 typedef HRESULT (__fastcall* XAudio2FlushFn)(void* voice);
 
 static const BYTE*             g_c3dBase             = nullptr;
+static QuadtreeGetNodeFn       o_quadtreeGetNode     = nullptr;
 static WaveReadMmioFn          o_waveReadMMIO        = nullptr;
 static C3dAllocFn              g_c3dOperatorNew      = nullptr;
 static RenderBmfVertexBufferFn o_renderBmfVertexBuf  = nullptr;
@@ -49,12 +52,14 @@ static SoundPlayFn             o_sound2dPlayReloc    = nullptr;
 
 static void*                   g_unusedSoundTramp[11] = {};
 
-static volatile LONG g_waveClampLogs  = 0;
-static volatile LONG g_waveClampCount = 0;
-static volatile LONG g_bmfSkipLogs    = 0;
-static volatile LONG g_bmfSkipCount   = 0;
-static volatile LONG g_soundSkipLogs  = 0;
-static volatile LONG g_soundSkipCount = 0;
+static volatile LONG g_waveClampLogs         = 0;
+static volatile LONG g_waveClampCount        = 0;
+static volatile LONG g_bmfSkipLogs           = 0;
+static volatile LONG g_bmfSkipCount          = 0;
+static volatile LONG g_soundSkipLogs         = 0;
+static volatile LONG g_soundSkipCount        = 0;
+static volatile LONG g_quadtreeFallbackLogs  = 0;
+static volatile LONG g_quadtreeFallbackCount = 0;
 
 static constexpr LONG kMaxC3dGuardDiagLogs = 16;
 
@@ -652,6 +657,156 @@ void GuardSoundVolume(BYTE* sound,
     }
 }
 
+static constexpr float kMinXAudio2FreqRatio      = 1.0f / 1024.0f;
+static constexpr float kMaxXAudio2FreqRatio      = 1024.0f;
+static constexpr float kMaxSound3dSpeed          = 200.0f;   // well below X3DAudio Mach 1 (343.5 m/s)
+static constexpr float kMinSound3dDistOrScale    = 0.001f;
+static constexpr float kMaxSound3dDistOrScale    = 10000.0f;
+static constexpr double kMinSound3dFrontVecNorm  = 1e-6;
+
+alignas(16) static BYTE g_dummyQuadtreeLeaf[C3D_QUADTREE_DUMMY_LEAF_BYTES] = {};
+alignas(16) static BYTE g_dummyQuadtreeNode[C3D_QUADTREE_NODE_STRIDE] = {};
+
+void* PrepareDummyQuadtreeNode()
+{
+    memset(g_dummyQuadtreeLeaf, 0, sizeof(g_dummyQuadtreeLeaf));
+    memset(g_dummyQuadtreeNode, 0, sizeof(g_dummyQuadtreeNode));
+    void* const leafPtr = g_dummyQuadtreeLeaf;
+    memcpy(g_dummyQuadtreeNode + C3D_QUADTREE_NODE_DATA0_OFF, &leafPtr, sizeof(leafPtr));
+    memcpy(g_dummyQuadtreeNode + C3D_QUADTREE_NODE_LEAF_OFF, &leafPtr, sizeof(leafPtr));
+    g_dummyQuadtreeNode[C3D_QUADTREE_NODE_VIS_OFF] = 0u;
+    return g_dummyQuadtreeNode;
+}
+
+void* GuardQuadtreeGetNode(void* qt, int idx, QuadtreeGetNodeFn targetFn, bool allowDirectCalcIfNoOrig)
+{
+    void* resolvedNode = nullptr;
+    int32_t diagNumNodes = 0;
+    uintptr_t diagNodesAddr = 0;
+
+    if (qt != nullptr && idx >= 0 && IsCanonicalAlignedPtrX64(qt, alignof(void*))) {
+        DiagLog_BeginSafeSeh();
+        __try {
+            const BYTE* qtBytes = static_cast<const BYTE*>(qt);
+            void* const nodesPtr = *reinterpret_cast<void* const*>(qtBytes + C3D_QUADTREE_NODES_PTR_OFF);
+            const int32_t numNodes = *reinterpret_cast<const int32_t*>(qtBytes + C3D_QUADTREE_NUM_NODES_OFF);
+            diagNodesAddr = reinterpret_cast<uintptr_t>(nodesPtr);
+            diagNumNodes = numNodes;
+            if (nodesPtr != nullptr &&
+                IsCanonicalAlignedPtrX64(nodesPtr, alignof(void*)) &&
+                numNodes > 0 && idx < numNodes) {
+                if (targetFn != nullptr) {
+                    resolvedNode = targetFn(qt, idx);
+                } else if (allowDirectCalcIfNoOrig) {
+                    resolvedNode = static_cast<BYTE*>(nodesPtr) +
+                                   static_cast<size_t>(idx) * C3D_QUADTREE_NODE_STRIDE;
+                }
+                if (resolvedNode != nullptr &&
+                    !IsCanonicalAlignedPtrX64(resolvedNode, alignof(uint32_t))) {
+                    resolvedNode = nullptr;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            SafeMem_InvalidatePointerCache();
+            resolvedNode = nullptr;
+        }
+        DiagLog_EndSafeSeh();
+    }
+
+    if (resolvedNode != nullptr) {
+        return resolvedNode;
+    }
+
+    InterlockedIncrement(&g_quadtreeFallbackCount);
+    if (InterlockedIncrement(&g_quadtreeFallbackLogs) <= kMaxC3dGuardDiagLogs) {
+        DiagLog_Printf("C3D_QUAD",
+                       "Fallback dummy quadtree node: qt=%p idx=%d m_nodes=0x%llX m_numNodes=%d",
+                       qt, idx,
+                       static_cast<unsigned long long>(diagNodesAddr),
+                       static_cast<int>(diagNumNodes));
+    }
+    return PrepareDummyQuadtreeNode();
+}
+
+float SanitizeSound2dFreqRatio(float freq)
+{
+    if (!isfinite(freq) || freq <= 0.0f) {
+        return 1.0f;
+    }
+    if (freq < kMinXAudio2FreqRatio) {
+        return kMinXAudio2FreqRatio;
+    }
+    if (freq > kMaxXAudio2FreqRatio) {
+        return kMaxXAudio2FreqRatio;
+    }
+    return freq;
+}
+
+void CopyAndSanitizeVec3(const float* src, float outClean[3])
+{
+    outClean[0] = 0.0f;
+    outClean[1] = 0.0f;
+    outClean[2] = 0.0f;
+    float raw[3] = {};
+    if (!SafeMemcpyPod(raw, src, sizeof(raw))) {
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        outClean[i] = isfinite(raw[i]) ? raw[i] : 0.0f;
+    }
+}
+
+void SanitizeSound3dFrontVec(float ioFront[3])
+{
+    const double fx = static_cast<double>(ioFront[0]);
+    const double fy = static_cast<double>(ioFront[1]);
+    const double fz = static_cast<double>(ioFront[2]);
+    const double norm = sqrt(fx * fx + fy * fy + fz * fz);
+    if (!isfinite(norm) || norm < kMinSound3dFrontVecNorm) {
+        ioFront[0] = 0.0f;
+        ioFront[1] = 0.0f;
+        ioFront[2] = 1.0f;
+    }
+}
+
+void ClampSound3dVelocityMachSafe(float ioVel[3])
+{
+    const double vx = static_cast<double>(ioVel[0]);
+    const double vy = static_cast<double>(ioVel[1]);
+    const double vz = static_cast<double>(ioVel[2]);
+    const double speed = sqrt(vx * vx + vy * vy + vz * vz);
+    if (!isfinite(speed)) {
+        ioVel[0] = 0.0f;
+        ioVel[1] = 0.0f;
+        ioVel[2] = 0.0f;
+        return;
+    }
+    if (speed > static_cast<double>(kMaxSound3dSpeed)) {
+        const double scale = static_cast<double>(kMaxSound3dSpeed) / speed;
+        for (int i = 0; i < 3; ++i) {
+            float c = static_cast<float>(static_cast<double>(ioVel[i]) * scale);
+            if (!isfinite(c)) c = 0.0f;
+            if (c > kMaxSound3dSpeed) c = kMaxSound3dSpeed;
+            if (c < -kMaxSound3dSpeed) c = -kMaxSound3dSpeed;
+            ioVel[i] = c;
+        }
+    }
+}
+
+float SanitizeSound3dDistOrScale(float distOrScale)
+{
+    if (isnan(distOrScale)) {
+        return 1.0f;
+    }
+    if (distOrScale < kMinSound3dDistOrScale) {
+        return kMinSound3dDistOrScale;
+    }
+    if (distOrScale > kMaxSound3dDistOrScale) {
+        return kMaxSound3dDistOrScale;
+    }
+    return distOrScale;
+}
+
 void GuardSound2dSetFreq(BYTE* sound, float freq, SoundSetFloatFn overrideOrig)
 {
     const size_t slot = C3D_XAUDIO2_VTBL_SET_FREQ_OFF;
@@ -662,15 +817,16 @@ void GuardSound2dSetFreq(BYTE* sound, float freq, SoundSetFloatFn overrideOrig)
         return;
     }
 
+    const float cleanFreq = SanitizeSound2dFreqRatio(freq);
     bool faulted = false;
     DiagLog_BeginSafeSeh();
     __try {
         if (overrideOrig) {
-            overrideOrig(sound, freq);
+            overrideOrig(sound, cleanFreq);
         } else {
             const auto setFreqFn = reinterpret_cast<XAudio2SetFloatFn>(vv.slotFns[0]);
             if (setFreqFn) {
-                (void)setFreqFn(vv.voice, freq, 0u);
+                (void)setFreqFn(vv.voice, cleanFreq, 0u);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -782,10 +938,22 @@ void GuardSound3dRefresh(BYTE* sound,
         return;
     }
 
+    float cleanV0[3] = {};
+    float cleanV1[3] = {};
+    float cleanV2[3] = {};
+    float cleanV3[3] = {};
+    CopyAndSanitizeVec3(v0, cleanV0);
+    CopyAndSanitizeVec3(v1, cleanV1);
+    CopyAndSanitizeVec3(v2, cleanV2);
+    CopyAndSanitizeVec3(v3, cleanV3);
+    SanitizeSound3dFrontVec(cleanV2);
+    ClampSound3dVelocityMachSafe(cleanV3);
+    const float cleanScale = SanitizeSound3dDistOrScale(distOrScale);
+
     bool faulted = false;
     DiagLog_BeginSafeSeh();
     __try {
-        targetFn(sound, v0, v1, v2, v3, distOrScale);
+        targetFn(sound, cleanV0, cleanV1, cleanV2, cleanV3, cleanScale);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         SafeMem_InvalidatePointerCache();
         faulted = true;
@@ -875,6 +1043,11 @@ void ReleaseRelocatedStubIfFailed(bool hookInstalled, void** ioRelocFn)
 }
 
 } // namespace
+
+static void* __fastcall HookedQuadtreeGetNode(void* qt, int idx)
+{
+    return GuardQuadtreeGetNode(qt, idx, o_quadtreeGetNode, true);
+}
 
 static bool __fastcall HookedSound3dIsPlaying(BYTE* sound)
 {
@@ -1076,12 +1249,36 @@ bool C3dGuards_Install(void)
         static_cast<int>(okS2dIsPlaying) & static_cast<int>(okS2dSetVol) &
         static_cast<int>(okS2dSetFreq));
 
+    bool okQuadtree = false;
+    if (g_exe) {
+        okQuadtree = PatchIat(g_exe, "C3DDLL64.dll",
+                              "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z",
+                              reinterpret_cast<void*>(&HookedQuadtreeGetNode),
+                              reinterpret_cast<void**>(&o_quadtreeGetNode),
+                              "c3d C3D_QUADTREE::GetNode");
+    }
+    DiagLog_Printf("C3D_QUAD", "Quadtree GetNode IAT guard (0x%X): ok=%d orig=%p",
+                   static_cast<unsigned>(IMPORT_QUADTREE_GET_NODE_RVA),
+                   static_cast<int>(okQuadtree),
+                   reinterpret_cast<void*>(o_quadtreeGetNode));
+
     Logf("republicmp  C3D_GUARDS: WaveFile::ReadMMIO=%d RenderBMF_VertexBuffer=%d Sound3D=%d Sound2D=%d (C3DDLL64=%p)",
          static_cast<int>(okWave), static_cast<int>(okBmf),
          static_cast<int>(okSound3d), static_cast<int>(okSound2d), c3dBase);
     return static_cast<bool>(
         static_cast<int>(okWave) & static_cast<int>(okBmf) &
         static_cast<int>(okSound3d) & static_cast<int>(okSound2d));
+}
+
+void* C3dGuards_InvokeQuadtreeGetNodeForTest(
+    void* qt,
+    int idx,
+    void* (__fastcall* mockOrig)(void*, int))
+{
+    if (mockOrig != nullptr) {
+        return GuardQuadtreeGetNode(qt, idx, mockOrig, false);
+    }
+    return GuardQuadtreeGetNode(qt, idx, o_quadtreeGetNode, o_quadtreeGetNode == nullptr);
 }
 
 long C3dGuards_InvokeWaveReadMmioForTest(unsigned char* waveFile,
@@ -1201,6 +1398,11 @@ unsigned long C3dGuards_GetSoundSkipCountForTest(void)
     return static_cast<unsigned long>(InterlockedCompareExchange(&g_soundSkipCount, 0, 0));
 }
 
+unsigned long C3dGuards_GetQuadtreeFallbackCountForTest(void)
+{
+    return static_cast<unsigned long>(InterlockedCompareExchange(&g_quadtreeFallbackCount, 0, 0));
+}
+
 void C3dGuards_ResetCountersForTest(void)
 {
     InterlockedExchange(&g_waveClampLogs, 0);
@@ -1209,4 +1411,6 @@ void C3dGuards_ResetCountersForTest(void)
     InterlockedExchange(&g_bmfSkipCount, 0);
     InterlockedExchange(&g_soundSkipLogs, 0);
     InterlockedExchange(&g_soundSkipCount, 0);
+    InterlockedExchange(&g_quadtreeFallbackLogs, 0);
+    InterlockedExchange(&g_quadtreeFallbackCount, 0);
 }

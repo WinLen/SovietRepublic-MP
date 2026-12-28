@@ -67,6 +67,7 @@ unsigned __int64 RouteTools_VehicleSendConstrTool(unsigned __int64 world);
 
 // The command (lockstep/commands).
 bool RouteTools_ApplyCommand(const void* data, size_t size);
+void RouteTools_ClampTrafficHubActivePhase(void* hub);
 bool RouteTools_SubmitSmokeJoinHub(const float nodePos[3]);
 bool RouteTools_SubmitSmokeGoThere(unsigned long long veh, const float targetPos[3]);
 bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned long long dstBldPtr, int mode);

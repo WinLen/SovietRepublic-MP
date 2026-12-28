@@ -1874,12 +1874,108 @@ const char* DiagLog_GetLoaderBaseDir(void)
     return (g_origHost && g_origHost->baseDir) ? g_origHost->baseDir : "";
 }
 
+static bool TryStatNonEmptyFileTimeU64(const char* fullPath, uint64_t* outWriteTime)
+{
+    if (outWriteTime) *outWriteTime = 0;
+    if (!fullPath || !fullPath[0]) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (GetFileAttributesExA(fullPath, GetFileExInfoStandard, &fad) == FALSE ||
+        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0)) {
+        return false;
+    }
+    if (outWriteTime) {
+        ULARGE_INTEGER uli = {};
+        uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+        uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        *outWriteTime = static_cast<uint64_t>(uli.QuadPart);
+    }
+    return true;
+}
+
+static bool HasAnyCleanMarkerWithoutCrashMarkers(const char* text,
+                                                 const char* const* crashMarkers,
+                                                 size_t crashCount,
+                                                 const char* const* cleanMarkers,
+                                                 size_t cleanCount)
+{
+    if (!text || !text[0]) return false;
+    for (size_t i = 0; i < crashCount; ++i) {
+        if (crashMarkers[i] && strstr(text, crashMarkers[i]) != nullptr) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < cleanCount; ++i) {
+        if (cleanMarkers[i] && strstr(text, cleanMarkers[i]) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsLoaderPrevSupersededByNewerCleanRun(const char* gameDir,
+                                                  const char* loaderPrevPath,
+                                                  bool isGameDirFallback)
+{
+    static const char* const kLoaderCrashMarkers[2] = { "=== CRASH:", "FAULT " };
+    static const char* const kLoaderCleanMarkers[2] = { "--- shutdown:", "Plugin_Shutdown complete" };
+    static const char* const kDiagCrashMarkers[1] = { "[CRASH  ]" };
+    static const char* const kDiagCleanMarkers[3] = {
+        "=== RepublicMP Diagnostics Shutting Down ===",
+        "Plugin_Shutdown complete",
+        "Session ended cleanly"
+    };
+
+    uint64_t loaderPrevFt = 0;
+    if (!TryStatNonEmptyFileTimeU64(loaderPrevPath, &loaderPrevFt)) {
+        return false;
+    }
+
+    char gameLoaderPath[MAX_PATH] = {};
+    _snprintf_s(gameLoaderPath, sizeof(gameLoaderPath), _TRUNCATE, "%s\\tesmioloader.log", gameDir);
+    uint64_t gameLoaderFt = 0;
+    if (TryStatNonEmptyFileTimeU64(gameLoaderPath, &gameLoaderFt) && gameLoaderFt > loaderPrevFt) {
+        std::vector<unsigned char> gameLoaderTail;
+        DiagLog_ReadFileTail(gameLoaderPath, 64 * 1024, gameLoaderTail);
+        if (!gameLoaderTail.empty()) {
+            gameLoaderTail.push_back(0);
+            if (HasAnyCleanMarkerWithoutCrashMarkers(
+                    reinterpret_cast<const char*>(gameLoaderTail.data()),
+                    kLoaderCrashMarkers, 2u, kLoaderCleanMarkers, 2u)) {
+                return true;
+            }
+        }
+    }
+
+    if (!isGameDirFallback) {
+        return false;
+    }
+
+    char diagPrevPath[MAX_PATH] = {};
+    _snprintf_s(diagPrevPath, sizeof(diagPrevPath), _TRUNCATE, "%s\\RepublicMP_Diagnostics.prev.log", gameDir);
+    uint64_t diagPrevFt = 0;
+    if (TryStatNonEmptyFileTimeU64(diagPrevPath, &diagPrevFt) && diagPrevFt > loaderPrevFt) {
+        std::vector<unsigned char> diagTail;
+        DiagLog_ReadFileTail(diagPrevPath, 128 * 1024, diagTail);
+        if (!diagTail.empty()) {
+            diagTail.push_back(0);
+            if (HasAnyCleanMarkerWithoutCrashMarkers(
+                    reinterpret_cast<const char*>(diagTail.data()),
+                    kDiagCrashMarkers, 1u, kDiagCleanMarkers, 3u)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char* baseDir)
 {
     if (!gameDir || !gameDir[0]) return 0;
 
     unsigned int flags = 0;
     bool loaderPrevCleanShutdown = false;
+    const bool hasDistinctBaseDir = (baseDir && baseDir[0] && _stricmp(baseDir, gameDir) != 0);
     const char* loaderDirs[2] = { (baseDir && baseDir[0]) ? baseDir : nullptr, gameDir };
     for (int i = 0; i < 2; ++i) {
         if (!loaderDirs[i]) continue;
@@ -1891,9 +1987,12 @@ unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char*
         if (loaderTail.empty()) continue;
         loaderTail.push_back(0);
         const char* loaderText = reinterpret_cast<const char*>(loaderTail.data());
+        const bool isGameDirFallback = (i == 1 && hasDistinctBaseDir);
         if (strstr(loaderText, "=== CRASH:") != nullptr ||
             strstr(loaderText, "FAULT ") != nullptr) {
-            flags |= DIAG_PREV_CRASH_LOADER_PREV;
+            if (!IsLoaderPrevSupersededByNewerCleanRun(gameDir, loaderLogPath, isGameDirFallback)) {
+                flags |= DIAG_PREV_CRASH_LOADER_PREV;
+            }
         } else if (strstr(loaderText, "--- shutdown:") != nullptr) {
             loaderPrevCleanShutdown = true;
         }

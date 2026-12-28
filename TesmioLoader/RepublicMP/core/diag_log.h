@@ -80,10 +80,11 @@ bool DiagLog_IsSafeRemoteLogFileName(const char* name);
 bool DiagLog_HasPrevCrashOrDesyncLog(void);
 bool DiagLog_ConsumeFreshPrevCrashForPeer(const char* gameDir, const char* baseDir);
 bool DiagLog_DetectPrevCrashOrDesync(void);
-constexpr unsigned int DIAG_PREV_CRASH_LAST_FILE   = 1u << 0;
-constexpr unsigned int DIAG_PREV_CRASH_DIAG_PREV   = 1u << 1;
-constexpr unsigned int DIAG_PREV_CRASH_LOADER_PREV = 1u << 2;
-constexpr unsigned int DIAG_PREV_DESYNC_DIAG_PREV  = 1u << 3;
+constexpr unsigned int DIAG_PREV_CRASH_LAST_FILE          = 1u << 0;
+constexpr unsigned int DIAG_PREV_CRASH_DIAG_PREV          = 1u << 1;
+constexpr unsigned int DIAG_PREV_CRASH_LOADER_PREV        = 1u << 2;
+constexpr unsigned int DIAG_PREV_CRASH_SOURCE_LOADER_PREV = DIAG_PREV_CRASH_LOADER_PREV;
+constexpr unsigned int DIAG_PREV_DESYNC_DIAG_PREV         = 1u << 3;
 constexpr unsigned int DIAG_PREV_CRASH_ONLY_MASK   =
     DIAG_PREV_CRASH_LAST_FILE | DIAG_PREV_CRASH_DIAG_PREV | DIAG_PREV_CRASH_LOADER_PREV;
 unsigned int DiagLog_DetectPrevCrashFlagsForDir(const char* gameDir, const char* baseDir);
