@@ -11670,3 +11670,545 @@ bool Test_V1833_ShutdownPresentAndVehBypass()
     std::filesystem::remove_all(root, ec);
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Test V1839: Player Bugs #1-#3 & Telemetry Crash Guards (P1..P5)
+// ---------------------------------------------------------------------------
+
+static bool WriteBinaryFileBytes(const std::filesystem::path& path, const void* data, size_t size)
+{
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.string().c_str(), "wb") != 0 || !f) return false;
+    const bool ok = (size == 0u) || (fwrite(data, 1u, size, f) == size);
+    fclose(f);
+    return ok;
+}
+
+static bool BackdateFileWriteTimeSeconds(const std::filesystem::path& path, uint64_t secondsAgo)
+{
+    HANDLE h = CreateFileA(path.string().c_str(), FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILETIME ft = {};
+    const bool got = (GetFileTime(h, nullptr, nullptr, &ft) != FALSE);
+    bool setOk = false;
+    if (got) {
+        ULARGE_INTEGER uli = {};
+        uli.LowPart = ft.dwLowDateTime;
+        uli.HighPart = ft.dwHighDateTime;
+        const uint64_t delta = secondsAgo * 10000000ULL;
+        uli.QuadPart = (uli.QuadPart > delta) ? (uli.QuadPart - delta) : 1ULL;
+        ft.dwLowDateTime = uli.LowPart;
+        ft.dwHighDateTime = uli.HighPart;
+        setOk = (SetFileTime(h, nullptr, nullptr, &ft) != FALSE);
+    }
+    CloseHandle(h);
+    return setOk;
+}
+
+static bool SubTest_V1839_Bug1_CoveredMckJointBboxAndCurrency()
+{
+    ResetMockWorldMemory();
+
+    // 1. Purchase_FormatWindowCurrency: kind 1 = USD/dollars, kind 2 = RUB/rubles
+    double amt = 0.0;
+    TEST_CHECK(strcmp(Purchase_FormatWindowCurrency(1u, 5000.0, 1234.5, &amt), "USD") == 0);
+    TEST_CHECK_NEAR(amt, 1234.5, 1e-6);
+    TEST_CHECK(strcmp(Purchase_FormatWindowCurrency(2u, 9876.25, 400.0, &amt), "RUB") == 0);
+    TEST_CHECK_NEAR(amt, 9876.25, 1e-6);
+
+    // 2. Synthetic 48B clean & 49B CRLF-corrupted bbox.bin decoding
+    //    Craft float[12] where joint bbox minZ = -6.2551308f, maxZ = +6.2551308f, and inject
+    //    a 0x0A byte in raw48 then insert a spurious 0x0D right before it to simulate CRLF corruption.
+    float rawFloats[12] = {
+        -1.2f, 0.0f, -4.0f, 1.2f, 3.0f, 4.0f,
+        -1.276f, -0.022f, -6.2551308f, 1.276f, 4.030f, 6.2551308f
+    };
+    BYTE clean48[48] = {};
+    memcpy(clean48, rawFloats, sizeof(clean48));
+    // Pick a byte inside float[0] (main bbox, not joint bbox) to hold 0x0A so injecting 0x0D before it shifts bytes 4..47
+    clean48[2] = 0x0Au;
+    BYTE crlf49[49] = {};
+    crlf49[0] = clean48[0];
+    crlf49[1] = clean48[1];
+    crlf49[2] = 0x0Du;
+    memcpy(crlf49 + 3, clean48 + 2, 46u);
+
+    float len = 0.0f, frontZ = 0.0f, backZ = 0.0f;
+    TEST_CHECK(Purchase_TryRepairJointBboxBuffer(clean48, sizeof(clean48), 2.76f, &len, &frontZ, &backZ));
+    TEST_CHECK_NEAR(len, 12.5103f, 1e-3f);
+    TEST_CHECK_NEAR(frontZ, 9.0151f, 1e-3f);
+    TEST_CHECK_NEAR(backZ, 6.2551f, 1e-3f);
+
+    len = frontZ = backZ = 0.0f;
+    TEST_CHECK(Purchase_TryRepairJointBboxBuffer(crlf49, sizeof(crlf49), 2.76f, &len, &frontZ, &backZ));
+    TEST_CHECK_NEAR(len, 12.5103f, 1e-3f);
+    TEST_CHECK_NEAR(frontZ, 9.0151f, 1e-3f);
+    TEST_CHECK_NEAR(backZ, 6.2551f, 1e-3f);
+
+    // Reject wrong sizes and null pointers
+    TEST_CHECK(!Purchase_TryRepairJointBboxBuffer(crlf49, 47u, 2.76f, &len, &frontZ, &backZ));
+    TEST_CHECK(!Purchase_TryRepairJointBboxBuffer(crlf49, 50u, 2.76f, &len, &frontZ, &backZ));
+    TEST_CHECK(!Purchase_TryRepairJointBboxBuffer(nullptr, 49u, 2.76f, &len, &frontZ, &backZ));
+
+    // 3. Purchase_SanitizeVehicleTypeJointBboxesForDir against synthetic game dir (idempotent on 2nd call)
+    std::error_code ec;
+    const std::filesystem::path tmpRoot = std::filesystem::path(g_mockBaseDir) / "v39_bug1_game";
+    const std::filesystem::path vehDir = tmpRoot / "media_soviet" / "vehicles" / "covered_mck";
+    std::filesystem::create_directories(vehDir, ec);
+    TEST_CHECK(WriteBinaryFileBytes(vehDir / "bbox.bin", crlf49, sizeof(crlf49)));
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> vtypes(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+    BYTE* vt = vtypes.data();
+    strcpy_s(reinterpret_cast<char*>(vt + VEH_TYPE_PATH_OFFSET), 64, "vehicles/covered_mck");
+    strcpy_s(reinterpret_cast<char*>(vt + VEH_TYPE_JOINT_MESH_PATH_OFFSET), 64, "vehicles/covered_mck/joint.nmf");
+    *reinterpret_cast<float*>(vt + VEH_TYPE_JOINT_OFFSET_Z_OFFSET) = 2.76f;
+    *reinterpret_cast<float*>(vt + VEH_TYPE_JOINT_LENGTH_OFFSET) = -3.4e38f;
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET) = vtypes.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_VEHICLE_TYPES_OFFSET + 8u) = vtypes.data() + vtypes.size();
+
+    TEST_CHECK(Purchase_SanitizeVehicleTypeJointBboxesForDir(g_mockExeBuffer, tmpRoot.string().c_str()) == 1);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vt + VEH_TYPE_JOINT_LENGTH_OFFSET), 12.5103f, 1e-3f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vt + VEH_TYPE_JOINT_FRONT_Z_OFFSET), 9.0151f, 1e-3f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vt + VEH_TYPE_JOINT_BACK_Z_OFFSET), 6.2551f, 1e-3f);
+    // Idempotent second call repairs 0 entries
+    TEST_CHECK(Purchase_SanitizeVehicleTypeJointBboxesForDir(g_mockExeBuffer, tmpRoot.string().c_str()) == 0);
+
+    // 4. Real game file verification when Steam install is present
+    const std::filesystem::path steamGameDir = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SovietRepublic";
+    const std::filesystem::path realBbox = steamGameDir / "media_soviet" / "vehicles" / "covered_mck" / "bbox.bin";
+    if (std::filesystem::exists(realBbox, ec)) {
+        FILE* rf = nullptr;
+        TEST_CHECK(fopen_s(&rf, realBbox.string().c_str(), "rb") == 0 && rf != nullptr);
+        BYTE realBytes[64] = {};
+        const size_t nRead = fread(realBytes, 1u, sizeof(realBytes), rf);
+        fclose(rf);
+        TEST_CHECK(nRead == 49u);
+
+        float rLen = 0.0f, rFront = 0.0f, rBack = 0.0f;
+        TEST_CHECK(Purchase_TryRepairJointBboxBuffer(realBytes, nRead, 2.76f, &rLen, &rFront, &rBack));
+        TEST_CHECK_NEAR(rLen, 12.5103f, 1e-3f);
+        TEST_CHECK_NEAR(rFront, 9.0151f, 1e-3f);
+        TEST_CHECK_NEAR(rBack, 6.2551f, 1e-3f);
+
+        *reinterpret_cast<float*>(vt + VEH_TYPE_JOINT_LENGTH_OFFSET) = 0.0f;
+        *reinterpret_cast<float*>(vt + VEH_TYPE_JOINT_FRONT_Z_OFFSET) = 0.0f;
+        *reinterpret_cast<float*>(vt + VEH_TYPE_JOINT_BACK_Z_OFFSET) = 0.0f;
+        TEST_CHECK(Purchase_SanitizeVehicleTypeJointBboxesForDir(g_mockExeBuffer, steamGameDir.string().c_str()) == 1);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vt + VEH_TYPE_JOINT_LENGTH_OFFSET), 12.5103f, 1e-3f);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vt + VEH_TYPE_JOINT_FRONT_Z_OFFSET), 9.0151f, 1e-3f);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(vt + VEH_TYPE_JOINT_BACK_Z_OFFSET), 6.2551f, 1e-3f);
+    }
+
+    std::filesystem::remove_all(tmpRoot, ec);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1839_Bug2_EarlyStartYearPreMadeVsSave()
+{
+    ResetMockWorldMemory();
+    std::error_code ec;
+    const std::filesystem::path preMadeDir = std::filesystem::path(g_mockBaseDir) / "v39_premade";
+    const std::filesystem::path savedDir   = std::filesystem::path(g_mockBaseDir) / "v39_saved";
+    std::filesystem::create_directories(preMadeDir, ec);
+    std::filesystem::create_directories(savedDir, ec);
+    const BYTE dummyHdr[16] = { 1, 2, 3, 4 };
+    TEST_CHECK(WriteBinaryFileBytes(preMadeDir / "headerE.bin", dummyHdr, sizeof(dummyHdr)));
+    TEST_CHECK(WriteBinaryFileBytes(savedDir / "headerE.bin", dummyHdr, sizeof(dummyHdr)));
+    TEST_CHECK(WriteBinaryFileBytes(savedDir / "header.bin", dummyHdr, sizeof(dummyHdr)));
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    int32_t* modePtr = reinterpret_cast<int32_t*>(world + 0xD98u);
+    char* saveNameField = reinterpret_cast<char*>(world + SAVE_NAME_FIELD_OFFSET);
+
+    const std::string preMadeStr = preMadeDir.string();
+    const std::string savedStr = savedDir.string();
+    TEST_CHECK(preMadeStr.size() < 120u && savedStr.size() < 120u);
+
+    // 1. Pre-made New Game map (headerE.bin ONLY, no header.bin): preserve 3..6 & 1955!
+    g_mockExeBuffer[TERRAIN_FLAG_DAT_RVA] = 0u;
+    strcpy_s(saveNameField, 128, preMadeStr.c_str());
+    TEST_CHECK(!ModSync_IsLoadingExistingSavedGame(g_mockExeBuffer));
+    for (int32_t earlyMode : { 3, 4, 5, 6, 1955 }) {
+        *modePtr = earlyMode;
+        TEST_CHECK(!ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+        TEST_CHECK(*modePtr == earlyMode);
+    }
+
+    // 2. Existing saved game (header.bin present): sanitize 3..6 & 1955 -> 1!
+    strcpy_s(saveNameField, 128, savedStr.c_str());
+    TEST_CHECK(ModSync_IsLoadingExistingSavedGame(g_mockExeBuffer));
+    for (int32_t earlyMode : { 3, 4, 5, 6, 1955 }) {
+        *modePtr = earlyMode;
+        TEST_CHECK(ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+        TEST_CHECK(*modePtr == 1);
+        TEST_CHECK(!ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+    }
+
+    // 3. Procedural New Game (TERRAIN_FLAG_DAT_RVA != 0): always preserve even if stale folder name has header.bin
+    g_mockExeBuffer[TERRAIN_FLAG_DAT_RVA] = 1u;
+    *modePtr = 6;
+    TEST_CHECK(!ModSync_IsLoadingExistingSavedGame(g_mockExeBuffer));
+    TEST_CHECK(!ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+    TEST_CHECK(*modePtr == 6);
+
+    // 4. Legacy empty-folder mock behavior on g_mockExeBuffer (!IsRealProcessExeImage): returns true
+    g_mockExeBuffer[TERRAIN_FLAG_DAT_RVA] = 0u;
+    saveNameField[0] = '\0';
+    *reinterpret_cast<char*>(g_mockExeBuffer + SAVE_NAME_DAT_RVA) = '\0';
+    TEST_CHECK(ModSync_IsLoadingExistingSavedGame(g_mockExeBuffer));
+    *modePtr = 4;
+    TEST_CHECK(ModSync_SanitizeEarlyStartYearOnSaveLoad(g_mockExeBuffer));
+    TEST_CHECK(*modePtr == 1);
+
+    std::filesystem::remove_all(preMadeDir, ec);
+    std::filesystem::remove_all(savedDir, ec);
+    ResetMockWorldMemory();
+    return true;
+}
+
+static struct V1839QueryFastPathSpy {
+    int calls;
+    __int64 lastA10;
+    ptrdiff_t lastShortlistCount;
+} g_v1839QuerySpy = {};
+
+static bool MockV1839_QueryOrig(__int64 network, __int64, float, float,
+                                __int64, __int64, __int64, __int64, __int64, __int64 a10,
+                                __int64, __int64, __int64, __int64, __int64, __int64,
+                                __int64, __int64, __int64, __int64)
+{
+    ++g_v1839QuerySpy.calls;
+    g_v1839QuerySpy.lastA10 = a10;
+    const __int64* sb = *reinterpret_cast<const __int64* const*>(network + NET_SHORTLIST_BEGIN_OFFSET);
+    const __int64* se = *reinterpret_cast<const __int64* const*>(network + NET_SHORTLIST_END_OFFSET);
+    g_v1839QuerySpy.lastShortlistCount = (sb && se && se >= sb) ? (se - sb) : -1;
+    return true;
+}
+
+static void MockV1839_ShortlistOrig(__int64, float*, float*, float) {}
+
+static bool SubTest_V1839_Bug3_PlacementShortlistFastPath()
+{
+    ResetMockWorldMemory();
+    PlacementCollision_Bind(&g_mockHost);
+    PlacementCollision_ResetShortlistFastPathStatsForTest();
+
+    std::vector<BYTE> segBuf(0x340u, 0u);
+    *reinterpret_cast<float*>(segBuf.data() + 0x308u) = 100.0f; // minX
+    *reinterpret_cast<float*>(segBuf.data() + 0x310u) = 100.0f; // minZ
+    *reinterpret_cast<float*>(segBuf.data() + 0x314u) = 120.0f; // maxX
+    *reinterpret_cast<float*>(segBuf.data() + 0x31Cu) = 120.0f; // maxZ
+
+    __int64 wholeSegs[1] = { reinterpret_cast<__int64>(segBuf.data()) };
+    __int64 shortlistPool[4] = {};
+    std::vector<BYTE> netBuf(0xC00u, 0u);
+    const __int64 net = reinterpret_cast<__int64>(netBuf.data());
+    *reinterpret_cast<__int64**>(netBuf.data() + 0x2B0u) = wholeSegs;
+    *reinterpret_cast<__int64**>(netBuf.data() + 0x2B8u) = wholeSegs + 1;
+    *reinterpret_cast<__int64**>(netBuf.data() + NET_SHORTLIST_BEGIN_OFFSET) = shortlistPool;
+    *reinterpret_cast<__int64**>(netBuf.data() + NET_SHORTLIST_END_OFFSET)   = shortlistPool;
+    *reinterpret_cast<__int64**>(netBuf.data() + NET_SHORTLIST_END_OFFSET + 8u) = shortlistPool + 4;
+
+    PlacementCollision_BeginScope(true);
+
+    // 1. O(1) empty shortlist skip (sb == se): query returns false without invoking orig
+    float farMin[3] = { 500.0f, 0.0f, 500.0f };
+    float farMax[3] = { 520.0f, 0.0f, 520.0f };
+    TEST_CHECK(PlacementCollision_TestBuildShortlistWholeNetwork(net, farMin, farMax, 10.0f, &MockV1839_ShortlistOrig));
+    g_v1839QuerySpy = {};
+    TEST_CHECK(!PlacementCollision_TestQueryFastPath(net, 1, &MockV1839_QueryOrig));
+    TEST_CHECK(g_v1839QuerySpy.calls == 0);
+
+    // 2. O(k) shortlist reuse (se > sb): orig runs with a10 == 1 and shortlist preserved (not wiped!)
+    float hitMin[3] = { 95.0f, 0.0f, 95.0f };
+    float hitMax[3] = { 125.0f, 0.0f, 125.0f };
+    TEST_CHECK(PlacementCollision_TestBuildShortlistWholeNetwork(net, hitMin, hitMax, 10.0f, &MockV1839_ShortlistOrig));
+    g_v1839QuerySpy = {};
+    TEST_CHECK(PlacementCollision_TestQueryFastPath(net, 1, &MockV1839_QueryOrig));
+    TEST_CHECK(g_v1839QuerySpy.calls == 1);
+    TEST_CHECK(g_v1839QuerySpy.lastA10 == 1);
+    TEST_CHECK(g_v1839QuerySpy.lastShortlistCount == 1);
+
+    // 3. Unstamped fallback after EndScope: wipes shortlist during call, passes a10 == 0, restores shortlist after
+    PlacementCollision_EndScope(true);
+    g_v1839QuerySpy = {};
+    TEST_CHECK(PlacementCollision_TestQueryFastPath(net, 1, &MockV1839_QueryOrig));
+    TEST_CHECK(g_v1839QuerySpy.calls == 1);
+    TEST_CHECK(g_v1839QuerySpy.lastA10 == 0);
+    TEST_CHECK(g_v1839QuerySpy.lastShortlistCount == 0);
+    const __int64* postSb = *reinterpret_cast<const __int64* const*>(netBuf.data() + NET_SHORTLIST_BEGIN_OFFSET);
+    const __int64* postSe = *reinterpret_cast<const __int64* const*>(netBuf.data() + NET_SHORTLIST_END_OFFSET);
+    TEST_CHECK(postSe - postSb == 1);
+
+    unsigned long long emptySkips = 0, hits = 0, fallbacks = 0;
+    PlacementCollision_GetShortlistFastPathStatsForTest(&emptySkips, &hits, &fallbacks);
+    TEST_CHECK(emptySkips == 1ULL && hits == 1ULL && fallbacks == 1ULL);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1839_CrashP2_TrafficHubPhaseClamp()
+{
+    // Null safe
+    RouteTools_ClampTrafficHubActivePhase(nullptr);
+
+    alignas(16) BYTE hub[0x120] = {};
+    alignas(16) BYTE phaseStorage[3u * TRAFFIC_HUB_PHASE_STRIDE] = {};
+    *reinterpret_cast<uintptr_t*>(hub + TRAFFIC_HUB_PHASES_BEGIN_OFF) = reinterpret_cast<uintptr_t>(phaseStorage);
+    *reinterpret_cast<uintptr_t*>(hub + TRAFFIC_HUB_PHASES_END_OFF) =
+        reinterpret_cast<uintptr_t>(phaseStorage + sizeof(phaseStorage));
+
+    // In-range phase index preserved
+    *reinterpret_cast<int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = 2;
+    *reinterpret_cast<float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF) = 7.5f;
+    RouteTools_ClampTrafficHubActivePhase(hub);
+    TEST_CHECK(*reinterpret_cast<const int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) == 2);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF), 7.5f, 1e-6f);
+
+    // Out-of-range (>= phaseCount and < 0) clamped to 0, timer reset to 0.0f
+    for (int32_t badIdx : { -1, 3, 42 }) {
+        *reinterpret_cast<int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = badIdx;
+        *reinterpret_cast<float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF) = 12.25f;
+        RouteTools_ClampTrafficHubActivePhase(hub);
+        TEST_CHECK(*reinterpret_cast<const int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) == 0);
+        TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF), 0.0f, 1e-6f);
+    }
+
+    // Empty phase vector safe
+    *reinterpret_cast<uintptr_t*>(hub + TRAFFIC_HUB_PHASES_END_OFF) = reinterpret_cast<uintptr_t>(phaseStorage);
+    *reinterpret_cast<int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = 1;
+    *reinterpret_cast<float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF) = 3.0f;
+    RouteTools_ClampTrafficHubActivePhase(hub);
+    TEST_CHECK(*reinterpret_cast<const int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) == 0);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF), 0.0f, 1e-6f);
+    return true;
+}
+
+static bool SubTest_V1839_CrashP3_LoaderPrevStaleAndAttribution()
+{
+    std::error_code ec;
+    const std::filesystem::path root      = std::filesystem::path(g_mockBaseDir) / "v39_p3_loader";
+    const std::filesystem::path gameDir   = root / "game";
+    const std::filesystem::path loaderDir = root / "loader";
+    std::filesystem::create_directories(gameDir, ec);
+    std::filesystem::create_directories(loaderDir, ec);
+
+    const std::filesystem::path loaderPrev = gameDir / "tesmioloader.prev.log";
+    const std::filesystem::path diagPrev   = gameDir / "RepublicMP_Diagnostics.prev.log";
+    const std::filesystem::path loaderCur  = gameDir / "tesmioloader.log";
+
+    const char* crashLoaderText = "[2026-01-01 10:00:00] === CRASH: EXCEPTION_ACCESS_VIOLATION at SOVIET64.exe+0x123456 ===\n";
+    TEST_CHECK(WriteBinaryFileBytes(loaderPrev, crashLoaderText, strlen(crashLoaderText)));
+    TEST_CHECK(BackdateFileWriteTimeSeconds(loaderPrev, 180ULL));
+
+    // 1. Newer clean RepublicMP_Diagnostics.prev.log suppresses stale <GameDir> fallback tesmioloader.prev.log
+    const char* cleanDiagText = "=== RepublicMP Diagnostics Starting ===\n=== RepublicMP Diagnostics Shutting Down ===\n";
+    TEST_CHECK(WriteBinaryFileBytes(diagPrev, cleanDiagText, strlen(cleanDiagText)));
+    TEST_CHECK(DiagLog_DetectPrevCrashFlagsForDir(gameDir.string().c_str(), loaderDir.string().c_str()) == 0u);
+    std::filesystem::remove(diagPrev, ec);
+
+    // 2. Newer clean tesmioloader.log suppresses stale tesmioloader.prev.log even when baseDir == gameDir
+    const char* cleanLoaderText = "--- startup ---\n--- shutdown: clean ---\n";
+    TEST_CHECK(WriteBinaryFileBytes(loaderCur, cleanLoaderText, strlen(cleanLoaderText)));
+    TEST_CHECK(DiagLog_DetectPrevCrashFlagsForDir(gameDir.string().c_str(), gameDir.string().c_str()) == 0u);
+    std::filesystem::remove(loaderCur, ec);
+
+    // 3. Without newer clean log, LOADER_PREV is detected, and meta MUST NOT stamp running REPUBLICMP_VERSION / dll_crc
+    const unsigned int flags = DiagLog_DetectPrevCrashFlagsForDir(gameDir.string().c_str(), gameDir.string().c_str());
+    TEST_CHECK(flags == DIAG_PREV_CRASH_SOURCE_LOADER_PREV);
+
+    CrashUploadMeta meta = {};
+    strncpy_s(meta.version, REPUBLICMP_VERSION, _TRUNCATE);
+    meta.dllCrc = 0xDEADBEEFu;
+    CrashUpload_PopulatePrevCrashMetaForDir(gameDir.string().c_str(), gameDir.string().c_str(), flags, meta);
+    TEST_CHECK(strcmp(meta.version, REPUBLICMP_VERSION) != 0);
+    TEST_CHECK(strcmp(meta.version, "unknown_prev_loader") == 0);
+    TEST_CHECK(meta.dllCrc == 0u);
+
+    std::filesystem::remove_all(root, ec);
+    return true;
+}
+
+static void* __fastcall MockV1839_QuadtreeNullOrig(void*, int)
+{
+    return nullptr;
+}
+
+static alignas(16) BYTE g_v1839ValidQuadNode[C3D_QUADTREE_NODE_STRIDE] = {};
+
+static void* __fastcall MockV1839_QuadtreeValidOrig(void*, int)
+{
+    return g_v1839ValidQuadNode;
+}
+
+static bool SubTest_V1839_CrashP4_QuadtreeGetNodeDummyLeaf()
+{
+    C3dGuards_ResetCountersForTest();
+
+    auto verifyDummyNode = [](void* node) -> bool {
+        if (!node) return false;
+        const BYTE* nb = static_cast<const BYTE*>(node);
+        const BYTE* leafA = *reinterpret_cast<const BYTE* const*>(nb + 0x08u);
+        const BYTE* leafB = *reinterpret_cast<const BYTE* const*>(nb + 0x18u);
+        if (!leafA || !leafB) return false;
+        return leafA[0x25u] == 0u && leafB[0x25u] == 0u;
+    };
+
+    // 1. Null qt -> dummy node + valid leaf (+0x25 == 0)
+    TEST_CHECK(verifyDummyNode(C3dGuards_InvokeQuadtreeGetNodeForTest(nullptr, 0, &MockV1839_QuadtreeValidOrig)));
+    TEST_CHECK(C3dGuards_GetQuadtreeFallbackCountForTest() == 1UL);
+
+    // 2. Null m_nodes (+0x48)
+    alignas(16) BYTE qt[0x80] = {};
+    *reinterpret_cast<int32_t*>(qt + C3D_QUADTREE_NUM_NODES_OFF) = 4;
+    TEST_CHECK(verifyDummyNode(C3dGuards_InvokeQuadtreeGetNodeForTest(qt, 0, &MockV1839_QuadtreeValidOrig)));
+    TEST_CHECK(C3dGuards_GetQuadtreeFallbackCountForTest() == 2UL);
+
+    // 3. Negative idx and OOB idx (>= m_numNodes)
+    alignas(16) BYTE nodesBuf[4u * C3D_QUADTREE_NODE_STRIDE] = {};
+    *reinterpret_cast<void**>(qt + C3D_QUADTREE_NODES_PTR_OFF) = nodesBuf;
+    TEST_CHECK(verifyDummyNode(C3dGuards_InvokeQuadtreeGetNodeForTest(qt, -1, &MockV1839_QuadtreeValidOrig)));
+    TEST_CHECK(verifyDummyNode(C3dGuards_InvokeQuadtreeGetNodeForTest(qt, 4, &MockV1839_QuadtreeValidOrig)));
+    TEST_CHECK(C3dGuards_GetQuadtreeFallbackCountForTest() == 4UL);
+
+    // 4. Orig returning nullptr
+    TEST_CHECK(verifyDummyNode(C3dGuards_InvokeQuadtreeGetNodeForTest(qt, 1, &MockV1839_QuadtreeNullOrig)));
+    TEST_CHECK(C3dGuards_GetQuadtreeFallbackCountForTest() == 5UL);
+
+    // 5. Valid qt, valid idx, valid orig -> returns exact real node without incrementing fallback count
+    void* realNode = C3dGuards_InvokeQuadtreeGetNodeForTest(qt, 1, &MockV1839_QuadtreeValidOrig);
+    TEST_CHECK(realNode == g_v1839ValidQuadNode);
+    TEST_CHECK(C3dGuards_GetQuadtreeFallbackCountForTest() == 5UL);
+    return true;
+}
+
+static struct V1839AudioSanitizeSpy {
+    int freqCalls;
+    float lastFreq;
+    int refreshCalls;
+    float v0[3];
+    float v1[3];
+    float v2[3];
+    float v3[3];
+    float scale;
+} g_v1839AudioSpy = {};
+
+static void __fastcall MockV1839_Sound2dSetFreqOrig(BYTE*, float freq)
+{
+    ++g_v1839AudioSpy.freqCalls;
+    g_v1839AudioSpy.lastFreq = freq;
+}
+
+static void __fastcall MockV1839_Sound3dRefreshOrig(BYTE*, const float* v0, const float* v1,
+                                                    const float* v2, const float* v3, float scale)
+{
+    ++g_v1839AudioSpy.refreshCalls;
+    memcpy(g_v1839AudioSpy.v0, v0, 12u);
+    memcpy(g_v1839AudioSpy.v1, v1, 12u);
+    memcpy(g_v1839AudioSpy.v2, v2, 12u);
+    memcpy(g_v1839AudioSpy.v3, v3, 12u);
+    g_v1839AudioSpy.scale = scale;
+}
+
+static bool SubTest_V1839_CrashP5_AudioFreqAndDopplerSanitize()
+{
+    C3dGuards_ResetCountersForTest();
+    alignas(16) BYTE vtable[0x100] = {};
+    const uintptr_t validFnAddr = reinterpret_cast<uintptr_t>(&MockV1839_Sound2dSetFreqOrig);
+    memcpy(vtable + C3D_XAUDIO2_VTBL_SET_FREQ_OFF, &validFnAddr, sizeof(validFnAddr));
+    memcpy(vtable + C3D_XAUDIO2_VTBL_SET_FILTER_OFF, &validFnAddr, sizeof(validFnAddr));
+    memcpy(vtable + C3D_XAUDIO2_VTBL_SET_MATRIX_OFF, &validFnAddr, sizeof(validFnAddr));
+    alignas(16) uintptr_t voiceObj[2] = { reinterpret_cast<uintptr_t>(vtable), 0u };
+    alignas(16) BYTE emitterBuf[0x80] = {};
+    alignas(16) BYTE sound2d[0x40] = {};
+    alignas(16) BYTE sound3d[0xD0] = {};
+
+    const uintptr_t voiceAddr = reinterpret_cast<uintptr_t>(voiceObj);
+    const uintptr_t emitterAddr = reinterpret_cast<uintptr_t>(emitterBuf);
+    memcpy(sound2d + C3D_SOUND_VOICE_PTR_OFF, &voiceAddr, sizeof(voiceAddr));
+    sound2d[C3D_SOUND2D_INIT_FLAG_OFF] = 1u;
+
+    memcpy(sound3d + C3D_SOUND_VOICE_PTR_OFF, &voiceAddr, sizeof(voiceAddr));
+    memcpy(sound3d + C3D_SOUND3D_EMITTER_PTR_OFF, &emitterAddr, sizeof(emitterAddr));
+    sound3d[C3D_SOUND3D_INIT_FLAG_OFF] = 1u;
+
+    const float qNan = std::numeric_limits<float>::quiet_NaN();
+    const float pInf = std::numeric_limits<float>::infinity();
+
+    // 1. GuardSound2dSetFreq sanitizes NaN / +Inf / -Inf / <= 0 -> 1.0f, clamps extremes
+    for (float badFreq : { qNan, pInf, -pInf, 0.0f, -5.0f }) {
+        g_v1839AudioSpy = {};
+        C3dGuards_InvokeSound2dSetFreqForTest(sound2d, badFreq, &MockV1839_Sound2dSetFreqOrig);
+        TEST_CHECK(g_v1839AudioSpy.freqCalls == 1);
+        TEST_CHECK_NEAR(g_v1839AudioSpy.lastFreq, 1.0f, 1e-6f);
+    }
+    g_v1839AudioSpy = {};
+    C3dGuards_InvokeSound2dSetFreqForTest(sound2d, 5000.0f, &MockV1839_Sound2dSetFreqOrig);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.lastFreq, 1024.0f, 1e-4f);
+    C3dGuards_InvokeSound2dSetFreqForTest(sound2d, 1e-6f, &MockV1839_Sound2dSetFreqOrig);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.lastFreq, 1.0f / 1024.0f, 1e-6f);
+
+    // 2. GuardSound3dRefresh clamps supersonic |vel| > 200, fixes degenerate front, zeroes NaN vecs, clamps scale
+    const float v0Nan[3] = { qNan, 10.0f, pInf };
+    const float v1Up[3] = { 0.0f, 1.0f, 0.0f };
+    const float v2ZeroFront[3] = { 0.0f, 0.0f, 0.0f };
+    const float v3Supersonic[3] = { 300.0f, 400.0f, 0.0f }; // |v| = 500 > 200
+
+    g_v1839AudioSpy = {};
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, v0Nan, v1Up, v2ZeroFront, v3Supersonic,
+                                          qNan, &MockV1839_Sound3dRefreshOrig);
+    TEST_CHECK(g_v1839AudioSpy.refreshCalls == 1);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v0[0], 0.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v0[1], 10.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v0[2], 0.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[0], 0.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[1], 0.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[2], 1.0f, 1e-6f);
+    const float clampedSpeed = sqrtf(g_v1839AudioSpy.v3[0] * g_v1839AudioSpy.v3[0] +
+                                     g_v1839AudioSpy.v3[1] * g_v1839AudioSpy.v3[1] +
+                                     g_v1839AudioSpy.v3[2] * g_v1839AudioSpy.v3[2]);
+    TEST_CHECK(clampedSpeed <= 200.01f && clampedSpeed >= 199.99f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 1.0f, 1e-6f);
+
+    // Extreme distOrScale bounds clamped to [0.001f, 10000.0f]
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, v1Up, v1Up, v1Up, v1Up, 0.0f, &MockV1839_Sound3dRefreshOrig);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 0.001f, 1e-6f);
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, v1Up, v1Up, v1Up, v1Up, 999999.0f, &MockV1839_Sound3dRefreshOrig);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 10000.0f, 1e-3f);
+    return true;
+}
+
+bool Test_V1839_PlayerBugsAndCrashGuards()
+{
+    bool allOk = true;
+    printf("    [V1839-Bug1: covered_mck 49B CRLF bbox.bin Repair & USD/RUB Window Currency] ...\n");
+    if (!SubTest_V1839_Bug1_CoveredMckJointBboxAndCurrency()) allOk = false;
+
+    printf("    [V1839-Bug2: 1920-1950 Start Year Preservation on Pre-Made Maps vs Saved Games] ...\n");
+    if (!SubTest_V1839_Bug2_EarlyStartYearPreMadeVsSave()) allOk = false;
+
+    printf("    [V1839-Bug3: PlacementCollision O(1) Empty Skip & O(k) Shortlist Fast-Path] ...\n");
+    if (!SubTest_V1839_Bug3_PlacementShortlistFastPath()) allOk = false;
+
+    printf("    [V1839-P1: AdoptSenderRange 0-pt Road Split Normalization & Degenerate Reject] ...\n");
+    if (!SubTest_V1839_CrashP1_AdoptSenderRangeZeroPtSplit()) allOk = false;
+
+    printf("    [V1839-P2: RouteTools_ClampTrafficHubActivePhase Bounds & Empty Vector] ...\n");
+    if (!SubTest_V1839_CrashP2_TrafficHubPhaseClamp()) allOk = false;
+
+    printf("    [V1839-P3: LOADER_PREV Stale Suppression & Version/CRC Non-Attribution] ...\n");
+    if (!SubTest_V1839_CrashP3_LoaderPrevStaleAndAttribution()) allOk = false;
+
+    printf("    [V1839-P4: C3D_QUADTREE::GetNode Dummy Node & Writable Leaf Fallback] ...\n");
+    if (!SubTest_V1839_CrashP4_QuadtreeGetNodeDummyLeaf()) allOk = false;
+
+    printf("    [V1839-P5: XAudio2 SetFreq NaN/Inf & Sound3D Supersonic Doppler Sanitization] ...\n");
+    if (!SubTest_V1839_CrashP5_AudioFreqAndDopplerSanitize()) allOk = false;
+
+    return allOk;
+}

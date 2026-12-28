@@ -2469,11 +2469,11 @@ static bool TestEconStats_CustomsTouristSpawnAndVehicleTouristOwner()
     TEST_CHECK_NEAR(avgRating, 4.0f, 1e-3f);
     TEST_CHECK(spawnCount == 8); // 2 base + 2 marketing + 4 rating = 8 waiting tourists!
 
-    // Verify first tick of H_BldCustomsTouristStep primes BLD_CUSTOMS_TOURISTS_SPAWNED_OFF (+0x1234) and spawns immediately
+    // Verify first tick of H_BldCustomsTouristStep primes +0xFC0 via plugin tracker (without corrupting +0x1234) and spawns immediately
     *(int32_t*)(customsEast.data() + BLD_CUSTOMS_TOURISTS_SPAWNED_OFF) = 0;
     *(float*)(customsEast.data() + BLD_CUSTOMS_TOURIST_TIMER_OFFSET)   = 0.0f;
     TwoStates_BldCustomsTouristStepForTest(world, customsEast.data());
-    TEST_CHECK(*(int32_t*)(customsEast.data() + BLD_CUSTOMS_TOURISTS_SPAWNED_OFF) == 1 + spawnCount);
+    TEST_CHECK(*(int32_t*)(customsEast.data() + BLD_CUSTOMS_TOURISTS_SPAWNED_OFF) == spawnCount);
     TEST_CHECK_NEAR(*(float*)(customsEast.data() + BLD_CUSTOMS_TOURIST_TIMER_OFFSET), 0.0f, 1e-3f);
 
     // Verify ResolveCitizenOwnerFast for a tourist waiting at customsEast or riding a State 2 airplane/bus (cit + 0x60)

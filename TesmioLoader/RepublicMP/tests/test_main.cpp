@@ -350,6 +350,8 @@ int main()
         { "TenPlayerOneStateHub_Wave3 (RPMPANN2, 64SlotP2P, 10PeerStarLockstep, HostOnlySpeed, SinglePeerDesync, TJoinHotJoin)", &Test_TenPlayerOneStateHub },
         { "V1837_AutoConnExitCrashDlcAndSoftSyncFixes (A1/A2/D2 AutoConn+Ctrl+400mScope, C1 SteamShutdown+LastCrash, C2 CityDelete, D1 cwc+LockedDlc, D3..D5)", &Test_V1837_AutoConnExitCrashDlcAndSoftSyncFixes },
         { "TwoStatesVehicleOwnershipAndAutoReplace (PtrMap, Shift/0x41E054, v2Save/LegacyHeal, NoBorderFlip, CreateVeh a7=0, AutoReplaceIso+PfFilter)", &Test_TwoStatesVehicleOwnershipAndAutoReplace },
+        { "V1839_PlayerBugsAndCrashGuards (covered_mck 49B CRLF, 1920-1950 Pre-Made Map, Shortlist Fast-Path, P1..P5 Crash Guards)", &Test_V1839_PlayerBugsAndCrashGuards },
+        { "V1839_DesyncFixesAndSoftSync (D1a/D1b/E01 Cit+Customs+Lobby, D3/A3/D4 Place+Demol+Ped, A1/D2a-c/D5 Research+Bay+CO+Container+Sweep)", &Test_V1839_DesyncFixesAndSoftSync },
     };
 
     for (const auto& tc : kTests) {

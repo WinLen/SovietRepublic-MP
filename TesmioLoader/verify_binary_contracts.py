@@ -1353,12 +1353,14 @@ def check_4_iat_resolution(pe: PeFile, contracts: ExtractedContracts) -> Tuple[b
         0x8B1090: "GetPosition@C3D_TERRAIN",
         0x8B1098: "SetPosition@C3D_TERRAIN",
         0x8B1118: "C3DVec3Normalize",
+        0x8B13D0: "C3DPath_GetFullPath",
         0x8B1518: "CreateManagedTexture",
         0x8B1528: "CalculateFinal",
         0x8B1538: "CalculateView",
-        0x8B15D0: "GetNode",
+        0x8B15D0: "GetNode@C3D_QUADTREE",
         0x8B1858: "GetPosition",
         0x8B1878: "CommonInterfaceGetButtonDown",
+        0x8B18C8: "GetEntireMeshBoudingBox",
         0x8B18F0: "Collision@C3D_PANEL2D",
         0x8B18F8: "DrawFrom9Patch",
         0x8B1900: "Draw@C3D_PANEL2D",
@@ -1994,6 +1996,9 @@ def check_7_iat_abi(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]:
 
     # (rel_cpp_path, mangled_symbol, kind='typedef'|'fn', identifier)
     bindings: List[Tuple[str, str, str, str]] = [
+        ("core/c3d_guards.cpp", "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z", "typedef", "QuadtreeGetNodeFn"),
+        ("session/mod_sync.cpp", "?C3DPath_GetFullPath@@YAXPEADPEBD@Z", "typedef", "FnC3dPathGetFullPath"),
+        ("lockstep/purchase.cpp", "?GetEntireMeshBoudingBox@C3D_MESH@@QEAA?AVC3DBBOX@@XZ", "typedef", "FnGetEntireMeshBoudingBox"),
         ("determinism/determinism.cpp", "?C3DRandom_Int@@YAII@Z", "typedef", "RandIntFn"),
         ("determinism/determinism.cpp", "?C3DRandom_Float@@YAMMM@Z", "typedef", "RandFloatFn"),
         ("determinism/determinism.cpp", "?C3DRandom_Double@@YANNN@Z", "typedef", "RandDoubleFn"),

@@ -7696,3 +7696,100 @@ bool Test_V1828_TreePlantingAndFoliageSync()
 
     return true;
 }
+
+bool SubTest_V1839_CrashP1_AdoptSenderRangeZeroPtSplit()
+{
+    ResetMockWorldMemory();
+    RoadSync_Bind(&g_mockHost);
+    LocalBuilds_Bind(&g_mockHost);
+    TwoStates_OnSessionEnded();
+
+    WriteAbsJmp12(g_mockExeBuffer + 0x238310u, reinterpret_cast<void*>(&V1820MockVecAssign));
+    ScopedDragNodeAllocator allocGuard(&V1820MockAllocDragNode);
+
+    auto setupSegAndMgr = [](std::vector<BYTE>& mgr, std::vector<BYTE>& seg,
+                             std::vector<BYTE>& n0, std::vector<BYTE>& n1,
+                             std::vector<RoadSyncPoint>& pts, int count) {
+        mgr.assign(0x1000u, 0u);
+        pts.assign(static_cast<size_t>(count), RoadSyncPoint{});
+        const float pA[3] = { 0.0f, 10.0f, 100.0f };
+        const float pB[3] = { static_cast<float>((count + 1) * 10), 10.0f, 100.0f };
+        for (int i = 0; i < count; ++i) {
+            pts[static_cast<size_t>(i)].pos[0] = static_cast<float>((i + 1) * 10);
+            pts[static_cast<size_t>(i)].pos[1] = 10.0f;
+            pts[static_cast<size_t>(i)].pos[2] = 100.0f;
+        }
+        InitV1823MockSegment(seg, n0, n1, pA, pB, pts, 1, 0);
+        *reinterpret_cast<__int64*>(mgr.data() + 0x380u) = reinterpret_cast<__int64>(seg.data());
+        *reinterpret_cast<int*>(mgr.data() + 0x388u) = -1;
+        *reinterpret_cast<int*>(mgr.data() + 0x38Cu) = count;
+        mgr[0x390u] = 1u;
+    };
+
+    // 1. Non-powerline ROAD (count=4): (count-1, count) -> normalized safely to (count-2, count) = (2, 4)
+    {
+        std::vector<BYTE> mgr, seg, n0, n1;
+        std::vector<RoadSyncPoint> pts;
+        setupSegAndMgr(mgr, seg, n0, n1, pts, 4);
+        RoadSyncDemolishMsg dm = {};
+        dm.category = ROAD_SYNC_CATEGORY_ROAD;
+        dm.hasRange = 1;
+        memcpy(dm.rangeA, pts[3].pos, 12u); // idx = count - 1 = 3
+        const float endNodePos[3] = { 50.0f, 10.0f, 100.0f };
+        memcpy(dm.rangeB, endNodePos, 12u); // idx = count = 4
+        int eRs = 0, eRe = 0, oRs = 0, oRe = 0;
+        TEST_CHECK(RoadSync_AdoptSenderRangeForTest(reinterpret_cast<__int64>(mgr.data()), dm, &eRs, &eRe, &oRs, &oRe));
+        TEST_CHECK(oRs == 2 && oRe == 4);
+    }
+
+    // 2. Non-powerline ROAD (count=4): (-1, 0) -> normalized safely to (-1, 1)
+    {
+        std::vector<BYTE> mgr, seg, n0, n1;
+        std::vector<RoadSyncPoint> pts;
+        setupSegAndMgr(mgr, seg, n0, n1, pts, 4);
+        RoadSyncDemolishMsg dm = {};
+        dm.category = ROAD_SYNC_CATEGORY_ROAD;
+        dm.hasRange = 1;
+        const float startNodePos[3] = { 0.0f, 10.0f, 100.0f };
+        memcpy(dm.rangeA, startNodePos, 12u); // idx = -1
+        memcpy(dm.rangeB, pts[0].pos, 12u);   // idx = 0
+        int eRs = 0, eRe = 0, oRs = 0, oRe = 0;
+        TEST_CHECK(RoadSync_AdoptSenderRangeForTest(reinterpret_cast<__int64>(mgr.data()), dm, &eRs, &eRe, &oRs, &oRe));
+        TEST_CHECK(oRs == -1 && oRe == 1);
+    }
+
+    // 3. Non-powerline ROAD (count=4): degenerate interior (1, 2) with (re - rs) < 2 -> REJECTED!
+    {
+        std::vector<BYTE> mgr, seg, n0, n1;
+        std::vector<RoadSyncPoint> pts;
+        setupSegAndMgr(mgr, seg, n0, n1, pts, 4);
+        // Set engine's own pick to the exact same degenerate (1, 2) to verify !switched early-return is guarded too
+        *reinterpret_cast<int*>(mgr.data() + 0x388u) = 1;
+        *reinterpret_cast<int*>(mgr.data() + 0x38Cu) = 2;
+        RoadSyncDemolishMsg dm = {};
+        dm.category = ROAD_SYNC_CATEGORY_ROAD;
+        dm.hasRange = 1;
+        memcpy(dm.rangeA, pts[1].pos, 12u);
+        memcpy(dm.rangeB, pts[2].pos, 12u);
+        int eRs = 0, eRe = 0, oRs = 0, oRe = 0;
+        TEST_CHECK(!RoadSync_AdoptSenderRangeForTest(reinterpret_cast<__int64>(mgr.data()), dm, &eRs, &eRe, &oRs, &oRe));
+    }
+
+    // 4. Power line (ROAD_SYNC_CATEGORY_POWER_HIGH): 1-span interior (1, 2) IS allowed (0-pt span is valid for wires)
+    {
+        std::vector<BYTE> mgr, seg, n0, n1;
+        std::vector<RoadSyncPoint> pts;
+        setupSegAndMgr(mgr, seg, n0, n1, pts, 4);
+        RoadSyncDemolishMsg dm = {};
+        dm.category = ROAD_SYNC_CATEGORY_POWER_HIGH;
+        dm.hasRange = 1;
+        memcpy(dm.rangeA, pts[1].pos, 12u);
+        memcpy(dm.rangeB, pts[2].pos, 12u);
+        int eRs = 0, eRe = 0, oRs = 0, oRe = 0;
+        TEST_CHECK(RoadSync_AdoptSenderRangeForTest(reinterpret_cast<__int64>(mgr.data()), dm, &eRs, &eRe, &oRs, &oRe));
+        TEST_CHECK(oRs == 1 && oRe == 2);
+    }
+
+    ResetMockWorldMemory();
+    return true;
+}
