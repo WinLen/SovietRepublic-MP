@@ -881,6 +881,7 @@ static void BeginPlacementReplayContext(uintptr_t exeBase, __int64 thisPtr, cons
     ctx->thisPtr = thisPtr;
     ctx->clearMenus = clearMenus;
     ctx->saveMouseButtons = saveMouseButtons;
+    (void)ClearAutoConnCandidatesPreview(exeBase, thisPtr);
 
     float* cursor = (float*)(thisPtr + CURSOR_X_OFFSET);
     float* cursorCopy = (float*)(thisPtr + CURSOR_COPY_OFFSET);
@@ -1540,7 +1541,9 @@ static bool ApplyOneRemoteDemolish(__int64 thisPtr, const BuildSyncMsg& msg)
 
     TerrainSync_BeginForeignReplay();
     InterlockedIncrement(&g_applyingRemote);
+    const bool viewScoped = DemolishHook_BeginWholeMapViewListScope(thisPtr);
     bool ok = DemolishHook_CallOriginal(thisPtr, found, msg);
+    if (viewScoped) DemolishHook_EndWholeMapViewListScope();
     InterlockedDecrement(&g_applyingRemote);
     TerrainSync_EndForeignReplay();
 
@@ -1735,6 +1738,132 @@ void BuildSync_DrainPendingLevellingQueue(__int64 worldPtr)
     DiagLog_EndSafeSeh();
 }
 
+struct NormalizedPlacementStepOut {
+    int clickResult[3];
+    int finalResult[3];
+    int newCount;
+    bool placed;
+    bool withRoads;
+};
+
+static bool RunInNormalizedPlacementEnv(const BuildSyncMsg& msg, int effOwner, bool commitClick,
+                                        NormalizedPlacementStepOut* out)
+{
+    memset(out, 0, sizeof(*out));
+    out->clickResult[0] = out->finalResult[0] = 1;
+    if (!g_origUniversal || !g_exe) return false;
+
+    __int64 thisPtr = GetPlacementManagerThisPtr();
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        char typeName[64] = {};
+        strncpy_s(typeName, msg.typeName, _TRUNCATE);
+        const bool ctrlHeld = (msg.pickModes & BUILD_PLACE_PICK_NO_AUTOCONN) != 0;
+        PlacementReplayContext ctx = {};
+        __try {
+            BeginPlacementReplayContext((uintptr_t)g_exe, thisPtr, msg, typeName, true, true, &ctx);
+            if (commitClick) SnapshotBeforePlacement();
+            InputBlock_BeginNeutral();
+            InputBlock_BeginNeutralSlowRotate(ctrlHeld);
+            RoadSync_BeginPlacementPlannedOwnerScope(effOwner);
+            const bool scoped = ViewListScope_BeginPlacement(
+                msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
+                msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN,
+                effOwner);
+            if (!scoped && commitClick) {
+                Logf("republicmp  BUILD_SYNC: WARNING ViewListScope_BeginPlacement failed for placement type=[%s]", typeName);
+            }
+            LocalBuilds_BeginBuildingPlacement();
+            if (commitClick) InterlockedIncrement(&g_applyingRemote);
+            PlacementCollision_ResetLastHitDiag();
+            PlacementCollision_BeginScope(true);
+            unsigned char* pressed = (unsigned char*)((uintptr_t)g_exe + LMB_JUST_PRESSED_RVA);
+            const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
+            float delta = 0.0f;
+            __try {
+                *pressed = commitClick ? 1 : 0;
+                g_origUniversal(thisPtr, typeName, 0, 0, msg.param5, 0xffffffff, 0, 0);
+                *pressed = 0;
+                memcpy(out->clickResult, result, sizeof(out->clickResult));
+                memcpy(out->finalResult, result, sizeof(out->finalResult));
+                if (commitClick) {
+                    out->placed = out->withRoads =
+                        PickMainNewObject(msg.cursorX, msg.cursorZ, &out->newCount, &delta) != nullptr;
+                    if (!out->placed && ctrlHeld) {
+                        SnapshotBeforePlacement();
+                        g_origUniversal(thisPtr, typeName, 0, 1, msg.param5, 0xffffffff, 0, 1);
+                        memcpy(out->finalResult, result, sizeof(out->finalResult));
+                        out->placed = PickMainNewObject(msg.cursorX, msg.cursorZ, &out->newCount, &delta) != nullptr;
+                    }
+                    if (!out->placed && ctrlHeld && result[0] == 10) {
+                        SnapshotBeforePlacement();
+                        *pressed = 1;
+                        g_origUniversal(thisPtr, typeName, 1, 1, msg.param5, 0xffffffff, 1, 1);
+                        *pressed = 0;
+                        memcpy(out->finalResult, result, sizeof(out->finalResult));
+                        out->placed = PickMainNewObject(msg.cursorX, msg.cursorZ, &out->newCount, &delta) != nullptr;
+                    }
+                }
+                ok = true;
+            } __finally {
+                *pressed = 0;
+                PlacementCollision_EndScope(true);
+                if (commitClick) InterlockedDecrement(&g_applyingRemote);
+                LocalBuilds_EndBuildingPlacement();
+                if (scoped) ViewListScope_End();
+                (void)RoadSync_EndPlacementPlannedOwnerScope(effOwner);
+                InputBlock_EndNeutralSlowRotate(ctrlHeld);
+                InputBlock_EndNeutral();
+            }
+            if (commitClick) {
+                const int cmdOwner = TwoStates_GetCommandOwner();
+                if (out->placed) {
+                    RegisterNewPlacedBuildingOwners(cmdOwner != 0 ? cmdOwner : TwoStates_LocalState());
+                    if (Determinism_IsActive()) {
+                        BuildSync_DrainPendingLevellingQueue(thisPtr);
+                    }
+                } else {
+                    LogPlacementRefusalDiag("command placement", typeName, msg,
+                                            out->clickResult[0] != 0 ? out->clickResult : out->finalResult);
+                }
+                char modeText[96];
+                char made[320];
+                DescribeNewObjects(msg.cursorX, msg.cursorZ, made, sizeof(made));
+                Logf("republicmp  BUILD_SYNC: command placement type=[%s] pay=%s cursor=(%.2f,%.2f,%.2f) noAutoConn=%d - %s (objects %d, click result %d,%d,%d, result %d,%d,%d) %s",
+                     typeName, BuildMode_Describe(msg.mode, modeText, sizeof(modeText)),
+                     msg.cursorX, msg.cursorY, msg.cursorZ, ctrlHeld ? 1 : 0,
+                     out->withRoads ? "placed by the click frame"
+                                    : out->placed ? "placed by the replay call, without access roads"
+                                                  : "refused by the engine",
+                     out->newCount,
+                     out->clickResult[0], out->clickResult[1], out->clickResult[2],
+                     out->finalResult[0], out->finalResult[1], out->finalResult[2], made);
+            } else if (out->finalResult[0] != -1) {
+                LogPlacementRefusalDiag("local press validation", typeName, msg, out->finalResult);
+            }
+        } __finally {
+            EndPlacementReplayContext(&ctx);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Logf("republicmp  BUILD_SYNC: <exception making a placement command>");
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+bool BuildSync_ValidatePlacementInReplayContext(const BuildSyncMsg& msg, int outResult[3])
+{
+    const int effOwner = TwoStates_IsActive() ? TwoStates_LocalState() : 0;
+    NormalizedPlacementStepOut step = {};
+    const bool ok = RunInNormalizedPlacementEnv(msg, effOwner, false, &step);
+    if (outResult) {
+        memcpy(outResult, step.finalResult, sizeof(step.finalResult));
+    }
+    return ok && step.finalResult[0] == -1;
+}
+
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
 {
     if (!IsRemoteBuildingPlacementModAllowed(g_exeBase, msg.typeName)) {
@@ -1750,101 +1879,12 @@ bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg)
     if (msg.terrainFence > 0 && TerrainSync_IsConnected() && !TerrainSync_FenceReached(msg.terrainFence)) {
         TerrainSync_Tick();
     }
-    __int64 thisPtr = GetPlacementManagerThisPtr();
-    bool placed = false;
-    __try {
-        char typeName[64] = {};
-        strncpy_s(typeName, msg.typeName, _TRUNCATE);
-        const int effOwner = TwoStates_IsActive()
-            ? ((cmdOwner == 1 || cmdOwner == 2) ? cmdOwner : TwoStates_LocalState())
-            : 0;
-        const bool ctrlHeld = (msg.pickModes & BUILD_PLACE_PICK_NO_AUTOCONN) != 0;
-        PlacementReplayContext ctx = {};
-        __try {
-            BeginPlacementReplayContext((uintptr_t)g_exe, thisPtr, msg, typeName, true, true, &ctx);
-            SnapshotBeforePlacement();
-            bool activeSlowRotate = ctrlHeld;
-            InputBlock_BeginNeutral();
-            InputBlock_BeginNeutralSlowRotate(activeSlowRotate);
-            RoadSync_BeginPlacementPlannedOwnerScope(effOwner);
-            bool scoped = ViewListScope_BeginPlacement(msg.cursorX - PLACE_SCOPE_MARGIN, msg.cursorZ - PLACE_SCOPE_MARGIN,
-                                                       msg.cursorX + PLACE_SCOPE_MARGIN, msg.cursorZ + PLACE_SCOPE_MARGIN,
-                                                       effOwner);
-            if (!scoped) {
-                Logf("republicmp  BUILD_SYNC: WARNING ViewListScope_BeginPlacement failed for placement type=[%s]", typeName);
-            }
-            LocalBuilds_BeginBuildingPlacement();
-            InterlockedIncrement(&g_applyingRemote);
-            PlacementCollision_ResetLastHitDiag();
-            PlacementCollision_BeginScope(true);
-            unsigned char* pressed = (unsigned char*)((uintptr_t)g_exe + LMB_JUST_PRESSED_RVA);
-            const int* result = (const int*)(thisPtr + PLACEMENT_RESULT_OFFSET);
-            int clickResult[3] = { 0, 0, 0 };
-            int newCount = 0;
-            float delta = 0.0f;
-            bool withRoads = false;
-            __try {
-                *pressed = 1;
-                g_origUniversal(thisPtr, typeName, 0, 0, msg.param5, 0xffffffff, 0, 0);
-                *pressed = 0;
-                memcpy(clickResult, result, sizeof(clickResult));
-                placed = withRoads = PickMainNewObject(msg.cursorX, msg.cursorZ, &newCount, &delta) != nullptr;
-                if (!placed) {
-                    if (!activeSlowRotate) {
-                        InputBlock_EndNeutralSlowRotate(false);
-                        InputBlock_BeginNeutralSlowRotate(true);
-                        activeSlowRotate = true;
-                    }
-                    SnapshotBeforePlacement();
-                    g_origUniversal(thisPtr, typeName, 0, 1, msg.param5, 0xffffffff, 0, 1);
-                    placed = PickMainNewObject(msg.cursorX, msg.cursorZ, &newCount, &delta) != nullptr;
-                }
-                if (!placed && result[0] == 10) {
-                    if (!activeSlowRotate) {
-                        InputBlock_EndNeutralSlowRotate(false);
-                        InputBlock_BeginNeutralSlowRotate(true);
-                        activeSlowRotate = true;
-                    }
-                    SnapshotBeforePlacement();
-                    *pressed = 1;
-                    g_origUniversal(thisPtr, typeName, 1, 1, msg.param5, 0xffffffff, 1, 1);
-                    *pressed = 0;
-                    placed = PickMainNewObject(msg.cursorX, msg.cursorZ, &newCount, &delta) != nullptr;
-                }
-            } __finally {
-                *pressed = 0;
-                PlacementCollision_EndScope(true);
-                InterlockedDecrement(&g_applyingRemote);
-                LocalBuilds_EndBuildingPlacement();
-                if (scoped) ViewListScope_End();
-                (void)RoadSync_EndPlacementPlannedOwnerScope(effOwner);
-                InputBlock_EndNeutralSlowRotate(activeSlowRotate);
-                InputBlock_EndNeutral();
-            }
-            if (placed) {
-                RegisterNewPlacedBuildingOwners(cmdOwner != 0 ? cmdOwner : TwoStates_LocalState());
-                if (Determinism_IsActive()) {
-                    BuildSync_DrainPendingLevellingQueue(thisPtr);
-                }
-            } else {
-                LogPlacementRefusalDiag("command placement", typeName, msg,
-                                        clickResult[0] != 0 ? clickResult : result);
-            }
-            char modeText[96];
-            char made[320];
-            DescribeNewObjects(msg.cursorX, msg.cursorZ, made, sizeof(made));
-            Logf("republicmp  BUILD_SYNC: command placement type=[%s] pay=%s cursor=(%.2f,%.2f,%.2f) noAutoConn=%d - %s (objects %d, click result %d,%d,%d, result %d,%d,%d) %s",
-                 typeName, BuildMode_Describe(msg.mode, modeText, sizeof(modeText)), msg.cursorX, msg.cursorY, msg.cursorZ,
-                 ctrlHeld ? 1 : 0,
-                 withRoads ? "placed by the click frame" : placed ? "placed by the replay call, without access roads" : "refused by the engine",
-                 newCount, clickResult[0], clickResult[1], clickResult[2], result[0], result[1], result[2], made);
-        } __finally {
-            EndPlacementReplayContext(&ctx);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Logf("republicmp  BUILD_SYNC: <exception making a placement command>");
-    }
-    return placed;
+    const int effOwner = TwoStates_IsActive()
+        ? ((cmdOwner == 1 || cmdOwner == 2) ? cmdOwner : TwoStates_LocalState())
+        : 0;
+    NormalizedPlacementStepOut step = {};
+    (void)RunInNormalizedPlacementEnv(msg, effOwner, true, &step);
+    return step.placed;
 }
 
 bool BuildSync_ApplyDemolishCommand(const BuildSyncMsg& msg)

@@ -1417,42 +1417,25 @@ static void PlacementAsCommand(__int64 param_1, char* param_2, char param_3, cha
 
 static bool s_inPressValidation = false;
 
-static bool ValidateLocalPressInCollisionScope(__int64 world, char* typePtr, unsigned __int64 param5,
-                                               float cx, float cz)
+static bool IsMockUniversalStub(const unsigned char* fn)
 {
-    if (PlacementCollision_InScope() || !g_origUniversal || !g_exeBase) return true;
-    if (!SafeOriginalBytesMatch(reinterpret_cast<const unsigned char*>(g_origUniversal),
-                                kUniversalExpect, sizeof(kUniversalExpect))) {
+    unsigned char stub[12] = {};
+    if (!fn || !SafeMemcpyPod(stub, fn, sizeof(stub))) return false;
+    return stub[0] == 0xC3u || stub[0] == 0xE9u ||
+           (stub[0] == 0x48u && stub[1] == 0xB8u && stub[10] == 0xFFu && stub[11] == 0xE0u);
+}
+
+static bool ValidateLocalPressInCollisionScope(const BuildSyncMsg& msg, int outRefusedResult[3])
+{
+    if (s_inPressValidation || !g_origUniversal || !g_exeBase) return true;
+    const unsigned char* fnBytes = reinterpret_cast<const unsigned char*>(g_origUniversal);
+    if (!SafeOriginalBytesMatch(fnBytes, kUniversalExpect, sizeof(kUniversalExpect)) &&
+        !IsMockUniversalStub(fnBytes)) {
         return true;
     }
-    const int activeOwner = TwoStates_IsActive() ? TwoStates_LocalState() : 0;
-    const bool scoped = ViewListScope_BeginPlacement(cx - PLACE_SCOPE_MARGIN, cz - PLACE_SCOPE_MARGIN,
-                                                     cx + PLACE_SCOPE_MARGIN, cz + PLACE_SCOPE_MARGIN,
-                                                     activeOwner);
-    PlacementCollision_BeginScope(true);
-    PlacementCollision_ResetLastHitDiag();
     s_inPressValidation = true;
-    unsigned char savedHeld = 0;
-    unsigned char savedPressed = 0;
-    bool valid = false;
-    __try {
-        savedHeld = *(g_exeBase + PLACE_LMB_HELD_RVA);
-        savedPressed = *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA);
-        *(g_exeBase + PLACE_LMB_HELD_RVA) = 0;
-        *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA) = 0;
-        g_origUniversal(world, typePtr, 0, 0, param5, 0xffffffff, 0, 0);
-        valid = *(const int*)(world + PLACEMENT_RESULT_OFFSET) == -1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        valid = false;
-    }
-    __try {
-        *(g_exeBase + PLACE_LMB_HELD_RVA) = savedHeld;
-        *(g_exeBase + PLACE_LMB_JUST_PRESSED_RVA) = savedPressed;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    const bool valid = BuildSync_ValidatePlacementInReplayContext(msg, outRefusedResult);
     s_inPressValidation = false;
-    PlacementCollision_EndScope(true);
-    if (scoped) ViewListScope_End();
     return valid;
 }
 
@@ -1489,8 +1472,6 @@ bool LocalBuilds_PlacementPress()
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-    if (!ValidateLocalPressInCollisionScope(world, g_placeType, g_placeParam5, msg.cursorX, msg.cursorZ))
-        return false;
     if (!ModSync_CheckBuildingTypeAllowed(msg.typeName))
         return true; // swallow click so unshared Workshop building is not placed
     if (!BuildSync_CheckUserBuildingAllowed(msg.typeName))
@@ -1499,6 +1480,13 @@ bool LocalBuilds_PlacementPress()
         return true; // swallow click so unshared DLC building is not placed
     if (!TwoStates_CheckBuildAllowed(msg.x, msg.z, Tr("строительство здания", "building construction")))
         return true; // swallow click so building is not placed on foreign territory
+    int refusedResult[3] = { 1, 0, 0 };
+    if (!ValidateLocalPressInCollisionScope(msg, refusedResult)) {
+        if (refusedResult[0] < 0) refusedResult[0] = 1;
+        (void)SafeMemcpyPod(reinterpret_cast<void*>(world + PLACEMENT_RESULT_OFFSET),
+                            refusedResult, sizeof(refusedResult));
+        return true; // swallow click so building is never placed locally outside Lockstep
+    }
     TerrainHook_LockstepFlush();
     msg.terrainFence = TerrainSync_GetFenceSeq();
     Commands_Submit(LS_CMD_PLACE, &msg, sizeof(msg));

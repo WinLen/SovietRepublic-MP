@@ -76,6 +76,84 @@ static BuildShortlistFn g_origBuildShortlist = nullptr;
 static volatile LONG g_inPlacementScope = 0;
 static PlacementCollisionHitDiag g_lastHitDiag = {};
 
+struct ShortlistStamp {
+    __int64 network;
+    __int64 sb;
+    __int64 se;
+    __int64 wb;
+    __int64 we;
+    bool valid;
+};
+
+static constexpr int kShortlistStampSlots = 16;
+static constexpr unsigned int kGroundworksShortlistBeginRva = 0x14B8B6u;
+static constexpr unsigned int kGroundworksShortlistEndRva   = 0x14BDC0u;
+
+static thread_local ShortlistStamp t_shortlistStamps[kShortlistStampSlots] = {};
+static thread_local int t_shortlistStampCursor = 0;
+static volatile LONG64 g_shortlistEmptySkips = 0;
+static volatile LONG64 g_shortlistHits = 0;
+static volatile LONG64 g_shortlistFullFallbacks = 0;
+
+static void ClearAllShortlistStamps()
+{
+    memset(t_shortlistStamps, 0, sizeof(t_shortlistStamps));
+    t_shortlistStampCursor = 0;
+}
+
+static void InvalidateShortlistStamp(__int64 network)
+{
+    if (!network) return;
+    for (int i = 0; i < kShortlistStampSlots; ++i) {
+        if (t_shortlistStamps[i].valid && t_shortlistStamps[i].network == network) {
+            t_shortlistStamps[i].valid = false;
+        }
+    }
+}
+
+static void RecordShortlistStamp(__int64 network, __int64 sb, __int64 se, __int64 wb, __int64 we)
+{
+    if (!network) return;
+    for (int i = 0; i < kShortlistStampSlots; ++i) {
+        if (t_shortlistStamps[i].valid && t_shortlistStamps[i].network == network) {
+            t_shortlistStamps[i] = { network, sb, se, wb, we, true };
+            return;
+        }
+    }
+    for (int i = 0; i < kShortlistStampSlots; ++i) {
+        if (!t_shortlistStamps[i].valid) {
+            t_shortlistStamps[i] = { network, sb, se, wb, we, true };
+            return;
+        }
+    }
+    t_shortlistStamps[t_shortlistStampCursor] = { network, sb, se, wb, we, true };
+    t_shortlistStampCursor = (t_shortlistStampCursor + 1) & (kShortlistStampSlots - 1);
+}
+
+void PlacementCollision_GetShortlistFastPathStatsForTest(
+    unsigned long long* outEmptySkips,
+    unsigned long long* outShortlistHits,
+    unsigned long long* outFullFallbacks)
+{
+    if (outEmptySkips) {
+        *outEmptySkips = static_cast<unsigned long long>(InterlockedCompareExchange64(&g_shortlistEmptySkips, 0, 0));
+    }
+    if (outShortlistHits) {
+        *outShortlistHits = static_cast<unsigned long long>(InterlockedCompareExchange64(&g_shortlistHits, 0, 0));
+    }
+    if (outFullFallbacks) {
+        *outFullFallbacks = static_cast<unsigned long long>(InterlockedCompareExchange64(&g_shortlistFullFallbacks, 0, 0));
+    }
+}
+
+void PlacementCollision_ResetShortlistFastPathStatsForTest()
+{
+    ClearAllShortlistStamps();
+    InterlockedExchange64(&g_shortlistEmptySkips, 0);
+    InterlockedExchange64(&g_shortlistHits, 0);
+    InterlockedExchange64(&g_shortlistFullFallbacks, 0);
+}
+
 void PlacementCollision_Bind(const TsmHost* host)
 {
     TsmBind(host);
@@ -91,8 +169,12 @@ void PlacementCollision_BeginScope(bool active)
 void PlacementCollision_EndScope(bool active)
 {
     if (!active) return;
-    if (InterlockedDecrement(&g_inPlacementScope) < 0) {
-        InterlockedExchange(&g_inPlacementScope, 0);
+    const LONG rem = InterlockedDecrement(&g_inPlacementScope);
+    if (rem <= 0) {
+        if (rem < 0) {
+            InterlockedExchange(&g_inPlacementScope, 0);
+        }
+        ClearAllShortlistStamps();
     }
 }
 
@@ -400,9 +482,14 @@ static bool BuildShortlistFromWholeNetworkLeaf(__int64 network, float* minPt, fl
                     }
                 }
             }
-            if (!ok) {
+            if (ok) {
+                const __int64 finalSb = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_BEGIN_OFFSET);
+                const __int64 finalSe = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_END_OFFSET);
+                RecordShortlistStamp(network, finalSb, finalSe, wb, we);
+            } else {
                 // Re-read current _Myfirst in case pushFn reallocated [network + 0xB00..+0xB10].
                 ResetShortlistEndToCurrentBeginLeaf(network);
+                InvalidateShortlistStamp(network);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -410,6 +497,7 @@ static bool BuildShortlistFromWholeNetworkLeaf(__int64 network, float* minPt, fl
         if (clearedShortlist) {
             ResetShortlistEndToCurrentBeginLeaf(network);
         }
+        InvalidateShortlistStamp(network);
     }
     DiagLog_EndSafeSeh();
     return ok;
@@ -423,6 +511,7 @@ static bool RunBuildShortlistWithWholeNetwork(BuildShortlistFn origFn, __int64 n
     if (suppress && BuildShortlistFromWholeNetworkLeaf(network, minPt, maxPt, margin, pushFn)) {
         return true;
     }
+    InvalidateShortlistStamp(network);
     if (origFn) {
         origFn(network, minPt, maxPt, margin);
     }
@@ -482,53 +571,148 @@ static void RestoreShortlistRange(__int64 network, __int64 savedBegin, __int64 s
     }
 }
 
+static bool CanUseShortlistStampForCaller(void* ret)
+{
+    const unsigned int rva = CallerRvaFromRet(ret);
+    return rva == 0u || IsToolCall(ret) ||
+           (rva >= kGroundworksShortlistBeginRva && rva < kGroundworksShortlistEndRva);
+}
+
+static bool TryMatchShortlistStampLeaf(__int64 network, bool* outIsEmpty)
+{
+    *outIsEmpty = false;
+    if (!network || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(network))) return false;
+    int slot = -1;
+    for (int i = 0; i < kShortlistStampSlots; ++i) {
+        if (t_shortlistStamps[i].valid && t_shortlistStamps[i].network == network) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return false;
+
+    bool matched = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const __int64 curSb = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_BEGIN_OFFSET);
+        const __int64 curSe = *reinterpret_cast<const __int64*>(network + NET_SHORTLIST_END_OFFSET);
+        const __int64 curWb = *reinterpret_cast<const __int64*>(network + MGR_SEGMENTS_BEGIN_OFFSET);
+        const __int64 curWe = *reinterpret_cast<const __int64*>(network + MGR_SEGMENTS_END_OFFSET);
+        const ShortlistStamp& st = t_shortlistStamps[slot];
+        if (curSb == st.sb && curSe == st.se && curWb == st.wb && curWe == st.we &&
+            curSe >= curSb && ((curSe - curSb) & 7) == 0) {
+            *outIsEmpty = (curSb == curSe);
+            matched = true;
+        } else {
+            t_shortlistStamps[slot].valid = false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        t_shortlistStamps[slot].valid = false;
+        matched = false;
+    }
+    DiagLog_EndSafeSeh();
+    return matched;
+}
+
+enum ShortlistDispatchAction {
+    SHORTLIST_DISPATCH_PASSTHROUGH = 0,
+    SHORTLIST_DISPATCH_EMPTY_SKIP  = 1,
+    SHORTLIST_DISPATCH_STAMP_HIT   = 2,
+    SHORTLIST_DISPATCH_FULL_SWAP   = 3,
+};
+
+static ShortlistDispatchAction DecideShortlistDispatch(
+    __int64 network, bool normalize, bool shortlistEligible, void* retAddr)
+{
+    if (!network || !normalize) return SHORTLIST_DISPATCH_PASSTHROUGH;
+    bool isEmpty = false;
+    if (shortlistEligible && CanUseShortlistStampForCaller(retAddr) &&
+        TryMatchShortlistStampLeaf(network, &isEmpty)) {
+        if (isEmpty) {
+            InterlockedIncrement64(&g_shortlistEmptySkips);
+            return SHORTLIST_DISPATCH_EMPTY_SKIP;
+        }
+        InterlockedIncrement64(&g_shortlistHits);
+        return SHORTLIST_DISPATCH_STAMP_HIT;
+    }
+    InterlockedIncrement64(&g_shortlistFullFallbacks);
+    return SHORTLIST_DISPATCH_FULL_SWAP;
+}
+
+template <typename InvokeFn>
+static bool ExecuteDispatchedCollisionCall(
+    __int64 network, bool normalize, bool shortlistEligible, bool swapUseWhole,
+    void* retAddr, unsigned int hookRva, __int64 posOrAabb, bool isAabb, float clearH, float clearV,
+    unsigned char rawUseView, InvokeFn invokeWithViewFlag)
+{
+    const ShortlistDispatchAction action = DecideShortlistDispatch(network, normalize, shortlistEligible, retAddr);
+    if (action == SHORTLIST_DISPATCH_EMPTY_SKIP) {
+        return false;
+    }
+    __int64 sb = 0, se = 0, ab = 0, ae = 0;
+    bool result = false;
+    if (action == SHORTLIST_DISPATCH_PASSTHROUGH) {
+        result = invokeWithViewFlag(rawUseView);
+    } else if (action == SHORTLIST_DISPATCH_STAMP_HIT) {
+        result = invokeWithViewFlag(1u);
+    } else if (!SwapShortlistRange(network, swapUseWhole, &sb, &se, &ab, &ae)) {
+        result = invokeWithViewFlag(rawUseView);
+    } else {
+        __try {
+            result = invokeWithViewFlag(0u);
+        } __finally {
+            RestoreShortlistRange(network, sb, se, ab, ae);
+        }
+    }
+    if (result) {
+        RecordCollisionHitLeaf(retAddr, hookRva, network, posOrAabb, isAabb, clearH, clearV);
+    }
+    return result;
+}
+
+static bool RunQueryWithWholeNetwork(QueryFn fn, void* retAddr, __int64 network, __int64 position,
+                                     float a3, float a4,
+                                     __int64 a5, __int64 a6, __int64 a7, __int64 a8, __int64 a9, __int64 a10,
+                                     __int64 a11, __int64 a12, __int64 a13, __int64 a14, __int64 a15, __int64 a16,
+                                     __int64 a17, __int64 a18, __int64 a19, __int64 a20,
+                                     bool suppress)
+{
+    const unsigned char rawView = (a10 != 0) ? 1u : 0u;
+    return ExecuteDispatchedCollisionCall(
+        network, suppress, a10 != 0, false,
+        retAddr, HOOK_COLLISION_QUERY_RVA, position, false, a3, a4, rawView,
+        [&](unsigned char viewFlag) {
+            const __int64 effA10 = (viewFlag == rawView) ? a10 : static_cast<__int64>(viewFlag);
+            return fn(network, position, a3, a4, a5, a6, a7, a8, a9, effA10,
+                      a11, a12, a13, a14, a15, a16, a17, a18, a19, a20);
+        });
+}
+
 static bool HookedQuery(__int64 network, __int64 position, float a3, float a4,
                         __int64 a5, __int64 a6, __int64 a7, __int64 a8, __int64 a9, __int64 a10,
                         __int64 a11, __int64 a12, __int64 a13, __int64 a14, __int64 a15, __int64 a16,
                         __int64 a17, __int64 a18, __int64 a19, __int64 a20)
 {
     void* const retAddr = _ReturnAddress();
-    __int64 sb = 0, se = 0, ab = 0, ae = 0;
     const bool suppress = ShouldSuppressShortlist(
         retAddr, BuildSync_IsApplyingRemote(), RoadSync_IsApplyingSegment(),
         IsPlacementCollisionSessionActive());
-    bool result = false;
-    if (!network || !suppress || !SwapShortlistRange(network, false, &sb, &se, &ab, &ae)) {
-        result = g_origQuery(network, position, a3, a4, a5, a6, a7, a8, a9, a10,
-                             a11, a12, a13, a14, a15, a16, a17, a18, a19, a20);
-    } else {
-        __try {
-            result = g_origQuery(network, position, a3, a4, a5, a6, a7, a8, a9, 0, // the whole network, not the view
-                                 a11, a12, a13, a14, a15, a16, a17, a18, a19, a20);
-        } __finally {
-            RestoreShortlistRange(network, sb, se, ab, ae);
-        }
-    }
-    if (result) {
-        RecordCollisionHitLeaf(retAddr, HOOK_COLLISION_QUERY_RVA, network, position, false, a3, a4);
-    }
-    return result;
+    return RunQueryWithWholeNetwork(g_origQuery, retAddr, network, position, a3, a4,
+                                    a5, a6, a7, a8, a9, a10,
+                                    a11, a12, a13, a14, a15, a16,
+                                    a17, a18, a19, a20, suppress);
 }
 
 static bool RunCollisionAWithWholeNetwork(CollisionAFn fn, void* retAddr, __int64 network, __int64 aabb,
                                           __int64 transform, unsigned char a4, unsigned char a5,
                                           bool normalize)
 {
-    __int64 sb = 0, se = 0, ab = 0, ae = 0;
-    bool result = false;
-    if (!network || !normalize || !SwapShortlistRange(network, true, &sb, &se, &ab, &ae)) {
-        result = fn(network, aabb, transform, a4, a5);
-    } else {
-        __try {
-            result = fn(network, aabb, transform, a4, a5);
-        } __finally {
-            RestoreShortlistRange(network, sb, se, ab, ae);
-        }
-    }
-    if (result) {
-        RecordCollisionHitLeaf(retAddr, FN_NET_COLLISION_A_RVA, network, aabb, true, 0.0f, 0.0f);
-    }
-    return result;
+    return ExecuteDispatchedCollisionCall(
+        network, normalize, true, true,
+        retAddr, FN_NET_COLLISION_A_RVA, aabb, true, 0.0f, 0.0f, 1u,
+        [&](unsigned char) {
+            return fn(network, aabb, transform, a4, a5);
+        });
 }
 
 static bool HookedCollisionA(__int64 network, __int64 aabb, __int64 transform,
@@ -545,21 +729,12 @@ static bool RunCollisionPowerWithWholeNetwork(CollisionPowerFn fn, void* retAddr
                                               __int64 position, float a3, float a4,
                                               unsigned char useViewList, bool normalize)
 {
-    __int64 sb = 0, se = 0, ab = 0, ae = 0;
-    bool result = false;
-    if (!network || !normalize || !SwapShortlistRange(network, false, &sb, &se, &ab, &ae)) {
-        result = fn(network, position, a3, a4, useViewList);
-    } else {
-        __try {
-            result = fn(network, position, a3, a4, 0); // whole power network (+0x2B0), not +0xAA0
-        } __finally {
-            RestoreShortlistRange(network, sb, se, ab, ae);
-        }
-    }
-    if (result) {
-        RecordCollisionHitLeaf(retAddr, FN_NET_COLLISION_POWER_RVA, network, position, false, a3, a4);
-    }
-    return result;
+    return ExecuteDispatchedCollisionCall(
+        network, normalize, useViewList != 0, false,
+        retAddr, FN_NET_COLLISION_POWER_RVA, position, false, a3, a4, useViewList,
+        [&](unsigned char viewFlag) {
+            return fn(network, position, a3, a4, viewFlag);
+        });
 }
 
 static bool HookedCollisionPower(__int64 network, __int64 position, float a3, float a4,
@@ -570,6 +745,20 @@ static bool HookedCollisionPower(__int64 network, __int64 position, float a3, fl
         retAddr, BuildSync_IsApplyingRemote(), RoadSync_IsApplyingSegment(),
         IsPlacementCollisionSessionActive());
     return RunCollisionPowerWithWholeNetwork(g_origCollisionPower, retAddr, network, position, a3, a4, useViewList, normalize);
+}
+
+bool PlacementCollision_TestQueryFastPath(
+    __int64 network, __int64 a10,
+    bool (*mockOrigFn)(__int64, __int64, float, float,
+                       __int64, __int64, __int64, __int64, __int64, __int64,
+                       __int64, __int64, __int64, __int64, __int64, __int64,
+                       __int64, __int64, __int64, __int64))
+{
+    return mockOrigFn &&
+           RunQueryWithWholeNetwork(mockOrigFn, _ReturnAddress(), network, 0, 10.0f, 5.0f,
+                                    0, 0, 0, 0, 0, a10,
+                                    0, 0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, true);
 }
 
 bool PlacementCollision_TestCollisionARedirect(__int64 network,

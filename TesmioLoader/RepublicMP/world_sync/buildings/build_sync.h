@@ -165,6 +165,12 @@ bool BuildSync_IsApplyingRemote();
 bool BuildSync_ApplyPlacementCommand(const BuildSyncMsg& msg);
 bool BuildSync_ApplyDemolishCommand(const BuildSyncMsg& msg);
 
+// Runs a non-committing UniversalPlacement validation dry-run inside the exact
+// normalized placement replay context (WORLD_PRESET_CURVE_MODE_OFFSET=-1,
+// cleared AUTO_CONN_CANDIDATES_VEC_RVA, normalized ray/eye/view-list/shortlist)
+// so local click acceptance matches BuildSync_ApplyPlacementCommand 1:1.
+bool BuildSync_ValidatePlacementInReplayContext(const BuildSyncMsg& msg, int outResult[3] = nullptr);
+
 // Deterministically drains WORLD+0x11CF0 (pending ground-levelling sites queue,
 // normally deferred to render frames at 0x3335EC and skipped while holding Shift
 // at 0x33361D) inside Lockstep command boundaries, bracketed by C3D_TERRAIN mask

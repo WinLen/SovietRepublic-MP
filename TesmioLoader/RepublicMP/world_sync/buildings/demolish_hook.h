@@ -58,6 +58,14 @@ bool DemolishHook_InDemolish();
 
 struct BuildSyncMsg;
 
+// Temporary whole-map MGR_VIEWLIST (+0xAA0 / +0xAB8) -> MGR_SEGMENTS (+0x2B0)
+// scope across all network managers so attached SECOND_ROAD / FACTORYCONN /
+// footpath stub cleanup during building demolition & collapse completion is
+// 100% camera-independent. Safe to nest (thread-local refcount); deletes made
+// during the scope are scrubbed out of the restored camera view-lists.
+bool DemolishHook_BeginWholeMapViewListScope(__int64 worldPtr);
+void DemolishHook_EndWholeMapViewListScope();
+
 // Calls the original (unhooked) function, for replaying a remote demolition.
 // Applies the sender's building+0xeb1, BuildMode, dialog 0x424 settings, and
 // demolition office tool assignment. Skips re-calling non-idempotent 0x181190

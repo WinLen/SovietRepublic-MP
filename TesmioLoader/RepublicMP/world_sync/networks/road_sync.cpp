@@ -2822,18 +2822,23 @@ static bool AdoptSenderRange(__int64 manager, const RoadSyncDemolishMsg& m, int*
     int rs = a < b ? a : b, re = a < b ? b : a;
     const RoadSyncPoint* pts = *(const RoadSyncPoint**)(seg + SEG_POINTS_BEGIN_OFFSET);
     int count = (int)(*(const RoadSyncPoint**)(seg + SEG_POINTS_END_OFFSET) - pts);
-    if (!switched && rs == *engineRs && re == *engineRe) return true; // same piece - nothing to change
-    // A cut at the first/last interior point would leave a stub between it
-    // and the node with no points at all; the game's frame code reads the
-    // first point of every segment on a node (SOVIET64+0x526605) and crashes
-    // on it. The engine snaps such ends to the node - do the same (the sender
-    // may have had more points on its copy of the segment). Power-line spans
-    // need no points (the game lays them with none), so a power line is cut
-    // exactly where the sender cut it - snapped, it lost the next span too and
-    // the sender's demolition of that span found it already gone.
+    // A cut at the first/last interior point, or a 1-span cut touching an end
+    // node ((count-1, count) or (-1, 0)), or a <2-span interior cut, leaves a
+    // sub-segment with zero interior points (+0x08 == NULL), which faults at
+    // SOVIET64+0x2F5AE2 / +0x526605 for every non-powerline network. Power-line
+    // spans (kind 8..9) carry zero interior points by design and are exempt.
     if (!IsPowerLine(m.category)) {
         if (rs == 0) rs = -1;
         if (re == count - 1) re = count;
+        if (count > 0 && rs == count - 1 && re == count) {
+            rs = (count > 2) ? (count - 2) : -1;
+        }
+        if (count > 0 && rs == -1 && re == 0) {
+            re = (count > 2) ? 1 : count;
+        }
+        if (rs == 0) rs = -1;
+        if (re == count - 1) re = count;
+        if (rs > -1 && re < count && (re - rs) < 2) return false;
     }
     if (rs >= re) return false;
     *rsOut = rs;
@@ -3235,10 +3240,17 @@ static bool ApplyDemolish(const RoadSyncDemolishMsg& m, bool* outRemoved)
 #define SEG_OCCUPANTS_END_OFFSET   0x40
 #define NODE_ATTACHED_SEGS_BEGIN_OFFSET 0x28
 #define NODE_ATTACHED_SEGS_END_OFFSET   0x30
+#define NODE_CROSSING_OFFSET       0xD0u
+#define NODE_CROSSING_END_OFFSET   0xD8u
 #define OCC_PATH_SEGS_BEGIN_OFFSET 0x7B8u
 #define OCC_PATH_SEGS_END_OFFSET   0x7C0u
+#define WORLD_ACTIVE_WALKERS_BEGIN_RVA 0xA318D0u
+#define WORLD_ACTIVE_WALKERS_END_RVA   0xA318D8u
+#define WALKER_PATH_NODES_BEGIN_OFFSET 0x6A0u
+#define WALKER_PATH_NODES_END_OFFSET   0x6A8u
+#define WALKER_CUR_NODE_IDX_OFFSET     0x700u
 #define MAX_PED_SEG_OCCUPANTS 64
-#define MAX_MASKED_PED_SEGS   32
+#define MAX_MASKED_PED_SEGS   48
 
 struct ManagerDemolishTopology {
     int segCount;
@@ -3249,7 +3261,9 @@ struct ManagerDemolishTopology {
 };
 
 struct SavedPedOccupantSlice {
+    __int64 ownerManager;
     __int64 seg;
+    __int64 origBeg;
     __int64 origEnd;
     int occCount;
     uintptr_t occPtrs[MAX_PED_SEG_OCCUPANTS];
@@ -3330,21 +3344,36 @@ static bool DidDemolishCommitRemove(__int64 manager, RoadCommitFn commit,
     return gateAfter != 0u && errAfter == -1;
 }
 
-static void TryMaskSingleShortPedSegment(__int64 manager, __int64 seg,
+static __int64 ResolveSegmentOwnerManager(__int64 worldPtr, __int64 primaryManager, __int64 seg)
+{
+    if (!seg) return 0;
+    if (primaryManager && InPointerList(primaryManager + MGR_SEGMENTS_BEGIN_OFFSET, seg)) {
+        return primaryManager;
+    }
+    if (!worldPtr || !IsPointerLikeX64((uint64_t)worldPtr)) return 0;
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(c);
+        if (!info || info->managerOffset <= 0) continue;
+        __int64 mgr = 0;
+        if (!SafeReadPod((const void*)(worldPtr + info->managerOffset), &mgr) || !mgr || mgr == primaryManager) {
+            continue;
+        }
+        if (IsPointerLikeX64((uint64_t)mgr) && InPointerList(mgr + MGR_SEGMENTS_BEGIN_OFFSET, seg)) {
+            return mgr;
+        }
+    }
+    return 0;
+}
+
+static void TryMaskSingleDemolishSegment(__int64 worldPtr, __int64 manager, __int64 seg,
+                                         bool requireInManager,
                                          SavedPedOccupantSlice* outSaved, int maxSaved, int* ioCount)
 {
-    if (!seg || !ioCount || *ioCount >= maxSaved) return;
-    if (!InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, seg)) return;
+    if (!seg || !IsPointerLikeX64((uint64_t)seg) || !ioCount || *ioCount >= maxSaved) return;
+    if (requireInManager && !InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, seg)) return;
     for (int i = 0; i < *ioCount; ++i) {
         if (outSaved[i].seg == seg) return;
     }
-    __int64 ptsBeg = 0, ptsEnd = 0;
-    if (!SafeReadPod((const void*)(seg + SEG_POINTS_BEGIN_OFFSET), &ptsBeg) ||
-        !SafeReadPod((const void*)(seg + SEG_POINTS_END_OFFSET), &ptsEnd)) {
-        return;
-    }
-    const long long ptCount = (ptsBeg && ptsEnd > ptsBeg) ? ((ptsEnd - ptsBeg) / 0x18) : 0;
-    if (ptCount >= 7) return;
     uintptr_t occBeg = 0, occEnd = 0;
     if (!SafeReadPod((const void*)(seg + SEG_OCCUPANTS_BEGIN_OFFSET), &occBeg) ||
         !SafeReadPod((const void*)(seg + SEG_OCCUPANTS_END_OFFSET), &occEnd)) {
@@ -3363,38 +3392,80 @@ static void TryMaskSingleShortPedSegment(__int64 manager, __int64 seg,
     if (!SafeWritePod((void*)(seg + SEG_OCCUPANTS_END_OFFSET), (__int64)occBeg)) {
         return;
     }
+    slice.ownerManager = requireInManager ? manager : ResolveSegmentOwnerManager(worldPtr, manager, seg);
     slice.seg = seg;
+    slice.origBeg = (__int64)occBeg;
     slice.origEnd = (__int64)occEnd;
     slice.occCount = (int)occCount;
     ++(*ioCount);
 }
 
-// Masks transient walking-pedestrian occupants ([seg+0x38..0x40]) on < 7-pt footpath segments
-// so SingleDemolishOrUpgrade (0x5473C2 / 0x547600) never aborts asymmetrically between peers.
-static int MaskPedestrianDemolishOccupants(__int64 manager, int category,
+static void MaskSegmentVectorRange(__int64 worldPtr, __int64 manager,
+                                   const __int64* segBeg, const __int64* segEnd,
+                                   bool requireInManager,
+                                   SavedPedOccupantSlice* outSaved, int maxSaved, int* ioCount)
+{
+    if (!segBeg || !segEnd || segEnd <= segBeg) return;
+    const uintptr_t byteSpan = reinterpret_cast<uintptr_t>(segEnd) - reinterpret_cast<uintptr_t>(segBeg);
+    if ((byteSpan & 7u) != 0u || byteSpan > 64u * sizeof(__int64)) return;
+    for (const __int64* it = segBeg; it < segEnd && *ioCount < maxSaved; ++it) {
+        __int64 seg = 0;
+        if (SafeReadPod((const void*)it, &seg) && seg) {
+            TryMaskSingleDemolishSegment(worldPtr, manager, seg, requireInManager, outSaved, maxSaved, ioCount);
+        }
+    }
+}
+
+static void MaskCrossingNodeSegments(__int64 worldPtr, __int64 manager, __int64 upgNode,
+                                     SavedPedOccupantSlice* outSaved, int maxSaved, int* ioCount)
+{
+    uintptr_t d0 = 0, d8 = 0;
+    if (!SafeReadPod((const void*)(upgNode + NODE_CROSSING_OFFSET), &d0) ||
+        !d0 || !IsPointerLikeX64((uint64_t)d0)) {
+        return;
+    }
+    (void)SafeReadPod((const void*)(upgNode + NODE_CROSSING_END_OFFSET), &d8);
+    if (d8 > d0 && ((d8 - d0) & 7u) == 0u && (d8 - d0) <= 64u * sizeof(uintptr_t)) {
+        MaskSegmentVectorRange(worldPtr, manager,
+                               reinterpret_cast<const __int64*>(d0),
+                               reinterpret_cast<const __int64*>(d8),
+                               false, outSaved, maxSaved, ioCount);
+        return;
+    }
+    const __int64* crossBeg = nullptr;
+    const __int64* crossEnd = nullptr;
+    if (SafeReadPod((const void*)(d0 + NODE_ATTACHED_SEGS_BEGIN_OFFSET), &crossBeg) &&
+        SafeReadPod((const void*)(d0 + NODE_ATTACHED_SEGS_END_OFFSET), &crossEnd)) {
+        MaskSegmentVectorRange(worldPtr, manager, crossBeg, crossEnd, false, outSaved, maxSaved, ioCount);
+    }
+}
+
+// Masks transient occupants ([seg+0x38..0x40]) on all authoritative footpath demolish
+// targets/attached segments (no <7-pt cap) and on [upgNode+0xD0] crossing segments so
+// CanDemolishNode (0x564890) / CanDemolishFootpathSeg (0x56D180) never abort asymmetrically.
+static int MaskPedestrianDemolishOccupants(__int64 worldPtr, __int64 manager, int category,
                                            SavedPedOccupantSlice* outSaved, int maxSaved)
 {
-    if (category != ROAD_SYNC_CATEGORY_PEDESTRIAN || !manager || !outSaved || maxSaved <= 0) return 0;
+    if (!manager || !outSaved || maxSaved <= 0) return 0;
     int count = 0;
-    __int64 upgSeg = 0;
-    if (SafeReadPod((const void*)(manager + MGR_UPG_SEGMENT_OFFSET), &upgSeg) && upgSeg) {
-        TryMaskSingleShortPedSegment(manager, upgSeg, outSaved, maxSaved, &count);
+    if (category == ROAD_SYNC_CATEGORY_PEDESTRIAN) {
+        __int64 upgSeg = 0;
+        if (SafeReadPod((const void*)(manager + MGR_UPG_SEGMENT_OFFSET), &upgSeg) && upgSeg) {
+            TryMaskSingleDemolishSegment(worldPtr, manager, upgSeg, true, outSaved, maxSaved, &count);
+        }
     }
     __int64 upgNode = 0;
     if (SafeReadPod((const void*)(manager + MGR_UPG_NODE_OFFSET), &upgNode) &&
         upgNode && IsPointerLikeX64((uint64_t)upgNode)) {
-        __int64* attBeg = nullptr;
-        __int64* attEnd = nullptr;
-        if (SafeReadPod((const void*)(upgNode + NODE_ATTACHED_SEGS_BEGIN_OFFSET), &attBeg) &&
-            SafeReadPod((const void*)(upgNode + NODE_ATTACHED_SEGS_END_OFFSET), &attEnd) &&
-            attBeg && attEnd > attBeg && (attEnd - attBeg) <= 64) {
-            for (__int64* it = attBeg; it < attEnd && count < maxSaved; ++it) {
-                __int64 seg = 0;
-                if (SafeReadPod((const void*)it, &seg) && seg) {
-                    TryMaskSingleShortPedSegment(manager, seg, outSaved, maxSaved, &count);
-                }
+        if (category == ROAD_SYNC_CATEGORY_PEDESTRIAN) {
+            const __int64* attBeg = nullptr;
+            const __int64* attEnd = nullptr;
+            if (SafeReadPod((const void*)(upgNode + NODE_ATTACHED_SEGS_BEGIN_OFFSET), &attBeg) &&
+                SafeReadPod((const void*)(upgNode + NODE_ATTACHED_SEGS_END_OFFSET), &attEnd)) {
+                MaskSegmentVectorRange(worldPtr, manager, attBeg, attEnd, true, outSaved, maxSaved, &count);
             }
         }
+        MaskCrossingNodeSegments(worldPtr, manager, upgNode, outSaved, maxSaved, &count);
     }
     return count;
 }
@@ -3438,7 +3509,16 @@ static void RestoreLivePedestrianDemolishOccupants(__int64 manager,
     for (int i = 0; i < count; ++i) {
         const __int64 seg = saved[i].seg;
         if (!seg) continue;
-        if (InPointerList(manager + MGR_SEGMENTS_BEGIN_OFFSET, seg)) {
+        const __int64 ownerMgr = saved[i].ownerManager;
+        bool stillAlive = false;
+        if (ownerMgr != 0) {
+            stillAlive = InPointerList(ownerMgr + MGR_SEGMENTS_BEGIN_OFFSET, seg);
+        } else {
+            __int64 curBeg = 0;
+            stillAlive = SafeReadPod((const void*)(seg + SEG_OCCUPANTS_BEGIN_OFFSET), &curBeg) &&
+                         curBeg == saved[i].origBeg;
+        }
+        if (stillAlive) {
             (void)SafeWritePod((void*)(seg + SEG_OCCUPANTS_END_OFFSET), saved[i].origEnd);
         } else {
             const int occCount = (saved[i].occCount <= MAX_PED_SEG_OCCUPANTS)
@@ -3450,12 +3530,150 @@ static void RestoreLivePedestrianDemolishOccupants(__int64 manager,
     }
 }
 
+static bool MaskActiveWalkersForPedDemolishLeaf(unsigned char* exeBase,
+                                                uintptr_t* outSavedBeg,
+                                                uintptr_t* outSavedEnd)
+{
+    *outSavedBeg = 0;
+    *outSavedEnd = 0;
+    if (!exeBase) return false;
+    bool masked = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(exeBase + WORLD_ACTIVE_WALKERS_BEGIN_RVA);
+        const uintptr_t end = *reinterpret_cast<const uintptr_t*>(exeBase + WORLD_ACTIVE_WALKERS_END_RVA);
+        if (end > beg && ((end - beg) & 7u) == 0u && IsPointerLikeX64(static_cast<uint64_t>(beg))) {
+            *outSavedBeg = beg;
+            *outSavedEnd = end;
+            *reinterpret_cast<uintptr_t*>(exeBase + WORLD_ACTIVE_WALKERS_END_RVA) = beg;
+            masked = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        masked = false;
+    }
+    DiagLog_EndSafeSeh();
+    return masked;
+}
+
+static void RestoreActiveWalkersAfterPedDemolishLeaf(unsigned char* exeBase,
+                                                     uintptr_t savedBeg,
+                                                     uintptr_t savedEnd)
+{
+    if (!exeBase || savedEnd <= savedBeg) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(exeBase + WORLD_ACTIVE_WALKERS_BEGIN_RVA) == savedBeg &&
+            *reinterpret_cast<const uintptr_t*>(exeBase + WORLD_ACTIVE_WALKERS_END_RVA) == savedBeg) {
+            *reinterpret_cast<uintptr_t*>(exeBase + WORLD_ACTIVE_WALKERS_END_RVA) = savedEnd;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static bool ScrubSingleWalkerPathLeaf(uintptr_t walker,
+                                      const __int64* sortedLiveNodes,
+                                      size_t liveNodeCount)
+{
+    if (!walker || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(walker))) return false;
+    bool truncated = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const uintptr_t pathBeg = *reinterpret_cast<const uintptr_t*>(walker + WALKER_PATH_NODES_BEGIN_OFFSET);
+        const uintptr_t pathEnd = *reinterpret_cast<const uintptr_t*>(walker + WALKER_PATH_NODES_END_OFFSET);
+        if (pathBeg != 0 && pathEnd > pathBeg && ((pathEnd - pathBeg) & 7u) == 0u &&
+            IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(pathBeg))) {
+            const size_t pathCount = static_cast<size_t>((pathEnd - pathBeg) >> 3);
+            if (pathCount <= 16384u) {
+                const __int64* nodes = reinterpret_cast<const __int64*>(pathBeg);
+                for (size_t idx = 0; idx < pathCount; ++idx) {
+                    const __int64 n = nodes[idx];
+                    if (!n || !std::binary_search(sortedLiveNodes, sortedLiveNodes + liveNodeCount, n)) {
+                        *reinterpret_cast<uintptr_t*>(walker + WALKER_PATH_NODES_END_OFFSET) =
+                            pathBeg + idx * sizeof(uintptr_t);
+                        int32_t curIdx = *reinterpret_cast<const int32_t*>(walker + WALKER_CUR_NODE_IDX_OFFSET);
+                        if (idx == 0u || curIdx < 0) {
+                            curIdx = 0;
+                        } else if (curIdx >= static_cast<int32_t>(idx)) {
+                            curIdx = static_cast<int32_t>(idx) - 1;
+                        }
+                        *reinterpret_cast<int32_t*>(walker + WALKER_CUR_NODE_IDX_OFFSET) = curIdx;
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        truncated = false;
+    }
+    DiagLog_EndSafeSeh();
+    return truncated;
+}
+
+size_t RoadSync_ScrubDeletedPedestrianWalkerNodesForTest(
+    const uintptr_t* walkers, size_t walkerCount,
+    const __int64* liveNodes, size_t liveNodeCount)
+{
+    if (!walkers || walkerCount == 0u || walkerCount > 262144u) return 0u;
+    std::vector<__int64> sortedLive;
+    if (liveNodes && liveNodeCount > 0u) {
+        const size_t clampedLive = liveNodeCount <= 262144u ? liveNodeCount : 262144u;
+        sortedLive.resize(clampedLive);
+        if (!SafeMemcpyPod(sortedLive.data(), liveNodes, clampedLive * sizeof(__int64))) {
+            return 0u;
+        }
+        std::sort(sortedLive.begin(), sortedLive.end());
+    }
+    size_t scrubbed = 0u;
+    for (size_t i = 0; i < walkerCount; ++i) {
+        uintptr_t walker = 0;
+        if (!SafeReadPod(&walkers[i], &walker) || !walker) continue;
+        if (ScrubSingleWalkerPathLeaf(walker, sortedLive.data(), sortedLive.size())) {
+            ++scrubbed;
+        }
+    }
+    return scrubbed;
+}
+
+static size_t ScrubDeletedPedestrianWalkersForWorld(unsigned char* exeBase, __int64 manager)
+{
+    if (!exeBase || !manager || !IsPointerLikeX64((uint64_t)manager)) return 0u;
+    uintptr_t wBeg = 0, wEnd = 0;
+    if (!SafeReadPod(exeBase + WORLD_ACTIVE_WALKERS_BEGIN_RVA, &wBeg) ||
+        !SafeReadPod(exeBase + WORLD_ACTIVE_WALKERS_END_RVA, &wEnd) ||
+        !wBeg || wEnd <= wBeg || ((wEnd - wBeg) & 7u) != 0u ||
+        !IsPointerLikeX64((uint64_t)wBeg)) {
+        return 0u;
+    }
+    const size_t walkerCount = static_cast<size_t>((wEnd - wBeg) >> 3);
+    if (walkerCount == 0u || walkerCount > 262144u) return 0u;
+
+    __int64 nBeg = 0, nEnd = 0;
+    if (!SafeReadPod((const void*)(manager + NET_NODES_OFFSET), &nBeg) ||
+        !SafeReadPod((const void*)(manager + NET_NODES_OFFSET + 8), &nEnd) ||
+        nEnd < nBeg || ((nEnd - nBeg) & 7u) != 0 ||
+        (nBeg != 0 && !IsPointerLikeX64((uint64_t)nBeg))) {
+        return 0u;
+    }
+    const size_t liveNodeCount = (nBeg != 0 && nEnd > nBeg) ? static_cast<size_t>((nEnd - nBeg) >> 3) : 0u;
+    return RoadSync_ScrubDeletedPedestrianWalkerNodesForTest(
+        reinterpret_cast<const uintptr_t*>(wBeg), walkerCount,
+        reinterpret_cast<const __int64*>(nBeg), liveNodeCount);
+}
+
+size_t RoadSync_ScrubWorldPedestrianWalkersForTest(unsigned char* exeBase, __int64 manager)
+{
+    return ScrubDeletedPedestrianWalkersForWorld(exeBase, manager);
+}
+
 bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
 {
     std::vector<BYTE> mgrBuf(0x800u, 0);
     std::vector<BYTE> nodeBuf(0x100u, 0);
     std::vector<BYTE> shortSegBuf(0x180u, 0);
     std::vector<BYTE> longSegBuf(0x180u, 0);
+    std::vector<BYTE> crossSegBuf(0x180u, 0);
     std::vector<BYTE> occ0Buf(0x900u, 0);
     std::vector<BYTE> occ1Buf(0x900u, 0);
     std::vector<RoadSyncPoint> ptsBuf(16u);
@@ -3464,10 +3682,12 @@ bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
     const __int64 node = reinterpret_cast<__int64>(nodeBuf.data());
     const __int64 shortSeg = reinterpret_cast<__int64>(shortSegBuf.data());
     const __int64 longSeg = reinterpret_cast<__int64>(longSegBuf.data());
+    const __int64 crossSeg = reinterpret_cast<__int64>(crossSegBuf.data());
     const uintptr_t occ0 = reinterpret_cast<uintptr_t>(occ0Buf.data());
     const uintptr_t occ1 = reinterpret_cast<uintptr_t>(occ1Buf.data());
 
-    // shortSeg has 6 interior points (< 7 -> masked); longSeg has 7 interior points (>= 7 -> untouched).
+    // Both <7-pt (shortSeg, 6 pts) and >=7-pt (longSeg, 7 pts) pedestrian segments plus
+    // [node + 0xD0..0xD8) crossing segments must mask transient occupants during lockstep demolish.
     *(__int64*)(shortSeg + SEG_POINTS_BEGIN_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data());
     *(__int64*)(shortSeg + SEG_POINTS_END_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data() + 6);
     *(__int64*)(longSeg + SEG_POINTS_BEGIN_OFFSET) = reinterpret_cast<__int64>(ptsBuf.data());
@@ -3475,43 +3695,59 @@ bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
 
     uintptr_t shortOccVec[2] = { occ0, occ1 };
     uintptr_t longOccVec[1] = { occ0 };
+    uintptr_t crossOccVec[1] = { occ1 };
     *(uintptr_t**)(shortSeg + SEG_OCCUPANTS_BEGIN_OFFSET) = shortOccVec;
     *(uintptr_t**)(shortSeg + SEG_OCCUPANTS_END_OFFSET) = shortOccVec + 2;
     *(uintptr_t**)(longSeg + SEG_OCCUPANTS_BEGIN_OFFSET) = longOccVec;
     *(uintptr_t**)(longSeg + SEG_OCCUPANTS_END_OFFSET) = longOccVec + 1;
+    *(uintptr_t**)(crossSeg + SEG_OCCUPANTS_BEGIN_OFFSET) = crossOccVec;
+    *(uintptr_t**)(crossSeg + SEG_OCCUPANTS_END_OFFSET) = crossOccVec + 1;
 
     uintptr_t occ0PathVec[3] = { (uintptr_t)longSeg, (uintptr_t)shortSeg, (uintptr_t)node };
-    uintptr_t occ1PathVec[1] = { (uintptr_t)shortSeg };
+    uintptr_t occ1PathVec[2] = { (uintptr_t)shortSeg, (uintptr_t)crossSeg };
     *(uintptr_t**)(occ0 + OCC_PATH_SEGS_BEGIN_OFFSET) = occ0PathVec;
     *(uintptr_t**)(occ0 + OCC_PATH_SEGS_END_OFFSET) = occ0PathVec + 3;
     *(uintptr_t**)(occ1 + OCC_PATH_SEGS_BEGIN_OFFSET) = occ1PathVec;
-    *(uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) = occ1PathVec + 1;
+    *(uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) = occ1PathVec + 2;
 
     __int64 mgrSegs[2] = { shortSeg, longSeg };
+    __int64 crossSegs[1] = { crossSeg };
     *(__int64**)(mgr + MGR_SEGMENTS_BEGIN_OFFSET) = mgrSegs;
     *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET) = mgrSegs + 2;
     *(__int64**)(node + NODE_ATTACHED_SEGS_BEGIN_OFFSET) = mgrSegs;
     *(__int64**)(node + NODE_ATTACHED_SEGS_END_OFFSET) = mgrSegs + 2;
     *(__int64*)(mgr + MGR_UPG_NODE_OFFSET) = node;
 
-    SavedPedOccupantSlice saved[4] = {};
-    if (MaskPedestrianDemolishOccupants(mgr, ROAD_SYNC_CATEGORY_ROAD, saved, 4) != 0) return false;
-    const int masked = MaskPedestrianDemolishOccupants(mgr, ROAD_SYNC_CATEGORY_PEDESTRIAN, saved, 4);
-    if (masked != 1) return false;
+    SavedPedOccupantSlice saved[6] = {};
+    if (MaskPedestrianDemolishOccupants(0, mgr, ROAD_SYNC_CATEGORY_ROAD, saved, 6) != 0) return false;
+
+    *(__int64**)(node + NODE_CROSSING_OFFSET) = crossSegs;
+    *(__int64**)(node + NODE_CROSSING_END_OFFSET) = crossSegs + 1;
+    const int masked = MaskPedestrianDemolishOccupants(0, mgr, ROAD_SYNC_CATEGORY_PEDESTRIAN, saved, 6);
+    if (masked != 3) return false;
     if (*(const uintptr_t*)(shortSeg + SEG_OCCUPANTS_END_OFFSET) !=
         *(const uintptr_t*)(shortSeg + SEG_OCCUPANTS_BEGIN_OFFSET)) {
         return false;
     }
-    if (*(const uintptr_t**)(longSeg + SEG_OCCUPANTS_END_OFFSET) != longOccVec + 1) return false;
+    if (*(const uintptr_t*)(longSeg + SEG_OCCUPANTS_END_OFFSET) !=
+        *(const uintptr_t*)(longSeg + SEG_OCCUPANTS_BEGIN_OFFSET)) {
+        return false;
+    }
+    if (*(const uintptr_t*)(crossSeg + SEG_OCCUPANTS_END_OFFSET) !=
+        *(const uintptr_t*)(crossSeg + SEG_OCCUPANTS_BEGIN_OFFSET)) {
+        return false;
+    }
 
     if (!simulateSegmentDeleted) {
         RestoreLivePedestrianDemolishOccupants(mgr, saved, masked);
         return *(const uintptr_t**)(shortSeg + SEG_OCCUPANTS_END_OFFSET) == shortOccVec + 2 &&
+               *(const uintptr_t**)(longSeg + SEG_OCCUPANTS_END_OFFSET) == longOccVec + 1 &&
+               *(const uintptr_t**)(crossSeg + SEG_OCCUPANTS_END_OFFSET) == crossOccVec + 1 &&
                *(const uintptr_t**)(occ0 + OCC_PATH_SEGS_END_OFFSET) == occ0PathVec + 3 &&
-               *(const uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) == occ1PathVec + 1;
+               *(const uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) == occ1PathVec + 2;
     }
 
-    // Simulate commit() deleting & freeing shortSeg: remove from mgrSegs and poison shortSeg memory.
+    // Simulate commit() deleting & freeing shortSeg while keeping longSeg and foreign crossSeg alive.
     __int64 keptSegs[1] = { longSeg };
     *(__int64**)(mgr + MGR_SEGMENTS_BEGIN_OFFSET) = keptSegs;
     *(__int64**)(mgr + MGR_SEGMENTS_END_OFFSET) = keptSegs + 1;
@@ -3519,9 +3755,12 @@ bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
 
     RestoreLivePedestrianDemolishOccupants(mgr, saved, masked);
     if (shortSegBuf[SEG_OCCUPANTS_END_OFFSET] != 0xDDu) return false;
+    if (*(const uintptr_t**)(longSeg + SEG_OCCUPANTS_END_OFFSET) != longOccVec + 1) return false;
+    if (*(const uintptr_t**)(crossSeg + SEG_OCCUPANTS_END_OFFSET) != crossOccVec + 1) return false;
     if (*(const uintptr_t**)(occ0 + OCC_PATH_SEGS_END_OFFSET) != occ0PathVec + 2) return false;
     if (occ0PathVec[0] != (uintptr_t)longSeg || occ0PathVec[1] != (uintptr_t)node) return false;
-    return *(const uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) == occ1PathVec;
+    return *(const uintptr_t**)(occ1 + OCC_PATH_SEGS_END_OFFSET) == occ1PathVec + 1 &&
+           occ1PathVec[0] == (uintptr_t)crossSeg;
 }
 
 bool RoadSync_TestDidDemolishCommitRemove()
@@ -3603,6 +3842,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
     InterlockedIncrement(&g_applyingSegment);
     bool foreignReplay = !Determinism_IsActive();
     if (foreignReplay) TerrainSync_BeginForeignReplay();
+    DiagLog_BeginSafeSeh();
     __try {
         __int64 manager = *(__int64*)(thisPtr + info->managerOffset);
         if (manager) {
@@ -3666,17 +3906,31 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
                             ManagerDemolishTopology topoBefore = {};
                             ManagerDemolishTopology topoAfter = {};
                             int savedPedOccCount = 0;
+                            uintptr_t savedWalkersBeg = 0, savedWalkersEnd = 0;
+                            bool walkersMasked = false;
                             MeasureManagerDemolishTopology(manager, &topoBefore);
                             *(int*)(manager + MGR_UPG_OLD_TYPE_OFFSET) = -1;
                             memset(g_savedPedOccScratch, 0, sizeof(g_savedPedOccScratch));
                             savedPedOccCount = MaskPedestrianDemolishOccupants(
-                                manager, m.category, g_savedPedOccScratch, MAX_MASKED_PED_SEGS);
+                                thisPtr, manager, m.category, g_savedPedOccScratch, MAX_MASKED_PED_SEGS);
+                            if (m.category == ROAD_SYNC_CATEGORY_PEDESTRIAN) {
+                                walkersMasked = MaskActiveWalkersForPedDemolishLeaf(
+                                    g_exeBase, &savedWalkersBeg, &savedWalkersEnd);
+                            }
                             __try {
                                 commit(manager, 0, 0, 0, 0, 0, 0);
                             } __finally {
+                                if (walkersMasked) {
+                                    RestoreActiveWalkersAfterPedDemolishLeaf(
+                                        g_exeBase, savedWalkersBeg, savedWalkersEnd);
+                                }
                                 RestoreLivePedestrianDemolishOccupants(manager, g_savedPedOccScratch, savedPedOccCount);
                             }
                             MeasureManagerDemolishTopology(manager, &topoAfter);
+                            const bool topoChanged = HasDemolishTopologyChanged(topoBefore, topoAfter);
+                            if (m.category == ROAD_SYNC_CATEGORY_PEDESTRIAN && topoChanged) {
+                                (void)ScrubDeletedPedestrianWalkersForWorld(g_exeBase, manager);
+                            }
                             *outRemoved = DidDemolishCommitRemove(manager, commit, topoBefore, topoAfter);
                         }
                     }
@@ -3696,6 +3950,7 @@ static bool ApplyDemolishInner(const RoadSyncDemolishMsg& m, bool* outRemoved)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         threw = true;
     }
+    DiagLog_EndSafeSeh();
     if (foreignReplay) TerrainSync_EndForeignReplay();
     InterlockedDecrement(&g_applyingSegment);
     if (threw) Logf("republicmp  ROAD_SYNC: <exception applying demolish>");

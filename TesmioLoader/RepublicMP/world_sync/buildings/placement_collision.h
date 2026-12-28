@@ -62,3 +62,17 @@ bool PlacementCollision_TestBuildShortlistWholeNetwork(
     __int64 network, float minPt[3], float maxPt[3], float margin,
     void (*mockOrigFn)(__int64, float*, float*, float),
     void (*mockPushBackFn)(void*, const __int64*) = nullptr);
+
+// Fast-path diagnostics & unit-test counters for stamped whole-map shortlists.
+void PlacementCollision_GetShortlistFastPathStatsForTest(
+    unsigned long long* outEmptySkips,
+    unsigned long long* outShortlistHits,
+    unsigned long long* outFullFallbacks);
+void PlacementCollision_ResetShortlistFastPathStatsForTest();
+
+bool PlacementCollision_TestQueryFastPath(
+    __int64 network, __int64 a10,
+    bool (*mockOrigFn)(__int64, __int64, float, float,
+                       __int64, __int64, __int64, __int64, __int64, __int64,
+                       __int64, __int64, __int64, __int64, __int64, __int64,
+                       __int64, __int64, __int64, __int64));

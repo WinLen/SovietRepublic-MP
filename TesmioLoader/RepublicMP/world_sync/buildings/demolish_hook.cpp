@@ -322,6 +322,291 @@ static DestroyBuildingFn o_destroyBuilding = nullptr;
 static BuildingDtorFn o_buildingDtor = nullptr;
 static thread_local void* t_destroyingWorld = nullptr;
 static thread_local BYTE* t_destroyingBld = nullptr;
+static thread_local bool t_inDestroyBuildingTest = false;
+
+#ifndef MGR_VIEWLIST_BEGIN_OFFSET
+#define MGR_VIEWLIST_BEGIN_OFFSET 0xAA0
+#endif
+#ifndef MGR_VIEWLIST_SECONDARY_BEGIN_OFFSET
+#define MGR_VIEWLIST_SECONDARY_BEGIN_OFFSET 0xAB8
+#endif
+static constexpr unsigned int kDemolishRendererRva    = 0x9E03A0u;
+static constexpr unsigned int kDemolishRendererCsOff  = 0x80u;
+static constexpr size_t       kDemolishViewListSlack  = 64u;
+static constexpr int          kMaxDemolishNetworkMgrs = ROAD_SYNC_CATEGORY_COUNT + 2;
+
+struct SavedDemolishViewHeader {
+    __int64 begin;
+    __int64 end;
+    __int64 cap;
+    __int64 mountedBuf;
+};
+
+struct SavedDemolishMgrScope {
+    __int64 mgr;
+    size_t committedBefore;
+    SavedDemolishViewHeader lists[2];
+    std::vector<__int64> scratch[2];
+};
+
+struct DemolishWholeMapScopeState {
+    int depth = 0;
+    CRITICAL_SECTION* rendererCs = nullptr;
+    SavedDemolishMgrScope mgrs[kMaxDemolishNetworkMgrs];
+    int mgrCount = 0;
+};
+
+static thread_local DemolishWholeMapScopeState t_demolishViewScope;
+
+static CRITICAL_SECTION* TryAcquireDemolishRendererLockLeaf()
+{
+    if (!g_exeBase) return nullptr;
+    CRITICAL_SECTION* locked = nullptr;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const __int64 renderer = *reinterpret_cast<const __int64*>(g_exeBase + kDemolishRendererRva);
+        if (renderer && IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(renderer))) {
+            CRITICAL_SECTION* cs = reinterpret_cast<CRITICAL_SECTION*>(renderer + kDemolishRendererCsOff);
+            const ULONGLONG deadline = GetTickCount64() + (Determinism_IsActive() ? 500ull : 100ull);
+            do {
+                if (TryEnterCriticalSection(cs)) {
+                    locked = cs;
+                    break;
+                }
+                SwitchToThread();
+            } while (GetTickCount64() < deadline);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        locked = nullptr;
+    }
+    DiagLog_EndSafeSeh();
+    return locked;
+}
+
+static bool ReadManagerSegmentsAndViewsLeaf(__int64 mgr,
+                                            const __int64** outSegBegin,
+                                            size_t* outSegCount,
+                                            SavedDemolishViewHeader outHeaders[2])
+{
+    *outSegBegin = nullptr;
+    *outSegCount = 0;
+    memset(outHeaders, 0, sizeof(SavedDemolishViewHeader) * 2);
+    if (!mgr || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(mgr))) return false;
+
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const __int64 wb = *reinterpret_cast<const __int64*>(mgr + MGR_SEGMENTS_BEGIN_OFFSET);
+        const __int64 we = *reinterpret_cast<const __int64*>(mgr + MGR_SEGMENTS_END_OFFSET);
+        if (we >= wb && ((we - wb) & 7) == 0) {
+            const size_t n = static_cast<size_t>((we - wb) >> 3);
+            if (n <= 500000u && (n == 0u || IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(wb)))) {
+                const int offs[2] = { MGR_VIEWLIST_BEGIN_OFFSET, MGR_VIEWLIST_SECONDARY_BEGIN_OFFSET };
+                for (int k = 0; k < 2; ++k) {
+                    outHeaders[k].begin = *reinterpret_cast<const __int64*>(mgr + offs[k]);
+                    outHeaders[k].end   = *reinterpret_cast<const __int64*>(mgr + offs[k] + 8);
+                    outHeaders[k].cap   = *reinterpret_cast<const __int64*>(mgr + offs[k] + 16);
+                }
+                *outSegBegin = reinterpret_cast<const __int64*>(wb);
+                *outSegCount = n;
+                ok = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static bool MountManagerScratchViewsLeaf(__int64 mgr,
+                                         __int64* buf0, size_t count, size_t cap0,
+                                         __int64* buf1, size_t cap1,
+                                         SavedDemolishViewHeader ioHeaders[2])
+{
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        __int64* const bufs[2] = { buf0, buf1 };
+        const size_t caps[2]   = { cap0, cap1 };
+        const int offs[2]      = { MGR_VIEWLIST_BEGIN_OFFSET, MGR_VIEWLIST_SECONDARY_BEGIN_OFFSET };
+        for (int k = 0; k < 2; ++k) {
+            const __int64 b = reinterpret_cast<__int64>(bufs[k]);
+            *reinterpret_cast<__int64*>(mgr + offs[k])      = b;
+            *reinterpret_cast<__int64*>(mgr + offs[k] + 8)  = reinterpret_cast<__int64>(bufs[k] + count);
+            *reinterpret_cast<__int64*>(mgr + offs[k] + 16) = reinterpret_cast<__int64>(bufs[k] + caps[k]);
+            ioHeaders[k].mountedBuf = b;
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void RestoreManagerViewHeaderLeaf(__int64 mgr, int headerOff,
+                                         const SavedDemolishViewHeader& saved,
+                                         const __int64* sortedLive, size_t liveCount,
+                                         bool scrubDeleted)
+{
+    DiagLog_BeginSafeSeh();
+    __try {
+        if (*reinterpret_cast<const __int64*>(mgr + headerOff) == saved.mountedBuf) {
+            __int64 restoredEnd = saved.end;
+            if (scrubDeleted && saved.begin != 0 && saved.end > saved.begin &&
+                ((saved.end - saved.begin) & 7) == 0 &&
+                IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(saved.begin))) {
+                __int64* arr = reinterpret_cast<__int64*>(saved.begin);
+                const size_t oldCount = static_cast<size_t>((saved.end - saved.begin) >> 3);
+                if (oldCount <= 500000u) {
+                    size_t writeIdx = 0;
+                    for (size_t i = 0; i < oldCount; ++i) {
+                        if (std::binary_search(sortedLive, sortedLive + liveCount, arr[i])) {
+                            if (writeIdx != i) arr[writeIdx] = arr[i];
+                            ++writeIdx;
+                        }
+                    }
+                    restoredEnd = reinterpret_cast<__int64>(arr + writeIdx);
+                }
+            }
+            *reinterpret_cast<__int64*>(mgr + headerOff)      = saved.begin;
+            *reinterpret_cast<__int64*>(mgr + headerOff + 8)  = restoredEnd;
+            *reinterpret_cast<__int64*>(mgr + headerOff + 16) = saved.cap;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static void CollectWorldNetworkManagers(__int64 worldPtr, __int64 outMgrs[kMaxDemolishNetworkMgrs], int* outCount)
+{
+    *outCount = 0;
+    if (!worldPtr || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(worldPtr))) return;
+    int offsets[kMaxDemolishNetworkMgrs] = {};
+    int offCount = 0;
+    for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT; ++c) {
+        const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(c);
+        if (info && info->managerOffset > 0) offsets[offCount++] = info->managerOffset;
+    }
+    offsets[offCount++] = SECOND_RAIL_NETWORK_OFFSET;
+    offsets[offCount++] = WORLD_AIRTAXI_MGR_OFFSET;
+
+    for (int i = 0; i < offCount && *outCount < kMaxDemolishNetworkMgrs; ++i) {
+        __int64 mgr = 0;
+        if (!SafeReadPod(reinterpret_cast<const void*>(worldPtr + offsets[i]), &mgr)) continue;
+        if (!mgr || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(mgr))) continue;
+        bool dup = false;
+        for (int j = 0; j < *outCount; ++j) {
+            if (outMgrs[j] == mgr) { dup = true; break; }
+        }
+        if (!dup) outMgrs[(*outCount)++] = mgr;
+    }
+}
+
+bool DemolishHook_BeginWholeMapViewListScope(__int64 worldPtr)
+{
+    if (!worldPtr || !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(worldPtr))) return false;
+    DemolishWholeMapScopeState& st = t_demolishViewScope;
+    if (st.depth > 0) {
+        ++st.depth;
+        return true;
+    }
+
+    __int64 mgrPtrs[kMaxDemolishNetworkMgrs] = {};
+    int foundMgrs = 0;
+    CollectWorldNetworkManagers(worldPtr, mgrPtrs, &foundMgrs);
+    if (foundMgrs <= 0) return false;
+
+    st.rendererCs = TryAcquireDemolishRendererLockLeaf();
+    st.mgrCount = 0;
+    for (int i = 0; i < foundMgrs; ++i) {
+        const __int64* segBegin = nullptr;
+        size_t segCount = 0;
+        SavedDemolishViewHeader headers[2] = {};
+        if (!ReadManagerSegmentsAndViewsLeaf(mgrPtrs[i], &segBegin, &segCount, headers)) continue;
+
+        SavedDemolishMgrScope& slot = st.mgrs[st.mgrCount];
+        slot.mgr = mgrPtrs[i];
+        slot.committedBefore = segCount;
+        slot.lists[0] = headers[0];
+        slot.lists[1] = headers[1];
+        slot.scratch[0].assign(segCount + kDemolishViewListSlack, 0);
+        slot.scratch[1].assign(segCount + kDemolishViewListSlack, 0);
+        if (segCount > 0u) {
+            if (!SafeMemcpyPod(slot.scratch[0].data(), segBegin, segCount * sizeof(__int64))) continue;
+            memcpy(slot.scratch[1].data(), slot.scratch[0].data(), segCount * sizeof(__int64));
+        }
+        if (MountManagerScratchViewsLeaf(slot.mgr,
+                                         slot.scratch[0].data(), segCount, slot.scratch[0].size(),
+                                         slot.scratch[1].data(), slot.scratch[1].size(),
+                                         slot.lists)) {
+            ++st.mgrCount;
+        }
+    }
+
+    if (st.mgrCount == 0) {
+        if (st.rendererCs) {
+            LeaveCriticalSection(st.rendererCs);
+            st.rendererCs = nullptr;
+        }
+        return false;
+    }
+    st.depth = 1;
+    return true;
+}
+
+void DemolishHook_EndWholeMapViewListScope()
+{
+    DemolishWholeMapScopeState& st = t_demolishViewScope;
+    if (st.depth <= 0) return;
+    if (--st.depth > 0) return;
+
+    std::vector<__int64> sortedLive;
+    for (int i = st.mgrCount - 1; i >= 0; --i) {
+        SavedDemolishMgrScope& slot = st.mgrs[i];
+        const __int64* liveBegin = nullptr;
+        size_t liveCount = 0;
+        SavedDemolishViewHeader unusedHeaders[2] = {};
+        const bool readAfter = ReadManagerSegmentsAndViewsLeaf(slot.mgr, &liveBegin, &liveCount, unusedHeaders);
+        const bool scrubDeleted = readAfter && liveCount < slot.committedBefore;
+        sortedLive.clear();
+        if (scrubDeleted && liveCount > 0u) {
+            sortedLive.resize(liveCount);
+            if (SafeMemcpyPod(sortedLive.data(), liveBegin, liveCount * sizeof(__int64))) {
+                std::sort(sortedLive.begin(), sortedLive.end());
+            } else {
+                sortedLive.clear();
+            }
+        }
+        RestoreManagerViewHeaderLeaf(slot.mgr, MGR_VIEWLIST_BEGIN_OFFSET, slot.lists[0],
+                                     sortedLive.data(), sortedLive.size(), scrubDeleted);
+        RestoreManagerViewHeaderLeaf(slot.mgr, MGR_VIEWLIST_SECONDARY_BEGIN_OFFSET, slot.lists[1],
+                                     sortedLive.data(), sortedLive.size(), scrubDeleted);
+        slot.scratch[0].clear();
+        slot.scratch[1].clear();
+        slot.mgr = 0;
+    }
+    st.mgrCount = 0;
+    if (st.rendererCs) {
+        LeaveCriticalSection(st.rendererCs);
+        st.rendererCs = nullptr;
+    }
+}
+
+struct ScopedDemolishWholeMapViewLists {
+    bool active;
+    explicit ScopedDemolishWholeMapViewLists(__int64 worldPtr, bool enable)
+        : active(enable && DemolishHook_BeginWholeMapViewListScope(worldPtr))
+    {
+    }
+    ~ScopedDemolishWholeMapViewLists()
+    {
+        if (active) DemolishHook_EndWholeMapViewListScope();
+    }
+    ScopedDemolishWholeMapViewLists(const ScopedDemolishWholeMapViewLists&) = delete;
+    ScopedDemolishWholeMapViewLists& operator=(const ScopedDemolishWholeMapViewLists&) = delete;
+};
 
 static bool ReadBuildingCitizenVecRange(const BYTE* bld, unsigned vecOff, uintptr_t* outBegin, uintptr_t* outEnd)
 {
@@ -716,6 +1001,16 @@ static void HookedDestroyBuilding(void* world, BYTE* bld, unsigned char flag)
     if (bld) {
         Commands_NotifyBuildingDestroyed(reinterpret_cast<uintptr_t>(bld));
     }
+    const bool sessionOrTestActive =
+        t_inDestroyBuildingTest ||
+        ((SaveSync_GetState() != SESSION_IDLE || Determinism_SessionRunning() || IsDualTestbed()) &&
+         !SaveSync_IsWorldLoadInProgress() && !SaveSync_IsShuttingDown());
+    const bool worldMatchesGlobal =
+        t_inDestroyBuildingTest ||
+        (g_exeBase != nullptr &&
+         reinterpret_cast<uintptr_t>(world) == reinterpret_cast<uintptr_t>(g_exeBase + WORLD_THIS_RVA));
+    ScopedDemolishWholeMapViewLists wholeViewScope(
+        reinterpret_cast<__int64>(world), sessionOrTestActive && worldMatchesGlobal);
     struct ScopedDestroyCtx {
         void* prevWorld;
         BYTE* prevBld;
@@ -737,8 +1032,11 @@ void DemolishHook_InvokeDestroyBuildingForTest(void* world, unsigned char* bld,
                                                void (*mockDestroy)(void*, unsigned char*, unsigned char))
 {
     DestroyBuildingFn prev = o_destroyBuilding;
+    const bool prevTestFlag = t_inDestroyBuildingTest;
     o_destroyBuilding = reinterpret_cast<DestroyBuildingFn>(mockDestroy);
+    t_inDestroyBuildingTest = true;
     HookedDestroyBuilding(world, bld, 1);
+    t_inDestroyBuildingTest = prevTestFlag;
     o_destroyBuilding = prev;
 }
 
@@ -804,48 +1102,57 @@ static void AssignDemolishOfficeIfRequested(__int64 thisPtr, __int64 building, c
 bool DemolishHook_CallOriginal(__int64 thisPtr, __int64 building, const BuildSyncMsg& msg)
 {
     DemolishFn fn = g_origDemolish ? g_origDemolish : (DemolishFn)(g_exeBase + HOOK_DEMOLISH_RVA);
+    const bool viewScoped = DemolishHook_BeginWholeMapViewListScope(thisPtr);
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
     __try {
-        const bool alreadyDemolishing = (*(unsigned char*)(building + BLD_IS_DEMOLITION_SITE_OFFSET) != 0);
-        if (alreadyDemolishing) {
-            if (msg.assignFromTool && IsInBuildingsVector(building)) {
-                AssignDemolishOfficeIfRequested(thisPtr, building, msg);
-            }
-            return true;
-        }
-
-        BuildMode savedMode = BuildMode_Read();
-        BuildMode applyMode = msg.mode;
-        if (msg.assignFromTool) {
-            applyMode.rub = 0;
-            applyMode.usd = 0;
-        }
-        BuildMode_Write(applyMode);
-        *(unsigned char*)(building + OBJ_DEMOLISH_FLAG_OFFSET) = msg.demolishEb1;
-
-        InterlockedIncrement(&g_depth);
         __try {
-            fn(thisPtr, building, msg.demolishArgs[0], msg.demolishArgs[1], msg.demolishArgs[2],
-               msg.demolishArgs[3], msg.demolishArgs[4]);
-        } __finally {
-            InterlockedDecrement(&g_depth);
-            BuildMode_Write(savedMode);
-        }
+            const bool alreadyDemolishing = (*(unsigned char*)(building + BLD_IS_DEMOLITION_SITE_OFFSET) != 0);
+            if (alreadyDemolishing) {
+                if (msg.assignFromTool && IsInBuildingsVector(building)) {
+                    AssignDemolishOfficeIfRequested(thisPtr, building, msg);
+                }
+                ok = true;
+            } else {
+                BuildMode savedMode = BuildMode_Read();
+                BuildMode applyMode = msg.mode;
+                if (msg.assignFromTool) {
+                    applyMode.rub = 0;
+                    applyMode.usd = 0;
+                }
+                BuildMode_Write(applyMode);
+                *(unsigned char*)(building + OBJ_DEMOLISH_FLAG_OFFSET) = msg.demolishEb1;
 
-        if (IsInBuildingsVector(building)) {
-            if (msg.demolishEb1 != 0) {
-                *(int*)(building + 0x630) = msg.sliderValue;
+                InterlockedIncrement(&g_depth);
+                __try {
+                    fn(thisPtr, building, msg.demolishArgs[0], msg.demolishArgs[1], msg.demolishArgs[2],
+                       msg.demolishArgs[3], msg.demolishArgs[4]);
+                } __finally {
+                    InterlockedDecrement(&g_depth);
+                    BuildMode_Write(savedMode);
+                }
+
+                if (IsInBuildingsVector(building)) {
+                    if (msg.demolishEb1 != 0) {
+                        *(int*)(building + 0x630) = msg.sliderValue;
+                    }
+                    if (msg.fromDialog424 && *(int*)(thisPtr + 0x5E0) > 1) {
+                        if (msg.autoSearchOffices == 0)
+                            *(unsigned char*)(building + 0x879) = 0;
+                        int maxW = *(int*)(building + 0x62C);
+                        *(int*)(building + 0x630) = (msg.sliderValue < maxW) ? msg.sliderValue : maxW;
+                    }
+                    AssignDemolishOfficeIfRequested(thisPtr, building, msg);
+                }
+                ok = true;
             }
-            if (msg.fromDialog424 && *(int*)(thisPtr + 0x5E0) > 1) {
-                if (msg.autoSearchOffices == 0)
-                    *(unsigned char*)(building + 0x879) = 0;
-                int maxW = *(int*)(building + 0x62C);
-                *(int*)(building + 0x630) = (msg.sliderValue < maxW) ? msg.sliderValue : maxW;
-            }
-            AssignDemolishOfficeIfRequested(thisPtr, building, msg);
+        } __finally {
+            if (viewScoped) DemolishHook_EndWholeMapViewListScope();
         }
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logf("republicmp  DEMOLISH: <exception replaying demolition>");
-        return false;
+        ok = false;
     }
+    DiagLog_EndSafeSeh();
+    return ok;
 }
