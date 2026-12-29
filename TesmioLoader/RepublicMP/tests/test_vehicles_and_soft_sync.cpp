@@ -6341,3 +6341,362 @@ bool Test_V1839_DesyncFixesAndSoftSync()
 
     return allOk;
 }
+
+namespace {
+
+static void InitV1839MockStructure(std::vector<BYTE>& bld, std::vector<BYTE>& bldType,
+                                   int id, int32_t cat, float x, float z, float prog)
+{
+    bld.assign(BUILDING_STRUCT_BYTES, 0u);
+    bldType.assign(0x400u, 0u);
+    *reinterpret_cast<int32_t*>(bldType.data() + BLD_TYPE_CATEGORY_OFFSET) = cat;
+    *reinterpret_cast<int32_t*>(bld.data() + 0u) = id;
+    *reinterpret_cast<BYTE**>(bld.data() + BLD_TYPE_OFFSET) = bldType.data();
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET + 0u) = x;
+    *reinterpret_cast<float*>(bld.data() + OBJ_POS_OFFSET + 8u) = z;
+    *reinterpret_cast<float*>(bld.data() + BLD_PROGRESS_OFFSET) = prog;
+    bld[BLD_RENDER_VISIBLE_OFFSET] = 0u;
+    bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
+}
+
+static size_t CountPtrOccurrences(uintptr_t beg, uintptr_t end, const BYTE* target)
+{
+    if (!beg || end < beg) return 0u;
+    size_t hits = 0u;
+    const size_t n = (end - beg) / sizeof(uintptr_t);
+    const auto* arr = reinterpret_cast<const BYTE* const*>(beg);
+    for (size_t i = 0; i < n; ++i) {
+        if (arr[i] == target) ++hits;
+    }
+    return hits;
+}
+
+static bool TestSwapPlacementBuildingListsIncludesConstructionsAndDedupsFields()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    ViewListScope_Bind(&g_mockHost);
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> mockRenderer(0x200u, 0u);
+    auto* cs = reinterpret_cast<CRITICAL_SECTION*>(mockRenderer.data() + 0x80u);
+    InitializeCriticalSection(cs);
+    *reinterpret_cast<BYTE**>(g_mockExeBuffer + 0x9E03A0u) = mockRenderer.data();
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A20u, reinterpret_cast<void*>(&MockV1837_GameAlloc));
+    WriteAbsJmp12(g_mockExeBuffer + 0x1A90u, reinterpret_cast<void*>(&MockV1837_GameFree));
+
+    std::vector<BYTE> bldNormal, typeNormal;
+    std::vector<BYTE> fieldDual, typeField;
+    std::vector<BYTE> conUnfin, typeCon;
+    std::vector<BYTE> conRemoved, typeConRem;
+    std::vector<BYTE> conOutside, typeConOut;
+    InitV1839MockStructure(bldNormal, typeNormal, 10, 5, 40.0f, 40.0f, 1.0f);
+    InitV1839MockStructure(fieldDual, typeField, 11, BLD_CAT_FARM_FIELD, 80.0f, 80.0f, 1.0f);
+    InitV1839MockStructure(conUnfin, typeCon, 12, 11, 110.0f, 110.0f, 0.35f);
+    InitV1839MockStructure(conRemoved, typeConRem, 13, 11, 140.0f, 140.0f, 0.20f);
+    InitV1839MockStructure(conOutside, typeConOut, 14, 11, 900.0f, 900.0f, 0.50f);
+
+    std::vector<BYTE*> bldVec = { bldNormal.data(), fieldDual.data() };
+    std::vector<BYTE*> conVec = { fieldDual.data(), conUnfin.data(), conRemoved.data(), conOutside.data() };
+    std::vector<BYTE*> origVis = { bldNormal.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVec);
+    WriteMockVectorHeader(world + WORLD_VISIBLE_BLDS_OFFSET, origVis);
+
+    const bool began = ViewListScope_BeginPlacement(-400.0f, -400.0f, 400.0f, 400.0f, 0);
+    bool ok = began;
+    if (ok) {
+        const uintptr_t visBeg = *reinterpret_cast<const uintptr_t*>(world + WORLD_VISIBLE_BLDS_OFFSET);
+        const uintptr_t visEnd = *reinterpret_cast<const uintptr_t*>(world + WORLD_VISIBLE_BLDS_OFFSET + 8u);
+        ok = ((visEnd - visBeg) == 4u * sizeof(uintptr_t)) &&
+             (CountPtrOccurrences(visBeg, visEnd, bldNormal.data()) == 1u) &&
+             (CountPtrOccurrences(visBeg, visEnd, fieldDual.data()) == 1u) &&
+             (CountPtrOccurrences(visBeg, visEnd, conUnfin.data()) == 1u) &&
+             (CountPtrOccurrences(visBeg, visEnd, conRemoved.data()) == 1u) &&
+             (CountPtrOccurrences(visBeg, visEnd, conOutside.data()) == 0u) &&
+             (bldNormal[BLD_RENDER_VISIBLE_OFFSET] == 1u) &&
+             (fieldDual[BLD_RENDER_VISIBLE_OFFSET] == 1u) &&
+             (conUnfin[BLD_RENDER_VISIBLE_OFFSET] == 1u) &&
+             (conRemoved[BLD_RENDER_VISIBLE_OFFSET] == 1u) &&
+             (conOutside[BLD_RENDER_VISIBLE_OFFSET] == 0u);
+
+        // Simulate demolition removing conRemoved from WORLD_CONSTRUCTIONS_OFFSET mid-scope.
+        conVec = { fieldDual.data(), conUnfin.data(), conOutside.data() };
+        WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVec);
+        conRemoved[BLD_RENDER_VISIBLE_OFFSET] = 0x5Au;
+
+        ViewListScope_End();
+    }
+    DeleteCriticalSection(cs);
+
+    TEST_CHECK(ok);
+    TEST_CHECK(bldNormal[BLD_RENDER_VISIBLE_OFFSET] == 0u);
+    TEST_CHECK(fieldDual[BLD_RENDER_VISIBLE_OFFSET] == 0u);
+    TEST_CHECK(conUnfin[BLD_RENDER_VISIBLE_OFFSET] == 0u);
+    TEST_CHECK(conRemoved[BLD_RENDER_VISIBLE_OFFSET] == 0x5Au);
+    TEST_CHECK(*reinterpret_cast<BYTE***>(world + WORLD_VISIBLE_BLDS_OFFSET) == origVis.data());
+
+    // Meshless storage cutoff: BLD_CAT_FARM_FIELD includes < 2500m and excludes >= 2500m; non-field cuts off at 1200m.
+    const unsigned __int64 kStorageBeg = 0x100000ULL;
+    const unsigned __int64 kStorageEnd = kStorageBeg + BLD_STORAGE_SLOT_SIZE;
+    TEST_CHECK(SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 1800.0f, BLD_CAT_FARM_FIELD));
+    TEST_CHECK(SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 2499.9f, BLD_CAT_FARM_FIELD));
+    TEST_CHECK(!SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 2500.0f, BLD_CAT_FARM_FIELD));
+    TEST_CHECK(SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 1199.9f, -1));
+    TEST_CHECK(!SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 1200.0f, -1));
+    TEST_CHECK(!SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 1800.0f, 5));
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool TestTwoStatesStepWeightDoesNotDoubleCountFarmFields()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> westBld, typeWest;
+    std::vector<BYTE> eastField, typeField;
+    std::vector<BYTE> eastCon, typeEastCon;
+    InitV1839MockStructure(westBld, typeWest, 201, 5, -900.0f, 0.0f, 1.0f);
+    InitV1839MockStructure(eastField, typeField, 202, BLD_CAT_FARM_FIELD, 900.0f, 0.0f, 1.0f);
+    InitV1839MockStructure(eastCon, typeEastCon, 203, 11, 1100.0f, 0.0f, 0.25f);
+
+    std::vector<BYTE*> bldVec = { westBld.data(), eastField.data() };
+    std::vector<BYTE*> conVecDualOnly = { eastField.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVecDualOnly);
+
+    const double rub[2] = { 1000000.0, 1000000.0 };
+    const double usd[2] = { 500000.0, 500000.0 };
+    TwoStates_OnSessionJoined(true, COOP_MODE_TWO_STATES, 0.0f, false, rub, usd);
+
+    // 1. CountOwnedStructuresInVec / ComputeWorldState1Weight path (g_stepBldCount == {0,0} before first step):
+    //    1 West bld + 1 East dual-listed field -> 1:1 (0.50f), NOT 1:2 (0.333f).
+    std::vector<BYTE*> emptyVec;
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, emptyVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, emptyVec);
+    TwoStates_BeforeStep(world); // resets g_stepBldCount to {0, 0}
+    TwoStates_AfterStep(world);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVecDualOnly);
+    *reinterpret_cast<float*>(world + WORLD_STAT_CURRENT_OFFSET + STAT_VEHICLES_OFF + 12u) = 12000.0f;
+    TwoStates_ResetEconStatsForTest(world);
+    TwoStates_UiBegin();
+    const float uiSplitDual = *reinterpret_cast<const float*>(world + WORLD_STAT_CURRENT_OFFSET + STAT_VEHICLES_OFF + 12u);
+    TwoStates_UiEnd();
+    TEST_CHECK_NEAR(uiSplitDual, 6000.0f, 1.0f);
+
+    // 2. PrepareStructureVectorBeforeStep path via BeforeStep / AfterStep unattributed RUB split:
+    TwoStates_BeforeStep(world);
+    *reinterpret_cast<double*>(world + WORLD_RUB_OFFSET) -= 12000.0;
+    TwoStates_AfterStep(world);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), 994000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(2), 994000.0, 1e-2);
+
+    // 3. Adding a genuine unfinished East construction (cat != 8) IS counted -> 1:2 (w0 = 1/3):
+    std::vector<BYTE*> conVecWithReal = { eastField.data(), eastCon.data() };
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVecWithReal);
+
+    TwoStates_BeforeStep(world);
+    *reinterpret_cast<double*>(world + WORLD_RUB_OFFSET) -= 12000.0;
+    TwoStates_AfterStep(world);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(1), 990000.0, 1e-2);
+    TEST_CHECK_NEAR(TwoStates_GetRubles(2), 986000.0, 1e-2);
+
+    // 4. Verify CountOwnedStructuresInVec also counts the genuine unfinished East construction (1:2 -> 4000.0f).
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, emptyVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, emptyVec);
+    TwoStates_BeforeStep(world); // resets g_stepBldCount to {0, 0}
+    TwoStates_AfterStep(world);
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, conVecWithReal);
+    *reinterpret_cast<float*>(world + WORLD_STAT_CURRENT_OFFSET + STAT_VEHICLES_OFF + 12u) = 12000.0f;
+    TwoStates_ResetEconStatsForTest(world);
+    TwoStates_UiBegin();
+    const float uiSplitWithCon = *reinterpret_cast<const float*>(world + WORLD_STAT_CURRENT_OFFSET + STAT_VEHICLES_OFF + 12u);
+    TwoStates_UiEnd();
+    TEST_CHECK_NEAR(uiSplitWithCon, 4000.0f, 1.0f);
+
+    TwoStates_OnSessionEnded();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool TestVehicleSoftSyncFarmFieldList0DedupAndCropStageInvariants()
+{
+    // 1. Direct unit coverage inside vehicle_soft_sync.cpp (list=1 E#24 + list=0 1.0f->0.8081f +
+    //    2-entry Slot 1 + all 3 crop-stage transitions + out-of-range reject + +0xDE0/+0xDE4/+0xDE8 untouched).
+    TEST_CHECK(VehicleSoftSync_TestShiftedBldApply());
+    TEST_CHECK(VehicleSoftSync_TestFarmFieldDedupAndCropStage());
+
+    // 2. Full wire-level roundtrip with dual-listed cat==8 field + real unfinished construction +
+    //    parked farm vehicle at the field (verifying CoPackParkedVehicleBuildingsRaw never double-packs
+    //    the field and reverse 0.8081f -> 1.0f apply works on list=0 with 2-entry Slot 1 & crop-stage heal).
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    VehicleSoftSync_Bind(&g_mockHost);
+    VehicleSoftSync_Reset();
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> resTable(3u * WORLD_RESOURCE_STRIDE, 0u);
+    char* rPlants = reinterpret_cast<char*>(resTable.data());
+    char* rFert = reinterpret_cast<char*>(resTable.data() + WORLD_RESOURCE_STRIDE);
+    char* rLiqFert = reinterpret_cast<char*>(resTable.data() + 2u * WORLD_RESOURCE_STRIDE);
+    strcpy_s(rPlants, 32, "plants");
+    strcpy_s(rFert, 32, "fertiliser");
+    strcpy_s(rLiqFert, 32, "fertiliser_liquid");
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8u) = resTable.data() + resTable.size();
+
+    auto initField = [&](std::vector<BYTE>& bld, std::vector<BYTE>& bldType,
+                         std::vector<BYTE>& slots, std::vector<BYTE>& entries,
+                         float prog, float plants, float fert, float liqFert) {
+        InitV1839MockStructure(bld, bldType, 1, BLD_CAT_FARM_FIELD, 360.0f, 460.0f, prog);
+        slots.assign(2u * BLD_STORAGE_SLOT_SIZE, 0u);
+        entries.assign(3u * 0x10u, 0u);
+        *reinterpret_cast<const char**>(entries.data() + 0x00u) = rPlants;
+        *reinterpret_cast<float*>(entries.data() + 0x08u) = plants;
+        *reinterpret_cast<BYTE**>(slots.data() + 0x00u) = entries.data();
+        *reinterpret_cast<BYTE**>(slots.data() + 0x08u) = entries.data() + 0x10u;
+        *reinterpret_cast<BYTE**>(slots.data() + 0x10u) = entries.data() + 0x10u;
+
+        BYTE* s1 = slots.data() + BLD_STORAGE_SLOT_SIZE;
+        BYTE* e1 = entries.data() + 0x10u;
+        *reinterpret_cast<const char**>(e1 + 0x00u) = rFert;
+        *reinterpret_cast<float*>(e1 + 0x08u) = fert;
+        *reinterpret_cast<const char**>(e1 + 0x10u) = rLiqFert;
+        *reinterpret_cast<float*>(e1 + 0x18u) = liqFert;
+        *reinterpret_cast<BYTE**>(s1 + 0x00u) = e1;
+        *reinterpret_cast<BYTE**>(s1 + 0x08u) = e1 + 0x20u;
+        *reinterpret_cast<BYTE**>(s1 + 0x10u) = e1 + 0x20u;
+
+        *reinterpret_cast<BYTE**>(bld.data() + BLD_STORAGE_OFFSET + 0u) = slots.data();
+        *reinterpret_cast<BYTE**>(bld.data() + BLD_STORAGE_OFFSET + 8u) = slots.data() + slots.size();
+    };
+
+    std::vector<BYTE> hBld0, hType0, hField, hFieldType, hFieldSlots, hFieldEnts;
+    std::vector<BYTE> hRealCon, hConType, hConSlots(BLD_STORAGE_SLOT_SIZE, 0u), hConEnt(0x10u, 0u);
+    InitV1839MockStructure(hBld0, hType0, 0, 5, 100.0f, 100.0f, 1.0f);
+    initField(hField, hFieldType, hFieldSlots, hFieldEnts, 1.0f, 62.5f, 14.5f, 8.25f);
+    *reinterpret_cast<float*>(hField.data() + FIELD_CROP_GROWTH_OFFSET) = 0.65f;
+    *reinterpret_cast<float*>(hField.data() + FIELD_YIELDED_ROT_OFFSET) = 0.0f;
+
+    InitV1839MockStructure(hRealCon, hConType, 2, 11, 550.0f, 650.0f, 0.40f);
+    *reinterpret_cast<const char**>(hConEnt.data()) = rPlants;
+    *reinterpret_cast<float*>(hConEnt.data() + 0x08u) = 4.0f;
+    *reinterpret_cast<BYTE**>(hConSlots.data() + 0x00u) = hConEnt.data();
+    *reinterpret_cast<BYTE**>(hConSlots.data() + 0x08u) = hConEnt.data() + 0x10u;
+    *reinterpret_cast<BYTE**>(hConSlots.data() + 0x10u) = hConEnt.data() + 0x10u;
+    *reinterpret_cast<BYTE**>(hRealCon.data() + BLD_STORAGE_OFFSET + 0u) = hConSlots.data();
+    *reinterpret_cast<BYTE**>(hRealCon.data() + BLD_STORAGE_OFFSET + 8u) = hConSlots.data() + hConSlots.size();
+
+    // Parked farm tractor on hField (exercises CoPackParkedVehicleBuildingsRaw dedup across listKind!)
+    std::vector<BYTE> vehType(0x400u, 0u), tractor(0x2000u, 0u);
+    *reinterpret_cast<int32_t*>(vehType.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+    *reinterpret_cast<uint32_t*>(tractor.data() + VEH_ID_OFFSET) = 501u;
+    *reinterpret_cast<BYTE**>(tractor.data() + VEH_TYPE_PTR_OFFSET) = vehType.data();
+    *reinterpret_cast<BYTE**>(tractor.data() + VEH_CUR_BLD_OFFSET) = hField.data();
+    *reinterpret_cast<BYTE**>(tractor.data() + VEH_STOPPED_BLD_OFFSET) = hField.data();
+    *reinterpret_cast<int32_t*>(tractor.data() + VEH_ORBIT_INDEX_OFFSET) = -1;
+    *reinterpret_cast<int32_t*>(tractor.data() + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+    *reinterpret_cast<float*>(tractor.data() + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+
+    std::vector<BYTE*> hBldVec = { hBld0.data(), hField.data() };
+    std::vector<BYTE*> hConVec = { hField.data(), hRealCon.data() };
+    std::vector<BYTE*> hVehVec = { tractor.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, hBldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, hConVec);
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, hVehVec);
+
+    std::vector<BYTE> wire(65536u, 0u);
+    size_t wireSize = 0u;
+    TEST_CHECK(VehicleSoftSync_BuildPacketForTest(wire.data(), wire.size(), &wireSize, true));
+    TEST_CHECK(wireSize > 0u);
+
+    // Inspect VSS_BLD_STORAGE_MAGIC ('BSTG' = 0x42535447) trailer directly on wire bytes:
+    // hField (cat==8) MUST appear once (never 2x across list=0/1/parked) AND hRealCon (cat==11) MUST appear once.
+    const unsigned kBstgMagic = 0x42535447u;
+    size_t bstgOff = wireSize;
+    for (size_t off = 0; off + 8u <= wireSize; ++off) {
+        unsigned m = 0u;
+        memcpy(&m, wire.data() + off, sizeof(m));
+        if (m == kBstgMagic) {
+            bstgOff = off;
+            break;
+        }
+    }
+    TEST_CHECK(bstgOff < wireSize);
+    unsigned bldCount = 0u;
+    memcpy(&bldCount, wire.data() + bstgOff + 4u, sizeof(bldCount));
+    TEST_CHECK(bldCount >= 2u && bldCount <= 16u);
+    // VehicleSoftSyncBldEntry is packed: place(4)+bldId(4)+prog(4)+prod(4)+slotCount(1)+slotEntryCount(16)+
+    // reserved(1)+resHash(16*12*4=768)+amount(16*12*4=768)+pos(12)+category(2) = 1584 bytes
+    constexpr size_t kPackedBldEntrySize = 4u + 4u + 4u + 4u + 1u + 16u + 1u + 768u + 768u + 12u + 2u;
+    unsigned packedFields = 0u, packedRealCons = 0u;
+    for (unsigned i = 0; i < bldCount; ++i) {
+        const size_t entryOff = bstgOff + 8u + static_cast<size_t>(i) * kPackedBldEntrySize;
+        TEST_CHECK(entryOff + kPackedBldEntrySize <= wireSize);
+        int16_t cat = 0;
+        memcpy(&cat, wire.data() + entryOff + kPackedBldEntrySize - 2u, sizeof(cat));
+        if (cat == BLD_CAT_FARM_FIELD) ++packedFields;
+        if (cat == 11) ++packedRealCons;
+    }
+    TEST_CHECK(packedFields == 1u);
+    TEST_CHECK(packedRealCons == 1u);
+
+    // Apply wire packet onto Client mock world: cField starts at progress=0.8081f (testing 0.8081f -> 1.0f on list=0!)
+    std::vector<BYTE> cField, cFieldType, cFieldSlots, cFieldEnts;
+    initField(cField, cFieldType, cFieldSlots, cFieldEnts, 0.8081f, 3.0f, 1.5f, 0.5f);
+    *reinterpret_cast<float*>(cField.data() + FIELD_SOW_WORKER_OFFSET) = 0.25f;
+    *reinterpret_cast<float*>(cField.data() + FIELD_SOW_TRACTOR_OFFSET) = 0.25f;
+    *reinterpret_cast<float*>(cField.data() + FIELD_CROP_GROWTH_OFFSET) = 0.0f;
+    *reinterpret_cast<float*>(cField.data() + FIELD_HARVEST_WORKER_OFFSET) = 0.40f;
+    *reinterpret_cast<float*>(cField.data() + FIELD_HARVEST_COMBINE_OFFSET) = 0.30f;
+    *reinterpret_cast<float*>(cField.data() + BLD_UTILIZATION_RATIO_OFFSET) = 0.432f;
+    *reinterpret_cast<float*>(cField.data() + BLD_PRODUCED_OFFSET) = 77.25f;
+    *reinterpret_cast<float*>(cField.data() + BLD_PRODUCED_OFFSET + 4u) = 3.14f;
+
+    std::vector<BYTE*> cBldVec = { hBld0.data(), cField.data() };
+    std::vector<BYTE*> cConVec = { cField.data(), hRealCon.data() };
+    *reinterpret_cast<BYTE**>(tractor.data() + VEH_CUR_BLD_OFFSET) = cField.data();
+    *reinterpret_cast<BYTE**>(tractor.data() + VEH_STOPPED_BLD_OFFSET) = cField.data();
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, cBldVec);
+    WriteMockVectorHeader(world + WORLD_CONSTRUCTIONS_OFFSET, cConVec);
+
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(wire.data(), wireSize));
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + BLD_PROGRESS_OFFSET), 1.0f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cFieldEnts.data() + 0x08u), 62.5f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cFieldEnts.data() + 0x18u), 14.5f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cFieldEnts.data() + 0x28u), 8.25f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + FIELD_CROP_GROWTH_OFFSET), 0.65f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + FIELD_YIELDED_ROT_OFFSET), 0.0f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + FIELD_SOW_WORKER_OFFSET), 1.0f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + FIELD_SOW_TRACTOR_OFFSET), 1.0f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + FIELD_HARVEST_WORKER_OFFSET), 0.0f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + FIELD_HARVEST_COMBINE_OFFSET), 0.0f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + BLD_UTILIZATION_RATIO_OFFSET), 0.432f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + BLD_PRODUCED_OFFSET), 77.25f, 1e-4);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(cField.data() + BLD_PRODUCED_OFFSET + 4u), 3.14f, 1e-4);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+} // namespace
+
+bool Test_V1839_FarmFieldsEndToEnd()
+{
+    bool allOk = true;
+    printf("    [V1839-Fields-1: Placement/Constructions Visibility & Dual-Listed Field Dedup + 2500m Meshless Cutoff] ...\n");
+    if (!TestSwapPlacementBuildingListsIncludesConstructionsAndDedupsFields()) allOk = false;
+
+    printf("    [V1839-Fields-2: Two-States 1x Step Weight Dedup for Dual-Listed Farm Fields vs Real Constructions] ...\n");
+    if (!TestTwoStatesStepWeightDoesNotDoubleCountFarmFields()) allOk = false;
+
+    printf("    [V1839-Fields-3: VehicleSoftSync List=0/1 Dedup, Parked Co-Pack, 2-Entry Fertility & Crop-Stage Invariants] ...\n");
+    if (!TestVehicleSoftSyncFarmFieldList0DedupAndCropStageInvariants()) allOk = false;
+
+    return allOk;
+}

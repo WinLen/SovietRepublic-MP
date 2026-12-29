@@ -2255,19 +2255,26 @@ bool RouteTools_ApplyCommand(const void* data, size_t size)
     return why == nullptr;
 }
 
-bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned long long dstBldPtr, int mode)
+static bool SubmitSmokeRouteObjectBuilding(unsigned kind, int index, bool objectIsVeh,
+                                           unsigned long long objPtr, unsigned long long bldPtr)
 {
     if (!g_exeBase || !RouteTools_Ready() || !Commands_Capturing() ||
-        !IsPointerLikeX64(srcBldPtr) || !IsPointerLikeX64(dstBldPtr)) {
+        !IsPointerLikeX64(objPtr) || !IsPointerLikeX64(bldPtr)) {
         return false;
     }
     RouteMsg m = {};
-    InitRouteMsg(m, ROUTE_WORKER_RELOCATE, mode, false);
-    if (!Ref_Building(srcBldPtr, m.object) || !Ref_Building(dstBldPtr, m.building)) {
+    InitRouteMsg(m, kind, index, false);
+    const bool objOk = objectIsVeh ? Ref_Vehicle(objPtr, m.object) : Ref_Building(objPtr, m.object);
+    if (!objOk || !Ref_Building(bldPtr, m.building)) {
         return false;
     }
     Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
     return true;
+}
+
+bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned long long dstBldPtr, int mode)
+{
+    return SubmitSmokeRouteObjectBuilding(ROUTE_WORKER_RELOCATE, mode, false, srcBldPtr, dstBldPtr);
 }
 
 bool RouteTools_SubmitSmokeVehicleCopy(unsigned long long srcVehPtr, unsigned long long dstVehPtr)
@@ -2302,4 +2309,9 @@ bool RouteTools_SubmitSmokeVehicleReplace(unsigned long long srcVehPtr, unsigned
     }
     Commands_Submit(LS_CMD_ROUTE, &m, sizeof(m));
     return true;
+}
+
+bool RouteTools_SubmitSmokeAddVehicleStop(unsigned long long vehPtr, unsigned long long bldPtr, int stopIndex)
+{
+    return SubmitSmokeRouteObjectBuilding(ROUTE_VEHICLE_STOP, stopIndex, true, vehPtr, bldPtr);
 }

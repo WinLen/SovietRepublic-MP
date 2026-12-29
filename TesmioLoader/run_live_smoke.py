@@ -3349,6 +3349,8 @@ def required_steps_for_profile(
             ("BLD_AUTOCONN_PORT_TO_PORT", "CLIENT"),
             ("BLD_CTRL_SUPPRESS_AUTOCONN", "HOST"),
             ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
+            ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "HOST"),
+            ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
         ])
     elif mode != 0:
         common.extend([
@@ -3425,6 +3427,8 @@ def required_steps_for_profile(
             ("BLD_AUTOCONN_PORT_TO_PORT", "CLIENT"),
             ("BLD_CTRL_SUPPRESS_AUTOCONN", "HOST"),
             ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
+            ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "HOST"),
+            ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
         ])
         if mode != 0:
             common.extend([
@@ -4538,6 +4542,8 @@ def _self_test_v1818_gates() -> None:
         ("BLD_AUTOCONN_PORT_TO_PORT", "CLIENT"),
         ("BLD_CTRL_SUPPRESS_AUTOCONN", "HOST"),
         ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
+        ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "HOST"),
+        ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
     ):
         assert new_step in req_full, f"Missing {new_step} in full"
         assert new_step in req_one, f"Missing {new_step} in one_state"
@@ -5185,13 +5191,13 @@ def apply_profile_cli_defaults(args: argparse.Namespace, argv_list: Sequence[str
         args.resync = True
 
     if args.profile == "one_state":
-        min_ticks = 960 if args.resync else 900
+        min_ticks = 990 if args.resync else 900
         if not has_explicit_ticks and args.ticks < min_ticks:
             args.ticks = min_ticks
         if not has_explicit_timeout and args.timeout < 420:
             args.timeout = 420
     elif args.profile == "full":
-        min_ticks = 1250 if args.resync else 1150
+        min_ticks = 1280 if args.resync else 1185
         if not has_explicit_ticks and args.ticks < min_ticks:
             args.ticks = min_ticks
         if not has_explicit_timeout and args.timeout < 540:
@@ -5213,13 +5219,13 @@ def _self_test_profile_cli_defaults() -> None:
     assert a_os.ticks == 900 and a_os.timeout == 420
 
     a_os_resync = parse_with_defaults(["--profile=one_state", "--resync"])
-    assert a_os_resync.ticks == 960 and a_os_resync.timeout == 420
+    assert a_os_resync.ticks == 990 and a_os_resync.timeout == 420
 
     a_full = parse_with_defaults(["--profile", "full", "--mode", "1", "--actions", "--strict-actions"])
-    assert a_full.ticks == 1150 and a_full.timeout == 540
+    assert a_full.ticks == 1185 and a_full.timeout == 540
 
     a_full_resync = parse_with_defaults(["--profile=full", "--resync"])
-    assert a_full_resync.ticks == 1250 and a_full_resync.timeout == 540
+    assert a_full_resync.ticks == 1280 and a_full_resync.timeout == 540
 
     a_fl = parse_with_defaults(["--frontline-e2e"])
     assert a_fl.profile == "lifecycle" and a_fl.resync and a_fl.strict_actions

@@ -237,6 +237,7 @@ struct SmokeSchedule {
     unsigned long long ctrlSuppressAutoConn;
     unsigned long long vehOwnerShift;
     unsigned long long afterAutoConn;
+    unsigned long long farmFields;
 };
 
 struct SmokeDriverState {
@@ -412,8 +413,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.ctrlSuppressAutoConn = 1064ULL;
         sc.vehOwnerShift = twoStates ? 1096ULL : 0ULL;
         sc.afterAutoConn = 1106ULL;
-        sc.preResync = 1122ULL;
-        sc.liveResync = 1150ULL;
+        sc.farmFields = 1110ULL;
+        sc.preResync = 1160ULL;
+        sc.liveResync = 1185ULL;
         sc.utilHashCheck = 62ULL;
         sc.pedDragCliPath = 180ULL;
         sc.pedDragHostSetup = 205ULL;
@@ -475,8 +477,9 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.postAutoConn = 716ULL;
         sc.ctrlSuppressAutoConn = 732ULL;
         sc.afterAutoConn = 770ULL;
-        sc.preResync = 786ULL;
-        sc.liveResync = 815ULL;
+        sc.farmFields = 774ULL;
+        sc.preResync = 824ULL;
+        sc.liveResync = 850ULL;
         sc.utilHashCheck = 62ULL;
         sc.pedDragCliPath = 602ULL;
         sc.pedDragHostSetup = 610ULL;
@@ -2409,6 +2412,10 @@ static void TickWorldWaveScenariosLocked(const SmokeSchedule& sc, bool isHost, u
     if (sc.vehOwnerShift > 0ULL) {
         SmokeWorld_TickTwoStatesVehOwnerShift(&s_state.world, isHost, TwoStates_IsActive(),
                                               sc.vehOwnerShift, tick);
+    }
+    if (sc.farmFields > 0ULL) {
+        SmokeWorld_TickFarmFieldsEndToEnd(&s_state.world, isHost, TwoStates_IsActive(),
+                                          sc.farmFields, tick);
     }
 }
 

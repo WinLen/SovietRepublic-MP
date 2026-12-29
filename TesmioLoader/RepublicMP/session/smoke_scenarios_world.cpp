@@ -30,6 +30,7 @@
 #include "../world_sync/buildings/build_mode.h"
 #include "../world_sync/buildings/build_sync.h"
 #include "../world_sync/buildings/demolish_hook.h"
+#include "../world_sync/buildings/placement_collision.h"
 #include "../world_sync/networks/road_sync.h"
 
 #include <math.h>
@@ -254,6 +255,55 @@ struct SmokeAdversarialWaveState {
 
 static SmokeAdversarialWaveState s_adv = {};
 
+struct SmokeFarmFieldsState {
+    int phase; // 0=init+place_big, 1=wait_big+place_road_cli, 2=wait_road_cli+place_small,
+               // 3=wait_small+verify_dual_own+assign_stop, 4=verify_stop+cleanup, 5=verify_demolished, 6=done
+    char bigType[64];
+    char smallType[64];
+    float hostBigCand[3];
+    float hostSmallCand[3];
+    float hostRoadA[3];
+    float hostRoadMid[3];
+    float hostRoadB[3];
+    float cliSmallCand[3];
+    float hostBigOut[3];
+    float hostSmallOut[3];
+    float cliSmallOut[3];
+    int hostBigCat;
+    int hostSmallCat;
+    int cliSmallCat;
+    bool gotHostBig;
+    bool gotHostSmall;
+    bool gotCliSmall;
+    bool gotRoadStub;
+    int roadsBeforeBig;
+    int dRoadBig;
+    int roadsBeforeSmall;
+    int dRoadSmall;
+    unsigned long long fastEmptySkips;
+    unsigned long long fastShortlistHits;
+    unsigned long long fastFullFallbacks;
+    bool dualVecOk;
+    bool twoStatesOwnOk;
+    unsigned long long hostBigPtr;
+    unsigned long long hostSmallPtr;
+    unsigned long long cliSmallPtr;
+    unsigned long long vehPtr;
+    int vehId;
+    unsigned stopsBefore;
+    bool stopSubmitted;
+    bool stopVerified;
+    unsigned long long slotBldPtr;
+    unsigned long long slotOrigSrc;
+    bool slotSubmitted;
+    bool slotVerified;
+    bool cleanupSubmitted;
+    unsigned long long waitTick;
+    unsigned long long submitMs;
+};
+
+static SmokeFarmFieldsState s_farm = {};
+
 static void RestoreF1WireframeIfArmed()
 {
     if (!s_wave2.f1Armed || !s_worldExeBase) return;
@@ -273,6 +323,7 @@ void SmokeWorld_Reset(SmokeWorldScenarios* s)
     RestoreF1WireframeIfArmed();
     memset(&s_wave2, 0, sizeof(s_wave2));
     memset(&s_adv, 0, sizeof(s_adv));
+    memset(&s_farm, 0, sizeof(s_farm));
     if ((s_cat6LshiftArmed || s->cat6Armed) && s_worldExeBase) {
         (void)SafeWritePod(const_cast<unsigned char*>(s_worldExeBase) + HUD_MOUSE_STATE_RVA + 0x2Au,
                            static_cast<unsigned char>(0u));
@@ -6412,4 +6463,549 @@ void SmokeWorld_TickTwoStatesVehOwnerShift(SmokeWorldScenarios* s, bool isHost, 
                 "vehs=%d,w=%d,e=%d,reidx=%d,flips=%d,mis=%d,inv=%d,rf=%d",
                 vehs, owner1, owner2, reindexed, flips, mismatches, invalidOwner, restoreFails);
     LogWorldAct(s->generation, tick, "TWO_STATES_VEH_OWNER_SHIFT_AND_CROSS_BORDER", role, ok ? "VERIFIED" : "FAILED", det);
+}
+
+static bool EvaluateFarmBigSite(int owner, float bx, float bz, float maxSpread, float outPos[3])
+{
+    float yCenter = 0.0f, yLeft = 0.0f, yRight = 0.0f;
+    float sCenter = 0.0f, sLeft = 0.0f, sRight = 0.0f;
+    if (!MeasureOwnedFootprintSpread(owner, bx, bz, 64.0f, 2.6f, &yCenter, &sCenter) ||
+        !MeasureOwnedFootprintSpread(owner, bx - 96.0f, bz, 54.0f, 2.6f, &yLeft, &sLeft) ||
+        !MeasureOwnedFootprintSpread(owner, bx + 96.0f, bz, 54.0f, 2.6f, &yRight, &sRight)) {
+        return false;
+    }
+    const float maxDiff = (fabsf(yCenter - yLeft) > fabsf(yCenter - yRight))
+        ? fabsf(yCenter - yLeft) : fabsf(yCenter - yRight);
+    if (sCenter > maxSpread || sLeft > maxSpread || sRight > maxSpread || maxDiff > maxSpread) {
+        return false;
+    }
+    const float pCenter[3] = { bx, yCenter, bz };
+    const float pLeft[3]   = { bx - 105.0f, yLeft, bz };
+    const float pRight[3]  = { bx + 105.0f, yRight, bz };
+    if (!IsSmokePortPointClear(pCenter, 175.0f, 160.0f) ||
+        !IsSmokePortPointClear(pLeft, 85.0f, 75.0f) ||
+        !IsSmokePortPointClear(pRight, 85.0f, 75.0f)) {
+        return false;
+    }
+    memcpy(outPos, pCenter, sizeof(pCenter));
+    return true;
+}
+
+static bool IsFarEnoughXZ(float x, float z, const float* avoidPos, float minDist)
+{
+    if (!avoidPos) return true;
+    const float dx = x - avoidPos[0];
+    const float dz = z - avoidPos[2];
+    return (dx * dx + dz * dz) >= (minDist * minDist);
+}
+
+static bool EvaluateFarmSmallSite(int owner, float bx, float bz, bool needAdjRoad,
+                                  float maxSpread, const float* avoidA, float avoidDistA,
+                                  const float* avoidB, float avoidDistB,
+                                  float outPos[3], float outRoadA[3], float outRoadMid[3], float outRoadB[3])
+{
+    if (!IsFarEnoughXZ(bx, bz, avoidA, avoidDistA) || !IsFarEnoughXZ(bx, bz, avoidB, avoidDistB)) {
+        return false;
+    }
+    float yCenter = 0.0f, spread = 0.0f;
+    if (!MeasureOwnedFootprintSpread(owner, bx, bz, 46.0f, 2.6f, &yCenter, &spread) || spread > maxSpread) {
+        return false;
+    }
+    const float pos[3] = { bx, yCenter, bz };
+    if (!IsSmokePortPointClear(pos, 72.0f, 60.0f)) return false;
+    if (needAdjRoad) {
+        const float rx[3] = { bx + 60.0f, bx + 76.0f, bx + 92.0f };
+        float ry[3] = {};
+        for (int k = 0; k < 3; ++k) {
+            float rs = 0.0f;
+            if (!MeasureOwnedFootprintSpread(owner, rx[k], bz, 8.0f, 2.6f, &ry[k], &rs) ||
+                rs > maxSpread || fabsf(ry[k] - yCenter) > maxSpread) {
+                return false;
+            }
+            const float rpt[3] = { rx[k], ry[k], bz };
+            if (!IsSmokePortPointClear(rpt, 36.0f, 24.0f)) return false;
+        }
+        outRoadA[0] = rx[0];   outRoadA[1] = ry[0];   outRoadA[2] = bz;
+        outRoadMid[0] = rx[1]; outRoadMid[1] = ry[1]; outRoadMid[2] = bz;
+        outRoadB[0] = rx[2];   outRoadB[1] = ry[2];   outRoadB[2] = bz;
+    }
+    memcpy(outPos, pos, sizeof(pos));
+    return true;
+}
+
+static bool SearchFarmCandidateGrid(int owner, bool isBig, bool needAdjRoad,
+                                    const float* avoidA, float avoidDistA,
+                                    const float* avoidB, float avoidDistB,
+                                    float outPos[3], float outRoadA[3], float outRoadMid[3], float outRoadB[3])
+{
+    static const float kMaxSpreads[2] = { 1.4f, 3.0f };
+    const bool diag = TwoStates_IsActive() && (TwoStates_GetBorderOrientation() == COOP_BORDER_DIAGONAL);
+    const float nx = diag ? 0.70710678f : 1.0f;
+    const float nz = diag ? -0.70710678f : 0.0f;
+    const float tx = diag ? 0.70710678f : 0.0f;
+    const float tz = diag ? 0.70710678f : 1.0f;
+    const float sign = (owner == 1) ? -1.0f : 1.0f;
+    static const float kTDists[17] = {
+        0.0f, 220.0f, -220.0f, 450.0f, -450.0f, 700.0f, -700.0f, 1000.0f, -1000.0f,
+        1350.0f, -1350.0f, 1750.0f, -1750.0f, 2200.0f, -2200.0f, 2700.0f, -2700.0f
+    };
+
+    for (float maxSpread : kMaxSpreads) {
+        float cands[24][3] = {};
+        const int n = SmokeProbe_FindClearBuildSites(owner, false, isBig ? 90.0f : 48.0f, cands, nullptr, 24);
+        for (int i = 0; i < n; ++i) {
+            const bool hit = isBig
+                ? EvaluateFarmBigSite(owner, cands[i][0], cands[i][2], maxSpread, outPos)
+                : EvaluateFarmSmallSite(owner, cands[i][0], cands[i][2], needAdjRoad, maxSpread,
+                                        avoidA, avoidDistA, avoidB, avoidDistB,
+                                        outPos, outRoadA, outRoadMid, outRoadB);
+            if (hit) return true;
+        }
+        for (int step = 0; step < 18; ++step) {
+            const float signedNd = sign * (700.0f + 180.0f * static_cast<float>(step));
+            for (float td : kTDists) {
+                const float bx = signedNd * nx + td * tx;
+                const float bz = signedNd * nz + td * tz;
+                const bool hit = isBig
+                    ? EvaluateFarmBigSite(owner, bx, bz, maxSpread, outPos)
+                    : EvaluateFarmSmallSite(owner, bx, bz, needAdjRoad, maxSpread,
+                                            avoidA, avoidDistA, avoidB, avoidDistB,
+                                            outPos, outRoadA, outRoadMid, outRoadB);
+                if (hit) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool FindFarmFieldPtrInVecNear(size_t vecOff, const float pos[3], float maxDistXZ,
+                                      unsigned long long* outPtr, int* outId, int* outCat, float* outProg)
+{
+    if (outPtr) *outPtr = 0ULL;
+    if (outId) *outId = -1;
+    if (outCat) *outCat = -1;
+    if (outProg) *outProg = 0.0f;
+    if (!s_worldExeBase || !pos) return false;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!SafeReadPtrVecBounds(s_worldExeBase + WORLD_RVA + vecOff, &beg, &count, 200000u)) return false;
+    const auto* arr = reinterpret_cast<const unsigned char* const*>(beg);
+    const float maxSq = maxDistXZ * maxDistXZ;
+    float bestSq = maxSq + 1.0f;
+    unsigned long long bestPtr = 0ULL;
+    int bestId = -1, bestCat = -1;
+    float bestProg = 0.0f;
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned char* b = nullptr;
+        if (!SafeReadPod(&arr[i], &b) || !b || !IsPointerLikeX64(reinterpret_cast<uintptr_t>(b))) continue;
+        float bx = 0.0f, bz = 0.0f;
+        if (!SafeReadPod(b + OBJ_POS_OFFSET, &bx) || !SafeReadPod(b + OBJ_POS_OFFSET + 8u, &bz)) continue;
+        const float dx = bx - pos[0];
+        const float dz = bz - pos[2];
+        const float d2 = dx * dx + dz * dz;
+        if (d2 > maxSq || d2 >= bestSq) continue;
+        const unsigned char* btype = nullptr;
+        int32_t cat = -1;
+        if (!SafeReadPod(b + BLD_TYPE_OFFSET, &btype) || !btype ||
+            !IsPointerLikeX64(reinterpret_cast<uintptr_t>(btype)) ||
+            !SafeReadPod(btype + BLD_TYPE_CATEGORY_OFFSET, &cat) ||
+            cat != BLD_CAT_FARM_FIELD) {
+            continue;
+        }
+        int id = -1;
+        float prog = 0.0f;
+        (void)SafeReadPod(b + 0u, &id);
+        (void)SafeReadPod(b + BLD_PROGRESS_OFFSET, &prog);
+        bestSq = d2;
+        bestPtr = reinterpret_cast<unsigned long long>(b);
+        bestId = id;
+        bestCat = cat;
+        bestProg = prog;
+    }
+    if (!bestPtr) return false;
+    if (outPtr) *outPtr = bestPtr;
+    if (outId) *outId = bestId;
+    if (outCat) *outCat = bestCat;
+    if (outProg) *outProg = bestProg;
+    return true;
+}
+
+static bool VerifyFarmFieldDualVector(const float pos[3], unsigned long long* outPtr, int* outId)
+{
+    unsigned long long ptrBld = 0ULL, ptrCon = 0ULL;
+    int idBld = -1, idCon = -1, catBld = -1, catCon = -1;
+    float progBld = 0.0f, progCon = 0.0f;
+    const bool inBld = FindFarmFieldPtrInVecNear(WORLD_BUILDINGS_OFFSET, pos, 28.0f, &ptrBld, &idBld, &catBld, &progBld);
+    const bool inCon = FindFarmFieldPtrInVecNear(WORLD_CONSTRUCTIONS_OFFSET, pos, 28.0f, &ptrCon, &idCon, &catCon, &progCon);
+    if (!inBld || !inCon || ptrBld == 0ULL || ptrBld != ptrCon ||
+        catBld != BLD_CAT_FARM_FIELD || catCon != BLD_CAT_FARM_FIELD ||
+        fabsf(progBld - 1.0f) > 1e-3f) {
+        return false;
+    }
+    if (outPtr) *outPtr = ptrBld;
+    if (outId) *outId = idBld;
+    return true;
+}
+
+static bool IsFarmFieldStillInEitherVector(const float pos[3])
+{
+    return FindFarmFieldPtrInVecNear(WORLD_BUILDINGS_OFFSET, pos, 28.0f, nullptr, nullptr, nullptr, nullptr) ||
+           FindFarmFieldPtrInVecNear(WORLD_CONSTRUCTIONS_OFFSET, pos, 28.0f, nullptr, nullptr, nullptr, nullptr);
+}
+
+static bool FindSmokeRoadVehicleForFieldStop(int owner, unsigned long long* outVehPtr, int* outVehId, unsigned* outStops)
+{
+    if (outVehPtr) *outVehPtr = 0ULL;
+    if (outVehId) *outVehId = 0;
+    if (outStops) *outStops = 0u;
+    if (!s_worldExeBase) return false;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!SafeReadPtrVecBounds(s_worldExeBase + WORLD_RVA + WORLD_VEHICLES_OFFSET, &beg, &count, 200000u)) return false;
+    const auto* arr = reinterpret_cast<const unsigned char* const*>(beg);
+    const bool twoStates = TwoStates_IsActive();
+    unsigned long long bestPtr = 0ULL;
+    int bestId = 0, bestClass = -1;
+    unsigned bestStops = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned char* v = nullptr;
+        if (!SafeReadPod(&arr[i], &v) || !v || !IsPointerLikeX64(reinterpret_cast<uintptr_t>(v))) continue;
+        const unsigned char* vtype = nullptr;
+        int32_t vcat = -1;
+        if (!SafeReadPod(v + VEH_TYPE_PTR_OFFSET, &vtype) || !vtype ||
+            !IsPointerLikeX64(reinterpret_cast<uintptr_t>(vtype)) ||
+            !SafeReadPod(vtype + VEH_TYPE_CATEGORY_OFFSET, &vcat) || vcat != 1) {
+            continue;
+        }
+        int vid = 0;
+        if (!SafeReadPod(v + VEH_ID_OFFSET, &vid)) continue;
+        if (twoStates && TwoStates_GetVehicleOwner(vid, v) != owner) continue;
+        const unsigned long long vp = reinterpret_cast<unsigned long long>(v);
+        const int parkClass = SmokeProbe_ClassifyVehicleParkingForStops(vp);
+        if (parkClass <= 0) continue;
+        unsigned stops = 0u;
+        if (!SmokeProbe_ReadVehicleStopCount(vp, &stops)) continue;
+        if (parkClass > bestClass) {
+            bestClass = parkClass;
+            bestPtr = vp;
+            bestId = vid;
+            bestStops = stops;
+            if (bestClass == 2) break;
+        }
+    }
+    if (!bestPtr) return false;
+    if (outVehPtr) *outVehPtr = bestPtr;
+    if (outVehId) *outVehId = bestId;
+    if (outStops) *outStops = bestStops;
+    return true;
+}
+
+static bool VerifyVehicleStopPointsToField(unsigned long long vehPtr, unsigned long long fieldPtr, unsigned* outStopIdx)
+{
+    if (outStopIdx) *outStopIdx = 0u;
+    if (!vehPtr || !fieldPtr || !IsPointerLikeX64(static_cast<uintptr_t>(vehPtr))) return false;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!SafeReadPtrVecBounds(reinterpret_cast<const unsigned char*>(static_cast<uintptr_t>(vehPtr)) + VEH_STOP_BLD_PTR_VEC_OFF,
+                              &beg, &count, 256u)) {
+        return false;
+    }
+    const auto* arr = reinterpret_cast<const uintptr_t*>(beg);
+    for (size_t i = count; i > 0; --i) {
+        uintptr_t b = 0;
+        if (SafeReadPod(&arr[i - 1u], &b) && static_cast<unsigned long long>(b) == fieldPtr) {
+            if (outStopIdx) *outStopIdx = static_cast<unsigned>(i - 1u);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool FindOwnedFarmWithSourceSlots(int owner, unsigned long long* outFarmPtr, unsigned long long* outOrigSrc)
+{
+    if (outFarmPtr) *outFarmPtr = 0ULL;
+    if (outOrigSrc) *outOrigSrc = 0ULL;
+    if (!s_worldExeBase) return false;
+    uintptr_t beg = 0;
+    size_t count = 0;
+    if (!SafeReadPtrVecBounds(s_worldExeBase + WORLD_RVA + WORLD_BUILDINGS_OFFSET, &beg, &count, 200000u)) return false;
+    const auto* arr = reinterpret_cast<const unsigned char* const*>(beg);
+    const bool twoStates = TwoStates_IsActive();
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned char* b = nullptr;
+        if (!SafeReadPod(&arr[i], &b) || !b || !IsPointerLikeX64(reinterpret_cast<uintptr_t>(b))) continue;
+        const unsigned char* btype = nullptr;
+        int32_t cat = -1;
+        if (!SafeReadPod(b + BLD_TYPE_OFFSET, &btype) || !btype ||
+            !IsPointerLikeX64(reinterpret_cast<uintptr_t>(btype)) ||
+            !SafeReadPod(btype + BLD_TYPE_CATEGORY_OFFSET, &cat) || cat != 14) {
+            continue;
+        }
+        int id = 0;
+        float bx = 0.0f, bz = 0.0f;
+        if (!SafeReadPod(b, &id) || !SafeReadPod(b + OBJ_POS_OFFSET, &bx) || !SafeReadPod(b + OBJ_POS_OFFSET + 8u, &bz)) {
+            continue;
+        }
+        if (twoStates && !TwoStates_CanControlBuilding(id, bx, bz, owner)) continue;
+        const unsigned long long bp = reinterpret_cast<unsigned long long>(b);
+        unsigned long long origSrc = 0ULL;
+        if (SourceSlots_ReadFirstSlot(bp, &origSrc)) {
+            if (outFarmPtr) *outFarmPtr = bp;
+            if (outOrigSrc) *outOrigSrc = origSrc;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void SubmitFarmFieldsCleanup(bool isHost, bool isPrimaryClient)
+{
+    if (isHost) {
+        if (s_farm.slotSubmitted && s_farm.slotBldPtr != 0ULL) {
+            (void)SourceSlots_SubmitSmokeRestoreFirstSlot(s_farm.slotBldPtr, s_farm.slotOrigSrc);
+        }
+        unsigned stopIdx = 0u;
+        if (s_farm.stopSubmitted && s_farm.vehPtr != 0ULL &&
+            VerifyVehicleStopPointsToField(s_farm.vehPtr, s_farm.hostSmallPtr, &stopIdx)) {
+            const unsigned long long delArgs[7] = {
+                s_farm.vehPtr, static_cast<unsigned long long>(stopIdx), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL
+            };
+            unsigned char msgBuf[256] = {};
+            size_t msgSize = 0;
+            if (GameCalls_CaptureMsgForTest(0x818D5Du, delArgs, msgBuf, sizeof(msgBuf), &msgSize) &&
+                msgSize > 0 && msgSize <= sizeof(msgBuf)) {
+                Commands_Submit(LS_CMD_GAME_CALL, msgBuf, msgSize);
+            }
+        }
+        if (s_farm.gotHostBig) SubmitDemolishBuilding(s_farm.hostBigOut, BLD_CAT_FARM_FIELD, true);
+        if (s_farm.gotHostSmall) SubmitDemolishBuilding(s_farm.hostSmallOut, BLD_CAT_FARM_FIELD, true);
+        const float portMid[3] = {
+            s_farm.hostSmallCand[0] + 52.0f, s_farm.hostSmallCand[1], s_farm.hostSmallCand[2]
+        };
+        RoadSyncRoadLink linkA = {}, linkB = {};
+        if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s_farm.hostRoadMid, 24.0f, &linkA, nullptr, nullptr)) {
+            (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, linkA, false);
+        }
+        if (RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, portMid, 16.0f, &linkB, nullptr, nullptr) &&
+            (fabsf(linkB.edgeA[0] - linkA.edgeA[0]) > 1.0f || fabsf(linkB.edgeA[2] - linkA.edgeA[2]) > 1.0f ||
+             fabsf(linkB.edgeB[0] - linkA.edgeB[0]) > 1.0f || fabsf(linkB.edgeB[2] - linkA.edgeB[2]) > 1.0f)) {
+            (void)SubmitDemolishSegment(ROAD_SYNC_CATEGORY_ROAD, linkB, false);
+        }
+    } else if (isPrimaryClient && s_farm.gotCliSmall) {
+        SubmitDemolishBuilding(s_farm.cliSmallOut, BLD_CAT_FARM_FIELD, true);
+    }
+}
+
+static void FarmFieldsPhase0Init(const SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                 unsigned long long startTick, unsigned long long tick, const char* role)
+{
+    if (tick < startTick) return;
+    static const char* const kBigNames[] = { "field_big" };
+    static const char* const kSmallNames[] = { "field_small" };
+    const bool haveBig = SmokeProbe_FindBuildingTypeInMenu(kBigNames, 1, 0xFFFFFFFFu, s_farm.bigType, sizeof(s_farm.bigType)) &&
+                         _stricmp(s_farm.bigType, "field_big") == 0;
+    const bool haveSmall = SmokeProbe_FindBuildingTypeInMenu(kSmallNames, 1, 0xFFFFFFFFu, s_farm.smallType, sizeof(s_farm.smallType)) &&
+                           _stricmp(s_farm.smallType, "field_small") == 0;
+    const bool siteBig = haveBig && SearchFarmCandidateGrid(1, true, false, nullptr, 0.0f, nullptr, 0.0f,
+                                                            s_farm.hostBigCand, nullptr, nullptr, nullptr);
+    const bool siteSmall = haveSmall && siteBig &&
+        SearchFarmCandidateGrid(1, false, true, s_farm.hostBigCand, 250.0f, nullptr, 0.0f,
+                                s_farm.hostSmallCand, s_farm.hostRoadA, s_farm.hostRoadMid, s_farm.hostRoadB);
+    const int cliOwner = twoStates ? 2 : 1;
+    const bool siteCli = haveSmall && siteSmall &&
+        SearchFarmCandidateGrid(cliOwner, false, false, s_farm.hostBigCand, 250.0f, s_farm.hostSmallCand, 140.0f,
+                                s_farm.cliSmallCand, nullptr, nullptr, nullptr);
+    if (!haveBig || !haveSmall || !siteBig || !siteSmall || !siteCli) {
+        s_farm.phase = 6;
+        LogWorldAct(s->generation, tick, "FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", role, "FAILED", "no_field_type_or_site");
+        return;
+    }
+    PlacementCollision_ResetShortlistFastPathStatsForTest();
+    s_farm.roadsBeforeBig = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+    if (isHost) {
+        SubmitPlaceBuilding(s_farm.bigType, s_farm.hostBigCand, true, BUILD_PLACE_PICK_NO_AUTOCONN, 0);
+    }
+    s_farm.waitTick = tick + 14ULL;
+    s_farm.phase = 1;
+    char det[128] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE, "big=%s,small=%s,cliOwner=%d", s_farm.bigType, s_farm.smallType, cliOwner);
+    LogWorldAct(s->generation, tick, "FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", role, "SUBMITTED", det);
+}
+
+static void FarmFieldsPhase1WaitBig(const SmokeWorldScenarios* s, bool isHost, bool isPrimaryClient,
+                                    unsigned long long tick, const char* role)
+{
+    s_farm.gotHostBig = SmokeProbe_FindNewestBuildingNear(s_farm.hostBigCand, 32.0f,
+                                                          s_farm.hostBigOut, &s_farm.hostBigCat);
+    if (!s_farm.gotHostBig) {
+        if (tick >= s_farm.waitTick) {
+            s_farm.phase = 6;
+            LogWorldAct(s->generation, tick, "FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", role, "FAILED", "field_big_timeout");
+        }
+        return;
+    }
+    s_farm.dRoadBig = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD) - s_farm.roadsBeforeBig;
+    PlacementCollision_GetShortlistFastPathStatsForTest(&s_farm.fastEmptySkips,
+                                                        &s_farm.fastShortlistHits,
+                                                        &s_farm.fastFullFallbacks);
+    if (isHost) {
+        SubmitStraightSegment(ROAD_SYNC_CATEGORY_ROAD, s_farm.hostRoadA, s_farm.hostRoadB, 0, 0, nullptr);
+    } else if (isPrimaryClient) {
+        s_farm.submitMs = GetTickCount64();
+        SubmitPlaceBuilding(s_farm.smallType, s_farm.cliSmallCand, true, BUILD_PLACE_PICK_NO_AUTOCONN, 0);
+    }
+    s_farm.waitTick = tick + 14ULL;
+    s_farm.phase = 2;
+}
+
+static void FarmFieldsPhase2WaitRoadCli(const SmokeWorldScenarios* s, bool isHost, bool isPrimaryClient,
+                                        unsigned long long tick, const char* role)
+{
+    RoadSyncRoadLink roadLink = {};
+    s_farm.gotRoadStub = RoadSync_FindSmokeSegmentNearPos(ROAD_SYNC_CATEGORY_ROAD, s_farm.hostRoadMid,
+                                                          24.0f, &roadLink, nullptr, nullptr);
+    s_farm.gotCliSmall = SmokeProbe_FindNewestBuildingNear(s_farm.cliSmallCand, 28.0f,
+                                                           s_farm.cliSmallOut, &s_farm.cliSmallCat);
+    if (!s_farm.gotRoadStub || !s_farm.gotCliSmall) {
+        if (tick >= s_farm.waitTick) {
+            SubmitFarmFieldsCleanup(isHost, isPrimaryClient);
+            s_farm.phase = 6;
+            LogWorldAct(s->generation, tick, "FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", role, "FAILED",
+                        !s_farm.gotRoadStub ? "road_stub_timeout" : "cli_field_small_timeout");
+        }
+        return;
+    }
+    s_farm.roadsBeforeSmall = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD);
+    if (isHost) {
+        SubmitPlaceBuilding(s_farm.smallType, s_farm.hostSmallCand, true, 0, 0);
+    }
+    s_farm.waitTick = tick + 14ULL;
+    s_farm.phase = 3;
+}
+
+static void FarmFieldsPhase3VerifyAndAssign(const SmokeWorldScenarios* s, bool isHost, bool isPrimaryClient,
+                                            bool twoStates, unsigned long long tick, const char* role)
+{
+    s_farm.gotHostSmall = SmokeProbe_FindNewestBuildingNear(s_farm.hostSmallCand, 28.0f,
+                                                            s_farm.hostSmallOut, &s_farm.hostSmallCat);
+    if (!s_farm.gotHostSmall) {
+        if (tick >= s_farm.waitTick) {
+            SubmitFarmFieldsCleanup(isHost, isPrimaryClient);
+            s_farm.phase = 6;
+            LogWorldAct(s->generation, tick, "FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", role, "FAILED", "host_field_small_timeout");
+        }
+        return;
+    }
+    s_farm.dRoadSmall = SmokeProbe_ReadNetCategoryCount(ROAD_SYNC_CATEGORY_ROAD) - s_farm.roadsBeforeSmall;
+    int hostBigId = -1, hostSmallId = -1, cliSmallId = -1;
+    const bool dualBig = VerifyFarmFieldDualVector(s_farm.hostBigOut, &s_farm.hostBigPtr, &hostBigId);
+    const bool dualSmall = VerifyFarmFieldDualVector(s_farm.hostSmallOut, &s_farm.hostSmallPtr, &hostSmallId);
+    const bool dualCli = VerifyFarmFieldDualVector(s_farm.cliSmallOut, &s_farm.cliSmallPtr, &cliSmallId);
+    s_farm.dualVecOk = dualBig && dualSmall && dualCli;
+
+    s_farm.twoStatesOwnOk = true;
+    if (twoStates) {
+        const int ownBig = TwoStates_GetBuildingOwner(hostBigId, s_farm.hostBigOut[0], s_farm.hostBigOut[2]);
+        const int ownSmall = TwoStates_GetBuildingOwner(hostSmallId, s_farm.hostSmallOut[0], s_farm.hostSmallOut[2]);
+        const int ownCli = TwoStates_GetBuildingOwner(cliSmallId, s_farm.cliSmallOut[0], s_farm.cliSmallOut[2]);
+        const bool hostBlockedOnEast = !TwoStates_CanControlBuilding(cliSmallId, s_farm.cliSmallOut[0], s_farm.cliSmallOut[2], 1);
+        const bool cliBlockedOnWest = !TwoStates_CanControlBuilding(hostSmallId, s_farm.hostSmallOut[0], s_farm.hostSmallOut[2], 2);
+        s_farm.twoStatesOwnOk = (ownBig == 1) && (ownSmall == 1) && (ownCli == 2) &&
+                                hostBlockedOnEast && cliBlockedOnWest;
+    }
+
+    const bool haveVeh = FindSmokeRoadVehicleForFieldStop(1, &s_farm.vehPtr, &s_farm.vehId, &s_farm.stopsBefore);
+    const bool haveFarmSlot = FindOwnedFarmWithSourceSlots(1, &s_farm.slotBldPtr, &s_farm.slotOrigSrc);
+    if (isHost) {
+        if (haveVeh && s_farm.hostSmallPtr != 0ULL) {
+            s_farm.stopSubmitted = RouteTools_SubmitSmokeAddVehicleStop(s_farm.vehPtr, s_farm.hostSmallPtr, -1);
+        }
+        if (haveFarmSlot && s_farm.hostSmallPtr != 0ULL) {
+            s_farm.slotSubmitted = SourceSlots_SubmitSmokeRestoreFirstSlot(s_farm.slotBldPtr, s_farm.hostSmallPtr);
+        }
+    } else {
+        s_farm.stopSubmitted = haveVeh && (s_farm.hostSmallPtr != 0ULL);
+        s_farm.slotSubmitted = haveFarmSlot && (s_farm.hostSmallPtr != 0ULL);
+    }
+    s_farm.waitTick = tick + 10ULL;
+    s_farm.phase = 4;
+}
+
+static void FarmFieldsPhase4VerifyAndCleanup(bool isHost, bool isPrimaryClient, unsigned long long tick)
+{
+    if (s_farm.cleanupSubmitted) return;
+    bool stopReady = !s_farm.stopSubmitted;
+    if (s_farm.stopSubmitted && s_farm.vehPtr != 0ULL) {
+        unsigned curStops = 0u;
+        stopReady = SmokeProbe_ReadVehicleStopCount(s_farm.vehPtr, &curStops) &&
+                    curStops > s_farm.stopsBefore &&
+                    VerifyVehicleStopPointsToField(s_farm.vehPtr, s_farm.hostSmallPtr, nullptr);
+    }
+    bool slotReady = !s_farm.slotSubmitted;
+    if (s_farm.slotSubmitted && s_farm.slotBldPtr != 0ULL) {
+        unsigned long long curSrc = 0ULL;
+        slotReady = SourceSlots_ReadFirstSlot(s_farm.slotBldPtr, &curSrc) && (curSrc == s_farm.hostSmallPtr);
+    }
+    if ((!stopReady || !slotReady) && tick < s_farm.waitTick) return;
+    s_farm.stopVerified = stopReady;
+    s_farm.slotVerified = slotReady;
+    s_farm.cleanupSubmitted = true;
+    SubmitFarmFieldsCleanup(isHost, isPrimaryClient);
+    s_farm.waitTick = tick + 12ULL;
+    s_farm.phase = 5;
+}
+
+static void FarmFieldsPhase5Finalize(const SmokeWorldScenarios* s, bool isPrimaryClient,
+                                     unsigned long long tick, const char* role)
+{
+    const bool goneBig = !IsFarmFieldStillInEitherVector(s_farm.hostBigOut);
+    const bool goneSmall = !IsFarmFieldStillInEitherVector(s_farm.hostSmallOut);
+    const bool goneCli = !IsFarmFieldStillInEitherVector(s_farm.cliSmallOut);
+    const bool allGone = goneBig && goneSmall && goneCli;
+    if (!allGone && tick < s_farm.waitTick) return;
+
+    const bool fastPathOk = (s_farm.fastFullFallbacks == 0ULL) &&
+                            ((s_farm.fastShortlistHits + s_farm.fastEmptySkips) > 0ULL);
+    const bool autoConnOk = (s_farm.dRoadBig == 0) && (s_farm.dRoadSmall >= 1);
+    const bool assignOk = (s_farm.stopSubmitted || s_farm.slotSubmitted) &&
+                          s_farm.stopVerified && s_farm.slotVerified;
+    const bool ok = fastPathOk && autoConnOk && s_farm.dualVecOk && s_farm.twoStatesOwnOk && assignOk && allGone;
+
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_FARM_FIELDS] role=%s dRoadBig=%d dRoadSmall=%d fastHit=%llu fastSkip=%llu fastFb=%llu "
+                   "dual=%d tsOwn=%d stop=%d/%d slot=%d/%d gone=%d/%d/%d ok=%d",
+                   role, s_farm.dRoadBig, s_farm.dRoadSmall,
+                   s_farm.fastShortlistHits, s_farm.fastEmptySkips, s_farm.fastFullFallbacks,
+                   s_farm.dualVecOk ? 1 : 0, s_farm.twoStatesOwnOk ? 1 : 0,
+                   s_farm.stopSubmitted ? 1 : 0, s_farm.stopVerified ? 1 : 0,
+                   s_farm.slotSubmitted ? 1 : 0, s_farm.slotVerified ? 1 : 0,
+                   goneBig ? 1 : 0, goneSmall ? 1 : 0, goneCli ? 1 : 0, ok ? 1 : 0);
+    if (isPrimaryClient && ok && s_farm.submitMs > 0ULL) {
+        SmokeProbe_EmitClientLatency("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT", s_farm.submitMs);
+    }
+    s_farm.phase = 6;
+    char det[160] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "dRoadBig=%d,dRoadSmall=%d,fastFb=%llu,dual=%d,tsOwn=%d,stop=%d/%d,gone=%d",
+                s_farm.dRoadBig, s_farm.dRoadSmall, s_farm.fastFullFallbacks,
+                s_farm.dualVecOk ? 1 : 0, s_farm.twoStatesOwnOk ? 1 : 0,
+                s_farm.stopSubmitted ? 1 : 0, s_farm.stopVerified ? 1 : 0, allGone ? 1 : 0);
+    LogWorldAct(s->generation, tick, "FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", role, ok ? "VERIFIED" : "FAILED", det);
+}
+
+void SmokeWorld_TickFarmFieldsEndToEnd(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                       unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !s_worldExeBase || startTick == 0ULL || s_farm.phase >= 6) return;
+    const bool isPrimaryClient = !isHost && IsPrimarySmokeClientInstance();
+    const char* role = isHost ? "HOST" : "CLIENT";
+    switch (s_farm.phase) {
+    case 0: FarmFieldsPhase0Init(s, isHost, twoStates, startTick, tick, role); break;
+    case 1: FarmFieldsPhase1WaitBig(s, isHost, isPrimaryClient, tick, role); break;
+    case 2: FarmFieldsPhase2WaitRoadCli(s, isHost, isPrimaryClient, tick, role); break;
+    case 3: FarmFieldsPhase3VerifyAndAssign(s, isHost, isPrimaryClient, twoStates, tick, role); break;
+    case 4: FarmFieldsPhase4VerifyAndCleanup(isHost, isPrimaryClient, tick); break;
+    case 5: FarmFieldsPhase5Finalize(s, isPrimaryClient, tick, role); break;
+    default: break;
+    }
 }

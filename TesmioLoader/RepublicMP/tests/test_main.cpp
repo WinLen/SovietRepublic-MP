@@ -352,6 +352,7 @@ int main()
         { "TwoStatesVehicleOwnershipAndAutoReplace (PtrMap, Shift/0x41E054, v2Save/LegacyHeal, NoBorderFlip, CreateVeh a7=0, AutoReplaceIso+PfFilter)", &Test_TwoStatesVehicleOwnershipAndAutoReplace },
         { "V1839_PlayerBugsAndCrashGuards (covered_mck 49B CRLF, 1920-1950 Pre-Made Map, Shortlist Fast-Path, P1..P5 Crash Guards)", &Test_V1839_PlayerBugsAndCrashGuards },
         { "V1839_DesyncFixesAndSoftSync (D1a/D1b/E01 Cit+Customs+Lobby, D3/A3/D4 Place+Demol+Ped, A1/D2a-c/D5 Research+Bay+CO+Container+Sweep)", &Test_V1839_DesyncFixesAndSoftSync },
+        { "V1839_FarmFieldsEndToEnd (Placement/Constructions Vis+Dedup, TwoStates 1x Weight, SoftSync List0+Parked+CropStage)", &Test_V1839_FarmFieldsEndToEnd },
     };
 
     for (const auto& tc : kTests) {

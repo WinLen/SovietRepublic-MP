@@ -447,3 +447,4 @@ bool Test_V1837_AutoConnExitCrashDlcAndSoftSyncFixes();
 bool SubTest_V1839_CrashP1_AdoptSenderRangeZeroPtSplit();
 bool Test_V1839_PlayerBugsAndCrashGuards();
 bool Test_V1839_DesyncFixesAndSoftSync();
+bool Test_V1839_FarmFieldsEndToEnd();

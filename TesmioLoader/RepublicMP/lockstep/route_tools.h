@@ -74,6 +74,8 @@ bool RouteTools_SubmitSmokeWorkerRelocate(unsigned long long srcBldPtr, unsigned
 bool RouteTools_SubmitSmokeVehicleCopy(unsigned long long srcVehPtr, unsigned long long dstVehPtr);
 bool RouteTools_SubmitSmokeVehicleReplace(unsigned long long srcVehPtr, unsigned long long dstObjPtr,
                                           bool targetIsBuilding);
+bool RouteTools_SubmitSmokeAddVehicleStop(unsigned long long vehPtr, unsigned long long bldPtr,
+                                          int stopIndex = -1);
 unsigned __int64 RouteTools_FindNetworkNodeByPosForTest(unsigned __int64 world, const float pos[3], unsigned __int64* outNet);
 bool RouteTools_IsSquareRoadValidForTest(unsigned __int64 sqBegin, unsigned __int64 sqEnd,
                                          const float startPos[3], const float endPos[3]);

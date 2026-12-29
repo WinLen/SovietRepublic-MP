@@ -625,9 +625,9 @@ static ShortlistDispatchAction DecideShortlistDispatch(
     __int64 network, bool normalize, bool shortlistEligible, void* retAddr)
 {
     if (!network || !normalize) return SHORTLIST_DISPATCH_PASSTHROUGH;
+    const bool eligibleCaller = shortlistEligible && CanUseShortlistStampForCaller(retAddr);
     bool isEmpty = false;
-    if (shortlistEligible && CanUseShortlistStampForCaller(retAddr) &&
-        TryMatchShortlistStampLeaf(network, &isEmpty)) {
+    if (eligibleCaller && TryMatchShortlistStampLeaf(network, &isEmpty)) {
         if (isEmpty) {
             InterlockedIncrement64(&g_shortlistEmptySkips);
             return SHORTLIST_DISPATCH_EMPTY_SKIP;
@@ -635,7 +635,9 @@ static ShortlistDispatchAction DecideShortlistDispatch(
         InterlockedIncrement64(&g_shortlistHits);
         return SHORTLIST_DISPATCH_STAMP_HIT;
     }
-    InterlockedIncrement64(&g_shortlistFullFallbacks);
+    if (eligibleCaller) {
+        InterlockedIncrement64(&g_shortlistFullFallbacks);
+    }
     return SHORTLIST_DISPATCH_FULL_SWAP;
 }
 
@@ -677,9 +679,9 @@ static bool RunQueryWithWholeNetwork(QueryFn fn, void* retAddr, __int64 network,
                                      __int64 a17, __int64 a18, __int64 a19, __int64 a20,
                                      bool suppress)
 {
-    const unsigned char rawView = (a10 != 0) ? 1u : 0u;
+    const unsigned char rawView = ((a10 & 0xFF) != 0) ? 1u : 0u;
     return ExecuteDispatchedCollisionCall(
-        network, suppress, a10 != 0, false,
+        network, suppress, rawView != 0u, false,
         retAddr, HOOK_COLLISION_QUERY_RVA, position, false, a3, a4, rawView,
         [&](unsigned char viewFlag) {
             const __int64 effA10 = (viewFlag == rawView) ? a10 : static_cast<__int64>(viewFlag);
