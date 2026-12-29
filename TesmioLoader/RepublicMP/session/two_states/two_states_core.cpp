@@ -1975,13 +1975,15 @@ static void PrepareStructureVectorBeforeStep(size_t beginRva, size_t endRva, boo
     BYTE** it = *(BYTE***)(g_exeBase + beginRva);
     BYTE** end = *(BYTE***)(g_exeBase + endRva);
     if (!it || end <= it || (end - it) > 200000) return;
+    const bool isConstructionVec = (beginRva == VEC_CONSTRUCTIONS_BEGIN_RVA);
     for (; it < end; ++it) {
         BYTE* b = *it;
         if (!b) continue;
+        if (isConstructionVec && IsDualListedFarmFieldInConstructions(b)) continue;
         int owner = LookupBldPtrOwnerInSlots(slots, mask, b);
         int idx = (owner == 2) ? 1 : 0;
         g_stepBldCount[idx]++;
-        if (beginRva == VEC_BUILDINGS_BEGIN_RVA) {
+        if (!isConstructionVec) {
             float cap = *(const float*)(b + BLD_EFFECTIVE_CAP_FLOAT_OFFSET);
             if (!isfinite(cap) || cap < 0.0f || cap > 1.0e6f) {
                 *(float*)(b + BLD_EFFECTIVE_CAP_FLOAT_OFFSET) = 0.0f;

@@ -3026,9 +3026,11 @@ static void CountOwnedStructuresInVec(const BYTE* world, size_t vecOff, int* ioC
     const BYTE* const* b = *(const BYTE* const* const*)(world + vecOff);
     const BYTE* const* e = *(const BYTE* const* const*)(world + vecOff + 8);
     if (b && e > b && (e - b) <= 200000) {
+        const bool isConstructionVec = (vecOff == WORLD_CONSTRUCTIONS_OFFSET);
         for (const BYTE* const* it = b; it < e; ++it) {
             const BYTE* bld = *it;
             if (!bld) continue;
+            if (isConstructionVec && IsDualListedFarmFieldInConstructions(bld)) continue;
             if (LookupBuildingOwnerCached(bld) == 2) (*ioC2)++;
             else (*ioC1)++;
         }

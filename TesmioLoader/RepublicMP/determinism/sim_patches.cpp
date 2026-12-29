@@ -818,14 +818,44 @@ static bool BuildSortedPtrRange(BYTE** begin, BYTE** end, std::vector<BYTE*>& ou
     return true;
 }
 
-static bool BuildSortedWorldBuildings(std::vector<BYTE*>& out)
+static bool AppendWorldPtrRange(unsigned int vecBeginRva, std::vector<BYTE*>& ioOut)
 {
     BYTE** ptrs[2] = { nullptr, nullptr };
-    if (!SafeMemcpyPod(ptrs, g_exeBase + BUILDINGS_BEGIN_RVA, sizeof(ptrs))) {
+    if (!SafeMemcpyPod(ptrs, g_exeBase + vecBeginRva, sizeof(ptrs))) {
+        return false;
+    }
+    BYTE** begin = ptrs[0];
+    BYTE** end = ptrs[1];
+    if (!begin && !end) return true;
+    if (!begin || !end || end < begin) return false;
+    const uintptr_t byteSpan = (uintptr_t)end - (uintptr_t)begin;
+    if ((byteSpan % sizeof(BYTE*)) != 0u) return false;
+    const size_t count = (size_t)(byteSpan / sizeof(BYTE*));
+    if (count >= 200000u) return false;
+    if (count == 0u) return true;
+    if (!IsPointerLikeX64((uintptr_t)begin)) return false;
+    const size_t oldSize = ioOut.size();
+    ioOut.resize(oldSize + count);
+    if (!SafeMemcpyPod(ioOut.data() + oldSize, begin, count * sizeof(BYTE*))) {
+        ioOut.resize(oldSize);
+        return false;
+    }
+    return true;
+}
+
+static bool BuildSortedWorldStructures(std::vector<BYTE*>& out)
+{
+    out.clear();
+    if (!g_exeBase) return false;
+    const bool okBlds = AppendWorldPtrRange(BUILDINGS_BEGIN_RVA, out);
+    const bool okCons = AppendWorldPtrRange(VEC_CONSTRUCTIONS_BEGIN_RVA, out);
+    if (!okBlds && !okCons) {
         out.clear();
         return false;
     }
-    return BuildSortedPtrRange(ptrs[0], ptrs[1], out);
+    std::sort(out.begin(), out.end(), std::less<BYTE*>{});
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return true;
 }
 
 static inline bool ContainsSortedPtr(const std::vector<BYTE*>& sorted, BYTE* ptr)
@@ -873,7 +903,7 @@ static bool PruneVisibleVector(BYTE* vecHeader, const std::vector<BYTE*>& sorted
 static void SanitizeWorldVisibleVector()
 {
     if (!g_exeBase || Determinism_WorldLoading()) return;
-    if (BuildSortedWorldBuildings(g_tlsSortedStill)) {
+    if (BuildSortedWorldStructures(g_tlsSortedStill)) {
         PruneVisibleVector(g_exeBase + WORLD_RVA + VISIBLE_OFFSET, g_tlsSortedStill);
     }
     g_tlsSortedStill.clear();
@@ -1094,55 +1124,160 @@ void SimPatches_TestNormalizeAllBuildingVisibility()
 }
 
 bool SimPatches_ShouldIncludeMeshlessStorageInVisible(bool nodeVisible, unsigned __int64 storageBegin,
-                                                      unsigned __int64 storageEnd, float cameraZDist)
+                                                      unsigned __int64 storageEnd, float cameraZDist,
+                                                      int bldCategory)
 {
     if (nodeVisible) return true;
+    if (!(cameraZDist == cameraZDist) || cameraZDist < 0.0f) return false;
+    if (bldCategory == BLD_CAT_FARM_FIELD) {
+        return cameraZDist < 2500.0f;
+    }
     if (!storageBegin || storageEnd <= storageBegin) return false;
-    return (cameraZDist == cameraZDist) && cameraZDist >= 0.0f && cameraZDist < 1200.0f;
+    return cameraZDist < 1200.0f;
+}
+
+struct PreviewVisFns {
+    void (*push)(void* vector, void* value);
+    BYTE* (*fragment)(void* models, int model, int variant);
+    GetNodeFn getNode;
+    void* (*position)(void* node, float* out);
+    float (*zDistance)(void* camera, float* position);
+};
+
+struct PreviewVisEval {
+    bool  visible;
+    bool  trackDistance;
+    float distance;
+};
+
+static bool LoadPreviewVisContextSeh(BYTE** outEngine, PreviewVisFns* outFns)
+{
+    if (!g_exeBase || !outEngine || !outFns) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        *outEngine = *(BYTE**)(g_exeBase + ENGINE_RVA);
+        outFns->push = (void (*)(void*, void*))(g_exeBase + 0x54960);
+        outFns->fragment = *(BYTE* (**)(void*, int, int))(g_exeBase + FRAGMENT_IMPORT);
+        outFns->getNode = *(GetNodeFn*)(g_exeBase + GETNODE_IMPORT);
+        outFns->position = *(void* (**)(void*, float*))(g_exeBase + NODE_POSITION_IMPORT);
+        outFns->zDistance = *(float (**)(void*, float*))(g_exeBase + CAMERA_ZDISTANCE_IMPORT);
+        ok = (*outEngine != nullptr) && (outFns->push != nullptr) &&
+             (outFns->position != nullptr) && (outFns->zDistance != nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void EvalTypedStructurePreviewVisRaw(BYTE* engine, const PreviewVisFns& fns, BYTE* b,
+                                            BYTE* type, bool isConstructionOnly, PreviewVisEval* outEval)
+{
+    const int cat = *(const int*)(type + BLD_TYPE_CATEGORY_OFFSET);
+    BYTE* f = fns.fragment
+        ? fns.fragment(*(void**)(engine + 0x1098), *(int*)(type + 0x418), *(int*)(b + 0x5F4))
+        : nullptr;
+    BYTE* node = (f && fns.getNode)
+        ? (BYTE*)fns.getNode(*(void**)(engine + 0xF80), *(int*)(f + 0x3C))
+        : nullptr;
+    const bool nodeVis = (node && node[0x25] != 0);
+    float at[4] = {};
+    fns.position(b + 0x320, at);
+    const float dist = fns.zDistance(g_exeBase + CAMERA_RVA, at);
+    if (isConstructionOnly) {
+        outEval->visible = nodeVis || ((dist == dist) && dist >= 0.0f && dist < 2500.0f);
+    } else {
+        const unsigned __int64 sBeg = *(const unsigned __int64*)(b + BLD_STORAGE_OFFSET);
+        const unsigned __int64 sEnd = *(const unsigned __int64*)(b + BLD_STORAGE_OFFSET + 8);
+        outEval->visible = SimPatches_ShouldIncludeMeshlessStorageInVisible(nodeVis, sBeg, sEnd, dist, cat);
+    }
+    if (outEval->visible) {
+        outEval->trackDistance = true;
+        outEval->distance = dist;
+    }
+}
+
+static bool EvalStructurePreviewVisSeh(BYTE* engine, const PreviewVisFns& fns, BYTE* b,
+                                       bool isConstructionOnly, PreviewVisEval* outEval)
+{
+    outEval->visible = false;
+    outEval->trackDistance = false;
+    outEval->distance = 100000.0f;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE* type = *(BYTE**)(b + BLD_TYPE_OFFSET);
+        if (type) {
+            EvalTypedStructurePreviewVisRaw(engine, fns, b, type, isConstructionOnly, outEval);
+        } else {
+            BYTE* render = *(BYTE**)(b + 0x5D0);
+            outEval->visible = (render && render[0x178] != 0);
+            if (outEval->visible && isConstructionOnly) {
+                outEval->trackDistance = true;
+                outEval->distance = *(const float*)(b + BLD_RENDER_DISTANCE_OFFSET);
+            }
+        }
+        if (outEval->visible) {
+            BYTE* copy = b;
+            fns.push(g_privateVisible, &copy);
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outEval->visible = false;
+        outEval->trackDistance = false;
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
+static void ScanRangeForPrivateVisible(BYTE* engine, const PreviewVisFns& fns,
+                                       BYTE** begin, BYTE** end, bool isConstructionOnly,
+                                       const std::vector<BYTE*>* skipSorted)
+{
+    if (!begin || !end || end <= begin) return;
+    for (BYTE** it = begin; it < end; ++it) {
+        BYTE* b = nullptr;
+        if (!SafeReadPod(it, &b) || !b) continue;
+        if (skipSorted && ContainsSortedPtr(*skipSorted, b)) continue;
+        if (!IsValidVisibleBuilding(b)) continue;
+        PreviewVisEval eval = {};
+        if (EvalStructurePreviewVisSeh(engine, fns, b, isConstructionOnly, &eval) &&
+            eval.trackDistance) {
+            g_visibleDistance.push_back({ b, eval.distance });
+        }
+    }
 }
 
 static void FillPrivateVisible()
 {
-    typedef void (*PushFn)(void* vector, void* value);
-    typedef BYTE* (*FragmentFn)(void* models, int model, int variant);
-    PushFn push = (PushFn)(g_exeBase + 0x54960);
-    FragmentFn fragment = *(FragmentFn*)(g_exeBase + FRAGMENT_IMPORT);
-    GetNodeFn getNode = *(GetNodeFn*)(g_exeBase + GETNODE_IMPORT);
-    typedef void* (*PositionFn)(void* node, float* out);
-    typedef float (*ZDistanceFn)(void* camera, float* position);
-    PositionFn position = *(PositionFn*)(g_exeBase + NODE_POSITION_IMPORT);
-    ZDistanceFn zDistance = *(ZDistanceFn*)(g_exeBase + CAMERA_ZDISTANCE_IMPORT);
     memcpy(g_privateVisible + 8, g_privateVisible, 8); // end = begin
     g_visibleDistance.clear();
-    __try {
-        BYTE* engine = *(BYTE**)(g_exeBase + ENGINE_RVA);
-        BYTE** it = *(BYTE***)(g_exeBase + BUILDINGS_BEGIN_RVA);
-        BYTE** end = *(BYTE***)(g_exeBase + BUILDINGS_END_RVA);
-        for (; engine && it && it < end; ++it) {
-            BYTE* b = *it;
-            if (!b || !IsValidVisibleBuilding(b)) continue;
-            BYTE* type = *(BYTE**)(b + 0x318);
-            bool visible = false;
-            if (type) {
-                BYTE* f = fragment(*(void**)(engine + 0x1098), *(int*)(type + 0x418), *(int*)(b + 0x5F4));
-                BYTE* node = f ? (BYTE*)getNode(*(void**)(engine + 0xF80), *(int*)(f + 0x3C)) : nullptr;
-                bool nodeVis = (node && node[0x25] != 0);
-                float at[4] = {};
-                position(b + 0x320, at);
-                float dist = zDistance(g_exeBase + CAMERA_RVA, at);
-                unsigned __int64 sBeg = *(unsigned __int64*)(b + BLD_STORAGE_OFFSET);
-                unsigned __int64 sEnd = *(unsigned __int64*)(b + BLD_STORAGE_OFFSET + 8);
-                visible = SimPatches_ShouldIncludeMeshlessStorageInVisible(nodeVis, sBeg, sEnd, dist);
-                if (visible) {
-                    g_visibleDistance.push_back({ b, dist });
-                }
-            } else {
-                BYTE* render = *(BYTE**)(b + 0x5D0);
-                visible = render && render[0x178];
-            }
-            if (visible) push(g_privateVisible, &b);
+    BYTE* engine = nullptr;
+    PreviewVisFns fns = {};
+    if (!LoadPreviewVisContextSeh(&engine, &fns)) return;
+
+    BYTE** bldBegin = nullptr;
+    BYTE** bldEnd = nullptr;
+    const bool haveBlds = ReadValidatedWorldPtrArray(g_exeBase, BUILDINGS_BEGIN_RVA, &bldBegin, &bldEnd);
+    if (haveBlds) {
+        ScanRangeForPrivateVisible(engine, fns, bldBegin, bldEnd, false, nullptr);
+    }
+
+    BYTE** conBegin = nullptr;
+    BYTE** conEnd = nullptr;
+    if (ReadValidatedWorldPtrArray(g_exeBase, VEC_CONSTRUCTIONS_BEGIN_RVA, &conBegin, &conEnd)) {
+        g_tlsSortedThere.clear();
+        if (haveBlds) {
+            (void)AppendWorldPtrRange(BUILDINGS_BEGIN_RVA, g_tlsSortedThere);
+            std::sort(g_tlsSortedThere.begin(), g_tlsSortedThere.end(), std::less<BYTE*>{});
+            g_tlsSortedThere.erase(std::unique(g_tlsSortedThere.begin(), g_tlsSortedThere.end()),
+                                   g_tlsSortedThere.end());
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ScanRangeForPrivateVisible(engine, fns, conBegin, conEnd, true,
+                                   haveBlds ? &g_tlsSortedThere : nullptr);
+        g_tlsSortedThere.clear();
     }
 }
 
@@ -1168,7 +1303,7 @@ static bool VisibleIn()
     memcpy(g_sharedVisible, world + VISIBLE_OFFSET, sizeof(g_sharedVisible));
     memcpy(world + VISIBLE_OFFSET, g_privateVisible, sizeof(g_privateVisible));
     g_visibleKept.clear();
-    BuildSortedWorldBuildings(g_tlsSortedStill);
+    BuildSortedWorldStructures(g_tlsSortedStill);
     for (const VisibleDistance& d : g_visibleDistance) {
         if (!ContainsSortedPtr(g_tlsSortedStill, d.building) || !IsValidVisibleBuilding(d.building)) continue;
         g_visibleKept.push_back({ d.building, d.building[0x115A], *(float*)(d.building + 0x115C) });
@@ -1189,7 +1324,7 @@ static void VisibleOut(bool swapped)
     // the phase may empty it, and a building left with this PC's distance
     // made the next tick's Early animate it (16c900 from 13daf9: +0x1344) on
     // this PC only - the probe found it, and the sessions split on it.
-    BuildSortedWorldBuildings(g_tlsSortedStill);
+    BuildSortedWorldStructures(g_tlsSortedStill);
     // What the simulation's own building pass writes with no building on the
     // camera (13ce61/13ce6d; untyped construction sites are also normalized to
     // 100000.0f so post-load / local preview camera distances never leak):
@@ -1235,7 +1370,8 @@ static bool CommandViewIn()
     return true;
 }
 
-static void CommandViewOut(bool emptied, BYTE** buildingsBegin, BYTE** buildingsEnd)
+static void CommandViewOut(bool emptied, BYTE** buildingsBegin, BYTE** buildingsEnd,
+                           BYTE** constructionsBegin, BYTE** constructionsEnd)
 {
     if (!emptied) return;
     BYTE* world = g_exeBase + WORLD_RVA;
@@ -1243,17 +1379,20 @@ static void CommandViewOut(bool emptied, BYTE** buildingsBegin, BYTE** buildings
     BYTE** end = *(BYTE***)(world + VISIBLE_OFFSET + 8);
     BYTE** listed = *(BYTE***)(g_exeBase + BUILDINGS_BEGIN_RVA);
     BYTE** listedEnd = *(BYTE***)(g_exeBase + BUILDINGS_END_RVA);
+    BYTE** conListed = *(BYTE***)(g_exeBase + VEC_CONSTRUCTIONS_BEGIN_RVA);
+    BYTE** conListedEnd = *(BYTE***)(g_exeBase + VEC_CONSTRUCTIONS_END_RVA);
     if (g_commandKept.empty() || Determinism_WorldLoading()) {
         g_commandKept.clear();
         return;
     }
-    if (begin == end && listed == buildingsBegin && listedEnd == buildingsEnd) {
+    if (begin == end && listed == buildingsBegin && listedEnd == buildingsEnd &&
+        conListed == constructionsBegin && conListedEnd == constructionsEnd) {
         // Nothing was made or removed: the list's memory is as it was.
         *(BYTE***)(world + VISIBLE_OFFSET + 8) = begin + g_commandKept.size();
     } else {
         typedef void (*PushFn)(void* vector, void* value);
         PushFn push = (PushFn)(g_exeBase + 0x54960);
-        BuildSortedPtrRange(listed, listedEnd, g_tlsSortedStill);
+        BuildSortedWorldStructures(g_tlsSortedStill);
         BuildSortedPtrRange(begin, end, g_tlsSortedThere);
         for (BYTE* b : g_commandKept)
             if (ContainsSortedPtr(g_tlsSortedStill, b) && !ContainsSortedPtr(g_tlsSortedThere, b)) push(world + VISIBLE_OFFSET, &b);
@@ -2004,11 +2143,13 @@ static void DetPrepare(__int64 world)
     const int64_t prepTotalT0 = DiagPerf_Now();
     BYTE** buildingsBegin = *(BYTE***)(g_exeBase + BUILDINGS_BEGIN_RVA);
     BYTE** buildingsEnd = *(BYTE***)(g_exeBase + BUILDINGS_END_RVA);
+    BYTE** constructionsBegin = *(BYTE***)(g_exeBase + VEC_CONSTRUCTIONS_BEGIN_RVA);
+    BYTE** constructionsEnd = *(BYTE***)(g_exeBase + VEC_CONSTRUCTIONS_END_RVA);
     bool emptied = CommandViewIn();
     g_commandFrame = true;
     Determinism_BeforePrepare();
     g_commandFrame = false;
-    CommandViewOut(emptied, buildingsBegin, buildingsEnd);
+    CommandViewOut(emptied, buildingsBegin, buildingsEnd, constructionsBegin, constructionsEnd);
     // Keep the native tool for previews. Held frames have no Early pass,
     // so refresh the local preview list before Prepare.
     g_visibleFresh = false;

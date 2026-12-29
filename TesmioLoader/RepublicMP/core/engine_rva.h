@@ -4445,6 +4445,61 @@ static_assert(C3D_QUADTREE_NODE_STRIDE == 0x0048u &&
               TRAFFIC_HUB_PHASE_TIMER_OFF == TRAFFIC_HUB_CUR_PHASE_IDX_OFF + 4u,
               "C3D_QUADTREE_NODE stride and traffic-hub phase constants must match SOVIET64.exe v1.2.0.9");
 
+// ===========================================================================
+// Farm Field ($TYPE_FIELD, cat == 8) Category & BUILDING Struct Offsets (v1.2.0.9)
+// ===========================================================================
+#ifndef BLD_TYPE_CATEGORY_OFFSET
+#define BLD_TYPE_CATEGORY_OFFSET            BLD_TYPE_CAT_OFF // 0x0368u: int32_t category on BUILDING::TYPE
+#endif
+#ifndef BLD_CAT_FARM_FIELD
+#define BLD_CAT_FARM_FIELD                  8         // 8: $TYPE_FIELD farm field on BUILDING::TYPE+0x368 (dual-listed in 0x11BB8 & 0x11CD8)
+#endif
+#ifndef FIELD_AREA_OFFSET
+#define FIELD_AREA_OFFSET                   0x0E30u   // float field area in m^2 (0x2EFF10)
+#endif
+#ifndef FIELD_SOW_WORKER_OFFSET
+#define FIELD_SOW_WORKER_OFFSET             0x0E34u   // float worker sowing progress 0..1 (0x1873BE)
+#endif
+#ifndef FIELD_CROP_GROWTH_OFFSET
+#define FIELD_CROP_GROWTH_OFFSET            0x0E38u   // float crop growth phase: 0.0f unsown, (0,1) growing, 1.0f ripe (0x18751F, 0x433045)
+#endif
+#ifndef FIELD_HARVEST_WORKER_OFFSET
+#define FIELD_HARVEST_WORKER_OFFSET         0x0E3Cu   // float worker harvesting progress 0..1 (0x187C16)
+#endif
+#ifndef FIELD_YIELDED_ROT_OFFSET
+#define FIELD_YIELDED_ROT_OFFSET            0x0E40u   // float already-yielded / winter-rot fraction 0..1 (0x43316D)
+#endif
+#ifndef FIELD_SOW_TRACTOR_OFFSET
+#define FIELD_SOW_TRACTOR_OFFSET            0x0E44u   // float tractor sowing progress 0..1 (0x1873BE)
+#endif
+#ifndef FIELD_HARVEST_COMBINE_OFFSET
+#define FIELD_HARVEST_COMBINE_OFFSET        0x0E48u   // float combine harvesting progress 0..1 (0x187C16)
+#endif
+#ifndef FIELD_FERT_SPREAD_OFFSET
+#define FIELD_FERT_SPREAD_OFFSET            0x0E4Cu   // float fertilizer spreading progress 0..1 or -0.1f cooldown (0x188606, 0x433380)
+#endif
+#ifndef BLD_RENDER_VISIBLE_OFFSET
+#define BLD_RENDER_VISIBLE_OFFSET           0x115Au   // uint8_t camera/tool visibility flag on BUILDING (checked at 0x2E44A8)
+#endif
+#ifndef BLD_RENDER_DISTANCE_OFFSET
+#define BLD_RENDER_DISTANCE_OFFSET          0x115Cu   // float camera Z-distance on BUILDING (off-camera = 100000.0f)
+#endif
+
+static_assert(BLD_TYPE_CATEGORY_OFFSET == 0x0368u &&
+              BLD_CAT_FARM_FIELD == 8 &&
+              FIELD_AREA_OFFSET == 0x0E30u &&
+              FIELD_SOW_WORKER_OFFSET == FIELD_AREA_OFFSET + 4u &&
+              FIELD_CROP_GROWTH_OFFSET == FIELD_SOW_WORKER_OFFSET + 4u &&
+              FIELD_HARVEST_WORKER_OFFSET == FIELD_CROP_GROWTH_OFFSET + 4u &&
+              FIELD_YIELDED_ROT_OFFSET == FIELD_HARVEST_WORKER_OFFSET + 4u &&
+              FIELD_SOW_TRACTOR_OFFSET == FIELD_YIELDED_ROT_OFFSET + 4u &&
+              FIELD_HARVEST_COMBINE_OFFSET == FIELD_SOW_TRACTOR_OFFSET + 4u &&
+              FIELD_FERT_SPREAD_OFFSET == FIELD_HARVEST_COMBINE_OFFSET + 4u &&
+              FIELD_FERT_SPREAD_OFFSET + 4u <= BUILDING_STRUCT_BYTES &&
+              BLD_RENDER_VISIBLE_OFFSET == 0x115Au &&
+              BLD_RENDER_DISTANCE_OFFSET == 0x115Cu,
+              "Farm field ($TYPE_FIELD) category/progress offsets and building visibility offsets must match SOVIET64.exe v1.2.0.9");
+
 
 
 

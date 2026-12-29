@@ -409,6 +409,24 @@ static inline int LookupBldPtrOwnerInSlotsRawOnly(const BldPtrOwnerSlot* slots, 
     return (TwoStates_BorderSignedDistance(bx, bz) < 0.0f) ? 1 : 2;
 }
 
+static inline bool IsDualListedFarmFieldInConstructions(const BYTE* b)
+{
+    if (!IsCanonicalAlignedPtrX64(b, 1u)) return false;
+    bool isField = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const BYTE* bldType = *reinterpret_cast<const BYTE* const*>(b + BLD_TYPE_OFFSET);
+        if (IsCanonicalAlignedPtrX64(bldType, 1u)) {
+            const int32_t cat = *reinterpret_cast<const int32_t*>(bldType + BLD_TYPE_CATEGORY_OFFSET);
+            isField = (cat == BLD_CAT_FARM_FIELD);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        isField = false;
+    }
+    DiagLog_EndSafeSeh();
+    return isField;
+}
+
 // Owned by two_states_econ.cpp
 void EnsureStateEconInitialized(const BYTE* world, BYTE** outHistBegin = nullptr, int* outHistCount = nullptr);
 void TwoStates_BeginSubStepEconRead(const BYTE* world);

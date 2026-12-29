@@ -35,10 +35,14 @@ void ViewListScope_Bind(const TsmHost* host);
 bool ViewListScope_Begin(float minX, float minZ, float maxX, float maxZ);
 
 // Placement XZ box: in addition to canonically-sorted network view lists
-// (including WORLD + WORLD_AIRTAXI_MGR_OFFSET), populates WORLD + 0x11E78
-// (WORLD_VISIBLE_BLDS_OFFSET) with non-demolition buildings inside the box in
-// canonical VEC_BUILDINGS order (filtered by TwoStates_CanBuildAt when
-// twoStatesOwner is 1 or 2), and filters WORLD + WORLD_CABLEWAY_BLDS_OFFSET
+// (including WORLD + WORLD_AIRTAXI_MGR_OFFSET), scans WORLD_BUILDINGS_OFFSET u
+// WORLD_CONSTRUCTIONS_OFFSET (deduplicating dual-listed $TYPE_FIELD pointers),
+// populates WORLD + 0x11E78 (WORLD_VISIBLE_BLDS_OFFSET) with non-demolition
+// structures inside the box in canonical order (filtered by TwoStates_CanBuildAt
+// when twoStatesOwner is 1 or 2), enables [bld + 0x115A] = 1 on live structures
+// inside the box so UniversalPlacement overlap checks (0x2E31FF -> 0x2E44A8)
+// cover unfinished construction sites and fields (restoring orig115A on live
+// structures in ViewListScope_End), and filters WORLD + WORLD_CABLEWAY_BLDS_OFFSET
 // (0x11BE8) by TwoStates_CanBuildAt in Two-States mode.
 bool ViewListScope_BeginPlacement(float minX, float minZ, float maxX, float maxZ, int twoStatesOwner);
 

@@ -54,6 +54,15 @@ struct WorldVecScope {
     std::vector<__int64> before; // committed pointers in this vector at Begin, sorted
 };
 
+struct PlacementSavedVisEntry {
+    __int64 ptr;
+    uint8_t orig115A;
+};
+
+struct PlacementSavedState {
+    std::vector<PlacementSavedVisEntry> savedVis;
+};
+
 #define ROAD_SYNC_MAX_NETS (ROAD_SYNC_CATEGORY_COUNT + 2)
 
 static NetScope g_nets[ROAD_SYNC_MAX_NETS];
@@ -63,6 +72,7 @@ static CRITICAL_SECTION* g_rendererLock = nullptr;
 static std::vector<__int64> g_whole; // scratch: committed vector at End, sorted
 static WorldVecScope g_visScope;
 static WorldVecScope g_cabScope;
+static PlacementSavedState g_placementSaved;
 static std::vector<__int64> g_bldsBefore;
 
 #if defined(__SANITIZE_ADDRESS__)
@@ -600,21 +610,112 @@ static void RestoreVisibleBuildingList(const std::vector<__int64>& rawBldsNow, b
     g_visScope.before.clear();
 }
 
+static bool ReadWorldPtrVecChecked(__int64 headerAddr, std::vector<__int64>& out)
+{
+    const long long count = VectorCountAt(headerAddr);
+    if (count < 0 || count > 200000) return false;
+    out.resize(static_cast<size_t>(count));
+    return count == 0 || CopyVectorAt(headerAddr, out.data(), count);
+}
+
+static void AppendUniqueStructurePtrs(const std::vector<__int64>& src,
+                                      const std::vector<__int64>* skipSorted,
+                                      std::vector<__int64>& outOrdered)
+{
+    const size_t tailBase = outOrdered.size();
+    for (__int64 p : src) {
+        if (!p) continue;
+        if (skipSorted && SortedHas(*skipSorted, p)) continue;
+        if (!ContainsBuildingPtr(outOrdered.data() + tailBase, outOrdered.size() - tailBase, p)) {
+            outOrdered.push_back(p);
+        }
+    }
+}
+
+static bool CollectWorldStructuresUnion(__int64 world, std::vector<__int64>& outOrdered,
+                                        std::vector<__int64>& outSorted)
+{
+    std::vector<__int64> rawBlds, rawCons;
+    if (!ReadWorldPtrVecChecked(world + WORLD_BUILDINGS_OFFSET, rawBlds) ||
+        !ReadWorldPtrVecChecked(world + WORLD_CONSTRUCTIONS_OFFSET, rawCons)) {
+        outOrdered.clear();
+        outSorted.clear();
+        return false;
+    }
+    outSorted = rawBlds;
+    std::sort(outSorted.begin(), outSorted.end());
+    outSorted.erase(std::unique(outSorted.begin(), outSorted.end()), outSorted.end());
+
+    outOrdered.clear();
+    outOrdered.reserve(rawBlds.size() + rawCons.size());
+    if (outSorted.size() == rawBlds.size() && (outSorted.empty() || outSorted.front() != 0)) {
+        outOrdered = rawBlds;
+    } else {
+        AppendUniqueStructurePtrs(rawBlds, nullptr, outOrdered);
+    }
+    const size_t beforeCons = outOrdered.size();
+    AppendUniqueStructurePtrs(rawCons, &outSorted, outOrdered);
+    if (outOrdered.size() != beforeCons) {
+        outSorted = outOrdered;
+        std::sort(outSorted.begin(), outSorted.end());
+    }
+    return true;
+}
+
+static bool IsStructureWithinPlacementBox(const void* bld, const float box[4])
+{
+    float bx = 0.0f, bz = 0.0f;
+    uint8_t demol = 0;
+    if (!ReadBuildingXZAndDemolish(bld, &bx, &bz, &demol)) return false;
+    return bx >= box[0] && bx <= box[2] && bz >= box[1] && bz <= box[3];
+}
+
+static void SaveAndApplyPlacementOverlapVisibility(const std::vector<__int64>& structures,
+                                                   const float box[4])
+{
+    g_placementSaved.savedVis.clear();
+    for (__int64 ptr : structures) {
+        if (!IsStructureWithinPlacementBox(reinterpret_cast<const void*>(ptr), box)) continue;
+        const uintptr_t visAddr = static_cast<uintptr_t>(ptr) + BLD_RENDER_VISIBLE_OFFSET;
+        uint8_t origVis = 0;
+        if (!CanAccessRegion(visAddr, 1u) ||
+            !SafeReadPod(reinterpret_cast<const void*>(visAddr), &origVis)) {
+            continue;
+        }
+        g_placementSaved.savedVis.push_back({ ptr, origVis });
+        const uint8_t one = 1u;
+        (void)SafeWritePod(reinterpret_cast<void*>(visAddr), one);
+    }
+}
+
+static void RestorePlacementOverlapVisibility(bool haveStructuresNow)
+{
+    if (g_placementSaved.savedVis.empty()) return;
+    if (haveStructuresNow) {
+        for (const PlacementSavedVisEntry& entry : g_placementSaved.savedVis) {
+            if (!entry.ptr || !WasInWhole(entry.ptr)) continue;
+            const uintptr_t visAddr = static_cast<uintptr_t>(entry.ptr) + BLD_RENDER_VISIBLE_OFFSET;
+            if (CanAccessRegion(visAddr, 1u)) {
+                (void)SafeWritePod(reinterpret_cast<void*>(visAddr), entry.orig115A);
+            }
+        }
+    }
+    g_placementSaved.savedVis.clear();
+}
+
 static void RestorePlacementBuildingLists(AllocateFn allocate, ReleaseFn release)
 {
-    if (!g_visScope.active && !g_cabScope.active) {
+    if (!g_visScope.active && !g_cabScope.active && g_placementSaved.savedVis.empty()) {
         g_bldsBefore.clear();
         return;
     }
     const __int64 world = (__int64)(g_exeBase + WORLD_THIS_RVA);
-    const long long bldCount = VectorCountAt(world + WORLD_BUILDINGS_OFFSET);
-    std::vector<__int64> rawBldsNow(bldCount > 0 ? (size_t)bldCount : 0);
-    const bool haveBldsNow = bldCount >= 0 && (bldCount == 0 || CopyVectorAt(world + WORLD_BUILDINGS_OFFSET, rawBldsNow.data(), bldCount));
-    g_whole = rawBldsNow;
-    std::sort(g_whole.begin(), g_whole.end());
+    std::vector<__int64> rawStructuresNow;
+    const bool haveStructuresNow = CollectWorldStructuresUnion(world, rawStructuresNow, g_whole);
 
-    RestoreCablewayBuildingList(haveBldsNow, allocate, release);
-    RestoreVisibleBuildingList(rawBldsNow, haveBldsNow, allocate, release);
+    RestorePlacementOverlapVisibility(haveStructuresNow);
+    RestoreCablewayBuildingList(haveStructuresNow, allocate, release);
+    RestoreVisibleBuildingList(rawStructuresNow, haveStructuresNow, allocate, release);
 
     g_bldsBefore.clear();
     g_whole.clear();
@@ -714,19 +815,15 @@ static bool SwapWorldBuildingVector(WorldVecScope& scope, __int64 headerAddr,
 static bool SwapPlacementBuildingLists(__int64 world, const float box[4], int twoStatesOwner,
                                        AllocateFn allocate)
 {
-    const long long bldCount = VectorCountAt(world + WORLD_BUILDINGS_OFFSET);
-    if (bldCount < 0) return false;
-    std::vector<__int64> rawBlds(bldCount > 0 ? (size_t)bldCount : 0);
-    if (bldCount > 0 && !CopyVectorAt(world + WORLD_BUILDINGS_OFFSET, rawBlds.data(), bldCount)) {
+    std::vector<__int64> rawStructures;
+    if (!CollectWorldStructuresUnion(world, rawStructures, g_bldsBefore)) {
         return false;
     }
-    g_bldsBefore = rawBlds;
-    std::sort(g_bldsBefore.begin(), g_bldsBefore.end());
 
-    std::vector<__int64> selVis(rawBlds.size());
-    const size_t selVisCount = rawBlds.empty()
+    std::vector<__int64> selVis(rawStructures.size());
+    const size_t selVisCount = rawStructures.empty()
         ? 0
-        : ViewListScope_FilterPlacementBuildings(rawBlds.data(), rawBlds.size(),
+        : ViewListScope_FilterPlacementBuildings(rawStructures.data(), rawStructures.size(),
                                                  box[0], box[1], box[2], box[3],
                                                  twoStatesOwner, selVis.data(), selVis.size(), nullptr);
     if (!SwapWorldBuildingVector(g_visScope, world + WORLD_VISIBLE_BLDS_OFFSET,
@@ -754,6 +851,8 @@ static bool SwapPlacementBuildingLists(__int64 world, const float box[4], int tw
             return false;
         }
     }
+
+    SaveAndApplyPlacementOverlapVisibility(rawStructures, box);
     return true;
 }
 
@@ -791,6 +890,7 @@ static bool ViewListScope_BeginImpl(float minX, float minZ, float maxX, float ma
     g_netCount = 0;
     g_visScope.active = false;
     g_cabScope.active = false;
+    g_placementSaved.savedVis.clear();
     bool ok = true;
     for (int c = 0; c < ROAD_SYNC_CATEGORY_COUNT && ok; c++) {
         const RoadSyncCategoryInfo* info = RoadSync_GetCategoryInfo(c);
