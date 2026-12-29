@@ -165,6 +165,22 @@ static std::string ReadFileUtf8(const char* path)
     return s;
 }
 
+struct LocalizedMetadata {
+    std::string title;
+    std::string description;
+};
+
+static bool LoadValidatedDescription(const std::string& path, std::string& outDesc)
+{
+    outDesc = ReadFileUtf8(path.c_str());
+    if (outDesc.empty() || outDesc.size() >= 8000) {
+        printf("[ERROR] Invalid %s length (%zu bytes; must be 1..7999 bytes for Steamworks ISteamUGC)!\n",
+               path.c_str(), outDesc.size());
+        return false;
+    }
+    return true;
+}
+
 static bool SafeReplaceDll(const std::string& srcPath, const std::string& dstPath)
 {
     if (GetFileAttributesA(srcPath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
@@ -462,7 +478,8 @@ int main(int argc, char** argv)
     std::string idFile = wsDir + "\\published_file_id.txt";
     std::string contentDir = wsDir + "\\content";
     std::string previewFile = wsDir + "\\preview.png";
-    std::string descFile = wsDir + "\\description_ru.txt";
+    std::string descFileEn = wsDir + "\\description_en.txt";
+    std::string descFileRu = wsDir + "\\description_ru.txt";
 
     bool createFriendsItem = false;
     bool updateMeta = false;
@@ -538,23 +555,24 @@ int main(int argc, char** argv)
            (unsigned long long)publishedId, (int)updateMeta, (int)updatePreview, (int)setVis);
 
     const bool isFriendsMirror = createFriendsItem || (publishedId == 3834234182ULL);
-    std::string titleToSet;
-    std::string descToSet;
+    LocalizedMetadata metaEn;
+    LocalizedMetadata metaRu;
     if (updateMeta) {
         if (isFriendsMirror) {
-            titleToSet = "RepublicMP v" REPUBLICMP_VERSION " - Co-op Multiplayer";
-            descToSet =
+            metaEn.title = "RepublicMP v" REPUBLICMP_VERSION " - Co-op Multiplayer";
+            metaEn.description =
                 "RepublicMP v" REPUBLICMP_VERSION " - Co-op Multiplayer (Friends-Only).\n"
                 "- Lockstep + 1-click Steam P2P\n"
                 "- Full LAN auto-discovery (Radmin VPN / Hamachi / ZeroTier) & Steam-free offline mode\n"
                 "- One State (up to 10 players + Mid-Game Hot-Join) / Two States on One Map\n"
                 "- Automatic Steam Workshop & DLL Mod Sync (RPMPMOD4) & DLC Guard";
+            metaRu = metaEn;
         } else {
-            titleToSet = "RepublicMP v" REPUBLICMP_VERSION " - Кооператив мультиплеер 1 или 2 государства на одной карте";
-            descToSet = ReadFileUtf8(descFile.c_str());
-            if (descToSet.empty() || descToSet.size() >= 8000) {
-                printf("[ERROR] Invalid %s length (%zu bytes; must be 1..7999 bytes for Steamworks ISteamUGC)!\n",
-                       descFile.c_str(), descToSet.size());
+            metaEn.title = "RepublicMP v" REPUBLICMP_VERSION " - Co-op & Two States Multiplayer (2-10 Players)";
+            metaRu.title = "RepublicMP v" REPUBLICMP_VERSION " - Кооператив мультиплеер: 1 или 2 государства (2-10 игроков)";
+            bool okEn = LoadValidatedDescription(descFileEn, metaEn.description);
+            bool okRu = LoadValidatedDescription(descFileRu, metaRu.description);
+            if (!okEn || !okRu) {
                 DeleteFileA("steam_appid.txt");
                 if (pShutdown) pShutdown();
                 return 1;
@@ -564,8 +582,8 @@ int main(int argc, char** argv)
 
     uint64_t hUpdate = pStartUpdate(pUGC, 784150, publishedId);
     bool bLangEn = (updateMeta && pSetUpdateLang) ? pSetUpdateLang(pUGC, hUpdate, "english") : true;
-    bool bTitle = updateMeta ? pSetTitle(pUGC, hUpdate, titleToSet.c_str()) : true;
-    bool bDesc = updateMeta ? pSetDesc(pUGC, hUpdate, descToSet.c_str()) : true;
+    bool bTitle = updateMeta ? pSetTitle(pUGC, hUpdate, metaEn.title.c_str()) : true;
+    bool bDesc = updateMeta ? pSetDesc(pUGC, hUpdate, metaEn.description.c_str()) : true;
     // Only call SetItemVisibility when explicitly requested (--public / --friends / --create-friends)
     // because Steam returns k_EResultAccessDenied (15) on SetItemVisibility during automated content scans.
     bool bVis = setVis ? pSetVis(pUGC, hUpdate, targetVis) : true;
@@ -573,7 +591,7 @@ int main(int argc, char** argv)
     bool bPreview = updatePreview ? pSetPreview(pUGC, hUpdate, previewFile.c_str()) : true;
     printf("[UGC] SetItem[en] (id=%llu): lang=%d title=%d desc=%d (%zu bytes) vis=%d content=%d preview=%d (uploadPreview=%d)\n",
            (unsigned long long)publishedId, (int)bLangEn, (int)bTitle, (int)bDesc,
-           updateMeta ? descToSet.size() : (size_t)0,
+           updateMeta ? metaEn.description.size() : (size_t)0,
            (int)bVis, (int)bContent, (int)bPreview, (int)updatePreview);
 
     char defaultNote[512];
@@ -594,10 +612,10 @@ int main(int argc, char** argv)
         printf("[UGC] Syncing Russian language metadata slot for %llu...\n", (unsigned long long)publishedId);
         uint64_t hUpdateRu = pStartUpdate(pUGC, 784150, publishedId);
         bool bLangRu = pSetUpdateLang(pUGC, hUpdateRu, "russian");
-        bool bTitleRu = pSetTitle(pUGC, hUpdateRu, titleToSet.c_str());
-        bool bDescRu = pSetDesc(pUGC, hUpdateRu, descToSet.c_str());
+        bool bTitleRu = pSetTitle(pUGC, hUpdateRu, metaRu.title.c_str());
+        bool bDescRu = pSetDesc(pUGC, hUpdateRu, metaRu.description.c_str());
         printf("[UGC] SetItem[ru] (id=%llu): lang=%d title=%d desc=%d (%zu bytes)\n",
-               (unsigned long long)publishedId, (int)bLangRu, (int)bTitleRu, (int)bDescRu, descToSet.size());
+               (unsigned long long)publishedId, (int)bLangRu, (int)bTitleRu, (int)bDescRu, metaRu.description.size());
         if (!SubmitAndWait(pUGC, hUpdateRu, nullptr, pSubmitUpdate, pSetSubmitCall, pGetProgress, pRunCallbacks)) {
             DeleteFileA("steam_appid.txt");
             if (pShutdown) pShutdown();

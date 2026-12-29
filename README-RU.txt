@@ -1,96 +1,151 @@
 ============================================================================
-  Workers & Resources: Soviet Republic — Кооператив (RepublicMP v1.8.40)
-  Правила установки и совместной игры (RU) / Installation & Co-op Guide (EN)
+  Workers & Resources: Soviet Republic — RepublicMP v1.8.40
+  Руководство по установке и совместной игре (RU) / Co-op Guide (EN)
 ============================================================================
 
-[🇷🇺 РУССКИЙ — ПРАВИЛА УСТАНОВКИ И ЗАПУСКА]
+[🇷🇺 РУССКИЙ — РУКОВОДСТВО ДЛЯ ИГРОКОВ]
 
-1. КАК УСТАНОВИТЬ И ЗАПУСТИТЬ ИГРУ:
-   - Способ А (Steam Workshop): Подпишитесь на мод в Steam Workshop, откройте папку
-     мода (Steam\steamapps\workshop\content\784150\3823543010\) и ОДИН РАЗ запустите
-     START-COOP.bat (он скопирует dinput8.dll и иконки меню в папку игры SOVIET64.exe).
-     После этого игру всегда можно запускать напрямую кнопкой «Играть» в Steam —
-     все обновления мода подхватываются из Steam Workshop автоматически!
-   - Способ Б (Архив RepublicMP_Friend_Pack.zip): Распакуйте архив в папку игры
-     SovietRepublic\ (рядом с SOVIET64.exe) или запустите START-COOP.bat.
+Одна республика вместе с друзьями (до 10 человек) или два отдельных
+государства на одной карте.
+- Версия игры: v1.2.0.9 (64-bit) | Игроков: 2-10
+- Подключение в 1 клик через Steam (без проброса портов) или по локальной
+  сети / Radmin VPN / Hamachi / ZeroTier (работает даже без Steam).
+- Одиночная игра и её сохранения полностью изолированы от кооператива.
 
-2. КАК СОЗДАТЬ СЕРВЕР ИЛИ ПОДКЛЮЧИТЬСЯ К ДРУГУ (STEAM P2P И ЛОКАЛЬНАЯ СЕТЬ / LAN БЕЗ STEAM):
-   - В главном меню игры нажмите кнопку «КООПЕРАТИВ».
-   - ХОСТ: нажимает «Создать сервер» -> при необходимости заходит в «Настройки»
-     (выбирает «1 государство» или «2 государства», стартовую казну 100% / 50-50,
-     ширину погранзоны, границы карты и режим модов) -> запускает «Продолжить кооп»,
-     «Кооп-сохранения», «Импорт одиночного» или «Новая своя игра».
-     В лобби и боковой панели отображается локальный/VPN-адрес с кнопкой копирования.
-   - КЛИЕНТ (ИГРОК 2): когда Хост загрузил карту и ждёт в кооп-штабе, нажимает
-     «КООПЕРАТИВ» -> «Подключиться» -> кликает по найденному серверу в локальной/виртуальной
-     сети (LAN / Radmin VPN / Hamachi / ZeroTier) или по «Хост: <Имя друга>» в Steam
-     (работает и без запущенного Steam; при необходимости можно вставить IP / steam:<ID>).
+ВАЖНО: у всех участников должны совпадать версии игры (v1.2.0.9) и мода
+(RepublicMP v1.8.40).
 
-3. АВТОМАТИЧЕСКАЯ СИНХРОНИЗАЦИЯ МОДОВ STEAM WORKSHOP И DLC:
-   - Включать моды вручную не нужно! Хост выбирает режим «Моды: Только Хоста (Авто)»
-     или «Моды: Из сейва».
-   - Если у Клиента не хватает модов, игра ДО упаковки сейва автоматически подпишет
-     и скачает их из Мастерской Steam и предложит перезапустить игру в 1 клик.
-   - Лишние моды Клиента автоматически скрываются на время кооп-сессии.
+1. УСТАНОВКА ЗА 1 МИНУТУ:
+   - Способ А (Steam Workshop — рекомендуется):
+     1) Подпишитесь на мод в Steam Workshop (каждый игрок).
+     2) Откройте папку мода:
+        Steam\steamapps\workshop\content\784150\3823543010\
+        и ОДИН РАЗ запустите START-COOP.bat (он скопирует dinput8.dll и
+        иконки меню в папку игры рядом с SOVIET64.exe).
+     3) Готово! Дальше всегда запускайте игру обычной кнопкой «Играть» в
+        Steam — будущие обновления из Мастерской подхватятся автоматически.
+   - Способ Б (архив RepublicMP_Friend_Pack.zip):
+     Распакуйте архив в папку игры SovietRepublic\ (рядом с SOVIET64.exe)
+     или запустите START-COOP.bat из распакованной папки.
 
-4. УПРАВЛЕНИЕ В ИГРЕ И ГОРЯЧИЕ КЛАВИШИ:
-   - Левая системная вкладка «☭ -> КООПЕРАТИВ»: быстрое сохранение («Сохранить кооп-игру»),
-     перевод средств партнёру (50 000 РУБ / $), прыжок к камере друга и ре-синк.
-   - Положение 3D-камеры каждого игрока автоматически сохраняется в кооп-сейве!
-   - F6        : Переместить камеру к курсору или 3D-маяку друга
-   - F7        : Показать / скрыть 3D-границу государств на местности
-   - Alt + ЛКМ : Поставить 3D-маяк (сигнал на карте на 20 сек) для друга
-   - Tab       : Свернуть / развернуть окно лобби ожидания для осмотра карты
+2. КАК НАЧАТЬ СОВМЕСТНУЮ ИГРУ:
+   - В главном меню откройте «КООПЕРАТИВ».
+   - ХОСТ: нажмите «Создать сервер» -> при необходимости настройте режим,
+     число игроков, дозаход, права скорости, границу и моды -> выберите
+     сохранение или новую карту -> нажмите «Начать игру» в лобби ГОСПЛАН.
+   - КЛИЕНТЫ: нажмите «Подключиться» -> выберите сервер друга в списке
+     Steam или локальной сети (LAN / Radmin VPN / Hamachi / ZeroTier).
+     Также можно вставить адрес вручную.
+
+3. ДВА РЕЖИМА ИГРЫ:
+   - Одно государство (2-10 игроков): общий бюджет и республика, лобби
+     ГОСПЛАН, дозаход на лету без перезапуска сервера, 4 режима управления
+     скоростью и паузой, а также изоляция вылета/рассинхрона одного игрока.
+   - Два государства на одной карте (2 игрока — Западная и Восточная ССР):
+     граница по центру или диагонали, погранзона (150-1000 м) и разметка на
+     миникарте; раздельные бюджеты (рубли/доллары, переводы по 50 000,
+     кредиты и статистика), исследования, лицензии, лимиты бесплатных
+     построек, граждане и Космическая гонка. Можно осматривать землю соседа
+     без риска случайно снести или изменить его здания и маршруты.
+
+4. МОДЫ, ДОСТИЖЕНИЯ И УПРАВЛЕНИЕ:
+   - Моды Steam Workshop докачиваются клиентам автоматически, а лишние
+     моды клиента безопасно скрываются на время партии.
+   - Поддерживается автосинхронизация DLL-модов (включая Frontline) и
+     работают достижения Steam у всех участников.
+   - Вся техника, поезда и камеры работают плавно на 60-144+ FPS.
+   - В кооперативе сохраняется камера каждого игрока, а каждые 10 минут
+     делаются автосохранения. В настройках можно включить добровольную
+     отправку отчётов о вылетах и рассинхронах.
+   - Левая вкладка «☭ -> КООПЕРАТИВ»: быстрое сохранение, перевод 50 000,
+     переход к камере друга, управление метками и игроками.
+   - Горячие клавиши:
+     F6        — переместить камеру к другу или к метке на карте
+     F7        — показать / скрыть 3D-границу государств
+     Alt + ЛКМ — поставить 3D-метку на карте для друзей
+     Tab       — свернуть / развернуть окно лобби для осмотра карты
+
+5. ПОСЛЕДНИЕ ОБНОВЛЕНИЯ (v1.8.40):
+   - Исправлена покупка автомобиля «Марк Е (крытый)».
+   - Исправлен старт в 1920-1950 годах на готовых картах.
+   - Плавный FPS при наведении и размещении крупных зданий и футбольного поля.
+   - Улучшена синхронизация засевных полей и общая стабильность мультиплеера.
 
 ----------------------------------------------------------------------------
 
-[🇬🇧 ENGLISH — INSTALLATION & CO-OP GUIDE]
+[🇬🇧 ENGLISH — PLAYER INSTALLATION & CO-OP GUIDE]
 
-1. HOW TO INSTALL & LAUNCH:
-   - Method A (Steam Workshop): Subscribe to the mod on Steam Workshop, open the mod
-     folder (Steam\steamapps\workshop\content\784150\3823543010\) and run START-COOP.bat
-     ONCE (it copies dinput8.dll and menu icons into your SOVIET64.exe game folder).
-     After that, always launch the game normally via the "Play" button in Steam —
-     all future Workshop updates are loaded automatically!
-   - Method B (RepublicMP_Friend_Pack.zip): Extract the archive into your SovietRepublic\
-     game folder (next to SOVIET64.exe) or run START-COOP.bat.
+Build one republic together with friends (up to 10 players), or run two
+separate states on the same map.
+- Game version: v1.2.0.9 (64-bit) | Players: 2-10
+- 1-click Steam connection (no port forwarding) OR LAN / Radmin VPN /
+  Hamachi / ZeroTier (works even without Steam running).
+- Singleplayer mode and SP saves stay 100% isolated from co-op.
 
-2. HOW TO HOST OR JOIN A FRIEND (STEAM P2P & STEAM-FREE LAN AUTO-DISCOVERY):
-   - In the main menu, click "CO-OP".
-   - HOST: click "Host Server" -> optionally open "Settings" (choose "1 State" or
-     "2 States", 100% / 50-50 starting capital, border zone width, map borders, and
-     mod sync mode) -> start via "Continue Co-op", "Co-op Saves", "Import Singleplayer",
-     or "New Custom Game" (local/VPN IP and Copy IP button are shown in lobby & sidebar).
-   - CLIENT (PLAYER 2): once the Host has loaded the map and is waiting in the lobby,
-     click "CO-OP" -> "Join Server" -> click the auto-discovered LAN/VPN server
-     (LAN / Radmin VPN / Hamachi / ZeroTier) or "Host: <Friend's Name>" in Steam
-     (works even offline without Steam running; manual IP / steam:<ID> also supported).
+IMPORTANT: all players must run the exact same game version (v1.2.0.9) and
+mod version (RepublicMP v1.8.40).
 
-3. AUTOMATIC STEAM WORKSHOP MOD SYNC & DLC CHECK:
-   - No manual mod checklists! The Host selects "Mods: Host Only (Auto)" or "Mods: From Save".
-   - If the Client is missing Workshop mods, the game automatically downloads them via
-     Steam Workshop BEFORE packing the save and offers a 1-click game restart button.
-   - Extra Client-only mods are temporarily hidden during the co-op session.
+1. EASY 1-MINUTE INSTALLATION:
+   - Method A (Steam Workshop — recommended):
+     1) Subscribe to the mod on Steam Workshop (all players).
+     2) Open the mod folder:
+        Steam\steamapps\workshop\content\784150\3823543010\
+        and run START-COOP.bat ONCE (copies dinput8.dll and menu icons into
+        your game folder next to SOVIET64.exe).
+     3) Done! From then on, launch the game normally via "Play" in Steam —
+        future Workshop updates load automatically.
+   - Method B (RepublicMP_Friend_Pack.zip archive):
+     Extract the archive into your SovietRepublic\ game folder (next to
+     SOVIET64.exe) or run START-COOP.bat from the extracted folder.
 
-4. IN-GAME CONTROLS & HOTKEYS:
-   - Left system tab "☭ -> CO-OP": quick co-op save ("Save Co-op Game"), wire transfer
-     to partner (50,000 RUB / $), jump camera to partner, and manual resync.
-   - Each player's 3D camera position is automatically saved in co-op saves!
-   - F6        : Jump camera to partner's 3D cursor or map ping
-   - F7        : Toggle 3D state border line on terrain
-   - Alt + LMB : Place a 3D map ping (20 sec beacon) for your partner
-   - Tab       : Collapse / expand the waiting lobby window to inspect the map
+2. HOW TO START A CO-OP SESSION:
+   - Open "CO-OP" in the main menu.
+   - HOST: click "Host Server" -> adjust mode, player count, hot-join, speed
+     control, border, and mod settings if needed -> pick a save or new map ->
+     click "Start Game" in the Gosplan waiting lobby.
+   - CLIENTS: click "Join Server" -> click your friend's Steam or LAN / VPN
+     server (Radmin VPN / Hamachi / ZeroTier), or paste an address manually.
 
-5. ОСОБЕННОСТИ СИНХРОНИЗАЦИИ И АВТОСОХРАНЕНИЯ (v1.7.4):
-   - Совместимость с актуальной версией игры v1.2.0.9 (0x6B05A574).
-   - Детерминированные автосохранения каждые 10 минут: save/coop_autosave (Хост)
-     и save/coop_client_backup (Клиент), поддержка ZIP64 и UTF-8 путей.
-   - В режиме «Два государства» изолированы исследования, лицензии, лимиты зданий,
-     экономическая статистика (кредиты/инфляция), общежития, здоровье и миникарта.
+3. TWO GAME MODES:
+   - One State (2-10 players): shared republic & treasury, Gosplan waiting
+     lobby, mid-game hot-join without restarting, 4 speed/pause governance
+     modes, and single-player disconnect/desync isolation.
+   - Two States on One Map (2 players — West & East SSR): center or diagonal
+     border with configurable shared border zone (150-1000 m) and minimap
+     overlay; separate treasuries (RUB/USD, 50,000 wire transfers, loans,
+     stats), university research, vehicle licenses, free-building limits,
+     citizens, and Space Race. Inspect your neighbor's land without
+     accidentally demolishing or editing their buildings or routes.
 
-6. LICENSE & SOURCE CODE (GNU GPL v3.0):
-   - Distributed under the GNU General Public License v3.0 (GPL-3.0-only, see LICENSE file).
-   - Full source code (Corresponding Source): https://github.com/WinLen/SovietRepublic-MP
-   - Modified and extended (Oct-Nov 2026 by WinLen); includes open-source GPL-3.0 components
-     from TesmioLoader (MaxLegend), RepublicLAN (SoylentGreed), and RepublicMP (0.5.4).
+4. MODS, ACHIEVEMENTS & CONTROLS:
+   - Missing Steam Workshop mods are downloaded automatically for clients,
+     and extra client mods are safely hidden during co-op sessions.
+   - Automatic DLL mod sync (including Frontline) and working Steam
+     achievements for every player.
+   - Vehicles, trains, and cameras run smoothly at 60-144+ FPS.
+   - Per-player camera positions are saved automatically, co-op autosaves
+     run every 10 minutes, and optional crash/desync reporting is available
+     in Settings.
+   - Left sidebar "☭ -> CO-OP": quick co-op save, 50,000 wire transfer,
+     camera jump to friends, ping visibility, and player controls.
+   - Hotkeys:
+     F6        — jump camera to a friend's cursor or map ping
+     F7        — toggle 3D state border on terrain
+     Alt + LMB — place a 3D map ping for your friends
+     Tab       — collapse / expand the waiting lobby to inspect the map
+
+5. RECENT UPDATES (v1.8.40):
+   - Fixed purchasing the Mark E Covered vehicle.
+   - Fixed 1920-1950 start years on premade maps.
+   - Smooth hover FPS when placing large buildings and the football field.
+   - Improved farm fields and overall multiplayer stability.
+
+----------------------------------------------------------------------------
+
+[📜 ЛИЦЕНЗИЯ И БЛАГОДАРНОСТИ / LICENSE & CREDITS]
+- License: GNU GPL v3.0 (GPL-3.0-only, see LICENSE)
+- Source Code: https://github.com/WinLen/SovietRepublic-MP
+- Credits: Developed by WinLen (2026); includes open-source GPL-3.0 work
+  from TesmioLoader (MaxLegend), RepublicLAN (SoylentGreed), and
+  RepublicMP (0.5.4).
 ============================================================================
