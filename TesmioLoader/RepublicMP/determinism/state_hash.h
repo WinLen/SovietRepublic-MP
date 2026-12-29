@@ -16,7 +16,8 @@
 //                  0xE0-byte storage slots (slot +0x00 vector of 16-byte
 //                  entries {Resource* +0, float amount +8, float +0xC}),
 //                  +0xBC0 vector<Worker*> assigned citizens, +0xDE4 float
-//                  produced in the current window.
+//                  produced in the current window (accumulated in
+//                  productionTotal; excluded from consensus hashBuildings).
 //   world+0x128C0  vehicles (exe+0xA317E0). Vehicle: +0x04 int index,
 //                  +0x3B8 cargo vector (same 16-byte entries),
 //                  +0x698 int current schedule stop index,

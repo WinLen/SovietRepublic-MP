@@ -6,11 +6,13 @@
 #include "../../lockstep/world_refs.h"
 #include "../../determinism/determinism.h"
 #include "../../determinism/held_frame.h"
+#include "../../determinism/state_hash.h"
 #include "../../session/two_states.h"
 #include "../../core/engine_rva.h"
 #include "../../core/diag_log.h"
 #include "../../core/safe_mem.h"
 #include <algorithm>
+#include <cmath>
 #include <math.h>
 #include <memory>
 #include <string.h>
@@ -19,6 +21,21 @@
 #define VEH_CUR_BLD_OFFSET 0x4F0
 #ifndef VEH_SPEED_OFFSET
 #define VEH_SPEED_OFFSET 0xD44
+#endif
+#ifndef VEH_ACTIVE_NET_SEG_OFFSET
+#define VEH_ACTIVE_NET_SEG_OFFSET 0x0798u
+#endif
+#ifndef VEH_ROAD_SEG_ACCUM_OFFSET
+#define VEH_ROAD_SEG_ACCUM_OFFSET 0x0D54u
+#endif
+#ifndef VEH_ROAD_OCC_SEGS_BEGIN_OFF
+#define VEH_ROAD_OCC_SEGS_BEGIN_OFF 0x0D80u
+#endif
+#ifndef VEH_ROAD_OCC_SEGS_END_OFF
+#define VEH_ROAD_OCC_SEGS_END_OFF 0x0D88u
+#endif
+#ifndef ROAD_SEG_CACHED_VEH_PTR_OFF
+#define ROAD_SEG_CACHED_VEH_PTR_OFF 0x0100u
 #endif
 #define VEH_NODE0_OFFSET 0xD98
 #define VEH_WEAR0_OFFSET 0x1880
@@ -215,7 +232,7 @@ static const char* const* g_resCacheWasteEnd = nullptr;
 
 static constexpr int16_t  kBldCatFarmField               = static_cast<int16_t>(BLD_CAT_FARM_FIELD);
 static constexpr unsigned kParkedBatchReserveMax         = 4u;
-static constexpr unsigned kCoIdleHomeReconcileMinStreak  = 3u;
+static constexpr unsigned kCoIdleHomeReconcileMinStreak  = 2u;
 static constexpr unsigned kVehSelfRefPtrOffset           = 0x390u;
 static constexpr unsigned kVehApproachAuxBldOffset       = 0x538u;
 static constexpr unsigned kVehPrevStopBldOffset          = 0x5E8u;
@@ -2554,6 +2571,15 @@ static bool ShouldDeferSubThresholdDockedCargo(bool stoppedAtBld, bool exactCarg
     return !exactCargo && stoppedAtBld && hostAmt > 1e-4f && diff > 1e-4f && diff < 2.0f;
 }
 
+static long long QuantizeCargoAmount1e4(float v)
+{
+    if (!std::isfinite(v) || fabsf(v) <= 1e-4f) return 0LL;
+    double scaled = static_cast<double>(v) * 10000.0;
+    if (scaled > 9.0e15) scaled = 9.0e15;
+    else if (scaled < -9.0e15) scaled = -9.0e15;
+    return llround(scaled);
+}
+
 static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry& e,
                              bool stoppedAtBld, bool forceExactCargo = false,
                              bool* outDeferredStoppedDiff = nullptr)
@@ -2580,7 +2606,7 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
     for (size_t k = 0; k < hostCount; k++) {
         unsigned resHash = e.cargoResHash[k];
         float amt = e.cargoAmount[k];
-        if (!resHash || !isfinite(amt) || amt < 0.0f) continue;
+        if (!resHash || !std::isfinite(amt) || amt < 0.0f) continue;
 
         const size_t foundIdx = FindVehicleCargoEntryByHash(cBegin, cn, resHash);
         if (foundIdx < kMaxLocalCargoEntries && cBegin != nullptr) {
@@ -2592,9 +2618,12 @@ static void SyncVehicleCargo(const BYTE* w, BYTE* v, const VehicleSoftSyncEntry&
                 if (outDeferredStoppedDiff) *outDeferredStoppedDiff = true;
                 continue;
             }
-            if (diff > 1e-4f) {
-                g_vssDiag.cargoUpdated++;
+            if (memcmp(&prevAmt, &amt, sizeof(float)) != 0) {
                 *(float*)(entry + CARGO_AMOUNT_OFFSET) = amt;
+                if (diff > 1e-4f || !std::isfinite(prevAmt) ||
+                    QuantizeCargoAmount1e4(prevAmt) != QuantizeCargoAmount1e4(amt)) {
+                    g_vssDiag.cargoUpdated++;
+                }
             }
         } else if (amt > 1e-4f && cn < kMaxLocalCargoEntries) {
             bool added = false;
@@ -3044,8 +3073,59 @@ static void ResetNonEmptyVecEnd(BYTE* v, unsigned beginOff, unsigned endOff)
     }
 }
 
+static void ScrubRoadSegmentFromVehicleOccVecLeafSeh(BYTE* v, const BYTE* seg)
+{
+    uintptr_t bounds[2] = {};
+    if (!SafeMemcpyPod(bounds, v + VEH_ROAD_OCC_SEGS_BEGIN_OFF, sizeof(bounds))) return;
+    const uintptr_t beg = bounds[0];
+    const uintptr_t end = bounds[1];
+    if (beg == 0u || end <= beg ||
+        !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(beg)) ||
+        !IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(end)) ||
+        ((end - beg) % sizeof(void*)) != 0u ||
+        (end - beg) > 64u * sizeof(void*)) {
+        return;
+    }
+    DiagLog_BeginSafeSeh();
+    __try {
+        BYTE** arrBeg = reinterpret_cast<BYTE**>(beg);
+        BYTE** arrEnd = reinterpret_cast<BYTE**>(end);
+        BYTE** dst = arrBeg;
+        for (BYTE** src = arrBeg; src < arrEnd; ++src) {
+            if (*src != seg) {
+                if (dst != src) *dst = *src;
+                ++dst;
+            }
+        }
+        if (dst != arrEnd) {
+            *reinterpret_cast<BYTE***>(v + VEH_ROAD_OCC_SEGS_END_OFF) = dst;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+    }
+    DiagLog_EndSafeSeh();
+}
+
+static void DetachRoadVehicleActiveSegmentLeafSeh(BYTE* v)
+{
+    if (!IsCanonicalAlignedPtrX64(v)) return;
+    BYTE* seg = nullptr;
+    if (SafeReadPod(v + VEH_ACTIVE_NET_SEG_OFFSET, &seg) && IsCanonicalAlignedPtrX64(seg)) {
+        void* cachedVeh = nullptr;
+        if (SafeReadPod(seg + ROAD_SEG_CACHED_VEH_PTR_OFF, &cachedVeh) && cachedVeh == v) {
+            void* nullVeh = nullptr;
+            (void)SafeWritePod(seg + ROAD_SEG_CACHED_VEH_PTR_OFF, nullVeh);
+        }
+        ScrubRoadSegmentFromVehicleOccVecLeafSeh(v, seg);
+    }
+    void* nullSeg = nullptr;
+    (void)SafeWritePod(v + VEH_ACTIVE_NET_SEG_OFFSET, nullSeg);
+    (void)SafeWritePod(v + VEH_ROAD_SEG_ACCUM_OFFSET, 0.0f);
+}
+
 static void ClearVehiclePathStateAfterSchedHeal(BYTE* v)
 {
+    DetachRoadVehicleActiveSegmentLeafSeh(v);
     const uintptr_t v7B8 = *reinterpret_cast<const uintptr_t*>(v + kVehOccNodesBeginOffset);
     const uintptr_t v7C0 = *reinterpret_cast<const uintptr_t*>(v + kVehOccNodesEndOffset);
     if (v7B8 != 0u && v7C0 > v7B8) {
@@ -3270,20 +3350,42 @@ static bool IsReadableBayBuildingPtr(const void* ptr)
            SafeReadPod(b + BLD_COLLAPSE_ACTIVE_OFFSET, &collapseFlag);
 }
 
+static bool IsReadableRoadSegmentPtr(const void* ptr)
+{
+    if (!IsCanonicalAlignedPtrX64(ptr)) return false;
+    const BYTE* seg = reinterpret_cast<const BYTE*>(ptr);
+    const void* cachedVeh = nullptr;
+    return SafeReadPod(seg + ROAD_SEG_CACHED_VEH_PTR_OFF, &cachedVeh);
+}
+
+static bool TryClassifyVehicleRoadMode(const BYTE* v, bool* outIsRoad)
+{
+    if (!v || !outIsRoad) return false;
+    const uint8_t roadMode = *reinterpret_cast<const uint8_t*>(v + VEH_IS_RAIL_FLAG_OFFSET);
+    const void* activeSeg = *reinterpret_cast<const void* const*>(v + VEH_ACTIVE_NET_SEG_OFFSET);
+    const BYTE* vehType = *reinterpret_cast<const BYTE* const*>(v + VEH_TYPE_PTR_OFFSET);
+    if (vehType == nullptr) {
+        *outIsRoad = (roadMode != 0u || activeSeg == nullptr);
+        return true;
+    }
+    int32_t cat = -1;
+    if (!TryReadVehTypeCategoryLeafSeh(vehType, &cat)) return false;
+    *outIsRoad = (cat == 1 || cat == 2 || roadMode != 0u);
+    return true;
+}
+
 static bool IsVehicleSafeAndRoadModeForSchedHeal(const BYTE* v, bool allowRoadCorridorRelease,
                                                  bool* outIsRoadDispatch)
 {
     *outIsRoadDispatch = true;
-    if (*reinterpret_cast<const void* const*>(v + VEH_RAIL_CUR_SEG_OFFSET) != nullptr) return false;
     if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) return false;
 
     bool isRoad = true;
-    const BYTE* vehType = *reinterpret_cast<const BYTE* const*>(v + VEH_TYPE_PTR_OFFSET);
-    if (vehType != nullptr) {
-        int32_t cat = -1;
-        if (!TryReadVehTypeCategoryLeafSeh(vehType, &cat)) return false;
-        const uint8_t roadMode = *reinterpret_cast<const uint8_t*>(v + VEH_IS_RAIL_FLAG_OFFSET);
-        isRoad = (cat == 1 || cat == 2 || roadMode != 0u);
+    if (!TryClassifyVehicleRoadMode(v, &isRoad)) return false;
+
+    const void* activeSeg = *reinterpret_cast<const void* const*>(v + VEH_ACTIVE_NET_SEG_OFFSET);
+    if (activeSeg != nullptr && (!isRoad || !IsReadableRoadSegmentPtr(activeSeg))) {
+        return false;
     }
 
     const void* corridorBld = *reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET);
@@ -3369,8 +3471,15 @@ static bool TryHealEmptyScheduleIdx(BYTE* v, int localSched, int hostSchedIdx,
     if (isDocked || stoppedAtBld) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_TARGET_STOP_BLD_OFF) != nullptr) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET) != nullptr) return false;
-    if (*reinterpret_cast<const void* const*>(v + VEH_RAIL_CUR_SEG_OFFSET) != nullptr) return false;
     if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) return false;
+
+    bool isRoad = false;
+    if (!TryClassifyVehicleRoadMode(v, &isRoad)) return false;
+    const void* activeSeg = *reinterpret_cast<const void* const*>(v + VEH_ACTIVE_NET_SEG_OFFSET);
+    if (activeSeg != nullptr &&
+        (!isRoad || localSched < 0 || hostSchedIdx < 0 || !IsReadableRoadSegmentPtr(activeSeg))) {
+        return false;
+    }
 
     const bool taskVecEmpty =
         (*reinterpret_cast<const uintptr_t*>(v + kVehTaskNodesBeginOffset) ==
@@ -4596,21 +4705,33 @@ static bool VerifyV39CoStopsStreakAndDepartedBayHeal(const BYTE* mockWorld)
     hostIdle.pos[1] = 10.0f;
     hostIdle.pos[2] = 520.0f;
 
+    std::vector<BYTE> mockCoRoadSeg(0x200u, 0u);
+    BYTE* coOccSegs[1] = { mockCoRoadSeg.data() };
+    *(BYTE**)(v + VEH_ACTIVE_NET_SEG_OFFSET) = mockCoRoadSeg.data();
+    *(void**)(mockCoRoadSeg.data() + ROAD_SEG_CACHED_VEH_PTR_OFF) = v;
+    *(BYTE***)(v + VEH_ROAD_OCC_SEGS_BEGIN_OFF) = coOccSegs;
+    *(BYTE***)(v + VEH_ROAD_OCC_SEGS_END_OFF) = coOccSegs + 1;
+    *(float*)(v + VEH_ROAD_SEG_ACCUM_OFFSET) = 6.5f;
+
     float dSq = 0.0f, pSq = 0.0f;
     AdvanceOrClearCoIdleHomeStreak(31u, false);
     SyncSingleVehicleEntry(mockWorld, v, hostIdle, dSq, pSq);
-    SyncSingleVehicleEntry(mockWorld, v, hostIdle, dSq, pSq);
-    const bool heldBefore3 = (VehicleSoftSync_GetCoIdleHomeStreakForTest(31u) == 2u &&
-                              ReadValidatedVehicleStops(v) == 3);
+    const bool heldBefore2 = (VehicleSoftSync_GetCoIdleHomeStreakForTest(31u) == 1u &&
+                              ReadValidatedVehicleStops(v) == 3 &&
+                              *(const BYTE* const*)(v + VEH_ACTIVE_NET_SEG_OFFSET) == mockCoRoadSeg.data());
     SyncSingleVehicleEntry(mockWorld, v, hostIdle, dSq, pSq);
     if (hasMockExe) {
         memcpy(g_exeBase + CARGO_HALF_DTOR_RVA, savedDtorStub, sizeof(savedDtorStub));
     }
-    if (!heldBefore3 ||
+    if (!heldBefore2 ||
         (hasMockExe && g_mockCargoHalfDtorCalls != 6) ||
         ReadValidatedVehicleStops(v) != 0 ||
         *(const BYTE* const*)(v + VEH_CUR_BLD_OFFSET) != homeCo.data() ||
         *(const int*)(v + VEH_SCHED_IDX_OFFSET) != -1 ||
+        *(const void* const*)(v + VEH_ACTIVE_NET_SEG_OFFSET) != nullptr ||
+        *(const void* const*)(mockCoRoadSeg.data() + ROAD_SEG_CACHED_VEH_PTR_OFF) != nullptr ||
+        *(const uintptr_t*)(v + VEH_ROAD_OCC_SEGS_BEGIN_OFF) != *(const uintptr_t*)(v + VEH_ROAD_OCC_SEGS_END_OFF) ||
+        *(const float*)(v + VEH_ROAD_SEG_ACCUM_OFFSET) != 0.0f ||
         siteBld[BLD_BAY_STATE_BEGIN_OFFSET + 2u] != 0u ||
         *(const BYTE* const*)(siteBld.data() + BLD_BAY_VEH_BEGIN_OFFSET + 2u * sizeof(BYTE*)) != nullptr ||
         fabsf(*(const float*)(v + VEH_POS_OFFSET) - 420.0f) > 1e-3f) {
@@ -5008,6 +5129,190 @@ static bool VerifyEmptyScheduleIdxHealCases(const BYTE* mockWorld, BYTE* veh,
     return ok;
 }
 
+static void ArmDrivingRoadTruckActiveSegState(BYTE* v, BYTE* roadType, BYTE* mockRoadSeg,
+                                              BYTE** occSegVec, BYTE* homeDo, BYTE* destBld)
+{
+    occSegVec[0] = mockRoadSeg;
+    *(BYTE**)(v + VEH_TYPE_PTR_OFFSET) = roadType;
+    *(uint8_t*)(v + VEH_IS_RAIL_FLAG_OFFSET) = 0u;
+    *(BYTE**)(v + VEH_ACTIVE_NET_SEG_OFFSET) = mockRoadSeg;
+    *(void**)(mockRoadSeg + ROAD_SEG_CACHED_VEH_PTR_OFF) = v;
+    *(BYTE***)(v + VEH_ROAD_OCC_SEGS_BEGIN_OFF) = occSegVec;
+    *(BYTE***)(v + VEH_ROAD_OCC_SEGS_END_OFF) = occSegVec + 1;
+    *(float*)(v + VEH_ROAD_SEG_ACCUM_OFFSET) = 14.25f;
+    *(BYTE**)(v + VEH_BAY_TARGET_BLD_OFFSET) = destBld;
+    *(int32_t*)(v + VEH_BAY_SLOT_IDX_OFFSET) = 1;
+    destBld[BLD_BAY_STATE_BEGIN_OFFSET + 1u] = 1u;
+    *(BYTE**)(destBld + BLD_BAY_VEH_BEGIN_OFFSET + sizeof(BYTE*)) = v;
+    *(BYTE**)(v + kVehPrevStopBldOffset) = destBld;
+    *(BYTE**)(v + VEH_TARGET_STOP_BLD_OFF) = homeDo;
+    *(int*)(v + VEH_SCHED_IDX_OFFSET) = 0;
+}
+
+static bool IsDrivingRoadTruckHealedToDuplicateStop2(const BYTE* v, const BYTE* mockRoadSeg,
+                                                     const BYTE* destBld)
+{
+    return *(const int*)(v + VEH_SCHED_IDX_OFFSET) == 2 &&
+           *(const void* const*)(mockRoadSeg + ROAD_SEG_CACHED_VEH_PTR_OFF) == nullptr &&
+           *(const uintptr_t*)(v + VEH_ROAD_OCC_SEGS_BEGIN_OFF) ==
+               *(const uintptr_t*)(v + VEH_ROAD_OCC_SEGS_END_OFF) &&
+           *(const void* const*)(v + VEH_ACTIVE_NET_SEG_OFFSET) == nullptr &&
+           *(const float*)(v + VEH_ROAD_SEG_ACCUM_OFFSET) == 0.0f &&
+           *(const void* const*)(v + VEH_BAY_TARGET_BLD_OFFSET) == nullptr &&
+           *(const void* const*)(v + kVehPrevStopBldOffset) == nullptr &&
+           *(const void* const*)(v + VEH_TARGET_STOP_BLD_OFF) == nullptr &&
+           destBld[BLD_BAY_STATE_BEGIN_OFFSET + 1u] == 0u &&
+           *(const void* const*)(destBld + BLD_BAY_VEH_BEGIN_OFFSET + sizeof(BYTE*)) == nullptr;
+}
+
+static bool VerifyRoadVsRailActiveSegmentSchedHeal(const BYTE* mockWorld)
+{
+    std::vector<BYTE> mockRoadSeg(0x200u, 0u);
+    std::vector<BYTE> mockRailSeg(0x200u, 0u);
+    std::vector<BYTE> roadType(0x400u, 0u);
+    std::vector<BYTE> railType(0x400u, 0u);
+    *(int32_t*)(roadType.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+    *(int32_t*)(railType.data() + VEH_TYPE_CATEGORY_OFFSET) = 3;
+
+    std::vector<BYTE> stopBldsBuf(2u * BUILDING_STRUCT_BYTES, 0u);
+    BYTE* homeDo = stopBldsBuf.data();
+    BYTE* destBld = stopBldsBuf.data() + BUILDING_STRUCT_BYTES;
+    *(int*)homeDo = 300;
+    *(float*)(homeDo + OBJ_POS_OFFSET) = 100.0f;
+    *(float*)(homeDo + OBJ_POS_OFFSET + 8u) = 120.0f;
+    *(int*)destBld = 301;
+    *(float*)(destBld + OBJ_POS_OFFSET) = 260.0f;
+    *(float*)(destBld + OBJ_POS_OFFSET + 8u) = 320.0f;
+
+    std::vector<BYTE> stopRecs(3u * VEH_STOP_RECORD_STRIDE, 0u);
+    BYTE* doStopVec[3] = { homeDo, destBld, homeDo };
+    std::vector<BYTE> vehBuf(0x2000u, 0u);
+    BYTE* v = vehBuf.data();
+    *(uint32_t*)(v + VEH_ID_OFFSET) = 422u;
+    *(int32_t*)(v + VEH_ORBIT_INDEX_OFFSET) = -1;
+    *(int32_t*)(v + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+    *(float*)(v + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+    *(BYTE**)(v + VEH_STOPS_LIST_OFFSET) = stopRecs.data();
+    *(BYTE**)(v + VEH_STOPS_LIST_OFFSET + 8u) = stopRecs.data() + stopRecs.size();
+    *(BYTE***)(v + VEH_STOP_BLD_PTR_VEC_OFF) = doStopVec;
+    *(BYTE***)(v + VEH_STOP_BLD_PTR_VEC_OFF + 8u) = doStopVec + 3;
+
+    BYTE* occSegVec[1] = { mockRoadSeg.data() };
+    ArmDrivingRoadTruckActiveSegState(v, roadType.data(), mockRoadSeg.data(), occSegVec, homeDo, destBld);
+    InitMockSoftSyncVehicleNodes(v, 100.0f, 10.0f, 200.0f);
+    if (VehicleSoftSync_IsVehicleActivelyBayDockedForTest(v, false) ||
+        !TryHealVehicleScheduleIdx(v, 2, true) ||
+        !IsDrivingRoadTruckHealedToDuplicateStop2(v, mockRoadSeg.data(), destBld)) {
+        return false;
+    }
+
+    ArmDrivingRoadTruckActiveSegState(v, roadType.data(), mockRoadSeg.data(), occSegVec, homeDo, destBld);
+    VehicleSoftSyncEntry roadHost = {};
+    roadHost.vehicleId = 422u;
+    roadHost.currentBldId = -1;
+    roadHost.scheduleIdx = 2;
+    roadHost.speed = 16.0f;
+    roadHost.pos[0] = 175.0f;
+    roadHost.pos[1] = 10.0f;
+    roadHost.pos[2] = 200.0f;
+    float dSq = 0.0f, pSq = 0.0f;
+    SyncSingleVehicleEntry(mockWorld, v, roadHost, dSq, pSq);
+    if (!IsDrivingRoadTruckHealedToDuplicateStop2(v, mockRoadSeg.data(), destBld) ||
+        fabsf(*(const float*)(v + VEH_POS_OFFSET) - 175.0f) > 1e-3f) {
+        return false;
+    }
+
+    *(BYTE**)(v + VEH_TYPE_PTR_OFFSET) = railType.data();
+    *(uint8_t*)(v + VEH_IS_RAIL_FLAG_OFFSET) = 0u;
+    *(BYTE**)(v + VEH_ACTIVE_NET_SEG_OFFSET) = mockRailSeg.data();
+    *(void**)(mockRailSeg.data() + ROAD_SEG_CACHED_VEH_PTR_OFF) = v;
+    *(int*)(v + VEH_SCHED_IDX_OFFSET) = 0;
+    if (TryHealVehicleScheduleIdx(v, 2, true)) return false;
+    SyncSingleVehicleEntry(mockWorld, v, roadHost, dSq, pSq);
+    return *(const int*)(v + VEH_SCHED_IDX_OFFSET) == 0 &&
+           *(const BYTE* const*)(v + VEH_ACTIVE_NET_SEG_OFFSET) == mockRailSeg.data() &&
+           *(const void* const*)(mockRailSeg.data() + ROAD_SEG_CACHED_VEH_PTR_OFF) == v;
+}
+
+static bool TryReadSingleVehicleCargoHashForTest(BYTE* veh, unsigned long long* outCargoHash)
+{
+    if (!g_exeBase || !outCargoHash) return true;
+    BYTE* w = g_exeBase + WORLD_RVA;
+    uintptr_t savedVehVec[3] = {};
+    memcpy(savedVehVec, w + WORLD_VEHICLES_OFFSET, sizeof(savedVehVec));
+    BYTE* vehList[1] = { veh };
+    *(BYTE***)(w + WORLD_VEHICLES_OFFSET) = vehList;
+    *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8u) = vehList + 1;
+    std::vector<VehicleRecord> recs;
+    const bool ok = StateHash_VehicleRecords(recs) && recs.size() == 1u;
+    if (ok) *outCargoHash = recs[0].cargo;
+    memcpy(w + WORLD_VEHICLES_OFFSET, savedVehVec, sizeof(savedVehVec));
+    return ok;
+}
+
+bool VehicleSoftSync_TestSubThresholdCargoQuantization()
+{
+    std::vector<BYTE> mockWorld(0x20000u, 0u);
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0u);
+    char* resFuel = reinterpret_cast<char*>(resTable.data());
+    strcpy_s(resFuel, 32, "fuel");
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET + 8u) = resTable.data() + resTable.size();
+
+    std::vector<BYTE> parkedBld(BUILDING_STRUCT_BYTES, 0u);
+    *(int*)parkedBld.data() = 112;
+    *(float*)(parkedBld.data() + OBJ_POS_OFFSET) = -6341.06f;
+    *(float*)(parkedBld.data() + OBJ_POS_OFFSET + 8u) = -5967.90f;
+
+    std::vector<BYTE> vehBuf(0x2000u, 0u);
+    std::vector<BYTE> cargoSlot(CARGO_ENTRY_SIZE, 0u);
+    BYTE* veh = vehBuf.data();
+    *(uint32_t*)(veh + VEH_ID_OFFSET) = 107u;
+    *(int32_t*)(veh + VEH_ORBIT_INDEX_OFFSET) = -1;
+    *(int32_t*)(veh + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+    *(float*)(veh + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+    *(BYTE**)(veh + VEH_STOPPED_BLD_OFFSET) = parkedBld.data();
+    InitMockSoftSyncVehicleNodes(veh, -6341.06f, 11.82f, -5967.90f);
+
+    const float cliAmt = 0.19504f;  // llround(0.19504 * 10000.0) == 1950
+    const float hostAmt = 0.19506f; // llround(0.19506 * 10000.0) == 1951 (diff = 2e-5f <= 1e-4f)
+    *(const char**)cargoSlot.data() = resFuel;
+    *(float*)(cargoSlot.data() + CARGO_AMOUNT_OFFSET) = cliAmt;
+    *(BYTE**)(veh + VEH_CARGO_OFFSET) = cargoSlot.data();
+    *(BYTE**)(veh + VEH_CARGO_OFFSET + 8u) = cargoSlot.data() + CARGO_ENTRY_SIZE;
+    *(BYTE**)(veh + VEH_CARGO_OFFSET + 16u) = cargoSlot.data() + CARGO_ENTRY_SIZE;
+
+    unsigned long long hashBefore = 0ULL;
+    if (QuantizeCargoAmount1e4(cliAmt) != 1950LL || QuantizeCargoAmount1e4(hostAmt) != 1951LL ||
+        !TryReadSingleVehicleCargoHashForTest(veh, &hashBefore)) {
+        return false;
+    }
+
+    VehicleSoftSyncEntry hostEntry = {};
+    hostEntry.vehicleId = 107u;
+    hostEntry.currentBldId = 112;
+    hostEntry.currentBldPosX = -6341.06f;
+    hostEntry.currentBldPosZ = -5967.90f;
+    hostEntry.pos[0] = -6341.06f;
+    hostEntry.pos[1] = 11.82f;
+    hostEntry.pos[2] = -5967.90f;
+    hostEntry.cargoCount = 1u;
+    hostEntry.cargoResHash[0] = HashResourceName(resFuel);
+    hostEntry.cargoAmount[0] = hostAmt;
+
+    const unsigned long long cargoUpdBefore = g_vssDiag.cargoUpdated;
+    float dSq = 0.0f, pSq = 0.0f;
+    SyncSingleVehicleEntry(mockWorld.data(), veh, hostEntry, dSq, pSq);
+    const float afterAmt = *(const float*)(cargoSlot.data() + CARGO_AMOUNT_OFFSET);
+    SyncSingleVehicleEntry(mockWorld.data(), veh, hostEntry, dSq, pSq);
+    unsigned long long hashAfter = 0ULL;
+    return memcmp(&afterAmt, &hostAmt, sizeof(float)) == 0 &&
+           QuantizeCargoAmount1e4(afterAmt) == 1951LL &&
+           g_vssDiag.cargoUpdated == cargoUpdBefore + 1ULL &&
+           TryReadSingleVehicleCargoHashForTest(veh, &hashAfter) &&
+           (g_exeBase == nullptr || hashAfter != hashBefore);
+}
+
 static bool VerifyDockedMismatchStreakAtomicCargoCase(const BYTE* mockWorld, BYTE* veh,
                                                       BYTE* parkedBld, BYTE* cargoSlot,
                                                       unsigned fuelHash)
@@ -5195,6 +5500,10 @@ bool VehicleSoftSync_TestScheduleIdxHeal()
     }
     if (!VerifyDockedMismatchStreakAtomicCargoCase(mockWorld.data(), veh, bld0,
                                                    cargoSlot.data(), hostEntry.cargoResHash[0])) {
+        return false;
+    }
+    if (!VerifyRoadVsRailActiveSegmentSchedHeal(mockWorld.data()) ||
+        !VehicleSoftSync_TestSubThresholdCargoQuantization()) {
         return false;
     }
     return VehicleSoftSync_TestV39ResearchCoStopsAndContainers();

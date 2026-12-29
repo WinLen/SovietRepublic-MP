@@ -72,6 +72,7 @@ bool VehicleSoftSync_BuildExactPacketForTest(void* outBuf, size_t maxBytes, size
 bool VehicleSoftSync_TestShiftedBldApply();
 bool VehicleSoftSync_TestFarmFieldDedupAndCropStage();
 bool VehicleSoftSync_TestScheduleIdxHeal();
+bool VehicleSoftSync_TestSubThresholdCargoQuantization();
 bool VehicleSoftSync_TestV39ResearchCoStopsAndContainers();
 unsigned VehicleSoftSync_LastSweepBldSentForTest();
 unsigned VehicleSoftSync_LastSweepVehSentForTest();

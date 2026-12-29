@@ -696,7 +696,6 @@ bool StateHash_Compute(StateSummary* out)
                 MixInt(out->hashBuildings, *(const int*)(b + BLD_GET_CITIZENS_OFFSET));
                 Mix(out->hashBuildings, b + BLD_MOVEIN_RESTRICTIONS_OFFSET, 8u);
                 float produced = *(float*)(b + BLD_PRODUCED_OFFSET);
-                MixQuantizedFloatScale(out->hashBuildings, produced, 100.0, 1e-4f);
                 out->productionTotal += produced;
                 BYTE* slots = *(BYTE**)(b + BLD_STORAGE_OFFSET);
                 long long ns = Count(b + BLD_STORAGE_OFFSET, BLD_STORAGE_SLOT_SIZE);
@@ -959,13 +958,21 @@ struct DesyncCitRow {
     float pos[3];
 };
 
+static constexpr int kDesyncCitHeadCap = 8;
+static constexpr int kDesyncCitMidCap  = 8;
+static constexpr int kDesyncCitTailCap = 24;
+
 struct DesyncCitSnapshot {
     long long total;
     long long living;
     long long foreign;
     long long homeless;
+    int headCount;
+    int midCount;
     int tailCount;
-    DesyncCitRow tail[24];
+    DesyncCitRow head[kDesyncCitHeadCap];
+    DesyncCitRow mid[kDesyncCitMidCap];
+    DesyncCitRow tail[kDesyncCitTailCap];
 };
 
 static int SafeReadBldIndexPtr(const BYTE* ptr)
@@ -1346,6 +1353,20 @@ static void LogDesyncBuildingsOrConstructions(BYTE* w, int listOff, const char* 
     EmitDesyncBldTailBuckets(tag, tick, tailBuckets, tailCount, tailTotal, omittedActive);
 }
 
+static void PopulateDesyncCitRowRaw(const BYTE* c, long long idx, int homeId,
+                                    int f71C, int f748, DesyncCitRow* outRow)
+{
+    outRow->idx = idx;
+    outRow->homeId = homeId;
+    outRow->curBldId = SafeReadBldIndexPtr(*(const BYTE* const*)(c + CIT_CUR_BLD_OFFSET));
+    outRow->destBldId = SafeReadBldIndexPtr(*(const BYTE* const*)(c + CIT_DEST_BLD_OFFSET));
+    outRow->age = *(const float*)(c + CIT_AGE_OFFSET);
+    outRow->flag71C = f71C;
+    outRow->flag748 = f748;
+    outRow->dorm = *(const BYTE*)(c + CIT_DORM_FLAG_OFFSET);
+    memcpy(outRow->pos, c + CIT_POS_OFFSET, sizeof(outRow->pos));
+}
+
 static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
 {
     if (!w || !out) return false;
@@ -1356,11 +1377,13 @@ static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
         long long nc = Count(w + WORLD_CITIZENS_OFFSET, 8);
         out->total = nc;
         BYTE** cl = *(BYTE***)(w + WORLD_CITIZENS_OFFSET);
-        if (nc > 0 && cl && IsPointerLikeX64((uint64_t)(uintptr_t)cl)) {
-            long long tailStart = (nc > 24) ? (nc - 24) : 0;
+        if (nc > 0 && IsCanonicalAlignedPtrX64(cl)) {
+            const long long tailStart = (nc > kDesyncCitTailCap) ? (nc - kDesyncCitTailCap) : 0;
+            const long long halfMid = (nc / 2) - (kDesyncCitMidCap / 2);
+            const long long midStart = (halfMid > kDesyncCitHeadCap) ? halfMid : kDesyncCitHeadCap;
             for (long long i = 0; i < nc; ++i) {
                 BYTE* c = cl[i];
-                if (!c || !IsPointerLikeX64((uint64_t)(uintptr_t)c)) continue;
+                if (!IsCanonicalAlignedPtrX64(c)) continue;
                 BYTE* home = *(BYTE* const*)(c + CIT_HOME_BUILDING_OFFSET);
                 int homeId = SafeReadBldIndexPtr(home);
                 int f71C = *(const int*)(c + CIT_INFANT_FLAG_OFFSET);
@@ -1372,19 +1395,12 @@ static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
                     ++out->living;
                     if (homeId < 0) ++out->homeless;
                 }
-                if (i >= tailStart && out->tailCount < 24) {
-                    DesyncCitRow& row = out->tail[out->tailCount++];
-                    row.idx = i;
-                    row.homeId = homeId;
-                    BYTE* curBld = *(BYTE* const*)(c + CIT_CUR_BLD_OFFSET);
-                    BYTE* destBld = *(BYTE* const*)(c + CIT_DEST_BLD_OFFSET);
-                    row.curBldId = SafeReadBldIndexPtr(curBld);
-                    row.destBldId = SafeReadBldIndexPtr(destBld);
-                    row.age = *(const float*)(c + CIT_AGE_OFFSET);
-                    row.flag71C = f71C;
-                    row.flag748 = f748;
-                    row.dorm = *(const BYTE*)(c + CIT_DORM_FLAG_OFFSET);
-                    memcpy(row.pos, c + CIT_POS_OFFSET, sizeof(row.pos));
+                if (i >= tailStart && out->tailCount < kDesyncCitTailCap) {
+                    PopulateDesyncCitRowRaw(c, i, homeId, f71C, f748, &out->tail[out->tailCount++]);
+                } else if (i < kDesyncCitHeadCap && out->headCount < kDesyncCitHeadCap) {
+                    PopulateDesyncCitRowRaw(c, i, homeId, f71C, f748, &out->head[out->headCount++]);
+                } else if (i >= midStart && out->midCount < kDesyncCitMidCap) {
+                    PopulateDesyncCitRowRaw(c, i, homeId, f71C, f748, &out->mid[out->midCount++]);
                 }
             }
         }
@@ -1504,6 +1520,17 @@ static void LogDesyncCitizenBuckets(BYTE* w, long long nc, unsigned long long ti
     }
 }
 
+static void EmitDesyncCitSampleZone(unsigned long long tick, const char* zone,
+                                    const DesyncCitRow* rows, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        const DesyncCitRow& r = rows[i];
+        Logf("republicmp  DESYNC_DUMP[cit_sample] t=%llu zone=%s i=%lld home=%d bld=%d dst=%d age=%.2f flags=(%d,%d,%u) pos=(%.2f,%.2f,%.2f)",
+             tick, zone, r.idx, r.homeId, r.curBldId, r.destBldId, r.age,
+             r.flag71C, r.flag748, r.dorm, r.pos[0], r.pos[1], r.pos[2]);
+    }
+}
+
 static void LogDesyncCitizens(BYTE* w, unsigned long long tick)
 {
     DesyncCitSnapshot snap = {};
@@ -1511,6 +1538,8 @@ static void LogDesyncCitizens(BYTE* w, unsigned long long tick)
     Logf("republicmp  DESYNC_DUMP[cit_sum] t=%llu total=%lld living=%lld foreign=%lld homeless=%lld liveTick=%llu",
          tick, snap.total, snap.living, snap.foreign, snap.homeless, Determinism_StepCount());
     LogDesyncCitizenBuckets(w, snap.total, tick);
+    EmitDesyncCitSampleZone(tick, "head", snap.head, snap.headCount);
+    EmitDesyncCitSampleZone(tick, "mid", snap.mid, snap.midCount);
     for (int i = 0; i < snap.tailCount; ++i) {
         const DesyncCitRow& r = snap.tail[i];
         Logf("republicmp  DESYNC_DUMP[cit] t=%llu i=%lld home=%d bld=%d dst=%d age=%.2f flags=(%d,%d,%u) pos=(%.2f,%.2f,%.2f)",
