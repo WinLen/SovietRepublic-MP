@@ -12044,7 +12044,7 @@ static void* __fastcall MockV1839_QuadtreeNullOrig(void*, int)
     return nullptr;
 }
 
-static alignas(16) BYTE g_v1839ValidQuadNode[C3D_QUADTREE_NODE_STRIDE] = {};
+alignas(16) static BYTE g_v1839ValidQuadNode[C3D_QUADTREE_NODE_STRIDE] = {};
 
 static void* __fastcall MockV1839_QuadtreeValidOrig(void*, int)
 {
