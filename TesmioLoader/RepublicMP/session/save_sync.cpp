@@ -26,6 +26,7 @@
 #include "../world_sync/networks/road_sync.h"
 #include "../world_sync/terrain/terrain_sync.h"
 #include "../determinism/determinism.h"
+#include "../lockstep/commands.h"
 #include "../lockstep/lockstep_net.h"
 #include "../lockstep/purchase.h"
 #include <stdio.h>
@@ -2910,9 +2911,9 @@ static bool WorldLoadPollAbortAndHeartbeatCb(void* rawCtx)
     return false;
 }
 
-static bool HostUpgradeSocketForLockstep(SOCKET controlSock, DWORD readyTimeoutMs, DWORD ackTimeoutMs,
-                                         bool setSessionErrors, bool* outPeerRequestedFallback,
-                                         int playerSlot = 2, volatile bool* cancelFlag = nullptr)
+static bool HostAwaitPeerStep7Ready(SOCKET controlSock, DWORD readyTimeoutMs,
+                                    bool setSessionErrors, bool* outPeerRequestedFallback,
+                                    int playerSlot = 2, volatile bool* cancelFlag = nullptr)
 {
     if (outPeerRequestedFallback) *outPeerRequestedFallback = false;
     if (controlSock == INVALID_SOCKET) return false;
@@ -2937,6 +2938,20 @@ static bool HostUpgradeSocketForLockstep(SOCKET controlSock, DWORD readyTimeoutM
              playerSlot);
         return false;
     }
+    return true;
+}
+
+static bool HostCompletePeerStep7Upgrade(SOCKET controlSock, DWORD ackTimeoutMs,
+                                         bool setSessionErrors, int playerSlot = 2,
+                                         volatile bool* cancelFlag = nullptr)
+{
+    if (controlSock == INVALID_SOCKET) return false;
+    const char* dropErr = setSessionErrors
+        ? Tr("Второй игрок отключился во время загрузки мира", "the player dropped while loading")
+        : "";
+    const char* abortFmt = setSessionErrors
+        ? Tr("Второй игрок отменил подключение: %s", "the player gave up: %s")
+        : "";
     if (!SendMsg(controlSock, MSG_LOCKSTEP_UPGRADE, 7, 100, "lockstep upgrade")) {
         if (setSessionErrors && !g_disconnectRequested) {
             SetSessionError("%s", dropErr);
@@ -2966,6 +2981,17 @@ static bool HostUpgradeSocketForLockstep(SOCKET controlSock, DWORD readyTimeoutM
     Logf("republicmp  [SAVE_SYNC] step7_socket_upgrade role=HOST ok=1 transport=%s slot=%d",
          SteamP2P_IsSteamSocket(controlSock) ? "SteamP2P" : "TCP", playerSlot);
     return true;
+}
+
+static bool HostUpgradeSocketForLockstep(SOCKET controlSock, DWORD readyTimeoutMs, DWORD ackTimeoutMs,
+                                         bool setSessionErrors, bool* outPeerRequestedFallback,
+                                         int playerSlot = 2, volatile bool* cancelFlag = nullptr)
+{
+    if (!HostAwaitPeerStep7Ready(controlSock, readyTimeoutMs, setSessionErrors,
+                                 outPeerRequestedFallback, playerSlot, cancelFlag)) {
+        return false;
+    }
+    return HostCompletePeerStep7Upgrade(controlSock, ackTimeoutMs, setSessionErrors, playerSlot, cancelFlag);
 }
 
 static bool ClientUpgradeSocketForLockstep(SOCKET controlSock, DWORD readyTimeoutMs,
@@ -3707,12 +3733,33 @@ static void CleanupHostStaging(const char* madeZip, const char* madeSaveDir,
     }
 }
 
+struct BatchReadyPeerUpgrade {
+    bool ready = false;
+    int peerIdx = -1;
+    int playerSlot = 0;
+    SOCKET sock = INVALID_SOCKET;
+    uint8_t colorIdx = 1u;
+    bool wasReconnectOrVeteran = false;
+    char peerName[48] = "";
+    char peerAddr[64] = "";
+};
+
 struct HostStagingBatch {
     std::atomic<int> refs{1};
     std::atomic<int> activeSenders{0};
     std::atomic<int> upgradedCount{0};
     std::atomic<bool> keepModSidecars{false};
     std::atomic<bool> requestedLegacyFallback{false};
+    CRITICAL_SECTION barrierLock = {};
+    CONDITION_VARIABLE barrierCv = {};
+    bool barrierSyncInitialized = false;
+    int spawnedCount = 0;
+    int barrierSettledCount = 0;
+    bool hostLoadDone = false;
+    bool hostLoadFailed = false;
+    DWORD barrierHeartbeatIntervalMs = SAVE_SYNC_LOAD_HEARTBEAT_INTERVAL_MS;
+    DWORD barrierWaitTimeoutMs = LOCKSTEP_CONNECT_TIMEOUT_MS;
+    BatchReadyPeerUpgrade readyUpgrades[LOCKSTEP_MAX_PEERS] = {};
     HANDLE sendSemaphore = nullptr;
     uint64_t joinTick = 0;
     uint32_t lockedDlcMask = 0;
@@ -3727,6 +3774,27 @@ struct HostStagingBatch {
     char origSaveField[128] = "";
     char origSaveDat[128] = "";
     char activeSaveName[128] = "";
+
+    HostStagingBatch()
+    {
+        InitializeCriticalSection(&barrierLock);
+        InitializeConditionVariable(&barrierCv);
+        barrierSyncInitialized = true;
+    }
+
+    ~HostStagingBatch()
+    {
+        for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
+            if (readyUpgrades[i].sock != INVALID_SOCKET) {
+                NetworkCloseSocket(readyUpgrades[i].sock);
+                readyUpgrades[i].sock = INVALID_SOCKET;
+            }
+        }
+        if (barrierSyncInitialized) {
+            DeleteCriticalSection(&barrierLock);
+            barrierSyncInitialized = false;
+        }
+    }
 };
 
 static void ReleaseHostStagingBatch(HostStagingBatch* batch)
@@ -3747,6 +3815,136 @@ static void ReleaseHostStagingBatch(HostStagingBatch* batch)
     CleanupHostStaging(batch->sharedColdZip, batch->saveDir, "", "",
                        batch->keepModSidecars.load(std::memory_order_acquire));
     delete batch;
+}
+
+struct BatchWorkerBarrierGuard {
+    HostStagingBatch* batch = nullptr;
+    bool settled = false;
+
+    explicit BatchWorkerBarrierGuard(HostStagingBatch* b) : batch(b) {}
+
+    void SettleOnce()
+    {
+        if (settled || !batch) return;
+        settled = true;
+        EnterCriticalSection(&batch->barrierLock);
+        ++batch->barrierSettledCount;
+        LeaveCriticalSection(&batch->barrierLock);
+        WakeAllConditionVariable(&batch->barrierCv);
+    }
+
+    ~BatchWorkerBarrierGuard()
+    {
+        SettleOnce();
+    }
+};
+
+static void MarkBatchHostLoadComplete(HostStagingBatch* batch, bool hostLoadOk)
+{
+    if (!batch) return;
+    EnterCriticalSection(&batch->barrierLock);
+    batch->hostLoadDone = true;
+    batch->hostLoadFailed = !hostLoadOk;
+    LeaveCriticalSection(&batch->barrierLock);
+    WakeAllConditionVariable(&batch->barrierCv);
+}
+
+static bool HostWaitBatchStep7Barrier(HostStagingBatch* batch, int peerIdx, int playerSlot,
+                                      SOCKET controlSock, volatile bool* cancelFlag,
+                                      uint32_t* outHeartbeatsSent = nullptr)
+{
+    if (outHeartbeatsSent) *outHeartbeatsSent = 0u;
+    if (!batch || controlSock == INVALID_SOCKET) return false;
+    if (peerIdx >= 0 && peerIdx < LOCKSTEP_MAX_PEERS) {
+        SetPeerStatusText(peerIdx, Tr("Ожидание остальных игроков...", "Waiting for other players..."));
+    }
+
+    const ULONGLONG waitStart = GetTickCount64();
+    ULONGLONG lastHeartbeatTick = waitStart;
+    const DWORD hbIntervalMs = (batch->barrierHeartbeatIntervalMs > 0u)
+        ? batch->barrierHeartbeatIntervalMs
+        : SAVE_SYNC_LOAD_HEARTBEAT_INTERVAL_MS;
+
+    for (;;) {
+        if (g_disconnectRequested || (cancelFlag && *cancelFlag)) {
+            return false;
+        }
+        EnterCriticalSection(&batch->barrierLock);
+        const bool hostFailed = batch->hostLoadFailed;
+        const bool allReady = (batch->hostLoadDone || batch->hostLoadFailed) &&
+                              (batch->barrierSettledCount >= batch->spawnedCount);
+        if (!hostFailed && !allReady) {
+            const ULONGLONG nowLocked = GetTickCount64();
+            const ULONGLONG sinceHb = (nowLocked >= lastHeartbeatTick) ? (nowLocked - lastHeartbeatTick) : 0ULL;
+            const DWORD untilHbMs = (sinceHb < static_cast<ULONGLONG>(hbIntervalMs))
+                ? static_cast<DWORD>(static_cast<ULONGLONG>(hbIntervalMs) - sinceHb)
+                : 1u;
+            const DWORD sleepMs = std::min<DWORD>(100u, std::max<DWORD>(1u, untilHbMs));
+            SleepConditionVariableCS(&batch->barrierCv, &batch->barrierLock, sleepMs);
+        }
+        const bool postFailed = batch->hostLoadFailed;
+        const bool postReady = (batch->hostLoadDone || batch->hostLoadFailed) &&
+                               (batch->barrierSettledCount >= batch->spawnedCount);
+        LeaveCriticalSection(&batch->barrierLock);
+
+        if (postFailed) {
+            return false;
+        }
+        if (postReady) {
+            return !g_disconnectRequested && !(cancelFlag && *cancelFlag);
+        }
+        if (g_disconnectRequested || (cancelFlag && *cancelFlag) || NetworkPeerGone(controlSock)) {
+            return false;
+        }
+
+        const ULONGLONG now = GetTickCount64();
+        if (batch->barrierWaitTimeoutMs > 0u &&
+            (now - waitStart) >= static_cast<ULONGLONG>(batch->barrierWaitTimeoutMs)) {
+            Logf("republicmp  [SAVE_SYNC] step7_batch_barrier role=HOST ok=0 reason=barrier_timeout slot=%d",
+                 playerSlot);
+            return false;
+        }
+        if ((now - lastHeartbeatTick) >= static_cast<ULONGLONG>(hbIntervalMs)) {
+            const unsigned long long waitedSec =
+                static_cast<unsigned long long>((now >= waitStart) ? ((now - waitStart) / 1000ULL) : 0ULL);
+            char hbText[96] = {};
+            _snprintf_s(hbText, sizeof(hbText), _TRUNCATE,
+                        (Lang_Get() == MP_LANG_RU)
+                            ? "ожидание остальных игроков (%llu с)"
+                            : "waiting for all players to load (%llus)",
+                        waitedSec);
+            if (!SendMsg(controlSock, MSG_STEP, 7, -1, hbText)) {
+                return false;
+            }
+            lastHeartbeatTick = now;
+            if (outHeartbeatsSent) {
+                ++(*outHeartbeatsSent);
+            }
+        }
+    }
+}
+
+static bool HostRunBatchPeerStep7BarrierUpgrade(HostStagingBatch* batch,
+                                                BatchWorkerBarrierGuard* barrierGuard,
+                                                int peerIdx, int playerSlot,
+                                                SOCKET controlSock,
+                                                DWORD readyTimeoutMs, DWORD ackTimeoutMs,
+                                                bool setSessionErrors,
+                                                bool* outPeerRequestedFallback,
+                                                volatile bool* cancelFlag,
+                                                uint32_t* outHeartbeatsSent = nullptr)
+{
+    if (!batch || !barrierGuard) return false;
+    if (!HostAwaitPeerStep7Ready(controlSock, readyTimeoutMs, setSessionErrors,
+                                 outPeerRequestedFallback, playerSlot, cancelFlag)) {
+        barrierGuard->SettleOnce();
+        return false;
+    }
+    barrierGuard->SettleOnce();
+    if (!HostWaitBatchStep7Barrier(batch, peerIdx, playerSlot, controlSock, cancelFlag, outHeartbeatsSent)) {
+        return false;
+    }
+    return HostCompletePeerStep7Upgrade(controlSock, ackTimeoutMs, setSessionErrors, playerSlot, cancelFlag);
 }
 
 static void WaitHostDeferredModSidecars(const char* saveDir, const char* activeSaveName, bool rejoin)
@@ -4263,6 +4461,7 @@ static DWORD WINAPI PeerBatchSendAndUpgradeWorker(LPVOID rawParam)
         HostStagingBatch* b;
         ~BatchRefGuard() { ReleaseHostStagingBatch(b); }
     } batchGuard{ batch };
+    BatchWorkerBarrierGuard barrierGuard(batch);
 
     SOCKET sock = INVALID_SOCKET;
     SaveDeltaManifest manifestCopy;
@@ -4283,6 +4482,7 @@ static DWORD WINAPI PeerBatchSendAndUpgradeWorker(LPVOID rawParam)
     LeaveCriticalSection(&g_peersLock);
 
     auto failPeer = [&](const char* reason) {
+        barrierGuard.SettleOnce();
         if (wasReconnectOrVeteran && !g_disconnectRequested) {
             RecordDisconnectedPeerSlot(playerSlot, reason);
         } else {
@@ -4296,6 +4496,7 @@ static DWORD WINAPI PeerBatchSendAndUpgradeWorker(LPVOID rawParam)
         }
         if (sock != INVALID_SOCKET) {
             NetworkCloseSocket(sock);
+            sock = INVALID_SOCKET;
         }
         SaveStatus("[HOST] player #%d (%s) dropped during sync (%s)", playerSlot, peerName, reason);
     };
@@ -4316,9 +4517,10 @@ static DWORD WINAPI PeerBatchSendAndUpgradeWorker(LPVOID rawParam)
     SetPeerStatusText(peerIdx, Tr("Загрузка мира у игрока...", "Loading world..."));
 
     bool usePortFallback = false;
-    const bool upgraded = HostUpgradeSocketForLockstep(
-        sock, LOCKSTEP_CONNECT_TIMEOUT_MS, SAVE_SYNC_STEP7_UPGRADE_ACK_TIMEOUT_MS,
-        batch->singlePeerFallbackAllowed, &usePortFallback, playerSlot, &g_peers[peerIdx].cancelPeer);
+    const bool upgraded = HostRunBatchPeerStep7BarrierUpgrade(
+        batch, &barrierGuard, peerIdx, playerSlot, sock,
+        LOCKSTEP_CONNECT_TIMEOUT_MS, SAVE_SYNC_STEP7_UPGRADE_ACK_TIMEOUT_MS,
+        batch->singlePeerFallbackAllowed, &usePortFallback, &g_peers[peerIdx].cancelPeer);
 
     if (!upgraded) {
         if (usePortFallback && batch->singlePeerFallbackAllowed) {
@@ -4336,29 +4538,17 @@ static DWORD WINAPI PeerBatchSendAndUpgradeWorker(LPVOID rawParam)
     }
     LeaveCriticalSection(&g_peersLock);
 
-    if (!LockstepNet_HostAddPeer(playerSlot, static_cast<uintptr_t>(sock), batch->joinTick,
-                                 peerName, colorIdx, &g_disconnectRequested)) {
-        sock = INVALID_SOCKET; // LockstepNet_HostAddPeer closes socket on failure
-        failPeer("lockstep_add_failed");
-        return 0;
-    }
-
-    EnsurePeersLock();
-    EnterCriticalSection(&g_peersLock);
-    g_disconnectedSlots[peerIdx].occupied = false;
-    g_peers[peerIdx].isBarrierVeteran = false;
-    g_peers[peerIdx].expectingBarrierReconnect = false;
-    strncpy_s(g_peers[peerIdx].statusText, sizeof(g_peers[peerIdx].statusText),
-              Tr("В игре", "In game"), _TRUNCATE);
-    g_peers[peerIdx].phase.store(PEER_JOIN_UPGRADED, std::memory_order_release);
-    LeaveCriticalSection(&g_peersLock);
-
-    g_hadPartnerInSession = true;
-    SetLastPartnerPeer(peerName[0] ? peerName : peerAddr);
-    batch->upgradedCount.fetch_add(1, std::memory_order_acq_rel);
-    HostBroadcastCurrentRoster();
-    SaveStatus("[HOST] player #%d %s (%s) upgraded to Lockstep (joinTick=%llu)",
-               playerSlot, peerName, peerAddr, static_cast<unsigned long long>(batch->joinTick));
+    EnterCriticalSection(&batch->barrierLock);
+    BatchReadyPeerUpgrade& readySlot = batch->readyUpgrades[peerIdx];
+    readySlot.ready = true;
+    readySlot.peerIdx = peerIdx;
+    readySlot.playerSlot = playerSlot;
+    readySlot.sock = sock;
+    readySlot.colorIdx = colorIdx;
+    readySlot.wasReconnectOrVeteran = wasReconnectOrVeteran;
+    strncpy_s(readySlot.peerName, sizeof(readySlot.peerName), peerName, _TRUNCATE);
+    strncpy_s(readySlot.peerAddr, sizeof(readySlot.peerAddr), peerAddr, _TRUNCATE);
+    LeaveCriticalSection(&batch->barrierLock);
     return 0;
 }
 
@@ -4541,6 +4731,56 @@ static void WaitForBatchWorkerHandles(const std::vector<int>& batchPeers, std::v
     }
 }
 
+static void RegisterBatchUpgradedPeersAtomically(HostStagingBatch* batch)
+{
+    if (!batch) return;
+    for (int peerIdx = 0; peerIdx < LOCKSTEP_MAX_PEERS; ++peerIdx) {
+        BatchReadyPeerUpgrade upg = {};
+        EnterCriticalSection(&batch->barrierLock);
+        if (batch->readyUpgrades[peerIdx].ready && batch->readyUpgrades[peerIdx].sock != INVALID_SOCKET) {
+            upg = batch->readyUpgrades[peerIdx];
+            batch->readyUpgrades[peerIdx].ready = false;
+            batch->readyUpgrades[peerIdx].sock = INVALID_SOCKET;
+        }
+        LeaveCriticalSection(&batch->barrierLock);
+
+        if (!upg.ready || upg.sock == INVALID_SOCKET) continue;
+
+        if (!LockstepNet_HostAddPeer(upg.playerSlot, static_cast<uintptr_t>(upg.sock), batch->joinTick,
+                                     upg.peerName, upg.colorIdx, &g_disconnectRequested)) {
+            // LockstepNet_HostAddPeer closes upg.sock on failure.
+            if (upg.wasReconnectOrVeteran && !g_disconnectRequested) {
+                RecordDisconnectedPeerSlot(upg.playerSlot, "lockstep_add_failed");
+            } else {
+                EnsurePeersLock();
+                EnterCriticalSection(&g_peersLock);
+                ResetHostPeerSlotLocked(peerIdx, true);
+                LeaveCriticalSection(&g_peersLock);
+            }
+            SaveStatus("[HOST] player #%d (%s) dropped during sync (lockstep_add_failed)",
+                       upg.playerSlot, upg.peerName);
+            continue;
+        }
+
+        EnsurePeersLock();
+        EnterCriticalSection(&g_peersLock);
+        g_disconnectedSlots[peerIdx].occupied = false;
+        g_peers[peerIdx].isBarrierVeteran = false;
+        g_peers[peerIdx].expectingBarrierReconnect = false;
+        strncpy_s(g_peers[peerIdx].statusText, sizeof(g_peers[peerIdx].statusText),
+                  Tr("В игре", "In game"), _TRUNCATE);
+        g_peers[peerIdx].phase.store(PEER_JOIN_UPGRADED, std::memory_order_release);
+        LeaveCriticalSection(&g_peersLock);
+
+        g_hadPartnerInSession = true;
+        SetLastPartnerPeer(upg.peerName[0] ? upg.peerName : upg.peerAddr);
+        batch->upgradedCount.fetch_add(1, std::memory_order_acq_rel);
+        SaveStatus("[HOST] player #%d %s (%s) upgraded to Lockstep (joinTick=%llu)",
+                   upg.playerSlot, upg.peerName, upg.peerAddr,
+                   static_cast<unsigned long long>(batch->joinTick));
+    }
+}
+
 static void CleanupUnspawnedBatchPeers(const std::vector<int>& batchPeers, const std::vector<bool>& workerSpawned)
 {
     for (size_t bi = 0; bi < batchPeers.size() && bi < workerSpawned.size(); ++bi) {
@@ -4640,6 +4880,7 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
 
         std::vector<HANDLE> workerHandles;
         workerHandles.reserve(batchPeers.size());
+        EnterCriticalSection(&batch->barrierLock);
         for (size_t bi = 0; bi < batchPeers.size(); ++bi) {
             const int peerIdx = batchPeers[bi];
             batch->refs.fetch_add(1, std::memory_order_acq_rel);
@@ -4650,6 +4891,7 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
                 batch->refs.fetch_sub(1, std::memory_order_acq_rel);
                 continue;
             }
+            ++batch->spawnedCount;
             HANDLE dupH = nullptr;
             (void)DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(),
                                   &dupH, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -4660,12 +4902,15 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
             workerHandles.push_back(h);
             workerSpawned[bi] = true;
         }
+        LeaveCriticalSection(&batch->barrierLock);
+        WakeAllConditionVariable(&batch->barrierCv);
 
         HostStep(INVALID_SOCKET, 4, Tr("Передача мира и параллельная загрузка...",
                                        "Streaming world & loading shared simulation..."), -1);
         const bool hostLoadOk = HostLoadSharedWorld(
             hostParams, batch->liveSaveName, joinTick, isHotJoinBarrier || isResync);
         SafeRestoreHostWorldSaveNames(batch->origSaveField, batch->origSaveDat);
+        MarkBatchHostLoadComplete(batch, hostLoadOk);
 
         if (!hostLoadOk) {
             fatalHostError = true;
@@ -4679,6 +4924,7 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
                 }
             }
             LeaveCriticalSection(&g_peersLock);
+            WakeAllConditionVariable(&batch->barrierCv);
         } else {
             HostStep(INVALID_SOCKET, 6, Tr("Ожидание загрузки мира у игроков...",
                                            "Waiting for players to finish loading world..."), -1);
@@ -4690,6 +4936,8 @@ static bool HostRunSyncBatch(uint64_t joinTick, bool isHotJoinBarrier, bool isRe
             ResetChannels();
             break;
         }
+
+        RegisterBatchUpgradedPeersAtomically(batch);
 
         if (batch->requestedLegacyFallback.load(std::memory_order_acquire) && batchPeers.size() == 1u) {
             const int onlyIdx = batchPeers[0];
@@ -7644,4 +7892,246 @@ void SaveSync_SetHotJoinBarrierForTest(bool inBarrier, uint64_t barrierTick)
 {
     g_inHotJoinBarrier.store(inBarrier, std::memory_order_release);
     g_activeBarrierTick.store(barrierTick, std::memory_order_release);
+}
+
+namespace {
+
+void NoopBarrierTestLog(const char*, ...) {}
+
+bool CreateLoopbackTcpPairForBarrierTest(SOCKET* outHostSock, SOCKET* outClientSock)
+{
+    *outHostSock = INVALID_SOCKET;
+    *outClientSock = INVALID_SOCKET;
+    if (!NetworkInit()) return false;
+
+    SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listenSock == INVALID_SOCKET) return false;
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    int addrLen = static_cast<int>(sizeof(addr));
+    if (bind(listenSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(listenSock, 2) != 0 ||
+        getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
+        closesocket(listenSock);
+        return false;
+    }
+
+    SOCKET clientSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (clientSock == INVALID_SOCKET) {
+        closesocket(listenSock);
+        return false;
+    }
+    if (connect(clientSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(clientSock);
+        closesocket(listenSock);
+        return false;
+    }
+    SOCKET hostSock = accept(listenSock, nullptr, nullptr);
+    closesocket(listenSock);
+    if (hostSock == INVALID_SOCKET) {
+        closesocket(clientSock);
+        return false;
+    }
+    *outHostSock = hostSock;
+    *outClientSock = clientSock;
+    return true;
+}
+
+struct BarrierTestHostWorkerCtx {
+    HostStagingBatch* batch = nullptr;
+    int peerIdx = 0;
+    int playerSlot = 2;
+    SOCKET sock = INVALID_SOCKET;
+    volatile bool cancelFlag = false;
+    bool ok = false;
+    uint32_t heartbeatsSent = 0u;
+    bool testDoubleSettleOnFail = false;
+};
+
+DWORD WINAPI BarrierTestHostWorkerThread(LPVOID raw)
+{
+    BarrierTestHostWorkerCtx* ctx = static_cast<BarrierTestHostWorkerCtx*>(raw);
+    BatchWorkerBarrierGuard barrierGuard(ctx->batch);
+    bool fallback = false;
+    ctx->ok = HostRunBatchPeerStep7BarrierUpgrade(
+        ctx->batch, &barrierGuard, ctx->peerIdx, ctx->playerSlot, ctx->sock,
+        4000u, 4000u, false, &fallback, &ctx->cancelFlag, &ctx->heartbeatsSent);
+    if (!ctx->ok && ctx->testDoubleSettleOnFail) {
+        // Prove SettleOnce() is idempotent even if invoked multiple times across failure paths.
+        barrierGuard.SettleOnce();
+        barrierGuard.SettleOnce();
+    }
+    if (ctx->ok) {
+        EnterCriticalSection(&ctx->batch->barrierLock);
+        ctx->batch->readyUpgrades[ctx->peerIdx].ready = true;
+        ctx->batch->readyUpgrades[ctx->peerIdx].peerIdx = ctx->peerIdx;
+        ctx->batch->readyUpgrades[ctx->peerIdx].playerSlot = ctx->playerSlot;
+        LeaveCriticalSection(&ctx->batch->barrierLock);
+    }
+    return 0;
+}
+
+struct BarrierTestClientWorkerCtx {
+    HostStagingBatch* batch = nullptr;
+    SOCKET sock = INVALID_SOCKET;
+    DWORD preReadyDelayMs = 0u;
+    bool crashInsteadOfReady = false;
+    bool ok = false;
+    uint32_t heartbeatsReceived = 0u;
+    bool sawHostDoneBeforeUpgrade = false;
+    int settledCountAtUpgrade = 0;
+};
+
+DWORD WINAPI BarrierTestClientWorkerThread(LPVOID raw)
+{
+    BarrierTestClientWorkerCtx* ctx = static_cast<BarrierTestClientWorkerCtx*>(raw);
+    if (ctx->preReadyDelayMs > 0u) {
+        Sleep(ctx->preReadyDelayMs);
+    }
+    if (ctx->crashInsteadOfReady) {
+        (void)SendMsg(ctx->sock, MSG_ABORT, 0, -1, "simulated_slow_peer_crash");
+        NetworkShutdownSocket(ctx->sock);
+        return 0;
+    }
+    if (!SendMsg(ctx->sock, MSG_READY, 7, SAVE_SYNC_STEP7_UPGRADE_CAPABLE, "client ready")) {
+        return 0;
+    }
+    for (;;) {
+        SessionMsg m = {};
+        if (!RecvMsg(ctx->sock, &m)) {
+            return 0;
+        }
+        if (m.code == MSG_STEP) {
+            ++ctx->heartbeatsReceived;
+            continue;
+        }
+        if (m.code == MSG_LOCKSTEP_UPGRADE) {
+            EnterCriticalSection(&ctx->batch->barrierLock);
+            ctx->sawHostDoneBeforeUpgrade = ctx->batch->hostLoadDone && !ctx->batch->hostLoadFailed;
+            ctx->settledCountAtUpgrade = ctx->batch->barrierSettledCount;
+            LeaveCriticalSection(&ctx->batch->barrierLock);
+            ctx->ok = SendMsg(ctx->sock, MSG_LOCKSTEP_ACK, 7, 100, "lockstep ack") &&
+                      NetworkPrepareLockstepSocket(ctx->sock);
+            return 0;
+        }
+        return 0;
+    }
+}
+
+bool VerifySyncBlockCommandGuardForBarrierTest()
+{
+    const int prevSession = Commands_GetSession();
+    const bool prevSyncBlock = SyncBlock_IsActive();
+
+    SyncBlock_SetActive(true, "barrier_test_sync_block");
+    Commands_SetSession(COMMANDS_HOST);
+
+    LsMoneyDelta delta = { 100.0, 50.0 };
+    const bool blockedLocalTake = !Commands_TakeLocal() && !Commands_TakeUi();
+    Commands_Submit(LS_CMD_MONEY, &delta, sizeof(delta));
+    Commands_SubmitRemote(LS_CMD_MONEY, 2, &delta, sizeof(delta));
+    const bool zeroDueDuringSyncBlock = !Commands_Due(42ULL);
+
+    Commands_SetSession(prevSession);
+    SyncBlock_SetActive(prevSyncBlock, nullptr);
+    return blockedLocalTake && zeroDueDuringSyncBlock;
+}
+
+bool ExecuteTwoPeerBarrierTestScenario(bool crashSlowPeer)
+{
+    SOCKET hostSock2 = INVALID_SOCKET, clientSock2 = INVALID_SOCKET;
+    SOCKET hostSock3 = INVALID_SOCKET, clientSock3 = INVALID_SOCKET;
+    if (!CreateLoopbackTcpPairForBarrierTest(&hostSock2, &clientSock2)) return false;
+    if (!CreateLoopbackTcpPairForBarrierTest(&hostSock3, &clientSock3)) {
+        NetworkCloseSocket(hostSock2);
+        NetworkCloseSocket(clientSock2);
+        return false;
+    }
+
+    HostStagingBatch* batch = new HostStagingBatch();
+    batch->joinTick = crashSlowPeer ? 77ULL : 42ULL;
+    batch->barrierHeartbeatIntervalMs = 35u;
+    batch->barrierWaitTimeoutMs = 4000u;
+
+    const DWORD slowPeerDelayMs = crashSlowPeer ? 60u : 95u;
+    const DWORD hostDoneDelayMs = crashSlowPeer ? 25u : 140u;
+
+    BarrierTestHostWorkerCtx h2 = { batch, 0, 2, hostSock2, false, false, 0u, false };
+    BarrierTestHostWorkerCtx h3 = { batch, 1, 3, hostSock3, false, false, 0u, crashSlowPeer };
+    BarrierTestClientWorkerCtx c2 = { batch, clientSock2, 0u, false, false, 0u, false, 0 };
+    BarrierTestClientWorkerCtx c3 = { batch, clientSock3, slowPeerDelayMs, crashSlowPeer, false, 0u, false, 0 };
+
+    EnterCriticalSection(&batch->barrierLock);
+    HANDLE thH2 = CreateThread(nullptr, 0, &BarrierTestHostWorkerThread, &h2, 0, nullptr);
+    HANDLE thH3 = CreateThread(nullptr, 0, &BarrierTestHostWorkerThread, &h3, 0, nullptr);
+    if (thH2) ++batch->spawnedCount;
+    if (thH3) ++batch->spawnedCount;
+    LeaveCriticalSection(&batch->barrierLock);
+    WakeAllConditionVariable(&batch->barrierCv);
+
+    HANDLE thC2 = CreateThread(nullptr, 0, &BarrierTestClientWorkerThread, &c2, 0, nullptr);
+    HANDLE thC3 = CreateThread(nullptr, 0, &BarrierTestClientWorkerThread, &c3, 0, nullptr);
+
+    Sleep(hostDoneDelayMs);
+    MarkBatchHostLoadComplete(batch, true);
+
+    HANDLE all[4] = { thH2, thH3, thC2, thC3 };
+    bool allJoined = true;
+    for (HANDLE h : all) {
+        if (!h) {
+            allJoined = false;
+            continue;
+        }
+        if (WaitForSingleObject(h, 4000u) != WAIT_OBJECT_0) allJoined = false;
+        CloseHandle(h);
+    }
+
+    bool ok = allJoined &&
+              batch->spawnedCount == 2 &&
+              batch->barrierSettledCount == 2 &&
+              h2.ok && c2.ok &&
+              c2.sawHostDoneBeforeUpgrade &&
+              c2.settledCountAtUpgrade == 2 &&
+              batch->readyUpgrades[0].ready;
+    if (crashSlowPeer) {
+        ok = ok && !h3.ok && !c3.ok && !batch->readyUpgrades[1].ready;
+    } else {
+        ok = ok && h3.ok && c3.ok &&
+             h2.heartbeatsSent >= 1u &&
+             c2.heartbeatsReceived >= 1u &&
+             c3.sawHostDoneBeforeUpgrade &&
+             c3.settledCountAtUpgrade == 2 &&
+             batch->readyUpgrades[1].ready;
+    }
+
+    NetworkCloseSocket(hostSock2);
+    NetworkCloseSocket(clientSock2);
+    NetworkCloseSocket(hostSock3);
+    NetworkCloseSocket(clientSock3);
+    ReleaseHostStagingBatch(batch);
+    return ok;
+}
+
+} // namespace
+
+bool SaveSync_TestMultiPeerBatchBarrier()
+{
+    const TsmHost* prevHost = H;
+    TsmHost fallbackHost = {};
+    if (!prevHost || !prevHost->log) {
+        fallbackHost.structSize = sizeof(fallbackHost);
+        fallbackHost.log = &NoopBarrierTestLog;
+        H = &fallbackHost;
+    }
+    const bool prevDisconnect = g_disconnectRequested;
+    g_disconnectRequested = false;
+    const bool ok = VerifySyncBlockCommandGuardForBarrierTest() &&
+                    ExecuteTwoPeerBarrierTestScenario(false) &&
+                    ExecuteTwoPeerBarrierTestScenario(true);
+    g_disconnectRequested = prevDisconnect;
+    H = prevHost;
+    return ok;
 }

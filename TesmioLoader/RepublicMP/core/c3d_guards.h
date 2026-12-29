@@ -10,6 +10,9 @@
 //      plus NaN/Inf/Mach-1 Doppler frequency ratio clamping against xaudio2_9.DLL+0x32595 underflow.
 //   4) C3D_QUADTREE::GetNode IAT guard (0x8B15D0): return a zeroed 72-byte dummy quadtree node
 //      backed by a 64-byte dummy leaf block when m_nodes (+0x48) is null or idx is OOB.
+//   5) C3D_MIDDLEPOINT::CreateDevice IAT guard (0x8B1EC8): force DX11 deviceType=2 when config
+//      requests non-DX11 (e.g. DIRECTX11=0 -> deviceType=1), preventing CreateDevice NULL crash
+//      at SOVIET64.exe+0x11BC65.
 #pragma once
 
 #include <stddef.h>
@@ -72,4 +75,9 @@ unsigned long C3dGuards_GetWaveClampCountForTest(void);
 unsigned long C3dGuards_GetBmfSkipCountForTest(void);
 unsigned long C3dGuards_GetSoundSkipCountForTest(void);
 unsigned long C3dGuards_GetQuadtreeFallbackCountForTest(void);
+void* C3dGuards_InvokeCreateDeviceForTest(
+    void* self,
+    int deviceType,
+    void* (*origFn)(void*, int) = nullptr);
+uint32_t C3dGuards_GetCreateDeviceForcedDx11CountForTest(void);
 void C3dGuards_ResetCountersForTest(void);

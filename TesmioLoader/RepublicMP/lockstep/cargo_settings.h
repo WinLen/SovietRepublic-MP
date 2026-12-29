@@ -40,3 +40,7 @@ bool CargoSettings_SubmitSmokeVehicleStop(unsigned long long veh, unsigned recor
                                           bool enableLoad, bool withResource);
 bool CargoSettings_ReadSmokeHalfState(int kind, unsigned long long obj, unsigned long long targetBld,
                                       unsigned recordIdx, unsigned char* outFlag, unsigned* outVec0Count);
+
+// Stage 2 TDD helper verifying DO (+0xD50 rebuild flag & +0xFC0 3.0f debounce timer)
+// local Before/Take revert and symmetric lockstep ApplyCommand replay.
+bool CargoSettings_TestDistributionOfficeDebounceSync(void);

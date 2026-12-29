@@ -16,9 +16,25 @@
 #include <string.h>
 #include <ctype.h>
 
+static std::atomic<DWORD> g_mainThreadId{ 0 };
+
+static bool IsSteamMainThread()
+{
+    const DWORD mainTid = g_mainThreadId.load(std::memory_order_acquire);
+    return (mainTid == 0u) || (GetCurrentThreadId() == mainTid);
+}
+
+static void LatchSteamMainThreadIfUnset()
+{
+    DWORD expected = 0u;
+    (void)g_mainThreadId.compare_exchange_strong(
+        expected, GetCurrentThreadId(), std::memory_order_acq_rel);
+}
+
 void SteamP2P_Bind(const TsmHost* host)
 {
     TsmBind(host);
+    g_mainThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------
@@ -95,8 +111,50 @@ static bool s_initAttempted = false;
 static bool s_available = false;
 static bool s_loggedNotLoggedOn = false;
 static bool s_loggedWaitingForSteam = false;
+static bool s_loggedMissingSteamClient = false;
 static volatile bool s_shuttingDown = false;
 static std::atomic<bool> s_steamApiShutDown{ false };
+
+struct SteamApiTestMock {
+    bool active = false;
+    HMODULE hSteamApi = nullptr;
+    HMODULE hSteamClient = nullptr;
+    HSteamUser hUser = 1;
+    bool steamRunning = true;
+    bool loggedOn = true;
+    uint64_t steamId = 76561198012345678ULL;
+    const char* personaName = "MockComrade";
+    uint32_t registerCount = 0;
+    uint32_t unregisterCount = 0;
+    uint32_t clearRpCount = 0;
+    uint32_t setRpCount = 0;
+    uint32_t runCallbacksCount = 0;
+};
+static SteamApiTestMock s_apiMock = {};
+
+static HMODULE QuerySteamApiModule()
+{
+    return s_apiMock.active ? s_apiMock.hSteamApi : GetModuleHandleA("steam_api64.dll");
+}
+
+static HMODULE QuerySteamClientModule()
+{
+    return s_apiMock.active ? s_apiMock.hSteamClient : GetModuleHandleW(L"steamclient64.dll");
+}
+
+static bool IsSteamBackendModulesPresent(HMODULE hSteamApi, HMODULE hSteamClient)
+{
+    return hSteamApi != nullptr && hSteamClient != nullptr;
+}
+
+static bool QueryLiveSteamBackendModules(HMODULE* outSteamApi, HMODULE* outSteamClient)
+{
+    const HMODULE hApi = QuerySteamApiModule();
+    const HMODULE hClient = QuerySteamClientModule();
+    if (outSteamApi) *outSteamApi = hApi;
+    if (outSteamClient) *outSteamClient = hClient;
+    return IsSteamBackendModulesPresent(hApi, hClient);
+}
 
 void SteamP2P_UnregisterCallbacks();
 static void SteamP2P_Shutdown();
@@ -148,6 +206,8 @@ static void* s_pSteamUser = nullptr;
 static void* s_pSteamFriends = nullptr;
 static void* s_pSteamNetworking = nullptr;
 static bool s_callbacksRegistered = false;
+static HMODULE s_pendingUnregisterDll = nullptr;
+static Fn_SteamAPI_UnregisterCallback s_pendingUnregisterFn = nullptr;
 
 static void* s_pSteamNetSockets = nullptr;
 static void* s_pSteamNetUtils = nullptr;
@@ -199,9 +259,21 @@ static void* s_callbackVtable[3] = {
     (void*)&CallbackThunk_GetSize,
 };
 
-static RawSteamCallback s_cbP2PRequest = {};
-static RawSteamCallback s_cbP2PFail = {};
-static RawSteamCallback s_cbRichPresenceJoin = {};
+static void OnP2PSessionRequest(void* pvParam);
+static void OnP2PSessionConnectFail(void* pvParam);
+static void OnRichPresenceJoinRequested(void* pvParam);
+
+// Initialized statically once; never overwritten in place so Steam's CCallbackBase::m_nCallbackFlags
+// (+0x08) and internal callback registration map are never corrupted.
+static RawSteamCallback s_cbP2PRequest = {
+    s_callbackVtable, 0, { 0, 0, 0 }, 1202, static_cast<int>(sizeof(P2PSessionRequest_t)), &OnP2PSessionRequest
+};
+static RawSteamCallback s_cbP2PFail = {
+    s_callbackVtable, 0, { 0, 0, 0 }, 1203, static_cast<int>(sizeof(P2PSessionConnectFail_t)), &OnP2PSessionConnectFail
+};
+static RawSteamCallback s_cbRichPresenceJoin = {
+    s_callbackVtable, 0, { 0, 0, 0 }, 337, static_cast<int>(sizeof(GameRichPresenceJoinRequested_t)), &OnRichPresenceJoinRequested
+};
 
 static INIT_ONCE s_lockOnce = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION s_lock;
@@ -237,17 +309,60 @@ static bool IsSteamCallbackBackendLiveLocked()
     if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire)) {
         return false;
     }
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    if (!hSteam || s_hSteamDll == nullptr || hSteam != s_hSteamDll) {
-        return false;
-    }
-    if (GetModuleHandleW(L"steamclient64.dll") == nullptr) {
+    HMODULE hSteam = nullptr;
+    if (!QueryLiveSteamBackendModules(&hSteam, nullptr) || s_hSteamDll == nullptr || hSteam != s_hSteamDll) {
         return false;
     }
     if (!pSteamAPI_GetHSteamUser || pSteamAPI_GetHSteamUser() == 0) {
         return false;
     }
     return pSteamAPI_UnregisterCallback != nullptr;
+}
+
+static bool UnregisterBoundCallbacksOnMainThreadLocked(HMODULE boundDll, Fn_SteamAPI_UnregisterCallback unregFn)
+{
+    if (!IsSteamMainThread()) return false;
+    if (s_shuttingDown || !boundDll || !unregFn) {
+        return false;
+    }
+    if (QuerySteamApiModule() != boundDll) {
+        s_cbP2PRequest.flags = 0;
+        s_cbP2PFail.flags = 0;
+        s_cbRichPresenceJoin.flags = 0;
+        return false;
+    }
+    unregFn(&s_cbP2PRequest);
+    unregFn(&s_cbP2PFail);
+    unregFn(&s_cbRichPresenceJoin);
+    return true;
+}
+
+static bool UnregisterCallbacksNowOnMainThreadLocked()
+{
+    if (!s_callbacksRegistered) {
+        s_pendingUnregisterDll = nullptr;
+        s_pendingUnregisterFn = nullptr;
+        return false;
+    }
+    if (!IsSteamMainThread()) {
+        return false;
+    }
+    const HMODULE boundDll = (s_pendingUnregisterDll != nullptr) ? s_pendingUnregisterDll : s_hSteamDll;
+    const Fn_SteamAPI_UnregisterCallback unregFn =
+        (s_pendingUnregisterFn != nullptr) ? s_pendingUnregisterFn : pSteamAPI_UnregisterCallback;
+    s_pendingUnregisterDll = nullptr;
+    s_pendingUnregisterFn = nullptr;
+    const bool didUnregister = UnregisterBoundCallbacksOnMainThreadLocked(boundDll, unregFn);
+    s_callbacksRegistered = false;
+    return didUnregister;
+}
+
+static bool DrainPendingCallbackUnregisterLocked()
+{
+    if (s_pendingUnregisterDll == nullptr || !IsSteamMainThread()) {
+        return false;
+    }
+    return UnregisterCallbacksNowOnMainThreadLocked();
 }
 
 static void ReleaseHighResTimerLocked()
@@ -277,15 +392,19 @@ static void ResetSteamBindingsLocked()
         ShutdownGnsLocked(steamBackendLive);
     }
 
-    if (steamBackendLive && s_callbacksRegistered) {
-        pSteamAPI_UnregisterCallback(&s_cbP2PRequest);
-        pSteamAPI_UnregisterCallback(&s_cbP2PFail);
-        pSteamAPI_UnregisterCallback(&s_cbRichPresenceJoin);
+    if (s_callbacksRegistered) {
+        if (IsSteamMainThread()) {
+            (void)UnregisterCallbacksNowOnMainThreadLocked();
+        } else if (s_pendingUnregisterDll == nullptr &&
+                   s_hSteamDll != nullptr &&
+                   pSteamAPI_UnregisterCallback != nullptr) {
+            s_pendingUnregisterDll = s_hSteamDll;
+            s_pendingUnregisterFn = pSteamAPI_UnregisterCallback;
+        }
     }
 
     s_hSteamDll = nullptr;
     s_available = false;
-    s_callbacksRegistered = false;
     s_loggedNotLoggedOn = false;
     s_loggedWaitingForSteam = false;
     s_pSteamUser = nullptr;
@@ -420,19 +539,15 @@ void SteamP2P_UnregisterCallbacks()
     EnterCriticalSection(&s_lock);
     bool unregistered = false;
     const bool steamBackendLive = IsSteamCallbackBackendLiveLocked();
+    if (s_gnsAvailable) {
+        ShutdownGnsLocked(s_gnsMockMode || steamBackendLive);
+    }
     if (s_callbacksRegistered) {
-        if (steamBackendLive) {
-            ShutdownGnsLocked(true);
-            pSteamAPI_UnregisterCallback(&s_cbP2PRequest);
-            pSteamAPI_UnregisterCallback(&s_cbP2PFail);
-            pSteamAPI_UnregisterCallback(&s_cbRichPresenceJoin);
-            s_callbacksRegistered = false;
-            unregistered = true;
+        if (IsSteamMainThread()) {
+            unregistered = UnregisterCallbacksNowOnMainThreadLocked();
         } else {
             ResetSteamBindingsLocked();
         }
-    } else if (s_gnsAvailable) {
-        ShutdownGnsLocked(s_gnsMockMode || steamBackendLive);
     }
     ReleaseHighResTimerLocked();
     WakeAllSlotsLocked();
@@ -444,6 +559,7 @@ void SteamP2P_UnregisterCallbacks()
 
 void SteamP2P_OnBeforeSteamApiShutdown(void)
 {
+    LatchSteamMainThreadIfUnset();
     EnsureLock();
     EnterCriticalSection(&s_lock);
     if (s_steamApiShutDown.load(std::memory_order_acquire)) {
@@ -455,12 +571,8 @@ void SteamP2P_OnBeforeSteamApiShutdown(void)
     if (s_gnsAvailable) {
         ShutdownGnsLocked(s_gnsMockMode || steamBackendLive);
     }
-    if (s_callbacksRegistered && steamBackendLive) {
-        pSteamAPI_UnregisterCallback(&s_cbP2PRequest);
-        pSteamAPI_UnregisterCallback(&s_cbP2PFail);
-        pSteamAPI_UnregisterCallback(&s_cbRichPresenceJoin);
-        s_callbacksRegistered = false;
-        unregistered = true;
+    if (s_callbacksRegistered && IsSteamMainThread()) {
+        unregistered = UnregisterCallbacksNowOnMainThreadLocked();
     }
     s_steamApiShutDown.store(true, std::memory_order_release);
     if (!s_gnsMockMode) {
@@ -495,16 +607,132 @@ static void SteamP2P_Shutdown()
 
 static void EnsureCallbacksRegistered()
 {
+    if (!IsSteamMainThread()) return;
     if (!s_callbacksRegistered && pSteamAPI_RegisterCallback) {
-        s_cbP2PRequest = { s_callbackVtable, 0, {0,0,0}, 1202, (int)sizeof(P2PSessionRequest_t), &OnP2PSessionRequest };
-        s_cbP2PFail = { s_callbackVtable, 0, {0,0,0}, 1203, (int)sizeof(P2PSessionConnectFail_t), &OnP2PSessionConnectFail };
-        s_cbRichPresenceJoin = { s_callbackVtable, 0, {0,0,0}, 337, (int)sizeof(GameRichPresenceJoinRequested_t), &OnRichPresenceJoinRequested };
         pSteamAPI_RegisterCallback(&s_cbP2PRequest, 1202);
         pSteamAPI_RegisterCallback(&s_cbP2PFail, 1203);
         pSteamAPI_RegisterCallback(&s_cbRichPresenceJoin, 337);
         s_callbacksRegistered = true;
         Logf("republicmp  STEAM_P2P: mounted callbacks 1202, 1203, 337");
     }
+}
+
+namespace {
+
+static constexpr uint8_t kSteamCallbackFlagRegistered = 0x01u;
+static int s_mockUserObj = 101;
+static int s_mockFriendsObj = 102;
+static int s_mockNetworkingObj = 103;
+
+bool MockSteamAPI_IsSteamRunning() { return s_apiMock.steamRunning; }
+void MockSteamAPI_RunCallbacks() { ++s_apiMock.runCallbacksCount; }
+HSteamUser MockSteamAPI_GetHSteamUser() { return s_apiMock.hUser; }
+
+void* MockSteamInternal_FindOrCreateUserInterface(HSteamUser hUser, const char* pszVersion)
+{
+    if (!pszVersion || hUser == 0) return nullptr;
+    if (strncmp(pszVersion, "SteamUser", 9) == 0) return &s_mockUserObj;
+    if (strncmp(pszVersion, "SteamFriends", 12) == 0) return &s_mockFriendsObj;
+    if (strncmp(pszVersion, "SteamNetworking0", 16) == 0) return &s_mockNetworkingObj;
+    return nullptr;
+}
+
+void MockSteamAPI_RegisterCallback(void* pCallback, int)
+{
+    ++s_apiMock.registerCount;
+    RawSteamCallback* cb = static_cast<RawSteamCallback*>(pCallback);
+    if (cb) cb->flags |= kSteamCallbackFlagRegistered;
+}
+
+void MockSteamAPI_UnregisterCallback(void* pCallback)
+{
+    ++s_apiMock.unregisterCount;
+    RawSteamCallback* cb = static_cast<RawSteamCallback*>(pCallback);
+    if (cb) cb->flags = static_cast<uint8_t>(cb->flags & ~kSteamCallbackFlagRegistered);
+}
+
+uint64_t MockISteamUser_GetSteamID(void*) { return s_apiMock.steamId; }
+bool MockISteamUser_BLoggedOn(void*) { return s_apiMock.loggedOn; }
+const char* MockISteamFriends_GetPersonaName(void*) { return s_apiMock.personaName; }
+int MockISteamFriends_GetFriendCount(void*, int) { return 0; }
+uint64_t MockISteamFriends_GetFriendByIndex(void*, int, int) { return 0; }
+const char* MockISteamFriends_GetFriendPersonaName(void*, uint64_t) { return "Friend"; }
+int MockISteamFriends_GetFriendPersonaState(void*, uint64_t) { return 1; }
+bool MockISteamFriends_GetFriendGamePlayed(void*, uint64_t, SteamFriendGameInfo_t*) { return false; }
+bool MockISteamFriends_SetRichPresence(void*, const char*, const char*)
+{
+    ++s_apiMock.setRpCount;
+    return true;
+}
+void MockISteamFriends_ClearRichPresence(void*) { ++s_apiMock.clearRpCount; }
+const char* MockISteamFriends_GetFriendRichPresence(void*, uint64_t, const char*) { return ""; }
+bool MockISteamFriends_RequestFriendRichPresence(void*, uint64_t) { return true; }
+bool MockISteamFriends_InviteUserToGame(void*, uint64_t, const char*) { return true; }
+
+bool MockISteamNetworking_SendP2PPacket(void*, uint64_t, const void*, uint32_t, int, int) { return true; }
+bool MockISteamNetworking_IsP2PPacketAvailable(void*, uint32_t*, int) { return false; }
+bool MockISteamNetworking_ReadP2PPacket(void*, void*, uint32_t, uint32_t*, uint64_t*, int) { return false; }
+bool MockISteamNetworking_AcceptP2PSessionWithUser(void*, uint64_t) { return true; }
+bool MockISteamNetworking_CloseP2PSessionWithUser(void*, uint64_t) { return true; }
+bool MockISteamNetworking_CloseP2PChannelWithUser(void*, uint64_t, int) { return true; }
+bool MockISteamNetworking_GetP2PSessionState(void*, uint64_t, P2PSessionState_t* st)
+{
+    if (st) memset(st, 0, sizeof(*st));
+    return false;
+}
+bool MockISteamNetworking_AllowP2PPacketRelay(void*, bool) { return true; }
+
+struct ExportBindDesc {
+    void** slot;
+    const char* name;
+    void* mockFn;
+};
+
+} // namespace
+
+static bool BindSteamApiExportsLocked(const char** outMissingExport)
+{
+    if (outMissingExport) *outMissingExport = nullptr;
+    const ExportBindDesc kExports[] = {
+        { reinterpret_cast<void**>(&pSteamAPI_IsSteamRunning), "SteamAPI_IsSteamRunning", reinterpret_cast<void*>(&MockSteamAPI_IsSteamRunning) },
+        { reinterpret_cast<void**>(&pSteamAPI_RunCallbacks), "SteamAPI_RunCallbacks", reinterpret_cast<void*>(&MockSteamAPI_RunCallbacks) },
+        { reinterpret_cast<void**>(&pSteamAPI_GetHSteamUser), "SteamAPI_GetHSteamUser", reinterpret_cast<void*>(&MockSteamAPI_GetHSteamUser) },
+        { reinterpret_cast<void**>(&pSteamInternal_FindOrCreateUserInterface), "SteamInternal_FindOrCreateUserInterface", reinterpret_cast<void*>(&MockSteamInternal_FindOrCreateUserInterface) },
+        { reinterpret_cast<void**>(&pSteamAPI_RegisterCallback), "SteamAPI_RegisterCallback", reinterpret_cast<void*>(&MockSteamAPI_RegisterCallback) },
+        { reinterpret_cast<void**>(&pSteamAPI_UnregisterCallback), "SteamAPI_UnregisterCallback", reinterpret_cast<void*>(&MockSteamAPI_UnregisterCallback) },
+        { reinterpret_cast<void**>(&pISteamUser_GetSteamID), "SteamAPI_ISteamUser_GetSteamID", reinterpret_cast<void*>(&MockISteamUser_GetSteamID) },
+        { reinterpret_cast<void**>(&pISteamUser_BLoggedOn), "SteamAPI_ISteamUser_BLoggedOn", reinterpret_cast<void*>(&MockISteamUser_BLoggedOn) },
+        { reinterpret_cast<void**>(&pISteamFriends_GetPersonaName), "SteamAPI_ISteamFriends_GetPersonaName", reinterpret_cast<void*>(&MockISteamFriends_GetPersonaName) },
+        { reinterpret_cast<void**>(&pISteamFriends_GetFriendCount), "SteamAPI_ISteamFriends_GetFriendCount", reinterpret_cast<void*>(&MockISteamFriends_GetFriendCount) },
+        { reinterpret_cast<void**>(&pISteamFriends_GetFriendByIndex), "SteamAPI_ISteamFriends_GetFriendByIndex", reinterpret_cast<void*>(&MockISteamFriends_GetFriendByIndex) },
+        { reinterpret_cast<void**>(&pISteamFriends_GetFriendPersonaName), "SteamAPI_ISteamFriends_GetFriendPersonaName", reinterpret_cast<void*>(&MockISteamFriends_GetFriendPersonaName) },
+        { reinterpret_cast<void**>(&pISteamFriends_GetFriendPersonaState), "SteamAPI_ISteamFriends_GetFriendPersonaState", reinterpret_cast<void*>(&MockISteamFriends_GetFriendPersonaState) },
+        { reinterpret_cast<void**>(&pISteamFriends_GetFriendGamePlayed), "SteamAPI_ISteamFriends_GetFriendGamePlayed", reinterpret_cast<void*>(&MockISteamFriends_GetFriendGamePlayed) },
+        { reinterpret_cast<void**>(&pISteamFriends_SetRichPresence), "SteamAPI_ISteamFriends_SetRichPresence", reinterpret_cast<void*>(&MockISteamFriends_SetRichPresence) },
+        { reinterpret_cast<void**>(&pISteamFriends_ClearRichPresence), "SteamAPI_ISteamFriends_ClearRichPresence", reinterpret_cast<void*>(&MockISteamFriends_ClearRichPresence) },
+        { reinterpret_cast<void**>(&pISteamFriends_GetFriendRichPresence), "SteamAPI_ISteamFriends_GetFriendRichPresence", reinterpret_cast<void*>(&MockISteamFriends_GetFriendRichPresence) },
+        { reinterpret_cast<void**>(&pISteamFriends_RequestFriendRichPresence), "SteamAPI_ISteamFriends_RequestFriendRichPresence", reinterpret_cast<void*>(&MockISteamFriends_RequestFriendRichPresence) },
+        { reinterpret_cast<void**>(&pISteamFriends_InviteUserToGame), "SteamAPI_ISteamFriends_InviteUserToGame", reinterpret_cast<void*>(&MockISteamFriends_InviteUserToGame) },
+        { reinterpret_cast<void**>(&pISteamNetworking_SendP2PPacket), "SteamAPI_ISteamNetworking_SendP2PPacket", reinterpret_cast<void*>(&MockISteamNetworking_SendP2PPacket) },
+        { reinterpret_cast<void**>(&pISteamNetworking_IsP2PPacketAvailable), "SteamAPI_ISteamNetworking_IsP2PPacketAvailable", reinterpret_cast<void*>(&MockISteamNetworking_IsP2PPacketAvailable) },
+        { reinterpret_cast<void**>(&pISteamNetworking_ReadP2PPacket), "SteamAPI_ISteamNetworking_ReadP2PPacket", reinterpret_cast<void*>(&MockISteamNetworking_ReadP2PPacket) },
+        { reinterpret_cast<void**>(&pISteamNetworking_AcceptP2PSessionWithUser), "SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser", reinterpret_cast<void*>(&MockISteamNetworking_AcceptP2PSessionWithUser) },
+        { reinterpret_cast<void**>(&pISteamNetworking_CloseP2PSessionWithUser), "SteamAPI_ISteamNetworking_CloseP2PSessionWithUser", reinterpret_cast<void*>(&MockISteamNetworking_CloseP2PSessionWithUser) },
+        { reinterpret_cast<void**>(&pISteamNetworking_CloseP2PChannelWithUser), "SteamAPI_ISteamNetworking_CloseP2PChannelWithUser", reinterpret_cast<void*>(&MockISteamNetworking_CloseP2PChannelWithUser) },
+        { reinterpret_cast<void**>(&pISteamNetworking_GetP2PSessionState), "SteamAPI_ISteamNetworking_GetP2PSessionState", reinterpret_cast<void*>(&MockISteamNetworking_GetP2PSessionState) },
+        { reinterpret_cast<void**>(&pISteamNetworking_AllowP2PPacketRelay), "SteamAPI_ISteamNetworking_AllowP2PPacketRelay", reinterpret_cast<void*>(&MockISteamNetworking_AllowP2PPacketRelay) },
+    };
+    for (const ExportBindDesc& d : kExports) {
+        void* resolved = s_apiMock.active
+            ? d.mockFn
+            : reinterpret_cast<void*>(GetProcAddress(s_hSteamDll, d.name));
+        *d.slot = resolved;
+        if (!resolved) {
+            if (outMissingExport) *outMissingExport = d.name;
+            return false;
+        }
+    }
+    return true;
 }
 
 static void* FindInterface(HSteamUser hUser, const char* const* versions, int count)
@@ -517,10 +745,26 @@ static void* FindInterface(HSteamUser hUser, const char* const* versions, int co
     return nullptr;
 }
 
+static void CheckCommandLineSteamJoinOnceLocked()
+{
+    static bool s_checkedCmdLine = false;
+    if (s_checkedCmdLine) return;
+    s_checkedCmdLine = true;
+    const char* cmdLine = GetCommandLineA();
+    const char* p = cmdLine ? strstr(cmdLine, "+connect_steam ") : nullptr;
+    if (!p) return;
+    const uint64_t parsed = _strtoui64(p + 15, nullptr, 10);
+    if (parsed >= 76561197960265728ULL) {
+        _snprintf_s(s_pendingJoinTarget, sizeof(s_pendingJoinTarget), _TRUNCATE,
+                    "steam:%llu", (unsigned long long)parsed);
+        Logf("republicmp  STEAM_P2P: +connect_steam from command line -> %s", s_pendingJoinTarget);
+    }
+}
+
 bool SteamP2P_Init()
 {
     if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) || s_gnsMockMode) return false;
-    if (IsDualTestbedEnvActive()) {
+    if (!s_apiMock.active && IsDualTestbedEnvActive()) {
         static bool s_loggedTestbedSkip = false;
         if (!s_loggedTestbedSkip) {
             Logf("republicmp  STEAM_P2P: disabled in local dual-window testbed mode (using localhost TCP)");
@@ -530,12 +774,21 @@ bool SteamP2P_Init()
     }
     EnsureLock();
     EnterCriticalSection(&s_lock);
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    if (!hSteam) {
+    if (IsSteamMainThread()) {
+        (void)DrainPendingCallbackUnregisterLocked();
+    }
+    HMODULE hSteam = nullptr;
+    HMODULE hSteamClient = nullptr;
+    if (!QueryLiveSteamBackendModules(&hSteam, &hSteamClient)) {
+        if (hSteam != nullptr && hSteamClient == nullptr && !s_loggedMissingSteamClient) {
+            s_loggedMissingSteamClient = true;
+            Logf("republicmp  STEAM_P2P: steam_api64.dll loaded without steamclient64.dll (emulator/offline wrapper) - Steam P2P disabled; using TCP/LAN");
+        }
         ResetSteamBindingsLocked();
         LeaveCriticalSection(&s_lock);
         return false;
     }
+    s_loggedMissingSteamClient = false;
     if (s_hSteamDll && s_hSteamDll != hSteam) {
         ResetSteamBindingsLocked();
     }
@@ -548,10 +801,14 @@ bool SteamP2P_Init()
         }
         ResetSteamBindingsLocked();
     }
+    if (!IsSteamMainThread() || s_callbacksRegistered) {
+        LeaveCriticalSection(&s_lock);
+        return false;
+    }
 
     static ULONGLONG s_lastAttemptTick = 0;
     ULONGLONG now = GetTickCount64();
-    if (s_initAttempted && (now - s_lastAttemptTick < 3000)) {
+    if (!s_apiMock.active && s_initAttempted && (now - s_lastAttemptTick < 3000)) {
         LeaveCriticalSection(&s_lock);
         return false;
     }
@@ -559,45 +816,21 @@ bool SteamP2P_Init()
     s_lastAttemptTick = now;
 
     s_hSteamDll = hSteam;
+    const char* missingExport = nullptr;
+    if (!BindSteamApiExportsLocked(&missingExport) ||
+        !pSteamAPI_IsSteamRunning || !pSteamAPI_GetHSteamUser ||
+        !pISteamUser_BLoggedOn || !pISteamUser_GetSteamID ||
+        !pISteamFriends_GetPersonaName || !pISteamNetworking_AllowP2PPacketRelay) {
+        ResetSteamBindingsLocked();
+        LeaveCriticalSection(&s_lock);
+        Logf("republicmp  STEAM_P2P: missing export %s", missingExport ? missingExport : "?");
+        return false;
+    }
 
-#define RESOLVE_FN(var, type, name) \
-    var = (type)GetProcAddress(s_hSteamDll, name); \
-    if (!var) { ResetSteamBindingsLocked(); LeaveCriticalSection(&s_lock); Logf("republicmp  STEAM_P2P: missing export %s", name); return false; }
-
-    RESOLVE_FN(pSteamAPI_IsSteamRunning, Fn_SteamAPI_IsSteamRunning, "SteamAPI_IsSteamRunning");
-    RESOLVE_FN(pSteamAPI_RunCallbacks, Fn_SteamAPI_RunCallbacks, "SteamAPI_RunCallbacks");
-    RESOLVE_FN(pSteamAPI_GetHSteamUser, Fn_SteamAPI_GetHSteamUser, "SteamAPI_GetHSteamUser");
-    RESOLVE_FN(pSteamInternal_FindOrCreateUserInterface, Fn_SteamInternal_FindOrCreateUserInterface, "SteamInternal_FindOrCreateUserInterface");
-    RESOLVE_FN(pSteamAPI_RegisterCallback, Fn_SteamAPI_RegisterCallback, "SteamAPI_RegisterCallback");
-    RESOLVE_FN(pSteamAPI_UnregisterCallback, Fn_SteamAPI_UnregisterCallback, "SteamAPI_UnregisterCallback");
-
-    RESOLVE_FN(pISteamUser_GetSteamID, Fn_ISteamUser_GetSteamID, "SteamAPI_ISteamUser_GetSteamID");
-    RESOLVE_FN(pISteamUser_BLoggedOn, Fn_ISteamUser_BLoggedOn, "SteamAPI_ISteamUser_BLoggedOn");
-
-    RESOLVE_FN(pISteamFriends_GetPersonaName, Fn_ISteamFriends_GetPersonaName, "SteamAPI_ISteamFriends_GetPersonaName");
-    RESOLVE_FN(pISteamFriends_GetFriendCount, Fn_ISteamFriends_GetFriendCount, "SteamAPI_ISteamFriends_GetFriendCount");
-    RESOLVE_FN(pISteamFriends_GetFriendByIndex, Fn_ISteamFriends_GetFriendByIndex, "SteamAPI_ISteamFriends_GetFriendByIndex");
-    RESOLVE_FN(pISteamFriends_GetFriendPersonaName, Fn_ISteamFriends_GetFriendPersonaName, "SteamAPI_ISteamFriends_GetFriendPersonaName");
-    RESOLVE_FN(pISteamFriends_GetFriendPersonaState, Fn_ISteamFriends_GetFriendPersonaState, "SteamAPI_ISteamFriends_GetFriendPersonaState");
-    RESOLVE_FN(pISteamFriends_GetFriendGamePlayed, Fn_ISteamFriends_GetFriendGamePlayed, "SteamAPI_ISteamFriends_GetFriendGamePlayed");
-    RESOLVE_FN(pISteamFriends_SetRichPresence, Fn_ISteamFriends_SetRichPresence, "SteamAPI_ISteamFriends_SetRichPresence");
-    RESOLVE_FN(pISteamFriends_ClearRichPresence, Fn_ISteamFriends_ClearRichPresence, "SteamAPI_ISteamFriends_ClearRichPresence");
-    RESOLVE_FN(pISteamFriends_GetFriendRichPresence, Fn_ISteamFriends_GetFriendRichPresence, "SteamAPI_ISteamFriends_GetFriendRichPresence");
-    RESOLVE_FN(pISteamFriends_RequestFriendRichPresence, Fn_ISteamFriends_RequestFriendRichPresence, "SteamAPI_ISteamFriends_RequestFriendRichPresence");
-    RESOLVE_FN(pISteamFriends_InviteUserToGame, Fn_ISteamFriends_InviteUserToGame, "SteamAPI_ISteamFriends_InviteUserToGame");
-
-    RESOLVE_FN(pISteamNetworking_SendP2PPacket, Fn_ISteamNetworking_SendP2PPacket, "SteamAPI_ISteamNetworking_SendP2PPacket");
-    RESOLVE_FN(pISteamNetworking_IsP2PPacketAvailable, Fn_ISteamNetworking_IsP2PPacketAvailable, "SteamAPI_ISteamNetworking_IsP2PPacketAvailable");
-    RESOLVE_FN(pISteamNetworking_ReadP2PPacket, Fn_ISteamNetworking_ReadP2PPacket, "SteamAPI_ISteamNetworking_ReadP2PPacket");
-    RESOLVE_FN(pISteamNetworking_AcceptP2PSessionWithUser, Fn_ISteamNetworking_AcceptP2PSessionWithUser, "SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser");
-    RESOLVE_FN(pISteamNetworking_CloseP2PSessionWithUser, Fn_ISteamNetworking_CloseP2PSessionWithUser, "SteamAPI_ISteamNetworking_CloseP2PSessionWithUser");
-    RESOLVE_FN(pISteamNetworking_CloseP2PChannelWithUser, Fn_ISteamNetworking_CloseP2PChannelWithUser, "SteamAPI_ISteamNetworking_CloseP2PChannelWithUser");
-    RESOLVE_FN(pISteamNetworking_GetP2PSessionState, Fn_ISteamNetworking_GetP2PSessionState, "SteamAPI_ISteamNetworking_GetP2PSessionState");
-    RESOLVE_FN(pISteamNetworking_AllowP2PPacketRelay, Fn_ISteamNetworking_AllowP2PPacketRelay, "SteamAPI_ISteamNetworking_AllowP2PPacketRelay");
-#undef RESOLVE_FN
-
-    SetEnvironmentVariableA("SteamAppId", "784150");
-    SetEnvironmentVariableA("SteamGameId", "784150");
+    if (!s_apiMock.active) {
+        SetEnvironmentVariableA("SteamAppId", "784150");
+        SetEnvironmentVariableA("SteamGameId", "784150");
+    }
 
     if (!pSteamAPI_IsSteamRunning()) {
         if (!s_loggedWaitingForSteam) {
@@ -643,27 +876,16 @@ bool SteamP2P_Init()
     EnsureCallbacksRegistered();
 
     s_available = true;
-    if (!s_gnsMockMode) {
+    if (!s_gnsMockMode && !s_apiMock.active) {
         InitGnsLocked(hUser);
     }
     const bool gnsReady = s_gnsAvailable;
-    if (pISteamFriends_ClearRichPresence) {
+    if (IsSteamMainThread() && pISteamFriends_ClearRichPresence) {
         pISteamFriends_ClearRichPresence(s_pSteamFriends);
     }
 
-    static bool s_checkedCmdLine = false;
-    if (!s_checkedCmdLine) {
-        s_checkedCmdLine = true;
-        const char* cmdLine = GetCommandLineA();
-        const char* p = cmdLine ? strstr(cmdLine, "+connect_steam ") : nullptr;
-        if (p) {
-            uint64_t parsed = _strtoui64(p + 15, nullptr, 10);
-            if (parsed >= 76561197960265728ULL) {
-                _snprintf_s(s_pendingJoinTarget, sizeof(s_pendingJoinTarget), _TRUNCATE,
-                            "steam:%llu", (unsigned long long)parsed);
-                Logf("republicmp  STEAM_P2P: +connect_steam from command line -> %s", s_pendingJoinTarget);
-            }
-        }
+    if (!s_apiMock.active) {
+        CheckCommandLineSteamJoinOnceLocked();
     }
 
     uint64_t myId = pISteamUser_GetSteamID(s_pSteamUser);
@@ -681,8 +903,8 @@ static bool VerifyActiveSteamModuleLocked()
         ResetSteamBindingsLocked();
         return false;
     }
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    if (!hSteam || hSteam != s_hSteamDll || GetModuleHandleW(L"steamclient64.dll") == nullptr ||
+    HMODULE hSteam = nullptr;
+    if (!QueryLiveSteamBackendModules(&hSteam, nullptr) || hSteam != s_hSteamDll ||
         !pSteamAPI_GetHSteamUser || !pSteamAPI_GetHSteamUser()) {
         ResetSteamBindingsLocked();
         return false;
@@ -759,20 +981,31 @@ static bool IsSteamUserLoggedOnLocked(HMODULE hSteam)
 
 bool SteamP2P_IsLoggedOn()
 {
-    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) || IsDualTestbedEnvActive()) return false;
+    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) ||
+        (!s_apiMock.active && IsDualTestbedEnvActive())) {
+        return false;
+    }
     EnsureLock();
     EnterCriticalSection(&s_lock);
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    bool loggedOn = (GetModuleHandleW(L"steamclient64.dll") != nullptr) && IsSteamUserLoggedOnLocked(hSteam);
+    HMODULE hSteam = nullptr;
+    const bool backendLive = QueryLiveSteamBackendModules(&hSteam, nullptr);
+    const bool loggedOn = backendLive && (s_apiMock.active ? (s_apiMock.steamRunning && s_apiMock.hUser != 0 && s_apiMock.loggedOn)
+                                                           : IsSteamUserLoggedOnLocked(hSteam));
     LeaveCriticalSection(&s_lock);
     return loggedOn;
 }
 
 bool SteamP2P_IsAvailable()
 {
-    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) || IsDualTestbedEnvActive()) return false;
+    if (s_shuttingDown || s_steamApiShutDown.load(std::memory_order_acquire) ||
+        (!s_apiMock.active && IsDualTestbedEnvActive())) {
+        return false;
+    }
     EnsureLock();
     EnterCriticalSection(&s_lock);
+    if (IsSteamMainThread()) {
+        (void)DrainPendingCallbackUnregisterLocked();
+    }
     if (s_available) {
         if (!VerifyActiveSteamModuleLocked() || !IsSteamP2PReadyLocked()) {
             ResetSteamBindingsLocked();
@@ -1089,6 +1322,10 @@ bool SteamP2P_InviteFriend(uint64_t friendSteamId)
 
 static void SyncHostingPresenceLocked(bool hosting)
 {
+    if (!IsSteamMainThread()) {
+        s_hostingPresenceDirty = true;
+        return;
+    }
     if (!VerifyActiveSteamModuleLocked() || !IsSteamP2PReadyLocked()) return;
     if (hosting) {
         uint64_t myId = pISteamUser_GetSteamID(s_pSteamUser);
@@ -1144,6 +1381,7 @@ void SteamP2P_SetHostingPresence(bool hosting, uint8_t curPlayers, uint8_t maxPl
     s_hostingPresenceDirty = true;
     LeaveCriticalSection(&s_lock);
 
+    if (!IsSteamMainThread()) return;
     if (!SteamP2P_IsAvailable()) return;
     EnterCriticalSection(&s_lock);
     if (VerifyActiveSteamModuleLocked() && IsSteamP2PReadyLocked()) {
@@ -1484,7 +1722,7 @@ static bool IsGnsInterfaceLiveLocked(const void* iface)
         const void* vtbl = nullptr;
         return SafeReadPod(iface, &vtbl) && vtbl != nullptr;
     }
-    if (GetModuleHandleW(L"steamclient64.dll") == nullptr) {
+    if (QuerySteamClientModule() == nullptr) {
         return false;
     }
     if (!pSteamAPI_GetHSteamUser || pSteamAPI_GetHSteamUser() == 0) {
@@ -2410,6 +2648,13 @@ static void TickHostingPresenceSyncLocked(ULONGLONG now, bool activeSocket)
 
 void SteamP2P_FrameTick()
 {
+    LatchSteamMainThreadIfUnset();
+    EnsureLock();
+    EnterCriticalSection(&s_lock);
+    if (IsSteamMainThread()) {
+        (void)DrainPendingCallbackUnregisterLocked();
+    }
+    LeaveCriticalSection(&s_lock);
     const bool legacyAvail = SteamP2P_IsAvailable();
     if (!legacyAvail && !s_gnsMockMode) return;
     EnsureLock();
@@ -3973,4 +4218,143 @@ void SteamP2P_SimulatePostSteamApiShutdownForTest(bool shutDown)
 bool SteamP2P_IsInterfaceVtableMappedForTest(const void* iface)
 {
     return SteamP2P_IsInterfaceVtableMapped(iface);
+}
+
+namespace {
+
+void NoopSteamTestLog(const char*, ...) {}
+
+DWORD WINAPI BgEmulatorProbeWorkerForTest(LPVOID)
+{
+    for (int i = 0; i < 10; ++i) {
+        (void)SteamP2P_Init();
+        (void)SteamP2P_IsAvailable();
+        SteamP2P_SetHostingPresence((i & 1) == 0, 2, 4, 0);
+    }
+    return 0;
+}
+
+bool RunBgSteamProbeThreadForTest()
+{
+    HANDLE hThread = CreateThread(nullptr, 0, &BgEmulatorProbeWorkerForTest, nullptr, 0, nullptr);
+    if (!hThread) return false;
+    const DWORD wr = WaitForSingleObject(hThread, 5000u);
+    CloseHandle(hThread);
+    return wr == WAIT_OBJECT_0;
+}
+
+} // namespace
+
+bool SteamP2P_TestEmulatorNoSteamClientIdempotency()
+{
+    EnsureLock();
+    const TsmHost* prevHost = H;
+    TsmHost fallbackHost = {};
+    if (!prevHost || !prevHost->log) {
+        fallbackHost.structSize = sizeof(fallbackHost);
+        fallbackHost.log = &NoopSteamTestLog;
+        H = &fallbackHost;
+    }
+    const DWORD prevMainTid = g_mainThreadId.load(std::memory_order_acquire);
+    const bool prevShuttingDown = s_shuttingDown;
+    const bool prevApiShutDown = s_steamApiShutDown.load(std::memory_order_acquire);
+    const bool prevHostingOpen = s_isHostingOpen;
+    const bool prevHostingDirty = s_hostingPresenceDirty;
+
+    g_mainThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    s_shuttingDown = false;
+    s_steamApiShutDown.store(false, std::memory_order_release);
+
+    EnterCriticalSection(&s_lock);
+    ResetSteamBindingsLocked();
+    s_initAttempted = false;
+    s_loggedMissingSteamClient = false;
+    const HMODULE fakeSteamApi = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x71010000ULL));
+    const HMODULE fakeSteamClient = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x72020000ULL));
+    s_apiMock = {};
+    s_apiMock.active = true;
+    s_apiMock.hSteamApi = fakeSteamApi;
+    s_apiMock.hSteamClient = nullptr;
+    LeaveCriticalSection(&s_lock);
+
+    bool ok = false;
+    do {
+        // 1. Goldberg / emulator scenario: steam_api64 present, steamclient64 == nullptr.
+        for (int i = 0; i < 10; ++i) {
+            if (SteamP2P_Init() || SteamP2P_IsAvailable() || SteamP2P_IsLoggedOn()) {
+                break;
+            }
+            SteamP2P_SetHostingPresence(true, 1, 4, 0);
+            SteamP2P_FrameTick();
+        }
+        if (!RunBgSteamProbeThreadForTest()) break;
+        if (s_apiMock.registerCount != 0u ||
+            s_apiMock.unregisterCount != 0u ||
+            s_apiMock.clearRpCount != 0u ||
+            s_apiMock.setRpCount != 0u ||
+            s_callbacksRegistered) {
+            break;
+        }
+
+        // 2. Real Steam scenario: off-thread calls must NEVER register callbacks or mutate Rich Presence.
+        EnterCriticalSection(&s_lock);
+        s_apiMock.hSteamClient = fakeSteamClient;
+        LeaveCriticalSection(&s_lock);
+
+        if (!RunBgSteamProbeThreadForTest()) break;
+        if (s_apiMock.registerCount != 0u ||
+            s_apiMock.clearRpCount != 0u ||
+            s_apiMock.setRpCount != 0u ||
+            s_callbacksRegistered) {
+            break;
+        }
+
+        // 3. Main-thread init across 10 calls: registers 3 callbacks once, never overwrites in place.
+        bool mainInitOk = true;
+        for (int i = 0; i < 10; ++i) {
+            if (!SteamP2P_Init() || !SteamP2P_IsAvailable()) {
+                mainInitOk = false;
+                break;
+            }
+        }
+        if (!mainInitOk ||
+            s_apiMock.registerCount != 3u ||
+            s_apiMock.unregisterCount != 0u ||
+            !s_callbacksRegistered ||
+            s_cbP2PRequest.vtable != s_callbackVtable ||
+            (s_cbP2PRequest.flags & kSteamCallbackFlagRegistered) == 0u) {
+            break;
+        }
+
+        // 4. If steamclient64 disappears while bound steam_api64 remains, ResetSteamBindingsLocked
+        // MUST still call UnregisterCallback x3 (never gating unregister on steamclient64!).
+        EnterCriticalSection(&s_lock);
+        s_apiMock.hSteamClient = nullptr;
+        LeaveCriticalSection(&s_lock);
+
+        if (SteamP2P_IsAvailable() ||
+            s_callbacksRegistered ||
+            s_apiMock.unregisterCount != 3u ||
+            (s_cbP2PRequest.flags & kSteamCallbackFlagRegistered) != 0u) {
+            break;
+        }
+
+        ok = true;
+    } while (false);
+
+    EnterCriticalSection(&s_lock);
+    (void)DrainPendingCallbackUnregisterLocked();
+    ResetSteamBindingsLocked();
+    s_apiMock = {};
+    s_initAttempted = false;
+    s_loggedMissingSteamClient = false;
+    s_isHostingOpen = prevHostingOpen;
+    s_hostingPresenceDirty = prevHostingDirty;
+    LeaveCriticalSection(&s_lock);
+
+    s_steamApiShutDown.store(prevApiShutDown, std::memory_order_release);
+    s_shuttingDown = prevShuttingDown;
+    g_mainThreadId.store(prevMainTid, std::memory_order_release);
+    H = prevHost;
+    return ok;
 }

@@ -19,6 +19,8 @@
 #include <string.h>
 #include <vector>
 
+extern "C" int TsmPluginInit(const TsmHost* origHost, TsmPluginInfo* info);
+
 #define WINDOWS_RVA 0xA2BA80     // the open windows
 #define WINDOW_OBJECT 0x240
 #define WINDOW_KIND 0x248
@@ -212,6 +214,44 @@ static bool ReadRecordMeta(int kind, U64 object, unsigned record, BYTE& outActiv
     return true;
 }
 
+static constexpr float kDoDebounceTimerResetSec = 3.0f;
+
+static bool IsDistributionOfficeBuilding(U64 object)
+{
+    U64 bldType = 0;
+    if (!ReadQ(object + BLD_TYPE_OFFSET, bldType) || !bldType) return false;
+    int32_t cat = 0;
+    return SafeReadPod(reinterpret_cast<const int32_t*>(bldType + BLD_TYPE_CATEGORY_OFFSET), &cat) &&
+           cat == BLD_CAT_DISTRIBUTION_OFFICE;
+}
+
+struct DoBuildingMetaSnap {
+    BYTE rebuildFlag = 0;
+    float debounceTimer = 0.0f;
+    bool isDistributionOffice = false;
+};
+
+static DoBuildingMetaSnap CaptureDoBuildingMeta(U64 object)
+{
+    DoBuildingMetaSnap snap = {};
+    if (!object) return snap;
+    (void)SafeReadPod(reinterpret_cast<const BYTE*>(object + BLD_DO_REBUILD_FLAG_OFFSET), &snap.rebuildFlag);
+    snap.isDistributionOffice = IsDistributionOfficeBuilding(object);
+    if (snap.isDistributionOffice) {
+        (void)SafeReadPod(reinterpret_cast<const float*>(object + BLD_DO_DEBOUNCE_TIMER_OFFSET), &snap.debounceTimer);
+    }
+    return snap;
+}
+
+static void RestoreDoBuildingMeta(U64 object, const DoBuildingMetaSnap& snap)
+{
+    if (!object) return;
+    SafeWritePod<BYTE>(reinterpret_cast<void*>(object + BLD_DO_REBUILD_FLAG_OFFSET), snap.rebuildFlag);
+    if (snap.isDistributionOffice) {
+        SafeWritePod<float>(reinterpret_cast<void*>(object + BLD_DO_DEBOUNCE_TIMER_OFFSET), snap.debounceTimer);
+    }
+}
+
 static void WriteRecordMeta(int kind, U64 object, unsigned record, BYTE active, U64 tail190)
 {
     if (kind != KIND_LINK) return;
@@ -221,7 +261,10 @@ static void WriteRecordMeta(int kind, U64 object, unsigned record, BYTE active, 
     SafeWritePod<U64>((void*)(base + RECORD_TAIL_190), tail190);
     if (link) {
         SafeWritePod<BYTE>((void*)link, active);
-        SafeWritePod<BYTE>((void*)(object + 0xD50), 1);
+        SafeWritePod<BYTE>((void*)(object + BLD_DO_REBUILD_FLAG_OFFSET), 1u);
+        if (IsDistributionOfficeBuilding(object)) {
+            SafeWritePod<float>((void*)(object + BLD_DO_DEBOUNCE_TIMER_OFFSET), kDoDebounceTimerResetSec);
+        }
     }
 }
 
@@ -363,6 +406,7 @@ struct Watched {
     std::vector<BYTE> linkActive;
     std::vector<U64> linkTarget;
     std::vector<U64> recTail190;
+    DoBuildingMetaSnap doMeta;
 };
 static std::vector<Watched> g_watched;
 static bool g_taken = false;
@@ -398,6 +442,7 @@ static bool SnapshotWatchedObject(int kind, U64 object, Watched& s)
     s.linkActive.assign(records, 1);
     s.linkTarget.assign(records, 0);
     s.recTail190.assign(records, 0);
+    s.doMeta = (kind == KIND_LINK) ? CaptureDoBuildingMeta(object) : DoBuildingMetaSnap{};
     for (unsigned r = 0; r < records; r++) {
         if (!ReadRecordMeta(kind, object, r, s.linkActive[r], s.linkTarget[r], s.recTail190[r])) return false;
         if (!ReadHalf(HalfAt(kind, object, r, 0), s.halves[(size_t)r * HALVES + 0])) return false;
@@ -454,6 +499,19 @@ void CargoSettings_Before(bool simBusy)
     g_taken = !g_watched.empty();
 }
 
+static void RestoreLocalWatchedMeta(const Watched& s, unsigned record)
+{
+    if (s.kind != KIND_LINK || record >= s.records) return;
+    U64 link = 0;
+    U64 base = RecordBaseAt(s.kind, s.object, record, &link);
+    if (!base) return;
+    SafeWritePod<U64>((void*)(base + RECORD_TAIL_190), s.recTail190[record]);
+    if (link) {
+        SafeWritePod<BYTE>((void*)link, s.linkActive[record]);
+    }
+    RestoreDoBuildingMeta(s.object, s.doMeta);
+}
+
 static void Take(const Watched& s, unsigned record, unsigned half, U64 at, const Half& now, BYTE nowActive, U64 nowTail190)
 {
     RouteRef ref = kNoRef, targetRef = kNoRef;
@@ -463,7 +521,7 @@ static void Take(const Watched& s, unsigned record, unsigned half, U64 at, const
     const char* why = !GuardedRef(s.kind, s.object, ref) ? "it is not in the world's list"
                                                          : Encode(s.kind, ref, targetRef, nowActive, nowTail190, s.records, record, half, now, w);
     // Put back at once: the command makes the change on every PC.
-    WriteRecordMeta(s.kind, s.object, record, s.linkActive[record], s.recTail190[record]);
+    RestoreLocalWatchedMeta(s, record);
     bool back = Replace(at, s.halves[(size_t)record * HALVES + half], s.kind, record, half);
     bool allowed = s.kind == KIND_STOP ? TwoStates_CheckVehicleControlAllowed((const BYTE*)s.object, Tr("настройка груза чужого транспорта", "configuring foreign vehicle cargo"))
                                        : TwoStates_CheckBuildingControlAllowed((const BYTE*)s.object, Tr("настройка груза чужого здания", "configuring foreign building cargo"));
@@ -622,8 +680,10 @@ static bool CreateBuildingLinkInner(U64 object, U64 targetBld, BYTE linkActive, 
     *(U64*)(rec + RECORD_TAIL_190) = recTail190;
     vecPush(object + LINKS_LIST, &link);
     EnsurePartnerBackRef(object, targetBld);
-    *(BYTE*)(object + 0xD50) = 1;
-    *(float*)(object + 0xFC0) = 3.0f;
+    *(BYTE*)(object + BLD_DO_REBUILD_FLAG_OFFSET) = 1u;
+    if (IsDistributionOfficeBuilding(object)) {
+        *(float*)(object + BLD_DO_DEBOUNCE_TIMER_OFFSET) = kDoDebounceTimerResetSec;
+    }
     unsigned n = RecordCount(KIND_LINK, object);
     if (!n) return false;
     outRecord = n - 1;
@@ -754,6 +814,7 @@ static U64 RunAddStationTool(U64 world, unsigned nativeRva)
 {
     U64 bld = 0;
     ReadQ(world + 0xD338, bld);
+    const DoBuildingMetaSnap beforeDoMeta = CaptureDoBuildingMeta(bld);
     unsigned beforeCount = RecordCount(KIND_LINK, bld);
     U64 res = ((U64(*)(U64))(g_exeBase + nativeRva))(world);
     unsigned afterCount = RecordCount(KIND_LINK, bld);
@@ -767,6 +828,7 @@ static U64 RunAddStationTool(U64 world, unsigned nativeRva)
                   ReadHalf(HalfAt(KIND_LINK, bld, newIdx, 0), h0) &&
                   ReadHalf(HalfAt(KIND_LINK, bld, newIdx, 1), h1);
     RevertLocalAddedLink(world, bld, targetBld, newIdx);
+    RestoreDoBuildingMeta(bld, beforeDoMeta);
     if (!readOk || !targetBld) return res;
     if (!TwoStates_CheckBuildingControlAllowed((const BYTE*)bld, Tr("настройка чужого здания", "configuring foreign building")))
         return res;
@@ -889,4 +951,295 @@ bool CargoSettings_ReadSmokeHalfState(int kind, unsigned long long obj, unsigned
     if (outFlag) *outFlag = h.scalars[0];
     if (outVec0Count) *outVec0Count = static_cast<unsigned>(h.vec[0].size() / 16u);
     return true;
+}
+
+namespace {
+
+void NoopDoCargoTestLog(const char*, ...) {}
+
+int MockDoCargoReadablePtr(const void* p, size_t n)
+{
+    if (!p || n == 0) return 0;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
+    const uintptr_t endRegion = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return (reinterpret_cast<uintptr_t>(p) + n <= endRegion) ? 1 : 0;
+}
+
+long MockDoCargoFaultFilter(const char*, void*)
+{
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void** MockDoCargoFindIat(void*, const char*, const char*) { return nullptr; }
+int MockDoCargoPatchIat(void*, const char*, const char*, void*, void**, const char*) { return 0; }
+int MockDoCargoInlineHook(void*, void*, void**, const unsigned char*, size_t, const char*) { return 0; }
+unsigned char* MockDoCargoAllocNear(unsigned char*, size_t) { return nullptr; }
+const void* MockDoCargoConsume(const char*, unsigned) { return nullptr; }
+
+bool EnsureColdDoTestHarnessBound()
+{
+    static constexpr size_t kColdExeBytes = 0x1000000u;
+    static BYTE* s_coldExe = nullptr;
+    static char s_coldBaseDir[MAX_PATH] = {};
+    static TsmHost s_coldHost = {};
+    if (!s_coldExe) {
+        s_coldExe = static_cast<BYTE*>(
+            VirtualAlloc(nullptr, kColdExeBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!s_coldExe) return false;
+        GetTempPathA(sizeof(s_coldBaseDir), s_coldBaseDir);
+        s_coldHost.structSize = sizeof(TsmHost);
+        s_coldHost.apiVersion = TSM_API_VERSION;
+        s_coldHost.exeModule = s_coldExe;
+        s_coldHost.exeBase = s_coldExe;
+        s_coldHost.exeSize = kColdExeBytes;
+        s_coldHost.baseDir = s_coldBaseDir;
+        s_coldHost.vfsRoot = s_coldBaseDir;
+        s_coldHost.log = &NoopDoCargoTestLog;
+        s_coldHost.findIatSlot = &MockDoCargoFindIat;
+        s_coldHost.patchIat = &MockDoCargoPatchIat;
+        s_coldHost.installInlineHook = &MockDoCargoInlineHook;
+        s_coldHost.allocNear = &MockDoCargoAllocNear;
+        s_coldHost.readablePtr = &MockDoCargoReadablePtr;
+        s_coldHost.faultFilter = &MockDoCargoFaultFilter;
+        s_coldHost.consume = &MockDoCargoConsume;
+    }
+    TsmPluginInfo info = {};
+    (void)TsmPluginInit(&s_coldHost, &info);
+    TsmBind(&s_coldHost);
+    Commands_Bind(&s_coldHost);
+    return g_exeBase != nullptr;
+}
+
+void __fastcall MockDoCargoDestroyStub(U64, U64) {}
+
+U64 __fastcall MockDoCargoCopyStub(U64 dst, U64 src)
+{
+    if (dst && src) {
+        for (const Span& s : kScalars) {
+            memcpy(reinterpret_cast<void*>(dst + s.at), reinterpret_cast<const void*>(src + s.at), s.bytes);
+        }
+    }
+    return dst;
+}
+
+void WriteAbsJmp12ForDoTest(BYTE* site, const void* target)
+{
+    site[0] = 0x48u;
+    site[1] = 0xB8u;
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
+    memcpy(site + 2, &addr, sizeof(addr));
+    site[10] = 0xFFu;
+    site[11] = 0xE0u;
+}
+
+void WritePtrVecForDoTest(BYTE* vecHdr, BYTE* const* items, size_t count)
+{
+    const U64 beg = reinterpret_cast<U64>(items);
+    const U64 end = beg + static_cast<U64>(count * sizeof(BYTE*));
+    memcpy(vecHdr + 0, &beg, sizeof(beg));
+    memcpy(vecHdr + 8, &end, sizeof(end));
+    memcpy(vecHdr + 16, &end, sizeof(end));
+}
+
+struct SavedDoTestExePatch {
+    BYTE destroyBytes[32];
+    BYTE copyBytes[16];
+    BYTE refreshBytes[16];
+    BYTE bldVec[24];
+    BYTE winVec[24];
+    BYTE pressByte;
+};
+
+void SaveDoTestExeRegions(const BYTE* exe, SavedDoTestExePatch* out)
+{
+    memcpy(out->destroyBytes, exe + DESTROY_RVA, sizeof(out->destroyBytes));
+    memcpy(out->copyBytes, exe + COPY_RVA, sizeof(out->copyBytes));
+    memcpy(out->refreshBytes, exe + REFRESH_RVA, sizeof(out->refreshBytes));
+    memcpy(out->bldVec, exe + WORLD_RVA + BUILDINGS_OFFSET, sizeof(out->bldVec));
+    memcpy(out->winVec, exe + WINDOWS_RVA, sizeof(out->winVec));
+    out->pressByte = exe[PRESS_RVA];
+}
+
+void RestoreDoTestExeRegions(BYTE* exe, const SavedDoTestExePatch& saved)
+{
+    memcpy(exe + DESTROY_RVA, saved.destroyBytes, sizeof(saved.destroyBytes));
+    memcpy(exe + COPY_RVA, saved.copyBytes, sizeof(saved.copyBytes));
+    memcpy(exe + REFRESH_RVA, saved.refreshBytes, sizeof(saved.refreshBytes));
+    memcpy(exe + WORLD_RVA + BUILDINGS_OFFSET, saved.bldVec, sizeof(saved.bldVec));
+    memcpy(exe + WINDOWS_RVA, saved.winVec, sizeof(saved.winVec));
+    exe[PRESS_RVA] = saved.pressByte;
+}
+
+} // namespace
+
+bool CargoSettings_TestDistributionOfficeDebounceSync(void)
+{
+    if (!g_exeBase && !EnsureColdDoTestHarnessBound()) {
+        return false;
+    }
+    BYTE* mockExe = g_exeBase;
+    if (!mockExe) return false;
+    SavedDoTestExePatch savedPatch = {};
+    SaveDoTestExeRegions(mockExe, &savedPatch);
+
+    const int prevReady = g_ready;
+    const int prevSession = Commands_GetSession();
+
+    bool ok = false;
+    do {
+        // Install routine signatures so Ready() validates, then overwrite with safe x64 stubs.
+        for (const TsmRoutineSig& sig : kRoutines) {
+            const size_t sigLen = sig.size ? sig.size : 16u;
+            memcpy(mockExe + sig.rva, sig.entry, sigLen);
+        }
+        g_ready = -1;
+        if (!Ready()) break;
+        WriteAbsJmp12ForDoTest(mockExe + DESTROY_RVA, reinterpret_cast<const void*>(&MockDoCargoDestroyStub));
+        WriteAbsJmp12ForDoTest(mockExe + COPY_RVA, reinterpret_cast<const void*>(&MockDoCargoCopyStub));
+        FlushInstructionCache(GetCurrentProcess(), mockExe + DESTROY_RVA, 32u);
+        FlushInstructionCache(GetCurrentProcess(), mockExe + COPY_RVA, 16u);
+
+        // Build mock Distribution Office (cat == 0x2B) and a non-DO building (cat == 0x10).
+        std::vector<BYTE> doType(0x400u, 0), otherType(0x400u, 0);
+        *reinterpret_cast<int32_t*>(doType.data() + BLD_TYPE_CATEGORY_OFFSET) = BLD_CAT_DISTRIBUTION_OFFICE;
+        *reinterpret_cast<int32_t*>(otherType.data() + BLD_TYPE_CATEGORY_OFFSET) = 0x10;
+
+        std::vector<BYTE> doBld(BUILDING_STRUCT_BYTES, 0);
+        std::vector<BYTE> targetBld(BUILDING_STRUCT_BYTES, 0);
+        std::vector<BYTE> nonDoBld(BUILDING_STRUCT_BYTES, 0);
+        *reinterpret_cast<int32_t*>(doBld.data()) = 9101;
+        *reinterpret_cast<int32_t*>(targetBld.data()) = 9102;
+        *reinterpret_cast<int32_t*>(nonDoBld.data()) = 9103;
+        *reinterpret_cast<U64*>(doBld.data() + BLD_TYPE_OFFSET) = reinterpret_cast<U64>(doType.data());
+        *reinterpret_cast<U64*>(targetBld.data() + BLD_TYPE_OFFSET) = reinterpret_cast<U64>(otherType.data());
+        *reinterpret_cast<U64*>(nonDoBld.data() + BLD_TYPE_OFFSET) = reinterpret_cast<U64>(otherType.data());
+
+        BYTE* worldBlds[3] = { doBld.data(), targetBld.data(), nonDoBld.data() };
+        WritePtrVecForDoTest(mockExe + WORLD_RVA + BUILDINGS_OFFSET, worldBlds, 3u);
+
+        std::vector<BYTE> doRec(RECORD_BYTES, 0), nonDoRec(RECORD_BYTES, 0);
+        std::vector<BYTE> doLink(0x18u, 0), nonDoLink(0x18u, 0);
+        doLink[0] = 1u;
+        *reinterpret_cast<U64*>(doLink.data() + LINK_TARGET_BLD) = reinterpret_cast<U64>(targetBld.data());
+        *reinterpret_cast<U64*>(doLink.data() + LINK_RECORD) = reinterpret_cast<U64>(doRec.data());
+        nonDoLink[0] = 1u;
+        *reinterpret_cast<U64*>(nonDoLink.data() + LINK_TARGET_BLD) = reinterpret_cast<U64>(targetBld.data());
+        *reinterpret_cast<U64*>(nonDoLink.data() + LINK_RECORD) = reinterpret_cast<U64>(nonDoRec.data());
+
+        BYTE* doLinks[1] = { doLink.data() };
+        BYTE* nonDoLinks[1] = { nonDoLink.data() };
+        WritePtrVecForDoTest(doBld.data() + LINKS_LIST, doLinks, 1u);
+        WritePtrVecForDoTest(nonDoBld.data() + LINKS_LIST, nonDoLinks, 1u);
+
+        // Open inspector windows pointing at doBld & nonDoBld with a mouse click active.
+        std::vector<BYTE> winDo(0x600u, 0), winNonDo(0x600u, 0);
+        *reinterpret_cast<U64*>(winDo.data() + WINDOW_OBJECT) = reinterpret_cast<U64>(doBld.data());
+        *reinterpret_cast<uint32_t*>(winDo.data() + WINDOW_KIND) = 0u;
+        *reinterpret_cast<U64*>(winNonDo.data() + WINDOW_OBJECT) = reinterpret_cast<U64>(nonDoBld.data());
+        *reinterpret_cast<uint32_t*>(winNonDo.data() + WINDOW_KIND) = 0u;
+        BYTE* openWins[2] = { winDo.data(), winNonDo.data() };
+        WritePtrVecForDoTest(mockExe + WINDOWS_RVA, openWins, 2u);
+        mockExe[PRESS_RVA] = 1u;
+
+        // Initial DO pre-click state: rebuildFlag=0, debounceTimer=0.75f.
+        doBld[BLD_DO_REBUILD_FLAG_OFFSET] = 0u;
+        *reinterpret_cast<float*>(doBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) = 0.75f;
+        nonDoBld[BLD_DO_REBUILD_FLAG_OFFSET] = 0u;
+        *reinterpret_cast<float*>(nonDoBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) = 9.5f;
+
+        if (prevSession != COMMANDS_OFF) {
+            Commands_SetSession(COMMANDS_OFF);
+        }
+        Commands_ProbeRun(0, true);
+
+        CargoSettings_Before(false);
+
+        // Simulate native DO UI click handler (0x2CEAD0..0x2D53F0): mutates half, tail190, +0xD50=1, +0xFC0=3.0f.
+        doRec[0] = 1u;
+        const float newPct = 0.60f;
+        memcpy(doRec.data() + 4u, &newPct, sizeof(newPct));
+        *reinterpret_cast<float*>(doRec.data() + RECORD_TAIL_190) = 0.50f;
+        doBld[BLD_DO_REBUILD_FLAG_OFFSET] = 1u;
+        *reinterpret_cast<float*>(doBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) = 3.0f;
+
+        CargoSettings_After(false);
+
+        // Local Take() MUST revert half, tail190, +0xD50 (0), and +0xFC0 (0.75f) before lockstep boundary!
+        const float revertedTimer = *reinterpret_cast<const float*>(doBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET);
+        if (doRec[0] != 0u ||
+            doBld[BLD_DO_REBUILD_FLAG_OFFSET] != 0u ||
+            fabsf(revertedTimer - 0.75f) > 1e-5f) {
+            break;
+        }
+
+        // At lockstep tick boundary, Host executes and records command.
+        Commands_Boundary(10ULL);
+        const float appliedHostTimer = *reinterpret_cast<const float*>(doBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET);
+        if (doRec[0] != 1u ||
+            doBld[BLD_DO_REBUILD_FLAG_OFFSET] != 1u ||
+            fabsf(appliedHostTimer - 3.0f) > 1e-5f) {
+            break;
+        }
+
+        // Verify non-DO building (+0xFC0 polymorphic tourist timer = 9.5f) is NOT clobbered on KIND_LINK edit.
+        CargoSettings_Before(false);
+        nonDoRec[0] = 1u;
+        nonDoBld[BLD_DO_REBUILD_FLAG_OFFSET] = 1u;
+        CargoSettings_After(false);
+        if (nonDoBld[BLD_DO_REBUILD_FLAG_OFFSET] != 0u ||
+            fabsf(*reinterpret_cast<const float*>(nonDoBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) - 9.5f) > 1e-5f) {
+            break;
+        }
+        Commands_Boundary(11ULL);
+        if (nonDoBld[BLD_DO_REBUILD_FLAG_OFFSET] != 1u ||
+            fabsf(*reinterpret_cast<const float*>(nonDoBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) - 9.5f) > 1e-5f) {
+            break;
+        }
+
+        // Switch to replay (simulating remote Client starting from clean +0xD50=0, +0xFC0=0.0f).
+        doRec[0] = 0u;
+        nonDoRec[0] = 0u;
+        doBld[BLD_DO_REBUILD_FLAG_OFFSET] = 0u;
+        *reinterpret_cast<float*>(doBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) = 0.0f;
+        nonDoBld[BLD_DO_REBUILD_FLAG_OFFSET] = 0u;
+        *reinterpret_cast<float*>(nonDoBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) = 9.5f;
+
+        Commands_ProbeRun(1, true);
+        Commands_Boundary(10ULL);
+        const float appliedClientTimer = *reinterpret_cast<const float*>(doBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET);
+        if (doRec[0] != 1u ||
+            doBld[BLD_DO_REBUILD_FLAG_OFFSET] != 1u ||
+            fabsf(appliedClientTimer - 3.0f) > 1e-5f) {
+            break;
+        }
+        Commands_Boundary(11ULL);
+        if (nonDoRec[0] != 1u ||
+            nonDoBld[BLD_DO_REBUILD_FLAG_OFFSET] != 1u ||
+            fabsf(*reinterpret_cast<const float*>(nonDoBld.data() + BLD_DO_DEBOUNCE_TIMER_OFFSET) - 9.5f) > 1e-5f) {
+            break;
+        }
+
+        size_t recorded = 0, replayed = 0;
+        Commands_ProbeEnd(&recorded, &replayed);
+        if (recorded != 2u || replayed != 2u) {
+            break;
+        }
+        ok = true;
+    } while (false);
+
+    if (!ok) {
+        size_t dummyRec = 0, dummyRep = 0;
+        Commands_ProbeEnd(&dummyRec, &dummyRep);
+    }
+    if (prevSession != COMMANDS_OFF) {
+        Commands_SetSession(prevSession);
+    }
+    g_watched.clear();
+    g_taken = false;
+    g_ready = prevReady;
+    RestoreDoTestExeRegions(mockExe, savedPatch);
+    return ok;
 }

@@ -164,3 +164,7 @@ void SteamP2P_InvokeLegacyConnectFailForTest(uint64_t remoteSteamId, uint8_t err
                                              unsigned long* outCooldownMs);
 void SteamP2P_SimulatePostSteamApiShutdownForTest(bool shutDown);
 bool SteamP2P_IsInterfaceVtableMappedForTest(const void* iface);
+
+// Stage 2 TDD helper verifying Goldberg/emulator (steam_api64 without steamclient64)
+// idempotency, main-thread callback/RichPresence guards, and clean UnregisterCallback teardown.
+bool SteamP2P_TestEmulatorNoSteamClientIdempotency();

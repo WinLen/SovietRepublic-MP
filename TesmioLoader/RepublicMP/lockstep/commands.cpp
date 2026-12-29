@@ -29,6 +29,7 @@
 #include "../session/coop_plugin_sync.h"
 #include "../session/two_states.h"
 #include "../ui/lang.h"
+#include "../ui/sync_block.h"
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
@@ -124,6 +125,11 @@ static void Unlock()
     LeaveCriticalSection(&g_commandsLock);
 }
 
+static bool IsSessionSyncBlocked()
+{
+    return g_session != COMMANDS_OFF && SyncBlock_IsActive();
+}
+
 bool Commands_Capturing()
 {
     return g_capturing;
@@ -136,7 +142,7 @@ bool Commands_IsApplying()
 
 bool Commands_TakeLocal()
 {
-    return g_capturing && g_applying == 0 && !Determinism_InStepFrame();
+    return g_capturing && !IsSessionSyncBlocked() && g_applying == 0 && !Determinism_InStepFrame();
 }
 
 unsigned long long Commands_ApplyEpoch()
@@ -146,7 +152,7 @@ unsigned long long Commands_ApplyEpoch()
 
 bool Commands_TakeUi()
 {
-    return g_capturing && !(g_applying != 0 && GetCurrentThreadId() == g_applyThread);
+    return g_capturing && !IsSessionSyncBlocked() && !(g_applying != 0 && GetCurrentThreadId() == g_applyThread);
 }
 
 static const char* const kCmdKindNames[] = {
@@ -230,7 +236,7 @@ static bool IsCommandRemoteForLocalPlayer(const Command& c)
 
 void Commands_Submit(int kind, const void* data, size_t size)
 {
-    if (!g_capturing) return;
+    if (!g_capturing || IsSessionSyncBlocked()) return;
     Command c;
     c.kind = kind;
     const int localPid = EffectiveLocalPlayerId();
@@ -538,7 +544,7 @@ bool Commands_Due(unsigned long long completed)
     bool any = false;
     if ((g_session == COMMANDS_PLAYER || g_replaying) && g_replayAt < g_record.size() && g_record[g_replayAt].afterTick <= completed)
         any = true;
-    else if (!g_replaying && !g_outbox.empty())
+    else if (!g_replaying && !g_outbox.empty() && !(g_session == COMMANDS_HOST && SyncBlock_IsActive()))
         any = true;
     Unlock();
     return any;
@@ -587,6 +593,9 @@ void Commands_Boundary(unsigned long long completed)
                      c.seq, c.afterTick, completed);
             Apply(c);
         }
+        return;
+    }
+    if (g_session == COMMANDS_HOST && SyncBlock_IsActive()) {
         return;
     }
     std::vector<Command> due;
@@ -1245,7 +1254,7 @@ int Commands_GetSession()
 
 void Commands_SubmitRemote(int rawKind, int fromPlayerId, const void* data, size_t size)
 {
-    if (g_session != COMMANDS_HOST) return;
+    if (g_session != COMMANDS_HOST || SyncBlock_IsActive()) return;
     const int cleanKind = rawKind & 0xFFFF;
     const int clampedPlayerId = (fromPlayerId >= 2 && fromPlayerId <= LOCKSTEP_MAX_PLAYERS) ? fromPlayerId : 2;
     const uint8_t stateOwner = (TwoStates_IsActive() && clampedPlayerId >= 2) ? 2u : 1u;

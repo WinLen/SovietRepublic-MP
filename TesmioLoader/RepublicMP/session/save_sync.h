@@ -456,6 +456,10 @@ bool SaveSync_HostUpgradeControlSocketToLockstepForTest(uintptr_t controlSock, D
 bool SaveSync_ClientUpgradeControlSocketToLockstepForTest(uintptr_t controlSock, DWORD readyTimeoutMs,
                                                           bool* outHostRequestedFallback = nullptr);
 
+// Stage 2 TDD helper verifying multi-peer HostStagingBatch coordinated Step 7 upgrade barrier,
+// 2000ms MSG_STEP heartbeats, SyncBlock command guard, and idempotent slow-peer failure handling.
+bool SaveSync_TestMultiPeerBatchBarrier();
+
 // True when running in dual-window automation (REPUBLICMP_ROLE, CLI flags, or test-host/test-client).
 bool SaveSync_IsDualTestbed();
 inline bool IsDualTestbed() { return SaveSync_IsDualTestbed(); }

@@ -11,6 +11,7 @@
 #include <string.h>
 
 typedef void*   (__fastcall* QuadtreeGetNodeFn)(void* qt, int idx);
+typedef void*   (__fastcall* CreateDeviceFn)(void* self, int deviceType);
 typedef HRESULT (__fastcall* WaveReadMmioFn)(BYTE* waveFile);
 typedef void*   (__fastcall* C3dAllocFn)(size_t bytes);
 typedef void    (__fastcall* RenderBmfVertexBufferFn)(BYTE* mgr, BYTE* font);
@@ -42,6 +43,7 @@ typedef HRESULT (__fastcall* XAudio2FlushFn)(void* voice);
 
 static const BYTE*             g_c3dBase             = nullptr;
 static QuadtreeGetNodeFn       o_quadtreeGetNode     = nullptr;
+static CreateDeviceFn          o_createDevice        = nullptr;
 static WaveReadMmioFn          o_waveReadMMIO        = nullptr;
 static C3dAllocFn              g_c3dOperatorNew      = nullptr;
 static RenderBmfVertexBufferFn o_renderBmfVertexBuf  = nullptr;
@@ -60,6 +62,8 @@ static volatile LONG g_soundSkipLogs         = 0;
 static volatile LONG g_soundSkipCount        = 0;
 static volatile LONG g_quadtreeFallbackLogs  = 0;
 static volatile LONG g_quadtreeFallbackCount = 0;
+static volatile LONG g_createDeviceForcedLogs      = 0;
+static volatile LONG g_createDeviceForcedDx11Count = 0;
 
 static constexpr LONG kMaxC3dGuardDiagLogs = 16;
 
@@ -1078,6 +1082,27 @@ static void* __fastcall HookedQuadtreeGetNode(void* qt, int idx)
     return GuardQuadtreeGetNode(qt, idx, o_quadtreeGetNode, true);
 }
 
+static void* GuardCreateDevice(void* self, int deviceType, CreateDeviceFn targetFn)
+{
+    int effectiveType = deviceType;
+    if (effectiveType != 2) {
+        InterlockedIncrement(&g_createDeviceForcedDx11Count);
+        if (H && H->log) {
+            Logf("republicmp  [C3D_GUARD] Forcing DX11 deviceType=2 (config requested %d)", deviceType);
+        }
+        if (InterlockedIncrement(&g_createDeviceForcedLogs) <= kMaxC3dGuardDiagLogs) {
+            DiagLog_Printf("C3D_DEV", "[C3D_GUARD] Forcing DX11 deviceType=2 (config requested %d)", deviceType);
+        }
+        effectiveType = 2;
+    }
+    return targetFn ? targetFn(self, effectiveType) : nullptr;
+}
+
+static void* __fastcall HookedCreateDevice(void* self, int deviceType)
+{
+    return GuardCreateDevice(self, deviceType, o_createDevice);
+}
+
 static bool __fastcall HookedSound3dIsPlaying(BYTE* sound)
 {
     return GuardSoundIsPlaying(sound, C3D_SOUND3D_INIT_FLAG_OFF, "C3D_SOUND3D::IsPlaying", nullptr);
@@ -1279,21 +1304,32 @@ bool C3dGuards_Install(void)
         static_cast<int>(okS2dSetFreq));
 
     bool okQuadtree = false;
+    bool okCreateDevice = false;
     if (g_exe) {
         okQuadtree = PatchIat(g_exe, "C3DDLL64.dll",
                               "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z",
                               reinterpret_cast<void*>(&HookedQuadtreeGetNode),
                               reinterpret_cast<void**>(&o_quadtreeGetNode),
                               "c3d C3D_QUADTREE::GetNode");
+        okCreateDevice = PatchIat(g_exe, "C3DDLL64.dll",
+                                  "?CreateDevice@C3D_MIDDLEPOINT@@QEAAPEAVC3DAPI_DEVICE@@W4_C3DAPI_DEVICE_TYPE@@@Z",
+                                  reinterpret_cast<void*>(&HookedCreateDevice),
+                                  reinterpret_cast<void**>(&o_createDevice),
+                                  "c3d C3D_MIDDLEPOINT::CreateDevice");
     }
     DiagLog_Printf("C3D_QUAD", "Quadtree GetNode IAT guard (0x%X): ok=%d orig=%p",
                    static_cast<unsigned>(IMPORT_QUADTREE_GET_NODE_RVA),
                    static_cast<int>(okQuadtree),
                    reinterpret_cast<void*>(o_quadtreeGetNode));
+    DiagLog_Printf("C3D_DEV", "CreateDevice IAT guard (0x%X): ok=%d orig=%p",
+                   static_cast<unsigned>(IMPORT_C3D_CREATE_DEVICE_RVA),
+                   static_cast<int>(okCreateDevice),
+                   reinterpret_cast<void*>(o_createDevice));
 
-    Logf("republicmp  C3D_GUARDS: WaveFile::ReadMMIO=%d RenderBMF_VertexBuffer=%d Sound3D=%d Sound2D=%d (C3DDLL64=%p)",
+    Logf("republicmp  C3D_GUARDS: WaveFile::ReadMMIO=%d RenderBMF_VertexBuffer=%d Sound3D=%d Sound2D=%d CreateDevice=%d (C3DDLL64=%p)",
          static_cast<int>(okWave), static_cast<int>(okBmf),
-         static_cast<int>(okSound3d), static_cast<int>(okSound2d), c3dBase);
+         static_cast<int>(okSound3d), static_cast<int>(okSound2d),
+         static_cast<int>(okCreateDevice), c3dBase);
     return static_cast<bool>(
         static_cast<int>(okWave) & static_cast<int>(okBmf) &
         static_cast<int>(okSound3d) & static_cast<int>(okSound2d));
@@ -1432,6 +1468,20 @@ unsigned long C3dGuards_GetQuadtreeFallbackCountForTest(void)
     return static_cast<unsigned long>(InterlockedCompareExchange(&g_quadtreeFallbackCount, 0, 0));
 }
 
+void* C3dGuards_InvokeCreateDeviceForTest(
+    void* self,
+    int deviceType,
+    void* (*origFn)(void*, int))
+{
+    const CreateDeviceFn target = (origFn != nullptr) ? origFn : o_createDevice;
+    return GuardCreateDevice(self, deviceType, target);
+}
+
+uint32_t C3dGuards_GetCreateDeviceForcedDx11CountForTest(void)
+{
+    return static_cast<uint32_t>(InterlockedCompareExchange(&g_createDeviceForcedDx11Count, 0, 0));
+}
+
 void C3dGuards_ResetCountersForTest(void)
 {
     InterlockedExchange(&g_waveClampLogs, 0);
@@ -1442,4 +1492,6 @@ void C3dGuards_ResetCountersForTest(void)
     InterlockedExchange(&g_soundSkipCount, 0);
     InterlockedExchange(&g_quadtreeFallbackLogs, 0);
     InterlockedExchange(&g_quadtreeFallbackCount, 0);
+    InterlockedExchange(&g_createDeviceForcedLogs, 0);
+    InterlockedExchange(&g_createDeviceForcedDx11Count, 0);
 }

@@ -1977,7 +1977,22 @@ static_assert(WORLD_BLD_COUNT_LIMIT_VEC_PTR_OFFSET == 0x0080u &&
 #define VEH_IS_RAIL_FLAG_OFFSET              0x067Du   // uint8_t road-mode override at 0x69F8B4..0x69FA79: non-zero dispatches to road (0x6CCDC0); 0 with cat in {3,4,5} dispatches to rail spline (0x6DAFC0)
 #endif
 #ifndef VEH_RAIL_CUR_SEG_OFFSET
-#define VEH_RAIL_CUR_SEG_OFFSET              0x0798u   // void* active rail segment pointer (0x6DF92E..0x6DFCDC / 0x6DAFC0)
+#define VEH_RAIL_CUR_SEG_OFFSET              0x0798u   // void* polymorphic active ROAD_SEG* / RAIL_SEG* on VEHICLE (NOT rail-only: road 0x6CCDC0 & rail 0x6DAFC0 / 0x6DF92E..0x6DFCDC)
+#endif
+#ifndef VEH_ACTIVE_NET_SEG_OFFSET
+#define VEH_ACTIVE_NET_SEG_OFFSET            0x0798u   // void* polymorphic active ROAD_SEG* / RAIL_SEG* on VEHICLE (alias of VEH_RAIL_CUR_SEG_OFFSET; NOT rail-only)
+#endif
+#ifndef VEH_ROAD_SEG_ACCUM_OFFSET
+#define VEH_ROAD_SEG_ACCUM_OFFSET            0x0D54u   // float active road segment progress accumulator on VEHICLE
+#endif
+#ifndef VEH_ROAD_OCC_SEGS_BEGIN_OFF
+#define VEH_ROAD_OCC_SEGS_BEGIN_OFF          0x0D80u   // std::vector<ROAD_SEG*> occupied road segments begin on VEHICLE
+#endif
+#ifndef VEH_ROAD_OCC_SEGS_END_OFF
+#define VEH_ROAD_OCC_SEGS_END_OFF            0x0D88u   // std::vector<ROAD_SEG*> occupied road segments end on VEHICLE
+#endif
+#ifndef ROAD_SEG_CACHED_VEH_PTR_OFF
+#define ROAD_SEG_CACHED_VEH_PTR_OFF          0x0100u   // VEHICLE* cached occupant pointer on ROAD_SEG
 #endif
 #ifndef VEH_ORDERS_BEGIN_OFFSET
 #define VEH_ORDERS_BEGIN_OFFSET              0x0680u   // std::vector<BUILDING*> begin on VEHICLE (8 bytes/ptr; alias of VEH_STOP_BLD_PTR_VEC_OFF)
@@ -2395,6 +2410,15 @@ static_assert(FN_FIRE_DISPATCH_RVA == 0x273440u &&
 #endif
 #ifndef BLD_DO_CONNECTIONS_END_OFF
 #define BLD_DO_CONNECTIONS_END_OFF              0x0D40u   // std::vector<DOEntry*> end on DO BUILDING*
+#endif
+#ifndef BLD_CAT_DISTRIBUTION_OFFICE
+#define BLD_CAT_DISTRIBUTION_OFFICE             0x2B      // int32_t Distribution Office ($TYPE_DISTRIBUTION_OFFICE) on BUILDING::TYPE+0x368
+#endif
+#ifndef BLD_DO_REBUILD_FLAG_OFFSET
+#define BLD_DO_REBUILD_FLAG_OFFSET              0x0D50u   // uint8_t task-rebuild dirty flag set to 1 on DO BUILDING* (0x1E0DDC)
+#endif
+#ifndef BLD_DO_DEBOUNCE_TIMER_OFFSET
+#define BLD_DO_DEBOUNCE_TIMER_OFFSET            0x0FC0u   // float 3.0f UI debounce timer gating DO task rebuild & truck dispatch (0x1E0DDC/0x1E0F44)
 #endif
 #ifndef BLD_DO_HAS_CONN_FLAG_OFF
 #define BLD_DO_HAS_CONN_FLAG_OFF                0x0D50u   // byte flag set to 1 on DO BUILDING*
@@ -4499,6 +4523,43 @@ static_assert(BLD_TYPE_CATEGORY_OFFSET == 0x0368u &&
               BLD_RENDER_VISIBLE_OFFSET == 0x115Au &&
               BLD_RENDER_DISTANCE_OFFSET == 0x115Cu,
               "Farm field ($TYPE_FIELD) category/progress offsets and building visibility offsets must match SOVIET64.exe v1.2.0.9");
+
+// ===========================================================================
+// v1.8.40 Stage 2 single-source constants (SOVIET64.exe v1.2.0.9, PE 0x6B05A574)
+//   IAT 0x8B1EC8: ?CreateDevice@C3D_MIDDLEPOINT@@QEAAPEAVC3DAPI_DEVICE@@W4_C3DAPI_DEVICE_TYPE@@@Z
+// ===========================================================================
+#ifndef IMPORT_C3D_CREATE_DEVICE_RVA
+#define IMPORT_C3D_CREATE_DEVICE_RVA        0x8B1EC8u // IAT slot for C3D_MIDDLEPOINT::CreateDevice(_C3DAPI_DEVICE_TYPE) -> C3DAPI_DEVICE* (0x11BC10/0x11BC3F)
+#endif
+#ifndef ACTIVE_C3D_CAMERA_PTR_RVA
+#define ACTIVE_C3D_CAMERA_PTR_RVA           0xA34DD0u // C3D_CAMERA* active 3D camera pointer in SOVIET64.exe .data
+#endif
+#ifndef C3D_CAMERA_POS_OFFSET
+#define C3D_CAMERA_POS_OFFSET               0x0080u   // float[3] world-space camera position on C3D_CAMERA*
+#endif
+#ifndef NET_MGR_PREVIEW_ACCUM_OFFSET
+#define NET_MGR_PREVIEW_ACCUM_OFFSET        0x0324u   // float preview accumulator on road/rail network manager
+#endif
+#ifndef NET_MGR_PREVIEW_VALID_OFFSET
+#define NET_MGR_PREVIEW_VALID_OFFSET        0x0530u   // uint8_t preview valid flag on road/rail network manager
+#endif
+
+static_assert(IMPORT_C3D_CREATE_DEVICE_RVA == 0x8B1EC8u &&
+              BLD_CAT_DISTRIBUTION_OFFICE == 0x2B &&
+              BLD_DO_REBUILD_FLAG_OFFSET == 0x0D50u &&
+              BLD_DO_DEBOUNCE_TIMER_OFFSET == 0x0FC0u &&
+              VEH_ACTIVE_NET_SEG_OFFSET == 0x0798u &&
+              VEH_ACTIVE_NET_SEG_OFFSET == VEH_RAIL_CUR_SEG_OFFSET &&
+              VEH_ROAD_SEG_ACCUM_OFFSET == 0x0D54u &&
+              VEH_ROAD_OCC_SEGS_BEGIN_OFF == 0x0D80u &&
+              VEH_ROAD_OCC_SEGS_END_OFF == 0x0D88u &&
+              VEH_ROAD_OCC_SEGS_END_OFF == VEH_ROAD_OCC_SEGS_BEGIN_OFF + 8u &&
+              ROAD_SEG_CACHED_VEH_PTR_OFF == 0x0100u &&
+              ACTIVE_C3D_CAMERA_PTR_RVA == 0xA34DD0u &&
+              C3D_CAMERA_POS_OFFSET == 0x0080u &&
+              NET_MGR_PREVIEW_ACCUM_OFFSET == 0x0324u &&
+              NET_MGR_PREVIEW_VALID_OFFSET == 0x0530u,
+              "v1.8.40 Stage 2 single-source RVA/offset constants must match SOVIET64.exe v1.2.0.9");
 
 
 
