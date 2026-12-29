@@ -290,11 +290,15 @@ struct SmokeFarmFieldsState {
     unsigned long long cliSmallPtr;
     unsigned long long vehPtr;
     int vehId;
+    int stopOwner;
+    unsigned long long stopFieldPtr;
     unsigned stopsBefore;
     bool stopSubmitted;
     bool stopVerified;
     unsigned long long slotBldPtr;
     unsigned long long slotOrigSrc;
+    int slotOwner;
+    unsigned long long slotFieldPtr;
     bool slotSubmitted;
     bool slotVerified;
     bool cleanupSubmitted;
@@ -6665,7 +6669,7 @@ static bool FindSmokeRoadVehicleForFieldStop(int owner, unsigned long long* outV
     const auto* arr = reinterpret_cast<const unsigned char* const*>(beg);
     const bool twoStates = TwoStates_IsActive();
     unsigned long long bestPtr = 0ULL;
-    int bestId = 0, bestClass = -1;
+    int bestId = 0, bestScore = -1;
     unsigned bestStops = 0u;
     for (size_t i = 0; i < count; ++i) {
         const unsigned char* v = nullptr;
@@ -6674,7 +6678,7 @@ static bool FindSmokeRoadVehicleForFieldStop(int owner, unsigned long long* outV
         int32_t vcat = -1;
         if (!SafeReadPod(v + VEH_TYPE_PTR_OFFSET, &vtype) || !vtype ||
             !IsPointerLikeX64(reinterpret_cast<uintptr_t>(vtype)) ||
-            !SafeReadPod(vtype + VEH_TYPE_CATEGORY_OFFSET, &vcat) || vcat != 1) {
+            !SafeReadPod(vtype + VEH_TYPE_CATEGORY_OFFSET, &vcat) || (vcat != 1 && vcat != 2)) {
             continue;
         }
         int vid = 0;
@@ -6685,12 +6689,13 @@ static bool FindSmokeRoadVehicleForFieldStop(int owner, unsigned long long* outV
         if (parkClass <= 0) continue;
         unsigned stops = 0u;
         if (!SmokeProbe_ReadVehicleStopCount(vp, &stops)) continue;
-        if (parkClass > bestClass) {
-            bestClass = parkClass;
+        const int score = parkClass * 2 + ((vcat == 1) ? 1 : 0);
+        if (score > bestScore) {
+            bestScore = score;
             bestPtr = vp;
             bestId = vid;
             bestStops = stops;
-            if (bestClass == 2) break;
+            if (bestScore >= 5) break;
         }
     }
     if (!bestPtr) return false;
@@ -6760,23 +6765,26 @@ static bool FindOwnedFarmWithSourceSlots(int owner, unsigned long long* outFarmP
 
 static void SubmitFarmFieldsCleanup(bool isHost, bool isPrimaryClient)
 {
+    const bool isSlotSubmitter = (s_farm.slotOwner == 2) ? isPrimaryClient : isHost;
+    const bool isStopSubmitter = (s_farm.stopOwner == 2) ? isPrimaryClient : isHost;
+
+    if (isSlotSubmitter && s_farm.slotSubmitted && s_farm.slotBldPtr != 0ULL) {
+        (void)SourceSlots_SubmitSmokeRestoreFirstSlot(s_farm.slotBldPtr, s_farm.slotOrigSrc);
+    }
+    unsigned stopIdx = 0u;
+    if (isStopSubmitter && s_farm.stopSubmitted && s_farm.vehPtr != 0ULL && s_farm.stopFieldPtr != 0ULL &&
+        VerifyVehicleStopPointsToField(s_farm.vehPtr, s_farm.stopFieldPtr, &stopIdx)) {
+        const unsigned long long delArgs[7] = {
+            s_farm.vehPtr, static_cast<unsigned long long>(stopIdx), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL
+        };
+        unsigned char msgBuf[256] = {};
+        size_t msgSize = 0;
+        if (GameCalls_CaptureMsgForTest(0x818D5Du, delArgs, msgBuf, sizeof(msgBuf), &msgSize) &&
+            msgSize > 0 && msgSize <= sizeof(msgBuf)) {
+            Commands_Submit(LS_CMD_GAME_CALL, msgBuf, msgSize);
+        }
+    }
     if (isHost) {
-        if (s_farm.slotSubmitted && s_farm.slotBldPtr != 0ULL) {
-            (void)SourceSlots_SubmitSmokeRestoreFirstSlot(s_farm.slotBldPtr, s_farm.slotOrigSrc);
-        }
-        unsigned stopIdx = 0u;
-        if (s_farm.stopSubmitted && s_farm.vehPtr != 0ULL &&
-            VerifyVehicleStopPointsToField(s_farm.vehPtr, s_farm.hostSmallPtr, &stopIdx)) {
-            const unsigned long long delArgs[7] = {
-                s_farm.vehPtr, static_cast<unsigned long long>(stopIdx), 0ULL, 0ULL, 0ULL, 0ULL, 0ULL
-            };
-            unsigned char msgBuf[256] = {};
-            size_t msgSize = 0;
-            if (GameCalls_CaptureMsgForTest(0x818D5Du, delArgs, msgBuf, sizeof(msgBuf), &msgSize) &&
-                msgSize > 0 && msgSize <= sizeof(msgBuf)) {
-                Commands_Submit(LS_CMD_GAME_CALL, msgBuf, msgSize);
-            }
-        }
         if (s_farm.gotHostBig) SubmitDemolishBuilding(s_farm.hostBigOut, BLD_CAT_FARM_FIELD, true);
         if (s_farm.gotHostSmall) SubmitDemolishBuilding(s_farm.hostSmallOut, BLD_CAT_FARM_FIELD, true);
         const float portMid[3] = {
@@ -6914,18 +6922,42 @@ static void FarmFieldsPhase3VerifyAndAssign(const SmokeWorldScenarios* s, bool i
                                 hostBlockedOnEast && cliBlockedOnWest;
     }
 
-    const bool haveVeh = FindSmokeRoadVehicleForFieldStop(1, &s_farm.vehPtr, &s_farm.vehId, &s_farm.stopsBefore);
-    const bool haveFarmSlot = FindOwnedFarmWithSourceSlots(1, &s_farm.slotBldPtr, &s_farm.slotOrigSrc);
-    if (isHost) {
-        if (haveVeh && s_farm.hostSmallPtr != 0ULL) {
-            s_farm.stopSubmitted = RouteTools_SubmitSmokeAddVehicleStop(s_farm.vehPtr, s_farm.hostSmallPtr, -1);
+    s_farm.stopOwner = 1;
+    s_farm.stopFieldPtr = s_farm.hostSmallPtr;
+    bool haveVeh = FindSmokeRoadVehicleForFieldStop(1, &s_farm.vehPtr, &s_farm.vehId, &s_farm.stopsBefore);
+    if (!haveVeh && twoStates && s_farm.cliSmallPtr != 0ULL) {
+        haveVeh = FindSmokeRoadVehicleForFieldStop(2, &s_farm.vehPtr, &s_farm.vehId, &s_farm.stopsBefore);
+        if (haveVeh) {
+            s_farm.stopOwner = 2;
+            s_farm.stopFieldPtr = s_farm.cliSmallPtr;
         }
-        if (haveFarmSlot && s_farm.hostSmallPtr != 0ULL) {
-            s_farm.slotSubmitted = SourceSlots_SubmitSmokeRestoreFirstSlot(s_farm.slotBldPtr, s_farm.hostSmallPtr);
+    }
+    s_farm.slotOwner = 1;
+    s_farm.slotFieldPtr = s_farm.hostSmallPtr;
+    bool haveFarmSlot = FindOwnedFarmWithSourceSlots(1, &s_farm.slotBldPtr, &s_farm.slotOrigSrc);
+    if (!haveFarmSlot && twoStates && s_farm.cliSmallPtr != 0ULL) {
+        haveFarmSlot = FindOwnedFarmWithSourceSlots(2, &s_farm.slotBldPtr, &s_farm.slotOrigSrc);
+        if (haveFarmSlot) {
+            s_farm.slotOwner = 2;
+            s_farm.slotFieldPtr = s_farm.cliSmallPtr;
+        }
+    }
+
+    const bool isStopSubmitter = (s_farm.stopOwner == 2) ? isPrimaryClient : isHost;
+    const bool isSlotSubmitter = (s_farm.slotOwner == 2) ? isPrimaryClient : isHost;
+    if (isStopSubmitter) {
+        if (haveVeh && s_farm.stopFieldPtr != 0ULL) {
+            s_farm.stopSubmitted = RouteTools_SubmitSmokeAddVehicleStop(s_farm.vehPtr, s_farm.stopFieldPtr, -1);
         }
     } else {
-        s_farm.stopSubmitted = haveVeh && (s_farm.hostSmallPtr != 0ULL);
-        s_farm.slotSubmitted = haveFarmSlot && (s_farm.hostSmallPtr != 0ULL);
+        s_farm.stopSubmitted = haveVeh && (s_farm.stopFieldPtr != 0ULL);
+    }
+    if (isSlotSubmitter) {
+        if (haveFarmSlot && s_farm.slotFieldPtr != 0ULL) {
+            s_farm.slotSubmitted = SourceSlots_SubmitSmokeRestoreFirstSlot(s_farm.slotBldPtr, s_farm.slotFieldPtr);
+        }
+    } else {
+        s_farm.slotSubmitted = haveFarmSlot && (s_farm.slotFieldPtr != 0ULL);
     }
     s_farm.waitTick = tick + 10ULL;
     s_farm.phase = 4;
@@ -6935,16 +6967,16 @@ static void FarmFieldsPhase4VerifyAndCleanup(bool isHost, bool isPrimaryClient, 
 {
     if (s_farm.cleanupSubmitted) return;
     bool stopReady = !s_farm.stopSubmitted;
-    if (s_farm.stopSubmitted && s_farm.vehPtr != 0ULL) {
+    if (s_farm.stopSubmitted && s_farm.vehPtr != 0ULL && s_farm.stopFieldPtr != 0ULL) {
         unsigned curStops = 0u;
         stopReady = SmokeProbe_ReadVehicleStopCount(s_farm.vehPtr, &curStops) &&
                     curStops > s_farm.stopsBefore &&
-                    VerifyVehicleStopPointsToField(s_farm.vehPtr, s_farm.hostSmallPtr, nullptr);
+                    VerifyVehicleStopPointsToField(s_farm.vehPtr, s_farm.stopFieldPtr, nullptr);
     }
     bool slotReady = !s_farm.slotSubmitted;
-    if (s_farm.slotSubmitted && s_farm.slotBldPtr != 0ULL) {
+    if (s_farm.slotSubmitted && s_farm.slotBldPtr != 0ULL && s_farm.slotFieldPtr != 0ULL) {
         unsigned long long curSrc = 0ULL;
-        slotReady = SourceSlots_ReadFirstSlot(s_farm.slotBldPtr, &curSrc) && (curSrc == s_farm.hostSmallPtr);
+        slotReady = SourceSlots_ReadFirstSlot(s_farm.slotBldPtr, &curSrc) && (curSrc == s_farm.slotFieldPtr);
     }
     if ((!stopReady || !slotReady) && tick < s_farm.waitTick) return;
     s_farm.stopVerified = stopReady;

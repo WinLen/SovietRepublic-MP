@@ -6359,6 +6359,19 @@ static void InitV1839MockStructure(std::vector<BYTE>& bld, std::vector<BYTE>& bl
     bld[BLD_IS_DEMOLITION_SITE_OFFSET] = 0u;
 }
 
+static int g_v1839A10MaskCalls = 0;
+static __int64 g_v1839A10MaskLastA10 = -1;
+
+static bool MockV1839_A10MaskQueryOrig(__int64, __int64, float, float,
+                                       __int64, __int64, __int64, __int64, __int64, __int64 a10,
+                                       __int64, __int64, __int64, __int64, __int64, __int64,
+                                       __int64, __int64, __int64, __int64)
+{
+    ++g_v1839A10MaskCalls;
+    g_v1839A10MaskLastA10 = a10;
+    return false;
+}
+
 static size_t CountPtrOccurrences(uintptr_t beg, uintptr_t end, const BYTE* target)
 {
     if (!beg || end < beg) return 0u;
@@ -6445,6 +6458,28 @@ static bool TestSwapPlacementBuildingListsIncludesConstructionsAndDedupsFields()
     TEST_CHECK(SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 1199.9f, -1));
     TEST_CHECK(!SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 1200.0f, -1));
     TEST_CHECK(!SimPatches_ShouldIncludeMeshlessStorageInVisible(false, kStorageBeg, kStorageEnd, 1800.0f, 5));
+
+    // Pin 1-byte (a10 & 0xFF) mask against dirty upper stack bytes (e.g. RECOMPUTE_LEVELLING mov byte [rsp+48h], 0):
+    // must preserve low-byte 0 without incrementing g_shortlistFullFallbacks.
+    PlacementCollision_Bind(&g_mockHost);
+    PlacementCollision_ResetShortlistFastPathStatsForTest();
+    std::vector<BYTE> segBuf(0x340u, 0u), netBuf(0xC00u, 0u);
+    __int64 wholeSegs[1] = { reinterpret_cast<__int64>(segBuf.data()) };
+    __int64 slPool[2] = {};
+    *reinterpret_cast<__int64**>(netBuf.data() + 0x2B0u) = wholeSegs;
+    *reinterpret_cast<__int64**>(netBuf.data() + 0x2B8u) = wholeSegs + 1;
+    *reinterpret_cast<__int64**>(netBuf.data() + NET_SHORTLIST_BEGIN_OFFSET) = slPool;
+    *reinterpret_cast<__int64**>(netBuf.data() + NET_SHORTLIST_END_OFFSET) = slPool;
+    *reinterpret_cast<__int64**>(netBuf.data() + NET_SHORTLIST_END_OFFSET + 8u) = slPool + 2;
+    g_v1839A10MaskCalls = 0;
+    g_v1839A10MaskLastA10 = -1;
+    PlacementCollision_BeginScope(true);
+    TEST_CHECK(!PlacementCollision_TestQueryFastPath(
+        reinterpret_cast<__int64>(netBuf.data()), static_cast<__int64>(0xCCCCCCCC00000000ULL), &MockV1839_A10MaskQueryOrig));
+    PlacementCollision_EndScope(true);
+    unsigned long long a10Empty = 0, a10Hits = 0, a10Fallbacks = 0;
+    PlacementCollision_GetShortlistFastPathStatsForTest(&a10Empty, &a10Hits, &a10Fallbacks);
+    TEST_CHECK(g_v1839A10MaskCalls == 1 && (g_v1839A10MaskLastA10 & 0xFF) == 0 && a10Fallbacks == 0ULL);
 
     ResetMockWorldMemory();
     return true;
