@@ -18,6 +18,7 @@
 #include "../../ui/sync_block.h"
 #include "../../ui/lang.h"
 #include "../../game/input_block.h"
+#include "../../lockstep/brush_tools.h"
 #include "../../session/two_states.h"
 #include "../../core/safe_mem.h"
 #include "../../core/engine_rva.h"
@@ -37,6 +38,15 @@
 
 #ifndef UNIVERSAL_THIS_RVA
 #define UNIVERSAL_THIS_RVA 0xA1EF20      // placement god-object (thisPtr)
+#endif
+#ifndef ACTIVE_C3D_CAMERA_PTR_RVA
+#define ACTIVE_C3D_CAMERA_PTR_RVA 0xA34DD0u
+#endif
+#ifndef C3D_CAMERA_POS_OFFSET
+#define C3D_CAMERA_POS_OFFSET 0x0080u
+#endif
+#ifndef TIMER_RVA
+#define TIMER_RVA 0xA1EEF0u
 #endif
 #ifndef VEC_BUILDINGS_BEGIN_RVA
 #define VEC_BUILDINGS_BEGIN_RVA 0xA30AD8 // city buildings vector
@@ -734,44 +744,103 @@ bool BuildSync_CheckPlacementModAllowedForTest(const unsigned char* exeBase, con
 
 struct PlacementDeterminismGuard {
     bool active;
+    bool hasActiveCameraPos;
+    uintptr_t activeCameraPtr;
     float mouseRay[3];
     float cameraEye[3];
+    float activeCameraPos[3];
+    unsigned char timer[16];
     unsigned char keys[INPUT_STATE_WITH_BUTTONS_BYTES];
 };
 
-// Isolates per-PC camera eye, world mouse ray (+0xF90), and keyboard/mouse button state
-// during g_origUniversal so auto-road picking (0x3E38B0 -> fcaf0) and modifier/mirror
-// key queries behave identically on Host and Client. (Manager curves & drag state across
-// all 14 categories + 0xF9B0 are isolated by RoadSync_Save/RestoreAllManagersDragState.)
+// Isolates per-PC static camera eye (0xA33DD0), active C3D_CAMERA* eye (*(exe+0xA34DD0)+0x80..0x88,
+// float[3] read at 0x1403F53BD..0x3F53DE), C3D_TIMER (0xA1EEF0, 16 bytes read by PowerTime at
+// 0x1405235B5), world mouse ray (+0xF90), and keyboard/mouse button state during g_origUniversal
+// so auto-road/footpath picking and modifier/mirror key queries behave identically on all peers.
 static void ApplyPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
-                                         float cx, float cy, float cz,
-                                         PlacementDeterminismGuard* saved)
+                                           float cx, float cy, float cz,
+                                           PlacementDeterminismGuard* saved)
 {
     if (!saved || !exeBase || !thisPtr) return;
     memset(saved, 0, sizeof(*saved));
-    float* ray = (float*)(thisPtr + WORLD_MOUSE_RAY_OFFSET);
-    float* eye = (float*)(exeBase + CAMERA_EYE_RVA);
-    unsigned char* keys = (unsigned char*)(exeBase + HUD_MOUSE_STATE_RVA);
+    float* ray = reinterpret_cast<float*>(thisPtr + WORLD_MOUSE_RAY_OFFSET);
+    float* eye = reinterpret_cast<float*>(exeBase + CAMERA_EYE_RVA);
+    unsigned char* timer = reinterpret_cast<unsigned char*>(exeBase + TIMER_RVA);
+    unsigned char* keys = reinterpret_cast<unsigned char*>(exeBase + HUD_MOUSE_STATE_RVA);
+
+    // Snapshot all pre-guard state before mutating anything (safe even when activeCameraPtr == exeBase + CAMERA_RVA).
     memcpy(saved->mouseRay, ray, sizeof(saved->mouseRay));
     memcpy(saved->cameraEye, eye, sizeof(saved->cameraEye));
+    uintptr_t camPtr = 0;
+    if (SafeReadPod(reinterpret_cast<const void*>(exeBase + ACTIVE_C3D_CAMERA_PTR_RVA), &camPtr) &&
+        IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(camPtr), sizeof(void*)) &&
+        SafeMemcpyPod(saved->activeCameraPos,
+                      reinterpret_cast<const void*>(camPtr + C3D_CAMERA_POS_OFFSET),
+                      sizeof(saved->activeCameraPos))) {
+        saved->activeCameraPtr = camPtr;
+        saved->hasActiveCameraPos = true;
+    }
+    memcpy(saved->timer, timer, sizeof(saved->timer));
     memcpy(saved->keys, keys, sizeof(saved->keys));
+
+    const float detEye[3] = { cx, cy + 100.0f, cz };
     ray[0] = cx;
     ray[1] = cy;
     ray[2] = cz;
-    eye[0] = cx;
-    eye[1] = cy + 100.0f;
-    eye[2] = cz;
+    memcpy(eye, detEye, sizeof(detEye));
+    if (saved->hasActiveCameraPos) {
+        (void)SafeMemcpyPod(reinterpret_cast<void*>(saved->activeCameraPtr + C3D_CAMERA_POS_OFFSET),
+                            detEye, sizeof(detEye));
+    }
+    unsigned char normTimer[16] = {};
+    BrushTools_FillFixedTimer(normTimer, 30.0f);
+    memcpy(timer, normTimer, sizeof(normTimer));
     memset(keys, 0, sizeof(saved->keys));
     saved->active = true;
 }
 
 static void RestorePlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
-                                           const PlacementDeterminismGuard* saved)
+                                             const PlacementDeterminismGuard* saved)
 {
     if (!saved || !saved->active || !exeBase || !thisPtr) return;
-    memcpy((void*)(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
-    memcpy((void*)(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
-    memcpy((void*)(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
+    memcpy(reinterpret_cast<void*>(exeBase + HUD_MOUSE_STATE_RVA), saved->keys, sizeof(saved->keys));
+    memcpy(reinterpret_cast<void*>(exeBase + TIMER_RVA), saved->timer, sizeof(saved->timer));
+    if (saved->hasActiveCameraPos &&
+        IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(saved->activeCameraPtr), sizeof(void*))) {
+        (void)SafeMemcpyPod(reinterpret_cast<void*>(saved->activeCameraPtr + C3D_CAMERA_POS_OFFSET),
+                            saved->activeCameraPos, sizeof(saved->activeCameraPos));
+    }
+    memcpy(reinterpret_cast<void*>(exeBase + CAMERA_EYE_RVA), saved->cameraEye, sizeof(saved->cameraEye));
+    memcpy(reinterpret_cast<void*>(thisPtr + WORLD_MOUSE_RAY_OFFSET), saved->mouseRay, sizeof(saved->mouseRay));
+}
+
+void BuildSync_TestPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
+                                             float cx, float cy, float cz,
+                                             float outDuringStaticEye[3],
+                                             float outDuringActiveCamPos[3],
+                                             bool* outHadActiveCam,
+                                             unsigned char outDuringTimer[16])
+{
+    if (outHadActiveCam) *outHadActiveCam = false;
+    PlacementDeterminismGuard guard = {};
+    ApplyPlacementDeterminismGuard(exeBase, thisPtr, cx, cy, cz, &guard);
+    if (guard.active) {
+        if (outDuringStaticEye) {
+            memcpy(outDuringStaticEye, reinterpret_cast<const void*>(exeBase + CAMERA_EYE_RVA), 3 * sizeof(float));
+        }
+        if (outHadActiveCam) {
+            *outHadActiveCam = guard.hasActiveCameraPos;
+        }
+        if (outDuringActiveCamPos && guard.hasActiveCameraPos) {
+            (void)SafeMemcpyPod(outDuringActiveCamPos,
+                                reinterpret_cast<const void*>(guard.activeCameraPtr + C3D_CAMERA_POS_OFFSET),
+                                3 * sizeof(float));
+        }
+        if (outDuringTimer) {
+            memcpy(outDuringTimer, reinterpret_cast<const void*>(exeBase + TIMER_RVA), 16);
+        }
+    }
+    RestorePlacementDeterminismGuard(exeBase, thisPtr, &guard);
 }
 
 // POD guard shared by both legacy ApplyOneRemotePlacement and Lockstep
@@ -1631,6 +1700,10 @@ static bool ReadWorldLevellingQueueBounds(__int64 worldPtr, __int64*& outFirst, 
     outLast = *(__int64**)(worldPtr + WORLD_LEVELLING_QUEUE_END_OFF);
     outCount = 0;
     if (!outFirst || !outLast || outLast <= outFirst) return false;
+    if (!IsCanonicalAlignedPtrX64(outFirst, sizeof(__int64)) ||
+        !IsCanonicalAlignedPtrX64(outLast, sizeof(__int64))) {
+        return false;
+    }
     const uintptr_t byteSpan = (uintptr_t)outLast - (uintptr_t)outFirst;
     if ((byteSpan & 7u) != 0u) return false;
     outCount = (size_t)(byteSpan >> 3);
@@ -1736,6 +1809,12 @@ void BuildSync_DrainPendingLevellingQueue(__int64 worldPtr)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     DiagLog_EndSafeSeh();
+}
+
+void BuildSync_DrainPendingLevellingQueue()
+{
+    if (!g_exeBase) return;
+    BuildSync_DrainPendingLevellingQueue(reinterpret_cast<__int64>(g_exeBase + UNIVERSAL_THIS_RVA));
 }
 
 struct NormalizedPlacementStepOut {

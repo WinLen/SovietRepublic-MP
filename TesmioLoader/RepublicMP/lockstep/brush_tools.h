@@ -62,5 +62,7 @@ void BrushTools_FillFixedTimer(unsigned char timerBytes[16], float fixedFps);
 void BrushTools_ResetStepPressForTest();
 float BrushTools_GetLockedTargetForTest();
 float BrushTools_ComputeViewScopeMarginForTest(int kind, float brushUi);
+unsigned BrushTools_GetOriginForTest();
+bool BrushTools_QueryForcedInputForTest(int getter);
 
 

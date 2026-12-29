@@ -177,6 +177,7 @@ bool BuildSync_ValidatePlacementInReplayContext(const BuildSyncMsg& msg, int out
 // open/close so Construction Offices (autoSearch=1) observe identical +0xE58/+0xE60
 // groundworks stages across all peers.
 void BuildSync_DrainPendingLevellingQueue(__int64 worldPtr);
+void BuildSync_DrainPendingLevellingQueue();
 
 // Last building pointer acted on by ApplyOneRemoteDemolish / BuildSync_ApplyDemolishCommand
 // (0 if skipped, absent, or already removed). Used by lockstep/commands to drain
@@ -225,3 +226,13 @@ void BuildSync_TestPlacementReplayContextNormalizeEx(uintptr_t exeBase, __int64 
                                                      int* outDuringHoverIdx,
                                                      unsigned char* outDuringPickA,
                                                      unsigned char* outDuringPickB);
+
+// Unit-test helper: exercises ApplyPlacementDeterminismGuard / RestorePlacementDeterminismGuard,
+// capturing in-guard static CAMERA_EYE_RVA (0xA33DD0), active *(C3D_CAMERA**)(exeBase + 0xA34DD0)
+// + 0x80..0x88 (float[3]), and TIMER_RVA (0xA1EEF0, 16 bytes) before restoring.
+void BuildSync_TestPlacementDeterminismGuard(uintptr_t exeBase, __int64 thisPtr,
+                                             float cx, float cy, float cz,
+                                             float outDuringStaticEye[3],
+                                             float outDuringActiveCamPos[3],
+                                             bool* outHadActiveCam,
+                                             unsigned char outDuringTimer[16]);

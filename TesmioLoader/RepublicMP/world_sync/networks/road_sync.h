@@ -370,6 +370,8 @@ struct RoadSyncManagerDragState {
     bool endNodeRejected;
     bool saveFaulted;
     bool hasCurve;
+    bool hasPreviewState;
+    unsigned char previewValid;      // manager + 0x530 (NET_MGR_PREVIEW_VALID_OFFSET)
     bool startNodeWasInNet;
     bool field740WasInNet;
     bool edge340WasInMgr;
@@ -378,6 +380,7 @@ struct RoadSyncManagerDragState {
     bool node370WasInRoad;
     float curveValue;                // manager + 0x48 (NET_MGR_CURVE_OFFSET)
     float curveAux;                  // manager + 0x4C (NET_MGR_CURVE_AUX_OFFSET)
+    float previewAccum;              // manager + 0x324 (NET_MGR_PREVIEW_ACCUM_OFFSET)
     void* previewA;                  // manager + 0x5F8
     void* previewB;                  // manager + 0x600
     __int64 startNode;               // manager + 0x428
@@ -411,8 +414,11 @@ struct RoadSyncAllDragGuard {
     float continuingY;               // thisPtr + CONTINUING_Y_OFFSET_OFFSET (0xFC0)
     unsigned char dragScratch[24];   // thisPtr + WORLD_DRAG_START_POS_OFFSET (0xD350)
     bool hasSecondRailCurve;
+    bool hasSecondRailPreviewState;
+    unsigned char secondRailPreviewValid; // *(thisPtr + 0xF9B0) + 0x530
     float secondRailCurve;           // *(thisPtr + 0xF9B0) + 0x48
     float secondRailCurveAux;        // *(thisPtr + 0xF9B0) + 0x4C
+    float secondRailPreviewAccum;    // *(thisPtr + 0xF9B0) + 0x324
     RoadSyncManagerDragState managers[ROAD_SYNC_CATEGORY_COUNT];
 };
 
@@ -602,3 +608,11 @@ bool RoadSync_ReadSmokeSegmentDirection(int category, const RoadSyncRoadLink& li
 bool RoadSync_SubmitSmokeFactoryDirection(const RoadSyncRoadLink& link, int newDir);
 bool RoadSync_IsCommandDirectionAllowedForOwner(const RoadSyncDirectionMsg& msg, int cmdOwner);
 bool RoadSync_SubmitSmokeGroupTool(const float minPt[3], const float maxPt[3], int mode, const BuildMode& buildMode);
+
+// Group B1b & RC-5 behavioral test helpers.
+bool RoadSync_TestNormalizeFootpathManagerForAutoConn(__int64 manager,
+                                                      float* outDuringAccum324,
+                                                      unsigned char* outDuringValid530);
+void RoadSync_TestFinalizeReplayEndNodeAfterFcaf0(__int64 manager,
+                                                  const RoadSyncSegment& seg,
+                                                  __int64 endHoverNode);

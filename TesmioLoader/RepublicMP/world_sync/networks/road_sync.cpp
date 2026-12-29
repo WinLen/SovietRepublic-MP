@@ -98,6 +98,12 @@ static const unsigned int kHoverPtrRvas[] = { 0xA2E698, 0xA2E610, 0xA2E608, 0xA2
 #define MGR_VALID_OFFSET 0x315            // byte: 1 = current route is buildable
 #define MGR_ERROR_CATEGORY_OFFSET 0x318   // int: -1 = no error
 #define MGR_ERROR_SUBCODE_OFFSET 0x31c
+#ifndef NET_MGR_PREVIEW_ACCUM_OFFSET
+#define NET_MGR_PREVIEW_ACCUM_OFFSET 0x0324u // float: preview timer accumulator (0x1405235C2)
+#endif
+#ifndef NET_MGR_PREVIEW_VALID_OFFSET
+#define NET_MGR_PREVIEW_VALID_OFFSET 0x0530u // uint8_t: preview variant/port gate byte (0x1405254EE)
+#endif
 #define MGR_HOVER_SEGMENT_COPY_OFFSET 0x3b8
 #define MGR_ROAD_LINK_OFFSET 0x360        // footpath tool: road segment the path joins (fc040 copies 0xA2E638)
 #define MGR_ROAD_LINK_EXTRA_OFFSET 0x370  // ... and 0xA2E648
@@ -1785,6 +1791,41 @@ static void RestoreManagerDragState(__int64 thisPtr, __int64 manager, SavedManag
     FreeSavedManagerRoute(st);
 }
 
+static bool CanAccessManagerPreviewAutoConnState(__int64 manager)
+{
+    if (!IsPointerLikeX64((uint64_t)manager)) return false;
+#if defined(__SANITIZE_ADDRESS__)
+    if (__asan_region_is_poisoned((void*)manager, NET_MGR_PREVIEW_VALID_OFFSET + 1u) != nullptr) return false;
+#endif
+    return true;
+}
+
+// Isolates [mgr + 0x324] (float preview dt accumulator, 0x1405235C2) and [mgr + 0x530]
+// (uint8_t variant/port validation byte, 0x1405254EE) during building placement auto-connections.
+static void NormalizeFootpathManagerForAutoConn(__int64 manager, bool* outHasPreviewState,
+                                                float* outPreviewAccum, unsigned char* outPreviewValid)
+{
+    *outHasPreviewState = false;
+    *outPreviewAccum = 0.0f;
+    *outPreviewValid = 0u;
+    if (!CanAccessManagerPreviewAutoConnState(manager)) return;
+    if (!SafeReadPod((const void*)(manager + NET_MGR_PREVIEW_ACCUM_OFFSET), outPreviewAccum) ||
+        !SafeReadPod((const void*)(manager + NET_MGR_PREVIEW_VALID_OFFSET), outPreviewValid)) {
+        return;
+    }
+    *outHasPreviewState = true;
+    (void)SafeWritePod((void*)(manager + NET_MGR_PREVIEW_ACCUM_OFFSET), 0.0f);
+    (void)SafeWritePod((void*)(manager + NET_MGR_PREVIEW_VALID_OFFSET), (unsigned char)0u);
+}
+
+static void RestoreFootpathManagerAfterAutoConn(__int64 manager, bool hasPreviewState,
+                                                float previewAccum, unsigned char previewValid)
+{
+    if (!hasPreviewState || !CanAccessManagerPreviewAutoConnState(manager)) return;
+    (void)SafeWritePod((void*)(manager + NET_MGR_PREVIEW_ACCUM_OFFSET), previewAccum);
+    (void)SafeWritePod((void*)(manager + NET_MGR_PREVIEW_VALID_OFFSET), previewValid);
+}
+
 static void SaveAndNormalizeManagerCurve(__int64 manager, bool* outHasCurve, float* outCurve, float* outAux)
 {
     if (!IsPointerLikeX64((uint64_t)manager)) return;
@@ -1855,6 +1896,8 @@ void RoadSync_SaveAllManagersDragState(RoadSyncAllDragGuard* out)
         }
         SaveAndNormalizeManagerCurve(mgr, &out->managers[c].hasCurve,
                                      &out->managers[c].curveValue, &out->managers[c].curveAux);
+        NormalizeFootpathManagerForAutoConn(mgr, &out->managers[c].hasPreviewState,
+                                            &out->managers[c].previewAccum, &out->managers[c].previewValid);
         ResetManagerDragState(mgr);
     }
 
@@ -1863,6 +1906,8 @@ void RoadSync_SaveAllManagersDragState(RoadSyncAllDragGuard* out)
         IsPointerLikeX64((uint64_t)secondRailMgr)) {
         SaveAndNormalizeManagerCurve(secondRailMgr, &out->hasSecondRailCurve,
                                      &out->secondRailCurve, &out->secondRailCurveAux);
+        NormalizeFootpathManagerForAutoConn(secondRailMgr, &out->hasSecondRailPreviewState,
+                                            &out->secondRailPreviewAccum, &out->secondRailPreviewValid);
         ResetManagerDragState(secondRailMgr);
     }
 
@@ -1903,6 +1948,8 @@ void RoadSync_RestoreAllManagersDragState(RoadSyncAllDragGuard* saved)
         ResetManagerDragState(secondRailMgr);
         RestoreManagerCurve(secondRailMgr, saved->hasSecondRailCurve,
                             saved->secondRailCurve, saved->secondRailCurveAux);
+        RestoreFootpathManagerAfterAutoConn(secondRailMgr, saved->hasSecondRailPreviewState,
+                                            saved->secondRailPreviewAccum, saved->secondRailPreviewValid);
     }
 
     SafeWritePod((void*)(thisPtr + CONTINUING_Y_OFFSET_OFFSET), saved->continuingY);
@@ -1929,6 +1976,8 @@ void RoadSync_RestoreAllManagersDragState(RoadSyncAllDragGuard* saved)
             IsPointerLikeX64((uint64_t)mgr)) {
             RestoreManagerCurve(mgr, saved->managers[c].hasCurve,
                                 saved->managers[c].curveValue, saved->managers[c].curveAux);
+            RestoreFootpathManagerAfterAutoConn(mgr, saved->managers[c].hasPreviewState,
+                                                saved->managers[c].previewAccum, saved->managers[c].previewValid);
             bool mgrRestored = false;
             DiagLog_BeginSafeSeh();
             __try {
@@ -2041,7 +2090,7 @@ static void FinalizeReplayEndNodeAfterFcaf0(__int64 manager, const RoadSyncSegme
         SetNodePos(*(__int64*)(manager + MGR_START_NODE_OFFSET), seg.startNode);
     __int64 existingEnd = 0;
     if (*(__int64*)(manager + MGR_END_NODE_OFFSET)) {
-        const bool wantEndAttached = ((seg.snapFlags & 0x02) != 0) || (endHoverNode != 0);
+        const bool wantEndAttached = ((seg.snapFlags & 0x02) != 0) || (endHoverNode != 0) || (seg.endPort.valid != 0);
         if (wantEndAttached) {
             existingEnd = endHoverNode ? endHoverNode : FindAttachedPortNode(manager, seg.endPort);
             if (!existingEnd) existingEnd = FindNetworkNodeAt(manager, seg.endNode);
@@ -2058,8 +2107,12 @@ static void FinalizeReplayEndNodeAfterFcaf0(__int64 manager, const RoadSyncSegme
     }
     if (IsPowerLine(seg.category) && !existingEnd && *(unsigned char*)(manager + MGR_END_ATTACHED_OFFSET) != 0)
         CheckAttachedPowerNode(*(__int64*)(manager + MGR_END_NODE_OFFSET), seg.endNode, "end");
-    if (IsPowerLine(seg.category))
-        Logf("republicmp  ROAD_SYNC:   power line end: %s", endHoverNode ? "on an existing node (hovered)" : "free");
+    if (IsPowerLine(seg.category)) {
+        const char* endDesc = endHoverNode ? "on an existing node (hovered)"
+                            : existingEnd  ? "on an existing port/node"
+                                           : "free";
+        Logf("republicmp  ROAD_SYNC:   power line end: %s", endDesc);
+    }
 }
 
 static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAccepted)
@@ -2148,7 +2201,7 @@ static bool ApplySegmentImplInner(const RoadSyncSegment& seg, bool* outEngineAcc
             if (seg.category == ROAD_SYNC_CATEGORY_PEDESTRIAN) SetRoadHover(seg.startLink, "start", seg.startNode);
             SetOwnHover(manager, seg.startOwnLink, "start", seg.startNode);
             SetHoveredPort(seg.startPort, "start");
-            bool wantStartAttached = (seg.snapFlags & 0x01) != 0;
+            bool wantStartAttached = ((seg.snapFlags & 0x01) != 0) || (seg.startPort.valid != 0);
             PrimeReplayStartHoverNode(manager, seg, wantStartAttached);
             *(float*)(thisPtr + CURSOR_X_OFFSET) = seg.startNode[0];
             *(float*)(thisPtr + CURSOR_Y_OFFSET) = seg.startNode[1];
@@ -7033,4 +7086,36 @@ bool RoadSync_SubmitSmokeGroupTool(const float minPt[3], const float maxPt[3], i
     m.buildMode = buildMode;
     Commands_Submit(LS_CMD_GROUP_TOOL, &m, sizeof(m));
     return true;
+}
+
+bool RoadSync_TestNormalizeFootpathManagerForAutoConn(__int64 manager,
+                                                      float* outDuringAccum324,
+                                                      unsigned char* outDuringValid530)
+{
+    bool hasState = false;
+    float savedAccum = 0.0f;
+    unsigned char savedValid = 0u;
+    NormalizeFootpathManagerForAutoConn(manager, &hasState, &savedAccum, &savedValid);
+    if (!hasState) return false;
+    if (outDuringAccum324) {
+        (void)SafeReadPod((const void*)(manager + NET_MGR_PREVIEW_ACCUM_OFFSET), outDuringAccum324);
+    }
+    if (outDuringValid530) {
+        (void)SafeReadPod((const void*)(manager + NET_MGR_PREVIEW_VALID_OFFSET), outDuringValid530);
+    }
+    RestoreFootpathManagerAfterAutoConn(manager, hasState, savedAccum, savedValid);
+    return true;
+}
+
+void RoadSync_TestFinalizeReplayEndNodeAfterFcaf0(__int64 manager,
+                                                  const RoadSyncSegment& seg,
+                                                  __int64 endHoverNode)
+{
+    if (!IsPointerLikeX64((uint64_t)manager)) return;
+    DiagLog_BeginSafeSeh();
+    __try {
+        FinalizeReplayEndNodeAfterFcaf0(manager, seg, endHoverNode);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    DiagLog_EndSafeSeh();
 }

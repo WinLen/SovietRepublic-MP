@@ -11,6 +11,7 @@
 #include "../session/save_sync.h"
 #include "../ui/native_menu.h"
 #include "../ui/lang.h"
+#include "../world_sync/buildings/build_sync.h"
 #include "../world_sync/terrain/terrain_hook.h"
 #include "../world_sync/view_list_scope.h"
 #include <limits.h>
@@ -19,7 +20,9 @@
 
 typedef unsigned __int64 U64;
 
-#define TIMER_RVA 0xA1EEF0      // the game timer the tools' PowerTime reads (16 bytes)
+#ifndef TIMER_RVA
+#define TIMER_RVA 0xA1EEF0u     // the game timer the tools' PowerTime reads (16 bytes)
+#endif
 #define DOWN_RVA 0xA9EF50
 #define PRESS_RVA 0xA9EF51
 #define INPUT_RVA 0xA9EC50      // C3D_INPUT
@@ -139,6 +142,17 @@ static bool Answer(int getter, void* input)
 
 static bool RelayPressOff(void* input) { return Answer(0, input); }
 static bool RelayPress(void* input) { return Answer(1, input); }
+
+unsigned BrushTools_GetOriginForTest()
+{
+    return g_origin;
+}
+
+bool BrushTools_QueryForcedInputForTest(int getter)
+{
+    if (getter < 0 || getter >= 2) return false;
+    return Answer(getter, nullptr);
+}
 
 // A stroke pays its cost on this PC's own run of the tool, the one with the
 // button hidden (to the tool the button was let go): the money it takes becomes
@@ -851,6 +865,7 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
                             ViewListScope_Begin(m.sample.cursor[0] - margin, m.sample.cursor[2] - margin,
                                                 m.sample.cursor[0] + margin, m.sample.cursor[2] + margin);
     bool ok = true;
+    DiagLog_BeginSafeSeh();
     __try {
         for (int i = 0; i < 3; i++) w[kMenus[i]] = 0;
         *(U64*)(w + SELECTED_OFFSET) = record;
@@ -862,8 +877,8 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
         WriteSample(w, m.sample, state);
         g_exeBase[DOWN_RVA] = 1;
         g_exeBase[PRESS_RVA] = m.kind == TREE_KIND ? m.sample.press : 0;
-        // The press prompt (GetMouseLeftPressAOff) only on the stroke's own PC; it edits nothing.
-        g_forced[0] = m.origin == g_origin && m.sample.pressOff;
+        // Suppress GetMouseLeftPressAOff (0x3C98B0 -> modal popup 0x7242F0) symmetrically on all peers.
+        g_forced[0] = false;
         g_forced[1] = m.sample.press != 0;
         g_forcedThread = GetCurrentThreadId();
         ((ToolFn)(g_exeBase + kRoutines[m.kind]))((U64)w, (U64)(unsigned)m.mode);
@@ -878,6 +893,7 @@ static bool Replay(const BrushMsg& m, U64 record, BrushState& state)
         g_forcedThread = 0;
         ok = false;
     }
+    DiagLog_EndSafeSeh();
     g_exeBase[DOWN_RVA] = ownDown;
     g_exeBase[PRESS_RVA] = ownPress;
     w[WORLD_FREE_LANDSCAPE_OFFSET] = ownFreeLandscape;
@@ -908,6 +924,8 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
         const bool canClear = TerrainHook_IsCallableEngineRva(CLEAR_GROUND_OBJECTS_RVA, kClearTreesPrologue);
         const bool canPaint = TerrainHook_IsCallableEngineRva(PAINT_GROUND_RVA, kPaintGroundPrologue);
         if (!canClear && !canPaint) return false;
+        bool clearOk = true;
+        DiagLog_BeginSafeSeh();
         __try {
             if (canClear) {
                 ((ClearTreesFn)(g_exeBase + CLEAR_GROUND_OBJECTS_RVA))(world, m.sample.cursor, m.sample.brush, 0);
@@ -919,17 +937,23 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
                                                                 1.85f, 0xFF, 1.0f, 1.0f);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
+            clearOk = false;
         }
-        return true;
+        DiagLog_EndSafeSeh();
+        if (clearOk) {
+            BuildSync_DrainPendingLevellingQueue();
+        }
+        return clearOk;
     }
     if (m.kind < 0 || m.kind >= KINDS || !BrushTools_Ready(m.kind)) return false;
     U64 record = 0;
+    DiagLog_BeginSafeSeh();
     __try {
         record = RecordAt(m.record, m.name);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         record = 0;
     }
+    DiagLog_EndSafeSeh();
     if (!record) {
         Logf("republicmp  BRUSH: %s is not in this PC's build menu - not made", m.name);
         return false;
@@ -953,6 +977,9 @@ bool BrushTools_ApplyCommand(const void* data, size_t size)
         BYTE* w = World();
         (void)SimPatches_PruneSaplingsInRadius(w, m.sample.cursor, 15.0f);
         (void)SimPatches_RefreshFoliageGridTrees(w, m.sample.cursor, 15.0f);
+    }
+    if (ok) {
+        BuildSync_DrainPendingLevellingQueue();
     }
     if (!ok) Logf("republicmp  BRUSH: %s (%s) faulted", kKindText[m.kind], m.name);
     return ok;
