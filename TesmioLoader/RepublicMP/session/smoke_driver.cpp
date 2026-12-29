@@ -95,6 +95,7 @@ struct SmokeClientSpeedOps {
 
 struct SmokeSoftSyncStep {
     int phase; // 0=pending, 1=submitted, 2=done
+    bool isRoadVeh;
     unsigned long long vehPtr;
     unsigned vehId;
     unsigned long long submitTick;
@@ -238,6 +239,7 @@ struct SmokeSchedule {
     unsigned long long vehOwnerShift;
     unsigned long long afterAutoConn;
     unsigned long long farmFields;
+    unsigned long long doRoadHeal;
 };
 
 struct SmokeDriverState {
@@ -414,6 +416,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.vehOwnerShift = twoStates ? 1096ULL : 0ULL;
         sc.afterAutoConn = 1106ULL;
         sc.farmFields = 1110ULL;
+        sc.doRoadHeal = 1132ULL;
         sc.preResync = 1160ULL;
         sc.liveResync = 1185ULL;
         sc.utilHashCheck = 62ULL;
@@ -478,6 +481,7 @@ static SmokeSchedule BuildSchedule(bool twoStates)
         sc.ctrlSuppressAutoConn = 732ULL;
         sc.afterAutoConn = 770ULL;
         sc.farmFields = 774ULL;
+        sc.doRoadHeal = 796ULL;
         sc.preResync = 824ULL;
         sc.liveResync = 850ULL;
         sc.utilHashCheck = 62ULL;
@@ -2309,6 +2313,8 @@ static void StepSoftSyncActivePathCatchup(const SmokeSchedule& sc,
         VehicleSoftSync_GetDiagStats(&st->before);
         VehicleSoftSync_TranslateWithChildrenForTest(
             reinterpret_cast<BYTE*>(static_cast<uintptr_t>(vehPtr)), 72.0f, 0.0f, 0.0f, false);
+        st->isRoadVeh = (vehCat != 3 && vehCat != 4 && vehCat != 5 &&
+                         vehCat != 6 && vehCat != 7 && vehCat != 8 && vehCat != 9);
         st->vehPtr = vehPtr;
         st->vehId = vehId;
         st->submitTick = tick;
@@ -2328,7 +2334,9 @@ static void StepSoftSyncActivePathCatchup(const SmokeSchedule& sc,
             ? (after.posBlended - st->before.posBlended) : 0ULL;
         const unsigned long long dSnapped = (after.posSnapped >= st->before.posSnapped)
             ? (after.posSnapped - st->before.posSnapped) : 0ULL;
-        const bool ok = (dCatchups >= 1ULL) && (dBlended >= 2ULL) && (dSnapped == 0ULL) &&
+        const bool healedViaBlend = (dCatchups >= 1ULL) && (dBlended >= 2ULL) && (dSnapped == 0ULL);
+        const bool healedViaRoadReset = st->isRoadVeh && (dSnapped >= 1ULL);
+        const bool ok = (healedViaBlend || healedViaRoadReset) &&
                         (after.allTimeMaxDriftM >= 50.0f) && (after.lastPostSyncMaxDriftM < 5.0f);
         st->phase = SMOKE_DONE;
         char det[144] = {};
@@ -2416,6 +2424,10 @@ static void TickWorldWaveScenariosLocked(const SmokeSchedule& sc, bool isHost, u
     if (sc.farmFields > 0ULL) {
         SmokeWorld_TickFarmFieldsEndToEnd(&s_state.world, isHost, TwoStates_IsActive(),
                                           sc.farmFields, tick);
+    }
+    if (sc.doRoadHeal > 0ULL) {
+        SmokeWorld_TickDoDebounceAndInTransitRoadHeal(&s_state.world, isHost, TwoStates_IsActive(),
+                                                      sc.doRoadHeal, tick);
     }
 }
 

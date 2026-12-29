@@ -6539,7 +6539,8 @@ static bool SubTest_V1818_StateHashUtilitiesAndQuantization()
     *(float*)(bld.data() + BLD_PRODUCED_OFFSET) = 25.0f;
     StateSummary sProd = {};
     TEST_CHECK(StateHash_Compute(&sProd));
-    TEST_CHECK(sProd.hashBuildings != base.hashBuildings);
+    TEST_CHECK(sProd.hashBuildings == base.hashBuildings);
+    TEST_CHECK_NEAR(sProd.productionTotal, base.productionTotal + 15.0, 1e-4);
     *(float*)(bld.data() + BLD_PRODUCED_OFFSET) = 10.0f;
 
     std::vector<BYTE*> workerVec = { bld.data() }; // dummy pointer element for count
@@ -12226,6 +12227,248 @@ bool Test_V1839_PlayerBugsAndCrashGuards()
 
     printf("    [V1839-P5: XAudio2 SetFreq NaN/Inf & Sound3D Supersonic Doppler Sanitization] ...\n");
     if (!SubTest_V1839_CrashP5_AudioFreqAndDopplerSanitize()) allOk = false;
+
+    return allOk;
+}
+
+namespace {
+
+struct MockV1841CreateDeviceSpy {
+    int calls;
+    void* lastSelf;
+    int lastDeviceType;
+};
+
+static MockV1841CreateDeviceSpy g_v1841CreateDevSpy = {};
+
+static void* MockV1841_CreateDeviceOrig(void* self, int deviceType)
+{
+    ++g_v1841CreateDevSpy.calls;
+    g_v1841CreateDevSpy.lastSelf = self;
+    g_v1841CreateDevSpy.lastDeviceType = deviceType;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678ULL));
+}
+
+static bool SubTest_V1841_SteamEmulatorAndCreateDeviceDx11()
+{
+    TEST_CHECK(SteamP2P_TestEmulatorNoSteamClientIdempotency());
+
+    C3dGuards_ResetCountersForTest();
+    TEST_CHECK(C3dGuards_GetCreateDeviceForcedDx11CountForTest() == 0u);
+
+    g_v1841CreateDevSpy = {};
+    void* const fakeSelf = reinterpret_cast<void*>(static_cast<uintptr_t>(0x00445566ULL));
+    void* const devDx9 = C3dGuards_InvokeCreateDeviceForTest(fakeSelf, 1, &MockV1841_CreateDeviceOrig);
+    TEST_CHECK(devDx9 == reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678ULL)));
+    TEST_CHECK(g_v1841CreateDevSpy.calls == 1);
+    TEST_CHECK(g_v1841CreateDevSpy.lastSelf == fakeSelf);
+    TEST_CHECK(g_v1841CreateDevSpy.lastDeviceType == 2);
+    TEST_CHECK(C3dGuards_GetCreateDeviceForcedDx11CountForTest() == 1u);
+
+    // Already DX11 (deviceType == 2): passes through without incrementing forced counter.
+    void* const devDx11 = C3dGuards_InvokeCreateDeviceForTest(fakeSelf, 2, &MockV1841_CreateDeviceOrig);
+    TEST_CHECK(devDx11 == reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678ULL)));
+    TEST_CHECK(g_v1841CreateDevSpy.calls == 2);
+    TEST_CHECK(g_v1841CreateDevSpy.lastDeviceType == 2);
+    TEST_CHECK(C3dGuards_GetCreateDeviceForcedDx11CountForTest() == 1u);
+
+    // Other non-DX11 value (0) also forces DX11 (2) and increments counter.
+    void* const devZero = C3dGuards_InvokeCreateDeviceForTest(fakeSelf, 0, &MockV1841_CreateDeviceOrig);
+    TEST_CHECK(devZero == reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678ULL)));
+    TEST_CHECK(g_v1841CreateDevSpy.calls == 3);
+    TEST_CHECK(g_v1841CreateDevSpy.lastDeviceType == 2);
+    TEST_CHECK(C3dGuards_GetCreateDeviceForcedDx11CountForTest() == 2u);
+    return true;
+}
+
+static bool SubTest_V1841_DoDebounceAndMultiPeerBarrier()
+{
+    TEST_CHECK(CargoSettings_TestDistributionOfficeDebounceSync());
+    TEST_CHECK(SaveSync_TestMultiPeerBatchBarrier());
+    return true;
+}
+
+static bool SubTest_V1841_SoftSyncScheduleCargoAndV39()
+{
+    TEST_CHECK(VehicleSoftSync_TestScheduleIdxHeal());
+    TEST_CHECK(VehicleSoftSync_TestSubThresholdCargoQuantization());
+    TEST_CHECK(VehicleSoftSync_TestV39ResearchCoStopsAndContainers());
+    return true;
+}
+
+static bool SubTest_V1841_PlacementCameraTimerFootpathEndPortAndBrush()
+{
+    ResetMockWorldMemory();
+    BYTE* const world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. Active C3D_CAMERA* (+0x80..0x88) and C3D_TIMER (0xA1EEF0, 16B) save/normalize/restore
+    std::vector<BYTE> camBuf(0x100u, 0u);
+    const float origActiveCam[3] = { 912.5f, 44.25f, -318.75f };
+    const float origStaticEye[3] = { 12.0f, 34.0f, 56.0f };
+    memcpy(camBuf.data() + C3D_CAMERA_POS_OFFSET, origActiveCam, sizeof(origActiveCam));
+    *reinterpret_cast<uintptr_t*>(g_mockExeBuffer + ACTIVE_C3D_CAMERA_PTR_RVA) =
+        reinterpret_cast<uintptr_t>(camBuf.data());
+    memcpy(g_mockExeBuffer + CAMERA_EYE_RVA, origStaticEye, sizeof(origStaticEye));
+
+    unsigned char origTimer[16] = {};
+    for (int i = 0; i < 16; ++i) origTimer[i] = static_cast<unsigned char>(0xA0 + i);
+    memcpy(g_mockExeBuffer + 0xA1EEF0u, origTimer, sizeof(origTimer));
+
+    float duringStatic[3] = {};
+    float duringActive[3] = {};
+    bool hadActiveCam = false;
+    unsigned char duringTimer[16] = {};
+    BuildSync_TestPlacementDeterminismGuard(reinterpret_cast<uintptr_t>(g_mockExeBuffer),
+                                            reinterpret_cast<__int64>(world),
+                                            1500.0f, 20.0f, -800.0f,
+                                            duringStatic, duringActive, &hadActiveCam, duringTimer);
+
+    unsigned char expectedTimer[16] = {};
+    BrushTools_FillFixedTimer(expectedTimer, 30.0f);
+    TEST_CHECK(hadActiveCam);
+    TEST_CHECK_NEAR(duringStatic[0], 1500.0f, 1e-4f);
+    TEST_CHECK_NEAR(duringStatic[1], 120.0f, 1e-4f);
+    TEST_CHECK_NEAR(duringStatic[2], -800.0f, 1e-4f);
+    TEST_CHECK_NEAR(duringActive[0], 1500.0f, 1e-4f);
+    TEST_CHECK_NEAR(duringActive[1], 120.0f, 1e-4f);
+    TEST_CHECK_NEAR(duringActive[2], -800.0f, 1e-4f);
+    TEST_CHECK(memcmp(duringTimer, expectedTimer, sizeof(expectedTimer)) == 0);
+    // All 3 regions must be restored identically after guard exit.
+    TEST_CHECK(memcmp(camBuf.data() + C3D_CAMERA_POS_OFFSET, origActiveCam, sizeof(origActiveCam)) == 0);
+    TEST_CHECK(memcmp(g_mockExeBuffer + CAMERA_EYE_RVA, origStaticEye, sizeof(origStaticEye)) == 0);
+    TEST_CHECK(memcmp(g_mockExeBuffer + 0xA1EEF0u, origTimer, sizeof(origTimer)) == 0);
+
+    // 2. Footpath/network manager [mgr+0x324] (float) & [mgr+0x530] (uint8_t) save/normalize/restore
+    std::vector<BYTE> mgrBuf(0x800u, 0u);
+    *reinterpret_cast<float*>(mgrBuf.data() + NET_MGR_PREVIEW_ACCUM_OFFSET) = 4.25f;
+    mgrBuf[NET_MGR_PREVIEW_VALID_OFFSET] = 1u;
+    float duringAccum = -1.0f;
+    unsigned char duringValid = 99u;
+    TEST_CHECK(RoadSync_TestNormalizeFootpathManagerForAutoConn(
+        reinterpret_cast<__int64>(mgrBuf.data()), &duringAccum, &duringValid));
+    TEST_CHECK_NEAR(duringAccum, 0.0f, 1e-6f);
+    TEST_CHECK(duringValid == 0u);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(mgrBuf.data() + NET_MGR_PREVIEW_ACCUM_OFFSET), 4.25f, 1e-6f);
+    TEST_CHECK(mgrBuf[NET_MGR_PREVIEW_VALID_OFFSET] == 1u);
+
+    // 3. RC-5: FinalizeReplayEndNodeAfterFcaf0 attaches end node when seg.endPort.valid == 1,
+    //    even if snapFlags == 0 && endHoverNode == 0; leaves detached when endPort.valid == 0.
+    std::vector<BYTE> dragEndNode(0x40u, 0u);
+    std::vector<BYTE> committedEndNode(0x40u, 0u);
+    const float portPos[3] = { 410.0f, 15.0f, -220.0f };
+    memcpy(committedEndNode.data() + 4u, portPos, sizeof(portPos));
+    __int64 netNodes[1] = { reinterpret_cast<__int64>(committedEndNode.data()) };
+    *reinterpret_cast<__int64**>(mgrBuf.data() + 0x298u) = netNodes;
+    *reinterpret_cast<__int64**>(mgrBuf.data() + 0x2A0u) = netNodes + 1;
+    *reinterpret_cast<__int64*>(mgrBuf.data() + 0x430u) = reinterpret_cast<__int64>(dragEndNode.data());
+
+    std::unique_ptr<RoadSyncSegment> seg(new RoadSyncSegment());
+    seg->category = ROAD_SYNC_CATEGORY_POWER_HIGH;
+    memcpy(seg->endNode, portPos, sizeof(portPos));
+    seg->snapFlags = 0u;
+    seg->endPort.valid = 1;
+    RoadSync_TestFinalizeReplayEndNodeAfterFcaf0(reinterpret_cast<__int64>(mgrBuf.data()), *seg, 0);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(mgrBuf.data() + 0x740u) ==
+               reinterpret_cast<__int64>(committedEndNode.data()));
+    TEST_CHECK(mgrBuf[0x749u] == 1u);
+
+    seg->endPort.valid = 0;
+    RoadSync_TestFinalizeReplayEndNodeAfterFcaf0(reinterpret_cast<__int64>(mgrBuf.data()), *seg, 0);
+    TEST_CHECK(*reinterpret_cast<const __int64*>(mgrBuf.data() + 0x740u) == 0);
+    TEST_CHECK(mgrBuf[0x749u] == 0u);
+
+    // 4. BrushTools_QueryForcedInputForTest(0) returns false symmetrically (no sender-only modal popup).
+    TEST_CHECK(!BrushTools_QueryForcedInputForTest(0));
+    return true;
+}
+
+static bool SubTest_V1841_CitSoftDiffAndDesyncSamples()
+{
+    ResetMockWorldMemory();
+    BYTE* const world = g_mockExeBuffer + WORLD_RVA;
+
+    // 1. ComparePeerSummaryPair: pure citSoftDiff (hashCitizens diff with equal citizen count)
+    //    MUST NOT emit "healing via LS_CMD_VEHICLE_SOFT_SYNC" or request immediate SoftSync.
+    LockstepNet_ResetCompareForTest();
+    (void)VehicleSoftSync_ConsumeImmediateRequestedForTest();
+
+    StateSummary hostSum = {};
+    hostSum.day = 10;
+    hostSum.year = 1960;
+    hostSum.buildings = 5;
+    hostSum.vehicles = 3;
+    hostSum.citizens = 60;
+    hostSum.hashCitizens = 0x1111222233334444ULL;
+    hostSum.hashVehicles = 0x5555666677778888ULL;
+    StateSummary peerSum = hostSum;
+    peerSum.hashCitizens = 0x9999AAAABBBBCCCCULL;
+    peerSum.ageTotal = hostSum.ageTotal + 0.5;
+
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        LockstepNet_CompareSummariesForTest(120ULL, hostSum, peerSum);
+        TEST_CHECK(g_v1822CoreLogBuf.find("healing via LS_CMD_VEHICLE_SOFT_SYNC") == std::string::npos);
+        TEST_CHECK(!VehicleSoftSync_ConsumeImmediateRequestedForTest());
+    }
+
+    // Contrast: vehLogicalDiff DOES emit "healing via LS_CMD_VEHICLE_SOFT_SYNC".
+    StateSummary vehPeerSum = hostSum;
+    vehPeerSum.hashVehicles = 0xDDDDCCCCBBBBAAAAULL;
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        LockstepNet_CompareSummariesForTest(180ULL, hostSum, vehPeerSum);
+        TEST_CHECK(g_v1822CoreLogBuf.find("healing via LS_CMD_VEHICLE_SOFT_SYNC") != std::string::npos);
+        (void)VehicleSoftSync_ConsumeImmediateRequestedForTest();
+    }
+
+    // 2. DESYNC_DUMP[cit_sample] emits bounded head[8] (i=0..7) and mid[8] (i=26..33) alongside tail[24].
+    std::vector<BYTE> homeBld(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(homeBld.data()) = 42;
+    std::vector<BYTE*> bldPtrs = { homeBld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+
+    static constexpr size_t kNumCits = 60u;
+    std::vector<BYTE> citsRaw(kNumCits * 0x800u, 0u);
+    std::vector<BYTE*> citPtrs(kNumCits, nullptr);
+    for (size_t i = 0; i < kNumCits; ++i) {
+        BYTE* c = citsRaw.data() + i * 0x800u;
+        citPtrs[i] = c;
+        *reinterpret_cast<BYTE**>(c + CIT_HOME_BUILDING_OFFSET) = homeBld.data();
+        *reinterpret_cast<float*>(c + CIT_AGE_OFFSET) = 20.0f + static_cast<float>(i) * 0.25f;
+    }
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, citPtrs);
+
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        StateHash_LogDesyncBreakdown("cit", 900ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sample] t=900 zone=head i=0 ") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sample] t=900 zone=head i=7 ") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sample] t=900 zone=mid i=26 ") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sample] t=900 zone=mid i=33 ") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit] t=900 i=36 ") != std::string::npos);
+    }
+    return true;
+}
+
+} // namespace
+
+bool Test_V1841_TelemetryFixesAndGuards()
+{
+    bool allOk = true;
+    printf("    [V1841-1: Goldberg SteamP2P Idempotency & CreateDevice DX11 Force Guard] ...\n");
+    if (!SubTest_V1841_SteamEmulatorAndCreateDeviceDx11()) allOk = false;
+
+    printf("    [V1841-2: Distribution Office +0xFC0 Debounce Sync & Multi-Peer Step 7 Barrier] ...\n");
+    if (!SubTest_V1841_DoDebounceAndMultiPeerBarrier()) allOk = false;
+
+    printf("    [V1841-3: VehicleSoftSync Road +0x798 SchedHeal, Sub-Threshold Cargo & V39 Checks] ...\n");
+    if (!SubTest_V1841_SoftSyncScheduleCargoAndV39()) allOk = false;
+
+    printf("    [V1841-4: Active Camera/Timer Guard, Footpath +0x324/+0x530, RC-5 endPort & Brush g_forced[0]] ...\n");
+    if (!SubTest_V1841_PlacementCameraTimerFootpathEndPortAndBrush()) allOk = false;
+
+    printf("    [V1841-5: ComparePeerSummaryPair citSoftDiff & DESYNC_DUMP[cit_sample] Head/Mid Zones] ...\n");
+    if (!SubTest_V1841_CitSoftDiffAndDesyncSamples()) allOk = false;
 
     return allOk;
 }

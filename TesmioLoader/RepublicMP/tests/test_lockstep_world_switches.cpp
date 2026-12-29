@@ -6480,7 +6480,7 @@ static bool SubTest_V1827_TerraformingBrushModesExcavatorsAndFoliage()
 
     Commands_Boundary(0);
     TEST_CHECK(g_v1827Terr.lastForcedPress);
-    TEST_CHECK(g_v1827Terr.lastForcedPressOff);
+    TEST_CHECK(!g_v1827Terr.lastForcedPressOff);
     TEST_CHECK_NEAR(g_v1827Terr.heights[2], 12.0f, 1e-4f);
     TEST_CHECK(g_v1827Terr.releaseExcavCalls == 1);
     TEST_CHECK(*reinterpret_cast<const uintptr_t*>(world + WORLD_BORROWED_EXCAV_BEGIN_OFF) ==

@@ -1379,6 +1379,7 @@ def check_4_iat_resolution(pe: PeFile, contracts: ExtractedContracts) -> Tuple[b
         0x8B1CA8: "GetClipHeightOffsetRealWithZoom",
         0x8B1D58: "GetValueExist",
         0x8B1D60: "GetValueString",
+        0x8B1EC8: "CreateDevice@C3D_MIDDLEPOINT",
         0x8B1F80: "MaskTextureClose@C3D_TERRAIN",
         0x8B1F88: "MaskTextureOpen@C3D_TERRAIN",
         0x8B2008: "GetFragment",
@@ -1785,6 +1786,13 @@ def _decode_msvc_type(s: str, pos: int, backrefs: List[str], record_backref: boo
     if ch == "Z":
         return "VARARG", pos + 1, "Z"
 
+    if s[pos:pos + 2] == "W4":  # enum (underlying int)
+        end = _consume_msvc_name_or_template(s, pos + 2)
+        tok = s[pos:end]
+        if record_backref and tok not in backrefs:
+            backrefs.append(tok)
+        return "INT", end, tok
+
     # Multi-char types recorded in MSVC parameter backref table
     if ch in ("V", "U", "T"):  # struct/class/union passed by value
         end = _consume_msvc_name_or_template(s, pos + 1)
@@ -1997,6 +2005,7 @@ def check_7_iat_abi(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]:
     # (rel_cpp_path, mangled_symbol, kind='typedef'|'fn', identifier)
     bindings: List[Tuple[str, str, str, str]] = [
         ("core/c3d_guards.cpp", "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z", "typedef", "QuadtreeGetNodeFn"),
+        ("core/c3d_guards.cpp", "?CreateDevice@C3D_MIDDLEPOINT@@QEAAPEAVC3DAPI_DEVICE@@W4_C3DAPI_DEVICE_TYPE@@@Z", "typedef", "CreateDeviceFn"),
         ("session/mod_sync.cpp", "?C3DPath_GetFullPath@@YAXPEADPEBD@Z", "typedef", "FnC3dPathGetFullPath"),
         ("lockstep/purchase.cpp", "?GetEntireMeshBoudingBox@C3D_MESH@@QEAA?AVC3DBBOX@@XZ", "typedef", "FnGetEntireMeshBoudingBox"),
         ("determinism/determinism.cpp", "?C3DRandom_Int@@YAII@Z", "typedef", "RandIntFn"),

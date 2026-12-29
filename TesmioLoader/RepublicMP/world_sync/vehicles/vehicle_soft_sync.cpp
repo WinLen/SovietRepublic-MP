@@ -22,21 +22,6 @@
 #ifndef VEH_SPEED_OFFSET
 #define VEH_SPEED_OFFSET 0xD44
 #endif
-#ifndef VEH_ACTIVE_NET_SEG_OFFSET
-#define VEH_ACTIVE_NET_SEG_OFFSET 0x0798u
-#endif
-#ifndef VEH_ROAD_SEG_ACCUM_OFFSET
-#define VEH_ROAD_SEG_ACCUM_OFFSET 0x0D54u
-#endif
-#ifndef VEH_ROAD_OCC_SEGS_BEGIN_OFF
-#define VEH_ROAD_OCC_SEGS_BEGIN_OFF 0x0D80u
-#endif
-#ifndef VEH_ROAD_OCC_SEGS_END_OFF
-#define VEH_ROAD_OCC_SEGS_END_OFF 0x0D88u
-#endif
-#ifndef ROAD_SEG_CACHED_VEH_PTR_OFF
-#define ROAD_SEG_CACHED_VEH_PTR_OFF 0x0100u
-#endif
 #define VEH_NODE0_OFFSET 0xD98
 #define VEH_WEAR0_OFFSET 0x1880
 #define VEH_WEAR1_OFFSET 0x1BAC
@@ -436,6 +421,11 @@ void VehicleSoftSync_RequestImmediateSweep()
     InterlockedExchange(&g_urgentSweepRequested, 1);
     g_lastImmediateTick = 0;
     VehicleSoftSync_RequestImmediate();
+}
+
+unsigned long long VehicleSoftSync_LastSweepDoneTick()
+{
+    return g_lastSweepDoneTick;
 }
 
 bool VehicleSoftSync_ConsumeImmediateRequestedForTest()
@@ -2886,6 +2876,21 @@ static void ApplyBoundedActivePathCatchup(BYTE* v, unsigned vehicleId, float dx,
     }
 }
 
+static void LogActivePathRoadResetSnap(unsigned vehicleId, float distSq)
+{
+    const float dist = sqrtf(distSq);
+    if (!isfinite(dist) || dist <= 0.0f) return;
+    const ULONGLONG now = GetTickCount64();
+    if (g_catchupLogs < 8u || (now >= g_lastCatchupLogMs && (now - g_lastCatchupLogMs) >= 30000ULL)) {
+        g_catchupLogs++;
+        g_lastCatchupLogMs = now;
+        if (H && H->log) {
+            Logf("republicmp  SOFT_SYNC: active-path road reset+snap id=%u dist=%.1fm (snapped=%llu)",
+                 vehicleId, (double)dist, g_vssDiag.posSnapped);
+        }
+    }
+}
+
 static const BYTE* FindWorldBuildingByIdLeafSeh(const BYTE* w, int bldId)
 {
     if (!w || bldId < 0) return nullptr;
@@ -3686,6 +3691,7 @@ static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
                 ClearVehiclePathStateAfterSchedHeal(v);
                 ApplyVehicleTranslationWithChildren(v, dx, dy, dz, false);
                 g_vssDiag.posSnapped++;
+                LogActivePathRoadResetSnap(e.vehicleId, distSq);
                 changed = true;
             } else if (distSq < 250000.0f) {
                 ApplyBoundedActivePathCatchup(v, e.vehicleId, dx, dy, dz, distSq);

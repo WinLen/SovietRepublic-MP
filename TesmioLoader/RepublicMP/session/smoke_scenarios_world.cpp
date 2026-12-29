@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // See smoke_scenarios_world.h.
 #include "smoke_scenarios_world.h"
+#include "smoke_scenarios_capture.h"
 #include "achievements.h"
 #include "smoke_driver.h"
 #include "smoke_world_probe.h"
@@ -321,6 +322,31 @@ static void RestoreF1WireframeIfArmed()
     s_wave2.f1Armed = false;
 }
 
+struct SmokeDoRoadHealState {
+    int phase; // 0=init, 1=wait_temp_do, 2=wait_link_debounce, 3=wait_unlink, 4=wait_demolish_do, 5=done
+    bool placedTempDo;
+    int doOwner;
+    char doType[64];
+    float doCand[3];
+    float doPos[3];
+    unsigned long long doPtr;
+    int doId;
+    unsigned long long targetPtr;
+    int targetId;
+    bool linkSubmitted;
+    bool debounceVerified;
+    unsigned char rebuildAfter;
+    float debounceAfter;
+    bool roadVehFound;
+    bool roadVehActiveSegNonNull;
+    bool roadVehNotBayDocked;
+    unsigned roadVehId;
+    unsigned long long waitTick;
+    unsigned long long submitMs;
+};
+
+static SmokeDoRoadHealState s_doRoad = {};
+
 void SmokeWorld_Reset(SmokeWorldScenarios* s)
 {
     if (!s) return;
@@ -328,6 +354,7 @@ void SmokeWorld_Reset(SmokeWorldScenarios* s)
     memset(&s_wave2, 0, sizeof(s_wave2));
     memset(&s_adv, 0, sizeof(s_adv));
     memset(&s_farm, 0, sizeof(s_farm));
+    memset(&s_doRoad, 0, sizeof(s_doRoad));
     if ((s_cat6LshiftArmed || s->cat6Armed) && s_worldExeBase) {
         (void)SafeWritePod(const_cast<unsigned char*>(s_worldExeBase) + HUD_MOUSE_STATE_RVA + 0x2Au,
                            static_cast<unsigned char>(0u));
@@ -4559,7 +4586,16 @@ void SmokeWorld_TickNetVehDemolAndRailUpg(SmokeWorldScenarios* s, bool isHost,
 void SmokeWorld_TickSoftSyncBldProdConverge(SmokeWorldScenarios* s, bool isHost,
                                             unsigned long long startTick, unsigned long long tick)
 {
-    if (!s || isHost || !s_worldExeBase || startTick == 0ULL || s->softBldPhase >= 2) return;
+    if (!s || !s_worldExeBase || startTick == 0ULL || s->softBldPhase >= 2) return;
+    if (isHost) {
+        // Group B2 intentionally excludes +0xDE4 from consensus hashBuildings, so trigger one
+        // authoritative SoftSync sweep right after Client perturbs +0xDE4/+0xDE0/+0xDE8.
+        if (s->softBldPhase == 0 && tick >= startTick + 2ULL) {
+            s->softBldPhase = 2;
+            VehicleSoftSync_RequestImmediate();
+        }
+        return;
+    }
 
     if (s->softBldPhase == 0 && tick >= startTick) {
         int bIdx = -1;
@@ -7038,6 +7074,393 @@ void SmokeWorld_TickFarmFieldsEndToEnd(SmokeWorldScenarios* s, bool isHost, bool
     case 3: FarmFieldsPhase3VerifyAndAssign(s, isHost, isPrimaryClient, twoStates, tick, role); break;
     case 4: FarmFieldsPhase4VerifyAndCleanup(isHost, isPrimaryClient, tick); break;
     case 5: FarmFieldsPhase5Finalize(s, isPrimaryClient, tick, role); break;
+    default: break;
+    }
+}
+
+static bool FindOwnedDistributionOfficeAndTarget(int owner, bool requireCompletedDo,
+                                                 unsigned long long* outDoPtr, int* outDoId,
+                                                 unsigned long long* outTargetPtr, int* outTargetId)
+{
+    if (!s_worldExeBase || !outDoPtr || !outDoId || !outTargetPtr || !outTargetId) return false;
+    uintptr_t beg = 0, end = 0;
+    if (!SafeReadPod(s_worldExeBase + VEC_BUILDINGS_BEGIN_RVA, &beg) ||
+        !SafeReadPod(s_worldExeBase + VEC_BUILDINGS_END_RVA, &end) ||
+        !IsPointerLikeX64(beg) || end <= beg || ((end - beg) % sizeof(uintptr_t)) != 0u) {
+        return false;
+    }
+    const size_t count = static_cast<size_t>((end - beg) / sizeof(uintptr_t));
+    if (count > 65536u) return false;
+    unsigned long long foundDo = 0ULL;
+    int foundDoId = -1;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t bp = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bp) ||
+            !IsPointerLikeX64(bp)) {
+            continue;
+        }
+        uintptr_t tp = 0;
+        int cat = -1, id = -1;
+        float pos[3] = {};
+        float prog = 0.0f;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bp + BLD_TYPE_OFFSET), &tp) ||
+            !IsPointerLikeX64(tp) ||
+            !SafeReadPod(reinterpret_cast<const int*>(tp + BLD_TYPE_CATEGORY_OFFSET), &cat) ||
+            cat != BLD_CAT_DISTRIBUTION_OFFICE ||
+            !SafeReadPod(reinterpret_cast<const int*>(bp), &id) ||
+            !SafeMemcpyPod(pos, reinterpret_cast<const void*>(bp + OBJ_POS_OFFSET), sizeof(pos)) ||
+            !SafeReadPod(reinterpret_cast<const float*>(bp + BLD_PROGRESS_OFFSET), &prog) ||
+            (requireCompletedDo && prog < 0.99f)) {
+            continue;
+        }
+        if (TwoStates_IsActive() && TwoStates_GetBuildingOwner(id, pos[0], pos[2]) != owner) continue;
+        foundDo = static_cast<unsigned long long>(bp);
+        foundDoId = id;
+        break;
+    }
+    if (!foundDo) return false;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t bp = 0;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &bp) ||
+            !IsPointerLikeX64(bp) || static_cast<unsigned long long>(bp) == foundDo) {
+            continue;
+        }
+        int id = -1;
+        float pos[3] = {};
+        float prog = 0.0f;
+        if (!SafeReadPod(reinterpret_cast<const int*>(bp), &id) ||
+            !SafeMemcpyPod(pos, reinterpret_cast<const void*>(bp + OBJ_POS_OFFSET), sizeof(pos)) ||
+            !SafeReadPod(reinterpret_cast<const float*>(bp + BLD_PROGRESS_OFFSET), &prog) ||
+            prog < 0.99f) {
+            continue;
+        }
+        if (TwoStates_IsActive() && TwoStates_GetBuildingOwner(id, pos[0], pos[2]) != owner) continue;
+        unsigned char existingFlag = 0u;
+        unsigned existingVec0 = 0u;
+        if (CargoSettings_ReadSmokeHalfState(1, foundDo, static_cast<unsigned long long>(bp), 0u,
+                                             &existingFlag, &existingVec0)) {
+            continue;
+        }
+        *outDoPtr = foundDo;
+        *outDoId = foundDoId;
+        *outTargetPtr = static_cast<unsigned long long>(bp);
+        *outTargetId = id;
+        return true;
+    }
+    return false;
+}
+
+struct SmokeRoadVehProbeInfo {
+    const BYTE* veh;
+    unsigned vehId;
+    bool hasSeg;
+    bool hasBay;
+    bool inTransit;
+};
+
+static bool ReadRoadVehProbeCandidate(const BYTE* v, int idx, int wantOwner, SmokeRoadVehProbeInfo* out)
+{
+    if (!v || !out) return false;
+    if (wantOwner != 0 && TwoStates_IsActive() && TwoStates_GetVehicleOwner(idx, v) != wantOwner) {
+        return false;
+    }
+    uintptr_t vType = 0, curBld = 0, bayBld = 0, activeSeg = 0;
+    int vCat = -1;
+    unsigned vId = 0u;
+    uint8_t roadFlag = 0u, bayWait = 0u, bayArr = 0u;
+    if (!SafeReadPod(v + VEH_TYPE_PTR_OFFSET, &vType) || !IsPointerLikeX64(vType) ||
+        !SafeReadPod(reinterpret_cast<const int*>(vType + VEH_TYPE_CATEGORY_OFFSET), &vCat) ||
+        !SafeReadPod(v + VEH_ID_OFFSET, &vId) ||
+        !SafeReadPod(v + VEH_IS_RAIL_FLAG_OFFSET, &roadFlag) ||
+        !SafeReadPod(v + VEH_CUR_BLD_OFFSET, &curBld) ||
+        !SafeReadPod(v + VEH_BAY_TARGET_BLD_OFFSET, &bayBld) ||
+        !SafeReadPod(v + VEH_ACTIVE_NET_SEG_OFFSET, &activeSeg) ||
+        !SafeReadPod(v + VEH_BAY_WAITING_FLAG_OFFSET, &bayWait) ||
+        !SafeReadPod(v + VEH_BAY_ARRIVED_FLAG_OFFSET, &bayArr)) {
+        return false;
+    }
+    const bool isRoad = (roadFlag != 0u) || (vCat < 3 || vCat > 9);
+    if (!isRoad) return false;
+    out->veh = v;
+    out->vehId = vId;
+    out->hasSeg = IsPointerLikeX64(activeSeg);
+    out->hasBay = IsPointerLikeX64(bayBld);
+    out->inTransit = (curBld == 0u) && !(out->hasBay && (bayWait != 0u || bayArr != 0u));
+    return true;
+}
+
+static bool MatchesRoadVehProbePass(int pass, const SmokeRoadVehProbeInfo& info)
+{
+    if (pass == 0) return info.inTransit && info.hasSeg && info.hasBay;
+    if (pass <= 2) return info.inTransit && info.hasSeg;
+    if (pass == 3) return info.inTransit;
+    return !info.hasBay;
+}
+
+static bool ProbeInTransitRoadVehicleActiveSeg(int preferredOwner, bool twoStates)
+{
+    if (!s_worldExeBase) return false;
+    uintptr_t beg = 0, end = 0;
+    if (!SafeReadPod(s_worldExeBase + WORLD_RVA + WORLD_VEHICLES_OFFSET, &beg) ||
+        !SafeReadPod(s_worldExeBase + WORLD_RVA + WORLD_VEHICLES_OFFSET + 8u, &end) ||
+        !IsPointerLikeX64(beg) || end <= beg || ((end - beg) % sizeof(uintptr_t)) != 0u) {
+        return false;
+    }
+    const size_t count = static_cast<size_t>((end - beg) / sizeof(uintptr_t));
+    if (count > 65536u) return false;
+    for (int pass = 0; pass < 5; ++pass) {
+        const int wantOwner = (pass <= 1) ? preferredOwner
+                            : ((pass == 2 && twoStates) ? (preferredOwner == 1 ? 2 : 1) : 0);
+        for (size_t i = 0; i < count; ++i) {
+            uintptr_t vp = 0;
+            if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(beg + i * sizeof(uintptr_t)), &vp) ||
+                !IsPointerLikeX64(vp)) {
+                continue;
+            }
+            SmokeRoadVehProbeInfo info = {};
+            if (!ReadRoadVehProbeCandidate(reinterpret_cast<const BYTE*>(vp), static_cast<int>(i),
+                                           wantOwner, &info) ||
+                !MatchesRoadVehProbePass(pass, info)) {
+                continue;
+            }
+            s_doRoad.roadVehFound = true;
+            s_doRoad.roadVehId = info.vehId;
+            s_doRoad.roadVehActiveSegNonNull = info.hasSeg;
+            s_doRoad.roadVehNotBayDocked = !VehicleSoftSync_IsVehicleActivelyBayDockedForTest(info.veh, false);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool DoRoadBeginLinkEdit(bool isHost, bool isPrimaryClient, unsigned long long tick)
+{
+    const bool isSubmitter = (s_doRoad.doOwner == 2) ? isPrimaryClient : isHost;
+    if (isSubmitter) {
+        if (isPrimaryClient) s_doRoad.submitMs = GetTickCount64();
+        if (!CargoSettings_SubmitSmokeBuildingLink(s_doRoad.doPtr, s_doRoad.targetPtr, true, true, true)) {
+            return false;
+        }
+    }
+    s_doRoad.linkSubmitted = true;
+    s_doRoad.waitTick = tick + 16ULL;
+    s_doRoad.phase = 2;
+    return true;
+}
+
+static void DoRoadPhase0Init(const SmokeWorldScenarios* s, bool isHost, bool isPrimaryClient,
+                             bool twoStates, unsigned long long startTick, unsigned long long tick,
+                             const char* role)
+{
+    if (tick < startTick) return;
+    (void)ProbeInTransitRoadVehicleActiveSeg(1, twoStates);
+    s_doRoad.doOwner = 1;
+    bool haveDo = FindOwnedDistributionOfficeAndTarget(1, true, &s_doRoad.doPtr, &s_doRoad.doId,
+                                                       &s_doRoad.targetPtr, &s_doRoad.targetId);
+    if (!haveDo && twoStates) {
+        haveDo = FindOwnedDistributionOfficeAndTarget(2, true, &s_doRoad.doPtr, &s_doRoad.doId,
+                                                      &s_doRoad.targetPtr, &s_doRoad.targetId);
+        if (haveDo) s_doRoad.doOwner = 2;
+    }
+    if (haveDo) {
+        if (!DoRoadBeginLinkEdit(isHost, isPrimaryClient, tick)) {
+            s_doRoad.phase = 5;
+            LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, "FAILED",
+                        "submit_do_link_failed");
+            return;
+        }
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "existing_do=%d,target=%d,owner=%d",
+                    s_doRoad.doId, s_doRoad.targetId, s_doRoad.doOwner);
+        LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, "SUBMITTED", det);
+        return;
+    }
+    // Fallback when map has no pre-existing DO: place a temporary DO on owner=1 and demolish cleanly.
+    static const char* const kDoNames[] = {
+        "distribution_office_small", "distribution_office", "distribution_office_medium"
+    };
+    float sites[4][3] = {};
+    float dir[3] = {};
+    const bool haveType = SmokeProbe_FindBuildingTypeInMenu(kDoNames, 3, BLD_CAT_DISTRIBUTION_OFFICE,
+                                                            s_doRoad.doType, sizeof(s_doRoad.doType));
+    const int nSites = haveType ? SmokeProbe_FindClearBuildSites(1, false, 64.0f, sites, dir, 4) : 0;
+    if (!haveType || nSites <= 0) {
+        s_doRoad.phase = 5;
+        LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, "FAILED",
+                    "no_do_type_or_site");
+        return;
+    }
+    memcpy(s_doRoad.doCand, sites[0], sizeof(s_doRoad.doCand));
+    s_doRoad.placedTempDo = true;
+    s_doRoad.doOwner = 1;
+    if (isHost) {
+        SubmitPlaceBuilding(s_doRoad.doType, s_doRoad.doCand, true, BUILD_PLACE_PICK_NO_AUTOCONN, 0);
+    }
+    s_doRoad.waitTick = tick + 14ULL;
+    s_doRoad.phase = 1;
+    char det[128] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE, "temp_do=%s", s_doRoad.doType);
+    LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, "SUBMITTED", det);
+}
+
+static void DoRoadPhase1WaitTempDo(const SmokeWorldScenarios* s, bool isHost, bool isPrimaryClient,
+                                   bool twoStates, unsigned long long tick, const char* role)
+{
+    int cat = -1;
+    const bool nearFound = SmokeProbe_FindNewestBuildingNear(s_doRoad.doCand, 32.0f, s_doRoad.doPos, &cat);
+    const bool ready = nearFound &&
+        FindOwnedDistributionOfficeAndTarget(1, false, &s_doRoad.doPtr, &s_doRoad.doId,
+                                             &s_doRoad.targetPtr, &s_doRoad.targetId);
+    if (!ready) {
+        if (tick >= s_doRoad.waitTick) {
+            if (nearFound && isHost && s_doRoad.placedTempDo) {
+                SubmitDemolishBuilding(s_doRoad.doPos, BLD_CAT_DISTRIBUTION_OFFICE, true);
+            }
+            s_doRoad.phase = 5;
+            LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, "FAILED",
+                        nearFound ? "temp_do_not_in_bld_vec" : "temp_do_timeout");
+        }
+        return;
+    }
+    (void)ProbeInTransitRoadVehicleActiveSeg(1, twoStates);
+    if (!DoRoadBeginLinkEdit(isHost, isPrimaryClient, tick)) {
+        if (isHost && s_doRoad.placedTempDo) {
+            SubmitDemolishBuilding(s_doRoad.doPos, BLD_CAT_DISTRIBUTION_OFFICE, true);
+        }
+        s_doRoad.phase = 5;
+        LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, "FAILED",
+                    "temp_do_link_submit_failed");
+    }
+}
+
+static void DoRoadPhase2WaitDebounce(const SmokeWorldScenarios* s, bool isHost, bool isPrimaryClient,
+                                     bool twoStates, unsigned long long tick, const char* role)
+{
+    if (!s_doRoad.roadVehFound || !s_doRoad.roadVehActiveSegNonNull) {
+        (void)ProbeInTransitRoadVehicleActiveSeg(s_doRoad.doOwner, twoStates);
+    }
+    unsigned char flag = 0u;
+    unsigned vec0 = 0u;
+    const bool linked = CargoSettings_ReadSmokeHalfState(1, s_doRoad.doPtr, s_doRoad.targetPtr, 0u,
+                                                         &flag, &vec0) &&
+                        flag == 1u && vec0 > 0u;
+    if (!linked) {
+        if (tick >= s_doRoad.waitTick) {
+            if (isHost && s_doRoad.placedTempDo) {
+                SubmitDemolishBuilding(s_doRoad.doPos, BLD_CAT_DISTRIBUTION_OFFICE, true);
+            }
+            s_doRoad.phase = 5;
+            LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, "FAILED",
+                        "do_link_timeout");
+        }
+        return;
+    }
+    unsigned char rb = 0u;
+    float deb = 0.0f;
+    const bool readOk = SafeReadPod(reinterpret_cast<const unsigned char*>(s_doRoad.doPtr + BLD_DO_REBUILD_FLAG_OFFSET), &rb) &&
+                        SafeReadPod(reinterpret_cast<const float*>(s_doRoad.doPtr + BLD_DO_DEBOUNCE_TIMER_OFFSET), &deb);
+    s_doRoad.rebuildAfter = rb;
+    s_doRoad.debounceAfter = deb;
+    s_doRoad.debounceVerified = readOk && (rb == 1u) && (deb > 0.1f) && (deb <= 3.01f);
+
+    const bool isSubmitter = (s_doRoad.doOwner == 2) ? isPrimaryClient : isHost;
+    if (isSubmitter) {
+        (void)SmokeCapture_SubmitRemoveBuildingLink(s_doRoad.doPtr, s_doRoad.targetPtr);
+    }
+    s_doRoad.waitTick = tick + 14ULL;
+    s_doRoad.phase = 3;
+}
+
+static void DoRoadPhase3WaitUnlink(const SmokeWorldScenarios* s, bool isHost, bool isPrimaryClient,
+                                   bool twoStates, unsigned long long tick, const char* role)
+{
+    if (!s_doRoad.roadVehFound || !s_doRoad.roadVehActiveSegNonNull) {
+        (void)ProbeInTransitRoadVehicleActiveSeg(s_doRoad.doOwner, twoStates);
+    }
+    unsigned char flag = 0u;
+    unsigned vec0 = 0u;
+    const bool stillLinked = CargoSettings_ReadSmokeHalfState(1, s_doRoad.doPtr, s_doRoad.targetPtr, 0u,
+                                                              &flag, &vec0);
+    if (stillLinked && tick < s_doRoad.waitTick) return;
+    if (s_doRoad.placedTempDo) {
+        if (isHost) {
+            SubmitDemolishBuilding(s_doRoad.doPos, BLD_CAT_DISTRIBUTION_OFFICE, true);
+        }
+        s_doRoad.waitTick = tick + 12ULL;
+        s_doRoad.phase = 4;
+        return;
+    }
+    const bool unlinked = !stillLinked;
+    const bool roadOk = s_doRoad.roadVehFound && s_doRoad.roadVehNotBayDocked;
+    const bool ok = s_doRoad.debounceVerified && unlinked && roadOk;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_DO_ROAD_HEAL] role=%s doId=%d rb=%u deb=%.2f unlinked=%d vehId=%u seg798=%d notDocked=%d tempDo=0 ok=%d",
+                   role, s_doRoad.doId, static_cast<unsigned>(s_doRoad.rebuildAfter), s_doRoad.debounceAfter,
+                   unlinked ? 1 : 0, s_doRoad.roadVehId, s_doRoad.roadVehActiveSegNonNull ? 1 : 0,
+                   s_doRoad.roadVehNotBayDocked ? 1 : 0, ok ? 1 : 0);
+    if (isPrimaryClient && ok && s_doRoad.submitMs > 0ULL) {
+        SmokeProbe_EmitClientLatency("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT", s_doRoad.submitMs);
+    }
+    s_doRoad.phase = 5;
+    char det[160] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "rb=%u,deb=%.2f,unlinked=%d,veh=%u,seg798=%d,notDocked=%d",
+                static_cast<unsigned>(s_doRoad.rebuildAfter), s_doRoad.debounceAfter,
+                unlinked ? 1 : 0, s_doRoad.roadVehId, s_doRoad.roadVehActiveSegNonNull ? 1 : 0,
+                s_doRoad.roadVehNotBayDocked ? 1 : 0);
+    LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, ok ? "VERIFIED" : "FAILED", det);
+}
+
+static void DoRoadPhase4WaitTempDemol(const SmokeWorldScenarios* s, bool isPrimaryClient,
+                                      bool twoStates, unsigned long long tick, const char* role)
+{
+    if (!s_doRoad.roadVehFound || !s_doRoad.roadVehActiveSegNonNull) {
+        (void)ProbeInTransitRoadVehicleActiveSeg(s_doRoad.doOwner, twoStates);
+    }
+    float dummyPos[3] = {};
+    int dummyCat = -1;
+    const bool gone = !SmokeProbe_FindNewestBuildingNear(s_doRoad.doPos, 16.0f, dummyPos, &dummyCat);
+    uint8_t collapseActive = 0u;
+    if (!gone && s_doRoad.doPtr != 0ULL &&
+        SmokeProbe_IsObjectPtrLiveWithId(s_worldExeBase, VEC_BUILDINGS_BEGIN_RVA, 0u,
+                                         s_doRoad.doPtr, s_doRoad.doId)) {
+        (void)SafeReadPod(reinterpret_cast<const uint8_t*>(s_doRoad.doPtr + BLD_COLLAPSE_ACTIVE_OFFSET),
+                          &collapseActive);
+    }
+    if (!gone && tick < s_doRoad.waitTick) return;
+    const bool demolOk = gone || (collapseActive != 0u);
+    const bool roadOk = s_doRoad.roadVehFound && s_doRoad.roadVehNotBayDocked;
+    const bool ok = s_doRoad.debounceVerified && demolOk && roadOk;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_DO_ROAD_HEAL] role=%s doId=%d rb=%u deb=%.2f gone=%d col=%u vehId=%u seg798=%d notDocked=%d tempDo=1 ok=%d",
+                   role, s_doRoad.doId, static_cast<unsigned>(s_doRoad.rebuildAfter), s_doRoad.debounceAfter,
+                   gone ? 1 : 0, static_cast<unsigned>(collapseActive), s_doRoad.roadVehId,
+                   s_doRoad.roadVehActiveSegNonNull ? 1 : 0, s_doRoad.roadVehNotBayDocked ? 1 : 0, ok ? 1 : 0);
+    if (isPrimaryClient && ok && s_doRoad.submitMs > 0ULL) {
+        SmokeProbe_EmitClientLatency("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT", s_doRoad.submitMs);
+    }
+    s_doRoad.phase = 5;
+    char det[160] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "rb=%u,deb=%.2f,gone=%d,col=%u,veh=%u,seg798=%d,notDocked=%d",
+                static_cast<unsigned>(s_doRoad.rebuildAfter), s_doRoad.debounceAfter,
+                gone ? 1 : 0, static_cast<unsigned>(collapseActive), s_doRoad.roadVehId,
+                s_doRoad.roadVehActiveSegNonNull ? 1 : 0, s_doRoad.roadVehNotBayDocked ? 1 : 0);
+    LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, ok ? "VERIFIED" : "FAILED", det);
+}
+
+void SmokeWorld_TickDoDebounceAndInTransitRoadHeal(SmokeWorldScenarios* s, bool isHost, bool twoStates,
+                                                   unsigned long long startTick, unsigned long long tick)
+{
+    if (!s || !s_worldExeBase || startTick == 0ULL || s_doRoad.phase >= 5) return;
+    const bool isPrimaryClient = !isHost && IsPrimarySmokeClientInstance();
+    const char* role = isHost ? "HOST" : "CLIENT";
+    switch (s_doRoad.phase) {
+    case 0: DoRoadPhase0Init(s, isHost, isPrimaryClient, twoStates, startTick, tick, role); break;
+    case 1: DoRoadPhase1WaitTempDo(s, isHost, isPrimaryClient, twoStates, tick, role); break;
+    case 2: DoRoadPhase2WaitDebounce(s, isHost, isPrimaryClient, twoStates, tick, role); break;
+    case 3: DoRoadPhase3WaitUnlink(s, isHost, isPrimaryClient, twoStates, tick, role); break;
+    case 4: DoRoadPhase4WaitTempDemol(s, isPrimaryClient, twoStates, tick, role); break;
     default: break;
     }
 }

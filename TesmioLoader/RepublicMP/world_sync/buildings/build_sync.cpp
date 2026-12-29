@@ -39,12 +39,6 @@
 #ifndef UNIVERSAL_THIS_RVA
 #define UNIVERSAL_THIS_RVA 0xA1EF20      // placement god-object (thisPtr)
 #endif
-#ifndef ACTIVE_C3D_CAMERA_PTR_RVA
-#define ACTIVE_C3D_CAMERA_PTR_RVA 0xA34DD0u
-#endif
-#ifndef C3D_CAMERA_POS_OFFSET
-#define C3D_CAMERA_POS_OFFSET 0x0080u
-#endif
 #ifndef TIMER_RVA
 #define TIMER_RVA 0xA1EEF0u
 #endif

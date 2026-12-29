@@ -2182,8 +2182,11 @@ static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long lo
         if (urgentSoftHealableDiff) {
             VehicleSoftSync_RequestImmediateSweep();
         } else if (g_lastVehPosOnlyImmediateTick == 0 || tick >= g_lastVehPosOnlyImmediateTick + 180) {
-            g_lastVehPosOnlyImmediateTick = tick;
-            VehicleSoftSync_RequestImmediate();
+            const unsigned long long lastDone = VehicleSoftSync_LastSweepDoneTick();
+            if (lastDone == 0ULL || tick >= lastDone + 90ULL) {
+                g_lastVehPosOnlyImmediateTick = tick;
+                VehicleSoftSync_RequestImmediate();
+            }
         }
         const unsigned curMask =
             (bldSoftDiff ? 1u : 0u) |

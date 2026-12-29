@@ -786,7 +786,7 @@ bool CargoSettings_ApplyCommand(const void* data, size_t size)
     Logf("republicmp  CARGO: %s %u (%s) of %s #%d: %s", kRecordText[kindIdx], resolvedRecord, half ? "unloading" : "loading",
          kObjectText[kindIdx], ref.place, why ? why : "made");
     if (why == nullptr) {
-        VehicleSoftSync_RequestImmediateSweep();
+        VehicleSoftSync_RequestImmediate();
     }
     return why == nullptr;
 }

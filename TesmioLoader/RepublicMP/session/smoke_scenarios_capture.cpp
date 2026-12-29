@@ -308,7 +308,7 @@ static unsigned long long FindLiveBuildingPtrNearPos(const unsigned char* exeBas
     return best;
 }
 
-static bool SubmitSmokeRemoveBuildingLink(unsigned long long srcBld, unsigned long long dstBld)
+bool SmokeCapture_SubmitRemoveBuildingLink(unsigned long long srcBld, unsigned long long dstBld)
 {
     if (!srcBld || !dstBld || !Commands_Capturing()) return false;
     // Standard Lockstep UI call sites: 0x7A4AFA (remove partner back-ref 0x1E2120)
@@ -448,7 +448,7 @@ static void StepCargoLinkHost(SmokeCargoStep* st, int gen, const unsigned char* 
                              flag == 1u && vec0 > 0u;
         if (!created && tick < st->waitUntilTick) return;
         if (!created) {
-            (void)SubmitSmokeRemoveBuildingLink(st->objPtr, st->targetPtr);
+            (void)SmokeCapture_SubmitRemoveBuildingLink(st->objPtr, st->targetPtr);
             st->stage = 4;
             char det[64] = {};
             _snprintf_s(det, sizeof(det), _TRUNCATE, "create_mismatch_flag=%u_vec0=%u",
@@ -457,14 +457,14 @@ static void StepCargoLinkHost(SmokeCargoStep* st, int gen, const unsigned char* 
             return;
         }
         if (!HasPartnerBackRef(st->objPtr, st->targetPtr)) {
-            (void)SubmitSmokeRemoveBuildingLink(st->objPtr, st->targetPtr);
+            (void)SmokeCapture_SubmitRemoveBuildingLink(st->objPtr, st->targetPtr);
             st->stage = 4;
             LogCaptureActRole(gen, tick, "CARGO_SETTINGS_LINK_HOST", "HOST", "FAILED", "partner_backref_missing");
             return;
         }
         // Second mutation triggers real 0x124C10 destructor on live heap vec[0] + non-zero +0x30 scalar!
         if (!CargoSettings_SubmitSmokeBuildingLink(st->objPtr, st->targetPtr, false, false, false)) {
-            (void)SubmitSmokeRemoveBuildingLink(st->objPtr, st->targetPtr);
+            (void)SmokeCapture_SubmitRemoveBuildingLink(st->objPtr, st->targetPtr);
             st->stage = 4;
             LogCaptureActRole(gen, tick, "CARGO_SETTINGS_LINK_HOST", "HOST", "FAILED", "submit_link_update_failed");
             return;
@@ -480,7 +480,7 @@ static void StepCargoLinkHost(SmokeCargoStep* st, int gen, const unsigned char* 
                              flag == 0u && vec0 == 0u;
         if (!cleared && tick < st->waitUntilTick) return;
         if (!cleared) {
-            (void)SubmitSmokeRemoveBuildingLink(st->objPtr, st->targetPtr);
+            (void)SmokeCapture_SubmitRemoveBuildingLink(st->objPtr, st->targetPtr);
             st->stage = 4;
             char det[64] = {};
             _snprintf_s(det, sizeof(det), _TRUNCATE, "clear_mismatch_flag=%u_vec0=%u",
@@ -488,7 +488,7 @@ static void StepCargoLinkHost(SmokeCargoStep* st, int gen, const unsigned char* 
             LogCaptureActRole(gen, tick, "CARGO_SETTINGS_LINK_HOST", "HOST", "FAILED", det);
             return;
         }
-        if (!SubmitSmokeRemoveBuildingLink(st->objPtr, st->targetPtr)) {
+        if (!SmokeCapture_SubmitRemoveBuildingLink(st->objPtr, st->targetPtr)) {
             st->stage = 4;
             LogCaptureActRole(gen, tick, "CARGO_SETTINGS_LINK_HOST", "HOST", "FAILED", "submit_link_remove_failed");
             return;

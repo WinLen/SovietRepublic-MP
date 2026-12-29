@@ -353,6 +353,7 @@ int main()
         { "V1839_PlayerBugsAndCrashGuards (covered_mck 49B CRLF, 1920-1950 Pre-Made Map, Shortlist Fast-Path, P1..P5 Crash Guards)", &Test_V1839_PlayerBugsAndCrashGuards },
         { "V1839_DesyncFixesAndSoftSync (D1a/D1b/E01 Cit+Customs+Lobby, D3/A3/D4 Place+Demol+Ped, A1/D2a-c/D5 Research+Bay+CO+Container+Sweep)", &Test_V1839_DesyncFixesAndSoftSync },
         { "V1839_FarmFieldsEndToEnd (Placement/Constructions Vis+Dedup, TwoStates 1x Weight, SoftSync List0+Parked+CropStage)", &Test_V1839_FarmFieldsEndToEnd },
+        { "V1841_TelemetryFixesAndGuards (Goldberg/DX11, DO+0xFC0, Step7Barrier, Road+0x798/Cargo/CO, Cam/Timer/Footpath/endPort, CitSample)", &Test_V1841_TelemetryFixesAndGuards },
     };
 
     for (const auto& tc : kTests) {

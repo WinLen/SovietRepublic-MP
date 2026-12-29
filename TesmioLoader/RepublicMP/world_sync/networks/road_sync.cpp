@@ -98,12 +98,6 @@ static const unsigned int kHoverPtrRvas[] = { 0xA2E698, 0xA2E610, 0xA2E608, 0xA2
 #define MGR_VALID_OFFSET 0x315            // byte: 1 = current route is buildable
 #define MGR_ERROR_CATEGORY_OFFSET 0x318   // int: -1 = no error
 #define MGR_ERROR_SUBCODE_OFFSET 0x31c
-#ifndef NET_MGR_PREVIEW_ACCUM_OFFSET
-#define NET_MGR_PREVIEW_ACCUM_OFFSET 0x0324u // float: preview timer accumulator (0x1405235C2)
-#endif
-#ifndef NET_MGR_PREVIEW_VALID_OFFSET
-#define NET_MGR_PREVIEW_VALID_OFFSET 0x0530u // uint8_t: preview variant/port gate byte (0x1405254EE)
-#endif
 #define MGR_HOVER_SEGMENT_COPY_OFFSET 0x3b8
 #define MGR_ROAD_LINK_OFFSET 0x360        // footpath tool: road segment the path joins (fc040 copies 0xA2E638)
 #define MGR_ROAD_LINK_EXTRA_OFFSET 0x370  // ... and 0xA2E648

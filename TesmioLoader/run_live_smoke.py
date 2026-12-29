@@ -2462,8 +2462,10 @@ def evaluate_v1818_markers(
                 failures.append(f"HOST Diagnostics.log missing {name}")
 
         cli_catchup_pat = (
-            r'SOFT_SYNC:\s+active-path catch-up id=\d+ '
+            r'SOFT_SYNC:\s+(?:active-path catch-up id=\d+ '
             r'dist=(?:[5-9]\d|\d{3,})\.\dm -> step=(?:1[5-9]|2\d|30)\.\dm \(blended=\d+\)'
+            r'|active-path road reset\+snap id=\d+ '
+            r'dist=(?:[5-9]\d|\d{3,})\.\dm \(snapped=\d+\))'
         )
         if not re.search(cli_catchup_pat, client_diag, re.MULTILINE):
             failures.append("CLIENT Diagnostics.log missing soft_sync_active_path_catchup (>=50m)")
@@ -3351,6 +3353,8 @@ def required_steps_for_profile(
             ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
             ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "HOST"),
             ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
+            ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "HOST"),
+            ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT"),
         ])
     elif mode != 0:
         common.extend([
@@ -3429,6 +3433,8 @@ def required_steps_for_profile(
             ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
             ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "HOST"),
             ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
+            ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "HOST"),
+            ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT"),
         ])
         if mode != 0:
             common.extend([
@@ -4426,6 +4432,11 @@ def _self_test_v1818_gates() -> None:
     no_catchup_cli = "\n".join(l for l in full_cli_diag.splitlines() if "active-path catch-up" not in l)
     fails_no_cu = evaluate_v1818_markers("full", False, full_host_diag, no_catchup_cli, client_tl=full_cli_tl, host_tl=full_host_tl)
     assert fails_no_cu and any("soft_sync_active_path_catchup" in f for f in fails_no_cu)
+    road_reset_cli = no_catchup_cli + "\nrepublicmp  SOFT_SYNC: active-path road reset+snap id=2 dist=72.1m (snapped=1)\n"
+    assert not evaluate_v1818_markers("full", False, full_host_diag, road_reset_cli, client_tl=full_cli_tl, host_tl=full_host_tl)
+    sub50_road_reset_cli = no_catchup_cli + "\nrepublicmp  SOFT_SYNC: active-path road reset+snap id=2 dist=32.0m (snapped=1)\n"
+    fails_sub50_rr = evaluate_v1818_markers("full", False, full_host_diag, sub50_road_reset_cli, client_tl=full_cli_tl, host_tl=full_host_tl)
+    assert fails_sub50_rr and any("soft_sync_active_path_catchup" in f for f in fails_sub50_rr)
 
     # 8. test_v1818_markers_rejects_missing_vis_norm_or_disaster_skip
     no_vis_host = "\n".join(l for l in full_host_diag.splitlines() if "normalized building visibility" not in l)
@@ -4544,6 +4555,8 @@ def _self_test_v1818_gates() -> None:
         ("BLD_CTRL_SUPPRESS_AUTOCONN", "CLIENT"),
         ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "HOST"),
         ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
+        ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "HOST"),
+        ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT"),
     ):
         assert new_step in req_full, f"Missing {new_step} in full"
         assert new_step in req_one, f"Missing {new_step} in one_state"

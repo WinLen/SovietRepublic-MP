@@ -48,6 +48,7 @@ void VehicleSoftSync_Reset();
 // (called when StateHash comparison notices vehicle logical or position drift).
 void VehicleSoftSync_RequestImmediate();
 void VehicleSoftSync_RequestImmediateSweep();
+unsigned long long VehicleSoftSync_LastSweepDoneTick();
 bool VehicleSoftSync_ConsumeImmediateRequestedForTest();
 
 // Host, main thread after a simulation tick completes.

@@ -151,7 +151,8 @@ unsigned BrushTools_GetOriginForTest()
 bool BrushTools_QueryForcedInputForTest(int getter)
 {
     if (getter < 0 || getter >= 2) return false;
-    return Answer(getter, nullptr);
+    if (g_forcedThread && g_forcedThread == GetCurrentThreadId()) return g_forced[getter];
+    return false;
 }
 
 // A stroke pays its cost on this PC's own run of the tool, the one with the
