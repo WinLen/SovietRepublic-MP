@@ -1,5 +1,5 @@
 ============================================================================
-  Workers & Resources: Soviet Republic — Кооператив (RepublicMP v1.8.39)
+  Workers & Resources: Soviet Republic — Кооператив (RepublicMP v1.8.40)
   Правила установки и совместной игры (RU) / Installation & Co-op Guide (EN)
 ============================================================================
 

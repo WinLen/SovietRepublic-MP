@@ -1,6 +1,6 @@
-[h1]☭ RepublicMP v1.8.39 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
+[h1]☭ RepublicMP v1.8.40 — Co-op Multiplayer for Workers & Resources: Soviet Republic[/h1]
 
-[b]What's new in v1.8.39 (Protocol 77):[/b] Fixed citizen shift-speed ([i]+0x670[/i]) and post-load sky/road-wetness ([i]SetSky[/i]) desyncs; building placement collision parity for underground pipes & off-camera roads ([i]0x5942B0[/i] shortlist + [i]presetCurveMode[/i]); road vehicle SoftSync ([i]>=50 m[/i] path reset/snap, corridor-lock/[i]pathNodeIdx[/i], [i]0..2[/i] office/woodcutting schedules, atomic docked storage); and [i]SteamAPI_Shutdown[/i] exit teardown & telemetry bundling. (Includes [b]v1.8.34–1.8.38[/b] Two-States pointer-keyed vehicle ownership & legacy-save healing, Ctrl/port-to-port auto-connections, 10-player One-State co-op, Gosplan lobby, hot-join, 4-mode speed/pause control, diagonal borders, [i]C3D_FOREST[/i], and DLL mod auto-sync.)
+[b]What's new in v1.8.40 (Protocol 77):[/b] Fixed "Mark E Covered" ([i]covered_mck[/i] 49-byte CRLF [i]bbox.bin[/i]) purchase; [b]1920–1950[/b] start year on premade maps ([i]header.bin[/i] check); football-field & huge-building hover FPS ([i]t_shortlistStamps[/i] + [i]a10 & 0xFF[/i]); sown farm fields ([i]$TYPE_FIELD[/i] construction overlap visibility, Two-States 1x weights, 2-slot fertility & crop-stage SoftSync [i]+0xE38/+0xE40[/i]); tourist/pedestrian/bay/CO/research desync fixes; and [i]Quadtree[/i], [i]XAudio2[/i], [i]UpdateHub[/i] & road-split crash guards. (Includes [b]v1.8.34–1.8.39[/b] citizen/SetSky determinism, [i]0x5942B0[/i] shortlist, Two-States pointer vehicle ownership & legacy-save healing, Ctrl/auto-connections, 10-player One-State co-op, Gosplan lobby, hot-join, 4-mode speed control, diagonal borders, [i]C3D_FOREST[/i], and DLL mod auto-sync.)
 
 Full-featured deterministic ([b]Lockstep[/b]) co-op mod featuring [b]1-click Steam P2P and Steam-free LAN auto-discovery[/b] (physical LAN, Radmin VPN, Hamachi, ZeroTier — works even without Steam running), seamless integration into the [b]native game UI[/b] (with game [b]v1.2.0.9[/b] support), [b]"One State (2–10 Players)"[/b] & [b]"Two States on One Map"[/b], [b]automatic Steam Workshop & DLL mod synchronization[/b], and butter-smooth [b]60–144+ FPS vehicle & camera interpolation[/b]!
 
@@ -25,7 +25,7 @@ Full-featured deterministic ([b]Lockstep[/b]) co-op mod featuring [b]1-click Ste
 [/list]
 
 [h2]🚀 Installation & Launch Rules:[/h2]
-[b]Important:[/b] All players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.39[/b].
+[b]Important:[/b] All players must run the same game version ([b]v1.2.0.9[/b]) and [b]RepublicMP v1.8.40[/b].
 
 [b]Method 1 — Via Steam Workshop (Recommended):[/b]
 1. Subscribe to this mod on Steam Workshop (all players).

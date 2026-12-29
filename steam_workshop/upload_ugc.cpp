@@ -578,7 +578,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed citizen shift-speed (+0x670) & post-load sky/road-wetness (SetSky) desyncs, building placement collision parity for underground pipes & off-camera roads (0x5942B0 shortlist), road vehicle SoftSync (>=50m snap, corridor/pathNodeIdx, 0..2 office schedules, atomic docked storage), and SteamAPI_Shutdown exit teardown.",
+                "v%s (Protocol %d) - Fixed Mark E Covered (covered_mck bbox) purchase, 1920-1950 start year on premade maps, football-field & huge-building hover FPS, sown farm fields ($TYPE_FIELD overlap, Two-States weights & crop-stage SoftSync), tourist/pedestrian/bay/CO/research desyncs, and Quadtree/XAudio2/UpdateHub/road-split crash guards.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());
