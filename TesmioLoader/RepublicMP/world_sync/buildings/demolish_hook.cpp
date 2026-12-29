@@ -344,7 +344,6 @@ struct SavedDemolishViewHeader {
 
 struct SavedDemolishMgrScope {
     __int64 mgr;
-    size_t committedBefore;
     SavedDemolishViewHeader lists[2];
     std::vector<__int64> scratch[2];
 };
@@ -358,19 +357,24 @@ struct DemolishWholeMapScopeState {
 
 static thread_local DemolishWholeMapScopeState t_demolishViewScope;
 
-static CRITICAL_SECTION* TryAcquireDemolishRendererLockLeaf()
+static bool TryAcquireDemolishRendererLockLeaf(CRITICAL_SECTION** outCs)
 {
-    if (!g_exeBase) return nullptr;
+    *outCs = nullptr;
+    if (!g_exeBase) return true;
+    bool ok = false;
     CRITICAL_SECTION* locked = nullptr;
     DiagLog_BeginSafeSeh();
     __try {
         const __int64 renderer = *reinterpret_cast<const __int64*>(g_exeBase + kDemolishRendererRva);
-        if (renderer && IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(renderer))) {
+        if (!renderer) {
+            ok = true; // unit tests / headless buffer without a live renderer
+        } else if (IsCanonicalAlignedPtrX64(reinterpret_cast<const void*>(renderer))) {
             CRITICAL_SECTION* cs = reinterpret_cast<CRITICAL_SECTION*>(renderer + kDemolishRendererCsOff);
             const ULONGLONG deadline = GetTickCount64() + (Determinism_IsActive() ? 500ull : 100ull);
             do {
                 if (TryEnterCriticalSection(cs)) {
                     locked = cs;
+                    ok = true;
                     break;
                 }
                 SwitchToThread();
@@ -378,9 +382,11 @@ static CRITICAL_SECTION* TryAcquireDemolishRendererLockLeaf()
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         locked = nullptr;
+        ok = false;
     }
     DiagLog_EndSafeSeh();
-    return locked;
+    *outCs = locked;
+    return ok;
 }
 
 static bool ReadManagerSegmentsAndViewsLeaf(__int64 mgr,
@@ -518,7 +524,11 @@ bool DemolishHook_BeginWholeMapViewListScope(__int64 worldPtr)
     CollectWorldNetworkManagers(worldPtr, mgrPtrs, &foundMgrs);
     if (foundMgrs <= 0) return false;
 
-    st.rendererCs = TryAcquireDemolishRendererLockLeaf();
+    CRITICAL_SECTION* lockedCs = nullptr;
+    if (!TryAcquireDemolishRendererLockLeaf(&lockedCs)) {
+        return false; // live renderer busy / timed out: never mutate +0xAA0/+0xAB8 unlocked
+    }
+    st.rendererCs = lockedCs;
     st.mgrCount = 0;
     for (int i = 0; i < foundMgrs; ++i) {
         const __int64* segBegin = nullptr;
@@ -528,7 +538,6 @@ bool DemolishHook_BeginWholeMapViewListScope(__int64 worldPtr)
 
         SavedDemolishMgrScope& slot = st.mgrs[st.mgrCount];
         slot.mgr = mgrPtrs[i];
-        slot.committedBefore = segCount;
         slot.lists[0] = headers[0];
         slot.lists[1] = headers[1];
         slot.scratch[0].assign(segCount + kDemolishViewListSlack, 0);
@@ -569,7 +578,7 @@ void DemolishHook_EndWholeMapViewListScope()
         size_t liveCount = 0;
         SavedDemolishViewHeader unusedHeaders[2] = {};
         const bool readAfter = ReadManagerSegmentsAndViewsLeaf(slot.mgr, &liveBegin, &liveCount, unusedHeaders);
-        const bool scrubDeleted = readAfter && liveCount < slot.committedBefore;
+        bool scrubDeleted = readAfter;
         sortedLive.clear();
         if (scrubDeleted && liveCount > 0u) {
             sortedLive.resize(liveCount);
@@ -577,6 +586,7 @@ void DemolishHook_EndWholeMapViewListScope()
                 std::sort(sortedLive.begin(), sortedLive.end());
             } else {
                 sortedLive.clear();
+                scrubDeleted = false;
             }
         }
         RestoreManagerViewHeaderLeaf(slot.mgr, MGR_VIEWLIST_BEGIN_OFFSET, slot.lists[0],

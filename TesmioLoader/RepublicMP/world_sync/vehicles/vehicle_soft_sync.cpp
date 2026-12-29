@@ -1291,19 +1291,12 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
     memset(&bldBatch, 0, sizeof(bldBatch));
     if (rollBatch) memset(rollBatch, 0, sizeof(*rollBatch));
     if (researchBatch) memset(researchBatch, 0, sizeof(*researchBatch));
+    bool sehOk = false;
     DiagLog_BeginSafeSeh();
     __try {
         BYTE* w = g_exeBase + WORLD_RVA;
         CaptureSoftSyncTreasury(w, tr);
         CaptureSoftSyncBuildings(w, bldBatch, rollBatch, immediate);
-        if (researchBatch && captureResearch) {
-            const unsigned resCnt = TwoStates_CaptureSoftSyncResearch(
-                w, researchBatch->entries, SOFT_SYNC_RESEARCH_ITEMS_MAX);
-            if (resCnt > 0u) {
-                researchBatch->magic = VSS_RESEARCH_PROGRESS_MAGIC;
-                researchBatch->count = resCnt;
-            }
-        }
         BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
         if (begin && end > begin) {
@@ -1313,6 +1306,7 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
                                                 msg, bldBatch, rollBatch);
             }
         }
+        sehOk = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         msg.count = 0;
         tr.magic = 0;
@@ -1324,6 +1318,16 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
         }
     }
     DiagLog_EndSafeSeh();
+    // Capture research progress outside __try (TwoStates_CaptureSoftSyncResearch has its own
+    // internal SafeReadResearchVecHeader + ReadWorldResearchRawSeh leaf-SEH guards).
+    if (sehOk && researchBatch && captureResearch && g_exeBase) {
+        const unsigned resCnt = TwoStates_CaptureSoftSyncResearch(
+            g_exeBase + WORLD_RVA, researchBatch->entries, SOFT_SYNC_RESEARCH_ITEMS_MAX);
+        if (resCnt > 0u) {
+            researchBatch->magic = VSS_RESEARCH_PROGRESS_MAGIC;
+            researchBatch->count = resCnt;
+        }
+    }
     return msg.count > 0 || tr.magic == VSS_TREASURY_MAGIC ||
            bldBatch.magic == VSS_BLD_STORAGE_MAGIC ||
            (researchBatch && researchBatch->magic == VSS_RESEARCH_PROGRESS_MAGIC);

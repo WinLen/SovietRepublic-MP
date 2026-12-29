@@ -660,22 +660,21 @@ void GuardSoundVolume(BYTE* sound,
 static constexpr float kMinXAudio2FreqRatio      = 1.0f / 1024.0f;
 static constexpr float kMaxXAudio2FreqRatio      = 1024.0f;
 static constexpr float kMaxSound3dSpeed          = 200.0f;   // well below X3DAudio Mach 1 (343.5 m/s)
-static constexpr float kMinSound3dDistOrScale    = 0.001f;
-static constexpr float kMaxSound3dDistOrScale    = 10000.0f;
-static constexpr double kMinSound3dFrontVecNorm  = 1e-6;
+static constexpr double kMinSound3dOrientVecNorm = 1e-6;
+static constexpr double kMinSound3dCrossRatio    = 1e-5;
 
-alignas(16) static BYTE g_dummyQuadtreeLeaf[C3D_QUADTREE_DUMMY_LEAF_BYTES] = {};
-alignas(16) static BYTE g_dummyQuadtreeNode[C3D_QUADTREE_NODE_STRIDE] = {};
+alignas(16) static thread_local BYTE t_dummyQuadtreeLeaf[C3D_QUADTREE_DUMMY_LEAF_BYTES] = {};
+alignas(16) static thread_local BYTE t_dummyQuadtreeNode[C3D_QUADTREE_NODE_STRIDE] = {};
 
 void* PrepareDummyQuadtreeNode()
 {
-    memset(g_dummyQuadtreeLeaf, 0, sizeof(g_dummyQuadtreeLeaf));
-    memset(g_dummyQuadtreeNode, 0, sizeof(g_dummyQuadtreeNode));
-    void* const leafPtr = g_dummyQuadtreeLeaf;
-    memcpy(g_dummyQuadtreeNode + C3D_QUADTREE_NODE_DATA0_OFF, &leafPtr, sizeof(leafPtr));
-    memcpy(g_dummyQuadtreeNode + C3D_QUADTREE_NODE_LEAF_OFF, &leafPtr, sizeof(leafPtr));
-    g_dummyQuadtreeNode[C3D_QUADTREE_NODE_VIS_OFF] = 0u;
-    return g_dummyQuadtreeNode;
+    memset(t_dummyQuadtreeLeaf, 0, sizeof(t_dummyQuadtreeLeaf));
+    memset(t_dummyQuadtreeNode, 0, sizeof(t_dummyQuadtreeNode));
+    void* const leafPtr = t_dummyQuadtreeLeaf;
+    memcpy(t_dummyQuadtreeNode + C3D_QUADTREE_NODE_DATA0_OFF, &leafPtr, sizeof(leafPtr));
+    memcpy(t_dummyQuadtreeNode + C3D_QUADTREE_NODE_LEAF_OFF, &leafPtr, sizeof(leafPtr));
+    t_dummyQuadtreeNode[C3D_QUADTREE_NODE_VIS_OFF] = 0u;
+    return t_dummyQuadtreeNode;
 }
 
 void* GuardQuadtreeGetNode(void* qt, int idx, QuadtreeGetNodeFn targetFn, bool allowDirectCalcIfNoOrig)
@@ -756,16 +755,46 @@ void CopyAndSanitizeVec3(const float* src, float outClean[3])
     }
 }
 
-void SanitizeSound3dFrontVec(float ioFront[3])
+void SanitizeSound3dOrientBasis(float ioFront[3], float ioTop[3])
 {
-    const double fx = static_cast<double>(ioFront[0]);
-    const double fy = static_cast<double>(ioFront[1]);
-    const double fz = static_cast<double>(ioFront[2]);
-    const double norm = sqrt(fx * fx + fy * fy + fz * fz);
-    if (!isfinite(norm) || norm < kMinSound3dFrontVecNorm) {
+    double fx = static_cast<double>(ioFront[0]);
+    double fy = static_cast<double>(ioFront[1]);
+    double fz = static_cast<double>(ioFront[2]);
+    double n1 = sqrt(fx * fx + fy * fy + fz * fz);
+    if (!isfinite(n1) || n1 < kMinSound3dOrientVecNorm) {
         ioFront[0] = 0.0f;
         ioFront[1] = 0.0f;
         ioFront[2] = 1.0f;
+        fx = 0.0;
+        fy = 0.0;
+        fz = 1.0;
+        n1 = 1.0;
+    }
+
+    const double tx = static_cast<double>(ioTop[0]);
+    const double ty = static_cast<double>(ioTop[1]);
+    const double tz = static_cast<double>(ioTop[2]);
+    const double n2 = sqrt(tx * tx + ty * ty + tz * tz);
+    bool replaceTop = (!isfinite(n2) || n2 < kMinSound3dOrientVecNorm);
+    if (!replaceTop) {
+        const double cx = fy * tz - fz * ty;
+        const double cy = fz * tx - fx * tz;
+        const double cz = fx * ty - fy * tx;
+        const double crossNorm = sqrt(cx * cx + cy * cy + cz * cz);
+        if (!isfinite(crossNorm) || crossNorm < kMinSound3dCrossRatio * n1 * n2) {
+            replaceTop = true;
+        }
+    }
+    if (replaceTop) {
+        if (fabs(fy) >= 0.9 * n1) {
+            ioTop[0] = 0.0f;
+            ioTop[1] = 0.0f;
+            ioTop[2] = 1.0f;
+        } else {
+            ioTop[0] = 0.0f;
+            ioTop[1] = 1.0f;
+            ioTop[2] = 0.0f;
+        }
     }
 }
 
@@ -795,14 +824,14 @@ void ClampSound3dVelocityMachSafe(float ioVel[3])
 
 float SanitizeSound3dDistOrScale(float distOrScale)
 {
-    if (isnan(distOrScale)) {
+    if (!isfinite(distOrScale)) {
         return 1.0f;
     }
-    if (distOrScale < kMinSound3dDistOrScale) {
-        return kMinSound3dDistOrScale;
+    if (distOrScale < kMinXAudio2FreqRatio) {
+        return kMinXAudio2FreqRatio;
     }
-    if (distOrScale > kMaxSound3dDistOrScale) {
-        return kMaxSound3dDistOrScale;
+    if (distOrScale > kMaxXAudio2FreqRatio) {
+        return kMaxXAudio2FreqRatio;
     }
     return distOrScale;
 }
@@ -946,7 +975,7 @@ void GuardSound3dRefresh(BYTE* sound,
     CopyAndSanitizeVec3(v1, cleanV1);
     CopyAndSanitizeVec3(v2, cleanV2);
     CopyAndSanitizeVec3(v3, cleanV3);
-    SanitizeSound3dFrontVec(cleanV2);
+    SanitizeSound3dOrientBasis(cleanV1, cleanV2);
     ClampSound3dVelocityMachSafe(cleanV3);
     const float cleanScale = SanitizeSound3dDistOrScale(distOrScale);
 

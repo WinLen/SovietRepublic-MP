@@ -11963,10 +11963,12 @@ static bool SubTest_V1839_CrashP2_TrafficHubPhaseClamp()
     *reinterpret_cast<uintptr_t*>(hub + TRAFFIC_HUB_PHASES_END_OFF) =
         reinterpret_cast<uintptr_t>(phaseStorage + sizeof(phaseStorage));
 
-    // In-range phase index preserved
+    // In-range phase index preserved (and lights active flag +0xD2 untouched)
+    hub[TRAFFIC_HUB_LIGHTS_ACTIVE_OFF] = 1u;
     *reinterpret_cast<int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = 2;
     *reinterpret_cast<float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF) = 7.5f;
     RouteTools_ClampTrafficHubActivePhase(hub);
+    TEST_CHECK(hub[TRAFFIC_HUB_LIGHTS_ACTIVE_OFF] == 1u);
     TEST_CHECK(*reinterpret_cast<const int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) == 2);
     TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF), 7.5f, 1e-6f);
 
@@ -11975,15 +11977,18 @@ static bool SubTest_V1839_CrashP2_TrafficHubPhaseClamp()
         *reinterpret_cast<int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = badIdx;
         *reinterpret_cast<float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF) = 12.25f;
         RouteTools_ClampTrafficHubActivePhase(hub);
+        TEST_CHECK(hub[TRAFFIC_HUB_LIGHTS_ACTIVE_OFF] == 1u);
         TEST_CHECK(*reinterpret_cast<const int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) == 0);
         TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF), 0.0f, 1e-6f);
     }
 
-    // Empty phase vector safe
+    // Empty phase vector safe: must also clear [hub+0xD2] lights-active flag to avoid NULL deref at 0x240CBB
     *reinterpret_cast<uintptr_t*>(hub + TRAFFIC_HUB_PHASES_END_OFF) = reinterpret_cast<uintptr_t>(phaseStorage);
+    hub[TRAFFIC_HUB_LIGHTS_ACTIVE_OFF] = 1u;
     *reinterpret_cast<int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = 1;
     *reinterpret_cast<float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF) = 3.0f;
     RouteTools_ClampTrafficHubActivePhase(hub);
+    TEST_CHECK(hub[TRAFFIC_HUB_LIGHTS_ACTIVE_OFF] == 0u);
     TEST_CHECK(*reinterpret_cast<const int32_t*>(hub + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) == 0);
     TEST_CHECK_NEAR(*reinterpret_cast<const float*>(hub + TRAFFIC_HUB_PHASE_TIMER_OFF), 0.0f, 1e-6f);
     return true;
@@ -12153,33 +12158,45 @@ static bool SubTest_V1839_CrashP5_AudioFreqAndDopplerSanitize()
     C3dGuards_InvokeSound2dSetFreqForTest(sound2d, 1e-6f, &MockV1839_Sound2dSetFreqOrig);
     TEST_CHECK_NEAR(g_v1839AudioSpy.lastFreq, 1.0f / 1024.0f, 1e-6f);
 
-    // 2. GuardSound3dRefresh clamps supersonic |vel| > 200, fixes degenerate front, zeroes NaN vecs, clamps scale
+    // 2. GuardSound3dRefresh: v0=Pos, v1=OrientFront, v2=OrientTop, v3=Vel, distOrScale=pitch multiplier
+    //    Sanitize NaN pos, zero/NaN OrientFront -> {0,0,1}, zero OrientTop -> {0,1,0}, supersonic |vel| <= 200, scale in [1/1024, 1024]
     const float v0Nan[3] = { qNan, 10.0f, pInf };
-    const float v1Up[3] = { 0.0f, 1.0f, 0.0f };
-    const float v2ZeroFront[3] = { 0.0f, 0.0f, 0.0f };
+    const float v1ZeroFront[3] = { 0.0f, qNan, 0.0f };
+    const float v2ZeroTop[3] = { 0.0f, 0.0f, 0.0f };
     const float v3Supersonic[3] = { 300.0f, 400.0f, 0.0f }; // |v| = 500 > 200
 
     g_v1839AudioSpy = {};
-    C3dGuards_InvokeSound3dRefreshForTest(sound3d, v0Nan, v1Up, v2ZeroFront, v3Supersonic,
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, v0Nan, v1ZeroFront, v2ZeroTop, v3Supersonic,
                                           qNan, &MockV1839_Sound3dRefreshOrig);
     TEST_CHECK(g_v1839AudioSpy.refreshCalls == 1);
     TEST_CHECK_NEAR(g_v1839AudioSpy.v0[0], 0.0f, 1e-6f);
     TEST_CHECK_NEAR(g_v1839AudioSpy.v0[1], 10.0f, 1e-6f);
     TEST_CHECK_NEAR(g_v1839AudioSpy.v0[2], 0.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v1[0], 0.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v1[1], 0.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v1[2], 1.0f, 1e-6f);
     TEST_CHECK_NEAR(g_v1839AudioSpy.v2[0], 0.0f, 1e-6f);
-    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[1], 0.0f, 1e-6f);
-    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[2], 1.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[1], 1.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[2], 0.0f, 1e-6f);
     const float clampedSpeed = sqrtf(g_v1839AudioSpy.v3[0] * g_v1839AudioSpy.v3[0] +
                                      g_v1839AudioSpy.v3[1] * g_v1839AudioSpy.v3[1] +
                                      g_v1839AudioSpy.v3[2] * g_v1839AudioSpy.v3[2]);
     TEST_CHECK(clampedSpeed <= 200.01f && clampedSpeed >= 199.99f);
     TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 1.0f, 1e-6f);
 
-    // Extreme distOrScale bounds clamped to [0.001f, 10000.0f]
-    C3dGuards_InvokeSound3dRefreshForTest(sound3d, v1Up, v1Up, v1Up, v1Up, 0.0f, &MockV1839_Sound3dRefreshOrig);
-    TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 0.001f, 1e-6f);
-    C3dGuards_InvokeSound3dRefreshForTest(sound3d, v1Up, v1Up, v1Up, v1Up, 999999.0f, &MockV1839_Sound3dRefreshOrig);
-    TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 10000.0f, 1e-3f);
+    // Collinear (OrientFront == OrientTop == {0,0,1}) -> OrientTop replaced with {0,1,0}
+    const float vFrontZ[3] = { 0.0f, 0.0f, 1.0f };
+    const float vUpY[3]    = { 0.0f, 1.0f, 0.0f };
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, vUpY, vFrontZ, vFrontZ, vUpY, 0.0f, &MockV1839_Sound3dRefreshOrig);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v1[2], 1.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[1], 1.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 1.0f / 1024.0f, 1e-6f);
+
+    // Collinear vertical (OrientFront == OrientTop == {0,1,0}) -> OrientTop falls back to {0,0,1}, scale clamped to 1024.0f
+    C3dGuards_InvokeSound3dRefreshForTest(sound3d, vUpY, vUpY, vUpY, vUpY, 999999.0f, &MockV1839_Sound3dRefreshOrig);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v1[1], 1.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.v2[2], 1.0f, 1e-6f);
+    TEST_CHECK_NEAR(g_v1839AudioSpy.scale, 1024.0f, 1e-3f);
     return true;
 }
 

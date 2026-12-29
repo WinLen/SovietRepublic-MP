@@ -3996,6 +3996,16 @@ static void TryDrainPendingPreSaveCitizenScrubOnMainThread()
     g_preSaveCitizenScrubDone.store(true, std::memory_order_release);
 }
 
+bool SaveSync_HasPendingPreSaveCitizenScrub()
+{
+    return g_preSaveCitizenScrubPending.load(std::memory_order_acquire);
+}
+
+void SaveSync_DrainPreSaveCitizenScrubOnMainThread()
+{
+    TryDrainPendingPreSaveCitizenScrubOnMainThread();
+}
+
 static void RunPreSaveCitizenScrubOnMainSimThread()
 {
     if (!g_exeBase || !CanInvokeEngineDeleteCitizen(g_exeBase)) return;

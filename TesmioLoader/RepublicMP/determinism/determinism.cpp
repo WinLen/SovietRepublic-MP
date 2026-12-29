@@ -583,6 +583,10 @@ static void H_timerStart(void* timer)
             SimPatches_WaitRenderForHookInstall();
             ModSync_TickMainThread();
         }
+        if (SaveSync_HasPendingPreSaveCitizenScrub()) {
+            SimPatches_WaitRenderForHookInstall();
+            SaveSync_DrainPreSaveCitizenScrubOnMainThread();
+        }
     }
     if (g_active && (BYTE*)timer == g_exeBase + GAME_TIMER_RVA) {
         if (!Determinism_WorldLoading()) {

@@ -975,8 +975,8 @@ static unsigned PackMode0SoftSyncResearch(const BYTE* world, VehicleSoftSyncRese
     if (!SafeReadResearchVecHeader(world, &begin, &count)) return 0u;
     const int limit = (count > 256) ? 256 : count;
     uint8_t dummyUnlocks[WORLD_RESEARCH_UNLOCKS_BYTES] = {};
-    std::vector<RawWorldResearchItem> raw((size_t)limit);
-    if (!ReadWorldResearchRawSeh(world, dummyUnlocks, begin, limit, raw.data())) return 0u;
+    RawWorldResearchItem raw[256] = {};
+    if (!ReadWorldResearchRawSeh(world, dummyUnlocks, begin, limit, raw)) return 0u;
 
     unsigned written = 0u;
     for (int pass = 0; pass < 2 && written < maxEntries; ++pass) {

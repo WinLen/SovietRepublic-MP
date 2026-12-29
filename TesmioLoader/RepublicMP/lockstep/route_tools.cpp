@@ -1471,6 +1471,9 @@ void RouteTools_ClampTrafficHubActivePhase(void* hub)
             (end - begin) <= static_cast<uintptr_t>(TRAFFIC_HUB_PHASE_STRIDE) * 65536u) {
             phaseCount = static_cast<int32_t>((end - begin) / TRAFFIC_HUB_PHASE_STRIDE);
         }
+        if (phaseCount <= 0) {
+            *reinterpret_cast<uint8_t*>(h + TRAFFIC_HUB_LIGHTS_ACTIVE_OFF) = 0u;
+        }
         const int32_t curIdx = *reinterpret_cast<const int32_t*>(h + TRAFFIC_HUB_CUR_PHASE_IDX_OFF);
         if (curIdx < 0 || curIdx >= phaseCount) {
             *reinterpret_cast<int32_t*>(h + TRAFFIC_HUB_CUR_PHASE_IDX_OFF) = 0;

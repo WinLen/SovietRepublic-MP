@@ -6032,7 +6032,7 @@ static bool SubTest_V1839_DesyncD3_ValidatePlacementReplayContext()
     RoadSync_Bind(&g_mockHost);
 
     BYTE* world = g_mockExeBuffer + WORLD_RVA;
-    std::vector<BYTE> fakeRoadMgr(0x600u, 0u);
+    std::vector<BYTE> fakeRoadMgr(0xC00u, 0u);
     *reinterpret_cast<BYTE**>(world + WORLD_ROAD_MANAGER_OFFSET) = fakeRoadMgr.data();
     *reinterpret_cast<int*>(world + WORLD_PRESET_CURVE_MODE_OFFSET) = 3; // stale local curve mode
 
@@ -6136,6 +6136,27 @@ static bool SubTest_V1839_DesyncA3_DemolishWholeMapViewListScope()
     TEST_CHECK(*reinterpret_cast<__int64**>(roadMgr.data() + 0xAA8u) == camViewA + 1);
     TEST_CHECK(camViewA[0] == reinterpret_cast<__int64>(segKeep.data()));
     TEST_CHECK(*reinterpret_cast<__int64**>(roadMgr.data() + 0xAB8u) == camViewB);
+    TEST_CHECK(*reinterpret_cast<__int64**>(roadMgr.data() + 0xAC0u) == camViewB + 1);
+    TEST_CHECK(camViewB[0] == reinterpret_cast<__int64>(segKeep.data()));
+
+    // Delete+replace case (liveCount == committedBefore): segDel replaced by segNew in +0x2B0 -> segDel MUST still be scrubbed!
+    std::vector<BYTE> segNew(0x100u, 0u);
+    wholeMap[0] = reinterpret_cast<__int64>(segKeep.data());
+    wholeMap[1] = reinterpret_cast<__int64>(segDel.data());
+    *reinterpret_cast<__int64**>(roadMgr.data() + 0x2B8u) = wholeMap + 2;
+    camViewA[0] = reinterpret_cast<__int64>(segKeep.data());
+    camViewA[1] = reinterpret_cast<__int64>(segDel.data());
+    *reinterpret_cast<__int64**>(roadMgr.data() + 0xAA8u) = camViewA + 2;
+    camViewB[0] = reinterpret_cast<__int64>(segDel.data());
+    camViewB[1] = reinterpret_cast<__int64>(segKeep.data());
+    *reinterpret_cast<__int64**>(roadMgr.data() + 0xAC0u) = camViewB + 2;
+
+    TEST_CHECK(DemolishHook_BeginWholeMapViewListScope(reinterpret_cast<__int64>(world)));
+    wholeMap[1] = reinterpret_cast<__int64>(segNew.data()); // count unchanged (2 == 2), but segDel freed!
+    DemolishHook_EndWholeMapViewListScope();
+
+    TEST_CHECK(*reinterpret_cast<__int64**>(roadMgr.data() + 0xAA8u) == camViewA + 1);
+    TEST_CHECK(camViewA[0] == reinterpret_cast<__int64>(segKeep.data()));
     TEST_CHECK(*reinterpret_cast<__int64**>(roadMgr.data() + 0xAC0u) == camViewB + 1);
     TEST_CHECK(camViewB[0] == reinterpret_cast<__int64>(segKeep.data()));
 
@@ -6265,7 +6286,7 @@ static bool SubTest_V1839_DesyncA1_D2_D5_ResearchQuantAndSoftSync()
     std::vector<BYTE> fakeBld(BUILDING_STRUCT_BYTES, 0u);
     std::vector<BYTE> roadVehType(0x400u, 0u);
     *reinterpret_cast<unsigned*>(roadVehType.data() + VEH_TYPE_CATEGORY_OFFSET) = 1u; // ROAD truck
-    std::vector<BYTE> veh(0xF00u, 0u);
+    std::vector<BYTE> veh(0x2000u, 0u);
     *reinterpret_cast<BYTE**>(veh.data() + VEH_TYPE_PTR_OFFSET) = roadVehType.data();
     *reinterpret_cast<BYTE**>(veh.data() + 0x528u) = fakeBld.data();
     TEST_CHECK(!VehicleSoftSync_IsVehicleActivelyBayDockedForTest(veh.data(), false));

@@ -332,6 +332,8 @@ bool SaveSync_ShouldBlockWorldEdits(int sessionState, bool inGameplay, bool sync
 
 // True while the Co-op Waiting Lobby / Synchronization lock is active in gameplay.
 bool SaveSync_IsWaitingLobbyActive();
+bool SaveSync_HasPendingPreSaveCitizenScrub();
+void SaveSync_DrainPreSaveCitizenScrubOnMainThread();
 
 // Client unexpected Host disconnect state & modal (Pause + Guided Recovery UI).
 struct ClientHostLostInfo {

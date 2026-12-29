@@ -3241,7 +3241,6 @@ static bool ApplyDemolish(const RoadSyncDemolishMsg& m, bool* outRemoved)
 #define NODE_ATTACHED_SEGS_BEGIN_OFFSET 0x28
 #define NODE_ATTACHED_SEGS_END_OFFSET   0x30
 #define NODE_CROSSING_OFFSET       0xD0u
-#define NODE_CROSSING_END_OFFSET   0xD8u
 #define OCC_PATH_SEGS_BEGIN_OFFSET 0x7B8u
 #define OCC_PATH_SEGS_END_OFFSET   0x7C0u
 #define WORLD_ACTIVE_WALKERS_BEGIN_RVA 0xA318D0u
@@ -3419,23 +3418,17 @@ static void MaskSegmentVectorRange(__int64 worldPtr, __int64 manager,
 static void MaskCrossingNodeSegments(__int64 worldPtr, __int64 manager, __int64 upgNode,
                                      SavedPedOccupantSlice* outSaved, int maxSaved, int* ioCount)
 {
-    uintptr_t d0 = 0, d8 = 0;
-    if (!SafeReadPod((const void*)(upgNode + NODE_CROSSING_OFFSET), &d0) ||
-        !d0 || !IsPointerLikeX64((uint64_t)d0)) {
-        return;
-    }
-    (void)SafeReadPod((const void*)(upgNode + NODE_CROSSING_END_OFFSET), &d8);
-    if (d8 > d0 && ((d8 - d0) & 7u) == 0u && (d8 - d0) <= 64u * sizeof(uintptr_t)) {
-        MaskSegmentVectorRange(worldPtr, manager,
-                               reinterpret_cast<const __int64*>(d0),
-                               reinterpret_cast<const __int64*>(d8),
-                               false, outSaved, maxSaved, ioCount);
+    // SOVIET64.exe+0x5649C3: *(NODE**)(upgNode + 0xD0) points to the linked crossing NODE,
+    // whose attached road/crossing segments live in [crossNode + 0x28 .. +0x30).
+    uintptr_t crossNode = 0;
+    if (!SafeReadPod((const void*)(upgNode + NODE_CROSSING_OFFSET), &crossNode) ||
+        !crossNode || !IsPointerLikeX64((uint64_t)crossNode)) {
         return;
     }
     const __int64* crossBeg = nullptr;
     const __int64* crossEnd = nullptr;
-    if (SafeReadPod((const void*)(d0 + NODE_ATTACHED_SEGS_BEGIN_OFFSET), &crossBeg) &&
-        SafeReadPod((const void*)(d0 + NODE_ATTACHED_SEGS_END_OFFSET), &crossEnd)) {
+    if (SafeReadPod((const void*)(crossNode + NODE_ATTACHED_SEGS_BEGIN_OFFSET), &crossBeg) &&
+        SafeReadPod((const void*)(crossNode + NODE_ATTACHED_SEGS_END_OFFSET), &crossEnd)) {
         MaskSegmentVectorRange(worldPtr, manager, crossBeg, crossEnd, false, outSaved, maxSaved, ioCount);
     }
 }
@@ -3671,6 +3664,7 @@ bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
 {
     std::vector<BYTE> mgrBuf(0x800u, 0);
     std::vector<BYTE> nodeBuf(0x100u, 0);
+    std::vector<BYTE> crossNodeBuf(0x100u, 0);
     std::vector<BYTE> shortSegBuf(0x180u, 0);
     std::vector<BYTE> longSegBuf(0x180u, 0);
     std::vector<BYTE> crossSegBuf(0x180u, 0);
@@ -3680,6 +3674,7 @@ bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
 
     const __int64 mgr = reinterpret_cast<__int64>(mgrBuf.data());
     const __int64 node = reinterpret_cast<__int64>(nodeBuf.data());
+    const __int64 crossNode = reinterpret_cast<__int64>(crossNodeBuf.data());
     const __int64 shortSeg = reinterpret_cast<__int64>(shortSegBuf.data());
     const __int64 longSeg = reinterpret_cast<__int64>(longSegBuf.data());
     const __int64 crossSeg = reinterpret_cast<__int64>(crossSegBuf.data());
@@ -3721,8 +3716,11 @@ bool RoadSync_TestShortPedDemolishOccupantMask(bool simulateSegmentDeleted)
     SavedPedOccupantSlice saved[6] = {};
     if (MaskPedestrianDemolishOccupants(0, mgr, ROAD_SYNC_CATEGORY_ROAD, saved, 6) != 0) return false;
 
-    *(__int64**)(node + NODE_CROSSING_OFFSET) = crossSegs;
-    *(__int64**)(node + NODE_CROSSING_END_OFFSET) = crossSegs + 1;
+    *(__int64**)(crossNode + NODE_ATTACHED_SEGS_BEGIN_OFFSET) = crossSegs;
+    *(__int64**)(crossNode + NODE_ATTACHED_SEGS_END_OFFSET) = crossSegs + 1;
+    *(__int64*)(node + NODE_CROSSING_OFFSET) = crossNode;
+    // Also populate an unrelated pointer at +0xD8 close to crossNode to prove it is never misread as a vector end
+    *(__int64*)(node + NODE_CROSSING_OFFSET + 8u) = crossNode + 16;
     const int masked = MaskPedestrianDemolishOccupants(0, mgr, ROAD_SYNC_CATEGORY_PEDESTRIAN, saved, 6);
     if (masked != 3) return false;
     if (*(const uintptr_t*)(shortSeg + SEG_OCCUPANTS_END_OFFSET) !=

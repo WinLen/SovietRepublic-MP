@@ -4408,6 +4408,9 @@ static_assert(RVA_REPLACE_VEH_DIRECT == 0x1C3780u &&
 #ifndef TRAFFIC_HUB_PHASE_STRIDE
 #define TRAFFIC_HUB_PHASE_STRIDE            12u       // sizeof(TrafficPhase) == 12 bytes (0x240C74: 0x2AAAAAAAAB magic div)
 #endif
+#ifndef TRAFFIC_HUB_LIGHTS_ACTIVE_OFF
+#define TRAFFIC_HUB_LIGHTS_ACTIVE_OFF       0x00D2u   // uint8_t traffic lights active flag on junction hub (0x240C56)
+#endif
 #ifndef TRAFFIC_HUB_CUR_PHASE_IDX_OFF
 #define TRAFFIC_HUB_CUR_PHASE_IDX_OFF       0x00D8u   // int32_t active traffic-light phase index on junction hub (0x240C62)
 #endif
@@ -4438,6 +4441,7 @@ static_assert(C3D_QUADTREE_NODE_STRIDE == 0x0048u &&
               RVA_TRAFFIC_HUB_UPDATE == 0x23DBB0u &&
               TRAFFIC_HUB_PHASES_END_OFF == TRAFFIC_HUB_PHASES_BEGIN_OFF + 8u &&
               TRAFFIC_HUB_PHASE_STRIDE == 12u &&
+              TRAFFIC_HUB_LIGHTS_ACTIVE_OFF == 0x00D2u &&
               TRAFFIC_HUB_PHASE_TIMER_OFF == TRAFFIC_HUB_CUR_PHASE_IDX_OFF + 4u,
               "C3D_QUADTREE_NODE stride and traffic-hub phase constants must match SOVIET64.exe v1.2.0.9");
 
