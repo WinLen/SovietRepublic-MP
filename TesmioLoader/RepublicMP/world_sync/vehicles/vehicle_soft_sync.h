@@ -70,6 +70,7 @@ void VehicleSoftSync_TranslateWithChildrenForTest(BYTE* v, float dx, float dy, f
 bool VehicleSoftSync_BuildPacketForTest(void* outBuf, size_t maxBytes, size_t* outSize, bool immediate);
 bool VehicleSoftSync_BuildExactPacketForTest(void* outBuf, size_t maxBytes, size_t* outSize);
 bool VehicleSoftSync_TestShiftedBldApply();
+bool VehicleSoftSync_TestFarmFieldDedupAndCropStage();
 bool VehicleSoftSync_TestScheduleIdxHeal();
 bool VehicleSoftSync_TestV39ResearchCoStopsAndContainers();
 unsigned VehicleSoftSync_LastSweepBldSentForTest();

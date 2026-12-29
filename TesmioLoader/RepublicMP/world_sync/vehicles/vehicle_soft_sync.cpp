@@ -25,6 +25,28 @@
 #define VEH_WEAR1_OFFSET 0x1BAC
 #define VEH_WEAR2_OFFSET 0x1BD4
 
+#ifndef BLD_CAT_FARM_FIELD
+#define BLD_CAT_FARM_FIELD 8
+#endif
+#ifndef FIELD_SOW_WORKER_OFFSET
+#define FIELD_SOW_WORKER_OFFSET 0xE34
+#endif
+#ifndef FIELD_CROP_GROWTH_OFFSET
+#define FIELD_CROP_GROWTH_OFFSET 0xE38
+#endif
+#ifndef FIELD_HARVEST_WORKER_OFFSET
+#define FIELD_HARVEST_WORKER_OFFSET 0xE3C
+#endif
+#ifndef FIELD_YIELDED_ROT_OFFSET
+#define FIELD_YIELDED_ROT_OFFSET 0xE40
+#endif
+#ifndef FIELD_SOW_TRACTOR_OFFSET
+#define FIELD_SOW_TRACTOR_OFFSET 0xE44
+#endif
+#ifndef FIELD_HARVEST_COMBINE_OFFSET
+#define FIELD_HARVEST_COMBINE_OFFSET 0xE48
+#endif
+
 #define CARGO_ENTRY_SIZE 0x10
 #define CARGO_AMOUNT_OFFSET 0x08
 
@@ -120,6 +142,8 @@ struct VehicleSoftSyncResearchBatch {
 
 static_assert(sizeof(VehicleSoftSyncEntry) == 156,
               "VehicleSoftSyncEntry wire size must be 156 bytes");
+static_assert(sizeof(VehicleSoftSyncBldRolloverEntry) == 8u,
+              "VehicleSoftSyncBldRolloverEntry wire size must be 8 bytes");
 static_assert(sizeof(VehicleSoftSyncMsg) + sizeof(VehicleSoftSyncTreasury) + sizeof(VehicleSoftSyncBldBatch) +
                   sizeof(VehicleSoftSyncBldRolloverBatch) + sizeof(VehicleSoftSyncResearchBatch) <= LS_MAX_PAYLOAD,
               "SoftSync wire packet must fit in LS_MAX_PAYLOAD");
@@ -211,7 +235,7 @@ static const BYTE* g_resCacheEnd = nullptr;
 static const char* const* g_resCacheWasteBegin = nullptr;
 static const char* const* g_resCacheWasteEnd = nullptr;
 
-static constexpr int16_t  kBldCatFarmField               = 8;
+static constexpr int16_t  kBldCatFarmField               = static_cast<int16_t>(BLD_CAT_FARM_FIELD);
 static constexpr unsigned kParkedBatchReserveMax         = 4u;
 static constexpr unsigned kCoIdleHomeReconcileMinStreak  = 3u;
 static constexpr unsigned kVehSelfRefPtrOffset           = 0x390u;
@@ -852,6 +876,26 @@ static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEn
     return ok;
 }
 
+static bool TryReadFarmFieldRolloverLeafSeh(const BYTE* b,
+                                            VehicleSoftSyncBldRolloverEntry* outRoll)
+{
+    if (!IsCanonicalAlignedPtrX64(b) || !outRoll) return false;
+    bool ok = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        outRoll->utilRatio = *reinterpret_cast<const float*>(b + FIELD_CROP_GROWTH_OFFSET);
+        outRoll->prodTimer = *reinterpret_cast<const float*>(b + FIELD_YIELDED_ROT_OFFSET);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        outRoll->utilRatio = 0.0f;
+        outRoll->prodTimer = 0.0f;
+        ok = false;
+    }
+    DiagLog_EndSafeSeh();
+    return ok;
+}
+
 static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoftSyncBldEntry& out,
                              VehicleSoftSyncBldRolloverEntry* outRoll = nullptr, bool skipEmpty = true)
 {
@@ -863,16 +907,16 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
         int16_t category = -2;
         if (!TryReadValidSoftSyncBuildingIdentity(b, posX, posY, posZ, category)) return false;
 
+        const bool isFarmField = (category == kBldCatFarmField);
         BYTE* sBeg = *(BYTE**)(b + BLD_STORAGE_OFFSET);
         BYTE* sEnd = *(BYTE**)(b + BLD_STORAGE_OFFSET + 8);
-        float produced = *(float*)(b + BLD_PRODUCED_OFFSET);
+        float produced = isFarmField ? 0.0f : *(float*)(b + BLD_PRODUCED_OFFSET);
         float progress = *(float*)(b + BLD_PROGRESS_OFFSET);
         size_t ns = 0;
         if (sBeg && sEnd >= sBeg && (sEnd - sBeg) % BLD_STORAGE_SLOT_SIZE == 0) {
             ns = (size_t)((sEnd - sBeg) / BLD_STORAGE_SLOT_SIZE);
         }
-        const bool isConFarmField = (list == 1u && category == kBldCatFarmField);
-        if (skipEmpty && !isConFarmField && ns == 0 && produced == 0.0f && progress >= 1.0f) return false;
+        if (skipEmpty && !isFarmField && ns == 0 && produced == 0.0f && progress >= 1.0f) return false;
         if (ns > SOFT_SYNC_BLD_SLOTS_MAX) ns = SOFT_SYNC_BLD_SLOTS_MAX;
 
         memset(&out, 0, sizeof(out));
@@ -887,8 +931,12 @@ static bool FillBldEntrySafe(BYTE* b, int place, unsigned char list, VehicleSoft
         out.posZ = posZ;
         out.category = category;
         if (outRoll) {
-            outRoll->utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
-            outRoll->prodTimer = *(const float*)(b + BLD_PRODUCED_TIMER_OFFSET);
+            if (isFarmField) {
+                (void)TryReadFarmFieldRolloverLeafSeh(b, outRoll);
+            } else {
+                outRoll->utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
+                outRoll->prodTimer = *(const float*)(b + BLD_PRODUCED_TIMER_OFFSET);
+            }
         }
         for (size_t s = 0; s < ns; s++) {
             BYTE* slot = sBeg + s * BLD_STORAGE_SLOT_SIZE;
@@ -930,22 +978,75 @@ static bool IsActivelyOperatingBuildingRaw(const BYTE* b)
     if (!b) return false;
     const float progress = *(const float*)(b + BLD_PROGRESS_OFFSET);
     if (isfinite(progress) && progress < 1.0f) return true;
-    const float produced = *(const float*)(b + BLD_PRODUCED_OFFSET);
-    if (isfinite(produced) && produced > 0.0f) return true;
-    const float utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
-    if (isfinite(utilRatio) && utilRatio > 0.0f) return true;
-    const float prodTimer = *(const float*)(b + BLD_PRODUCED_TIMER_OFFSET);
-    if (isfinite(prodTimer) && prodTimer > 0.0f) return true;
+    const BYTE* typePtr = *(const BYTE* const*)(b + BLD_TYPE_OFFSET);
+    const bool isFarmField = IsCanonicalAlignedPtrX64(typePtr) &&
+                             *(const int32_t*)(typePtr + BLD_TYPE_CAT_OFF) == (int32_t)kBldCatFarmField;
+    if (!isFarmField) {
+        const float produced = *(const float*)(b + BLD_PRODUCED_OFFSET);
+        if (isfinite(produced) && produced > 0.0f) return true;
+        const float utilRatio = *(const float*)(b + BLD_UTILIZATION_RATIO_OFFSET);
+        if (isfinite(utilRatio) && utilRatio > 0.0f) return true;
+        const float prodTimer = *(const float*)(b + BLD_PRODUCED_TIMER_OFFSET);
+        if (isfinite(prodTimer) && prodTimer > 0.0f) return true;
+    }
     const BYTE* wBeg = *(const BYTE* const*)(b + BLD_WORKERS_OFFSET);
     const BYTE* wEnd = *(const BYTE* const*)(b + BLD_WORKERS_OFFSET + 8);
     return wBeg && wEnd > wBeg && (((uintptr_t)(wEnd - wBeg)) & 7u) == 0u;
 }
 
-static bool BatchContainsBuildingPlace(const VehicleSoftSyncBldBatch& bldBatch,
-                                       unsigned char listKind, int place)
+static bool TryLocateBuildingInWorldListRaw(BYTE* const* listBegin, size_t listTotal,
+                                            const BYTE* targetBld, int* outPlace)
+{
+    if (!listBegin || listTotal == 0 || !targetBld || !outPlace) return false;
+    const int hint = *reinterpret_cast<const int*>(targetBld);
+    if (hint >= 0 && static_cast<size_t>(hint) < listTotal && listBegin[hint] == targetBld) {
+        *outPlace = hint;
+        return true;
+    }
+    for (size_t i = 0; i < listTotal; ++i) {
+        if (listBegin[i] == targetBld) {
+            *outPlace = static_cast<int>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsFarmFieldListedInBuildingsRaw(const BYTE* b, BYTE* const* beginBld, size_t totalBld)
+{
+    if (!b || !beginBld || totalBld == 0u) return false;
+    float posX = 0.0f, posY = 0.0f, posZ = 0.0f;
+    int16_t category = -2;
+    if (!TryReadValidSoftSyncBuildingIdentity(b, posX, posY, posZ, category) ||
+        category != kBldCatFarmField) {
+        return false;
+    }
+    int bldPlace = -1;
+    return TryLocateBuildingInWorldListRaw(beginBld, totalBld, b, &bldPlace);
+}
+
+static bool BatchContainsBuilding(const VehicleSoftSyncBldBatch& bldBatch,
+                                  unsigned char listKind, int place, const BYTE* b = nullptr)
 {
     for (unsigned i = 0; i < bldBatch.count; ++i) {
         if (bldBatch.entries[i].reserved == listKind && bldBatch.entries[i].place == place) {
+            return true;
+        }
+    }
+    if (!b) return false;
+    float posX = 0.0f, posY = 0.0f, posZ = 0.0f;
+    int16_t category = -2;
+    if (!TryReadValidSoftSyncBuildingIdentity(b, posX, posY, posZ, category) ||
+        category != kBldCatFarmField) {
+        return false;
+    }
+    const int bldId = *reinterpret_cast<const int*>(b);
+    for (unsigned i = 0; i < bldBatch.count; ++i) {
+        const VehicleSoftSyncBldEntry& existing = bldBatch.entries[i];
+        if (existing.category == kBldCatFarmField &&
+            existing.bldId == bldId &&
+            fabsf(existing.posX - posX) <= 0.5f &&
+            fabsf(existing.posZ - posZ) <= 0.5f) {
             return true;
         }
     }
@@ -956,7 +1057,8 @@ static size_t ScanSoftSyncBuildingList(BYTE* const* begin, BYTE* const* end, uns
                                        size_t& cursor, VehicleSoftSyncBldBatch& bldBatch,
                                        VehicleSoftSyncBldRolloverBatch* rollBatch,
                                        unsigned maxTotal, size_t maxScanLimit,
-                                       bool requireActivelyOperating = false)
+                                       bool requireActivelyOperating = false,
+                                       BYTE* const* beginBld = nullptr, size_t totalBld = 0u)
 {
     if (!begin || end <= begin || bldBatch.count >= maxTotal) return 0;
     size_t total = (size_t)(end - begin);
@@ -971,7 +1073,10 @@ static size_t ScanSoftSyncBuildingList(BYTE* const* begin, BYTE* const* end, uns
         cursor = (idx + 1) % total;
         BYTE* b = begin[idx];
         if (!b) continue;
-        if (BatchContainsBuildingPlace(bldBatch, listKind, (int)idx)) continue;
+        if (listKind == 1u && totalBld > 0u && IsFarmFieldListedInBuildingsRaw(b, beginBld, totalBld)) {
+            continue;
+        }
+        if (BatchContainsBuilding(bldBatch, listKind, (int)idx, b)) continue;
         if (requireActivelyOperating && !IsActivelyOperatingBuildingRaw(b)) continue;
         VehicleSoftSyncBldRolloverEntry* rollPtr = rollBatch ? &rollBatch->entries[bldBatch.count] : nullptr;
         if (FillBldEntrySafe(b, (int)idx, listKind, bldBatch.entries[bldBatch.count], rollPtr, true)) {
@@ -1029,7 +1134,8 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
 
     size_t conScanned = (conCap > 0u && conLimit > 0u)
         ? ScanSoftSyncBuildingList(beginCon, endCon, 1, g_conRollingCursor,
-                                   bldBatch, rollBatch, conCap, conLimit)
+                                   bldBatch, rollBatch, conCap, conLimit,
+                                   false, beginBld, totalBld)
         : 0;
     if (boundedSweep) {
         g_hostSweep.conRemaining = (conLimit > conScanned) ? (conLimit - conScanned) : 0u;
@@ -1057,7 +1163,8 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
     size_t conExtraLimit = boundedSweep ? g_hostSweep.conRemaining : (totalCon > conScanned ? totalCon - conScanned : 0u);
     if (bldBatch.count < maxTotal && conExtraLimit > 0u) {
         size_t conScanned2 = ScanSoftSyncBuildingList(beginCon, endCon, 1, g_conRollingCursor,
-                                                      bldBatch, rollBatch, maxTotal, conExtraLimit);
+                                                      bldBatch, rollBatch, maxTotal, conExtraLimit,
+                                                      false, beginBld, totalBld);
         if (boundedSweep) {
             g_hostSweep.conRemaining = (g_hostSweep.conRemaining > conScanned2) ? (g_hostSweep.conRemaining - conScanned2) : 0u;
         }
@@ -1123,24 +1230,6 @@ static bool ShouldIncludeInPass2BatchRaw(const BYTE* v, const BYTE* effBld, floa
         : IsStationaryWorldContainerRaw(v, effBld, speed);
 }
 
-static bool TryLocateBuildingInWorldListRaw(BYTE* const* listBegin, size_t listTotal,
-                                            const BYTE* targetBld, int* outPlace)
-{
-    if (!listBegin || listTotal == 0 || !targetBld || !outPlace) return false;
-    const int hint = *reinterpret_cast<const int*>(targetBld);
-    if (hint >= 0 && static_cast<size_t>(hint) < listTotal && listBegin[hint] == targetBld) {
-        *outPlace = hint;
-        return true;
-    }
-    for (size_t i = 0; i < listTotal; ++i) {
-        if (listBegin[i] == targetBld) {
-            *outPlace = static_cast<int>(i);
-            return true;
-        }
-    }
-    return false;
-}
-
 static void CoPackParkedVehicleBuildingsRaw(const BYTE* w, BYTE* const* beginVeh, size_t totalVeh,
                                             const VehicleSoftSyncMsg& msg,
                                             VehicleSoftSyncBldBatch& bldBatch,
@@ -1173,7 +1262,7 @@ static void CoPackParkedVehicleBuildingsRaw(const BYTE* w, BYTE* const* beginVeh
             listKind = 1u;
             if (!TryLocateBuildingInWorldListRaw(beginCon, totalCon, b, &bPlace)) continue;
         }
-        if (BatchContainsBuildingPlace(bldBatch, listKind, bPlace)) continue;
+        if (BatchContainsBuilding(bldBatch, listKind, bPlace, b)) continue;
         VehicleSoftSyncBldRolloverEntry* rollPtr = rollBatch ? &rollBatch->entries[bldBatch.count] : nullptr;
         if (FillBldEntrySafe(b, bPlace, listKind, bldBatch.entries[bldBatch.count], rollPtr, false)) {
             bldBatch.count++;
@@ -2172,7 +2261,10 @@ static bool SyncBuildingStorageSlot(const BYTE* w, const BYTE* bld, BYTE* slot, 
     BYTE* sBeg = *(BYTE**)slot;
     BYTE* sEnd = *(BYTE**)(slot + 8);
     BYTE* sCap = *(BYTE**)(slot + 16);
-    if (sEnd < sBeg || sCap < sEnd || (sBeg && (sEnd - sBeg) % CARGO_ENTRY_SIZE != 0)) return false;
+    if (sEnd < sBeg || (sCap != nullptr && sCap < sEnd) ||
+        (sBeg && (sEnd - sBeg) % CARGO_ENTRY_SIZE != 0)) {
+        return false;
+    }
     size_t localCount = sBeg ? (size_t)((sEnd - sBeg) / CARGO_ENTRY_SIZE) : 0;
     if (hostCount == 0) {
         if (localCount > 0 && sBeg) {
@@ -2200,7 +2292,7 @@ static bool SyncBuildingStorageSlot(const BYTE* w, const BYTE* bld, BYTE* slot, 
         return false;
     }
     if (hostCount > SOFT_SYNC_BLD_SLOT_ENTRIES_MAX) hostCount = SOFT_SYNC_BLD_SLOT_ENTRIES_MAX;
-    size_t capCount = sBeg ? (size_t)((sCap - sBeg) / CARGO_ENTRY_SIZE) : 0;
+    size_t capCount = (sBeg && sCap >= sEnd) ? (size_t)((sCap - sBeg) / CARGO_ENTRY_SIZE) : localCount;
     bool changed = false;
     bool matched[kMaxLocalCargoEntries] = {};
     for (unsigned char k = 0; k < hostCount; k++) {
@@ -2266,15 +2358,83 @@ static void MaybeLogSoftSyncBldHealSample(const VehicleSoftSyncBldEntry& e,
     }
 }
 
-static bool IsVerifiedConstructionFarmFieldRaw(const BYTE* b, const VehicleSoftSyncBldEntry& e,
-                                               unsigned char resolvedListKind)
+static bool IsVerifiedFarmFieldRaw(const VehicleSoftSyncBldEntry& e,
+                                   unsigned char resolvedListKind, int16_t localCat)
 {
-    if (resolvedListKind != 1u || e.reserved != 1u || e.category != kBldCatFarmField) return false;
-    if (!isfinite(e.progress) || e.progress < 0.0f || e.progress > 1.05f) return false;
-    float bx = 0.0f, by = 0.0f, bz = 0.0f;
-    int16_t localCat = -2;
-    return TryReadValidSoftSyncBuildingIdentity(b, bx, by, bz, localCat) &&
-           localCat == kBldCatFarmField;
+    if (resolvedListKind > 1u || e.reserved > 1u ||
+        e.category != kBldCatFarmField || localCat != kBldCatFarmField) {
+        return false;
+    }
+    return isfinite(e.progress) && e.progress >= 0.0f && e.progress <= 1.05f;
+}
+
+static bool AssignFloatIfChanged(BYTE* base, unsigned off, float nextVal, bool requireNonNeg)
+{
+    if (!isfinite(nextVal) || (requireNonNeg && nextVal < 0.0f)) return false;
+    float* dst = (float*)(base + off);
+    const bool changed = !isfinite(*dst) || fabsf(*dst - nextVal) > 1e-4f;
+    *dst = nextVal;
+    return changed;
+}
+
+static void ResetFarmFieldStageFloatsRaw(BYTE* b, bool& ioChanged)
+{
+    static const unsigned kStageOffsets[6] = {
+        FIELD_SOW_WORKER_OFFSET, FIELD_CROP_GROWTH_OFFSET, FIELD_HARVEST_WORKER_OFFSET,
+        FIELD_YIELDED_ROT_OFFSET, FIELD_SOW_TRACTOR_OFFSET, FIELD_HARVEST_COMBINE_OFFSET
+    };
+    for (unsigned off : kStageOffsets) {
+        float* dst = reinterpret_cast<float*>(b + off);
+        if (!isfinite(*dst) || *dst != 0.0f) ioChanged = true;
+        *dst = 0.0f;
+    }
+}
+
+static void ApplyGrowingOrRipeFarmFieldInvariantsRaw(BYTE* b, float cropGrowth, bool& ioChanged)
+{
+    if (AssignFloatIfChanged(b, FIELD_SOW_WORKER_OFFSET, 1.0f, true)) ioChanged = true;
+    if (AssignFloatIfChanged(b, FIELD_SOW_TRACTOR_OFFSET, 1.0f, true)) ioChanged = true;
+    if (cropGrowth < 1.0f) {
+        if (AssignFloatIfChanged(b, FIELD_HARVEST_WORKER_OFFSET, 0.0f, true)) ioChanged = true;
+        if (AssignFloatIfChanged(b, FIELD_HARVEST_COMBINE_OFFSET, 0.0f, true)) ioChanged = true;
+    }
+}
+
+static bool TryApplyFarmFieldCropStageLeafSeh(BYTE* b,
+                                              const VehicleSoftSyncBldRolloverEntry* rollEntry,
+                                              bool* outChanged)
+{
+    if (outChanged) *outChanged = false;
+    if (!IsCanonicalAlignedPtrX64(b) || !rollEntry) return false;
+    const float cropGrowth = rollEntry->utilRatio;
+    const float yieldedRot = rollEntry->prodTimer;
+    if (!isfinite(cropGrowth) || cropGrowth < 0.0f || cropGrowth > 1.0f ||
+        !isfinite(yieldedRot) || yieldedRot < 0.0f || yieldedRot > 1.05f) {
+        return false;
+    }
+    bool ok = false;
+    bool changed = false;
+    DiagLog_BeginSafeSeh();
+    __try {
+        const float prevGrowth = *reinterpret_cast<const float*>(b + FIELD_CROP_GROWTH_OFFSET);
+        if (cropGrowth == 0.0f && (!isfinite(prevGrowth) || prevGrowth > 0.0f)) {
+            ResetFarmFieldStageFloatsRaw(b, changed);
+        } else {
+            if (AssignFloatIfChanged(b, FIELD_CROP_GROWTH_OFFSET, cropGrowth, true)) changed = true;
+            if (AssignFloatIfChanged(b, FIELD_YIELDED_ROT_OFFSET, yieldedRot, true)) changed = true;
+            if (cropGrowth > 0.0f) {
+                ApplyGrowingOrRipeFarmFieldInvariantsRaw(b, cropGrowth, changed);
+            }
+        }
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SafeMem_InvalidatePointerCache();
+        ok = false;
+        changed = false;
+    }
+    DiagLog_EndSafeSeh();
+    if (ok && outChanged) *outChanged = changed;
+    return ok;
 }
 
 static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t totalBld,
@@ -2286,22 +2446,34 @@ static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t tota
 {
     const float prevProg = *(const float*)(b + BLD_PROGRESS_OFFSET);
     if (!isfinite(prevProg) || !isfinite(e.progress)) return false;
+
+    float bx = 0.0f, by = 0.0f, bz = 0.0f;
+    int16_t localCat = -2;
+    const bool hasValidIdentity = TryReadValidSoftSyncBuildingIdentity(b, bx, by, bz, localCat);
+    const bool anyFarmFieldCat =
+        (e.category == kBldCatFarmField) || (hasValidIdentity && localCat == kBldCatFarmField);
+    const bool isFarmField =
+        hasValidIdentity && IsVerifiedFarmFieldRaw(e, resolvedListKind, localCat);
+
     // Never mix construction-phase staged materials (< 1.0f) with operational storage (>= 1.0f)
-    // on ordinary buildings; WORLD_CONSTRUCTIONS Farm Fields (cat == 8) have no construction
-    // phase and cycle +0x604 between 0.0f and 1.0f for crop growth while storing plants in +0x970.
-    const bool isConFarmField = IsVerifiedConstructionFarmFieldRaw(b, e, resolvedListKind);
+    // on ordinary buildings; $TYPE_FIELD (cat == 8) resides in both WORLD_BUILDINGS and
+    // WORLD_CONSTRUCTIONS and drops +0x604 < 1.0f only during realistic demolition / groundworks.
     const bool localUnderConstruction = (prevProg < 1.0f);
     const bool hostUnderConstruction = (e.progress < 1.0f);
-    if (!isConFarmField && (localUnderConstruction != hostUnderConstruction)) return false;
+    if (!isFarmField && (localUnderConstruction != hostUnderConstruction)) return false;
 
-    const float prevProd = *(const float*)(b + BLD_PRODUCED_OFFSET);
-    const bool progChanged = (localUnderConstruction || isConFarmField) &&
+    const float prevProd = anyFarmFieldCat ? 0.0f : *(const float*)(b + BLD_PRODUCED_OFFSET);
+    const bool progChanged = (localUnderConstruction || isFarmField) &&
                              fabsf(prevProg - e.progress) > 1e-4f;
-    const bool prodChanged = isfinite(e.produced) &&
+    const bool prodChanged = !anyFarmFieldCat && isfinite(e.produced) &&
                              (!isfinite(prevProd) || fabsf(prevProd - e.produced) > 1e-4f);
     if (progChanged) *(float*)(b + BLD_PROGRESS_OFFSET) = e.progress;
-    if (isfinite(e.produced)) *(float*)(b + BLD_PRODUCED_OFFSET) = e.produced;
-    if (rollEntry) {
+    if (!anyFarmFieldCat && isfinite(e.produced)) *(float*)(b + BLD_PRODUCED_OFFSET) = e.produced;
+
+    bool fieldStageChanged = false;
+    if (isFarmField && rollEntry) {
+        (void)TryApplyFarmFieldCropStageLeafSeh(b, rollEntry, &fieldStageChanged);
+    } else if (!anyFarmFieldCat && rollEntry) {
         if (isfinite(rollEntry->utilRatio) && rollEntry->utilRatio >= 0.0f) {
             *(float*)(b + BLD_UTILIZATION_RATIO_OFFSET) = rollEntry->utilRatio;
         }
@@ -2325,7 +2497,7 @@ static bool ApplySingleSoftSyncBuildingEntry(const BYTE* w, BYTE* b, size_t tota
             }
         }
     }
-    if (progChanged || prodChanged || storChanged) {
+    if (progChanged || prodChanged || storChanged || fieldStageChanged) {
         g_vssDiag.bldUpdated++;
         MaybeLogSoftSyncBldHealSample(e, totalBld, prevProg, progChanged, prevProd, prodChanged, storChanged);
     }
@@ -2705,15 +2877,6 @@ static void ApplyBoundedActivePathCatchup(BYTE* v, unsigned vehicleId, float dx,
                  vehicleId, (double)dist, (double)step, g_vssDiag.posBlended);
         }
     }
-}
-
-static bool AssignFloatIfChanged(BYTE* base, unsigned off, float nextVal, bool requireNonNeg)
-{
-    if (!isfinite(nextVal) || (requireNonNeg && nextVal < 0.0f)) return false;
-    float* dst = (float*)(base + off);
-    const bool changed = !isfinite(*dst) || fabsf(*dst - nextVal) > 1e-4f;
-    *dst = nextVal;
-    return changed;
 }
 
 static const BYTE* FindWorldBuildingByIdLeafSeh(const BYTE* w, int bldId)
@@ -3869,7 +4032,7 @@ bool VehicleSoftSync_TestShiftedBldApply()
     hb1[BLD_IS_DEMOLITION_SITE_OFFSET + 1u] = 0xFFu;
     hb1[BLD_IS_DEMOLITION_SITE_OFFSET + 2u] = 0xAAu;
     hb1[BLD_IS_DEMOLITION_SITE_OFFSET + 3u] = 0x55u;
-    InitMockSoftSyncBldForTest(hb2, hostTypes.data() + 2u * 0x400u, 2, 8,
+    InitMockSoftSyncBldForTest(hb2, hostTypes.data() + 2u * 0x400u, 2, 6,
                                500.0f, 600.0f, 0.75f, 18.0f,
                                hostSlots.data() + 2u * BLD_STORAGE_SLOT_SIZE,
                                hostEntries.data() + 2u * CARGO_ENTRY_SIZE, resCoal, 90.0f);
@@ -3931,7 +4094,7 @@ bool VehicleSoftSync_TestShiftedBldApply()
     cb1[BLD_IS_DEMOLITION_SITE_OFFSET + 3u] = 0x33u;
     // cb2 is already finished (1.0f) on Client while Host packet hb2 is still 0.75f:
     // entire entry (progress, produced, AND storage) must be skipped cleanly!
-    InitMockSoftSyncBldForTest(cb2, cliTypes.data() + 1u * 0x400u, 1, 8,
+    InitMockSoftSyncBldForTest(cb2, cliTypes.data() + 1u * 0x400u, 1, 6,
                                500.0f, 600.0f, 1.0f, 2.0f,
                                cliSlots.data() + 1u * BLD_STORAGE_SLOT_SIZE,
                                cliEntries.data() + 1u * CARGO_ENTRY_SIZE, resCoal, 10.0f);
@@ -4063,7 +4226,194 @@ bool VehicleSoftSync_TestShiftedBldApply()
         return false;
     }
     return fabsf(*(const float*)(fieldCon.data() + BLD_PROGRESS_OFFSET) - 0.8081f) <= 1e-4f &&
-           fabsf(*(const float*)(fieldEntry.data() + CARGO_AMOUNT_OFFSET) - 22.02f) <= 1e-4f;
+           fabsf(*(const float*)(fieldEntry.data() + CARGO_AMOUNT_OFFSET) - 22.02f) <= 1e-4f &&
+           VehicleSoftSync_TestFarmFieldDedupAndCropStage();
+}
+
+static void InitMockFarmFieldWithFertilitySlots(BYTE* b, BYTE* typeBuf, int bldId, float x, float z,
+                                                BYTE* twoSlotsBuf, BYTE* threeEntriesBuf,
+                                                const char* plantsRes, float plantsTons,
+                                                const char* fertRes, float fertTons,
+                                                const char* liqFertRes, float liqFertTons)
+{
+    InitMockSoftSyncBldForTest(b, typeBuf, bldId, kBldCatFarmField, x, z, 1.0f, 0.0f,
+                               twoSlotsBuf, threeEntriesBuf, plantsRes, plantsTons);
+    BYTE* slot1 = twoSlotsBuf + BLD_STORAGE_SLOT_SIZE;
+    BYTE* slot1Entries = threeEntriesBuf + CARGO_ENTRY_SIZE;
+    memset(slot1, 0, BLD_STORAGE_SLOT_SIZE);
+    memset(slot1Entries, 0, 2u * CARGO_ENTRY_SIZE);
+    *(const char**)(slot1Entries + 0u) = fertRes;
+    *(float*)(slot1Entries + CARGO_AMOUNT_OFFSET) = fertTons;
+    *(const char**)(slot1Entries + CARGO_ENTRY_SIZE) = liqFertRes;
+    *(float*)(slot1Entries + CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET) = liqFertTons;
+    *(BYTE**)(slot1 + 0x00u) = slot1Entries;
+    *(BYTE**)(slot1 + 0x08u) = slot1Entries + 2u * CARGO_ENTRY_SIZE;
+    *(BYTE**)(slot1 + 0x10u) = slot1Entries + 2u * CARGO_ENTRY_SIZE;
+    *(BYTE**)(b + BLD_STORAGE_OFFSET + 8u) = twoSlotsBuf + 2u * BLD_STORAGE_SLOT_SIZE;
+}
+
+static bool VerifyFarmFieldCropStageTransitions(BYTE* mockWorld, BYTE* hostField, BYTE* cliField,
+                                                VehicleSoftSyncBldBatch* batch,
+                                                VehicleSoftSyncBldRolloverBatch* roll)
+{
+    *(float*)(cliField + BLD_UTILIZATION_RATIO_OFFSET) = 0.777f;
+    *(float*)(cliField + BLD_PRODUCED_OFFSET) = 123.45f;
+    *(float*)(cliField + BLD_PRODUCED_TIMER_OFFSET) = 9.87f;
+
+    struct StageCase {
+        float hostGrowth;
+        float hostRot;
+        float initCliGrowth;
+        float initSowW;
+        float initSowT;
+        float initHarvW;
+        float initHarvC;
+        float expGrowth;
+        float expRot;
+        float expSow;
+        float expHarvW;
+        float expHarvC;
+    };
+    const StageCase cases[3] = {
+        // 1. Growing (0 < growth < 1): forces sow=1.0f and zeroes stale harvest progress
+        { 0.45f, 0.0f,  0.0f, 0.4f, 0.5f, 0.3f, 0.2f,  0.45f, 0.0f,  1.0f, 0.0f, 0.0f },
+        // 2. Ripe (growth == 1.0f): forces sow=1.0f, syncs yieldedRot, preserves active harvest
+        { 1.0f,  0.35f, 0.8f, 0.2f, 0.8f, 0.25f, 0.5f, 1.0f,  0.35f, 1.0f, 0.25f, 0.5f },
+        // 3. Harvest/rot completion (hostGrowth == 0 while client > 0): zeroes +0xE34..+0xE48
+        { 0.0f,  0.0f,  1.0f, 1.0f, 1.0f, 0.4f, 0.65f, 0.0f,  0.0f,  0.0f, 0.0f, 0.0f },
+    };
+    for (const StageCase& tc : cases) {
+        *(float*)(hostField + FIELD_CROP_GROWTH_OFFSET) = tc.hostGrowth;
+        *(float*)(hostField + FIELD_YIELDED_ROT_OFFSET) = tc.hostRot;
+        *(float*)(cliField + FIELD_CROP_GROWTH_OFFSET) = tc.initCliGrowth;
+        *(float*)(cliField + FIELD_SOW_WORKER_OFFSET) = tc.initSowW;
+        *(float*)(cliField + FIELD_SOW_TRACTOR_OFFSET) = tc.initSowT;
+        *(float*)(cliField + FIELD_HARVEST_WORKER_OFFSET) = tc.initHarvW;
+        *(float*)(cliField + FIELD_HARVEST_COMBINE_OFFSET) = tc.initHarvC;
+
+        memset(batch, 0, sizeof(*batch));
+        memset(roll, 0, sizeof(*roll));
+        batch->magic = VSS_BLD_STORAGE_MAGIC;
+        roll->magic = VSS_BLD_ROLLOVER_MAGIC;
+        if (!FillBldEntrySafe(hostField, 1, 0, batch->entries[0], &roll->entries[0], true)) return false;
+        batch->count = 1u;
+        roll->count = 1u;
+        if (!ApplySoftSyncBuildings(mockWorld, reinterpret_cast<const BYTE*>(batch), 1u, roll)) return false;
+
+        if (fabsf(*(const float*)(cliField + FIELD_CROP_GROWTH_OFFSET) - tc.expGrowth) > 1e-4f ||
+            fabsf(*(const float*)(cliField + FIELD_YIELDED_ROT_OFFSET) - tc.expRot) > 1e-4f ||
+            fabsf(*(const float*)(cliField + FIELD_SOW_WORKER_OFFSET) - tc.expSow) > 1e-4f ||
+            fabsf(*(const float*)(cliField + FIELD_SOW_TRACTOR_OFFSET) - tc.expSow) > 1e-4f ||
+            fabsf(*(const float*)(cliField + FIELD_HARVEST_WORKER_OFFSET) - tc.expHarvW) > 1e-4f ||
+            fabsf(*(const float*)(cliField + FIELD_HARVEST_COMBINE_OFFSET) - tc.expHarvC) > 1e-4f) {
+            return false;
+        }
+    }
+    // Out-of-range rollover floats must be rejected without mutating stage or +0xDE0/+0xDE4/+0xDE8
+    *(float*)(cliField + FIELD_CROP_GROWTH_OFFSET) = 0.50f;
+    roll->entries[0].utilRatio = 1.50f;
+    roll->entries[0].prodTimer = 0.20f;
+    if (!ApplySoftSyncBuildings(mockWorld, reinterpret_cast<const BYTE*>(batch), 1u, roll)) return false;
+    return fabsf(*(const float*)(cliField + FIELD_CROP_GROWTH_OFFSET) - 0.50f) <= 1e-4f &&
+           fabsf(*(const float*)(cliField + BLD_UTILIZATION_RATIO_OFFSET) - 0.777f) <= 1e-4f &&
+           fabsf(*(const float*)(cliField + BLD_PRODUCED_OFFSET) - 123.45f) <= 1e-4f &&
+           fabsf(*(const float*)(cliField + BLD_PRODUCED_TIMER_OFFSET) - 9.87f) <= 1e-4f;
+}
+
+bool VehicleSoftSync_TestFarmFieldDedupAndCropStage()
+{
+    std::vector<BYTE> mockWorld(0x20000u, 0u);
+    std::vector<BYTE> resTable(3u * WORLD_RESOURCE_STRIDE, 0u);
+    char* rPlants = reinterpret_cast<char*>(resTable.data());
+    char* rFert = reinterpret_cast<char*>(resTable.data() + WORLD_RESOURCE_STRIDE);
+    char* rLiqFert = reinterpret_cast<char*>(resTable.data() + 2u * WORLD_RESOURCE_STRIDE);
+    strcpy_s(rPlants, 32, "plants");
+    strcpy_s(rFert, 32, "fertiliser");
+    strcpy_s(rLiqFert, 32, "fertiliser_liquid");
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *(BYTE**)(mockWorld.data() + WORLD_RESOURCES_OFFSET + 8u) = resTable.data() + resTable.size();
+
+    std::vector<BYTE> types(3u * 0x400u, 0u);
+    std::vector<BYTE> hostBufs(3u * 0x1000u, 0u), cliBufs(2u * 0x1000u, 0u);
+    std::vector<BYTE> hostSlots(4u * BLD_STORAGE_SLOT_SIZE, 0u), cliSlots(3u * BLD_STORAGE_SLOT_SIZE, 0u);
+    std::vector<BYTE> hostEnts(5u * CARGO_ENTRY_SIZE, 0u), cliEnts(4u * CARGO_ENTRY_SIZE, 0u);
+    BYTE* hBld0 = hostBufs.data();
+    BYTE* hField = hostBufs.data() + 0x1000u;
+    BYTE* hRealCon = hostBufs.data() + 2u * 0x1000u;
+    InitMockSoftSyncBldForTest(hBld0, types.data(), 0, 5, 100.0f, 100.0f, 1.0f, 5.0f,
+                               hostSlots.data(), hostEnts.data(), rPlants, 1.0f);
+    InitMockFarmFieldWithFertilitySlots(hField, types.data() + 0x400u, 1, 350.0f, 450.0f,
+                                        hostSlots.data() + BLD_STORAGE_SLOT_SIZE,
+                                        hostEnts.data() + CARGO_ENTRY_SIZE,
+                                        rPlants, 48.5f, rFert, 12.25f, rLiqFert, 6.75f);
+    InitMockSoftSyncBldForTest(hRealCon, types.data() + 2u * 0x400u, 2, 11, 600.0f, 700.0f, 0.40f, 0.0f,
+                               hostSlots.data() + 3u * BLD_STORAGE_SLOT_SIZE,
+                               hostEnts.data() + 4u * CARGO_ENTRY_SIZE, rPlants, 3.0f);
+    *(float*)(hField + BLD_PRODUCED_OFFSET) = 999.0f; // unused on cat==8; must pack produced=0.0f
+
+    BYTE* hBldVec[2] = { hBld0, hField };
+    BYTE* hConVec[2] = { hField, hRealCon }; // dual-listed hField first, real unfinished site second!
+    *(BYTE***)(mockWorld.data() + WORLD_BUILDINGS_OFFSET) = hBldVec;
+    *(BYTE***)(mockWorld.data() + WORLD_BUILDINGS_OFFSET + 8u) = hBldVec + 2;
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET) = hConVec;
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET + 8u) = hConVec + 2;
+
+    g_conRollingCursor = 0u;
+    g_bldRollingCursor = 0u;
+    g_activeBldRollingCursor = 0u;
+    std::unique_ptr<VehicleSoftSyncBldBatch> batch(new VehicleSoftSyncBldBatch());
+    std::unique_ptr<VehicleSoftSyncBldRolloverBatch> roll(new VehicleSoftSyncBldRolloverBatch());
+    CaptureSoftSyncBuildings(mockWorld.data(), *batch, roll.get(), /*immediate=*/false);
+
+    // Periodic conCap == 1 MUST reserve its slot for hRealCon (list=1) and pack hField ONCE on list=0!
+    unsigned fieldCount = 0u, realConCount = 0u;
+    for (unsigned i = 0; i < batch->count; ++i) {
+        if (batch->entries[i].category == kBldCatFarmField) {
+            ++fieldCount;
+            if (batch->entries[i].reserved != 0u || batch->entries[i].produced != 0.0f) return false;
+        }
+        if (batch->entries[i].category == 11 && batch->entries[i].reserved == 1u) ++realConCount;
+    }
+    if (fieldCount != 1u || realConCount != 1u) return false;
+    if (!BatchContainsBuilding(*batch, 1u, 0, hField)) return false;
+
+    // Client dual-listed field: syncs 1.0f <-> 0.8081f on list=0 AND preserves 2-entry Slot 1
+    BYTE* cBld0 = cliBufs.data();
+    BYTE* cField = cliBufs.data() + 0x1000u;
+    InitMockSoftSyncBldForTest(cBld0, types.data(), 0, 5, 100.0f, 100.0f, 1.0f, 5.0f,
+                               cliSlots.data(), cliEnts.data(), rPlants, 1.0f);
+    InitMockFarmFieldWithFertilitySlots(cField, types.data() + 0x400u, 1, 350.0f, 450.0f,
+                                        cliSlots.data() + BLD_STORAGE_SLOT_SIZE,
+                                        cliEnts.data() + CARGO_ENTRY_SIZE,
+                                        rPlants, 2.0f, rFert, 1.0f, rLiqFert, 0.5f);
+    *(BYTE**)(cliSlots.data() + 2u * BLD_STORAGE_SLOT_SIZE + 0x10u) = nullptr; // sCap == nullptr resilience
+    *(float*)(hField + BLD_PROGRESS_OFFSET) = 0.8081f;
+    memset(batch.get(), 0, sizeof(*batch));
+    memset(roll.get(), 0, sizeof(*roll));
+    batch->magic = VSS_BLD_STORAGE_MAGIC;
+    roll->magic = VSS_BLD_ROLLOVER_MAGIC;
+    if (!FillBldEntrySafe(hField, 1, 0, batch->entries[0], &roll->entries[0], true)) return false;
+    batch->count = 1u;
+    roll->count = 1u;
+
+    BYTE* cBldVec[2] = { cBld0, cField };
+    BYTE* cConVec[1] = { cField };
+    *(BYTE***)(mockWorld.data() + WORLD_BUILDINGS_OFFSET) = cBldVec;
+    *(BYTE***)(mockWorld.data() + WORLD_BUILDINGS_OFFSET + 8u) = cBldVec + 2;
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET) = cConVec;
+    *(BYTE***)(mockWorld.data() + WORLD_CONSTRUCTIONS_OFFSET + 8u) = cConVec + 1;
+    if (!ApplySoftSyncBuildings(mockWorld.data(), reinterpret_cast<const BYTE*>(batch.get()), 1u, roll.get())) {
+        return false;
+    }
+    const BYTE* cSlot0Ent = cliEnts.data() + CARGO_ENTRY_SIZE;
+    const BYTE* cSlot1Ent = cliEnts.data() + 2u * CARGO_ENTRY_SIZE;
+    if (fabsf(*(const float*)(cField + BLD_PROGRESS_OFFSET) - 0.8081f) > 1e-4f ||
+        fabsf(*(const float*)(cSlot0Ent + CARGO_AMOUNT_OFFSET) - 48.5f) > 1e-4f ||
+        fabsf(*(const float*)(cSlot1Ent + CARGO_AMOUNT_OFFSET) - 12.25f) > 1e-4f ||
+        fabsf(*(const float*)(cSlot1Ent + CARGO_ENTRY_SIZE + CARGO_AMOUNT_OFFSET) - 6.75f) > 1e-4f) {
+        return false;
+    }
+    return VerifyFarmFieldCropStageTransitions(mockWorld.data(), hField, cField, batch.get(), roll.get());
 }
 
 static void InitMockSoftSyncVehicleNodes(BYTE* veh, float x, float y, float z)
