@@ -1333,6 +1333,7 @@ void LockstepNet_HostRemovePeer(int playerSlot, const char* reason, bool sendBye
     EnterCriticalSection(&g_inLock);
     peer.remoteBoost.store(0, std::memory_order_release);
     peer.desynced.store(false, std::memory_order_release);
+    ResetPeerSummaryMismatchStreaks(peer);
     peer.cursor.valid = false;
     LeaveCriticalSection(&g_inLock);
 
@@ -1589,7 +1590,9 @@ void LockstepNet_Close()
         g_peers[i].cursor = {};
         g_peers[i].remoteBoost.store(0, std::memory_order_release);
         g_peers[i].desynced.store(false, std::memory_order_release);
+        ResetPeerSummaryMismatchStreaks(g_peers[i]);
     }
+    ResetPeerSummaryMismatchStreaks(g_clientConn);
     for (int i = 0; i <= LOCKSTEP_MAX_PLAYERS; ++i) {
         g_clientPeerCursors[i] = {};
         g_peerMuted[i] = false;

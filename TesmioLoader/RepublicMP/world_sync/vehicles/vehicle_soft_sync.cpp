@@ -312,6 +312,11 @@ static unsigned long long PeekDockedMismatchStreakTicks(unsigned vehicleId)
     return curStep - slot->firstStep;
 }
 
+unsigned long long VehicleSoftSync_GetDockedMismatchStreakTicksForTest(unsigned vehicleId)
+{
+    return PeekDockedMismatchStreakTicks(vehicleId);
+}
+
 static void UpdateDockedMismatchStreakTicks(unsigned vehicleId, bool hasMismatch)
 {
     DockedMismatchStreakSlot* existing = FindDockedMismatchSlot(vehicleId);
@@ -3457,10 +3462,11 @@ static bool IsRoadVehicleEligibleForActivePathReset(const BYTE* v)
 
 static bool IsVehicleSafeForLandedIdleScheduleHeal(const BYTE* v)
 {
+    static_assert(VEH_ACTIVE_NET_SEG_OFFSET == VEH_RAIL_CUR_SEG_OFFSET,
+                  "Road/rail active network segment pointer shares +0x0798 on VEHICLE");
     if (!v) return false;
     if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_ACTIVE_NET_SEG_OFFSET) != nullptr) return false;
-    if (*reinterpret_cast<const void* const*>(v + VEH_RAIL_CUR_SEG_OFFSET) != nullptr) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET) != nullptr) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_BAY_TARGET_BLD_OFFSET) != nullptr) return false;
     return IsVehicleCategoryRaw(v, kVehCatHelicopter);
@@ -3497,7 +3503,7 @@ static bool TryHealEmptyScheduleIdx(BYTE* v, int localSched, int hostSchedIdx,
     if (!isRoad && !safeLandedHeli) return false;
     const void* activeSeg = *reinterpret_cast<const void* const*>(v + VEH_ACTIVE_NET_SEG_OFFSET);
     if (activeSeg != nullptr &&
-        (!isRoad || localSched < 0 || hostSchedIdx < 0 || !IsReadableRoadSegmentPtr(activeSeg))) {
+        (localSched < 0 || hostSchedIdx < 0 || !IsReadableRoadSegmentPtr(activeSeg))) {
         return false;
     }
 
@@ -4004,9 +4010,11 @@ static void SyncSingleVehicleEntry(const BYTE* w, BYTE* v, const VehicleSoftSync
         return;
     }
 
-    const bool parkedStateMismatch = (localHasBld != hostHasBld) || (isDocked && !hostHasBld);
+    const bool isHeliInFlight = (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0);
+    const bool parkedStateMismatch =
+        !isHeliInFlight && ((localHasBld != hostHasBld) || (isDocked && !hostHasBld));
     UpdateDockedMismatchStreakTicks(e.vehicleId,
-                                    ((stoppedAtBld || isDocked) && deferredCargoDiff) ||
+                                    (!isHeliInFlight && (stoppedAtBld || isDocked) && deferredCargoDiff) ||
                                     parkedStateMismatch);
     if (SyncSingleVehiclePosition(v, e, localHasBld, hostHasBld, sameParkedBld,
                                   isChild, isDocked, batchMaxDriftSq, batchMaxPostDriftSq)) {

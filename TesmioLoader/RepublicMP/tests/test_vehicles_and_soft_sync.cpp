@@ -6655,14 +6655,29 @@ static bool SubTest_V1842_HelicopterInFlightNoDragAndLandedCoStopsReconcile()
         InitVssMockVehicleNodes(heli.data(), 416.0f, 10.0f, 518.0f);
     };
 
-    // Safety guard checks: airborne (+0x1A9C != 0) or non-helicopter (cat == 6 SHIP) must NOT clear stops
+    // Safety guard checks: airborne (+0x1A9C != 0) or non-helicopter (cat == 6 SHIP) must NOT clear stops,
+    // AND airborne Client helicopter descending while Host already landed (hostHasBld != localHasBld) MUST NOT
+    // re-arm docked mismatch streaks across ticks!
+    const unsigned long long savedStep = Determinism_StepCount();
     VehicleSoftSync_Reset();
     armClientStaleCoHeli();
     *reinterpret_cast<int32_t*>(heli.data() + VEH_HELI_FLIGHT_STATE_OFF) = 1;
+    *reinterpret_cast<BYTE**>(heli.data() + VEH_CUR_BLD_OFFSET) = nullptr; // localHasBld == false while Host has homeCo
+    *reinterpret_cast<BYTE**>(heli.data() + VEH_STOPPED_BLD_OFFSET) = nullptr;
+    Determinism_SetStepCountForTest(100ULL);
     TEST_CHECK(VehicleSoftSync_ApplyCommand(idlePkt.data(), idlePktSz));
+    Determinism_SetStepCountForTest(220ULL); // +120 ticks (> 90-tick kDockedMismatchForceTicks)
     TEST_CHECK(VehicleSoftSync_ApplyCommand(idlePkt.data(), idlePktSz));
+    TEST_CHECK(VehicleSoftSync_GetDockedMismatchStreakTicksForTest(808u) == 0ULL);
+    *reinterpret_cast<int*>(heli.data() + VEH_SCHED_IDX_OFFSET) = -1; // matching schedIdx while still descending
+    Determinism_SetStepCountForTest(240ULL);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(idlePkt.data(), idlePktSz));
+    Determinism_SetStepCountForTest(360ULL);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(idlePkt.data(), idlePktSz));
+    TEST_CHECK(VehicleSoftSync_GetDockedMismatchStreakTicksForTest(808u) == 0ULL);
     TEST_CHECK(VehicleSoftSync_GetCoIdleHomeStreakForTest(808u) == 0u);
     TEST_CHECK(*reinterpret_cast<BYTE* const*>(heli.data() + VEH_STOPS_LIST_OFFSET + 8u) == stopRecs.data() + stopRecs.size());
+    Determinism_SetStepCountForTest(savedStep);
 
     armClientStaleCoHeli();
     *reinterpret_cast<BYTE**>(heli.data() + VEH_TYPE_PTR_OFFSET) = shipType.data();

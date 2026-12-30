@@ -81,6 +81,7 @@ bool VehicleSoftSync_IsUrgentSweepPendingOrActiveForTest();
 int VehicleSoftSync_ComputeUrgentImmediateBatchesPerTickForTest(unsigned totalBld, unsigned totalCon, unsigned totalVeh);
 bool VehicleSoftSync_IsVehicleActivelyBayDockedForTest(const BYTE* v, bool stoppedAtBld);
 unsigned VehicleSoftSync_GetCoIdleHomeStreakForTest(unsigned vehicleId);
+unsigned long long VehicleSoftSync_GetDockedMismatchStreakTicksForTest(unsigned vehicleId);
 unsigned long long VehicleSoftSync_GetResearchUpdatedForTest();
 
 struct VehicleSoftSyncDiagStats {
