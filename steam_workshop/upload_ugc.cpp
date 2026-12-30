@@ -245,6 +245,8 @@ static void SyncLatestModBinaries(const std::string& repoRoot, const std::string
     SafeReplaceDll(srcLoader,     contentDir + "\\TesmioLoader\\build\\tesmioloader.dll");
     SafeReplaceDll(srcLauncher,   contentDir + "\\TesmioLoader\\build\\tesmiolauncher.exe");
     SafeReplaceDll(srcDinput8,    contentDir + "\\dinput8.dll");
+    SafeReplaceDll(repoRoot + "\\README-RU.txt", contentDir + "\\README-RU.txt");
+    SafeReplaceDll(repoRoot + "\\LICENSE",       contentDir + "\\LICENSE");
 
     std::string iniPath = contentDir + "\\TesmioLoader\\build\\plugins\\republicmp_updater.ini";
     WritePrivateProfileStringA("updater", "github_repo", REPUBLICMP_GITHUB_REPO, iniPath.c_str());
@@ -596,7 +598,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Fixed Mark E Covered (covered_mck bbox) purchase, 1920-1950 start year on premade maps, football-field & huge-building hover FPS, sown farm fields ($TYPE_FIELD overlap, Two-States weights & crop-stage SoftSync), tourist/pedestrian/bay/CO/research desyncs, and Quadtree/XAudio2/UpdateHub/road-split crash guards.",
+                "v%s (Protocol %d) - Improved 3-10 player join synchronization, distribution office & in-transit road-truck route sync, terrain-brush & power-line building port parity, DirectX 11 startup & Steam-free LAN stability, and refreshed EN/RU Workshop descriptions.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());

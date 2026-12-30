@@ -1,5 +1,5 @@
 ============================================================================
-  Workers & Resources: Soviet Republic — RepublicMP v1.8.40
+  Workers & Resources: Soviet Republic — RepublicMP v1.8.41
   Руководство по установке и совместной игре (RU) / Co-op Guide (EN)
 ============================================================================
 
@@ -13,7 +13,7 @@
 - Одиночная игра и её сохранения полностью изолированы от кооператива.
 
 ВАЖНО: у всех участников должны совпадать версии игры (v1.2.0.9) и мода
-(RepublicMP v1.8.40).
+(RepublicMP v1.8.41).
 
 1. УСТАНОВКА ЗА 1 МИНУТУ:
    - Способ А (Steam Workshop — рекомендуется):
@@ -65,11 +65,15 @@
      Alt + ЛКМ — поставить 3D-метку на карте для друзей
      Tab       — свернуть / развернуть окно лобби для осмотра карты
 
-5. ПОСЛЕДНИЕ ОБНОВЛЕНИЯ (v1.8.40):
-   - Исправлена покупка автомобиля «Марк Е (крытый)».
-   - Исправлен старт в 1920-1950 годах на готовых картах.
-   - Плавный FPS при наведении и размещении крупных зданий и футбольного поля.
-   - Улучшена синхронизация засевных полей и общая стабильность мультиплеера.
+5. ПОСЛЕДНИЕ ОБНОВЛЕНИЯ (v1.8.41):
+   - Стабильный одновременный вход и дозаход в партиях на 3-10 игроков.
+   - Улучшена синхронизация баз снабжения, маршрутов грузовиков в пути,
+     кистей терраформинга и подключения ЛЭП к зданиям.
+   - Защита запуска на DirectX 11 и стабильная работа в LAN / VPN без
+     клиента Steam.
+   - Исправлена покупка «Марк Е (крытый)», старт в 1920-1950 годах на
+     готовых картах, плавный FPS при наведении крупных зданий и футбольного
+     поля, а также синхронизация засевных полей.
 
 ----------------------------------------------------------------------------
 
@@ -83,7 +87,7 @@ separate states on the same map.
 - Singleplayer mode and SP saves stay 100% isolated from co-op.
 
 IMPORTANT: all players must run the exact same game version (v1.2.0.9) and
-mod version (RepublicMP v1.8.40).
+mod version (RepublicMP v1.8.41).
 
 1. EASY 1-MINUTE INSTALLATION:
    - Method A (Steam Workshop — recommended):
@@ -134,11 +138,15 @@ mod version (RepublicMP v1.8.40).
      Alt + LMB — place a 3D map ping for your friends
      Tab       — collapse / expand the waiting lobby to inspect the map
 
-5. RECENT UPDATES (v1.8.40):
-   - Fixed purchasing the Mark E Covered vehicle.
-   - Fixed 1920-1950 start years on premade maps.
-   - Smooth hover FPS when placing large buildings and the football field.
-   - Improved farm fields and overall multiplayer stability.
+5. RECENT UPDATES (v1.8.41):
+   - Stable simultaneous joins and hot-joins in 3-10 player sessions.
+   - Improved synchronization for distribution offices, driving road-truck
+     routes, terrain brushes, and power-line building connections.
+   - Added DirectX 11 startup protection and improved stability in
+     LAN / VPN sessions without the Steam client.
+   - Fixed purchasing Mark E Covered, 1920-1950 start years on premade maps,
+     smooth hover FPS for large buildings and the football field, and
+     farm-field synchronization.
 
 ----------------------------------------------------------------------------
 

@@ -4525,7 +4525,7 @@ static_assert(BLD_TYPE_CATEGORY_OFFSET == 0x0368u &&
               "Farm field ($TYPE_FIELD) category/progress offsets and building visibility offsets must match SOVIET64.exe v1.2.0.9");
 
 // ===========================================================================
-// v1.8.40 Stage 2 single-source constants (SOVIET64.exe v1.2.0.9, PE 0x6B05A574)
+// v1.8.41 single-source constants (SOVIET64.exe v1.2.0.9, PE 0x6B05A574)
 //   IAT 0x8B1EC8: ?CreateDevice@C3D_MIDDLEPOINT@@QEAAPEAVC3DAPI_DEVICE@@W4_C3DAPI_DEVICE_TYPE@@@Z
 // ===========================================================================
 #ifndef IMPORT_C3D_CREATE_DEVICE_RVA
@@ -4559,7 +4559,7 @@ static_assert(IMPORT_C3D_CREATE_DEVICE_RVA == 0x8B1EC8u &&
               C3D_CAMERA_POS_OFFSET == 0x0080u &&
               NET_MGR_PREVIEW_ACCUM_OFFSET == 0x0324u &&
               NET_MGR_PREVIEW_VALID_OFFSET == 0x0530u,
-              "v1.8.40 Stage 2 single-source RVA/offset constants must match SOVIET64.exe v1.2.0.9");
+              "v1.8.41 single-source RVA/offset constants must match SOVIET64.exe v1.2.0.9");
 
 
 

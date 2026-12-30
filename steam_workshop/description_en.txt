@@ -1,6 +1,6 @@
 [i]🇷🇺 Русское описание открывается автоматически в русском клиенте Steam (?l=russian).[/i]
 
-[h1]☭ RepublicMP v1.8.40 — Co-op & Two States Multiplayer[/h1]
+[h1]☭ RepublicMP v1.8.41 — Co-op & Two States Multiplayer[/h1]
 
 [b]Build one republic together with friends (up to 10 players), or run two separate states on the same map.[/b]
 
@@ -16,7 +16,7 @@
 
 [h2]🚀 Easy 1-Minute Installation[/h2]
 [quote]
-[b]Important:[/b] all players must run the exact same game version ([b]v1.2.0.9[/b]) and mod version ([b]RepublicMP v1.8.40[/b]).
+[b]Important:[/b] all players must run the exact same game version ([b]v1.2.0.9[/b]) and mod version ([b]RepublicMP v1.8.41[/b]).
 [/quote]
 
 1. Subscribe to this Workshop item (all players).
@@ -60,12 +60,12 @@
 
 [hr][/hr]
 
-[h2]✨ Recent Updates (v1.8.40)[/h2]
+[h2]✨ Recent Updates (v1.8.41)[/h2]
 [list]
-[*]Fixed purchasing the [b]Mark E Covered[/b] vehicle.
-[*]Fixed [b]1920–1950[/b] start years on premade maps.
-[*]Smooth hover FPS when placing large buildings and the football field.
-[*]Improved farm fields (sowing, growth, and harvest) and overall multiplayer stability.
+[*]Stable simultaneous joins and hot-joins in [b]3–10 player[/b] sessions.
+[*]Improved synchronization for [b]distribution offices[/b], driving road-truck routes, terrain brushes, and power-line building connections.
+[*]Added [b]DirectX 11[/b] startup protection and improved stability in LAN / VPN sessions without the Steam client.
+[*]Fixed purchasing [b]Mark E Covered[/b], [b]1920–1950[/b] start years on premade maps, smooth hover FPS for large buildings and the football field, and farm-field synchronization.
 [/list]
 
 [hr][/hr]
