@@ -27,6 +27,9 @@
 #define LOCKSTEP_MAX_PLAYERS 10
 #define LOCKSTEP_MAX_PEERS 9
 
+static constexpr int kHardDesyncConfirmChecks = 3;
+static constexpr int kSoftOnlyDesyncConfirmChecks = 15; // 15 * 60 = 900 ticks (30 s)
+
 // Per-attempt connect slice (20 s cold-SDR GNS cap + 4 s legacy reserve) so channel 5560
 // receives the full 14 s (warm SDR) / 20 s (cold SDR) Steam GNS budget instead of 3 s.
 static constexpr DWORD LOCKSTEP_JOIN_ATTEMPT_TIMEOUT_MS = 24000u;

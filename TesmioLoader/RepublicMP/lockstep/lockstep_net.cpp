@@ -188,6 +188,9 @@ struct PeerSlot {
     LsHash earlyHashes[LS_HASH_KEEP] = {};
     int earlyHashCount = 0;
     int hardMismatchCount = 0;
+    int softMismatchCount = 0;
+    uint32_t lastHardMask = 0u;
+    uint32_t lastSoftMask = 0u;
     std::atomic<unsigned long long> lastMatchedTick{ 0ULL };
     std::atomic<bool> desynced{ false };
     char desyncText[256] = "";
@@ -1093,6 +1096,14 @@ static DWORD WINAPI EndpointRecvThread(LPVOID lpParam)
 // Lifecycle, Session Setup & Dynamic Peer Management
 // ---------------------------------------------------------------------------
 
+static void ResetPeerSummaryMismatchStreaks(PeerSlot& peer)
+{
+    peer.hardMismatchCount = 0;
+    peer.softMismatchCount = 0;
+    peer.lastHardMask = 0u;
+    peer.lastSoftMask = 0u;
+}
+
 static void ResetPeerSlotComparisonAndTelemetry(PeerSlot& peer)
 {
     const ULONGLONG now = GetTickCount64();
@@ -1107,7 +1118,7 @@ static void ResetPeerSlotComparisonAndTelemetry(PeerSlot& peer)
     peer.silenceWarned = false;
     peer.remoteBoost.store(0, std::memory_order_release);
     peer.earlyHashCount = 0;
-    peer.hardMismatchCount = 0;
+    ResetPeerSummaryMismatchStreaks(peer);
     peer.lastMatchedTick.store(0ULL, std::memory_order_release);
     peer.desynced.store(false, std::memory_order_release);
     peer.desyncText[0] = '\0';
@@ -2017,52 +2028,81 @@ static bool MoneyValDiffers(double a, double b, double eps)
     return !isfinite(a) || !isfinite(b) || fabs(a - b) > eps;
 }
 
+static bool AnySummaryMoneyDiffers(const StateSummary& a, const StateSummary& b, double eps)
+{
+    return MoneyValDiffers(a.rub, b.rub, eps) ||
+           MoneyValDiffers(a.usd, b.usd, eps) ||
+           MoneyValDiffers(a.rubState[0], b.rubState[0], eps) ||
+           MoneyValDiffers(a.rubState[1], b.rubState[1], eps) ||
+           MoneyValDiffers(a.usdState[0], b.usdState[0], eps) ||
+           MoneyValDiffers(a.usdState[1], b.usdState[1], eps);
+}
+
+static uint32_t DiffBit(bool cond, unsigned shift)
+{
+    return cond ? (1u << shift) : 0u;
+}
+
+static void AppendWhatIf(bool cond, char* what, size_t whatSize, const char* token)
+{
+    if (cond) strcat_s(what, whatSize, token);
+}
+
 static void EvaluateStateSummaryDiff(const StateSummary& a, const StateSummary& b,
                                      bool& bldSoftDiff, bool& conSoftDiff,
                                      bool& vehLogicalDiff, bool& vehPosDiff,
                                      bool& citSoftDiff, bool& moneyDiff,
-                                     char* what, size_t whatSize)
+                                     char* what, size_t whatSize,
+                                     uint32_t* outHardMask = nullptr,
+                                     uint32_t* outSoftMask = nullptr)
 {
-    bool bldCountDiff = (a.buildings != b.buildings);
-    bldSoftDiff  = (!bldCountDiff && a.hashBuildings != b.hashBuildings);
-    bool conCountDiff = (a.constructions != b.constructions);
-    conSoftDiff  = (!conCountDiff && a.hashConstructions != b.hashConstructions);
-    bool vehCountDiff = (a.vehicles != b.vehicles);
-    vehLogicalDiff = (!vehCountDiff && a.hashVehicles != b.hashVehicles);
-    vehPosDiff   = (!vehCountDiff && a.hashVehiclesPos != b.hashVehiclesPos);
-    bool citCountDiff = (a.citizens != b.citizens);
-    citSoftDiff  = (!citCountDiff && a.hashCitizens != b.hashCitizens);
-    bool netDiff      = (a.hashNetworks != b.hashNetworks);
-    bool lineDiff     = (a.lines != b.lines || a.hashLines != b.hashLines);
-    bool loanDiff     = (a.loans != b.loans || a.hashLoans != b.hashLoans);
-    bool researchDiff = (a.hashResearch != b.hashResearch);
-    bool spaceDiff    = (a.hashSpace != b.hashSpace);
-    bool pluginsDiff  = (a.hashPlugins != b.hashPlugins);
-    moneyDiff    = (MoneyValDiffers(a.rub, b.rub, 0.05) || MoneyValDiffers(a.usd, b.usd, 0.05) ||
-                    MoneyValDiffers(a.rubState[0], b.rubState[0], 0.05) || MoneyValDiffers(a.rubState[1], b.rubState[1], 0.05) ||
-                    MoneyValDiffers(a.usdState[0], b.usdState[0], 0.05) || MoneyValDiffers(a.usdState[1], b.usdState[1], 0.05));
+    const bool clockDiff     = (a.hashClock != b.hashClock);
+    const bool bldCountDiff  = (a.buildings != b.buildings);
+    bldSoftDiff              = (!bldCountDiff && a.hashBuildings != b.hashBuildings);
+    const bool conCountDiff  = (a.constructions != b.constructions);
+    conSoftDiff              = (!conCountDiff && a.hashConstructions != b.hashConstructions);
+    const bool vehCountDiff  = (a.vehicles != b.vehicles);
+    vehLogicalDiff           = (!vehCountDiff && a.hashVehicles != b.hashVehicles);
+    vehPosDiff               = (!vehCountDiff && a.hashVehiclesPos != b.hashVehiclesPos);
+    const bool citCountDiff  = (a.citizens != b.citizens);
+    citSoftDiff              = (!citCountDiff && a.hashCitizens != b.hashCitizens);
+    const bool netDiff       = (a.hashNetworks != b.hashNetworks);
+    const bool lineDiff      = (a.lines != b.lines || a.hashLines != b.hashLines);
+    const bool loanDiff      = (a.loans != b.loans || a.hashLoans != b.hashLoans);
+    const bool researchDiff  = (a.hashResearch != b.hashResearch);
+    const bool spaceDiff     = (a.hashSpace != b.hashSpace);
+    const bool pluginsDiff   = (a.hashPlugins != b.hashPlugins);
+    moneyDiff                = AnySummaryMoneyDiffers(a, b, 0.05);
+    const bool hardMoneyDiff = AnySummaryMoneyDiffers(a, b, 1.0);
+
+    const uint32_t hardMask =
+        DiffBit(clockDiff, 0u) | DiffBit(bldCountDiff, 1u) | DiffBit(conCountDiff, 2u) |
+        DiffBit(vehCountDiff, 3u) | DiffBit(citCountDiff, 4u) | DiffBit(netDiff, 5u) |
+        DiffBit(lineDiff, 6u) | DiffBit(loanDiff, 7u) | DiffBit(spaceDiff, 8u) |
+        DiffBit(pluginsDiff, 9u);
+    const uint32_t softMask =
+        DiffBit(researchDiff, 0u) | DiffBit(hardMoneyDiff, 1u) | DiffBit(vehLogicalDiff, 2u) |
+        DiffBit(bldSoftDiff, 3u) | DiffBit(conSoftDiff, 4u) | DiffBit(citSoftDiff, 5u);
+    if (outHardMask) *outHardMask = hardMask;
+    if (outSoftMask) *outSoftMask = softMask;
 
     what[0] = '\0';
-    if (a.hashClock != b.hashClock) strcat_s(what, whatSize, "clock ");
-    if (bldCountDiff)               strcat_s(what, whatSize, "buildings ");
-    if (conCountDiff)               strcat_s(what, whatSize, "constructions ");
-    if (vehCountDiff)               strcat_s(what, whatSize, "vehicles ");
-    if (citCountDiff)               strcat_s(what, whatSize, "citizens ");
-    if (netDiff)                    strcat_s(what, whatSize, "networks ");
-    if (lineDiff)                   strcat_s(what, whatSize, "lines ");
-    if (loanDiff)                   strcat_s(what, whatSize, "loans ");
-    if (researchDiff)               strcat_s(what, whatSize, "research ");
-    if (spaceDiff)                  strcat_s(what, whatSize, "space ");
-    if (pluginsDiff)                strcat_s(what, whatSize, "plugins ");
-    if (MoneyValDiffers(a.rub, b.rub, 1.0) || MoneyValDiffers(a.usd, b.usd, 1.0) ||
-        MoneyValDiffers(a.rubState[0], b.rubState[0], 1.0) || MoneyValDiffers(a.rubState[1], b.rubState[1], 1.0) ||
-        MoneyValDiffers(a.usdState[0], b.usdState[0], 1.0) || MoneyValDiffers(a.usdState[1], b.usdState[1], 1.0)) {
-        strcat_s(what, whatSize, "money ");
-    }
-    if (vehLogicalDiff)             strcat_s(what, whatSize, "veh-logical ");
-    if (bldSoftDiff)                strcat_s(what, whatSize, "bld-storage ");
-    if (conSoftDiff)                strcat_s(what, whatSize, "con-progress ");
-    if (citSoftDiff)                strcat_s(what, whatSize, "citizens-state ");
+    AppendWhatIf(clockDiff,      what, whatSize, "clock ");
+    AppendWhatIf(bldCountDiff,   what, whatSize, "buildings ");
+    AppendWhatIf(conCountDiff,   what, whatSize, "constructions ");
+    AppendWhatIf(vehCountDiff,   what, whatSize, "vehicles ");
+    AppendWhatIf(citCountDiff,   what, whatSize, "citizens ");
+    AppendWhatIf(netDiff,        what, whatSize, "networks ");
+    AppendWhatIf(lineDiff,       what, whatSize, "lines ");
+    AppendWhatIf(loanDiff,       what, whatSize, "loans ");
+    AppendWhatIf(researchDiff,   what, whatSize, "research ");
+    AppendWhatIf(spaceDiff,      what, whatSize, "space ");
+    AppendWhatIf(pluginsDiff,    what, whatSize, "plugins ");
+    AppendWhatIf(hardMoneyDiff,  what, whatSize, "money ");
+    AppendWhatIf(vehLogicalDiff, what, whatSize, "veh-logical ");
+    AppendWhatIf(bldSoftDiff,    what, whatSize, "bld-storage ");
+    AppendWhatIf(conSoftDiff,    what, whatSize, "con-progress ");
+    AppendWhatIf(citSoftDiff,    what, whatSize, "citizens-state ");
 }
 
 bool LockstepNet_CompareSummaryForTest(const StateSummary& a, const StateSummary& b, char* outWhat, size_t whatSize)
@@ -2163,6 +2203,66 @@ static void HandleConfirmedPeerDesync(int peerIdx, PeerSlot& peer, unsigned long
     CrashUpload_NotifyDesyncAsync(desyncBuf, tick);
 }
 
+static int AdvancePeerSummaryMismatchStreak(PeerSlot& peer, uint32_t hardMask,
+                                            uint32_t softMask, int* outConfirmChecks)
+{
+    if (hardMask != 0u) {
+        peer.softMismatchCount = 0;
+        peer.lastSoftMask = 0u;
+        peer.hardMismatchCount = ((hardMask & peer.lastHardMask) != 0u)
+            ? (peer.hardMismatchCount + 1)
+            : 1;
+        peer.lastHardMask = hardMask;
+        *outConfirmChecks = kHardDesyncConfirmChecks;
+        return peer.hardMismatchCount;
+    }
+    peer.hardMismatchCount = 0;
+    peer.lastHardMask = 0u;
+    peer.softMismatchCount = ((softMask & peer.lastSoftMask) != 0u)
+        ? (peer.softMismatchCount + 1)
+        : 1;
+    peer.lastSoftMask = softMask;
+    *outConfirmChecks = kSoftOnlyDesyncConfirmChecks;
+    return peer.softMismatchCount;
+}
+
+static void RequestAndLogInTransitSoftDrift(unsigned long long tick,
+                                            const StateSummary& a, const StateSummary& b,
+                                            bool urgentSoftHealableDiff,
+                                            bool bldSoftDiff, bool conSoftDiff,
+                                            bool vehLogicalDiff, bool vehPosDiff,
+                                            bool moneyDiff, bool researchDiff)
+{
+    if (urgentSoftHealableDiff) {
+        VehicleSoftSync_RequestImmediateSweep();
+    } else if (g_lastVehPosOnlyImmediateTick == 0 || tick >= g_lastVehPosOnlyImmediateTick + 180) {
+        const unsigned long long lastDone = VehicleSoftSync_LastSweepDoneTick();
+        if (lastDone == 0ULL || tick >= lastDone + 90ULL) {
+            g_lastVehPosOnlyImmediateTick = tick;
+            VehicleSoftSync_RequestImmediate();
+        }
+    }
+    const unsigned curMask =
+        DiffBit(bldSoftDiff, 0u) | DiffBit(conSoftDiff, 1u) | DiffBit(vehLogicalDiff, 2u) |
+        DiffBit(vehPosDiff, 3u) | DiffBit(moneyDiff, 5u) | DiffBit(researchDiff, 6u);
+    const bool timerElapsed = (tick >= g_lastSoftDriftLogTick + 300);
+    const bool newFlagActivated = ((curMask & ~g_lastSoftDriftLogMask) != 0u);
+    if (!timerElapsed && !newFlagActivated) return;
+
+    if (timerElapsed) {
+        g_lastSoftDriftLogTick = tick;
+        g_lastSoftDriftLogMask = curMask;
+    } else {
+        g_lastSoftDriftLogMask |= curMask;
+    }
+    if (H && H->log) {
+        Logf("republicmp  SOFT_SYNC: tick %llu in-transit drift (bldSoft=%d conSoft=%d vehLogic=%d vehPos=%d money=%d res=%d, buildings %d/%d con %d/%d vehicles %d/%d cargo %.2f/%.2f rub %.2f/%.2f) - healing via LS_CMD_VEHICLE_SOFT_SYNC",
+             tick, (int)bldSoftDiff, (int)conSoftDiff, (int)vehLogicalDiff, (int)vehPosDiff, (int)moneyDiff, (int)researchDiff,
+             a.buildings, b.buildings, a.constructions, b.constructions, a.vehicles, b.vehicles, a.cargoTotal, b.cargoTotal,
+             a.rub, b.rub);
+    }
+}
+
 static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long long tick,
                                    const StateSummary& a, const StateSummary& b, bool isLiveSessionPeer)
 {
@@ -2172,49 +2272,22 @@ static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long lo
     char what[256] = "";
     bool bldSoftDiff = false, conSoftDiff = false, vehLogicalDiff = false;
     bool vehPosDiff = false, citSoftDiff = false, moneyDiff = false;
+    uint32_t hardMask = 0u, softMask = 0u;
     EvaluateStateSummaryDiff(a, b, bldSoftDiff, conSoftDiff, vehLogicalDiff,
-                             vehPosDiff, citSoftDiff, moneyDiff, what, sizeof(what));
+                             vehPosDiff, citSoftDiff, moneyDiff, what, sizeof(what),
+                             &hardMask, &softMask);
 
     const bool researchDiff = (a.hashResearch != b.hashResearch);
     const bool urgentSoftHealableDiff =
         bldSoftDiff || conSoftDiff || vehLogicalDiff || moneyDiff || researchDiff;
     if (urgentSoftHealableDiff || vehPosDiff) {
-        if (urgentSoftHealableDiff) {
-            VehicleSoftSync_RequestImmediateSweep();
-        } else if (g_lastVehPosOnlyImmediateTick == 0 || tick >= g_lastVehPosOnlyImmediateTick + 180) {
-            const unsigned long long lastDone = VehicleSoftSync_LastSweepDoneTick();
-            if (lastDone == 0ULL || tick >= lastDone + 90ULL) {
-                g_lastVehPosOnlyImmediateTick = tick;
-                VehicleSoftSync_RequestImmediate();
-            }
-        }
-        const unsigned curMask =
-            (bldSoftDiff ? 1u : 0u) |
-            (conSoftDiff ? 2u : 0u) |
-            (vehLogicalDiff ? 4u : 0u) |
-            (vehPosDiff ? 8u : 0u) |
-            (moneyDiff ? 32u : 0u) |
-            (researchDiff ? 64u : 0u);
-        const bool timerElapsed = (tick >= g_lastSoftDriftLogTick + 300);
-        const bool newFlagActivated = ((curMask & ~g_lastSoftDriftLogMask) != 0u);
-        if (timerElapsed || newFlagActivated) {
-            if (timerElapsed) {
-                g_lastSoftDriftLogTick = tick;
-                g_lastSoftDriftLogMask = curMask;
-            } else {
-                g_lastSoftDriftLogMask |= curMask;
-            }
-            if (H && H->log) {
-                Logf("republicmp  SOFT_SYNC: tick %llu in-transit drift (bldSoft=%d conSoft=%d vehLogic=%d vehPos=%d money=%d res=%d, buildings %d/%d con %d/%d vehicles %d/%d cargo %.2f/%.2f rub %.2f/%.2f) - healing via LS_CMD_VEHICLE_SOFT_SYNC",
-                     tick, (int)bldSoftDiff, (int)conSoftDiff, (int)vehLogicalDiff, (int)vehPosDiff, (int)moneyDiff, (int)researchDiff,
-                     a.buildings, b.buildings, a.constructions, b.constructions, a.vehicles, b.vehicles, a.cargoTotal, b.cargoTotal,
-                     a.rub, b.rub);
-            }
-        }
+        RequestAndLogInTransitSoftDrift(tick, a, b, urgentSoftHealableDiff,
+                                        bldSoftDiff, conSoftDiff, vehLogicalDiff,
+                                        vehPosDiff, moneyDiff, researchDiff);
     }
 
     if (!what[0]) {
-        peer.hardMismatchCount = 0;
+        ResetPeerSummaryMismatchStreaks(peer);
         peer.lastMatchedTick.store(tick, std::memory_order_release);
         return;
     }
@@ -2227,14 +2300,17 @@ static void ComparePeerSummaryPair(int peerIdx, PeerSlot& peer, unsigned long lo
     } else if (hasSoftSyncRelevantHardDiff) {
         VehicleSoftSync_RequestImmediate();
     }
-    if (++peer.hardMismatchCount < 3) {
+
+    int confirmChecks = kHardDesyncConfirmChecks;
+    const int activeStreak = AdvancePeerSummaryMismatchStreak(peer, hardMask, softMask, &confirmChecks);
+    if (activeStreak < confirmChecks) {
         if (H && H->log) {
-            Logf("republicmp  LOCKSTEP: transient %sdifference after tick %llu (%d/3) - awaiting soft sync convergence (prod %.2f/%.2f storage %.2f/%.2f cargo %.2f/%.2f rub %.2f/%.2f usd %.2f/%.2f)",
-                 what, tick, peer.hardMismatchCount,
+            Logf("republicmp  LOCKSTEP: transient %sdifference after tick %llu (%d/%d) - awaiting soft sync convergence (prod %.2f/%.2f storage %.2f/%.2f cargo %.2f/%.2f rub %.2f/%.2f usd %.2f/%.2f)",
+                 what, tick, activeStreak, confirmChecks,
                  a.productionTotal, b.productionTotal, a.storageTotal, b.storageTotal,
                  a.cargoTotal, b.cargoTotal, a.rub, b.rub, a.usd, b.usd);
         }
-        if (peer.hardMismatchCount == 1) {
+        if (activeStreak == 1) {
             LogDesyncSummaryLines(a, b);
         }
         return;
@@ -2277,7 +2353,7 @@ void LockstepNet_ResetCompareForTest()
     g_lastVehPosOnlyImmediateTick = 0;
     g_lastHostDesyncBreakdownMs = 0ULL;
     for (int i = 0; i < LOCKSTEP_MAX_PEERS; ++i) {
-        g_peers[i].hardMismatchCount = 0;
+        ResetPeerSummaryMismatchStreaks(g_peers[i]);
         g_peers[i].lastMatchedTick.store(0ULL, std::memory_order_release);
         g_peers[i].earlyHashCount = 0;
         g_peers[i].desynced.store(false, std::memory_order_release);

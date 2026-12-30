@@ -38,7 +38,7 @@
 #define SOFT_SYNC_BLD_SLOT_ENTRIES_MAX 12
 #define SOFT_SYNC_INTERVAL_TICKS 180 // base cadence (6s); scales down to 15 ticks on large cities (>256 blds)
 #define SOFT_SYNC_MIN_PERIODIC_TICKS 15
-#define SOFT_SYNC_POST_SWEEP_QUIET_TICKS 90ULL
+#define SOFT_SYNC_POST_SWEEP_QUIET_TICKS 15ULL
 #define MAX_VEHICLES_SCAN 65536
 #define MAX_BUILDINGS_SCAN 131072
 // Upper bound for per-slot / per-vehicle cargo vectors (vanilla 61 + custom DLL resources >= 65+).
@@ -216,6 +216,7 @@ static const char* const* g_resCacheWasteBegin = nullptr;
 static const char* const* g_resCacheWasteEnd = nullptr;
 
 static constexpr int16_t  kBldCatFarmField               = static_cast<int16_t>(BLD_CAT_FARM_FIELD);
+static constexpr int32_t  kVehCatHelicopter              = 10; // VEHICLETYPE_HELICOPTER (0x68B19D)
 static constexpr unsigned kParkedBatchReserveMax         = 4u;
 static constexpr unsigned kCoIdleHomeReconcileMinStreak  = 2u;
 static constexpr unsigned kVehSelfRefPtrOffset           = 0x390u;
@@ -3454,8 +3455,20 @@ static bool IsRoadVehicleEligibleForActivePathReset(const BYTE* v)
     return vehType != nullptr || roadMode != 0u || wpBeg != wpEnd || bayBld != nullptr;
 }
 
+static bool IsVehicleSafeForLandedIdleScheduleHeal(const BYTE* v)
+{
+    if (!v) return false;
+    if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) return false;
+    if (*reinterpret_cast<const void* const*>(v + VEH_ACTIVE_NET_SEG_OFFSET) != nullptr) return false;
+    if (*reinterpret_cast<const void* const*>(v + VEH_RAIL_CUR_SEG_OFFSET) != nullptr) return false;
+    if (*reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET) != nullptr) return false;
+    if (*reinterpret_cast<const void* const*>(v + VEH_BAY_TARGET_BLD_OFFSET) != nullptr) return false;
+    return IsVehicleCategoryRaw(v, kVehCatHelicopter);
+}
+
 static bool TryHealEmptyScheduleIdx(BYTE* v, int localSched, int hostSchedIdx,
-                                    bool isChild, bool isDocked, bool stoppedAtBld)
+                                    bool isChild, bool isDocked, bool stoppedAtBld,
+                                    bool sameParkedBld = false)
 {
     if (!v || localSched < -1 || localSched > 2 || hostSchedIdx < -1 || hostSchedIdx > 2) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_ASSIGNED_LINE_PTR_OFF) != nullptr) return false;
@@ -3473,13 +3486,15 @@ static bool TryHealEmptyScheduleIdx(BYTE* v, int localSched, int hostSchedIdx,
         *(int*)(v + VEH_SCHED_IDX_OFFSET) = hostSchedIdx;
         return true;
     }
-    if (isDocked || stoppedAtBld) return false;
+    const bool safeLandedHeli = IsVehicleSafeForLandedIdleScheduleHeal(v);
+    if (isDocked || (stoppedAtBld && !(sameParkedBld && safeLandedHeli))) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_TARGET_STOP_BLD_OFF) != nullptr) return false;
     if (*reinterpret_cast<const void* const*>(v + VEH_CORRIDOR_LOCK_BLD_OFFSET) != nullptr) return false;
     if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) return false;
 
     bool isRoad = false;
     if (!TryClassifyVehicleRoadMode(v, &isRoad)) return false;
+    if (!isRoad && !safeLandedHeli) return false;
     const void* activeSeg = *reinterpret_cast<const void* const*>(v + VEH_ACTIVE_NET_SEG_OFFSET);
     if (activeSeg != nullptr &&
         (!isRoad || localSched < 0 || hostSchedIdx < 0 || !IsReadableRoadSegmentPtr(activeSeg))) {
@@ -3664,6 +3679,13 @@ static bool SyncSingleVehiclePosition(BYTE* v, const VehicleSoftSyncEntry& e,
     if (!isfinite(distSq)) return false;
     if (distSq > batchMaxDriftSq && distSq < 1e6f) batchMaxDriftSq = distSq;
 
+    const bool isHeliInFlight = (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0);
+    const bool schedMatches = (*reinterpret_cast<const int*>(v + VEH_SCHED_IDX_OFFSET) == e.scheduleIdx);
+    if (isHeliInFlight && !schedMatches) {
+        AccumulatePostSyncDriftSq(v, e, batchMaxPostDriftSq);
+        return false;
+    }
+
     bool changed = false;
     if (hostHasBld && sameParkedBld) {
         if (distSq > 1e-4f && distSq < 400.0f && !isChild && !isDocked) {
@@ -3772,7 +3794,8 @@ static bool IsCoVehicleIdleAtHomeMismatchRaw(const BYTE* v, const VehicleSoftSyn
     if (!hostStopsEmpty) return false;
 
     bool isRoad = false;
-    if (!IsVehicleSafeAndRoadModeForSchedHeal(v, true, &isRoad) || !isRoad) return false;
+    const bool safeRoad = IsVehicleSafeAndRoadModeForSchedHeal(v, true, &isRoad) && isRoad;
+    if (!safeRoad && !IsVehicleSafeForLandedIdleScheduleHeal(v)) return false;
 
     BYTE* homeCo = *reinterpret_cast<BYTE* const*>(v + VEH_HOME_OFFSET);
     float homeX = 0.0f, homeZ = 0.0f;
@@ -3843,7 +3866,7 @@ static bool TryHealVehicleScheduleAfterStreak(BYTE* v, int localSched, int hostS
                                               bool& ioStoppedAtBld, bool& ioIsDocked)
 {
     if (ioSameParkedBld && !ioIsDocked &&
-        TryHealEmptyScheduleIdx(v, localSched, hostSchedIdx, isChild, false, false)) {
+        TryHealEmptyScheduleIdx(v, localSched, hostSchedIdx, isChild, false, false, ioSameParkedBld)) {
         return true;
     }
     if (isChild || hostHasBld) return false;
@@ -3894,10 +3917,15 @@ static bool TrySyncVehicleScheduleAndDepartureRaw(const BYTE* w, BYTE* v, const 
     }
 
     if (localSched != e.scheduleIdx) {
+        if (*reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF) != 0) {
+            UpdateDockedMismatchStreakTicks(e.vehicleId, false);
+            return true;
+        }
         const int localBldId = (ioLocalHasBld && ioEffBld) ? *(const int*)ioEffBld : -1;
         LogSchedIdxMismatchWithWeatherAndCo(w, ioEffBld, e, localSched, localBldId);
         const bool allowCorridorRelease = (!ioStoppedAtBld && e.currentBldId < 0);
-        bool healed = TryHealEmptyScheduleIdx(v, localSched, e.scheduleIdx, isChild, ioIsDocked, ioStoppedAtBld) ||
+        bool healed = TryHealEmptyScheduleIdx(v, localSched, e.scheduleIdx, isChild,
+                                              ioIsDocked, ioStoppedAtBld, ioSameParkedBld) ||
                       (!isChild && !ioIsDocked && !ioStoppedAtBld &&
                        TryHealVehicleScheduleIdx(v, e.scheduleIdx, allowCorridorRelease));
         if (!healed && priorMismatchTicks > kDockedMismatchForceTicks) {
