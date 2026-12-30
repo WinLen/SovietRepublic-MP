@@ -2371,22 +2371,30 @@ struct MoneyTick {
 };
 #define MONEY_TRACE_TICKS 256
 #define MONEY_TRACE_DUMPED 24
+static SRWLOCK g_moneyTraceLock = SRWLOCK_INIT;
 static MoneyTick g_moneyTicks[MONEY_TRACE_TICKS];
 static unsigned long long g_moneyTickCount = 0;
 static bool g_moneyTrace = true;
 
 void Determinism_SetMoneyTrace(bool on)
 {
+    AcquireSRWLockExclusive(&g_moneyTraceLock);
     g_moneyTrace = on;
     g_moneyTickCount = 0;
+    ReleaseSRWLockExclusive(&g_moneyTraceLock);
 }
 
-bool Determinism_GetMoneyTrace() { return g_moneyTrace; }
+bool Determinism_GetMoneyTrace()
+{
+    AcquireSRWLockShared(&g_moneyTraceLock);
+    const bool on = g_moneyTrace;
+    ReleaseSRWLockShared(&g_moneyTraceLock);
+    return on;
+}
 
 void Determinism_RecordMoneyTickForTest(unsigned long long tick, double rub, double usd,
                                         int sites, int paid, double progress)
 {
-    if (!g_moneyTrace) return;
     MoneyTick t = {};
     t.tick = tick;
     t.rub = rub;
@@ -2394,7 +2402,11 @@ void Determinism_RecordMoneyTickForTest(unsigned long long tick, double rub, dou
     t.progress = progress;
     t.sites = sites;
     t.paid = paid;
-    g_moneyTicks[g_moneyTickCount++ % MONEY_TRACE_TICKS] = t;
+    AcquireSRWLockExclusive(&g_moneyTraceLock);
+    if (g_moneyTrace) {
+        g_moneyTicks[g_moneyTickCount++ % MONEY_TRACE_TICKS] = t;
+    }
+    ReleaseSRWLockExclusive(&g_moneyTraceLock);
 }
 
 static void RecordMoneyTick()
@@ -2424,36 +2436,61 @@ static void RecordMoneyTick()
     }
     DiagLog_EndSafeSeh();
     if (ok) {
-        g_moneyTicks[g_moneyTickCount++ % MONEY_TRACE_TICKS] = t;
+        AcquireSRWLockExclusive(&g_moneyTraceLock);
+        if (g_moneyTrace) {
+            g_moneyTicks[g_moneyTickCount++ % MONEY_TRACE_TICKS] = t;
+        }
+        ReleaseSRWLockExclusive(&g_moneyTraceLock);
     }
 }
 
+struct MoneyTraceEmitRow {
+    MoneyTick t;
+    double dRub;
+    double dUsd;
+};
+
 void Determinism_DumpMoneyTrace(unsigned long long tick)
 {
-    if (!g_moneyTrace || !g_moneyTickCount) return;
-    const unsigned long long first = g_moneyTickCount > MONEY_TRACE_TICKS ? g_moneyTickCount - MONEY_TRACE_TICKS : 0;
-    const unsigned long long buffered = g_moneyTickCount - first;
-    unsigned long long selected[MONEY_TRACE_DUMPED] = {};
-    unsigned eligibleCount = 0u;
-    for (unsigned long long i = first; i < g_moneyTickCount; i++) {
-        const MoneyTick& t = g_moneyTicks[i % MONEY_TRACE_TICKS];
-        if (t.tick <= tick) {
-            selected[eligibleCount % MONEY_TRACE_DUMPED] = i;
-            ++eligibleCount;
+    MoneyTraceEmitRow rows[MONEY_TRACE_DUMPED] = {};
+    unsigned shown = 0u;
+    unsigned long long buffered = 0ULL;
+    bool shouldEmit = false;
+
+    AcquireSRWLockShared(&g_moneyTraceLock);
+    if (g_moneyTrace && g_moneyTickCount > 0ULL) {
+        shouldEmit = true;
+        const unsigned long long totalCount = g_moneyTickCount;
+        const unsigned long long first = (totalCount > MONEY_TRACE_TICKS) ? (totalCount - MONEY_TRACE_TICKS) : 0ULL;
+        buffered = totalCount - first;
+        unsigned long long selected[MONEY_TRACE_DUMPED] = {};
+        unsigned eligibleCount = 0u;
+        for (unsigned long long i = first; i < totalCount; ++i) {
+            if (g_moneyTicks[i % MONEY_TRACE_TICKS].tick <= tick) {
+                selected[eligibleCount % MONEY_TRACE_DUMPED] = i;
+                ++eligibleCount;
+            }
+        }
+        shown = (eligibleCount > MONEY_TRACE_DUMPED) ? MONEY_TRACE_DUMPED : eligibleCount;
+        const unsigned ringStart = (eligibleCount > MONEY_TRACE_DUMPED) ? (eligibleCount % MONEY_TRACE_DUMPED) : 0u;
+        for (unsigned k = 0u; k < shown; ++k) {
+            const unsigned long long idx = selected[(ringStart + k) % MONEY_TRACE_DUMPED];
+            const MoneyTick& cur = g_moneyTicks[idx % MONEY_TRACE_TICKS];
+            const MoneyTick* prev = (idx > first) ? &g_moneyTicks[(idx - 1ULL) % MONEY_TRACE_TICKS] : nullptr;
+            rows[k].t = cur;
+            rows[k].dRub = prev ? (cur.rub - prev->rub) : 0.0;
+            rows[k].dUsd = prev ? (cur.usd - prev->usd) : 0.0;
         }
     }
-    const unsigned shown = (eligibleCount > MONEY_TRACE_DUMPED) ? MONEY_TRACE_DUMPED : eligibleCount;
-    const unsigned ringStart = (eligibleCount > MONEY_TRACE_DUMPED) ? (eligibleCount % MONEY_TRACE_DUMPED) : 0u;
+    ReleaseSRWLockShared(&g_moneyTraceLock);
+
+    if (!shouldEmit) return;
     Logf("republicmp  MONEY_TRACE: the ticks before %llu on this PC (showing %u of %llu buffered)",
          tick, shown, buffered);
     for (unsigned k = 0u; k < shown; ++k) {
-        const unsigned long long idx = selected[(ringStart + k) % MONEY_TRACE_DUMPED];
-        const MoneyTick& t = g_moneyTicks[idx % MONEY_TRACE_TICKS];
-        const MoneyTick* prev = (idx > first) ? &g_moneyTicks[(idx - 1ULL) % MONEY_TRACE_TICKS] : nullptr;
-        const double dRub = prev ? (t.rub - prev->rub) : 0.0;
-        const double dUsd = prev ? (t.usd - prev->usd) : 0.0;
+        const MoneyTick& t = rows[k].t;
         Logf("republicmp  MONEY_TRACE: tick %llu rubles %.6f (%+.6f) dollars %.6f (%+.6f), %d site(s) (%d paid), progress %.9g",
-             t.tick, t.rub, dRub, t.usd, dUsd, t.sites, t.paid, t.progress);
+             t.tick, t.rub, rows[k].dRub, t.usd, rows[k].dUsd, t.sites, t.paid, t.progress);
     }
 }
 

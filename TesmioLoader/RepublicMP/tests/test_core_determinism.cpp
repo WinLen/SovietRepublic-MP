@@ -12614,8 +12614,24 @@ static bool SubTest_V1842_StateHashAirborneHeliAndForeignWorkers()
     {
         ScopedCoreLogSink sink(&V1822CoreLogSink);
         StateHash_LogDesyncBreakdown("cit", 950ULL);
-        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sum] t=950 total=4 living=2 foreign=2 homeless=1 ") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sum] t=950 total=4 living=2 foreign=2 homeless=1 foreignWorkers=2 tourists=0 ") != std::string::npos);
     }
+
+    // Tourists (+0x71C != 0, +0x748 == 0) remain counted in StateSummary::citizens (living + tourists) and split cleanly in DESYNC_DUMP
+    std::vector<BYTE> citTourist(0x800u, 0u);
+    *reinterpret_cast<int32_t*>(citTourist.data() + CIT_INFANT_FLAG_OFFSET) = 1;
+    *reinterpret_cast<float*>(citTourist.data() + CIT_AGE_OFFSET) = 27.0f;
+    std::vector<BYTE*> withTourist = { citForeignA.data(), citResident.data(), citHomeless.data(), citTourist.data(), citForeignB.data() };
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, withTourist);
+    StateSummary sWithTourist = {};
+    TEST_CHECK(StateHash_Compute(&sWithTourist));
+    TEST_CHECK(sWithTourist.citizens == 3);
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        StateHash_LogDesyncBreakdown("cit", 951ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sum] t=951 total=5 living=2 foreign=3 homeless=1 foreignWorkers=2 tourists=1 ") != std::string::npos);
+    }
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, withForeign);
 
     // Living resident diff and homeless resident diff MUST still be caught
     *reinterpret_cast<float*>(citResident.data() + CIT_AGE_OFFSET) = 31.0f;
@@ -12634,28 +12650,61 @@ static bool SubTest_V1842_StateHashAirborneHeliAndForeignWorkers()
 
 static bool SubTest_V1842_MoneyTraceCap24AndBufferedSummary()
 {
+    auto countTickLines = [](const std::string& logBuf) -> size_t {
+        size_t n = 0u;
+        size_t pos = 0u;
+        while ((pos = logBuf.find("MONEY_TRACE: tick ", pos)) != std::string::npos) {
+            ++n;
+            pos += 18u;
+        }
+        return n;
+    };
+
+    // 1. Wrap-around > 256 entries: ring holds 256, dump caps at 24 most-recent (<= tick) with exact deltas
     Determinism_SetMoneyTrace(true);
     for (unsigned long long t = 1ULL; t <= 300ULL; ++t) {
         Determinism_RecordMoneyTickForTest(t, 10000.0 + static_cast<double>(t) * 12.5,
                                            5000.0 - static_cast<double>(t) * 2.0, 3, 2, 1.25);
     }
-
-    ScopedCoreLogSink sink(&V1822CoreLogSink);
-    Determinism_DumpMoneyTrace(295ULL);
-
-    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: the ticks before 295 on this PC (showing 24 of 256 buffered)") != std::string::npos);
-    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 272 rubles 13400.000000 (+12.500000) dollars 4456.000000 (-2.000000)") != std::string::npos);
-    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 295 rubles 13687.500000 (+12.500000) dollars 4410.000000 (-2.000000)") != std::string::npos);
-    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 271 ") == std::string::npos);
-    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 296 ") == std::string::npos);
-
-    size_t countLines = 0u;
-    size_t pos = 0u;
-    while ((pos = g_v1822CoreLogBuf.find("MONEY_TRACE: tick ", pos)) != std::string::npos) {
-        ++countLines;
-        pos += 18u;
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        Determinism_DumpMoneyTrace(295ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: the ticks before 295 on this PC (showing 24 of 256 buffered)") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 272 rubles 13400.000000 (+12.500000) dollars 4456.000000 (-2.000000)") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 295 rubles 13687.500000 (+12.500000) dollars 4410.000000 (-2.000000)") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 271 ") == std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 296 ") == std::string::npos);
+        TEST_CHECK(countTickLines(g_v1822CoreLogBuf) == 24u);
     }
-    TEST_CHECK(countLines == 24u);
+
+    // 2. Empty after reset (count == 0): emits nothing
+    Determinism_SetMoneyTrace(true);
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        Determinism_DumpMoneyTrace(100ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.empty());
+    }
+
+    // 3. Partial ring (count < 24) & eligibleCount == 0 when target tick < earliest buffered tick
+    for (unsigned long long t = 10ULL; t <= 14ULL; ++t) {
+        Determinism_RecordMoneyTickForTest(t, 1000.0 + static_cast<double>(t) * 5.0,
+                                           500.0 + static_cast<double>(t) * 1.0, 1, 1, 0.5);
+    }
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        Determinism_DumpMoneyTrace(14ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: the ticks before 14 on this PC (showing 5 of 5 buffered)") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 10 rubles 1050.000000 (+0.000000) dollars 510.000000 (+0.000000)") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 14 rubles 1070.000000 (+5.000000) dollars 514.000000 (+1.000000)") != std::string::npos);
+        TEST_CHECK(countTickLines(g_v1822CoreLogBuf) == 5u);
+    }
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        Determinism_DumpMoneyTrace(5ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: the ticks before 5 on this PC (showing 0 of 5 buffered)") != std::string::npos);
+        TEST_CHECK(countTickLines(g_v1822CoreLogBuf) == 0u);
+    }
+
     Determinism_SetMoneyTrace(true);
     return true;
 }

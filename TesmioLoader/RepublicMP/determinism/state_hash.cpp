@@ -976,6 +976,8 @@ struct DesyncCitSnapshot {
     long long living;
     long long foreign;
     long long homeless;
+    long long foreignWorkers;
+    long long tourists;
     int headCount;
     int midCount;
     int tailCount;
@@ -1397,9 +1399,11 @@ static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
                 int homeId = SafeReadBldIndexPtr(home);
                 int f71C = *(const int*)(c + CIT_INFANT_FLAG_OFFSET);
                 int f748 = *(const int*)(c + CIT_UNBORN_FLAG_OFFSET);
-                bool isForeign = (f71C != 0 || f748 != 0);
-                if (isForeign) {
+                const bool isNonDomestic = (f71C != 0 || f748 != 0);
+                if (isNonDomestic) {
                     ++out->foreign;
+                    if (f748 > 0) ++out->foreignWorkers;
+                    else ++out->tourists;
                 } else {
                     ++out->living;
                     if (homeId < 0) ++out->homeless;
@@ -1426,6 +1430,8 @@ struct DesyncCitBucketAcc {
     long long endIdx;
     long long living;
     long long foreign;
+    long long foreignWorkers;
+    long long tourists;
     double ageSum;
     unsigned long long citH;
 };
@@ -1439,6 +1445,8 @@ static bool ReadDesyncCitizenBucketChunk(BYTE* w, long long start, long long end
     outBucket->endIdx = end - 1;
     outBucket->living = 0;
     outBucket->foreign = 0;
+    outBucket->foreignWorkers = 0;
+    outBucket->tourists = 0;
     outBucket->ageSum = 0.0;
     outBucket->citH = 0xcbf29ce484222325ull;
     bool ok = false;
@@ -1463,9 +1471,11 @@ static bool ReadDesyncCitizenBucketChunk(BYTE* w, long long start, long long end
                     const float age = *(const float*)(c + CIT_AGE_OFFSET);
                     const int f71C = *(const int*)(c + CIT_INFANT_FLAG_OFFSET);
                     const int f748 = *(const int*)(c + CIT_UNBORN_FLAG_OFFSET);
-                    const bool isForeign = (f71C != 0 || f748 != 0);
-                    if (isForeign) {
+                    const bool isNonDomestic = (f71C != 0 || f748 != 0);
+                    if (isNonDomestic) {
                         ++outBucket->foreign;
+                        if (f748 > 0) ++outBucket->foreignWorkers;
+                        else ++outBucket->tourists;
                         if (foreignRing && foreignWrite && foreignCount) {
                             DesyncCitRow& slot = foreignRing[*foreignWrite];
                             memset(&slot, 0, sizeof(slot));
@@ -1515,8 +1525,9 @@ static void LogDesyncCitizenBuckets(BYTE* w, long long nc, unsigned long long ti
         if (!ReadDesyncCitizenBucketChunk(w, start, end, &bucket, foreignRing, &foreignWrite, &foreignCount)) {
             break;
         }
-        Logf("republicmp  DESYNC_DUMP[cit_bucket] t=%llu range=%lld..%lld living=%lld foreign=%lld ageSum=%.2f citH=%016llX",
-             tick, bucket.startIdx, bucket.endIdx, bucket.living, bucket.foreign, bucket.ageSum, bucket.citH);
+        Logf("republicmp  DESYNC_DUMP[cit_bucket] t=%llu range=%lld..%lld living=%lld foreign=%lld foreignWorkers=%lld tourists=%lld ageSum=%.2f citH=%016llX",
+             tick, bucket.startIdx, bucket.endIdx, bucket.living, bucket.foreign,
+             bucket.foreignWorkers, bucket.tourists, bucket.ageSum, bucket.citH);
     }
 
     if (foreignCount > 0) {
@@ -1544,8 +1555,9 @@ static void LogDesyncCitizens(BYTE* w, unsigned long long tick)
 {
     DesyncCitSnapshot snap = {};
     if (!ReadDesyncCitizensSnapshot(w, &snap)) return;
-    Logf("republicmp  DESYNC_DUMP[cit_sum] t=%llu total=%lld living=%lld foreign=%lld homeless=%lld liveTick=%llu",
-         tick, snap.total, snap.living, snap.foreign, snap.homeless, Determinism_StepCount());
+    Logf("republicmp  DESYNC_DUMP[cit_sum] t=%llu total=%lld living=%lld foreign=%lld homeless=%lld foreignWorkers=%lld tourists=%lld liveTick=%llu",
+         tick, snap.total, snap.living, snap.foreign, snap.homeless,
+         snap.foreignWorkers, snap.tourists, Determinism_StepCount());
     LogDesyncCitizenBuckets(w, snap.total, tick);
     EmitDesyncCitSampleZone(tick, "head", snap.head, snap.headCount);
     EmitDesyncCitSampleZone(tick, "mid", snap.mid, snap.midCount);
