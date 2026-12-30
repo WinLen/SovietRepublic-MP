@@ -821,6 +821,8 @@ def extract_all_contracts(tesmio_dir: Path) -> ExtractedContracts:
             _extract_native_menu(clean, env, rel, res)
         elif p.name == "two_states_persistence.cpp":
             _extract_two_states_persistence(clean, env, rel, res)
+        elif p.name == "c3d_guards.cpp":
+            _extract_c3d_guards(clean, env, arrays, rel, res)
 
     return res
 
@@ -1108,6 +1110,19 @@ def _extract_two_states_persistence(clean: str, env: Dict[str, int], rel: str, r
         rva = env["RVA_MASTER_SAVE_AUTOSAVE_JE"]
         res.write_intervals.append(WriteInterval(rva, 2, "patch", "RVA_MASTER_SAVE_AUTOSAVE_JE", rel))
         res.byte_checks.append(ByteCheck(rva, bytes([0x74, 0x1F]), "RVA_MASTER_SAVE_AUTOSAVE_JE", rel))
+
+
+def _extract_c3d_guards(clean: str, env: Dict[str, int], arrays: Dict[str, bytes],
+                        rel: str, res: ExtractedContracts) -> None:
+    if "RVA_EXE_BLD_PICK_LOAD_TYPE" in env and "kExeBldPickLoadTypeExpect" in arrays:
+        anchor_rva = env["RVA_EXE_BLD_PICK_LOAD_TYPE"]
+        anchor_bs = arrays["kExeBldPickLoadTypeExpect"]
+        res.byte_checks.append(ByteCheck(anchor_rva, anchor_bs, "RVA_EXE_BLD_PICK_LOAD_TYPE", rel))
+    if "RVA_EXE_BLD_PICK_NULL_GUARD_PATCH" in env and "kExeBldPickNullGuardOrig" in arrays:
+        patch_rva = env["RVA_EXE_BLD_PICK_NULL_GUARD_PATCH"]
+        orig_bs = arrays["kExeBldPickNullGuardOrig"]
+        res.write_intervals.append(WriteInterval(patch_rva, len(orig_bs), "patch", "RVA_EXE_BLD_PICK_NULL_GUARD_PATCH", rel))
+        res.byte_checks.append(ByteCheck(patch_rva, orig_bs, "RVA_EXE_BLD_PICK_NULL_GUARD_PATCH", rel))
 
 
 # ---------------------------------------------------------------------------
@@ -1640,6 +1655,8 @@ def check_5_register_contracts(pe: PeFile, tesmio_dir: Path) -> Tuple[bool, str]
         (0x3F1D1A, bytes.fromhex("4889b778f70000"), "DragSnap SNAP_TARGET_PTR_OFFSET (0xA2E698 = WORLD+0xF778)"),
         (0x6B4330, bytes.fromhex("48895c241048896c2418488974242057415441564883ec20"), "RVA_VEH_CLEAR_PATH_NODES @0x6B4330 prologue"),
         (0x6CEB20, bytes.fromhex("498b87800600004c3904d0741d"), "RoadVehicleStep @0x6CEB20 stop-building scan (+0x680 vs +0x610)"),
+        (0x2CFE2F, bytes.fromhex("83b96803000014"), "BldPick fallthrough @0x2CFE2F cmp [rcx+0x368],0x14"),
+        (0x2D00D9, bytes.fromhex("488b86c01b0100"), "BldPick loop continue @0x2D00D9 mov rax,[rsi+0x11BC0]"),
     ]
     for rva, exp, desc in wave1_v37_bytes:
         if pe.read_rva(rva, len(exp)) != exp:

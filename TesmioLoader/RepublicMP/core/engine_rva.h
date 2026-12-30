@@ -4561,6 +4561,21 @@ static_assert(IMPORT_C3D_CREATE_DEVICE_RVA == 0x8B1EC8u &&
               NET_MGR_PREVIEW_VALID_OFFSET == 0x0530u,
               "v1.8.41 single-source RVA/offset constants must match SOVIET64.exe v1.2.0.9");
 
+// ===========================================================================
+// v1.8.42 single-source constants (SOVIET64.exe v1.2.0.9, PE 0x6B05A574)
+//   0x2CFE00: mov rcx, [rbx+0x318] (7B anchor before 40B NULL bldType reorder window 0x2CFE07..0x2CFE2E)
+// ===========================================================================
+#ifndef RVA_EXE_BLD_PICK_LOAD_TYPE
+#define RVA_EXE_BLD_PICK_LOAD_TYPE          0x2CFE00u // 7B anchor: 48 8B 8B 18 03 00 00 (mov rcx, [rbx+0x318])
+#endif
+#ifndef RVA_EXE_BLD_PICK_NULL_GUARD_PATCH
+#define RVA_EXE_BLD_PICK_NULL_GUARD_PATCH   0x2CFE07u // 40B window 0x2CFE07..0x2CFE2E moving test rcx,rcx; je 0x2D00D9 before [rcx+0x418]
+#endif
+
+static_assert(RVA_EXE_BLD_PICK_LOAD_TYPE == 0x2CFE00u &&
+              RVA_EXE_BLD_PICK_NULL_GUARD_PATCH == RVA_EXE_BLD_PICK_LOAD_TYPE + 7u,
+              "v1.8.42 building-pick NULL bldType patch RVAs must match SOVIET64.exe v1.2.0.9");
+
 
 
 

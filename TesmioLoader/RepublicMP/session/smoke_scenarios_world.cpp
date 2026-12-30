@@ -9,6 +9,7 @@
 #include "settings_sync.h"
 #include "save_sync.h"
 #include "two_states.h"
+#include "../core/c3d_guards.h"
 #include "../core/diag_log.h"
 #include "../core/engine_rva.h"
 #include "../core/safe_mem.h"
@@ -24,6 +25,7 @@
 #include "../lockstep/game_calls.h"
 #include "../lockstep/hover_tools.h"
 #include "../lockstep/line_accept.h"
+#include "../lockstep/lockstep_net.h"
 #include "../lockstep/purchase.h"
 #include "../lockstep/route_tools.h"
 #include "../lockstep/source_slots.h"
@@ -345,7 +347,20 @@ struct SmokeDoRoadHealState {
     unsigned long long submitMs;
 };
 
+struct SmokeBldPickSteadyState {
+    int phase; // 0=wait_initial_sweep, 1=observe_post_sweep_steady, 2=done
+    bool patchActiveAtArm;
+    unsigned long long armTick;
+    unsigned long long armMatchedTick;
+    unsigned long long armApplied;
+    unsigned long long prevBatchesSent;
+    unsigned long long prevSweepsCompleted;
+    unsigned long long prevImmediateSweeps;
+    unsigned long long periodicBatches;
+};
+
 static SmokeDoRoadHealState s_doRoad = {};
+static SmokeBldPickSteadyState s_bldPickSteady = {};
 
 void SmokeWorld_Reset(SmokeWorldScenarios* s)
 {
@@ -355,6 +370,7 @@ void SmokeWorld_Reset(SmokeWorldScenarios* s)
     memset(&s_adv, 0, sizeof(s_adv));
     memset(&s_farm, 0, sizeof(s_farm));
     memset(&s_doRoad, 0, sizeof(s_doRoad));
+    memset(&s_bldPickSteady, 0, sizeof(s_bldPickSteady));
     if ((s_cat6LshiftArmed || s->cat6Armed) && s_worldExeBase) {
         (void)SafeWritePod(const_cast<unsigned char*>(s_worldExeBase) + HUD_MOUSE_STATE_RVA + 0x2Au,
                            static_cast<unsigned char>(0u));
@@ -7449,10 +7465,83 @@ static void DoRoadPhase4WaitTempDemol(const SmokeWorldScenarios* s, bool isPrima
     LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, ok ? "VERIFIED" : "FAILED", det);
 }
 
+static void TickBldPickGuardAndSoftSyncSteadyCadence(const SmokeWorldScenarios* s, bool isHost,
+                                                     unsigned long long verifyTick, unsigned long long tick)
+{
+    if (s_bldPickSteady.phase >= 2) return;
+    const char* role = isHost ? "HOST" : "CLIENT";
+    VehicleSoftSyncDiagStats st = {};
+    VehicleSoftSync_GetDiagStats(&st);
+
+    if (s_bldPickSteady.phase == 0) {
+        const bool hostReady = !isHost || (st.sweepsCompleted >= 1ULL) || (tick >= 150ULL);
+        if (tick < 90ULL || !hostReady) return;
+        s_bldPickSteady.patchActiveAtArm = C3dGuards_IsExeNullBldTypePickPatchActive(s_worldExeBase);
+        s_bldPickSteady.armTick = tick;
+        s_bldPickSteady.armMatchedTick = isHost ? LockstepNet_LastMatchedTick() : tick;
+        s_bldPickSteady.armApplied = st.batchesApplied;
+        s_bldPickSteady.prevBatchesSent = st.batchesSent;
+        s_bldPickSteady.prevSweepsCompleted = st.sweepsCompleted;
+        s_bldPickSteady.prevImmediateSweeps = st.immediateSweeps;
+        s_bldPickSteady.phase = 1;
+        char det[128] = {};
+        _snprintf_s(det, sizeof(det), _TRUNCATE, "patch=%d,sweeps=%llu,applied=%llu,matched=%llu",
+                    s_bldPickSteady.patchActiveAtArm ? 1 : 0, st.sweepsCompleted,
+                    st.batchesApplied, s_bldPickSteady.armMatchedTick);
+        LogWorldAct(s->generation, tick, "BLDPICK_GUARD_AND_SOFTSYNC_STEADY", role, "SUBMITTED", det);
+        return;
+    }
+
+    if (isHost) {
+        const bool steadyOutsideSweep =
+            (st.sweepsCompleted >= 1ULL) &&
+            (st.immediateSweeps == st.sweepsCompleted) &&
+            (st.sweepsCompleted == s_bldPickSteady.prevSweepsCompleted) &&
+            (st.immediateSweeps == s_bldPickSteady.prevImmediateSweeps);
+        if (steadyOutsideSweep && st.batchesSent > s_bldPickSteady.prevBatchesSent) {
+            s_bldPickSteady.periodicBatches += (st.batchesSent - s_bldPickSteady.prevBatchesSent);
+        }
+        s_bldPickSteady.prevBatchesSent = st.batchesSent;
+        s_bldPickSteady.prevSweepsCompleted = st.sweepsCompleted;
+        s_bldPickSteady.prevImmediateSweeps = st.immediateSweeps;
+    }
+
+    if (tick < verifyTick) return;
+    const bool patchNow = C3dGuards_IsExeNullBldTypePickPatchActive(s_worldExeBase);
+    const unsigned long long nowMatched = isHost ? LockstepNet_LastMatchedTick() : tick;
+    const unsigned long long dApplied = (st.batchesApplied >= s_bldPickSteady.armApplied)
+        ? (st.batchesApplied - s_bldPickSteady.armApplied) : 0ULL;
+    const char* desyncStr = LockstepNet_Desync();
+    const bool noUnwantedResync = (s->generation == 0) && (!desyncStr || desyncStr[0] == '\0');
+    const bool softSyncOk = isHost
+        ? (st.sweepsCompleted >= 1ULL && s_bldPickSteady.periodicBatches >= 1ULL && dApplied >= 1ULL)
+        : (dApplied >= 1ULL);
+    const bool matchedOk = isHost
+        ? (nowMatched > s_bldPickSteady.armMatchedTick && nowMatched + 120ULL >= tick)
+        : (tick > s_bldPickSteady.armTick);
+    const bool ok = s_bldPickSteady.patchActiveAtArm && patchNow && softSyncOk && matchedOk && noUnwantedResync;
+
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_BLDPICK_SOFTSYNC] role=%s patch=%d/%d sweeps=%llu periodic=%llu dApplied=%llu matched=%llu->%llu gen=%d ok=%d",
+                   role, s_bldPickSteady.patchActiveAtArm ? 1 : 0, patchNow ? 1 : 0,
+                   st.sweepsCompleted, s_bldPickSteady.periodicBatches, dApplied,
+                   s_bldPickSteady.armMatchedTick, nowMatched, s->generation, ok ? 1 : 0);
+    s_bldPickSteady.phase = 2;
+    char det[160] = {};
+    _snprintf_s(det, sizeof(det), _TRUNCATE,
+                "patch=%d,periodic=%llu,dApplied=%llu,matched=%llu->%llu,resyncs=%d",
+                (s_bldPickSteady.patchActiveAtArm && patchNow) ? 1 : 0,
+                s_bldPickSteady.periodicBatches, dApplied,
+                s_bldPickSteady.armMatchedTick, nowMatched, s->generation);
+    LogWorldAct(s->generation, tick, "BLDPICK_GUARD_AND_SOFTSYNC_STEADY", role, ok ? "VERIFIED" : "FAILED", det);
+}
+
 void SmokeWorld_TickDoDebounceAndInTransitRoadHeal(SmokeWorldScenarios* s, bool isHost, bool twoStates,
                                                    unsigned long long startTick, unsigned long long tick)
 {
-    if (!s || !s_worldExeBase || startTick == 0ULL || s_doRoad.phase >= 5) return;
+    if (!s || !s_worldExeBase || startTick == 0ULL) return;
+    TickBldPickGuardAndSoftSyncSteadyCadence(s, isHost, startTick, tick);
+    if (s_doRoad.phase >= 5) return;
     const bool isPrimaryClient = !isHost && IsPrimarySmokeClientInstance();
     const char* role = isHost ? "HOST" : "CLIENT";
     switch (s_doRoad.phase) {

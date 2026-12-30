@@ -12452,6 +12452,216 @@ static bool SubTest_V1841_CitSoftDiffAndDesyncSamples()
 
 } // namespace
 
+extern void Determinism_RecordMoneyTickForTest(unsigned long long tick, double rub, double usd,
+                                               int sites, int paid, double progress);
+
+namespace {
+
+static bool SubTest_V1842_ExeBldPickNullTypePatch()
+{
+    TEST_CHECK(RVA_EXE_BLD_PICK_LOAD_TYPE == 0x2CFE00u);
+    TEST_CHECK(RVA_EXE_BLD_PICK_NULL_GUARD_PATCH == 0x2CFE07u);
+
+    static const BYTE kOrig47[47] = {
+        // 0x2CFE00: 7B anchor `mov rcx, [rbx+0x318]`
+        0x48, 0x8B, 0x8B, 0x18, 0x03, 0x00, 0x00,
+        // 0x2CFE07..0x2CFE2E: 40B original window
+        0x8B, 0x85, 0x18, 0x02, 0x00, 0x00,
+        0x39, 0x81, 0x18, 0x04, 0x00, 0x00,
+        0x0F, 0x85, 0xC0, 0x02, 0x00, 0x00,
+        0x4C, 0x39, 0xB3, 0xD0, 0x05, 0x00, 0x00,
+        0x0F, 0x85, 0xB3, 0x02, 0x00, 0x00,
+        0x48, 0x85, 0xC9,
+        0x0F, 0x84, 0xAA, 0x02, 0x00, 0x00
+    };
+    static const BYTE kExpectedPatched47[47] = {
+        // 0x2CFE00: 7B anchor preserved
+        0x48, 0x8B, 0x8B, 0x18, 0x03, 0x00, 0x00,
+        // 0x2CFE07..0x2CFE2E: 40B patched window
+        0x48, 0x85, 0xC9,
+        0x0F, 0x84, 0xC9, 0x02, 0x00, 0x00,
+        0x4C, 0x39, 0xB3, 0xD0, 0x05, 0x00, 0x00,
+        0x0F, 0x85, 0xBC, 0x02, 0x00, 0x00,
+        0x8B, 0x85, 0x18, 0x02, 0x00, 0x00,
+        0x39, 0x81, 0x18, 0x04, 0x00, 0x00,
+        0x0F, 0x85, 0xAA, 0x02, 0x00, 0x00
+    };
+
+    TEST_CHECK(!C3dGuards_ApplyExeNullBldTypePickPatchForTest(nullptr));
+    TEST_CHECK(!C3dGuards_IsExeNullBldTypePickPatchActive(nullptr));
+
+    // 1. Apply patch on mock SOVIET64.exe image at 0x2CFE00..0x2CFE2E & verify displacement math to 0x2D00D9
+    ResetMockWorldMemory();
+    BYTE* const exeSite = g_mockExeBuffer + RVA_EXE_BLD_PICK_LOAD_TYPE;
+    memcpy(exeSite, kOrig47, sizeof(kOrig47));
+    TEST_CHECK(!C3dGuards_IsExeNullBldTypePickPatchActive(g_mockExeBuffer));
+    TEST_CHECK(C3dGuards_ApplyExeNullBldTypePickPatchForTest(exeSite));
+    TEST_CHECK(memcmp(exeSite, kExpectedPatched47, sizeof(kExpectedPatched47)) == 0);
+    TEST_CHECK(C3dGuards_IsExeNullBldTypePickPatchActive(g_mockExeBuffer));
+
+    auto readBranchTarget = [&](size_t jccOffInBuf47) -> uint32_t {
+        int32_t disp = 0;
+        memcpy(&disp, exeSite + jccOffInBuf47 + 2u, sizeof(disp));
+        const uint32_t nextRipRva = RVA_EXE_BLD_PICK_LOAD_TYPE + static_cast<uint32_t>(jccOffInBuf47) + 6u;
+        return static_cast<uint32_t>(static_cast<int64_t>(nextRipRva) + disp);
+    };
+    // je 0x2D00D9 at 0x2CFE0A (offset 10), jne 0x2D00D9 at 0x2CFE17 (offset 23), jne 0x2D00D9 at 0x2CFE29 (offset 41)
+    TEST_CHECK(exeSite[10] == 0x0Fu && exeSite[11] == 0x84u && readBranchTarget(10u) == 0x2D00D9u);
+    TEST_CHECK(exeSite[23] == 0x0Fu && exeSite[24] == 0x85u && readBranchTarget(23u) == 0x2D00D9u);
+    TEST_CHECK(exeSite[41] == 0x0Fu && exeSite[42] == 0x85u && readBranchTarget(41u) == 0x2D00D9u);
+
+    // 2. Idempotency: re-applying on already-patched 47B buffer succeeds without altering a single byte
+    TEST_CHECK(C3dGuards_ApplyExeNullBldTypePickPatchForTest(exeSite));
+    TEST_CHECK(memcmp(exeSite, kExpectedPatched47, sizeof(kExpectedPatched47)) == 0);
+
+    // 3. Corrupted-anchor rejection (both unpatched and already-patched bodies) & corrupted-body rejection
+    for (size_t i = 0; i < 7u; ++i) {
+        BYTE badAnchor[47] = {};
+        memcpy(badAnchor, kOrig47, sizeof(kOrig47));
+        badAnchor[i] ^= 0xFFu;
+        BYTE snapshot[47] = {};
+        memcpy(snapshot, badAnchor, sizeof(badAnchor));
+        TEST_CHECK(!C3dGuards_ApplyExeNullBldTypePickPatchForTest(badAnchor));
+        TEST_CHECK(memcmp(badAnchor, snapshot, sizeof(snapshot)) == 0);
+    }
+    BYTE badBody[47] = {};
+    memcpy(badBody, kOrig47, sizeof(kOrig47));
+    badBody[20] ^= 0x55u;
+    BYTE badBodySnap[47] = {};
+    memcpy(badBodySnap, badBody, sizeof(badBody));
+    TEST_CHECK(!C3dGuards_ApplyExeNullBldTypePickPatchForTest(badBody));
+    TEST_CHECK(memcmp(badBody, badBodySnap, sizeof(badBodySnap)) == 0);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1842_StateHashAirborneHeliAndForeignWorkers()
+{
+    ResetMockWorldMemory();
+    TwoStates_OnSessionEnded();
+    BYTE* const world = g_mockExeBuffer + WORLD_RVA;
+
+    std::vector<BYTE> homeBld(BUILDING_STRUCT_BYTES, 0u);
+    *reinterpret_cast<int*>(homeBld.data()) = 17;
+    *reinterpret_cast<float*>(homeBld.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+    std::vector<BYTE*> bldVec = { homeBld.data() };
+    WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldVec);
+
+    // (b) Airborne helicopter (+0x1A9C != 0) ignores transient schedIdx lag, but catches cargo & landed schedIdx diffs
+    std::vector<BYTE> heli(VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE> cargoEntry(0x10u, 0u);
+    const char* gravelName = "gravel";
+    *reinterpret_cast<const char**>(cargoEntry.data()) = gravelName;
+    *reinterpret_cast<float*>(cargoEntry.data() + 0x08u) = 8.5f;
+    *reinterpret_cast<BYTE**>(heli.data() + VEH_CARGO_OFFSET) = cargoEntry.data();
+    *reinterpret_cast<BYTE**>(heli.data() + VEH_CARGO_OFFSET + 8u) = cargoEntry.data() + 0x10u;
+    *reinterpret_cast<int*>(heli.data() + VEH_ID_OFFSET) = 77;
+    std::vector<BYTE*> vehVec = { heli.data() };
+    WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehVec);
+
+    *reinterpret_cast<int32_t*>(heli.data() + VEH_HELI_FLIGHT_STATE_OFF) = 1;
+    *reinterpret_cast<int*>(heli.data() + VEH_SCHED_IDX_OFFSET) = 0;
+    StateSummary sAir0 = {}, sAir1 = {}, sAirCargo = {}, sLand0 = {}, sLand1 = {};
+    TEST_CHECK(StateHash_Compute(&sAir0));
+
+    *reinterpret_cast<int32_t*>(heli.data() + VEH_HELI_FLIGHT_STATE_OFF) = 2;
+    *reinterpret_cast<int*>(heli.data() + VEH_SCHED_IDX_OFFSET) = 1;
+    TEST_CHECK(StateHash_Compute(&sAir1));
+    TEST_CHECK(sAir0.hashVehicles == sAir1.hashVehicles);
+    TEST_CHECK_NEAR(sAir0.cargoTotal, 8.5, 1e-5);
+
+    *reinterpret_cast<float*>(cargoEntry.data() + 0x08u) = 9.25f;
+    TEST_CHECK(StateHash_Compute(&sAirCargo));
+    TEST_CHECK(sAirCargo.hashVehicles != sAir1.hashVehicles);
+    TEST_CHECK_NEAR(sAirCargo.cargoTotal, 9.25, 1e-5);
+
+    *reinterpret_cast<int32_t*>(heli.data() + VEH_HELI_FLIGHT_STATE_OFF) = 0;
+    *reinterpret_cast<int*>(heli.data() + VEH_SCHED_IDX_OFFSET) = 0;
+    TEST_CHECK(StateHash_Compute(&sLand0));
+    *reinterpret_cast<int*>(heli.data() + VEH_SCHED_IDX_OFFSET) = 1;
+    TEST_CHECK(StateHash_Compute(&sLand1));
+    TEST_CHECK(sLand0.hashVehicles != sLand1.hashVehicles);
+
+    // (c) Foreign border workers (+0x748 > 0, home == nullptr) excluded from out->citizens & out->hashCitizens
+    std::vector<BYTE> citResident(0x800u, 0u);
+    std::vector<BYTE> citHomeless(0x800u, 0u);
+    std::vector<BYTE> citForeignA(0x800u, 0u);
+    std::vector<BYTE> citForeignB(0x800u, 0u);
+    *reinterpret_cast<BYTE**>(citResident.data() + CIT_HOME_BUILDING_OFFSET) = homeBld.data();
+    *reinterpret_cast<float*>(citResident.data() + CIT_AGE_OFFSET) = 30.0f;
+    *reinterpret_cast<float*>(citHomeless.data() + CIT_AGE_OFFSET) = 22.5f;
+    *reinterpret_cast<int32_t*>(citForeignA.data() + CIT_FOREIGN_NATION_OFFSET) = 1;
+    *reinterpret_cast<float*>(citForeignA.data() + CIT_AGE_OFFSET) = 41.0f;
+    *reinterpret_cast<int32_t*>(citForeignB.data() + CIT_FOREIGN_NATION_OFFSET) = 2;
+    *reinterpret_cast<float*>(citForeignB.data() + CIT_AGE_OFFSET) = 53.0f;
+
+    std::vector<BYTE*> livingOnly = { citResident.data(), citHomeless.data() };
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, livingOnly);
+    StateSummary sLivingBase = {};
+    TEST_CHECK(StateHash_Compute(&sLivingBase));
+    TEST_CHECK(sLivingBase.citizens == 2);
+    TEST_CHECK_NEAR(sLivingBase.ageTotal, 52.5, 1e-5);
+
+    std::vector<BYTE*> withForeign = { citForeignA.data(), citResident.data(), citHomeless.data(), citForeignB.data() };
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, withForeign);
+    StateSummary sWithForeign = {};
+    TEST_CHECK(StateHash_Compute(&sWithForeign));
+    TEST_CHECK(sWithForeign.citizens == 2);
+    TEST_CHECK(sWithForeign.hashCitizens == sLivingBase.hashCitizens);
+    TEST_CHECK_NEAR(sWithForeign.ageTotal, sLivingBase.ageTotal, 1e-5);
+
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        StateHash_LogDesyncBreakdown("cit", 950ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sum] t=950 total=4 living=2 foreign=2 homeless=1 ") != std::string::npos);
+    }
+
+    // Living resident diff and homeless resident diff MUST still be caught
+    *reinterpret_cast<float*>(citResident.data() + CIT_AGE_OFFSET) = 31.0f;
+    StateSummary sResMut = {};
+    TEST_CHECK(StateHash_Compute(&sResMut));
+    TEST_CHECK(sResMut.hashCitizens != sWithForeign.hashCitizens);
+
+    *reinterpret_cast<float*>(citHomeless.data() + CIT_AGE_OFFSET) = 24.0f;
+    StateSummary sHomelessMut = {};
+    TEST_CHECK(StateHash_Compute(&sHomelessMut));
+    TEST_CHECK(sHomelessMut.hashCitizens != sResMut.hashCitizens);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1842_MoneyTraceCap24AndBufferedSummary()
+{
+    Determinism_SetMoneyTrace(true);
+    for (unsigned long long t = 1ULL; t <= 300ULL; ++t) {
+        Determinism_RecordMoneyTickForTest(t, 10000.0 + static_cast<double>(t) * 12.5,
+                                           5000.0 - static_cast<double>(t) * 2.0, 3, 2, 1.25);
+    }
+
+    ScopedCoreLogSink sink(&V1822CoreLogSink);
+    Determinism_DumpMoneyTrace(295ULL);
+
+    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: the ticks before 295 on this PC (showing 24 of 256 buffered)") != std::string::npos);
+    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 272 rubles 13400.000000 (+12.500000) dollars 4456.000000 (-2.000000)") != std::string::npos);
+    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 295 rubles 13687.500000 (+12.500000) dollars 4410.000000 (-2.000000)") != std::string::npos);
+    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 271 ") == std::string::npos);
+    TEST_CHECK(g_v1822CoreLogBuf.find("MONEY_TRACE: tick 296 ") == std::string::npos);
+
+    size_t countLines = 0u;
+    size_t pos = 0u;
+    while ((pos = g_v1822CoreLogBuf.find("MONEY_TRACE: tick ", pos)) != std::string::npos) {
+        ++countLines;
+        pos += 18u;
+    }
+    TEST_CHECK(countLines == 24u);
+    Determinism_SetMoneyTrace(true);
+    return true;
+}
+
+} // namespace
+
 bool Test_V1841_TelemetryFixesAndGuards()
 {
     bool allOk = true;
@@ -12469,6 +12679,15 @@ bool Test_V1841_TelemetryFixesAndGuards()
 
     printf("    [V1841-5: ComparePeerSummaryPair citSoftDiff & DESYNC_DUMP[cit_sample] Head/Mid Zones] ...\n");
     if (!SubTest_V1841_CitSoftDiffAndDesyncSamples()) allOk = false;
+
+    printf("    [V1842-1: SOVIET64.exe+0x2CFE07 47B NULL bldType Pick Patch, Displacements & Idempotency] ...\n");
+    if (!SubTest_V1842_ExeBldPickNullTypePatch()) allOk = false;
+
+    printf("    [V1842-2: StateHash Airborne Helicopter schedIdx & Foreign Border Worker Exclusion] ...\n");
+    if (!SubTest_V1842_StateHashAirborneHeliAndForeignWorkers()) allOk = false;
+
+    printf("    [V1842-3: Determinism_DumpMoneyTrace 24-Entry Cap & Buffered Ring Summary] ...\n");
+    if (!SubTest_V1842_MoneyTraceCap24AndBufferedSummary()) allOk = false;
 
     return allOk;
 }

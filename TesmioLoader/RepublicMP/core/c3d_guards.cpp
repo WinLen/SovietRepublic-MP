@@ -176,6 +176,47 @@ static const BYTE kSound2dSetFreqExpect[15] = {
     0x74, 0x10                                      // je +10h
 };
 
+// SOVIET64.exe+0x2CFE00 (7B anchor): mov rcx, qword ptr [rbx+318h]
+static const BYTE kExeBldPickLoadTypeExpect[7] = {
+    0x48, 0x8B, 0x8B, 0x18, 0x03, 0x00, 0x00
+};
+
+// SOVIET64.exe+0x2CFE07..0x2CFE2E (40B original):
+//   8B 85 18 02 00 00        mov  eax, [rbp+218h]
+//   39 81 18 04 00 00        cmp  [rcx+418h], eax
+//   0F 85 C0 02 00 00        jne  0x2D00D9
+//   4C 39 B3 D0 05 00 00     cmp  [rbx+5D0h], r14
+//   0F 85 B3 02 00 00        jne  0x2D00D9
+//   48 85 C9                 test rcx, rcx
+//   0F 84 AA 02 00 00        je   0x2D00D9
+static const BYTE kExeBldPickNullGuardOrig[40] = {
+    0x8B, 0x85, 0x18, 0x02, 0x00, 0x00,
+    0x39, 0x81, 0x18, 0x04, 0x00, 0x00,
+    0x0F, 0x85, 0xC0, 0x02, 0x00, 0x00,
+    0x4C, 0x39, 0xB3, 0xD0, 0x05, 0x00, 0x00,
+    0x0F, 0x85, 0xB3, 0x02, 0x00, 0x00,
+    0x48, 0x85, 0xC9,
+    0x0F, 0x84, 0xAA, 0x02, 0x00, 0x00
+};
+
+// SOVIET64.exe+0x2CFE07..0x2CFE2E (40B patched, moving test rcx,rcx; je 0x2D00D9 before [rcx+418h]):
+//   48 85 C9                 test rcx, rcx
+//   0F 84 C9 02 00 00        je   0x2D00D9   (0x2CFE10 + 0x2C9 == 0x2D00D9)
+//   4C 39 B3 D0 05 00 00     cmp  [rbx+5D0h], r14
+//   0F 85 BC 02 00 00        jne  0x2D00D9   (0x2CFE1D + 0x2BC == 0x2D00D9)
+//   8B 85 18 02 00 00        mov  eax, [rbp+218h]
+//   39 81 18 04 00 00        cmp  [rcx+418h], eax
+//   0F 85 AA 02 00 00        jne  0x2D00D9   (0x2CFE2F + 0x2AA == 0x2D00D9)
+static const BYTE kExeBldPickNullGuardPatched[40] = {
+    0x48, 0x85, 0xC9,
+    0x0F, 0x84, 0xC9, 0x02, 0x00, 0x00,
+    0x4C, 0x39, 0xB3, 0xD0, 0x05, 0x00, 0x00,
+    0x0F, 0x85, 0xBC, 0x02, 0x00, 0x00,
+    0x8B, 0x85, 0x18, 0x02, 0x00, 0x00,
+    0x39, 0x81, 0x18, 0x04, 0x00, 0x00,
+    0x0F, 0x85, 0xAA, 0x02, 0x00, 0x00
+};
+
 static bool TryFindFmtChunk(HMMIO hmmio, MMCKINFO* outRiff, MMCKINFO* outFmt)
 {
     if (!hmmio || !outRiff || !outFmt) return false;
@@ -1103,6 +1144,81 @@ static void* __fastcall HookedCreateDevice(void* self, int deviceType)
     return GuardCreateDevice(self, deviceType, o_createDevice);
 }
 
+static bool WriteProtectedPatchBytes(BYTE* dst, const BYTE* src, size_t len, bool useVirtualProtect)
+{
+    if (!useVirtualProtect) {
+        memcpy(dst, src, len);
+        return true;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    memcpy(dst, src, len);
+    DWORD dummy = 0;
+    (void)VirtualProtect(dst, len, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), dst, len);
+    MemoryBarrier();
+    return true;
+}
+
+static bool ApplyExeNullBldTypePickPatchAt(BYTE* buf47, bool useVirtualProtect, bool* outAlreadyPatched)
+{
+    if (outAlreadyPatched) *outAlreadyPatched = false;
+    if (!buf47 || !SafeBytesMatch(buf47, kExeBldPickLoadTypeExpect, sizeof(kExeBldPickLoadTypeExpect))) {
+        return false;
+    }
+    BYTE* const patchSite = buf47 + sizeof(kExeBldPickLoadTypeExpect);
+    if (SafeBytesMatch(patchSite, kExeBldPickNullGuardPatched, sizeof(kExeBldPickNullGuardPatched))) {
+        if (outAlreadyPatched) *outAlreadyPatched = true;
+        return true;
+    }
+    if (!SafeBytesMatch(patchSite, kExeBldPickNullGuardOrig, sizeof(kExeBldPickNullGuardOrig))) {
+        return false;
+    }
+    return WriteProtectedPatchBytes(patchSite, kExeBldPickNullGuardPatched,
+                                    sizeof(kExeBldPickNullGuardPatched), useVirtualProtect);
+}
+
+static void InstallExeC3dIatAndPickGuards(bool* outOkCreateDevice, bool* outOkBldPick)
+{
+    bool okQuadtree = false;
+    bool okCreateDevice = false;
+    bool okBldPick = false;
+    bool bldPickAlready = false;
+    if (g_exe) {
+        okQuadtree = PatchIat(g_exe, "C3DDLL64.dll",
+                              "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z",
+                              reinterpret_cast<void*>(&HookedQuadtreeGetNode),
+                              reinterpret_cast<void**>(&o_quadtreeGetNode),
+                              "c3d C3D_QUADTREE::GetNode");
+        okCreateDevice = PatchIat(g_exe, "C3DDLL64.dll",
+                                  "?CreateDevice@C3D_MIDDLEPOINT@@QEAAPEAVC3DAPI_DEVICE@@W4_C3DAPI_DEVICE_TYPE@@@Z",
+                                  reinterpret_cast<void*>(&HookedCreateDevice),
+                                  reinterpret_cast<void**>(&o_createDevice),
+                                  "c3d C3D_MIDDLEPOINT::CreateDevice");
+        BYTE* const exeImg = g_exeBase ? g_exeBase : reinterpret_cast<BYTE*>(g_exe);
+        okBldPick = ApplyExeNullBldTypePickPatchAt(
+            exeImg + RVA_EXE_BLD_PICK_LOAD_TYPE, true, &bldPickAlready);
+    }
+    DiagLog_Printf("C3D_QUAD", "Quadtree GetNode IAT guard (0x%X): ok=%d orig=%p",
+                   static_cast<unsigned>(IMPORT_QUADTREE_GET_NODE_RVA),
+                   static_cast<int>(okQuadtree),
+                   reinterpret_cast<void*>(o_quadtreeGetNode));
+    DiagLog_Printf("C3D_DEV", "CreateDevice IAT guard (0x%X): ok=%d orig=%p",
+                   static_cast<unsigned>(IMPORT_C3D_CREATE_DEVICE_RVA),
+                   static_cast<int>(okCreateDevice),
+                   reinterpret_cast<void*>(o_createDevice));
+    DiagLog_Printf("C3D_BLDPICK",
+                   "Building-pick NULL bldType guard (0x%X..0x%X): ok=%d alreadyPatched=%d",
+                   static_cast<unsigned>(RVA_EXE_BLD_PICK_LOAD_TYPE),
+                   static_cast<unsigned>(RVA_EXE_BLD_PICK_NULL_GUARD_PATCH + sizeof(kExeBldPickNullGuardPatched) - 1u),
+                   static_cast<int>(okBldPick),
+                   static_cast<int>(bldPickAlready));
+    if (outOkCreateDevice) *outOkCreateDevice = okCreateDevice;
+    if (outOkBldPick) *outOkBldPick = okBldPick;
+}
+
 static bool __fastcall HookedSound3dIsPlaying(BYTE* sound)
 {
     return GuardSoundIsPlaying(sound, C3D_SOUND3D_INIT_FLAG_OFF, "C3D_SOUND3D::IsPlaying", nullptr);
@@ -1303,33 +1419,14 @@ bool C3dGuards_Install(void)
         static_cast<int>(okS2dIsPlaying) & static_cast<int>(okS2dSetVol) &
         static_cast<int>(okS2dSetFreq));
 
-    bool okQuadtree = false;
     bool okCreateDevice = false;
-    if (g_exe) {
-        okQuadtree = PatchIat(g_exe, "C3DDLL64.dll",
-                              "?GetNode@C3D_QUADTREE@@QEAAPEAVC3D_QUADTREE_NODE@@H@Z",
-                              reinterpret_cast<void*>(&HookedQuadtreeGetNode),
-                              reinterpret_cast<void**>(&o_quadtreeGetNode),
-                              "c3d C3D_QUADTREE::GetNode");
-        okCreateDevice = PatchIat(g_exe, "C3DDLL64.dll",
-                                  "?CreateDevice@C3D_MIDDLEPOINT@@QEAAPEAVC3DAPI_DEVICE@@W4_C3DAPI_DEVICE_TYPE@@@Z",
-                                  reinterpret_cast<void*>(&HookedCreateDevice),
-                                  reinterpret_cast<void**>(&o_createDevice),
-                                  "c3d C3D_MIDDLEPOINT::CreateDevice");
-    }
-    DiagLog_Printf("C3D_QUAD", "Quadtree GetNode IAT guard (0x%X): ok=%d orig=%p",
-                   static_cast<unsigned>(IMPORT_QUADTREE_GET_NODE_RVA),
-                   static_cast<int>(okQuadtree),
-                   reinterpret_cast<void*>(o_quadtreeGetNode));
-    DiagLog_Printf("C3D_DEV", "CreateDevice IAT guard (0x%X): ok=%d orig=%p",
-                   static_cast<unsigned>(IMPORT_C3D_CREATE_DEVICE_RVA),
-                   static_cast<int>(okCreateDevice),
-                   reinterpret_cast<void*>(o_createDevice));
+    bool okBldPick = false;
+    InstallExeC3dIatAndPickGuards(&okCreateDevice, &okBldPick);
 
-    Logf("republicmp  C3D_GUARDS: WaveFile::ReadMMIO=%d RenderBMF_VertexBuffer=%d Sound3D=%d Sound2D=%d CreateDevice=%d (C3DDLL64=%p)",
+    Logf("republicmp  C3D_GUARDS: WaveFile::ReadMMIO=%d RenderBMF_VertexBuffer=%d Sound3D=%d Sound2D=%d CreateDevice=%d BldPick=%d (C3DDLL64=%p)",
          static_cast<int>(okWave), static_cast<int>(okBmf),
          static_cast<int>(okSound3d), static_cast<int>(okSound2d),
-         static_cast<int>(okCreateDevice), c3dBase);
+         static_cast<int>(okCreateDevice), static_cast<int>(okBldPick), c3dBase);
     return static_cast<bool>(
         static_cast<int>(okWave) & static_cast<int>(okBmf) &
         static_cast<int>(okSound3d) & static_cast<int>(okSound2d));
@@ -1480,6 +1577,22 @@ void* C3dGuards_InvokeCreateDeviceForTest(
 uint32_t C3dGuards_GetCreateDeviceForcedDx11CountForTest(void)
 {
     return static_cast<uint32_t>(InterlockedCompareExchange(&g_createDeviceForcedDx11Count, 0, 0));
+}
+
+bool C3dGuards_ApplyExeNullBldTypePickPatchForTest(unsigned char* buf47)
+{
+    return ApplyExeNullBldTypePickPatchAt(buf47, false, nullptr);
+}
+
+bool C3dGuards_IsExeNullBldTypePickPatchActive(const unsigned char* exeImage)
+{
+    if (!exeImage) return false;
+    return SafeBytesMatch(exeImage + RVA_EXE_BLD_PICK_LOAD_TYPE,
+                          kExeBldPickLoadTypeExpect,
+                          sizeof(kExeBldPickLoadTypeExpect)) &&
+           SafeBytesMatch(exeImage + RVA_EXE_BLD_PICK_NULL_GUARD_PATCH,
+                          kExeBldPickNullGuardPatched,
+                          sizeof(kExeBldPickNullGuardPatched));
 }
 
 void C3dGuards_ResetCountersForTest(void)

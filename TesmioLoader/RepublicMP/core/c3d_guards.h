@@ -13,6 +13,9 @@
 //   5) C3D_MIDDLEPOINT::CreateDevice IAT guard (0x8B1EC8): force DX11 deviceType=2 when config
 //      requests non-DX11 (e.g. DIRECTX11=0 -> deviceType=1), preventing CreateDevice NULL crash
 //      at SOVIET64.exe+0x11BC65.
+//   6) SOVIET64.exe+0x2CFE07 building-pick NULL bldType reorder patch (40B window 0x2CFE07..0x2CFE2E
+//      after 7B anchor at 0x2CFE00): hoist vanilla's `test rcx, rcx; je 0x2D00D9` ahead of
+//      `cmp [rcx+418h], eax` so buildings with NULL `[rbx+0x318]` skip cleanly instead of crashing.
 #pragma once
 
 #include <stddef.h>
@@ -80,4 +83,6 @@ void* C3dGuards_InvokeCreateDeviceForTest(
     int deviceType,
     void* (*origFn)(void*, int) = nullptr);
 uint32_t C3dGuards_GetCreateDeviceForcedDx11CountForTest(void);
+bool C3dGuards_ApplyExeNullBldTypePickPatchForTest(unsigned char* buf47);
+bool C3dGuards_IsExeNullBldTypePickPatchActive(const unsigned char* exeImage);
 void C3dGuards_ResetCountersForTest(void);

@@ -2370,7 +2370,7 @@ struct MoneyTick {
     int sites, paid;
 };
 #define MONEY_TRACE_TICKS 256
-#define MONEY_TRACE_DUMPED 70
+#define MONEY_TRACE_DUMPED 24
 static MoneyTick g_moneyTicks[MONEY_TRACE_TICKS];
 static unsigned long long g_moneyTickCount = 0;
 static bool g_moneyTrace = true;
@@ -2382,6 +2382,20 @@ void Determinism_SetMoneyTrace(bool on)
 }
 
 bool Determinism_GetMoneyTrace() { return g_moneyTrace; }
+
+void Determinism_RecordMoneyTickForTest(unsigned long long tick, double rub, double usd,
+                                        int sites, int paid, double progress)
+{
+    if (!g_moneyTrace) return;
+    MoneyTick t = {};
+    t.tick = tick;
+    t.rub = rub;
+    t.usd = usd;
+    t.progress = progress;
+    t.sites = sites;
+    t.paid = paid;
+    g_moneyTicks[g_moneyTickCount++ % MONEY_TRACE_TICKS] = t;
+}
 
 static void RecordMoneyTick()
 {
@@ -2417,19 +2431,29 @@ static void RecordMoneyTick()
 void Determinism_DumpMoneyTrace(unsigned long long tick)
 {
     if (!g_moneyTrace || !g_moneyTickCount) return;
-    unsigned long long first = g_moneyTickCount > MONEY_TRACE_TICKS ? g_moneyTickCount - MONEY_TRACE_TICKS : 0;
-    Logf("republicmp  MONEY_TRACE: the ticks before %llu on this PC", tick);
-    const MoneyTick* prev = nullptr;
+    const unsigned long long first = g_moneyTickCount > MONEY_TRACE_TICKS ? g_moneyTickCount - MONEY_TRACE_TICKS : 0;
+    const unsigned long long buffered = g_moneyTickCount - first;
+    unsigned long long selected[MONEY_TRACE_DUMPED] = {};
+    unsigned eligibleCount = 0u;
     for (unsigned long long i = first; i < g_moneyTickCount; i++) {
         const MoneyTick& t = g_moneyTicks[i % MONEY_TRACE_TICKS];
-        if (t.tick > tick || t.tick + MONEY_TRACE_DUMPED <= tick) {
-            prev = &t;
-            continue;
+        if (t.tick <= tick) {
+            selected[eligibleCount % MONEY_TRACE_DUMPED] = i;
+            ++eligibleCount;
         }
-        double dRub = prev ? t.rub - prev->rub : 0, dUsd = prev ? t.usd - prev->usd : 0;
+    }
+    const unsigned shown = (eligibleCount > MONEY_TRACE_DUMPED) ? MONEY_TRACE_DUMPED : eligibleCount;
+    const unsigned ringStart = (eligibleCount > MONEY_TRACE_DUMPED) ? (eligibleCount % MONEY_TRACE_DUMPED) : 0u;
+    Logf("republicmp  MONEY_TRACE: the ticks before %llu on this PC (showing %u of %llu buffered)",
+         tick, shown, buffered);
+    for (unsigned k = 0u; k < shown; ++k) {
+        const unsigned long long idx = selected[(ringStart + k) % MONEY_TRACE_DUMPED];
+        const MoneyTick& t = g_moneyTicks[idx % MONEY_TRACE_TICKS];
+        const MoneyTick* prev = (idx > first) ? &g_moneyTicks[(idx - 1ULL) % MONEY_TRACE_TICKS] : nullptr;
+        const double dRub = prev ? (t.rub - prev->rub) : 0.0;
+        const double dUsd = prev ? (t.usd - prev->usd) : 0.0;
         Logf("republicmp  MONEY_TRACE: tick %llu rubles %.6f (%+.6f) dollars %.6f (%+.6f), %d site(s) (%d paid), progress %.9g",
              t.tick, t.rub, dRub, t.usd, dUsd, t.sites, t.paid, t.progress);
-        prev = &t;
     }
 }
 

@@ -720,7 +720,11 @@ bool StateHash_Compute(StateSummary* out)
                 }
                 int vid = *(int*)(v + VEH_INDEX_OFFSET);
                 MixInt(out->hashVehicles, vid);
-                MixInt(out->hashVehicles, *(int*)(v + VEH_SCHED_IDX_OFFSET));
+                const int32_t heliFlightState = *reinterpret_cast<const int32_t*>(v + VEH_HELI_FLIGHT_STATE_OFF);
+                const int hashedSched = (heliFlightState != 0)
+                    ? -2
+                    : *reinterpret_cast<const int*>(v + VEH_SCHED_IDX_OFFSET);
+                MixInt(out->hashVehicles, hashedSched);
                 MixEntries(out->hashVehicles, v + VEH_CARGO_OFFSET, out->cargoTotal);
 
                 const bool isChild = (*(const void* const*)(v + VEH_PARENT_PTR_OFFSET) != nullptr) ||
@@ -740,10 +744,14 @@ bool StateHash_Compute(StateSummary* out)
             MixInt(out->hashSpace, activeSpaceCount);
 
             long long nc = Count(w + WORLD_CITIZENS_OFFSET, 8);
-            out->citizens = (int)nc;
+            int livingCitizens = 0;
             BYTE** cl = *(BYTE***)(w + WORLD_CITIZENS_OFFSET);
             for (long long i = 0; i < nc; i++) {
                 BYTE* c = cl[i];
+                if (c != nullptr && *reinterpret_cast<const int32_t*>(c + CIT_FOREIGN_NATION_OFFSET) > 0) {
+                    continue;
+                }
+                ++livingCitizens;
                 if (!c) { MixInt(out->hashCitizens, -1); continue; }
                 BYTE* home = *(BYTE**)(c + CIT_HOME_BUILDING_OFFSET);
                 MixInt(out->hashCitizens, home ? *(int*)(home + BLD_INDEX_OFFSET) : -1);
@@ -751,6 +759,7 @@ bool StateHash_Compute(StateSummary* out)
                 MixFloat(out->hashCitizens, age);
                 out->ageTotal += age;
             }
+            out->citizens = livingCitizens;
 
             HashNetworks(w, out);
             HashLines(w, out);
