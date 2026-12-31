@@ -6914,7 +6914,7 @@ static bool VerifyR3City330PeriodicAndImmediateCoPackAndFullDrain(BYTE* world,
 
     // 1. Periodic batch (!immediate at tick 139 == ComputePeriodicIntervalTicks(330)):
     //    Prove CoPackParkedVehicleBuildingsRaw reserves up to 4 slots BEFORE CaptureSoftSyncBuildings,
-    //    co-packing bld[310], bld[325], bld[210], bld[260] in the SAME packet as veh[18..21],
+    //    co-packing bld[310], bld[325], bld[210], bld[260] in the SAME packet as veh[16..19],
     //    while skipping approaching veh[0..1] (+0x528 = bld[50..51] with +0xD58/+0xD59 == 0).
     host.Mount(world);
     std::vector<std::vector<BYTE>> periodicPkts;
@@ -6934,9 +6934,9 @@ static bool VerifyR3City330PeriodicAndImmediateCoPackAndFullDrain(BYTE* world,
     TEST_CHECK(!VecContainsInt(pWire.bldIds, 1050) && !VecContainsInt(pWire.bldIds, 1051));
 
     // Prove atomic bldSyncedAtomically == true on periodic sub-threshold (<2.0t) & multi-ton (>=2.0t) pairs:
-    client.InjectConservationDelta(0u, +1.25f); // bay-docked veh 18 / bld 310
-    client.InjectConservationDelta(2u, +0.45f); // parked veh 20 / bld 210 (sub-threshold < 2.0t)
-    client.InjectConservationDelta(3u, -3.20f); // parked veh 21 / bld 260 (multi-ton >= 2.0t)
+    client.InjectConservationDelta(0u, +1.25f); // bay-docked veh 16 / bld 310
+    client.InjectConservationDelta(2u, +0.45f); // parked veh 18 / bld 210 (sub-threshold < 2.0t)
+    client.InjectConservationDelta(3u, -3.20f); // parked veh 19 / bld 260 (multi-ton >= 2.0t)
 
     client.Mount(world);
     TEST_CHECK(VehicleSoftSync_ApplyCommand(periodicPkts[0].data(), periodicPkts[0].size()));
@@ -7032,6 +7032,132 @@ static bool VerifyR3City330PeriodicAndImmediateCoPackAndFullDrain(BYTE* world,
     return true;
 }
 
+static bool VerifyR3DanglingBayTargetAnd1700Bld300ParkedSweep(BYTE* world, const char* resGravel)
+{
+    // 1. P1 guard: Canonical aligned PAGE_NOACCESS pointer in VEH_BAY_TARGET_BLD_OFFSET (for which
+    //    IsVehicleActivelyBayDockedRaw(v, false) returns true!) MUST NOT fault BuildBatch or abort sweep.
+    struct ReservedNoAccessGuard {
+        void* base;
+        ReservedNoAccessGuard() : base(VirtualAlloc(nullptr, 0x2000u, MEM_RESERVE, PAGE_NOACCESS)) {}
+        ~ReservedNoAccessGuard() { if (base) VirtualFree(base, 0u, MEM_RELEASE); }
+    } deadPage;
+    TEST_CHECK(deadPage.base != nullptr);
+
+    R3City330Side hostWithDangling;
+    hostWithDangling.Init(resGravel);
+    BYTE* danglingBldPtr = static_cast<BYTE*>(deadPage.base) + 0x100u;
+    *reinterpret_cast<BYTE**>(hostWithDangling.vehPtrs[0] + VEH_BAY_TARGET_BLD_OFFSET) = danglingBldPtr;
+
+    VehicleSoftSync_Reset();
+    SafeMem_InvalidatePointerCache();
+    hostWithDangling.Mount(world);
+    VehicleSoftSync_RequestImmediateSweep();
+    std::vector<bool> seen330(R3City330Side::kNumBlds, false);
+    size_t unique330 = 0u;
+    bool sawVeh0 = false;
+    for (unsigned long long t = 400ULL; t < 435ULL; ++t) {
+        std::vector<std::vector<BYTE>> pkts;
+        (void)VehicleSoftSync_RunHostTickForTest(t, &AppendCapturedSoftSyncPacket, &pkts);
+        for (const auto& pkt : pkts) {
+            R3WireInspection wi = {};
+            TEST_CHECK(ParseR3SoftSyncWireIds(pkt.data(), pkt.size(), &wi));
+            if (VecContainsUint(wi.vehIds, 3000u)) sawVeh0 = true;
+            for (int bid : wi.bldIds) {
+                if (bid >= 1000 && bid < 1000 + static_cast<int>(R3City330Side::kNumBlds)) {
+                    const size_t idx = static_cast<size_t>(bid - 1000);
+                    if (!seen330[idx]) { seen330[idx] = true; ++unique330; }
+                }
+            }
+        }
+        VehicleSoftSyncDiagStats st = {};
+        VehicleSoftSync_GetDiagStats(&st);
+        if (st.sweepsCompleted >= 1ULL) break;
+    }
+    TEST_CHECK(sawVeh0 && unique330 == R3City330Side::kNumBlds);
+
+    // 2. P2 guard: 1700 non-empty buildings + 300 parked vehicles across distinct buildings:
+    //    sweep_done MUST drain 100% of 1700 buildings in < 35 ticks (never throttling tail to 1 batch/tick!).
+    static constexpr size_t kLargeBlds = 1700u;
+    static constexpr size_t kLargeVehs = 300u;
+    std::vector<BYTE> roadType(0x400u, 0u);
+    *reinterpret_cast<int32_t*>(roadType.data() + VEH_TYPE_CATEGORY_OFFSET) = 1;
+
+    std::vector<BYTE> bPool(kLargeBlds * BUILDING_STRUCT_BYTES, 0u);
+    std::vector<BYTE> sPool(kLargeBlds * BLD_STORAGE_SLOT_SIZE, 0u);
+    std::vector<R3MockResEntry> bEnts(kLargeBlds);
+    std::vector<BYTE*> bPtrs(kLargeBlds, nullptr);
+    for (size_t i = 0u; i < kLargeBlds; ++i) {
+        BYTE* b = bPool.data() + i * BUILDING_STRUCT_BYTES;
+        BYTE* sl = sPool.data() + i * BLD_STORAGE_SLOT_SIZE;
+        InitMockSoftSyncBuildingIdentity(b, static_cast<int>(20000u + i), 5,
+                                         50.0f + static_cast<float>(i % 50u) * 20.0f,
+                                         50.0f + static_cast<float>(i / 50u) * 20.0f);
+        *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
+        *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 1.5f;
+        bEnts[i] = { resGravel, 15.0f, 0.0f };
+        *reinterpret_cast<BYTE**>(sl + 0x00u) = reinterpret_cast<BYTE*>(&bEnts[i]);
+        *reinterpret_cast<BYTE**>(sl + 0x08u) = reinterpret_cast<BYTE*>(&bEnts[i] + 1);
+        *reinterpret_cast<BYTE**>(sl + 0x10u) = reinterpret_cast<BYTE*>(&bEnts[i] + 1);
+        *reinterpret_cast<BYTE**>(b + BLD_STORAGE_OFFSET) = sl;
+        *reinterpret_cast<BYTE**>(b + BLD_STORAGE_OFFSET + 8u) = sl + BLD_STORAGE_SLOT_SIZE;
+        bPtrs[i] = b;
+    }
+
+    std::vector<BYTE> vPool(kLargeVehs * VEHICLE_STRUCT_BYTES, 0u);
+    std::vector<BYTE*> vPtrs(kLargeVehs, nullptr);
+    for (size_t i = 0u; i < kLargeVehs; ++i) {
+        BYTE* v = vPool.data() + i * VEHICLE_STRUCT_BYTES;
+        BYTE* b = bPtrs[(i * 5u) % kLargeBlds];
+        *reinterpret_cast<unsigned*>(v + VEH_ID_OFFSET) = static_cast<unsigned>(40000u + i);
+        *reinterpret_cast<BYTE**>(v + VEH_TYPE_PTR_OFFSET) = roadType.data();
+        *reinterpret_cast<int32_t*>(v + VEH_ORBIT_INDEX_OFFSET) = -1;
+        *reinterpret_cast<int32_t*>(v + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+        *reinterpret_cast<float*>(v + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+        *reinterpret_cast<BYTE**>(v + VEH_CUR_BLD_OFFSET) = b;
+        // Half active-loading (Pass 1) and half stationary-idle (Pass 2) so co-packing saturates all batches!
+        v[VEH_WORKER_SIM_FLAG_OFFSET] = static_cast<BYTE>((i & 1u) != 0u ? 1u : 0u);
+        vPtrs[i] = v;
+    }
+
+    for (int mode = 0; mode < 2; ++mode) {
+        VehicleSoftSync_Reset();
+        WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bPtrs);
+        *reinterpret_cast<BYTE***>(world + WORLD_CONSTRUCTIONS_OFFSET) = nullptr;
+        *reinterpret_cast<BYTE***>(world + WORLD_CONSTRUCTIONS_OFFSET + 8u) = nullptr;
+        WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vPtrs);
+
+        if (mode == 0) VehicleSoftSync_RequestImmediate();
+        else VehicleSoftSync_RequestImmediateSweep();
+
+        std::vector<bool> seen1700(kLargeBlds, false);
+        size_t unique1700 = 0u;
+        for (unsigned long long dt = 0ULL; dt < 35ULL; ++dt) {
+            std::vector<std::vector<BYTE>> pkts;
+            (void)VehicleSoftSync_RunHostTickForTest(500ULL + dt, &AppendCapturedSoftSyncPacket, &pkts);
+            for (const auto& pkt : pkts) {
+                R3WireInspection wi = {};
+                TEST_CHECK(ParseR3SoftSyncWireIds(pkt.data(), pkt.size(), &wi));
+                for (int bid : wi.bldIds) {
+                    if (bid >= 20000 && bid < 20000 + static_cast<int>(kLargeBlds)) {
+                        const size_t idx = static_cast<size_t>(bid - 20000);
+                        if (!seen1700[idx]) { seen1700[idx] = true; ++unique1700; }
+                    }
+                }
+            }
+            VehicleSoftSyncDiagStats st = {};
+            VehicleSoftSync_GetDiagStats(&st);
+            if (st.sweepsCompleted >= 1ULL) break;
+        }
+        VehicleSoftSyncDiagStats doneStats = {};
+        VehicleSoftSync_GetDiagStats(&doneStats);
+        TEST_CHECK(doneStats.sweepsCompleted == 1ULL);
+        TEST_CHECK(doneStats.lastSweepTicks < 35);
+        TEST_CHECK(doneStats.lastSweepPerTick >= 5);
+        TEST_CHECK(unique1700 == kLargeBlds);
+    }
+    return true;
+}
+
 static bool SubTest_V1842R3_City330AtomicConservationAndMultiCycleDrift1200Ticks()
 {
     struct ScopedUploadGuard {
@@ -7064,7 +7190,8 @@ static bool SubTest_V1842R3_City330AtomicConservationAndMultiCycleDrift1200Ticks
     host.Init(resGravel);
     client.Init(resGravel);
 
-    if (!VerifyR3City330PeriodicAndImmediateCoPackAndFullDrain(world, host, client)) {
+    if (!VerifyR3City330PeriodicAndImmediateCoPackAndFullDrain(world, host, client) ||
+        !VerifyR3DanglingBayTargetAnd1700Bld300ParkedSweep(world, resGravel)) {
         ResetMockWorldMemory();
         return false;
     }
