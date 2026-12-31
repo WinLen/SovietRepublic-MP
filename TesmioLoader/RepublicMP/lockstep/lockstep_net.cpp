@@ -147,6 +147,9 @@ struct LsMessage {
     bool IsInline() const { return buf.IsInline(); }
 };
 
+static constexpr unsigned kNumHardDiffBits = 10u;
+static constexpr unsigned kNumSoftDiffBits = 6u;
+
 enum PeerConnState : int {
     PEER_EMPTY = 0,
     PEER_ACTIVE = 1,
@@ -187,10 +190,8 @@ struct PeerSlot {
 
     LsHash earlyHashes[LS_HASH_KEEP] = {};
     int earlyHashCount = 0;
-    int hardMismatchCount = 0;
-    int softMismatchCount = 0;
-    uint32_t lastHardMask = 0u;
-    uint32_t lastSoftMask = 0u;
+    uint8_t hardBitStreaks[kNumHardDiffBits] = {};
+    uint8_t softBitStreaks[kNumSoftDiffBits] = {};
     std::atomic<unsigned long long> lastMatchedTick{ 0ULL };
     std::atomic<bool> desynced{ false };
     char desyncText[256] = "";
@@ -1098,10 +1099,8 @@ static DWORD WINAPI EndpointRecvThread(LPVOID lpParam)
 
 static void ResetPeerSummaryMismatchStreaks(PeerSlot& peer)
 {
-    peer.hardMismatchCount = 0;
-    peer.softMismatchCount = 0;
-    peer.lastHardMask = 0u;
-    peer.lastSoftMask = 0u;
+    memset(peer.hardBitStreaks, 0, sizeof(peer.hardBitStreaks));
+    memset(peer.softBitStreaks, 0, sizeof(peer.softBitStreaks));
 }
 
 static void ResetPeerSlotComparisonAndTelemetry(PeerSlot& peer)
@@ -2206,27 +2205,35 @@ static void HandleConfirmedPeerDesync(int peerIdx, PeerSlot& peer, unsigned long
     CrashUpload_NotifyDesyncAsync(desyncBuf, tick);
 }
 
+static int AdvanceCategoryBitStreaks(uint8_t* streaks, unsigned numBits, uint32_t activeMask)
+{
+    int maxStreak = 0;
+    for (unsigned b = 0u; b < numBits; ++b) {
+        if ((activeMask & (1u << b)) != 0u) {
+            if (streaks[b] < 255u) {
+                ++streaks[b];
+            }
+        } else {
+            streaks[b] = 0u;
+        }
+        if (static_cast<int>(streaks[b]) > maxStreak) {
+            maxStreak = static_cast<int>(streaks[b]);
+        }
+    }
+    return maxStreak;
+}
+
 static int AdvancePeerSummaryMismatchStreak(PeerSlot& peer, uint32_t hardMask,
                                             uint32_t softMask, int* outConfirmChecks)
 {
     if (hardMask != 0u) {
-        peer.softMismatchCount = 0;
-        peer.lastSoftMask = 0u;
-        peer.hardMismatchCount = ((hardMask & peer.lastHardMask) != 0u)
-            ? (peer.hardMismatchCount + 1)
-            : 1;
-        peer.lastHardMask = hardMask;
+        memset(peer.softBitStreaks, 0, sizeof(peer.softBitStreaks));
         *outConfirmChecks = kHardDesyncConfirmChecks;
-        return peer.hardMismatchCount;
+        return AdvanceCategoryBitStreaks(peer.hardBitStreaks, kNumHardDiffBits, hardMask);
     }
-    peer.hardMismatchCount = 0;
-    peer.lastHardMask = 0u;
-    peer.softMismatchCount = ((softMask & peer.lastSoftMask) != 0u)
-        ? (peer.softMismatchCount + 1)
-        : 1;
-    peer.lastSoftMask = softMask;
+    memset(peer.hardBitStreaks, 0, sizeof(peer.hardBitStreaks));
     *outConfirmChecks = kSoftOnlyDesyncConfirmChecks;
-    return peer.softMismatchCount;
+    return AdvanceCategoryBitStreaks(peer.softBitStreaks, kNumSoftDiffBits, softMask);
 }
 
 static void RequestAndLogInTransitSoftDrift(unsigned long long tick,

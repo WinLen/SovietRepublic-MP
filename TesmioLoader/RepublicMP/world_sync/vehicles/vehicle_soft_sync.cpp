@@ -218,6 +218,7 @@ static const char* const* g_resCacheWasteEnd = nullptr;
 static constexpr int16_t  kBldCatFarmField               = static_cast<int16_t>(BLD_CAT_FARM_FIELD);
 static constexpr int32_t  kVehCatHelicopter              = 10; // VEHICLETYPE_HELICOPTER (0x68B19D)
 static constexpr unsigned kParkedBatchReserveMax         = 4u;
+static constexpr unsigned kCoPackedParkedBldReserveMax   = 4u;
 static constexpr unsigned kCoIdleHomeReconcileMinStreak  = 2u;
 static constexpr unsigned kVehSelfRefPtrOffset           = 0x390u;
 static constexpr unsigned kVehApproachAuxBldOffset       = 0x538u;
@@ -798,6 +799,7 @@ static bool TryReadValidSoftSyncBuildingIdentity(const BYTE* b,
 static int ReadValidatedVehicleStops(const BYTE* v, BYTE* const** outStopBlds = nullptr,
                                      int* outStopBldCount = nullptr);
 static bool TryReadVehTypeCategoryLeafSeh(const BYTE* vehType, int32_t* outCat);
+static bool IsVehicleActivelyBayDockedRaw(const BYTE* v, bool stoppedAtBld);
 
 static bool FillEntrySafe(BYTE* v, int place, bool exactCargo, VehicleSoftSyncEntry& out)
 {
@@ -1103,8 +1105,6 @@ static unsigned ComputeEffectiveConCap(size_t totalCon, bool immediate, bool urg
 static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bldBatch,
                                      VehicleSoftSyncBldRolloverBatch* rollBatch, bool immediate)
 {
-    memset(&bldBatch, 0, sizeof(bldBatch));
-    if (rollBatch) memset(rollBatch, 0, sizeof(*rollBatch));
     if (!w) return;
 
     BYTE* const* beginCon = *(BYTE* const* const*)(w + WORLD_CONSTRUCTIONS_OFFSET);
@@ -1118,12 +1118,16 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
     if (totalBld > MAX_BUILDINGS_SCAN) totalBld = 0;
 
     const unsigned maxTotal = immediate ? SOFT_SYNC_BLD_BATCH_MAX : SOFT_SYNC_BLD_NORMAL_MAX;
+    const unsigned baseCount = (bldBatch.count < maxTotal) ? bldBatch.count : maxTotal;
     const bool boundedSweep = immediate && g_hostSweep.active;
-    const unsigned conCap = ComputeEffectiveConCap(totalCon, immediate, boundedSweep && g_hostSweep.urgent);
+    const unsigned rawConCap = ComputeEffectiveConCap(totalCon, immediate, boundedSweep && g_hostSweep.urgent);
+    const unsigned conCap = (rawConCap == 0u)
+        ? 0u
+        : ((baseCount + rawConCap < maxTotal) ? (baseCount + rawConCap) : maxTotal);
     size_t conLimit = boundedSweep ? (g_hostSweep.conRemaining < totalCon ? g_hostSweep.conRemaining : totalCon) : MAX_BUILDINGS_SCAN;
     size_t bldLimit = boundedSweep ? (g_hostSweep.bldRemaining < totalBld ? g_hostSweep.bldRemaining : totalBld) : MAX_BUILDINGS_SCAN;
 
-    size_t conScanned = (conCap > 0u && conLimit > 0u)
+    size_t conScanned = (conCap > baseCount && conLimit > 0u)
         ? ScanSoftSyncBuildingList(beginCon, endCon, 1, g_conRollingCursor,
                                    bldBatch, rollBatch, conCap, conLimit,
                                    false, beginBld, totalBld)
@@ -1135,20 +1139,23 @@ static void CaptureSoftSyncBuildings(const BYTE* w, VehicleSoftSyncBldBatch& bld
     // On large maps (>16 buildings) during periodic sweeps, reserve up to SOFT_SYNC_BLD_ACTIVE_PRIO_MAX
     // slots for staffed/producing/operating buildings so water/worker storage drifts heal proactively.
     if (!immediate && totalBld > SOFT_SYNC_BLD_BATCH_MAX && bldLimit > 0u) {
-        const unsigned prioCap = bldBatch.count + SOFT_SYNC_BLD_ACTIVE_PRIO_MAX < maxTotal
-                                     ? (bldBatch.count + SOFT_SYNC_BLD_ACTIVE_PRIO_MAX)
-                                     : maxTotal;
+        const unsigned prioAdd = (SOFT_SYNC_BLD_ACTIVE_PRIO_MAX > baseCount)
+            ? (SOFT_SYNC_BLD_ACTIVE_PRIO_MAX - baseCount)
+            : 0u;
+        const unsigned prioCap = (bldBatch.count + prioAdd < maxTotal)
+            ? (bldBatch.count + prioAdd)
+            : maxTotal;
         const size_t activeScanBudget = totalBld < 512u ? totalBld : 512u;
         (void)ScanSoftSyncBuildingList(beginBld, endBld, 0, g_activeBldRollingCursor,
                                        bldBatch, rollBatch, prioCap, activeScanBudget, true);
     }
 
-    if (bldLimit > 0u) {
-        size_t bldScanned = ScanSoftSyncBuildingList(beginBld, endBld, 0, g_bldRollingCursor,
-                                                     bldBatch, rollBatch, maxTotal, bldLimit);
-        if (boundedSweep) {
-            g_hostSweep.bldRemaining = (bldLimit > bldScanned) ? (bldLimit - bldScanned) : 0u;
-        }
+    size_t bldScanned = (bldLimit > 0u)
+        ? ScanSoftSyncBuildingList(beginBld, endBld, 0, g_bldRollingCursor,
+                                   bldBatch, rollBatch, maxTotal, bldLimit)
+        : 0u;
+    if (boundedSweep) {
+        g_hostSweep.bldRemaining = (bldLimit > bldScanned) ? (bldLimit - bldScanned) : 0u;
     }
 
     size_t conExtraLimit = boundedSweep ? g_hostSweep.conRemaining : (totalCon > conScanned ? totalCon - conScanned : 0u);
@@ -1224,9 +1231,13 @@ static bool ShouldIncludeInPass2BatchRaw(const BYTE* v, const BYTE* effBld, floa
 static void CoPackParkedVehicleBuildingsRaw(const BYTE* w, BYTE* const* beginVeh, size_t totalVeh,
                                             const VehicleSoftSyncMsg& msg,
                                             VehicleSoftSyncBldBatch& bldBatch,
-                                            VehicleSoftSyncBldRolloverBatch* rollBatch)
+                                            VehicleSoftSyncBldRolloverBatch* rollBatch,
+                                            unsigned maxCoPacked)
 {
-    if (!w || !beginVeh || msg.count == 0 || bldBatch.count >= SOFT_SYNC_BLD_BATCH_MAX) return;
+    if (!w || !beginVeh || msg.count == 0 ||
+        bldBatch.count >= maxCoPacked || bldBatch.count >= SOFT_SYNC_BLD_BATCH_MAX) {
+        return;
+    }
     BYTE* const* beginBld = *reinterpret_cast<BYTE* const* const*>(w + WORLD_BUILDINGS_OFFSET);
     BYTE* const* endBld = *reinterpret_cast<BYTE* const* const*>(w + WORLD_BUILDINGS_OFFSET + 8);
     size_t totalBld = (beginBld && endBld > beginBld) ? static_cast<size_t>(endBld - beginBld) : 0u;
@@ -1238,13 +1249,17 @@ static void CoPackParkedVehicleBuildingsRaw(const BYTE* w, BYTE* const* beginVeh
     if (totalCon > MAX_BUILDINGS_SCAN) totalCon = 0u;
     if (totalBld == 0u && totalCon == 0u) return;
 
-    for (unsigned i = 0; i < msg.count && bldBatch.count < SOFT_SYNC_BLD_BATCH_MAX; ++i) {
+    for (unsigned i = 0;
+         i < msg.count && bldBatch.count < maxCoPacked && bldBatch.count < SOFT_SYNC_BLD_BATCH_MAX;
+         ++i) {
         const int vPlace = msg.entries[i].place;
         if (vPlace < 0 || static_cast<size_t>(vPlace) >= totalVeh) continue;
         const BYTE* v = beginVeh[vPlace];
         if (!v) continue;
         BYTE* b = VehicleSoftSync_ResolveEffectiveBld(v);
-        if (!b) b = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+        if (!b && IsVehicleActivelyBayDockedRaw(v, false)) {
+            b = *reinterpret_cast<BYTE* const*>(v + VEH_BAY_TARGET_BLD_OFFSET);
+        }
         if (!b || !IsCanonicalAlignedPtrX64(b)) continue;
 
         int bPlace = -1;
@@ -1291,9 +1306,7 @@ static void PackPass1VehiclesRangeRaw(const BYTE* w, BYTE* const* begin, size_t 
 
 static void ScanSoftSyncVehiclesForBatchRaw(const BYTE* w, BYTE* const* begin, size_t total,
                                             bool immediate, bool exactCargo,
-                                            VehicleSoftSyncMsg& msg,
-                                            VehicleSoftSyncBldBatch& bldBatch,
-                                            VehicleSoftSyncBldRolloverBatch* rollBatch)
+                                            VehicleSoftSyncMsg& msg)
 {
     const bool boundedSweep = immediate && g_hostSweep.active;
     if (g_rollingCursor >= total) g_rollingCursor = 0;
@@ -1355,9 +1368,6 @@ static void ScanSoftSyncVehiclesForBatchRaw(const BYTE* w, BYTE* const* begin, s
                 : 0u;
         }
     }
-    if (!g_hostSweep.active && msg.count > 0 && bldBatch.count < SOFT_SYNC_BLD_BATCH_MAX) {
-        CoPackParkedVehicleBuildingsRaw(w, begin, total, msg, bldBatch, rollBatch);
-    }
 }
 
 static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
@@ -1376,16 +1386,19 @@ static bool BuildBatch(VehicleSoftSyncMsg& msg, VehicleSoftSyncTreasury& tr,
     __try {
         BYTE* w = g_exeBase + WORLD_RVA;
         CaptureSoftSyncTreasury(w, tr);
-        CaptureSoftSyncBuildings(w, bldBatch, rollBatch, immediate);
         BYTE** begin = *(BYTE***)(w + WORLD_VEHICLES_OFFSET);
         BYTE** end = *(BYTE***)(w + WORLD_VEHICLES_OFFSET + 8);
         if (begin && end > begin) {
             const size_t total = (size_t)(end - begin);
             if (total <= MAX_VEHICLES_SCAN) {
-                ScanSoftSyncVehiclesForBatchRaw(w, begin, total, immediate, exactCargo,
-                                                msg, bldBatch, rollBatch);
+                ScanSoftSyncVehiclesForBatchRaw(w, begin, total, immediate, exactCargo, msg);
+                if (msg.count > 0u) {
+                    CoPackParkedVehicleBuildingsRaw(w, begin, total, msg, bldBatch, rollBatch,
+                                                    kCoPackedParkedBldReserveMax);
+                }
             }
         }
+        CaptureSoftSyncBuildings(w, bldBatch, rollBatch, immediate);
         sehOk = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         msg.count = 0;
@@ -1695,7 +1708,9 @@ static int PrepareAndComputeHostTickBatchBudget(unsigned long long tick, bool im
     return 0;
 }
 
-static void SubmitHostTickSoftSyncBatches(int batchesThisTick, bool immediate)
+static int SubmitHostTickSoftSyncBatches(int batchesThisTick, bool immediate,
+                                         VehicleSoftSyncPacketSinkFn sinkFn = nullptr,
+                                         void* sinkCtx = nullptr)
 {
     VehicleSoftSyncMsg& msg = g_hostTickScratch.msg;
     VehicleSoftSyncTreasury& tr = g_hostTickScratch.tr;
@@ -1704,6 +1719,7 @@ static void SubmitHostTickSoftSyncBatches(int batchesThisTick, bool immediate)
     VehicleSoftSyncResearchBatch& researchBatch = g_hostTickScratch.researchBatch;
     BYTE* wireBuf = g_hostTickScratch.wireBuf;
 
+    int sent = 0;
     for (int bi = 0; bi < batchesThisTick; ++bi) {
         if (immediate) {
             if (g_immediateSweepLeft <= 0) break;
@@ -1725,20 +1741,32 @@ static void SubmitHostTickSoftSyncBatches(int batchesThisTick, bool immediate)
             g_hostSweep.vehSent += msg.count;
         }
         const size_t wireBytes = PackSoftSyncWire(msg, tr, bldBatch, &rollBatch, wireBuf, &researchBatch);
-        Commands_Submit(LS_CMD_VEHICLE_SOFT_SYNC, wireBuf, wireBytes);
-        if (immediate && g_hostSweep.active &&
-            g_hostSweep.bldRemaining == 0 && g_hostSweep.conRemaining == 0 &&
-            g_hostSweep.vehPass1Remaining == 0 && g_hostSweep.vehPass2Remaining == 0) {
-            g_immediateSweepLeft = 0;
-            break;
+        if (sinkFn) {
+            sinkFn(wireBuf, wireBytes, sinkCtx);
+        } else {
+            Commands_Submit(LS_CMD_VEHICLE_SOFT_SYNC, wireBuf, wireBytes);
+        }
+        ++sent;
+        if (immediate && g_hostSweep.active) {
+            if (g_hostSweep.bldRemaining == 0u && g_hostSweep.conRemaining == 0u &&
+                g_hostSweep.vehPass1Remaining == 0u && g_hostSweep.vehPass2Remaining == 0u) {
+                g_immediateSweepLeft = 0;
+                break;
+            }
+            if (g_immediateSweepLeft == 0 &&
+                (g_hostSweep.bldRemaining > 0u || g_hostSweep.conRemaining > 0u) &&
+                !g_hostSweep.hitCap && g_hostSweep.sentBatches < 2048) {
+                g_immediateSweepLeft = 1;
+            }
         }
     }
+    return sent;
 }
 
-void VehicleSoftSync_HostTick(unsigned long long tick)
+static int RunHostSoftSyncTickCore(unsigned long long tick,
+                                   VehicleSoftSyncPacketSinkFn sinkFn,
+                                   void* sinkCtx)
 {
-    if (!LockstepNet_IsConnected() || !LockstepNet_IsHost() || !Commands_Capturing()) return;
-
     bool urgentPending = false;
     const bool immediateTriggered = TryConsumeImmediateSweepRequest(tick, &urgentPending);
     bool immediate = false;
@@ -1746,7 +1774,7 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
         PrepareAndComputeHostTickBatchBudget(tick, immediateTriggered, urgentPending, &immediate);
     if (batchesThisTick <= 0) {
         EmitHostSweepDoneIfFinished(tick);
-        return;
+        return 0;
     }
     if (immediate && g_hostSweep.active) {
         ++g_hostSweep.ticks;
@@ -1754,8 +1782,22 @@ void VehicleSoftSync_HostTick(unsigned long long tick)
             g_hostSweep.maxPerTick = batchesThisTick;
         }
     }
-    SubmitHostTickSoftSyncBatches(batchesThisTick, immediate);
+    const int sent = SubmitHostTickSoftSyncBatches(batchesThisTick, immediate, sinkFn, sinkCtx);
     EmitHostSweepDoneIfFinished(tick);
+    return sent;
+}
+
+void VehicleSoftSync_HostTick(unsigned long long tick)
+{
+    if (!LockstepNet_IsConnected() || !LockstepNet_IsHost() || !Commands_Capturing()) return;
+    (void)RunHostSoftSyncTickCore(tick, nullptr, nullptr);
+}
+
+int VehicleSoftSync_RunHostTickForTest(unsigned long long tick,
+                                       VehicleSoftSyncPacketSinkFn sinkFn,
+                                       void* sinkCtx)
+{
+    return RunHostSoftSyncTickCore(tick, sinkFn, sinkCtx);
 }
 
 struct ParsedSoftSyncPacket {

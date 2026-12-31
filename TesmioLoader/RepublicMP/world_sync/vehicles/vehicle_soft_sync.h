@@ -53,6 +53,10 @@ bool VehicleSoftSync_ConsumeImmediateRequestedForTest();
 
 // Host, main thread after a simulation tick completes.
 void VehicleSoftSync_HostTick(unsigned long long tick);
+typedef void (*VehicleSoftSyncPacketSinkFn)(const void* data, size_t size, void* ctx);
+int VehicleSoftSync_RunHostTickForTest(unsigned long long tick,
+                                       VehicleSoftSyncPacketSinkFn sinkFn,
+                                       void* sinkCtx);
 
 // Host, main thread inside Commands_Boundary right before sending/applying a soft-sync batch.
 void VehicleSoftSync_RefreshCommandTreasury(void* data, size_t size);

@@ -6714,6 +6714,784 @@ static bool SubTest_V1842_HelicopterInFlightNoDragAndLandedCoStopsReconcile()
     return true;
 }
 
+struct R3MockResEntry {
+    const char* res;
+    float amt;
+    float pad;
+};
+
+struct R3WireInspection {
+    std::vector<unsigned> vehIds;
+    std::vector<int> bldIds;
+};
+
+static bool ParseR3SoftSyncWireIds(const BYTE* pkt, size_t pktSz, R3WireInspection* out)
+{
+    if (!pkt || !out || pktSz < sizeof(unsigned)) return false;
+    out->vehIds.clear();
+    out->bldIds.clear();
+    constexpr size_t kVehEntryBytes = 156u;
+    constexpr size_t kTreasuryBytes = 56u;
+    constexpr size_t kBldEntryBytes = 1584u;
+    constexpr unsigned kTrsyMagic = 0x54525359u;
+    constexpr unsigned kBstgMagic = 0x42535447u;
+
+    unsigned vehCount = 0u;
+    memcpy(&vehCount, pkt, sizeof(vehCount));
+    size_t off = sizeof(unsigned) + static_cast<size_t>(vehCount) * kVehEntryBytes;
+    if (vehCount > 20u || off > pktSz) return false;
+    for (unsigned i = 0u; i < vehCount; ++i) {
+        unsigned vid = 0u;
+        memcpy(&vid, pkt + sizeof(unsigned) + static_cast<size_t>(i) * kVehEntryBytes + 4u, sizeof(vid));
+        out->vehIds.push_back(vid);
+    }
+    if (off + kTreasuryBytes <= pktSz) {
+        unsigned m = 0u;
+        memcpy(&m, pkt + off, sizeof(m));
+        if (m == kTrsyMagic) off += kTreasuryBytes;
+    }
+    if (off + 8u <= pktSz) {
+        unsigned m = 0u;
+        unsigned bldCount = 0u;
+        memcpy(&m, pkt + off, sizeof(m));
+        memcpy(&bldCount, pkt + off + 4u, sizeof(bldCount));
+        if (m == kBstgMagic) {
+            if (bldCount == 0u || bldCount > 16u || off + 8u + static_cast<size_t>(bldCount) * kBldEntryBytes > pktSz) {
+                return false;
+            }
+            for (unsigned i = 0u; i < bldCount; ++i) {
+                int bid = -1;
+                memcpy(&bid, pkt + off + 8u + static_cast<size_t>(i) * kBldEntryBytes + 4u, sizeof(bid));
+                out->bldIds.push_back(bid);
+            }
+        }
+    }
+    return true;
+}
+
+static bool VecContainsUint(const std::vector<unsigned>& vec, unsigned target)
+{
+    return std::find(vec.begin(), vec.end(), target) != vec.end();
+}
+
+static bool VecContainsInt(const std::vector<int>& vec, int target)
+{
+    return std::find(vec.begin(), vec.end(), target) != vec.end();
+}
+
+static void AppendCapturedSoftSyncPacket(const void* data, size_t size, void* ctx)
+{
+    auto* out = static_cast<std::vector<std::vector<BYTE>>*>(ctx);
+    const auto* bytes = static_cast<const BYTE*>(data);
+    out->emplace_back(bytes, bytes + size);
+}
+
+struct R3City330Side {
+    static constexpr size_t kNumBlds = 330u;
+    static constexpr size_t kNumVehs = 22u;
+    // Docked / parked conservation pairs (all far beyond building index 16!):
+    // veh 16: bay-docked waiting (+0x528 = bld[310], +0xD58 = 1)
+    // veh 17: bay-docked arrived (+0x528 = bld[325], +0xD59 = 1)
+    // veh 18: active parked loading (+0x4F0 = bld[210], workerSim = 1)
+    // veh 19: active parked loading (+0x4F0 = bld[260], workerSim = 1)
+    // veh 20: stationary idle parked (+0x4F0 = bld[280], workerSim = 0, Pass-2)
+    // veh 21: stationary idle parked (+0x4F0 = bld[295], workerSim = 0, Pass-2)
+    static constexpr size_t kPairVehIdx[6] = { 16u, 17u, 18u, 19u, 20u, 21u };
+    static constexpr size_t kPairBldIdx[6] = { 310u, 325u, 210u, 260u, 280u, 295u };
+
+    std::vector<BYTE> roadVehType;
+    std::vector<BYTE> bldsPool;
+    std::vector<BYTE> bldSlotsPool;
+    std::vector<R3MockResEntry> bldEntries;
+    std::vector<BYTE*> bldPtrs;
+    std::vector<BYTE> vehPool;
+    std::vector<R3MockResEntry> vehEntries;
+    std::vector<BYTE*> vehPtrs;
+
+    void Init(const char* resGravel)
+    {
+        roadVehType.assign(0x400u, 0u);
+        *reinterpret_cast<int32_t*>(roadVehType.data() + VEH_TYPE_CATEGORY_OFFSET) = 1; // ROAD
+
+        bldsPool.assign(kNumBlds * BUILDING_STRUCT_BYTES, 0u);
+        bldSlotsPool.assign(kNumBlds * BLD_STORAGE_SLOT_SIZE, 0u);
+        bldEntries.resize(kNumBlds);
+        bldPtrs.resize(kNumBlds, nullptr);
+
+        for (size_t i = 0u; i < kNumBlds; ++i) {
+            BYTE* b = bldsPool.data() + i * BUILDING_STRUCT_BYTES;
+            BYTE* sl = bldSlotsPool.data() + i * BLD_STORAGE_SLOT_SIZE;
+            const float px = 100.0f + static_cast<float>(i % 33u) * 25.0f;
+            const float pz = 100.0f + static_cast<float>(i / 33u) * 25.0f;
+            InitMockSoftSyncBuildingIdentity(b, static_cast<int>(1000u + i), 5, px, pz);
+            *reinterpret_cast<float*>(b + BLD_PROGRESS_OFFSET) = 1.0f;
+            *reinterpret_cast<float*>(b + BLD_PRODUCED_OFFSET) = 2.0f;
+            bldEntries[i] = { resGravel, 25.0f + static_cast<float>(i % 8u), 0.0f };
+            *reinterpret_cast<BYTE**>(sl + 0x00u) = reinterpret_cast<BYTE*>(&bldEntries[i]);
+            *reinterpret_cast<BYTE**>(sl + 0x08u) = reinterpret_cast<BYTE*>(&bldEntries[i] + 1);
+            *reinterpret_cast<BYTE**>(sl + 0x10u) = reinterpret_cast<BYTE*>(&bldEntries[i] + 1);
+            *reinterpret_cast<BYTE**>(b + BLD_STORAGE_OFFSET) = sl;
+            *reinterpret_cast<BYTE**>(b + BLD_STORAGE_OFFSET + 8u) = sl + BLD_STORAGE_SLOT_SIZE;
+            bldPtrs[i] = b;
+        }
+
+        vehPool.assign(kNumVehs * VEHICLE_STRUCT_BYTES, 0u);
+        vehEntries.resize(kNumVehs);
+        vehPtrs.resize(kNumVehs, nullptr);
+        for (size_t i = 0u; i < kNumVehs; ++i) {
+            BYTE* v = vehPool.data() + i * VEHICLE_STRUCT_BYTES;
+            *reinterpret_cast<unsigned*>(v + VEH_ID_OFFSET) = static_cast<unsigned>(3000u + i);
+            *reinterpret_cast<BYTE**>(v + VEH_TYPE_PTR_OFFSET) = roadVehType.data();
+            *reinterpret_cast<int32_t*>(v + VEH_ORBIT_INDEX_OFFSET) = -1;
+            *reinterpret_cast<int32_t*>(v + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+            *reinterpret_cast<float*>(v + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+            *reinterpret_cast<float*>(v + VEH_FUEL_OFFSET) = 40.0f;
+            *reinterpret_cast<float*>(v + VEH_SPEED_OFFSET) = (i < 16u) ? 18.0f : 0.0f;
+            InitVssMockVehicleNodes(v, 200.0f + static_cast<float>(i) * 10.0f, 10.0f, 200.0f);
+            vehEntries[i] = { resGravel, 5.0f, 0.0f };
+            *reinterpret_cast<BYTE**>(v + VEH_CARGO_OFFSET) = reinterpret_cast<BYTE*>(&vehEntries[i]);
+            *reinterpret_cast<BYTE**>(v + VEH_CARGO_OFFSET + 8u) = reinterpret_cast<BYTE*>(&vehEntries[i] + 1);
+            *reinterpret_cast<BYTE**>(v + VEH_CARGO_OFFSET + 16u) = reinterpret_cast<BYTE*>(&vehEntries[i] + 1);
+            vehPtrs[i] = v;
+        }
+
+        // Approaching road trucks (not bay-docked: +0x528 != nullptr, +0xD58 == 0, +0xD59 == 0)
+        *reinterpret_cast<BYTE**>(vehPtrs[0] + VEH_BAY_TARGET_BLD_OFFSET) = bldPtrs[50];
+        *reinterpret_cast<BYTE**>(vehPtrs[1] + VEH_BAY_TARGET_BLD_OFFSET) = bldPtrs[51];
+
+        // Actively bay-docked road trucks (+0xD58 waiting / +0xD59 arrived)
+        *reinterpret_cast<BYTE**>(vehPtrs[16] + VEH_BAY_TARGET_BLD_OFFSET) = bldPtrs[310];
+        vehPtrs[16][VEH_BAY_WAITING_FLAG_OFFSET] = 1u;
+        *reinterpret_cast<BYTE**>(vehPtrs[17] + VEH_BAY_TARGET_BLD_OFFSET) = bldPtrs[325];
+        vehPtrs[17][VEH_BAY_ARRIVED_FLAG_OFFSET] = 1u;
+
+        // Active loading parked trucks (workerSim = 1 -> included in Pass 1 periodic & immediate)
+        for (size_t k = 2u; k < 4u; ++k) {
+            BYTE* v = vehPtrs[kPairVehIdx[k]];
+            BYTE* b = bldPtrs[kPairBldIdx[k]];
+            *reinterpret_cast<BYTE**>(v + VEH_CUR_BLD_OFFSET) = b;
+            v[VEH_WORKER_SIM_FLAG_OFFSET] = 1u;
+            InitVssMockVehicleNodes(v, *reinterpret_cast<const float*>(b + OBJ_POS_OFFSET),
+                                    10.0f, *reinterpret_cast<const float*>(b + OBJ_POS_OFFSET + 8u));
+        }
+        // Stationary idle parked trucks (workerSim = 0 -> included via Pass-2 reserve in immediate sweeps)
+        for (size_t k = 4u; k < 6u; ++k) {
+            BYTE* v = vehPtrs[kPairVehIdx[k]];
+            BYTE* b = bldPtrs[kPairBldIdx[k]];
+            *reinterpret_cast<BYTE**>(v + VEH_CUR_BLD_OFFSET) = b;
+            v[VEH_WORKER_SIM_FLAG_OFFSET] = 0u;
+            InitVssMockVehicleNodes(v, *reinterpret_cast<const float*>(b + OBJ_POS_OFFSET),
+                                    10.0f, *reinterpret_cast<const float*>(b + OBJ_POS_OFFSET + 8u));
+        }
+    }
+
+    void Mount(BYTE* world)
+    {
+        WriteMockVectorHeader(world + WORLD_BUILDINGS_OFFSET, bldPtrs);
+        *reinterpret_cast<BYTE***>(world + WORLD_CONSTRUCTIONS_OFFSET) = nullptr;
+        *reinterpret_cast<BYTE***>(world + WORLD_CONSTRUCTIONS_OFFSET + 8u) = nullptr;
+        WriteMockVectorHeader(world + WORLD_VEHICLES_OFFSET, vehPtrs);
+    }
+
+    float PairSum(size_t pairIdx) const
+    {
+        return bldEntries[kPairBldIdx[pairIdx]].amt + vehEntries[kPairVehIdx[pairIdx]].amt;
+    }
+
+    void InjectConservationDelta(size_t pairIdx, float deltaCargo)
+    {
+        bldEntries[kPairBldIdx[pairIdx]].amt -= deltaCargo;
+        vehEntries[kPairVehIdx[pairIdx]].amt += deltaCargo;
+    }
+};
+
+static bool VerifyR3City330PeriodicAndImmediateCoPackAndFullDrain(BYTE* world,
+                                                                  R3City330Side& host,
+                                                                  R3City330Side& client)
+{
+    VehicleSoftSync_Reset();
+    const unsigned long long savedStep = Determinism_StepCount();
+
+    // 1. Periodic batch (!immediate at tick 139 == ComputePeriodicIntervalTicks(330)):
+    //    Prove CoPackParkedVehicleBuildingsRaw reserves up to 4 slots BEFORE CaptureSoftSyncBuildings,
+    //    co-packing bld[310], bld[325], bld[210], bld[260] in the SAME packet as veh[18..21],
+    //    while skipping approaching veh[0..1] (+0x528 = bld[50..51] with +0xD58/+0xD59 == 0).
+    host.Mount(world);
+    std::vector<std::vector<BYTE>> periodicPkts;
+    Determinism_SetStepCountForTest(139ULL);
+    TEST_CHECK(VehicleSoftSync_RunHostTickForTest(139ULL, &AppendCapturedSoftSyncPacket, &periodicPkts) == 1);
+    TEST_CHECK(periodicPkts.size() == 1u);
+
+    R3WireInspection pWire = {};
+    TEST_CHECK(ParseR3SoftSyncWireIds(periodicPkts[0].data(), periodicPkts[0].size(), &pWire));
+    TEST_CHECK(pWire.bldIds.size() == 16u);
+    for (size_t k = 0u; k < 4u; ++k) {
+        const unsigned expectedVid = static_cast<unsigned>(3000u + R3City330Side::kPairVehIdx[k]);
+        const int expectedBid = static_cast<int>(1000u + R3City330Side::kPairBldIdx[k]);
+        TEST_CHECK(VecContainsUint(pWire.vehIds, expectedVid));
+        TEST_CHECK(VecContainsInt(pWire.bldIds, expectedBid));
+    }
+    TEST_CHECK(!VecContainsInt(pWire.bldIds, 1050) && !VecContainsInt(pWire.bldIds, 1051));
+
+    // Prove atomic bldSyncedAtomically == true on periodic sub-threshold (<2.0t) & multi-ton (>=2.0t) pairs:
+    client.InjectConservationDelta(0u, +1.25f); // bay-docked veh 18 / bld 310
+    client.InjectConservationDelta(2u, +0.45f); // parked veh 20 / bld 210 (sub-threshold < 2.0t)
+    client.InjectConservationDelta(3u, -3.20f); // parked veh 21 / bld 260 (multi-ton >= 2.0t)
+
+    client.Mount(world);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(periodicPkts[0].data(), periodicPkts[0].size()));
+    for (size_t k = 0u; k < 4u; ++k) {
+        TEST_CHECK_NEAR(client.PairSum(k), host.PairSum(k), 1e-4f);
+    }
+    // Pair 0 (bay-docked) & Pair 3 (multi-ton) healed immediately in packet 1; Pair 2 (<2.0t) deferred atomically.
+    TEST_CHECK_NEAR(client.vehEntries[16].amt, host.vehEntries[16].amt, 1e-4f);
+    TEST_CHECK_NEAR(client.vehEntries[19].amt, host.vehEntries[19].amt, 1e-4f);
+    TEST_CHECK_NEAR(client.vehEntries[18].amt, host.vehEntries[18].amt + 0.45f, 1e-4f);
+
+    // Next periodic batch at tick 278 (+139 > 90-tick kDockedMismatchForceTicks): heals Pair 2 atomically
+    // ONLY because bldSyncedAtomically == true (bld[210] co-packed in the same periodic packet!).
+    host.Mount(world);
+    periodicPkts.clear();
+    Determinism_SetStepCountForTest(278ULL);
+    TEST_CHECK(VehicleSoftSync_RunHostTickForTest(278ULL, &AppendCapturedSoftSyncPacket, &periodicPkts) == 1);
+    client.Mount(world);
+    TEST_CHECK(VehicleSoftSync_ApplyCommand(periodicPkts[0].data(), periodicPkts[0].size()));
+    TEST_CHECK_NEAR(client.PairSum(2u), host.PairSum(2u), 1e-4f);
+    TEST_CHECK_NEAR(client.vehEntries[18].amt, host.vehEntries[18].amt, 1e-4f);
+    TEST_CHECK_NEAR(client.bldEntries[210].amt, host.bldEntries[210].amt, 1e-4f);
+    TEST_CHECK(VehicleSoftSync_GetDockedMismatchStreakTicksForTest(3018u) == 0ULL);
+
+    // 2. Full immediate sweep (g_hostSweep.active): prove co-packing ALSO runs during immediate sweeps
+    //    AND SubmitHostTickSoftSyncBatches tops up g_immediateSweepLeft so 100% of 330 buildings drain!
+    VehicleSoftSync_Reset();
+    for (size_t i = 0u; i < R3City330Side::kNumBlds; ++i) {
+        client.bldEntries[i].amt = host.bldEntries[i].amt + 0.05f;
+    }
+    const float immDeltas[6] = { +0.60f, -1.40f, +0.35f, -2.85f, +0.55f, -3.10f };
+    for (size_t k = 0u; k < 6u; ++k) {
+        client.bldEntries[R3City330Side::kPairBldIdx[k]].amt = host.bldEntries[R3City330Side::kPairBldIdx[k]].amt;
+        client.vehEntries[R3City330Side::kPairVehIdx[k]].amt = host.vehEntries[R3City330Side::kPairVehIdx[k]].amt;
+        client.InjectConservationDelta(k, immDeltas[k]);
+    }
+
+    VehicleSoftSync_RequestImmediateSweep();
+    std::vector<bool> seenBlds(R3City330Side::kNumBlds, false);
+    size_t uniquePackedBlds = 0u;
+    size_t coPackedPairHits = 0u;
+    for (unsigned long long t = 300ULL; t < 340ULL; ++t) {
+        Determinism_SetStepCountForTest(t);
+        host.Mount(world);
+        std::vector<std::vector<BYTE>> tickPkts;
+        (void)VehicleSoftSync_RunHostTickForTest(t, &AppendCapturedSoftSyncPacket, &tickPkts);
+        for (auto& pkt : tickPkts) {
+            host.Mount(world);
+            VehicleSoftSync_RefreshCommandTreasury(pkt.data(), pkt.size());
+            R3WireInspection wInfo = {};
+            TEST_CHECK(ParseR3SoftSyncWireIds(pkt.data(), pkt.size(), &wInfo));
+            for (int bid : wInfo.bldIds) {
+                if (bid >= 1000 && bid < 1000 + static_cast<int>(R3City330Side::kNumBlds)) {
+                    const size_t idx = static_cast<size_t>(bid - 1000);
+                    if (!seenBlds[idx]) {
+                        seenBlds[idx] = true;
+                        ++uniquePackedBlds;
+                    }
+                }
+            }
+            // Note: up to kCoPackedParkedBldReserveMax (4) parked/docked trucks per packet get co-packed.
+            unsigned pairVehsInPkt = 0u;
+            for (size_t k = 0u; k < 6u; ++k) {
+                const unsigned vid = static_cast<unsigned>(3000u + R3City330Side::kPairVehIdx[k]);
+                const int bid = static_cast<int>(1000u + R3City330Side::kPairBldIdx[k]);
+                if (VecContainsUint(wInfo.vehIds, vid)) {
+                    ++pairVehsInPkt;
+                    if (pairVehsInPkt <= 4u) {
+                        TEST_CHECK(VecContainsInt(wInfo.bldIds, bid));
+                        ++coPackedPairHits;
+                    }
+                }
+            }
+            client.Mount(world);
+            TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+        }
+        VehicleSoftSyncDiagStats st = {};
+        VehicleSoftSync_GetDiagStats(&st);
+        if (st.sweepsCompleted >= 1ULL) break;
+    }
+
+    Determinism_SetStepCountForTest(savedStep);
+    TEST_CHECK(uniquePackedBlds == R3City330Side::kNumBlds);
+    TEST_CHECK(coPackedPairHits >= 4u);
+    for (size_t i = 0u; i < R3City330Side::kNumBlds; ++i) {
+        TEST_CHECK_NEAR(client.bldEntries[i].amt, host.bldEntries[i].amt, 1e-4f);
+    }
+    for (size_t k = 0u; k < 6u; ++k) {
+        TEST_CHECK_NEAR(client.PairSum(k), host.PairSum(k), 1e-4f);
+        TEST_CHECK_NEAR(client.vehEntries[R3City330Side::kPairVehIdx[k]].amt,
+                        host.vehEntries[R3City330Side::kPairVehIdx[k]].amt, 1e-4f);
+    }
+    return true;
+}
+
+static bool SubTest_V1842R3_City330AtomicConservationAndMultiCycleDrift1200Ticks()
+{
+    struct ScopedUploadGuard {
+        bool prev;
+        ScopedUploadGuard() : prev(TwoStates_GetUploadCrashReports()) { TwoStates_SetUploadCrashReports(false); }
+        ~ScopedUploadGuard()
+        {
+            TwoStates_SetUploadCrashReports(prev);
+            LockstepNet_ResetCompareForTest();
+            VehicleSoftSync_Reset();
+        }
+    } noUpload;
+
+    ResetMockWorldMemory();
+    StateHash_Bind(&g_mockHost);
+    LockstepNet_Bind(&g_mockHost);
+    VehicleSoftSync_Bind(&g_mockHost);
+    LockstepNet_Close();
+    LockstepNet_ResetCompareForTest();
+    VehicleSoftSync_Reset();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    std::vector<BYTE> resTable(WORLD_RESOURCE_STRIDE, 0u);
+    char* resGravel = reinterpret_cast<char*>(resTable.data());
+    strcpy_s(resGravel, 32, "gravel");
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET) = resTable.data();
+    *reinterpret_cast<BYTE**>(world + WORLD_RESOURCES_OFFSET + 8u) = resTable.data() + resTable.size();
+
+    R3City330Side host, client;
+    host.Init(resGravel);
+    client.Init(resGravel);
+
+    if (!VerifyR3City330PeriodicAndImmediateCoPackAndFullDrain(world, host, client)) {
+        ResetMockWorldMemory();
+        return false;
+    }
+
+    // 3. 1200-Tick / 20-StateHash-Check Multi-Cycle Continuous Drift & Conservation-Pair Simulation:
+    VehicleSoftSync_Reset();
+    LockstepNet_ResetCompareForTest();
+    const unsigned long long savedStep = Determinism_StepCount();
+    int stateHashChecks = 0;
+    size_t driftCursor = 0u;
+
+    for (unsigned long long tick = 1ULL; tick <= 1200ULL; ++tick) {
+        Determinism_SetStepCountForTest(tick);
+
+        // Inject continuous 0.01t building drift & sub-threshold / multi-ton conservation-pair drifts
+        // across 11 multi-sweep cycles (tick = 15, 125, ..., 1115), leaving windows to verify full parity.
+        if (tick <= 1120ULL && (tick % 110ULL) == 15ULL &&
+            !VehicleSoftSync_IsUrgentSweepPendingOrActiveForTest()) {
+            for (size_t s = 0u; s < 10u; ++s) {
+                const size_t bi = (driftCursor + s * 19u) % 200u; // non-docked background city buildings 0..199
+                client.bldEntries[bi].amt += 0.01f;
+            }
+            driftCursor = (driftCursor + 17u) % 200u;
+            const size_t cycleIdx = static_cast<size_t>(tick / 110ULL);
+            const size_t pSub = cycleIdx % 4u;
+            const size_t pMulti = (cycleIdx + 2u) % 4u;
+            client.InjectConservationDelta(pSub, +0.42f);
+            client.InjectConservationDelta(pMulti, -2.65f);
+        }
+
+        host.Mount(world);
+        std::vector<std::vector<BYTE>> tickPkts;
+        (void)VehicleSoftSync_RunHostTickForTest(tick, &AppendCapturedSoftSyncPacket, &tickPkts);
+        for (auto& pkt : tickPkts) {
+            host.Mount(world);
+            VehicleSoftSync_RefreshCommandTreasury(pkt.data(), pkt.size());
+            client.Mount(world);
+            TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+            for (size_t k = 0u; k < 4u; ++k) {
+                TEST_CHECK_NEAR(client.PairSum(k), host.PairSum(k), 1e-3f);
+            }
+        }
+
+        if ((tick % LOCKSTEP_HASH_TICKS) == 0ULL) {
+            ++stateHashChecks;
+            StateSummary hostSum = {}, cliSum = {};
+            host.Mount(world);
+            TEST_CHECK(StateHash_Compute(&hostSum));
+            client.Mount(world);
+            TEST_CHECK(StateHash_Compute(&cliSum));
+            LockstepNet_CompareSummariesForTest(tick, hostSum, cliSum);
+            TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+        }
+    }
+
+    VehicleSoftSyncDiagStats finalStats = {};
+    VehicleSoftSync_GetDiagStats(&finalStats);
+    Determinism_SetStepCountForTest(savedStep);
+    TEST_CHECK(stateHashChecks == 20);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+    TEST_CHECK(LockstepNet_LastMatchedTick() == 1200ULL);
+    TEST_CHECK(finalStats.sweepsCompleted >= 3ULL);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
+static bool SubTest_V1842R3_HeliCo90SecBorderFlight45ChecksAndLandingReconcile()
+{
+    struct ScopedUploadGuard {
+        bool prev;
+        ScopedUploadGuard() : prev(TwoStates_GetUploadCrashReports()) { TwoStates_SetUploadCrashReports(false); }
+        ~ScopedUploadGuard()
+        {
+            TwoStates_SetUploadCrashReports(prev);
+            LockstepNet_ResetCompareForTest();
+            VehicleSoftSync_Reset();
+        }
+    } noUpload;
+
+    ResetMockWorldMemory();
+    StateHash_Bind(&g_mockHost);
+    LockstepNet_Bind(&g_mockHost);
+    VehicleSoftSync_Bind(&g_mockHost);
+    HeldFrame_Reset();
+    LockstepNet_Close();
+    LockstepNet_ResetCompareForTest();
+    VehicleSoftSync_Reset();
+
+    BYTE* world = g_mockExeBuffer + WORLD_RVA;
+    static constexpr int32_t kVehCatHelicopter = 10;
+
+    struct HeliSide {
+        std::vector<BYTE> heliType;
+        std::vector<BYTE> homeCo;
+        std::vector<BYTE> borderSite;
+        std::vector<BYTE*> bldVec;
+        std::vector<BYTE> heli;
+        std::vector<BYTE> stopRecs;
+        BYTE* stopPtrs[3] = {};
+        std::vector<BYTE*> vehVec;
+
+        void Init(int stopCount, int schedIdx, int32_t flightState, float x, float y, float z)
+        {
+            heliType.assign(WORLD_VEHICLE_TYPE_STRIDE, 0u);
+            *reinterpret_cast<int32_t*>(heliType.data() + VEH_TYPE_CATEGORY_OFFSET) = kVehCatHelicopter;
+
+            homeCo.assign(BUILDING_STRUCT_BYTES, 0u);
+            borderSite.assign(BUILDING_STRUCT_BYTES, 0u);
+            InitMockSoftSyncBuildingIdentity(homeCo.data(), 82, 15, 420.0f, 520.0f);
+            *reinterpret_cast<float*>(homeCo.data() + BLD_PROGRESS_OFFSET) = 1.0f;
+            *reinterpret_cast<float*>(homeCo.data() + BLD_PRODUCED_OFFSET) = 1.0f;
+            InitMockSoftSyncBuildingIdentity(borderSite.data(), 1486, 11, 2420.0f, 2520.0f);
+            *reinterpret_cast<float*>(borderSite.data() + BLD_PROGRESS_OFFSET) = 0.50f;
+            bldVec = { homeCo.data(), borderSite.data() };
+
+            heli.assign(VEHICLE_STRUCT_BYTES, 0u);
+            stopRecs.assign(3u * VEH_STOP_RECORD_STRIDE, 0u);
+            stopPtrs[0] = homeCo.data();
+            stopPtrs[1] = borderSite.data();
+            stopPtrs[2] = homeCo.data();
+
+            *reinterpret_cast<unsigned*>(heli.data() + VEH_ID_OFFSET) = 808u;
+            *reinterpret_cast<BYTE**>(heli.data() + VEH_TYPE_PTR_OFFSET) = heliType.data();
+            *reinterpret_cast<BYTE**>(heli.data() + VEH_HOME_OFFSET) = homeCo.data();
+            *reinterpret_cast<int32_t*>(heli.data() + VEH_ORBIT_INDEX_OFFSET) = -1;
+            *reinterpret_cast<int32_t*>(heli.data() + VEH_TARGET_ORBIT_INDEX_OFFSET) = -1;
+            *reinterpret_cast<float*>(heli.data() + VEH_ROCKET_PROGRESS_OFFSET) = 1.0f;
+            *reinterpret_cast<int32_t*>(heli.data() + VEH_HELI_FLIGHT_STATE_OFF) = flightState;
+            *reinterpret_cast<int*>(heli.data() + VEH_SCHED_IDX_OFFSET) = schedIdx;
+            *reinterpret_cast<float*>(heli.data() + VEH_FUEL_OFFSET) = 45.0f;
+            *reinterpret_cast<float*>(heli.data() + VEH_SPEED_OFFSET) = 55.0f;
+            SetStopCount(stopCount);
+            InitVssMockVehicleNodes(heli.data(), x, y, z);
+            vehVec = { heli.data() };
+        }
+
+        void SetStopCount(int n)
+        {
+            *reinterpret_cast<BYTE**>(heli.data() + VEH_STOPS_LIST_OFFSET) = stopRecs.data();
+            *reinterpret_cast<BYTE**>(heli.data() + VEH_STOPS_LIST_OFFSET + 8u) =
+                stopRecs.data() + static_cast<size_t>(n) * VEH_STOP_RECORD_STRIDE;
+            *reinterpret_cast<BYTE***>(heli.data() + VEH_STOP_BLD_PTR_VEC_OFF) = stopPtrs;
+            *reinterpret_cast<BYTE***>(heli.data() + VEH_STOP_BLD_PTR_VEC_OFF + 8u) = stopPtrs + n;
+        }
+
+        int StopCount() const
+        {
+            const BYTE* b = *reinterpret_cast<const BYTE* const*>(heli.data() + VEH_STOPS_LIST_OFFSET);
+            const BYTE* e = *reinterpret_cast<const BYTE* const*>(heli.data() + VEH_STOPS_LIST_OFFSET + 8u);
+            return static_cast<int>((e - b) / VEH_STOP_RECORD_STRIDE);
+        }
+
+        void Mount(BYTE* w)
+        {
+            WriteMockVectorHeader(w + WORLD_BUILDINGS_OFFSET, bldVec);
+            *reinterpret_cast<BYTE***>(w + WORLD_CONSTRUCTIONS_OFFSET) = nullptr;
+            *reinterpret_cast<BYTE***>(w + WORLD_CONSTRUCTIONS_OFFSET + 8u) = nullptr;
+            WriteMockVectorHeader(w + WORLD_VEHICLES_OFFSET, vehVec);
+        }
+    };
+
+    HeliSide host, client;
+    host.Init(/*stopCount=*/3, /*schedIdx=*/1, /*flightState=*/3, 450.0f, 140.0f, 550.0f);
+    client.Init(/*stopCount=*/1, /*schedIdx=*/0, /*flightState=*/2, 418.0f, 120.0f, 526.0f);
+
+    const unsigned long long savedStep = Determinism_StepCount();
+    int flightChecks = 0;
+    size_t packetsAppliedMidAir = 0u;
+
+    // Phase 1: 2700 ticks / 45 consecutive 60-tick StateHash checks (90s = 3x 15/15) airborne flight
+    for (unsigned long long tick = 1ULL; tick <= 2700ULL; ++tick) {
+        Determinism_SetStepCountForTest(tick);
+        const float hx = 450.0f + static_cast<float>(tick) * 0.65f;
+        const float hz = 550.0f + static_cast<float>(tick) * 0.65f;
+        const float cx = hx - 32.0f;
+        const float cz = hz - 24.0f;
+        InitVssMockVehicleNodes(host.heli.data(), hx, 140.0f, hz);
+        InitVssMockVehicleNodes(client.heli.data(), cx, 120.0f, cz);
+
+        host.Mount(world);
+        std::vector<std::vector<BYTE>> tickPkts;
+        (void)VehicleSoftSync_RunHostTickForTest(tick, &AppendCapturedSoftSyncPacket, &tickPkts);
+        for (auto& pkt : tickPkts) {
+            client.Mount(world);
+            TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+            ++packetsAppliedMidAir;
+            // Verify 0 mid-air position drag and 0 docked streak on every applied SoftSync batch
+            TEST_CHECK_NEAR(*reinterpret_cast<const float*>(client.heli.data() + VEH_POS_OFFSET + 0u), cx, 1e-4f);
+            TEST_CHECK_NEAR(*reinterpret_cast<const float*>(client.heli.data() + VEH_POS_OFFSET + 4u), 120.0f, 1e-4f);
+            TEST_CHECK_NEAR(*reinterpret_cast<const float*>(client.heli.data() + VEH_POS_OFFSET + 8u), cz, 1e-4f);
+            TEST_CHECK(VehicleSoftSync_GetDockedMismatchStreakTicksForTest(808u) == 0ULL);
+            TEST_CHECK(VehicleSoftSync_GetCoIdleHomeStreakForTest(808u) == 0u);
+            TEST_CHECK(client.StopCount() == 1);
+            TEST_CHECK(*reinterpret_cast<const int*>(client.heli.data() + VEH_SCHED_IDX_OFFSET) == 0);
+        }
+
+        if ((tick % LOCKSTEP_HASH_TICKS) == 0ULL) {
+            ++flightChecks;
+            StateSummary hostSum = {}, cliSum = {};
+            host.Mount(world);
+            TEST_CHECK(StateHash_Compute(&hostSum));
+            client.Mount(world);
+            TEST_CHECK(StateHash_Compute(&cliSum));
+            LockstepNet_CompareSummariesForTest(tick, hostSum, cliSum);
+            TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+        }
+    }
+
+    VehicleSoftSyncDiagStats airStats = {};
+    VehicleSoftSync_GetDiagStats(&airStats);
+    TEST_CHECK(flightChecks == 45);
+    TEST_CHECK(packetsAppliedMidAir >= 15u);
+    TEST_CHECK(airStats.posSnapped == 0ULL && airStats.posBlended == 0ULL && airStats.activePathCatchups == 0ULL);
+    TEST_CHECK(VehicleSoftSync_GetDockedMismatchStreakTicksForTest(808u) == 0ULL);
+
+    // Phase 2: Landing at home CO (+0x1A9C == 0, Host stops=0, sched=-1 vs Client stops=1, sched=0):
+    //          Verify stops -> 0 and sched -> -1 reconciliation within 2 sweeps of landing!
+    *reinterpret_cast<int32_t*>(host.heli.data() + VEH_HELI_FLIGHT_STATE_OFF) = 0;
+    *reinterpret_cast<BYTE**>(host.heli.data() + VEH_CUR_BLD_OFFSET) = host.homeCo.data();
+    host.SetStopCount(0);
+    *reinterpret_cast<int*>(host.heli.data() + VEH_SCHED_IDX_OFFSET) = -1;
+    *reinterpret_cast<float*>(host.heli.data() + VEH_SPEED_OFFSET) = 0.0f;
+    InitVssMockVehicleNodes(host.heli.data(), 420.0f, 10.0f, 520.0f);
+
+    *reinterpret_cast<int32_t*>(client.heli.data() + VEH_HELI_FLIGHT_STATE_OFF) = 0;
+    *reinterpret_cast<BYTE**>(client.heli.data() + VEH_CUR_BLD_OFFSET) = client.homeCo.data();
+    client.SetStopCount(1);
+    *reinterpret_cast<int*>(client.heli.data() + VEH_SCHED_IDX_OFFSET) = 0;
+    *reinterpret_cast<float*>(client.heli.data() + VEH_SPEED_OFFSET) = 0.0f;
+    InitVssMockVehicleNodes(client.heli.data(), 416.0f, 10.0f, 517.0f);
+
+    int landedSweeps = 0;
+    for (int sw = 0; sw < 2; ++sw) {
+        VehicleSoftSync_RequestImmediateSweep();
+        const unsigned long long baseTick = 2701ULL + static_cast<unsigned long long>(sw) * 20ULL;
+        const unsigned long long prevCompleted = [&]() {
+            VehicleSoftSyncDiagStats s = {};
+            VehicleSoftSync_GetDiagStats(&s);
+            return s.sweepsCompleted;
+        }();
+        for (unsigned long long dt = 0ULL; dt < 16ULL; ++dt) {
+            const unsigned long long t = baseTick + dt;
+            Determinism_SetStepCountForTest(t);
+            host.Mount(world);
+            std::vector<std::vector<BYTE>> pkts;
+            (void)VehicleSoftSync_RunHostTickForTest(t, &AppendCapturedSoftSyncPacket, &pkts);
+            for (auto& pkt : pkts) {
+                client.Mount(world);
+                TEST_CHECK(VehicleSoftSync_ApplyCommand(pkt.data(), pkt.size()));
+            }
+            VehicleSoftSyncDiagStats cur = {};
+            VehicleSoftSync_GetDiagStats(&cur);
+            if (cur.sweepsCompleted > prevCompleted) {
+                ++landedSweeps;
+                break;
+            }
+        }
+        if (client.StopCount() == 0) break;
+    }
+
+    TEST_CHECK(landedSweeps >= 1 && landedSweeps <= 2);
+    TEST_CHECK(client.StopCount() == 0);
+    TEST_CHECK(*reinterpret_cast<const int*>(client.heli.data() + VEH_SCHED_IDX_OFFSET) == -1);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(client.heli.data() + VEH_POS_OFFSET + 0u), 420.0f, 1e-3f);
+    TEST_CHECK_NEAR(*reinterpret_cast<const float*>(client.heli.data() + VEH_POS_OFFSET + 8u), 520.0f, 1e-3f);
+
+    StateSummary hostFinal = {}, cliFinal = {};
+    host.Mount(world);
+    TEST_CHECK(StateHash_Compute(&hostFinal));
+    client.Mount(world);
+    TEST_CHECK(StateHash_Compute(&cliFinal));
+    LockstepNet_CompareSummariesForTest(2760ULL, hostFinal, cliFinal);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+    TEST_CHECK(LockstepNet_LastMatchedTick() == 2760ULL);
+
+    Determinism_SetStepCountForTest(savedStep);
+    HeldFrame_Reset();
+    ResetMockWorldMemory();
+    return true;
+}
+
+static void ApplyR3SoftCategoryBitToSummary(StateSummary& s, unsigned catIdx)
+{
+    switch (catIdx % 6u) {
+    case 0u: s.hashBuildings ^= 0x101ULL; break;     // bld-storage
+    case 1u: s.hashVehicles ^= 0x202ULL; break;      // veh-logical
+    case 2u: s.rub += 50.0; break;                   // money (> 1.0)
+    case 3u: s.hashConstructions ^= 0x404ULL; break; // con-progress
+    case 4u: s.hashResearch ^= 0x808ULL; break;      // research
+    default: s.hashCitizens ^= 0x909ULL; break;      // citizens-state
+    }
+}
+
+static bool SubTest_V1842R3_OverlappingCategoryRelay30ChecksTorture()
+{
+    struct ScopedUploadGuard {
+        bool prev;
+        ScopedUploadGuard() : prev(TwoStates_GetUploadCrashReports()) { TwoStates_SetUploadCrashReports(false); }
+        ~ScopedUploadGuard()
+        {
+            TwoStates_SetUploadCrashReports(prev);
+            LockstepNet_ResetCompareForTest();
+            VehicleSoftSync_Reset();
+        }
+    } noUpload;
+
+    struct MockHostLogRestoreGuard {
+        void (*prev)(const char*, ...);
+        explicit MockHostLogRestoreGuard(void (*next)(const char*, ...)) : prev(g_mockHost.log)
+        {
+            g_mockHost.log = next;
+        }
+        ~MockHostLogRestoreGuard()
+        {
+            g_mockHost.log = prev;
+            g_desyncDiagLogBuf.clear();
+        }
+    } logGuard(&DesyncDiagLogSink);
+
+    ResetMockWorldMemory();
+    StateHash_Bind(&g_mockHost);
+    LockstepNet_Bind(&g_mockHost);
+
+    StateSummary hostBase = {};
+    hostBase.day = 20;
+    hostBase.year = 1972;
+    hostBase.buildings = 330;
+    hostBase.constructions = 14;
+    hostBase.vehicles = 85;
+    hostBase.citizens = 1800;
+    hostBase.lines = 12;
+    hostBase.loans = 0;
+    hostBase.rub = 750000.0;
+    hostBase.usd = 400000.0;
+    hostBase.hashClock = 0x1111ULL;
+    hostBase.hashBuildings = 0x2222ULL;
+    hostBase.hashConstructions = 0x3333ULL;
+    hostBase.hashVehicles = 0x4444ULL;
+    hostBase.hashVehiclesPos = 0x5555ULL;
+    hostBase.hashCitizens = 0x6666ULL;
+    hostBase.hashNetworks = 0x7777ULL;
+    hostBase.hashLines = 0x8888ULL;
+    hostBase.hashLoans = 0x9999ULL;
+    hostBase.hashResearch = 0xAAAAULL;
+    hostBase.hashSpace = 0xBBBBULL;
+    hostBase.hashPlugins = 0xCCCCULL;
+
+    // 1A. 30-check (1800-tick) overlapping relay:
+    //     bld-storage -> bld-storage|veh-logical -> veh-logical -> veh-logical|money -> money -> money|con-progress -> ...
+    LockstepNet_ResetCompareForTest();
+    VehicleSoftSync_Reset();
+    for (unsigned check = 0u; check < 30u; ++check) {
+        StateSummary peer = hostBase;
+        const unsigned leadCat = (check / 2u) % 6u;
+        ApplyR3SoftCategoryBitToSummary(peer, leadCat);
+        if ((check % 2u) == 1u) {
+            ApplyR3SoftCategoryBitToSummary(peer, (leadCat + 1u) % 6u);
+        }
+        g_desyncDiagLogBuf.clear();
+        const unsigned long long tick = static_cast<unsigned long long>(check + 1u) * 60ULL;
+        LockstepNet_CompareSummariesForTest(tick, hostBase, peer);
+        TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+        TEST_CHECK(g_desyncDiagLogBuf.find("(4/15)") == std::string::npos);
+    }
+
+    // 1B. Strict 2-check overlapping pairs (S[i] | S[i+1]) for 30 consecutive checks (1800 ticks):
+    //     Every single category lives at most 2 checks -> streak must never exceed (2/15)!
+    LockstepNet_ResetCompareForTest();
+    VehicleSoftSync_Reset();
+    for (unsigned check = 0u; check < 30u; ++check) {
+        StateSummary peer = hostBase;
+        ApplyR3SoftCategoryBitToSummary(peer, check % 6u);
+        ApplyR3SoftCategoryBitToSummary(peer, (check + 1u) % 6u);
+        g_desyncDiagLogBuf.clear();
+        const unsigned long long tick = static_cast<unsigned long long>(check + 1u) * 60ULL;
+        LockstepNet_CompareSummariesForTest(tick, hostBase, peer);
+        TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+        TEST_CHECK(g_desyncDiagLogBuf.find("(3/15)") == std::string::npos);
+    }
+
+    // 2. Hard A -> A|B -> B overlap MUST NOT prematurely confirm on check 3 (B only has streak 2/3!),
+    //    and MUST confirm DESYNC on B on check 4 (3rd consecutive check of B)!
+    LockstepNet_ResetCompareForTest();
+    StateSummary hardA = hostBase;
+    hardA.buildings += 1; // bit 1
+    StateSummary hardAB = hardA;
+    hardAB.hashNetworks ^= 0x77ULL; // bit 1 | bit 5
+    StateSummary hardB = hostBase;
+    hardB.hashNetworks ^= 0x77ULL; // bit 5 only
+
+    LockstepNet_CompareSummariesForTest(60ULL, hostBase, hardA);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+    LockstepNet_CompareSummariesForTest(120ULL, hostBase, hardAB);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+    g_desyncDiagLogBuf.clear();
+    LockstepNet_CompareSummariesForTest(180ULL, hostBase, hardB);
+    TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+    TEST_CHECK(g_desyncDiagLogBuf.find("(2/3)") != std::string::npos);
+    LockstepNet_CompareSummariesForTest(240ULL, hostBase, hardB);
+    TEST_CHECK(strstr(LockstepNet_Desync(), "networks ") != nullptr);
+    TEST_CHECK(strstr(LockstepNet_Desync(), "buildings ") == nullptr);
+
+    // 3. Single persistent soft bit (even alongside rotating 1-check transient soft bits) confirms on check 15!
+    LockstepNet_ResetCompareForTest();
+    VehicleSoftSync_Reset();
+    for (int check = 1; check < kSoftOnlyDesyncConfirmChecks; ++check) {
+        StateSummary peer = hostBase;
+        peer.hashConstructions ^= 0xABCDULL; // persistent soft bit 4 (con-progress)
+        ApplyR3SoftCategoryBitToSummary(peer, static_cast<unsigned>(check) % 3u); // transient 1-check soft noise
+        g_desyncDiagLogBuf.clear();
+        LockstepNet_CompareSummariesForTest(static_cast<unsigned long long>(check) * 60ULL, hostBase, peer);
+        TEST_CHECK(LockstepNet_Desync()[0] == '\0');
+        char expectTag[32] = {};
+        _snprintf_s(expectTag, sizeof(expectTag), _TRUNCATE, "(%d/%d)", check, kSoftOnlyDesyncConfirmChecks);
+        TEST_CHECK(g_desyncDiagLogBuf.find(expectTag) != std::string::npos);
+    }
+    StateSummary finalPeer = hostBase;
+    finalPeer.hashConstructions ^= 0xABCDULL;
+    LockstepNet_CompareSummariesForTest(static_cast<unsigned long long>(kSoftOnlyDesyncConfirmChecks) * 60ULL,
+                                        hostBase, finalPeer);
+    TEST_CHECK(strstr(LockstepNet_Desync(), "con-progress ") != nullptr);
+
+    ResetMockWorldMemory();
+    return true;
+}
+
 } // namespace
 
 bool Test_V1839_DesyncFixesAndSoftSync()
@@ -6748,6 +7526,15 @@ bool Test_V1839_DesyncFixesAndSoftSync()
 
     printf("    [V1842-3: Helicopter CO In-Flight No-Drag & Landed Idle CO Dynamic Stops Reconcile] ...\n");
     if (!SubTest_V1842_HelicopterInFlightNoDragAndLandedCoStopsReconcile()) allOk = false;
+
+    printf("    [V1842-R3a: 330-Building Active City Co-Packed Conservation & 1200-Tick Drift Sim] ...\n");
+    if (!SubTest_V1842R3_City330AtomicConservationAndMultiCycleDrift1200Ticks()) allOk = false;
+
+    printf("    [V1842-R3b: 90s (2700-Tick / 45-Check) Helicopter CO Border Flight + Landing Sim] ...\n");
+    if (!SubTest_V1842R3_HeliCo90SecBorderFlight45ChecksAndLandingReconcile()) allOk = false;
+
+    printf("    [V1842-R3c: 30-Check (1800-Tick) Overlapping-Category Relay & Per-Bit Streak Torture] ...\n");
+    if (!SubTest_V1842R3_OverlappingCategoryRelay30ChecksTorture()) allOk = false;
 
     return allOk;
 }
