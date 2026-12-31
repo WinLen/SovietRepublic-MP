@@ -7727,7 +7727,9 @@ static void TickBldPickGuardAndSoftSyncSteadyCadence(const SmokeWorldScenarios* 
     const char* desyncStr = LockstepNet_Desync();
     const bool noUnwantedResync = (s->generation == 0) && (desyncStr != nullptr && desyncStr[0] == '\0');
     const bool clientInjectOk = isHost || (s_bldPickSteady.injectTick2 == 0ULL) ||
-        (s_bldPickSteady.injectCycles == 2u && st.batchesApplied > s_bldPickSteady.lastInjectApplied);
+        (s_bldPickSteady.injectCycles == 2u &&
+         (s_bldPickSteady.vehInjectedTotal > 0u || s_bldPickSteady.bldInjectedTotal > 0u) &&
+         st.batchesApplied > s_bldPickSteady.lastInjectApplied);
     const bool softSyncOk = isHost
         ? (st.sweepsCompleted >= 1ULL && s_bldPickSteady.periodicBatches >= 1ULL)
         : (dApplied >= 1ULL && clientInjectOk);
