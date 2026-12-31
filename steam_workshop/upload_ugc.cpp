@@ -598,7 +598,7 @@ int main(int argc, char** argv)
 
     char defaultNote[512];
     _snprintf_s(defaultNote, sizeof(defaultNote), _TRUNCATE,
-                "v%s (Protocol %d) - Improved 3-10 player join synchronization, distribution office & in-transit road-truck route sync, terrain-brush & power-line building port parity, DirectX 11 startup & Steam-free LAN stability, and refreshed EN/RU Workshop descriptions.",
+                "v%s (Protocol %d) - Fixed ~10-minute periodic map reloads in Two States mode on large cities (atomic parked-vehicle/warehouse SoftSync co-packing & independent per-category desync confirmation), improved helicopter construction office & border worker/tourist sync, and fixed a client building-pick crash.",
                 REPUBLICMP_VERSION, (int)REPUBLICMP_PROTOCOL);
 
     printf("[UGC] Submitting content (%s)...\n", contentDir.c_str());
