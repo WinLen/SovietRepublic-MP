@@ -3021,7 +3021,7 @@ void Determinism_AfterLate()
         for (int i = 0; i < g_stepObserverCount; i++) g_stepObservers[i]();
         if (g_sessionRunning) {
             if (g_sessionHost) VehicleSoftSync_HostTick(g_stepCount);
-            if (g_moneyTrace) RecordMoneyTick();
+            if (Determinism_GetMoneyTrace()) RecordMoneyTick();
             if (!g_sessionHost) LockstepNet_Ack(g_stepCount);
             if (g_stepCount % LOCKSTEP_HASH_TICKS == 0) {
                 StateSummary s;

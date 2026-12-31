@@ -353,10 +353,17 @@ struct SmokeBldPickSteadyState {
     unsigned long long armTick;
     unsigned long long armMatchedTick;
     unsigned long long armApplied;
+    unsigned long long armBldStorageUpdated;
+    unsigned long long lastInjectApplied;
     unsigned long long prevBatchesSent;
     unsigned long long prevSweepsCompleted;
     unsigned long long prevImmediateSweeps;
     unsigned long long periodicBatches;
+    unsigned long long injectTick1;
+    unsigned long long injectTick2;
+    unsigned int injectCycles;
+    unsigned int vehInjectedTotal;
+    unsigned int bldInjectedTotal;
 };
 
 static SmokeDoRoadHealState s_doRoad = {};
@@ -7465,6 +7472,202 @@ static void DoRoadPhase4WaitTempDemol(const SmokeWorldScenarios* s, bool isPrima
     LogWorldAct(s->generation, tick, "DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", role, ok ? "VERIFIED" : "FAILED", det);
 }
 
+static void PlanClientSoftDriftTicks(unsigned long long armTick, unsigned long long verifyTick,
+                                     unsigned long long* outT1, unsigned long long* outT2)
+{
+    *outT1 = 0ULL;
+    *outT2 = 0ULL;
+    if (verifyTick < armTick + 160ULL) return;
+    unsigned long long t1 = armTick + 5ULL;
+    if (verifyTick >= 1000ULL && armTick < 650ULL) {
+        t1 = 654ULL; // full (verifyTick=1132): > AFTER_BLOCK3(640), t2=719 << AFTER_BLOCK4(852)
+    } else if (verifyTick >= 750ULL && armTick < 590ULL) {
+        t1 = 594ULL; // one_state (verifyTick=796): > AFTER_BLOCK4(555), t2=659 << POST_AUTOCONN(716)
+    }
+    const unsigned long long t2 = t1 + 65ULL;
+    if (t1 > armTick && t2 + 90ULL <= verifyTick) {
+        *outT1 = t1;
+        *outT2 = t2;
+    }
+}
+
+static unsigned int PerturbClientVehicleFuelBounded(unsigned int cycleIdx)
+{
+    if (!s_worldExeBase) return 0u;
+    uintptr_t vehBeg = 0;
+    uintptr_t vehEnd = 0;
+    if (!SafeReadPod(s_worldExeBase + VEC_VEHICLES_BEGIN_RVA, &vehBeg) ||
+        !SafeReadPod(s_worldExeBase + VEC_VEHICLES_END_RVA, &vehEnd) ||
+        !IsPointerLikeX64(vehBeg) || vehEnd <= vehBeg ||
+        ((vehEnd - vehBeg) % sizeof(uintptr_t)) != 0u) {
+        return 0u;
+    }
+    const size_t totalVeh = static_cast<size_t>((vehEnd - vehBeg) / sizeof(uintptr_t));
+    if (totalVeh == 0u || totalVeh > 65536u) return 0u;
+
+    const BYTE* const worldPtr = s_worldExeBase + WORLD_RVA;
+    const size_t startIdx = (static_cast<size_t>(cycleIdx) * 2u) % totalVeh;
+    unsigned int perturbed = 0u;
+    for (size_t step = 0u; step < totalVeh && perturbed < 2u; ++step) {
+        const size_t idx = (startIdx + step) % totalVeh;
+        uintptr_t vehPtr = 0;
+        int vehId = -1;
+        float curFuel = 0.0f;
+        if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(vehBeg + idx * sizeof(uintptr_t)), &vehPtr) ||
+            !IsPointerLikeX64(vehPtr) ||
+            VehicleSoftSync_IsVehicleInSpaceFlightForTest(worldPtr, reinterpret_cast<const BYTE*>(vehPtr)) ||
+            !SafeReadPod(reinterpret_cast<const int*>(vehPtr + VEH_ID_OFFSET), &vehId) || vehId < 0 ||
+            !SafeReadPod(reinterpret_cast<const float*>(vehPtr + VEH_FUEL_OFFSET), &curFuel) ||
+            !isfinite(curFuel)) {
+            continue;
+        }
+        const float clampedBase = (curFuel >= 0.0f) ? curFuel : 0.0f;
+        const float nextFuel = clampedBase + 0.75f;
+        if (!isfinite(nextFuel) || nextFuel < 0.0f) continue;
+        if (SafeWritePod(reinterpret_cast<float*>(vehPtr + VEH_FUEL_OFFSET), nextFuel)) {
+            ++perturbed;
+        }
+    }
+    return perturbed;
+}
+
+static bool IsNonUtilityWorldResourcePtr(uintptr_t resPtr, uintptr_t resBeg, uintptr_t resEnd)
+{
+    if (!IsPointerLikeX64(resPtr)) return false;
+    if (resBeg != 0u && resEnd > resBeg) {
+        if (resPtr < resBeg || resPtr >= resEnd ||
+            ((resPtr - resBeg) % WORLD_RESOURCE_STRIDE) != 0u) {
+            return false;
+        }
+    }
+    char tag[16] = {};
+    if (!SafeMemcpyPod(tag, reinterpret_cast<const void*>(resPtr), sizeof(tag) - 1u)) return false;
+    tag[sizeof(tag) - 1u] = '\0';
+    if (tag[0] < 'a' || tag[0] > 'z') return false;
+    static const char* const kSkipUtils[4] = { "eletric", "water", "usagewater", "heat" };
+    for (const char* u : kSkipUtils) {
+        if (strcmp(tag, u) == 0) return false;
+    }
+    return true;
+}
+
+static bool TryPerturbSingleBldNonUtilitySlot(uintptr_t bld, uintptr_t resBeg, uintptr_t resEnd, float minAmt)
+{
+    int bldId = -1;
+    uint8_t demol = 0u;
+    uint8_t collapse = 0u;
+    float prog = 0.0f;
+    uintptr_t bldType = 0;
+    int32_t cat = -1;
+    uintptr_t slotVec[2] = {};
+    if (!SafeReadPod(reinterpret_cast<const int*>(bld), &bldId) || bldId < 0 ||
+        !SafeReadPod(reinterpret_cast<const uint8_t*>(bld + BLD_IS_DEMOLITION_SITE_OFFSET), &demol) || demol != 0u ||
+        !SafeReadPod(reinterpret_cast<const uint8_t*>(bld + BLD_COLLAPSE_ACTIVE_OFFSET), &collapse) || collapse != 0u ||
+        !SafeReadPod(reinterpret_cast<const float*>(bld + BLD_PROGRESS_OFFSET), &prog) || !isfinite(prog) || prog < 1.0f ||
+        !SafeReadPod(reinterpret_cast<const uintptr_t*>(bld + BLD_TYPE_OFFSET), &bldType) || !IsPointerLikeX64(bldType) ||
+        !SafeReadPod(reinterpret_cast<const int32_t*>(bldType + BLD_TYPE_CAT_OFF), &cat) || cat < 0 || cat == 8 ||
+        !SafeMemcpyPod(slotVec, reinterpret_cast<const void*>(bld + BLD_STORAGE_OFFSET), sizeof(slotVec)) ||
+        !IsPointerLikeX64(slotVec[0]) || slotVec[1] <= slotVec[0] ||
+        ((slotVec[1] - slotVec[0]) % BLD_STORAGE_SLOT_SIZE) != 0u) {
+        return false;
+    }
+    size_t slotCount = static_cast<size_t>((slotVec[1] - slotVec[0]) / BLD_STORAGE_SLOT_SIZE);
+    if (slotCount > 16u) slotCount = 16u;
+    for (size_t sIdx = 0u; sIdx < slotCount; ++sIdx) {
+        uintptr_t entVec[2] = {};
+        if (!SafeMemcpyPod(entVec, reinterpret_cast<const void*>(slotVec[0] + sIdx * BLD_STORAGE_SLOT_SIZE), sizeof(entVec)) ||
+            !IsPointerLikeX64(entVec[0]) || entVec[1] <= entVec[0] ||
+            ((entVec[1] - entVec[0]) % 0x10u) != 0u) {
+            continue;
+        }
+        const size_t entCount = static_cast<size_t>((entVec[1] - entVec[0]) / 0x10u);
+        if (entCount == 0u || entCount > 8u) continue;
+        for (size_t eIdx = 0u; eIdx < entCount; ++eIdx) {
+            const uintptr_t entAddr = entVec[0] + eIdx * 0x10u;
+            uintptr_t resPtr = 0;
+            float curAmt = 0.0f;
+            if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(entAddr), &resPtr) ||
+                !IsNonUtilityWorldResourcePtr(resPtr, resBeg, resEnd) ||
+                !SafeReadPod(reinterpret_cast<const float*>(entAddr + 0x08u), &curAmt) ||
+                !isfinite(curAmt) || curAmt < minAmt || curAmt > 1.0e5f) {
+                continue;
+            }
+            const float nextAmt = curAmt + 0.35f;
+            if (isfinite(nextAmt) && nextAmt >= 0.35f &&
+                SafeWritePod(reinterpret_cast<float*>(entAddr + 0x08u), nextAmt)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static unsigned int PerturbClientNonUtilityBldStorageBounded(unsigned int cycleIdx)
+{
+    if (!s_worldExeBase) return 0u;
+    uintptr_t bldBeg = 0;
+    uintptr_t bldEnd = 0;
+    if (!SafeReadPod(s_worldExeBase + VEC_BUILDINGS_BEGIN_RVA, &bldBeg) ||
+        !SafeReadPod(s_worldExeBase + VEC_BUILDINGS_END_RVA, &bldEnd) ||
+        !IsPointerLikeX64(bldBeg) || bldEnd <= bldBeg ||
+        ((bldEnd - bldBeg) % sizeof(uintptr_t)) != 0u) {
+        return 0u;
+    }
+    const size_t totalBld = static_cast<size_t>((bldEnd - bldBeg) / sizeof(uintptr_t));
+    if (totalBld == 0u || totalBld > 65536u) return 0u;
+
+    uintptr_t resBeg = 0;
+    uintptr_t resEnd = 0;
+    if (!SafeReadPod(s_worldExeBase + WORLD_RVA + WORLD_RESOURCES_OFFSET, &resBeg) ||
+        !SafeReadPod(s_worldExeBase + WORLD_RVA + WORLD_RESOURCES_OFFSET + 8u, &resEnd) ||
+        !IsPointerLikeX64(resBeg) || resEnd <= resBeg) {
+        resBeg = 0;
+        resEnd = 0;
+    }
+
+    const size_t startIdx = (static_cast<size_t>(cycleIdx) * 7u) % totalBld;
+    static const float kMinAmts[2] = { 0.01f, 0.0f };
+    for (float minAmt : kMinAmts) {
+        for (size_t step = 0u; step < totalBld; ++step) {
+            const size_t idx = (startIdx + step) % totalBld;
+            uintptr_t bld = 0;
+            if (!SafeReadPod(reinterpret_cast<const uintptr_t*>(bldBeg + idx * sizeof(uintptr_t)), &bld) ||
+                !IsPointerLikeX64(bld)) {
+                continue;
+            }
+            if (TryPerturbSingleBldNonUtilitySlot(bld, resBeg, resEnd, minAmt)) {
+                return 1u;
+            }
+        }
+    }
+    return 0u;
+}
+
+static void MaybeInjectClientSoftDriftCycle(unsigned long long verifyTick, unsigned long long tick,
+                                            const VehicleSoftSyncDiagStats& st)
+{
+    if (s_bldPickSteady.injectCycles >= 2u || tick + 90ULL > verifyTick) return;
+    const unsigned long long targetTick = (s_bldPickSteady.injectCycles == 0u)
+        ? s_bldPickSteady.injectTick1
+        : s_bldPickSteady.injectTick2;
+    if (targetTick == 0ULL || tick < targetTick) return;
+    if (s_bldPickSteady.injectCycles == 0u && tick + 155ULL > verifyTick) return;
+
+    const unsigned int cycleIdx = s_bldPickSteady.injectCycles;
+    const unsigned int vehPerturbed = PerturbClientVehicleFuelBounded(cycleIdx);
+    const unsigned int bldPerturbed = PerturbClientNonUtilityBldStorageBounded(cycleIdx);
+    if (cycleIdx == 0u) {
+        s_bldPickSteady.injectTick2 = tick + 65ULL;
+    }
+    ++s_bldPickSteady.injectCycles;
+    s_bldPickSteady.vehInjectedTotal += vehPerturbed;
+    s_bldPickSteady.bldInjectedTotal += bldPerturbed;
+    s_bldPickSteady.lastInjectApplied = st.batchesApplied;
+    DiagLog_Printf("SMOKE",
+                   "[SMOKE_BLDPICK_DRIFT] role=CLIENT cycle=%u tick=%llu vehFuelInj=%u bldStorInj=%u verifyTick=%llu",
+                   s_bldPickSteady.injectCycles, tick, vehPerturbed, bldPerturbed, verifyTick);
+}
+
 static void TickBldPickGuardAndSoftSyncSteadyCadence(const SmokeWorldScenarios* s, bool isHost,
                                                      unsigned long long verifyTick, unsigned long long tick)
 {
@@ -7480,9 +7683,15 @@ static void TickBldPickGuardAndSoftSyncSteadyCadence(const SmokeWorldScenarios* 
         s_bldPickSteady.armTick = tick;
         s_bldPickSteady.armMatchedTick = isHost ? LockstepNet_LastMatchedTick() : tick;
         s_bldPickSteady.armApplied = st.batchesApplied;
+        s_bldPickSteady.armBldStorageUpdated = st.bldStorageUpdated;
+        s_bldPickSteady.lastInjectApplied = st.batchesApplied;
         s_bldPickSteady.prevBatchesSent = st.batchesSent;
         s_bldPickSteady.prevSweepsCompleted = st.sweepsCompleted;
         s_bldPickSteady.prevImmediateSweeps = st.immediateSweeps;
+        if (!isHost) {
+            PlanClientSoftDriftTicks(tick, verifyTick,
+                                     &s_bldPickSteady.injectTick1, &s_bldPickSteady.injectTick2);
+        }
         s_bldPickSteady.phase = 1;
         char det[128] = {};
         _snprintf_s(det, sizeof(det), _TRUNCATE, "patch=%d,sweeps=%llu,applied=%llu,matched=%llu",
@@ -7504,6 +7713,8 @@ static void TickBldPickGuardAndSoftSyncSteadyCadence(const SmokeWorldScenarios* 
         s_bldPickSteady.prevBatchesSent = st.batchesSent;
         s_bldPickSteady.prevSweepsCompleted = st.sweepsCompleted;
         s_bldPickSteady.prevImmediateSweeps = st.immediateSweeps;
+    } else {
+        MaybeInjectClientSoftDriftCycle(verifyTick, tick, st);
     }
 
     if (tick < verifyTick) return;
@@ -7511,27 +7722,33 @@ static void TickBldPickGuardAndSoftSyncSteadyCadence(const SmokeWorldScenarios* 
     const unsigned long long nowMatched = isHost ? LockstepNet_LastMatchedTick() : tick;
     const unsigned long long dApplied = (st.batchesApplied >= s_bldPickSteady.armApplied)
         ? (st.batchesApplied - s_bldPickSteady.armApplied) : 0ULL;
+    const unsigned long long dBldStor = (st.bldStorageUpdated >= s_bldPickSteady.armBldStorageUpdated)
+        ? (st.bldStorageUpdated - s_bldPickSteady.armBldStorageUpdated) : 0ULL;
     const char* desyncStr = LockstepNet_Desync();
-    const bool noUnwantedResync = (s->generation == 0) && (!desyncStr || desyncStr[0] == '\0');
+    const bool noUnwantedResync = (s->generation == 0) && (desyncStr != nullptr && desyncStr[0] == '\0');
+    const bool clientInjectOk = isHost || (s_bldPickSteady.injectTick2 == 0ULL) ||
+        (s_bldPickSteady.injectCycles == 2u && st.batchesApplied > s_bldPickSteady.lastInjectApplied);
     const bool softSyncOk = isHost
         ? (st.sweepsCompleted >= 1ULL && s_bldPickSteady.periodicBatches >= 1ULL)
-        : (dApplied >= 1ULL);
+        : (dApplied >= 1ULL && clientInjectOk);
     const bool matchedOk = isHost
         ? (nowMatched > s_bldPickSteady.armMatchedTick && nowMatched + 120ULL >= tick)
-        : (tick > s_bldPickSteady.armTick);
+        : (nowMatched > s_bldPickSteady.armMatchedTick);
     const bool ok = s_bldPickSteady.patchActiveAtArm && patchNow && softSyncOk && matchedOk && noUnwantedResync;
 
     DiagLog_Printf("SMOKE",
-                   "[SMOKE_BLDPICK_SOFTSYNC] role=%s patch=%d/%d sweeps=%llu periodic=%llu dApplied=%llu matched=%llu->%llu gen=%d ok=%d",
+                   "[SMOKE_BLDPICK_SOFTSYNC] role=%s patch=%d/%d sweeps=%llu periodic=%llu dApplied=%llu inj=%u(veh=%u,bld=%u) dStorUpd=%llu matched=%llu->%llu gen=%d ok=%d",
                    role, s_bldPickSteady.patchActiveAtArm ? 1 : 0, patchNow ? 1 : 0,
                    st.sweepsCompleted, s_bldPickSteady.periodicBatches, dApplied,
-                   s_bldPickSteady.armMatchedTick, nowMatched, s->generation, ok ? 1 : 0);
+                   s_bldPickSteady.injectCycles, s_bldPickSteady.vehInjectedTotal, s_bldPickSteady.bldInjectedTotal,
+                   dBldStor, s_bldPickSteady.armMatchedTick, nowMatched, s->generation, ok ? 1 : 0);
     s_bldPickSteady.phase = 2;
-    char det[160] = {};
+    char det[192] = {};
     _snprintf_s(det, sizeof(det), _TRUNCATE,
-                "patch=%d,periodic=%llu,dApplied=%llu,matched=%llu->%llu,resyncs=%d",
+                "patch=%d,periodic=%llu,dApplied=%llu,inj=%u,vehInj=%u,bldInj=%u,matched=%llu->%llu,resyncs=%d",
                 (s_bldPickSteady.patchActiveAtArm && patchNow) ? 1 : 0,
                 s_bldPickSteady.periodicBatches, dApplied,
+                s_bldPickSteady.injectCycles, s_bldPickSteady.vehInjectedTotal, s_bldPickSteady.bldInjectedTotal,
                 s_bldPickSteady.armMatchedTick, nowMatched, s->generation);
     LogWorldAct(s->generation, tick, "BLDPICK_GUARD_AND_SOFTSYNC_STEADY", role, ok ? "VERIFIED" : "FAILED", det);
 }

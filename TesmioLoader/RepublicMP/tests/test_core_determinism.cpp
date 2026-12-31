@@ -6695,7 +6695,8 @@ static bool SubTest_V1818_DesyncDumpsAndVisibility()
         *(BYTE**)(c + CIT_HOME_BUILDING_OFFSET) = bldPtrs[0];
         *(float*)(c + CIT_AGE_OFFSET) = 25.0f;
         if (i == 3500u) {
-            *(int*)(c + CIT_INFANT_FLAG_OFFSET) = 1; // foreign worker
+            *(BYTE**)(c + CIT_HOME_BUILDING_OFFSET) = nullptr;
+            *(int32_t*)(c + CIT_FOREIGN_NATION_OFFSET) = 1; // foreign worker
             *(float*)(c + CIT_AGE_OFFSET) = 31.5f;
         }
     }
@@ -12617,7 +12618,7 @@ static bool SubTest_V1842_StateHashAirborneHeliAndForeignWorkers()
         TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sum] t=950 total=4 living=2 foreign=2 homeless=1 foreignWorkers=2 tourists=0 ") != std::string::npos);
     }
 
-    // Tourists (+0x71C != 0, +0x748 == 0) remain counted in StateSummary::citizens (living + tourists) and split cleanly in DESYNC_DUMP
+    // (a) Customhouse tourists (home == nullptr, +0x71C != 0, +0x748 <= 0) excluded from StateHash and counted in tourists
     std::vector<BYTE> citTourist(0x800u, 0u);
     *reinterpret_cast<int32_t*>(citTourist.data() + CIT_INFANT_FLAG_OFFSET) = 1;
     *reinterpret_cast<float*>(citTourist.data() + CIT_AGE_OFFSET) = 27.0f;
@@ -12625,12 +12626,67 @@ static bool SubTest_V1842_StateHashAirborneHeliAndForeignWorkers()
     WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, withTourist);
     StateSummary sWithTourist = {};
     TEST_CHECK(StateHash_Compute(&sWithTourist));
-    TEST_CHECK(sWithTourist.citizens == 3);
+    TEST_CHECK(sWithTourist.citizens == 2);
+    TEST_CHECK(sWithTourist.hashCitizens == sLivingBase.hashCitizens);
+    TEST_CHECK_NEAR(sWithTourist.ageTotal, sLivingBase.ageTotal, 1e-5);
+    *reinterpret_cast<float*>(citTourist.data() + CIT_AGE_OFFSET) = 34.5f;
+    StateSummary sTouristAgeMut = {};
+    TEST_CHECK(StateHash_Compute(&sTouristAgeMut));
+    TEST_CHECK(sTouristAgeMut.citizens == 2 && sTouristAgeMut.hashCitizens == sLivingBase.hashCitizens);
     {
         ScopedCoreLogSink sink(&V1822CoreLogSink);
         StateHash_LogDesyncBreakdown("cit", 951ULL);
         TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sum] t=951 total=5 living=2 foreign=3 homeless=1 foreignWorkers=2 tourists=1 ") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_bucket] t=951 range=0..4 living=2 foreign=3 foreignWorkers=2 tourists=1 ") != std::string::npos);
     }
+
+    // (b) Domestic infants (home != nullptr, +0x71C != 0, +0x748 <= 0) INCLUDED in StateHash and counted in living (1-to-1)
+    std::vector<BYTE> citInfant(0x800u, 0u);
+    *reinterpret_cast<BYTE**>(citInfant.data() + CIT_HOME_BUILDING_OFFSET) = homeBld.data();
+    *reinterpret_cast<int32_t*>(citInfant.data() + CIT_INFANT_FLAG_OFFSET) = 1;
+    *reinterpret_cast<float*>(citInfant.data() + CIT_AGE_OFFSET) = 0.0f;
+    std::vector<BYTE*> withInfant = {
+        citForeignA.data(), citResident.data(), citHomeless.data(),
+        citTourist.data(), citInfant.data(), citForeignB.data()
+    };
+    WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, withInfant);
+    StateSummary sWithInfant0 = {};
+    TEST_CHECK(StateHash_Compute(&sWithInfant0));
+    TEST_CHECK(sWithInfant0.citizens == 3);
+    TEST_CHECK(sWithInfant0.hashCitizens != sLivingBase.hashCitizens);
+    TEST_CHECK_NEAR(sWithInfant0.ageTotal, sLivingBase.ageTotal, 1e-5);
+    {
+        ScopedCoreLogSink sink(&V1822CoreLogSink);
+        StateHash_LogDesyncBreakdown("cit", 952ULL);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_sum] t=952 total=6 living=3 foreign=3 homeless=1 foreignWorkers=2 tourists=1 ") != std::string::npos);
+        TEST_CHECK(g_v1822CoreLogBuf.find("DESYNC_DUMP[cit_bucket] t=952 range=0..5 living=3 foreign=3 foreignWorkers=2 tourists=1 ") != std::string::npos);
+    }
+
+    // (c) Citizen age 0.01-year quantization: -0.0f & 1e-6f float noise invariant, +0.05f drift detected
+    *reinterpret_cast<float*>(citInfant.data() + CIT_AGE_OFFSET) = -0.0f;
+    StateSummary sInfantNegZero = {};
+    TEST_CHECK(StateHash_Compute(&sInfantNegZero));
+    TEST_CHECK(sInfantNegZero.hashCitizens == sWithInfant0.hashCitizens);
+
+    *reinterpret_cast<float*>(citInfant.data() + CIT_AGE_OFFSET) = 1.0e-6f;
+    *reinterpret_cast<float*>(citResident.data() + CIT_AGE_OFFSET) = 30.0f + 1.0e-6f;
+    StateSummary sAgeNoise1e6 = {};
+    TEST_CHECK(StateHash_Compute(&sAgeNoise1e6));
+    TEST_CHECK(sAgeNoise1e6.hashCitizens == sWithInfant0.hashCitizens);
+
+    *reinterpret_cast<float*>(citInfant.data() + CIT_AGE_OFFSET) = 0.05f;
+    StateSummary sInfantDrift05 = {};
+    TEST_CHECK(StateHash_Compute(&sInfantDrift05));
+    TEST_CHECK(sInfantDrift05.hashCitizens != sWithInfant0.hashCitizens);
+    TEST_CHECK_NEAR(sInfantDrift05.ageTotal, sLivingBase.ageTotal + 0.05, 1e-4);
+
+    *reinterpret_cast<float*>(citInfant.data() + CIT_AGE_OFFSET) = 0.0f;
+    *reinterpret_cast<float*>(citResident.data() + CIT_AGE_OFFSET) = 30.05f;
+    StateSummary sResidentDrift05 = {};
+    TEST_CHECK(StateHash_Compute(&sResidentDrift05));
+    TEST_CHECK(sResidentDrift05.hashCitizens != sWithInfant0.hashCitizens);
+
+    *reinterpret_cast<float*>(citResident.data() + CIT_AGE_OFFSET) = 30.0f;
     WriteMockVectorHeader(world + WORLD_CITIZENS_OFFSET, withForeign);
 
     // Living resident diff and homeless resident diff MUST still be caught

@@ -532,6 +532,19 @@ struct SpaceTypeCache {
     bool isSpace[64];
 };
 
+struct CitizenDomesticClass {
+    bool isForeignWorker;
+    bool isTourist;
+    bool isNonDomestic;
+};
+
+static inline CitizenDomesticClass ClassifyCitizenDomesticRaw(const BYTE* home, int32_t f71C, int32_t f748)
+{
+    const bool isForeignWorker = (f748 > 0);
+    const bool isTourist = (home == nullptr && f71C != 0 && f748 <= 0);
+    return { isForeignWorker, isTourist, isForeignWorker || isTourist };
+}
+
 static bool IsSpaceVehicleTypeCached(const BYTE* vt, SpaceTypeCache* cache)
 {
     if (!vt) return false;
@@ -748,15 +761,21 @@ bool StateHash_Compute(StateSummary* out)
             BYTE** cl = *(BYTE***)(w + WORLD_CITIZENS_OFFSET);
             for (long long i = 0; i < nc; i++) {
                 BYTE* c = cl[i];
-                if (c != nullptr && *reinterpret_cast<const int32_t*>(c + CIT_FOREIGN_NATION_OFFSET) > 0) {
+                if (!c) {
+                    ++livingCitizens;
+                    MixInt(out->hashCitizens, -1);
+                    continue;
+                }
+                BYTE* home = *(BYTE**)(c + CIT_HOME_BUILDING_OFFSET);
+                const int32_t f71C = *reinterpret_cast<const int32_t*>(c + CIT_INFANT_FLAG_OFFSET);
+                const int32_t f748 = *reinterpret_cast<const int32_t*>(c + CIT_FOREIGN_NATION_OFFSET);
+                if (ClassifyCitizenDomesticRaw(home, f71C, f748).isNonDomestic) {
                     continue;
                 }
                 ++livingCitizens;
-                if (!c) { MixInt(out->hashCitizens, -1); continue; }
-                BYTE* home = *(BYTE**)(c + CIT_HOME_BUILDING_OFFSET);
                 MixInt(out->hashCitizens, home ? *(int*)(home + BLD_INDEX_OFFSET) : -1);
                 float age = *(float*)(c + CIT_AGE_OFFSET);
-                MixFloat(out->hashCitizens, age);
+                MixQuantizedFloatScale(out->hashCitizens, age, 100.0, 1e-4f);
                 out->ageTotal += age;
             }
             out->citizens = livingCitizens;
@@ -1397,12 +1416,12 @@ static bool ReadDesyncCitizensSnapshot(BYTE* w, DesyncCitSnapshot* out)
                 if (!IsCanonicalAlignedPtrX64(c)) continue;
                 BYTE* home = *(BYTE* const*)(c + CIT_HOME_BUILDING_OFFSET);
                 int homeId = SafeReadBldIndexPtr(home);
-                int f71C = *(const int*)(c + CIT_INFANT_FLAG_OFFSET);
-                int f748 = *(const int*)(c + CIT_UNBORN_FLAG_OFFSET);
-                const bool isNonDomestic = (f71C != 0 || f748 != 0);
-                if (isNonDomestic) {
+                int f71C = *reinterpret_cast<const int32_t*>(c + CIT_INFANT_FLAG_OFFSET);
+                int f748 = *reinterpret_cast<const int32_t*>(c + CIT_FOREIGN_NATION_OFFSET);
+                const CitizenDomesticClass cls = ClassifyCitizenDomesticRaw(home, f71C, f748);
+                if (cls.isNonDomestic) {
                     ++out->foreign;
-                    if (f748 > 0) ++out->foreignWorkers;
+                    if (cls.isForeignWorker) ++out->foreignWorkers;
                     else ++out->tourists;
                 } else {
                     ++out->living;
@@ -1465,16 +1484,17 @@ static bool ReadDesyncCitizenBucketChunk(BYTE* w, long long start, long long end
                         MixInt(outBucket->citH, -1);
                         continue;
                     }
-                    const int homeId = SafeReadBldIndexPtr(*(BYTE* const*)(c + CIT_HOME_BUILDING_OFFSET));
+                    const BYTE* home = *(const BYTE* const*)(c + CIT_HOME_BUILDING_OFFSET);
+                    const int homeId = SafeReadBldIndexPtr(home);
                     const int curBldId = SafeReadBldIndexPtr(*(BYTE* const*)(c + CIT_CUR_BLD_OFFSET));
                     const int destBldId = SafeReadBldIndexPtr(*(BYTE* const*)(c + CIT_DEST_BLD_OFFSET));
                     const float age = *(const float*)(c + CIT_AGE_OFFSET);
-                    const int f71C = *(const int*)(c + CIT_INFANT_FLAG_OFFSET);
-                    const int f748 = *(const int*)(c + CIT_UNBORN_FLAG_OFFSET);
-                    const bool isNonDomestic = (f71C != 0 || f748 != 0);
-                    if (isNonDomestic) {
+                    const int f71C = *reinterpret_cast<const int32_t*>(c + CIT_INFANT_FLAG_OFFSET);
+                    const int f748 = *reinterpret_cast<const int32_t*>(c + CIT_FOREIGN_NATION_OFFSET);
+                    const CitizenDomesticClass cls = ClassifyCitizenDomesticRaw(home, f71C, f748);
+                    if (cls.isNonDomestic) {
                         ++outBucket->foreign;
-                        if (f748 > 0) ++outBucket->foreignWorkers;
+                        if (cls.isForeignWorker) ++outBucket->foreignWorkers;
                         else ++outBucket->tourists;
                         if (foreignRing && foreignWrite && foreignCount) {
                             DesyncCitRow& slot = foreignRing[*foreignWrite];

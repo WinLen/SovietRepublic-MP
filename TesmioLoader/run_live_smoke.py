@@ -3355,6 +3355,8 @@ def required_steps_for_profile(
             ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
             ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "HOST"),
             ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT"),
+            ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "HOST"),
+            ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "CLIENT"),
         ])
     elif mode != 0:
         common.extend([
@@ -3435,6 +3437,8 @@ def required_steps_for_profile(
             ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
             ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "HOST"),
             ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT"),
+            ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "HOST"),
+            ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "CLIENT"),
         ])
         if mode != 0:
             common.extend([
@@ -3890,6 +3894,8 @@ def _self_test_parity_and_profiles() -> None:
     assert ("ROAD_JOIN_HUB_CONSTR_BMOD_CLIENT", "CLIENT") not in full_m0
     assert ("STATE_TRANSFER_W2E", "HOST") not in full_m0
     assert ("CARGO_SETTINGS_LINK_HOST", "HOST") in one_st
+    assert ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "HOST") in full_m0
+    assert ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "CLIENT") in full_m0
 
 
 def _self_test_delta_perf_and_shutdown() -> None:
@@ -4557,6 +4563,8 @@ def _self_test_v1818_gates() -> None:
         ("FARM_FIELDS_PLACE_ASSIGN_DEMOLISH", "CLIENT"),
         ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "HOST"),
         ("DO_DEBOUNCE_AND_INTRANSIT_ROAD_HEAL", "CLIENT"),
+        ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "HOST"),
+        ("BLDPICK_GUARD_AND_SOFTSYNC_STEADY", "CLIENT"),
     ):
         assert new_step in req_full, f"Missing {new_step} in full"
         assert new_step in req_one, f"Missing {new_step} in one_state"
